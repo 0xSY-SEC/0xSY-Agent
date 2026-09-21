@@ -47,8 +47,8 @@ export const useTrafficStore = create<BrowserTrafficState>((set) => ({
   detailLayout: "stacked",
   selectedId: null,
   bodies: {},
-  applyUpdate: ({ entries, totalRecorded }) => {
-    if (entries.length === 0) {
+  applyUpdate: ({ entries, removedIds, totalRecorded }) => {
+    if (entries.length === 0 && (removedIds === undefined || removedIds.length === 0)) {
       // main 侧 clear 推送的空批次：本地同步归零。
       set((current) => {
         if (current.orderedIds.length === 0) return current;
@@ -57,24 +57,34 @@ export const useTrafficStore = create<BrowserTrafficState>((set) => ({
       return;
     }
     set((current) => {
-      const entryMap = { ...current.entryMap };
-      const orderedIds = [...current.orderedIds];
+      let entryMap = { ...current.entryMap };
+      let orderedIds = [...current.orderedIds];
+      let bodies = current.bodies;
+      if (removedIds !== undefined && removedIds.length > 0) {
+        // AI 按 scope 清空：面板同步移除对应条目（水位不回收，seq 不复用）。
+        const removed = new Set(removedIds);
+        orderedIds = orderedIds.filter((id) => !removed.has(id));
+        for (const id of removedIds) {
+          delete entryMap[id];
+          if (bodies === current.bodies) bodies = { ...current.bodies };
+          delete bodies[id];
+        }
+      }
       for (const entry of entries) {
         if (entryMap[entry.id] === undefined) {
           orderedIds.push(entry.id);
         }
         entryMap[entry.id] = entry;
       }
-      let nextBodies = current.bodies;
       if (orderedIds.length > CLIENT_ENTRY_LIMIT) {
         const evictedIds = new Set(orderedIds.splice(0, orderedIds.length - CLIENT_ENTRY_LIMIT));
         for (const id of evictedIds) {
           delete entryMap[id];
-          if (nextBodies === current.bodies) nextBodies = { ...current.bodies };
-          delete nextBodies[id];
+          if (bodies === current.bodies) bodies = { ...current.bodies };
+          delete bodies[id];
         }
       }
-      return { ...current, entryMap, orderedIds, totalRecorded };
+      return { ...current, entryMap, orderedIds, bodies, totalRecorded };
     });
   },
   select: (id) => set({ selectedId: id }),

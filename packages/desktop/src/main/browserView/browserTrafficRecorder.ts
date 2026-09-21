@@ -1,4 +1,4 @@
-import type { BrowserTrafficEntry } from "@zcode/shared";
+import type { BrowserTrafficEntry, BrowserTrafficScope } from "@zcode/shared";
 
 /**
  * AI 受控浏览器（IAB guest）的 CDP Network 观测器。
@@ -138,11 +138,13 @@ export interface BrowserTrafficRecorder {
 export function attachBrowserTrafficRecorder(options: {
   tabId: string;
   debugger: GuestDebuggerLike;
+  /** 产生该流量的受控 tab 的会话归属；每个条目继承此 scope，供 AI 查询隔离。 */
+  scope?: BrowserTrafficScope;
   /** 条目每次更新都回调（含首次创建与终态），由 store 决定批处理与推送。 */
   emit: (entry: BrowserTrafficEntry) => void;
   log?: (message: string) => void;
 }): BrowserTrafficRecorder {
-  const { tabId, debugger: guestDebugger, emit, log } = options;
+  const { tabId, debugger: guestDebugger, scope, emit, log } = options;
   const tracked = new Map<string, TrackedRequest>();
   const pendingExtraInfo = new Map<string, PendingExtraInfo>();
 
@@ -166,6 +168,7 @@ export function attachBrowserTrafficRecorder(options: {
           // 占位序号：全局递增 seq 由 main browserTrafficStore 统一分配（首见时覆盖）。
           seq: 0,
           tabId,
+          ...(scope ? { scope } : {}),
           url,
           host,
           path: urlPath,
@@ -299,6 +302,7 @@ export function attachBrowserTrafficRecorder(options: {
           id: `${tabId}::${data.requestId}`,
           seq: 0,
           tabId,
+          ...(scope ? { scope } : {}),
           url: data.url,
           host,
           path: urlPath,

@@ -390,6 +390,7 @@ export type BrowserCommand =
       statusClass?: "2xx" | "3xx" | "4xx" | "5xx" | "error";
     }
   | { method: "trafficGet"; id: string; includeBody?: boolean }
+  // trafficClear：只清当前会话 scope 自己的流量（不碰其他会话与 human tab 的观测）。
   | { method: "trafficClear" };
 
 export type BrowserErrorCode =

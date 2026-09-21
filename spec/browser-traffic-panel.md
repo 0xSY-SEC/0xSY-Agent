@@ -28,6 +28,11 @@ renderer：useTrafficStore（zustand，last-write-wins 合并 + 客户端 3000 �
 
 ## 不变量
 
+- **scope 隔离（2026-09-22 起）**：条目继承产生它的受控 tab 的会话归属
+  （workspaceKey + remoteSessionId + sessionId 三元组，与 browser-use 面板路由同语义）。
+  AI 的 trafficList/trafficGet/trafficClear 按调用方会话隔离——其他会话与 human tab
+  （用户手动浏览）的条目对 AI 不可见（get 返回 not-found）；AI clear 只删自己条目并
+  广播 removedIds 让面板同步移除，水位与 seq 不回收。面板（用户 UI）保持全局视角。
 - 失败语义：`Network.enable` 失败只记日志，不阻断 attach；body 拉取失败给
   `evicted/fetch-failed` 原因，不静默吞。
 - 背压：recorder 不逐条发 IPC，store 100ms 窗口合并；列表用虚拟滚动。

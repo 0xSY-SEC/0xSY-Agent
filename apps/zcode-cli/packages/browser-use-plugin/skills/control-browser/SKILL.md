@@ -152,9 +152,15 @@ const detail   = await browser.traffic.get(snapshot.entries[0].id, { includeBody
 - `list({ limit?, since?, host?, httpMethod?, statusClass? })` returns `{ total, entries }` with
   compact summaries (id, url, host, method, status, sizes, timing). Server-side filtered and
   capped at 200 per call.
+- **Scope isolation**: traffic commands are isolated per task session — you only see entries
+  produced by your own controlled tabs in this session. Traffic from other sessions and from
+  pages the user browsed manually is invisible to you (get on such ids returns not-found). Do
+  not promise the user a complete global traffic list; the user-facing traffic panel is the
+  global view, yours is session-scoped.
 - `get(id, { includeBody: true })` returns the full entry (request/response headers, pseudo
   headers, body preview) plus on-demand bodies when still buffered.
-- `clear()` wipes the observation buffer and the user's traffic panel in one shot. Treat it as a
+- `clear()` removes only this session's entries from the observation buffer and the user's
+  traffic panel (other sessions' entries stay). Treat it as a
   destructive-for-history action: use it when the user asks to clean up or when stale noise makes
   a fresh capture necessary — never silently before the user could have seen relevant rows.
 - The buffer is a bounded ring (2000 entries) and old bodies may be evicted; report

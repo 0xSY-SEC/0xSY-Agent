@@ -1,5 +1,9 @@
 import { BrowserWindow, ipcMain } from "electron";
-import { PlatformChannels, type BrowserTrafficEntry } from "@zcode/shared";
+import {
+  PlatformChannels,
+  type BrowserTrafficEntry,
+  type BrowserTrafficScope,
+} from "@zcode/shared";
 import type { BrowserTrafficRecorder } from "./browserTrafficRecorder.js";
 
 /**
@@ -164,13 +168,27 @@ export interface BrowserTrafficSnapshot {
   entries: BrowserTrafficSummaryEntry[];
 }
 
-/** AI trafficList 命令的读接口：倒序（最新在前）+ 服务器端过滤。 */
+/** scope 三元组匹配（remoteSessionId 缺省归一为空串），与 browser-use 面板路由语义一致。 */
+function trafficScopeMatches(
+  entryScope: BrowserTrafficScope | undefined,
+  filter: BrowserTrafficScope,
+): boolean {
+  if (!entryScope) return false;
+  return (
+    entryScope.workspaceKey === filter.workspaceKey &&
+    (entryScope.remoteSessionId ?? "") === (filter.remoteSessionId ?? "") &&
+    entryScope.sessionId === filter.sessionId
+  );
+}
+
+/** AI trafficList 命令的读接口：倒序（最新在前）+ 服务器端过滤；带 scope 时仅返回该会话条目。 */
 export function listBrowserTrafficSnapshot(options?: {
   limit?: number;
   since?: number;
   host?: string;
   httpMethod?: string;
   statusClass?: "2xx" | "3xx" | "4xx" | "5xx" | "error";
+  scope?: BrowserTrafficScope;
 }): BrowserTrafficSnapshot {
   const limit = Math.max(1, Math.min(options?.limit ?? 50, 200));
   const hostFilter = options?.host?.toLowerCase();
@@ -179,6 +197,7 @@ export function listBrowserTrafficSnapshot(options?: {
   for (let index = order.length - 1; index >= 0 && results.length < limit; index -= 1) {
     const entry = entries.get(order[index] as string);
     if (!entry) continue;
+    if (options?.scope !== undefined && !trafficScopeMatches(entry.scope, options.scope)) continue;
     if (options?.since !== undefined && entry.startAt < options.since) continue;
     if (hostFilter !== undefined && !entry.host.toLowerCase().includes(hostFilter)) continue;
     if (methodFilter !== undefined && entry.method.toUpperCase() !== methodFilter) continue;
@@ -216,6 +235,30 @@ export function listBrowserTrafficSnapshot(options?: {
   return { total: totalRecorded, entries: results };
 }
 
+/**
+ * AI trafficClear 的按 scope 清空：只删该会话自己的条目（其他会话与 human tab 不动），
+ * 并广播 removedIds 让面板同步移除；水位（totalRecorded）与已分配 seq 不回收。
+ */
+export function clearBrowserTrafficForScope(scope: BrowserTrafficScope): void {
+  const removedIds: string[] = [];
+  for (let index = order.length - 1; index >= 0; index -= 1) {
+    const id = order[index] as string;
+    const entry = entries.get(id);
+    if (entry && trafficScopeMatches(entry.scope, scope)) {
+      removedIds.push(id);
+      entries.delete(id);
+      order.splice(index, 1);
+      pending.delete(id);
+    }
+  }
+  if (removedIds.length === 0) return;
+  broadcast(PlatformChannels.BrowserViewTrafficUpdated, {
+    entries: [],
+    removedIds,
+    totalRecorded,
+  });
+}
+
 /** AI trafficGet 命令的读接口：全量条目 + 按需 body（复用 recorder 的 CDP 反查）。 */
 export async function getBrowserTrafficEntryDetail(id: string, includeBody: boolean): Promise<
   | {
@@ -229,6 +272,15 @@ export async function getBrowserTrafficEntryDetail(id: string, includeBody: bool
   if (!includeBody) return { entry };
   const body = await getBrowserTrafficBody(id);
   return { entry, body };
+}
+
+/** AI trafficGet 的 scope 校验：条目必须属于调用方会话（human/他组会话条目一律 not-found）。 */
+export function browserTrafficEntryMatchesScope(
+  id: string,
+  scope: BrowserTrafficScope,
+): boolean {
+  const entry = entries.get(id);
+  return entry !== undefined && trafficScopeMatches(entry.scope, scope);
 }
 
 /** 注册流量面板的 Renderer → Main IPC；幂等，供 desktop main 启动时调用。 */

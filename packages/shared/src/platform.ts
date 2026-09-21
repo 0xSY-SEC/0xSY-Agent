@@ -57,6 +57,16 @@ export interface BrowserViewOperationPayload {
   resetsResizeBaseline?: boolean;
 }
 
+/**
+ * 产生流量的受控 tab 的会话归属（与 browser-use tab 路由同源的 scope 三元组）。
+ * AI 的 traffic 命令按此隔离：只能看到自己会话的流量；human tab 属于别的 scope，对 AI 不可见。
+ */
+export interface BrowserTrafficScope {
+  workspaceKey: string;
+  remoteSessionId?: string;
+  sessionId: string;
+}
+
 /** AI 受控浏览器（IAB guest）单条 HTTP/WS 交换的归一化观测；requestId 以 tabId 为命名空间。 */
 export interface BrowserTrafficEntry {
   /** `${tabId}::${cdpRequestId}`，跨 tab 唯一且可用于 body 拉取。 */
@@ -64,6 +74,8 @@ export interface BrowserTrafficEntry {
   /** 全局递增序号（main store 分配，clear 后归零）；面板与 AI 引用同一条流量的稳定编号。 */
   seq: number;
   tabId: string;
+  /** 产生该流量的受控 tab 归属；缺省视为非 AI 会话流量（human tab 等），AI 查询不可见。 */
+  scope?: BrowserTrafficScope;
   url: string;
   host: string;
   path: string;
@@ -89,9 +101,11 @@ export interface BrowserTrafficEntry {
   finished: boolean;
 }
 
-/** Main → Renderer：流量批量增量（同批含同一 id 的多次合并，后者覆盖）。 */
+/** Main → Renderer：流量批量增量（同批含同一 id 的多次合并，后者覆盖；removedIds 表删除）。 */
 export interface BrowserViewTrafficUpdatedPayload {
   entries: BrowserTrafficEntry[];
+  /** 按 scope 清空（AI trafficClear）时被删除的条目 id；面板据此同步移除。 */
+  removedIds?: string[];
   /** 服务端环形缓冲当前水位，超限时旧条目会被静默逐出。 */
   totalRecorded: number;
 }

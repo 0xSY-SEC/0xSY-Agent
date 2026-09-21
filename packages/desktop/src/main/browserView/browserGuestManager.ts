@@ -35,7 +35,8 @@ import {
   unregisterBrowserTrafficTab,
   listBrowserTrafficSnapshot,
   getBrowserTrafficEntryDetail,
-  controlBrowserTraffic,
+  browserTrafficEntryMatchesScope,
+  clearBrowserTrafficForScope,
 } from "./browserTrafficStore.js";
 import type {
   BrowserScreenshotSurfaceCoordinator,
@@ -1076,19 +1077,35 @@ export class BrowserGuestManager {
     }
 
     // AI 流量观测（browser.traffic）：main 层拦截，不依赖任何 tab；id 与流量面板一致。
+    // 按 workspace/session scope 隔离：会话 A 只能看/清自己受控 tab 的流量，
+    // human tab 与其他会话的条目一律不可见（get 返回 not-found）。
     if (command.method === "trafficList") {
-      const snapshot = listBrowserTrafficSnapshot(command);
+      const snapshot = listBrowserTrafficSnapshot({
+        ...command,
+        scope: {
+          workspaceKey: context.workspaceKey,
+          ...(context.remoteSessionId ? { remoteSessionId: context.remoteSessionId } : {}),
+          sessionId: context.sessionId,
+        },
+      });
       return this.withMeta({ ok: true, value: snapshot, elapsedMs: Date.now() - startedAt }, context);
     }
     if (command.method === "trafficGet") {
-      const detail = await getBrowserTrafficEntryDetail(command.id, command.includeBody === true);
+      const commandScope = {
+        workspaceKey: context.workspaceKey,
+        ...(context.remoteSessionId ? { remoteSessionId: context.remoteSessionId } : {}),
+        sessionId: context.sessionId,
+      };
+      const detail = browserTrafficEntryMatchesScope(command.id, commandScope)
+        ? await getBrowserTrafficEntryDetail(command.id, command.includeBody === true)
+        : null;
       if (!detail) {
         return this.withMeta(
           {
             ok: false,
             error: {
               code: "ref_not_found",
-              message: `traffic entry not found: ${command.id}`,
+              message: `traffic entry not found in this session scope: ${command.id}`,
             },
             elapsedMs: Date.now() - startedAt,
           },
@@ -1098,7 +1115,11 @@ export class BrowserGuestManager {
       return this.withMeta({ ok: true, value: detail, elapsedMs: Date.now() - startedAt }, context);
     }
     if (command.method === "trafficClear") {
-      controlBrowserTraffic("clear");
+      clearBrowserTrafficForScope({
+        workspaceKey: context.workspaceKey,
+        ...(context.remoteSessionId ? { remoteSessionId: context.remoteSessionId } : {}),
+        sessionId: context.sessionId,
+      });
       return this.withMeta({ ok: true, elapsedMs: Date.now() - startedAt }, context);
     }
 
@@ -3213,6 +3234,15 @@ export class BrowserGuestManager {
       const recorder = attachBrowserTrafficRecorder({
         tabId: tab.tabId,
         debugger: guest.debugger,
+        // 条目继承 tab 的会话归属：AI 的 traffic 查询按 workspace/session 隔离，
+        // 会话 A 看不到会话 B 与 human tab 的流量（与 browser-use 面板路由同语义）。
+        scope: {
+          workspaceKey: tab.owner.workspaceKey,
+          ...(tab.owner.remoteSessionId
+            ? { remoteSessionId: tab.owner.remoteSessionId }
+            : {}),
+          sessionId: tab.owner.sessionId,
+        },
         emit: recordBrowserTrafficEntry,
         log: this.log,
       });

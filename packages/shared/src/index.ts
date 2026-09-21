@@ -139,6 +139,7 @@ export {
 } from "./platform.js";
 export type {
   BrowserTrafficEntry,
+  BrowserTrafficScope,
   BrowserViewTrafficBodyPayload,
   BrowserViewTrafficControlAction,
   BrowserViewTrafficUpdatedPayload,

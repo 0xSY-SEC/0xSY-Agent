@@ -7,19 +7,21 @@ export const ZCODE_PREVIEW_IDENTITY_ENV = "ZCODE_PREVIEW_IDENTITY";
 
 const PRODUCTION_IDENTITY = Object.freeze({
   flavor: "production",
-  appId: "dev.zcode.app",
-  productName: "ZCode",
-  linuxExecutableName: "zcode",
-  linuxPackageName: "zcode",
+  // 二开品牌（EMonkey Agent）：appId 换新身份与官方版完全隔离、可并排安装；
+  // 协议 scheme / 环境变量 / 数据目录仍保留 zcode（兼容层，见 品牌替换盘点.md）。
+  appId: "dev.emonkey.agent",
+  productName: "EMonkey Agent",
+  linuxExecutableName: "emonkey-agent",
+  linuxPackageName: "emonkey-agent",
   cuaHelperInstallVariant: null,
 });
 
 const PREVIEW_IDENTITY = Object.freeze({
   flavor: "preview",
-  appId: "dev.zcode.app.preview",
-  productName: "ZCode Preview",
-  linuxExecutableName: "zcode-preview",
-  linuxPackageName: "zcode-preview",
+  appId: "dev.emonkey.agent.preview",
+  productName: "EMonkey Agent Preview",
+  linuxExecutableName: "emonkey-agent-preview",
+  linuxPackageName: "emonkey-agent-preview",
   cuaHelperInstallVariant: "preview",
 });
 

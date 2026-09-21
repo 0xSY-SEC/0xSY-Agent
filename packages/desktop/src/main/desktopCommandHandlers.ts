@@ -14,7 +14,6 @@ import {
   ZCODE_ENV,
   ZCODE_PRODUCT_FLAVOR,
   buildZCodeEndpointUrls,
-  getCommunityUrlFromConfigs,
   getFeedbackUrlFromConfig,
   resolveHelpAppConfig,
   normalizeZCodeEndpointOrigin,
@@ -218,31 +217,6 @@ export async function resolveFeedbackUrl(options: {
   });
 }
 
-export async function resolveCommunityUrl(options: {
-  locale: Locale;
-  fetchRemoteConfig?: () => Promise<unknown>;
-  readLocalConfig?: () => unknown;
-  logger: {
-    warn: (...args: unknown[]) => void;
-  };
-}): Promise<string | undefined> {
-  let remoteConfig: unknown;
-  try {
-    remoteConfig = await fetchRemoteAppConfig(options.fetchRemoteConfig);
-  } catch (error) {
-    options.logger.warn("[community] failed to fetch remote config:", error);
-  }
-
-  let localConfig: unknown;
-  try {
-    localConfig = await readLocalAppConfig(options.readLocalConfig);
-  } catch (error) {
-    options.logger.warn("[community] failed to read local config:", error);
-  }
-
-  return getCommunityUrlFromConfigs(remoteConfig, localConfig, options.locale);
-}
-
 async function openFeedback(
   logger: { warn: (...args: unknown[]) => void; error: (...args: unknown[]) => void },
   targetWindow?: BrowserWindow | null,
@@ -266,22 +240,6 @@ async function openFeedback(
     return;
   }
   if (config.feedback_url) await shell.openExternal(config.feedback_url);
-}
-
-async function openCommunity(
-  locale: Locale,
-  logger: {
-    warn: (...args: unknown[]) => void;
-    error: (...args: unknown[]) => void;
-  },
-  fetchRemoteConfig?: () => Promise<unknown>,
-) {
-  const communityUrl = await resolveCommunityUrl({ locale, logger, fetchRemoteConfig });
-  if (!communityUrl) {
-    logger.warn("[community] community_urls is missing from both remote and local config");
-    return;
-  }
-  await shell.openExternal(communityUrl);
 }
 
 async function promptCustomZCodeEndpoint(
@@ -308,7 +266,7 @@ function buildZCodeEndpointPromptHtml(currentValue: string): string {
 <html>
   <head>
     <meta charset="utf-8" />
-    <title>EMonkey Agent Endpoint</title>
+    <title>0xSY Agent Endpoint</title>
     <style>
       :root { color-scheme: light dark; }
       body { margin: 0; padding: 20px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
@@ -321,7 +279,7 @@ function buildZCodeEndpointPromptHtml(currentValue: string): string {
   </head>
   <body>
     <form id="form">
-      <label for="endpoint">EMonkey Agent endpoint origin</label>
+      <label for="endpoint">0xSY Agent endpoint origin</label>
       <input id="endpoint" value="${value}" placeholder="https://endpoint.example.com" spellcheck="false" />
       <div class="hint">Use an http or https origin, for example https://endpoint.example.com.</div>
       <div class="actions">
@@ -601,13 +559,6 @@ export async function executeDesktopCommand(options: {
       return;
     case DesktopCommandIds.OpenFeedback:
       await openFeedback(options.logger, targetWindow, options.fetchHelpConfig);
-      return;
-    case DesktopCommandIds.OpenCommunity:
-      await openCommunity(
-        options.currentApplicationLocale,
-        options.logger,
-        options.fetchHelpConfig,
-      );
       return;
     case DesktopCommandIds.ExportLogs:
       await exportLogs();

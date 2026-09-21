@@ -144,16 +144,16 @@ export function resolveExternalWorkspaceOpenDialogCopy(
   if (locale === "zh-CN") {
     return {
       buttons: ["打开文件夹", "取消"],
-      title: "打开外部 EMonkey Agent 链接？",
-      message: "是否在 EMonkey Agent 中打开此文件夹？",
+      title: "打开外部 0xSY Agent 链接？",
+      message: "是否在 0xSY Agent 中打开此文件夹？",
       detail: (path) => `${path}\n\n只打开你信任来源的文件夹。项目设置可能影响 agent runtime。`,
     };
   }
 
   return {
     buttons: ["Open folder", "Cancel"],
-    title: "Open external EMonkey Agent link?",
-    message: "Open this folder in EMonkey Agent?",
+    title: "Open external 0xSY Agent link?",
+    message: "Open this folder in 0xSY Agent?",
     detail: (path) =>
       `${path}\n\nOnly open folders from sources you trust. Project settings may affect the agent runtime.`,
   };

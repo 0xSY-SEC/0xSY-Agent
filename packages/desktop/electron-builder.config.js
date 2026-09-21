@@ -458,8 +458,8 @@ export default {
     zcodeProductFlavor: desktopProductIdentity.flavor,
     homepage: "https://github.com/0xSY-SEC/0xSY-Agent",
     author: {
-      name: "EMonkey Agent",
-      email: "dev@emonkey.agent",
+      name: "0xSY Agent",
+      email: "dev@0xsy.agent",
     },
   },
   // macOS 签名阶段会对 Electron Framework 下每个语言包逐个 codesign。

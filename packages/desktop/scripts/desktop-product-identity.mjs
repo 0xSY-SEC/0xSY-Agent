@@ -7,21 +7,21 @@ export const ZCODE_PREVIEW_IDENTITY_ENV = "ZCODE_PREVIEW_IDENTITY";
 
 const PRODUCTION_IDENTITY = Object.freeze({
   flavor: "production",
-  // 二开品牌（EMonkey Agent）：appId 换新身份与官方版完全隔离、可并排安装；
+  // 二开品牌（0xSY Agent）：appId 换新身份与官方版完全隔离、可并排安装；
   // 协议 scheme / 环境变量 / 数据目录仍保留 zcode（兼容层，见 品牌替换盘点.md）。
-  appId: "dev.emonkey.agent",
-  productName: "EMonkey Agent",
-  linuxExecutableName: "emonkey-agent",
-  linuxPackageName: "emonkey-agent",
+  appId: "dev.0xsy.agent",
+  productName: "0xSY Agent",
+  linuxExecutableName: "0xsy-agent",
+  linuxPackageName: "0xsy-agent",
   cuaHelperInstallVariant: null,
 });
 
 const PREVIEW_IDENTITY = Object.freeze({
   flavor: "preview",
-  appId: "dev.emonkey.agent.preview",
-  productName: "EMonkey Agent Preview",
-  linuxExecutableName: "emonkey-agent-preview",
-  linuxPackageName: "emonkey-agent-preview",
+  appId: "dev.0xsy.agent.preview",
+  productName: "0xSY Agent Preview",
+  linuxExecutableName: "0xsy-agent-preview",
+  linuxPackageName: "0xsy-agent-preview",
   cuaHelperInstallVariant: "preview",
 });
 

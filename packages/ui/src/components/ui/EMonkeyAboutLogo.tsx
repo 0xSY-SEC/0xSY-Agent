@@ -9,7 +9,7 @@ export function EMonkeyAboutLogo({ className }: { className?: string }) {
   return (
     <img
       src={brandLogoUrl}
-      alt="EMonkey Agent"
+      alt="0xSY Agent"
       className={cn("h-auto w-auto object-contain", className)}
       draggable={false}
     />

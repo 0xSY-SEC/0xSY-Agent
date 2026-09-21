@@ -21,7 +21,7 @@ export function WindowsTopLeftLogo({
     >
       <img
         src={brandLogoUrl}
-        alt="EMonkey Agent"
+        alt="0xSY Agent"
         className={cn("pointer-events-none h-5 w-auto select-none", imageClassName)}
         draggable={false}
       />

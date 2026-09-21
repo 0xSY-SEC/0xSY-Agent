@@ -280,6 +280,9 @@ body {
   --color-git-untracked: var(--color-teal-600);
   --color-git-ignored: var(--color-foreground-subtlest);
   --color-git-descendant: var(--color-amber-600);
+  /* 模态遮罩：标准=黑 60%；磨砂模式在 .effects-acrylic 块里覆盖为更透的 45%。
+   * 放 @theme 以生成 bg-overlay utility，取代 dialog/alert-dialog 里裸写的 bg-black/60。 */
+  --color-overlay: color-mix(in oklab, #000000 60%, transparent);
   --color-toast: var(--color-white);
   --color-tooltip: var(--color-neutral-100);
   --color-tooltip-foreground: var(--color-neutral-950);
@@ -472,6 +475,7 @@ body {
   --color-menu: color-mix(in oklab, var(--color-neutral-950) min(100%, calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%)), transparent);
   --color-toast: color-mix(in oklab, var(--color-neutral-900) min(100%, calc((var(--acrylic-opacity, 0.55) + 0.18) * 100%)), transparent);
   --color-tooltip: color-mix(in oklab, var(--color-neutral-900) min(100%, calc((var(--acrylic-opacity, 0.55) + 0.3) * 100%)), transparent);
+  --color-overlay: color-mix(in oklab, #000000 45%, transparent);
 }
 
 /* 窗口级半透明：两种来源共享本变量块——
@@ -640,6 +644,7 @@ body {
   --color-menu: color-mix(in oklab, #ffffff min(100%, calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%)), transparent);
   --color-toast: color-mix(in oklab, #ffffff min(100%, calc((var(--acrylic-opacity, 0.55) + 0.18) * 100%)), transparent);
   --color-tooltip: color-mix(in oklab, #f0f0f0 min(100%, calc((var(--acrylic-opacity, 0.55) + 0.3) * 100%)), transparent);
+  --color-overlay: color-mix(in oklab, #000000 45%, transparent);
 }
 
 .theme-zai-light.effects-acrylic.effects-acrylic-window,
@@ -804,6 +809,7 @@ body {
   --color-menu: color-mix(in oklab, #2b2b2b min(100%, calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%)), transparent);
   --color-toast: color-mix(in oklab, #2b2b2b min(100%, calc((var(--acrylic-opacity, 0.55) + 0.18) * 100%)), transparent);
   --color-tooltip: color-mix(in oklab, #2b2b2b min(100%, calc((var(--acrylic-opacity, 0.55) + 0.3) * 100%)), transparent);
+  --color-overlay: color-mix(in oklab, #000000 45%, transparent);
 }
 
 .theme-zai-dark.effects-acrylic.effects-acrylic-window,
@@ -822,6 +828,7 @@ body {
   --color-menu: color-mix(in oklab, var(--color-white) min(100%, calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%)), transparent);
   --color-toast: color-mix(in oklab, var(--color-white) min(100%, calc((var(--acrylic-opacity, 0.55) + 0.18) * 100%)), transparent);
   --color-tooltip: color-mix(in oklab, var(--color-neutral-100) min(100%, calc((var(--acrylic-opacity, 0.55) + 0.3) * 100%)), transparent);
+  --color-overlay: color-mix(in oklab, #000000 45%, transparent);
 }
 
 .effects-acrylic.effects-acrylic-window,

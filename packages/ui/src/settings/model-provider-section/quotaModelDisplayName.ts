@@ -15,21 +15,8 @@ export function formatQuotaModelDisplayName(value: string): string {
       .join("-");
   }
 
-  const normalized = compact.replace(/[_-]+/g, " ");
-  if (!normalized) {
-    return "";
-  }
-
-  return normalized
-    .split(" ")
-    .map((part) => {
-      if (/^(GLM|API|MCP|AI)$/i.test(part)) {
-        return part.toUpperCase();
-      }
-      if (/^\d+(\.\d+)?$/.test(part)) {
-        return part;
-      }
-      return part.charAt(0).toUpperCase() + part.slice(1).toLowerCase();
-    })
-    .join(" ");
+  // 非 GLM 模型（自定义中转/第三方渠道）直接显示原始 id：
+  // 此前把连字符改写为空格并逐词大写（deepseek-v4.1-flash-wb → "Deepseek V4.1 Flash Wb"），
+  // 用户会误以为模型名被前端截断或篡改；额度核对需要与配置完全一致的标识符。
+  return compact;
 }

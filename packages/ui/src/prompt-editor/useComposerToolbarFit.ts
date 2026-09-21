@@ -46,7 +46,9 @@ function fitComposerToolbar(root: HTMLElement) {
     );
     const modelWidth = Math.max(28, model.getBoundingClientRect().width - overflow);
     // 收起左侧文案后，剩余空间必须让给同一行的模型与发送按钮，不能靠换行掩盖溢出。
-    if (modelWidth < 80) root.dataset.composerModelIcon = "true";
+    // 阈值 132px：约 12 字符模型名（如 deepseek-v4.1-flash-wb 局部）加图标与内边距；
+    // 低于它宁可收成纯图标（悬停 title 仍有全名），也不要展示被腰斩的模型名。
+    if (modelWidth < 132) root.dataset.composerModelIcon = "true";
     else root.style.setProperty("--composer-model-max-width", `${modelWidth}px`);
   }
 }

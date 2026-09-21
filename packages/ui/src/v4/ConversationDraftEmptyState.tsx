@@ -5,7 +5,7 @@
  * 手机远控复用同一组件，但继续保留 20px 紧凑标题；桌面草稿首页才按标题自身宽度适配。
  */
 import { type CSSProperties, useEffect, useLayoutEffect, useRef, useState } from "react";
-import brandLogoUrl from "@/assets/brand-logo.png";
+import { EMonkeyAboutLogo } from "@/components/ui/EMonkeyAboutLogo.js";
 import { cn } from "@/components/lib/utils.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useIsOfficeMode } from "@/hooks/useInterfaceMode.js";
@@ -210,8 +210,6 @@ export function ConversationDraftEmptyState({ className }: { className?: string 
 }
 
 function ZCodeEmptyStateLogo({ className }: { className?: string }) {
-  // 品牌替换：统一使用用户提供的宽幅 logo（白底），不再区分明暗双资源。
-  return (
-    <img aria-hidden="true" className={cn(className, "object-contain")} src={brandLogoUrl} alt="" />
-  );
+  // 品牌替换：透明底 SVG 文字标，深色主题自动切浅字变体（见 EMonkeyAboutLogo）。
+  return <EMonkeyAboutLogo className={className} />;
 }

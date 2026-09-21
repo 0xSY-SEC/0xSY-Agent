@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- EMonkey Agent 应用图标主文件：圆角深底 + 几何猴脸。所有尺寸 PNG/ICO/ICNS 由 scripts/brand 从此文件光栅化。 -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1D2024"/>
+      <stop offset="1" stop-color="#2E3238"/>
+    </linearGradient>
+  </defs>
+  <rect x="32" y="32" width="960" height="960" rx="200" fill="url(#bg)"/>
+  <!-- 耳朵 -->
+  <circle cx="268" cy="502" r="118" fill="#E8A33D"/>
+  <circle cx="756" cy="502" r="118" fill="#E8A33D"/>
+  <circle cx="268" cy="502" r="60" fill="#B87A2B"/>
+  <circle cx="756" cy="502" r="60" fill="#B87A2B"/>
+  <!-- 头 -->
+  <circle cx="512" cy="512" r="264" fill="#E8A33D"/>
+  <!-- 发旋 -->
+  <path d="M438 276 Q512 220 586 276 Q550 262 512 282 Q474 262 438 276Z" fill="#B87A2B"/>
+  <!-- 脸部浅色区：双眼区 + 口鼻区 -->
+  <circle cx="438" cy="474" r="104" fill="#F8E9CF"/>
+  <circle cx="586" cy="474" r="104" fill="#F8E9CF"/>
+  <ellipse cx="512" cy="598" rx="168" ry="126" fill="#F8E9CF"/>
+  <!-- 眼睛 -->
+  <circle cx="438" cy="472" r="26" fill="#231A12"/>
+  <circle cx="586" cy="472" r="26" fill="#231A12"/>
+  <circle cx="447" cy="463" r="8" fill="#FFFFFF" opacity="0.9"/>
+  <circle cx="595" cy="463" r="8" fill="#FFFFFF" opacity="0.9"/>
+  <!-- 鼻孔 -->
+  <ellipse cx="480" cy="568" rx="11" ry="16" fill="#231A12"/>
+  <ellipse cx="544" cy="568" rx="11" ry="16" fill="#231A12"/>
+  <!-- 微笑 -->
+  <path d="M428 622 Q512 680 596 622" stroke="#231A12" stroke-width="20" stroke-linecap="round" fill="none"/>
+</svg>

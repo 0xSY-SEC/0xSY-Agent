@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- EMonkey Agent 无底色彩色 mark（左上角 logo / 空态等小尺寸场景） -->
+  <circle cx="268" cy="502" r="118" fill="#E8A33D"/>
+  <circle cx="756" cy="502" r="118" fill="#E8A33D"/>
+  <circle cx="268" cy="502" r="60" fill="#B87A2B"/>
+  <circle cx="756" cy="502" r="60" fill="#B87A2B"/>
+  <circle cx="512" cy="512" r="264" fill="#E8A33D"/>
+  <path d="M438 276 Q512 220 586 276 Q550 262 512 282 Q474 262 438 276Z" fill="#B87A2B"/>
+  <circle cx="438" cy="474" r="104" fill="#F8E9CF"/>
+  <circle cx="586" cy="474" r="104" fill="#F8E9CF"/>
+  <ellipse cx="512" cy="598" rx="168" ry="126" fill="#F8E9CF"/>
+  <circle cx="438" cy="472" r="26" fill="#231A12"/>
+  <circle cx="586" cy="472" r="26" fill="#231A12"/>
+  <circle cx="447" cy="463" r="8" fill="#FFFFFF" opacity="0.9"/>
+  <circle cx="595" cy="463" r="8" fill="#FFFFFF" opacity="0.9"/>
+  <ellipse cx="480" cy="568" rx="11" ry="16" fill="#231A12"/>
+  <ellipse cx="544" cy="568" rx="11" ry="16" fill="#231A12"/>
+  <path d="M428 622 Q512 680 596 622" stroke="#231A12" stroke-width="20" stroke-linecap="round" fill="none"/>
+</svg>

@@ -341,6 +341,10 @@ class ManagedCdpBrowserControlPort implements BrowserControlPort {
       case "turnEnded":
       case "closeSession":
       case "cancelRequest":
+      // 流量观测只存在于桌面 IAB（main 侧 browserTrafficStore）；无头 CDP 无此数据面。
+      case "trafficList":
+      case "trafficGet":
+      case "trafficClear":
         return {
           ok: false,
           error: {

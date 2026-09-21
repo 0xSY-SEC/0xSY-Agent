@@ -5,7 +5,8 @@ export type OpenTabLauncherItemId =
   | "review"
   | "terminal"
   | "browser"
-  | "developer-tools";
+  | "developer-tools"
+  | "browser-traffic";
 
 export function resolveOpenTabLauncherItemIds({
   developerToolsEnabled,
@@ -37,6 +38,9 @@ export function resolveOpenTabLauncherItemIds({
   if (developerToolsEnabled) {
     itemIds.push("developer-tools");
   }
+
+  // 流量面板是全局观测面，不依赖 developerTools / browser 能力开关。
+  itemIds.push("browser-traffic");
 
   return itemIds;
 }

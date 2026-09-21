@@ -28,6 +28,15 @@ import { executeBrowserCommandOnView, type ControlledView } from "./browserComma
 import { executeIabPlaywrightLocator } from "./browserPlaywrightLocatorExecutor.js";
 import { recordBrowserVideo, type BrowserWebmRecorderFactory } from "./browserVideoRecorder.js";
 import { normalizePlaywrightTimeout } from "./browserPlaywrightTimeout.js";
+import { attachBrowserTrafficRecorder } from "./browserTrafficRecorder.js";
+import {
+  recordBrowserTrafficEntry,
+  registerBrowserTrafficTab,
+  unregisterBrowserTrafficTab,
+  listBrowserTrafficSnapshot,
+  getBrowserTrafficEntryDetail,
+  controlBrowserTraffic,
+} from "./browserTrafficStore.js";
 import type {
   BrowserScreenshotSurfaceCoordinator,
   BrowserScreenshotSurfaceLease,
@@ -183,6 +192,11 @@ interface ManagedTab {
    * CDP 通路要靠 debugger.detach() 才真正断开。
    */
   cdpMessageCleanup?: () => void;
+  /**
+   * 注销流量观测 recorder（CDP Network 事件的 "message" 监听 + tab 注册表项）。
+   * guest 换代/关闭时必须随 cdpMessageCleanup 一起收口，否则监听随代际累积。
+   */
+  trafficCleanup?: () => void;
   /**
    * 注销 render-process-gone 监听。该监听负责在 guest renderer 被杀、WebContents 尚存的
    * 窗口里主动断开 CDP —— 这是唯一能避免 api::Debugger 走隐式析构的时机。
@@ -742,6 +756,7 @@ export class BrowserGuestManager {
     // 而这是唯一能关闭 UAF 窗口的监听，不该被别的接线牵连。
     if (!isSameGuest) this.setupCdpCrashGuard(tab, guest);
     if (!isSameGuest) this.setupDialogTracking(tab, guest);
+    if (!isSameGuest) this.setupTrafficTracking(tab, guest);
     if (!isSameGuest) this.setupDownloadTracking(tab, guest);
     if (!isSameGuest) this.setupActivityTracking(tab, guest);
     if (!isSameGuest) this.applyViewportOverride(tab);
@@ -1058,6 +1073,33 @@ export class BrowserGuestManager {
       const selected = active ? this.tabs.get(active) : this.ownedTabs(context).at(-1);
       this.onVisibilityChanged?.(command.visible, context, selected?.tabId);
       return this.withMeta({ ok: true, elapsedMs: Date.now() - startedAt }, context, selected);
+    }
+
+    // AI 流量观测（browser.traffic）：main 层拦截，不依赖任何 tab；id 与流量面板一致。
+    if (command.method === "trafficList") {
+      const snapshot = listBrowserTrafficSnapshot(command);
+      return this.withMeta({ ok: true, value: snapshot, elapsedMs: Date.now() - startedAt }, context);
+    }
+    if (command.method === "trafficGet") {
+      const detail = await getBrowserTrafficEntryDetail(command.id, command.includeBody === true);
+      if (!detail) {
+        return this.withMeta(
+          {
+            ok: false,
+            error: {
+              code: "ref_not_found",
+              message: `traffic entry not found: ${command.id}`,
+            },
+            elapsedMs: Date.now() - startedAt,
+          },
+          context,
+        );
+      }
+      return this.withMeta({ ok: true, value: detail, elapsedMs: Date.now() - startedAt }, context);
+    }
+    if (command.method === "trafficClear") {
+      controlBrowserTraffic("clear");
+      return this.withMeta({ ok: true, elapsedMs: Date.now() - startedAt }, context);
     }
 
     if (command.method === "browserViewportSet") {
@@ -3164,6 +3206,27 @@ export class BrowserGuestManager {
     };
   }
 
+  /** AI 受控 tab 的流量观测：同一 CDP 会话上叠一层 Network domain 订阅，失败不阻断 attach。 */
+  private setupTrafficTracking(tab: ManagedTab, guest: GuestWebContents): void {
+    tab.trafficCleanup?.();
+    try {
+      const recorder = attachBrowserTrafficRecorder({
+        tabId: tab.tabId,
+        debugger: guest.debugger,
+        emit: recordBrowserTrafficEntry,
+        log: this.log,
+      });
+      registerBrowserTrafficTab(tab.tabId, recorder);
+      tab.trafficCleanup = () => unregisterBrowserTrafficTab(tab.tabId);
+    } catch (error) {
+      this.log?.(
+        `[browser-traffic] attach failed tabId=${tab.tabId} error=${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
   private setupDialogTracking(tab: ManagedTab, guest: GuestWebContents): void {
     const tabId = tab.tabId;
     void this.sendGuestCdpCommand(tab, guest, "Page.enable").catch((error: unknown) => {
@@ -4273,6 +4336,13 @@ export class BrowserGuestManager {
     // JS 层监听清理：guest 换代/销毁后旧 "message" 监听不该继续挂着。这一步与 native 侧的
     // CDP 断开无关（DevToolsSession 派发不查 JS 监听），纯粹是防止监听随 guest 代际累积。
     const cdpWasAttached = tab.cdpAttached;
+    try {
+      tab.trafficCleanup?.();
+    } catch {
+      // recorder dispose 只移除 "message" 监听与注册表项，失败不影响下面的 CDP 收口。
+    } finally {
+      tab.trafficCleanup = undefined;
+    }
     try {
       tab.cdpMessageCleanup?.();
     } catch (error) {

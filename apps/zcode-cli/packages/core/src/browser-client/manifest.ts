@@ -84,6 +84,33 @@ const FALLBACK_MANIFEST: BrowserApiManifest = {
         },
         { name: "tabs", kind: "property", signature: "tabs: Tabs" },
         { name: "user", kind: "property", signature: "user: BrowserUser" },
+        { name: "traffic", kind: "property", signature: "traffic: BrowserTrafficAPI" },
+      ],
+    },
+    BrowserTrafficAPI: {
+      members: [
+        {
+          name: "list",
+          kind: "method",
+          signature:
+            "list(options?): Promise<{ total: number; entries: BrowserTrafficSummaryEntry[] }>",
+          command: "trafficList",
+          unsupportedByDefaultIn: ["extension", "cdp"],
+        },
+        {
+          name: "get",
+          kind: "method",
+          signature: "get(id, options?): Promise<{ entry; body? }>",
+          command: "trafficGet",
+          unsupportedByDefaultIn: ["extension", "cdp"],
+        },
+        {
+          name: "clear",
+          kind: "method",
+          signature: "clear(): Promise<void>",
+          command: "trafficClear",
+          unsupportedByDefaultIn: ["extension", "cdp"],
+        },
       ],
     },
     BrowserUser: {

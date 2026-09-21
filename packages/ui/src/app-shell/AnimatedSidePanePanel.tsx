@@ -21,6 +21,7 @@ import { useIsOfficeMode } from "@/hooks/useInterfaceMode.js";
 import { WorkspaceSidePaneToggleButton } from "@/WorkspaceSidePaneToggleButton.js";
 import { DesktopWindowControls } from "@/DesktopWindowControls.js";
 import { BrowserUseSidePaneContent } from "@/browser-use/BrowserUseSidePaneContent.js";
+import { BrowserTrafficPanel } from "@/browser-use/BrowserTrafficPanel.js";
 import { findScreenshotSurfaceTabForRender } from "@/browser-use/useBrowserScreenshotSurfaceRequest.js";
 import { HumanBrowserView } from "@/browser-use/HumanBrowserView.js";
 import { ScopedErrorBoundary } from "@/ErrorBoundary.js";
@@ -94,6 +95,7 @@ import {
   FileDiffIcon,
   GlobeIcon,
   MessageSquareTextIcon,
+  NetworkIcon,
   PlusIcon,
   SquareTerminalIcon,
   type LucideIcon,
@@ -313,6 +315,7 @@ export function AnimatedSidePanePanel({
   onOpenBrowserTab,
   onOpenWhiteboard: _onOpenWhiteboard,
   onOpenDeveloperTools,
+  onOpenBrowserTraffic,
   onOpenTerminalTab,
   onOpenReviewTab,
   onOpenSelectionSideConversation,
@@ -378,6 +381,7 @@ export function AnimatedSidePanePanel({
   onOpenBrowserTab: () => void;
   onOpenWhiteboard: () => void;
   onOpenDeveloperTools: () => void;
+  onOpenBrowserTraffic: () => void;
   onOpenTerminalTab: () => void;
   onOpenReviewTab: () => void;
   onOpenSelectionSideConversation: () => void;
@@ -757,6 +761,15 @@ export function AnimatedSidePanePanel({
             <span>{intl.formatMessage({ id: "developerTools.title" })}</span>
           </DropdownMenuItem>
         ) : null}
+        <DropdownMenuItem
+          data-side-pane-add-item="browser-traffic"
+          onSelect={() => {
+            onOpenBrowserTraffic();
+          }}
+        >
+          <NetworkIcon className="size-4" />
+          <span>{intl.formatMessage({ id: "browserTraffic.title" })}</span>
+        </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -790,6 +803,12 @@ export function AnimatedSidePanePanel({
       label: intl.formatMessage({ id: "developerTools.title" }),
       icon: BugIcon,
       onOpen: onOpenDeveloperTools,
+    },
+    "browser-traffic": {
+      id: "browser-traffic",
+      label: intl.formatMessage({ id: "browserTraffic.title" }),
+      icon: NetworkIcon,
+      onOpen: onOpenBrowserTraffic,
     },
   };
   const openTabLauncherItems: OpenTabLauncherItem[] = resolveOpenTabLauncherItemIds({
@@ -885,6 +904,7 @@ export function AnimatedSidePanePanel({
         developerToolsTitle: intl.formatMessage({
           id: "developerTools.title",
         }),
+        browserTrafficTitle: intl.formatMessage({ id: "browserTraffic.title" }),
         terminalTitle: intl.formatMessage({ id: "terminal.title" }),
         subagentTypeLabel: intl.formatMessage({ id: "sidePane.subagent" }),
         subagentDirectoryTitle: intl.formatMessage({
@@ -1253,6 +1273,8 @@ export function AnimatedSidePanePanel({
                               enabled={isVisible && tab.id === visibleActiveTabId}
                             />
                           </ServiceProvider>
+                        ) : tab.type === "browser-traffic" ? (
+                          <BrowserTrafficPanel />
                         ) : tab.type === "terminal" ? (
                           <SidePaneTerminalPane
                             services={services}

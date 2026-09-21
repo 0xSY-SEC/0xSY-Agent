@@ -119,6 +119,9 @@ export const browserCommandMethodSchema = z.enum([
   "cancelRequest",
   "close",
   "list",
+  "trafficList",
+  "trafficGet",
+  "trafficClear",
 ]);
 export type BrowserCommandMethod = z.infer<typeof browserCommandMethodSchema>;
 

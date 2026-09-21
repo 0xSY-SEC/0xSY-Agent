@@ -584,5 +584,25 @@ export const browserCommandSchema = z.discriminatedUnion("method", [
   z.object({ method: z.literal("close"), tabId: z.string().optional() }).strict(),
   // list：枚举当前会话窗口下所有受控 tab 摘要。manager 层拦截处理，返回 result.tabs。
   z.object({ method: z.literal("list") }).strict(),
+  // traffic：AI 受控浏览器的流量观测（IAB main 侧 browserTrafficStore 的全局读/清）。
+  // manager 层拦截，不依赖 tab；id 与流量面板一致（tabId::requestId）。
+  z
+    .object({
+      method: z.literal("trafficList"),
+      limit: z.number().int().positive().max(200).optional(),
+      since: z.number().optional(),
+      host: z.string().min(1).optional(),
+      httpMethod: z.string().min(1).optional(),
+      statusClass: z.enum(["2xx", "3xx", "4xx", "5xx", "error"]).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal("trafficGet"),
+      id: z.string().min(1),
+      includeBody: z.boolean().optional(),
+    })
+    .strict(),
+  z.object({ method: z.literal("trafficClear") }).strict(),
 ]);
 export type BrowserCommand = z.infer<typeof browserCommandSchema>;

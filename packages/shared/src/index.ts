@@ -138,6 +138,12 @@ export {
   createOpenInEditorRemoteTarget,
 } from "./platform.js";
 export type {
+  BrowserTrafficEntry,
+  BrowserViewTrafficBodyPayload,
+  BrowserViewTrafficControlAction,
+  BrowserViewTrafficUpdatedPayload,
+} from "./platform.js";
+export type {
   ArmsCustomEventPayload,
   ConfigureFinalArmsCustomEventE2ERequest,
   FinalArmsCustomEventE2EEntry,

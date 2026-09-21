@@ -12,6 +12,7 @@ import {
   type BrowserViewScreenshotSurfaceReadyPayload,
 } from "@zcode/shared";
 import { registerBrowserDataIpcHandlers } from "./desktopBrowserDataIpc.js";
+import { registerBrowserTrafficIpc } from "./browserView/browserTrafficStore.js";
 
 export type AttachBrowserGuest = (
   key: string,
@@ -266,6 +267,7 @@ export function registerDesktopBrowserIpcHandlers(
     reportBrowserScreenshotSurfaceReady,
     residencyHandlers,
   );
+  registerBrowserTrafficIpc();
   registerBrowserDataIpcHandlers(logger);
 }
 

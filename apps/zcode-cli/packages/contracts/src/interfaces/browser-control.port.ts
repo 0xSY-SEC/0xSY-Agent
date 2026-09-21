@@ -125,7 +125,10 @@ export type BrowserCommandMethod =
   | "closeSession"
   | "cancelRequest"
   | "close"
-  | "list";
+  | "list"
+  | "trafficList"
+  | "trafficGet"
+  | "trafficClear";
 
 export type BrowserMouseButton = "left" | "right" | "middle";
 export type BrowserKeyModifier = "Alt" | "Control" | "ControlOrMeta" | "Meta" | "Shift";
@@ -374,7 +377,20 @@ export type BrowserCommand =
   // close：关闭指定受控 tab；manager 层处理。
   | { method: "close"; tabId?: string }
   // list：枚举当前会话窗口下所有受控 tab 摘要，manager 层拦截处理，返回 tabs。
-  | { method: "list" };
+  // traffic：AI 受控浏览器的流量观测（IAB main 侧 browserTrafficStore 的全局读/清）。
+  // 与 list 一样在 manager 层拦截，不依赖任何 tab；id 与流量面板一致（tabId::requestId）。
+  | { method: "list" }
+  | {
+      method: "trafficList";
+      limit?: number;
+      since?: number;
+      host?: string;
+      /** HTTP 方法过滤（大小写不敏感），如 "GET"/"POST"。字段名避开 method 本身的判别键。 */
+      httpMethod?: string;
+      statusClass?: "2xx" | "3xx" | "4xx" | "5xx" | "error";
+    }
+  | { method: "trafficGet"; id: string; includeBody?: boolean }
+  | { method: "trafficClear" };
 
 export type BrowserErrorCode =
   | "backend_unavailable"

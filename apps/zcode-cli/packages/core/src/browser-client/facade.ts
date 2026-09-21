@@ -825,6 +825,88 @@ export interface BrowserHistoryEntry {
   url: string;
 }
 
+/** trafficList 返回的摘要条目（与 main 侧 browserTrafficStore 快照形状一致）。 */
+export interface BrowserTrafficSummaryEntry {
+  id: string;
+  seq: number;
+  tabId: string;
+  url: string;
+  host: string;
+  method: string;
+  status?: number;
+  resourceType?: string;
+  requestBodySize?: number;
+  responseBodySize?: number;
+  totalMs?: number;
+  isWebSocket?: boolean;
+  finished: boolean;
+  failure?: { errorText: string; canceled: boolean };
+}
+
+export interface BrowserTrafficSnapshot {
+  total: number;
+  entries: BrowserTrafficSummaryEntry[];
+}
+
+export interface BrowserTrafficBodyResult {
+  ok: boolean;
+  reason?: string;
+  requestBody?: string;
+  responseBody?: string;
+  responseBase64Encoded?: boolean;
+  contentType?: string;
+}
+
+export interface BrowserTrafficDetail {
+  entry: Record<string, unknown>;
+  body?: BrowserTrafficBodyResult;
+}
+
+export interface BrowserTrafficListOptions {
+  limit?: number;
+  since?: number;
+  host?: string;
+  httpMethod?: string;
+  statusClass?: "2xx" | "3xx" | "4xx" | "5xx" | "error";
+}
+
+/**
+ * browser.traffic：AI 受控浏览器的流量观测（Burp 式 HTTP History 的内核侧入口）。
+ * list 复盘刚触发的请求、get 看单条完整详情（含 body）、clear 清空缓冲（与面板同入口）。
+ */
+export class BrowserTraffic {
+  constructor(private readonly execute: BrowserExecuteFn) {}
+
+  async list(options: BrowserTrafficListOptions = {}): Promise<BrowserTrafficSnapshot> {
+    const command: BrowserCommand = {
+      method: "trafficList",
+      ...(options.limit !== undefined ? { limit: options.limit } : {}),
+      ...(options.since !== undefined ? { since: options.since } : {}),
+      ...(options.host !== undefined ? { host: options.host } : {}),
+      ...(options.httpMethod !== undefined ? { httpMethod: options.httpMethod } : {}),
+      ...(options.statusClass !== undefined ? { statusClass: options.statusClass } : {}),
+    };
+    const result = expectOk(command, await this.execute(command));
+    return result.value as BrowserTrafficSnapshot;
+  }
+
+  async get(id: string, options: { includeBody?: boolean } = {}): Promise<BrowserTrafficDetail> {
+    if (typeof id !== "string" || !id) throw new TypeError("traffic.get requires an entry id");
+    const command: BrowserCommand = {
+      method: "trafficGet",
+      id,
+      ...(options.includeBody !== undefined ? { includeBody: options.includeBody } : {}),
+    };
+    const result = expectOk(command, await this.execute(command));
+    return result.value as BrowserTrafficDetail;
+  }
+
+  async clear(): Promise<void> {
+    const command: BrowserCommand = { method: "trafficClear" };
+    expectOk(command, await this.execute(command));
+  }
+}
+
 export class BrowserUser {
   constructor(
     private readonly execute: BrowserExecuteFn,
@@ -867,6 +949,7 @@ export class BrowserUser {
 export class Browser {
   readonly tabs: BrowserTabs;
   readonly user: BrowserUser;
+  readonly traffic: BrowserTraffic;
   readonly capabilities: BrowserCapabilityCollection;
   private readonly defaultTab: Tab;
   private info: BrowserInfo;
@@ -913,6 +996,7 @@ export class Browser {
       "BrowserUser",
       this.policy,
     );
+    this.traffic = new BrowserTraffic(this.execute);
     this.defaultTab = wrapTab(
       new Tab(
         this.execute,

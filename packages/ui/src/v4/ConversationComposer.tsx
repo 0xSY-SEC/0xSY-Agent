@@ -117,6 +117,10 @@ import {
   isWorkspaceFileAddToChatEvent,
 } from "@/lib/workspaceFileDrag.js";
 import { appendWorkspaceFileMentionToComposer } from "@/lib/workspaceFileComposer.js";
+import {
+  BROWSER_TRAFFIC_ADD_TO_CHAT_EVENT,
+  isBrowserTrafficAddToChatEvent,
+} from "@/browser-use/browserTrafficToChat.js";
 import { resolveProviderBaseURL } from "@/lib/registryProviderView.js";
 import type { ModelSelectionView } from "@zcode/services";
 import type { ModelSelectionState } from "@/hooks/useModelSelectionView.js";
@@ -447,9 +451,6 @@ interface ConversationComposerProps {
   /** v4 会话级错误（snapshot.control.lastError），展示在输入框上方。 */
   error?: ZCodeUiError | null;
   onDismissError?: () => void;
-  /** 无可用模型横幅的恢复动作；由 SessionPane 注入壳层导航，组件不直接操作 tab。 */
-  onOpenModelSettings?: () => void;
-  onOpenModelUpgrade?: () => void;
   onOpenCodeViewer?: (source: CodeViewerSource) => void;
   /**
    * 是否监听全局「加入对话」事件（workspace file tree / 画板按钮）。
@@ -525,8 +526,6 @@ function ConversationComposerImpl({
   onSendCompressionCommand,
   error,
   onDismissError,
-  onOpenModelSettings,
-  onOpenModelUpgrade,
   onOpenCodeViewer,
   listenAddToChatEvents = true,
   externalTextInsertRequest = null,
@@ -1595,6 +1594,34 @@ function ConversationComposerImpl({
     };
   }, [listenAddToChatEvents, updateText, workspaceIdentity, workspacePath]);
 
+  // ── 「流量报文发给 AI」（browser traffic 面板按钮）→ 纯文本追加，不覆盖草稿 ──
+  useEffect(() => {
+    if (!listenAddToChatEvents || typeof window === "undefined") {
+      return;
+    }
+    const handleBrowserTrafficAddToChat = (event: Event) => {
+      if (!isBrowserTrafficAddToChatEvent(event)) {
+        return;
+      }
+      event.preventDefault();
+      const inputApi = inputApiRef.current;
+      if (!inputApi) {
+        return;
+      }
+      const current = inputApi.getMarkdown() || textRef.current;
+      const separator = current.length > 0 && !/\s$/.test(current) ? "\n\n" : "";
+      const next = `${current}${separator}${event.detail.text}`;
+      inputApi.setText(next);
+      updateText(next);
+      scheduleDraftPersist();
+      requestComposerFocus();
+    };
+    window.addEventListener(BROWSER_TRAFFIC_ADD_TO_CHAT_EVENT, handleBrowserTrafficAddToChat);
+    return () => {
+      window.removeEventListener(BROWSER_TRAFFIC_ADD_TO_CHAT_EVENT, handleBrowserTrafficAddToChat);
+    };
+  }, [listenAddToChatEvents, requestComposerFocus, scheduleDraftPersist, updateText]);
+
   // 动态 placeholder（旧 chatViewPlaceholder 语义）：无历史 → newTask；
   // 有历史空闲 → followUpAsk；有历史处理中 → followUpQueue。
   const placeholder = intl.formatMessage({
@@ -2218,12 +2245,7 @@ function ConversationComposerImpl({
         // 这里复用旧 ChatErrorBanner 壳，只接收 SessionPane 已归一化后的当前错误。
         // 错误横幅独立于输入 surface，并先于桌面和手机共用的 contextHeader。
         <div className="mb-6 w-full shrink-0">
-          <ChatErrorBanner
-            error={visibleError}
-            onDismiss={onDismissError}
-            onOpenModelSettings={onOpenModelSettings}
-            onOpenUpgrade={onOpenModelUpgrade}
-          />
+          <ChatErrorBanner error={visibleError} onDismiss={onDismissError} />
         </div>
       ) : null}
       <div

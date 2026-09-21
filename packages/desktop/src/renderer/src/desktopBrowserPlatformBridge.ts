@@ -4,6 +4,9 @@ type DesktopBrowserPlatformBridge = Pick<
   IPlatformService,
   | "onBrowserViewReady"
   | "onBrowserViewOperation"
+  | "onBrowserViewTrafficUpdated"
+  | "browserViewTrafficControl"
+  | "browserViewTrafficGetBody"
   | "onBrowserViewViewportChanged"
   | "onBrowserViewVisibility"
   | "onBrowserViewCloseTab"
@@ -34,6 +37,19 @@ export const desktopBrowserPlatformBridge = {
   printPageToPdf: window.zcode.printPageToPdf ? () => window.zcode.printPageToPdf!() : undefined,
   onBrowserViewReady: (handler) => window.zcode.onBrowserViewReady?.(handler) ?? (() => {}),
   onBrowserViewOperation: (handler) => window.zcode.onBrowserViewOperation?.(handler) ?? (() => {}),
+  // 条件定义：流量面板依赖新 preload；旧 preload 下保持 undefined，UI 做能力检测降级。
+  onBrowserViewTrafficUpdated: window.zcode.onBrowserViewTrafficUpdated
+    ? (handler) => window.zcode.onBrowserViewTrafficUpdated!(handler)
+    : undefined,
+  browserViewTrafficControl: window.zcode.browserViewTrafficControl
+    ? (action) => {
+        window.zcode.browserViewTrafficControl!(action);
+        return Promise.resolve();
+      }
+    : undefined,
+  browserViewTrafficGetBody: window.zcode.browserViewTrafficGetBody
+    ? (id) => window.zcode.browserViewTrafficGetBody!(id)
+    : undefined,
   onBrowserViewViewportChanged: (handler) =>
     window.zcode.onBrowserViewViewportChanged?.(handler) ?? (() => {}),
   onBrowserViewVisibility: (handler) =>

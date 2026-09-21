@@ -132,6 +132,34 @@ Do not slice, truncate, or summarize it. Only if the tool output itself reports 
 - Only after that decision, read the lookup guidance with `nodeRepl.write(await agent.documentation.get("screenshots"))`.
 - **Every `screenshot()` call must be emitted in the same JS cell with `nodeRepl.emitImage(await tab.screenshot())`.** Never leave `tab.screenshot()` as the final expression and never return its `Uint8Array` bytes directly. If the user asked for screenshots, include the emitted images in your final response.
 
+## Traffic inspection (browser.traffic)
+
+`browser.traffic` observes the HTTP/WS traffic produced by the AI-controlled browser (Desktop IAB
+only; unavailable in managed headless CDP). Entry ids match the user-facing traffic panel, so you
+can cite an id and the user can locate the same row in the panel.
+
+Use it whenever the task benefits from what actually went over the wire: debugging a login/API
+call that failed, verifying which endpoints a page really hits, checking request/response payloads
+after an action, or security-oriented review of parameters, headers, and cookies.
+
+```js
+// after the standard bootstrap and browser selection:
+const snapshot = await browser.traffic.list({ limit: 30 });            // newest first
+const errors   = await browser.traffic.list({ statusClass: "4xx" });   // or "error" for failures
+const detail   = await browser.traffic.get(snapshot.entries[0].id, { includeBody: true });
+```
+
+- `list({ limit?, since?, host?, httpMethod?, statusClass? })` returns `{ total, entries }` with
+  compact summaries (id, url, host, method, status, sizes, timing). Server-side filtered and
+  capped at 200 per call.
+- `get(id, { includeBody: true })` returns the full entry (request/response headers, pseudo
+  headers, body preview) plus on-demand bodies when still buffered.
+- `clear()` wipes the observation buffer and the user's traffic panel in one shot. Treat it as a
+  destructive-for-history action: use it when the user asks to clean up or when stale noise makes
+  a fresh capture necessary — never silently before the user could have seen relevant rows.
+- The buffer is a bounded ring (2000 entries) and old bodies may be evicted; report
+  "body evicted" instead of retrying.
+
 ## Video recording
 
 When the task needs a WebM recording of an IAB tab, first read

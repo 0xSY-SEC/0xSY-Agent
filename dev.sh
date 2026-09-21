@@ -20,7 +20,13 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ENV_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# 2026-09-21 仓库根上移：.pnpm-shim / .zcode-dev-home 与仓库同在 SCRIPT_DIR；
+# 兼容旧布局（三件套在仓库上一级）做探测。
+if [[ -d "$SCRIPT_DIR/.pnpm-shim" ]]; then
+  ENV_ROOT="$SCRIPT_DIR"
+else
+  ENV_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+fi
 DEV_HOME="$ENV_ROOT/.zcode-dev-home"
 
 # ---------- 环境固化的核心：全部在此设置，不依赖外部 shell ----------
@@ -55,12 +61,19 @@ preflight() {
   echo "[环境] Node $node_ver / pnpm $pnpm_ver / 开发数据目录 $DEV_HOME"
 }
 
-# ---------- 杀旧 dev 实例：只杀「命令行含 ZCode-main 的 electron.exe」，绝不误伤正式版 ----------
+# ---------- 杀旧 dev 实例：只杀「命令行含本仓库路径」的 dev 进程，绝不误伤正式版 ----------
+# 2026-09-21 仓库根上移：旧过滤条件 *ZCode-main* 匹配不到新路径（进程命令行里是
+# 0xSY-AI Agent），导致旧实例杀不掉、vite 端口 5174 被占。改为同时匹配新旧两种布局。
+# 强杀 electron 后 vite/tsup 会变孤儿继续占 5174，node 侧也要一起清。
 kill_old_dev() {
   local killed
   killed="$(powershell -NoProfile -Command "
-    Get-CimInstance Win32_Process -Filter \"Name='electron.exe'\" |
-    Where-Object { \$_.CommandLine -like '*ZCode-main*' } |
+    Get-CimInstance Win32_Process |
+    Where-Object {
+      (\$_.Name -eq 'electron.exe' -and (\$_.CommandLine -like '*ZCode-main*' -or \$_.CommandLine -like '*0xSY-AI Agent*electron*')) -or
+      (\$_.Name -eq 'node.exe' -and \$_.CommandLine -like '*0xSY-AI Agent*' -and
+        (\$_.CommandLine -like '*vite*' -or \$_.CommandLine -like '*tsup*' -or \$_.CommandLine -like '*dev.mjs*'))
+    } |
     ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue; \$_.ProcessId }
   " 2>/dev/null || true)"
   if [[ -n "${killed//[^0-9]/}" ]]; then

@@ -42,6 +42,9 @@ import type {
   BrowserViewResidencyTransitionPayload,
   BrowserViewRestoredTabShell,
   BrowserViewRestoreTabsRequest,
+  BrowserViewTrafficUpdatedPayload,
+  BrowserViewTrafficBodyPayload,
+  BrowserViewTrafficControlAction,
   BrowserViewportSize,
   DesktopZoomState,
   DesktopWindowChromeState,
@@ -397,6 +400,23 @@ contextBridge.exposeInMainWorld("zcode", {
     ipcRenderer.on(PlatformChannels.BrowserViewOperation, handler);
     return () => ipcRenderer.removeListener(PlatformChannels.BrowserViewOperation, handler);
   },
+  /** 注册 AI 受控浏览器流量批量增量回调，返回 disposer。 */
+  onBrowserViewTrafficUpdated: (
+    callback: (payload: BrowserViewTrafficUpdatedPayload) => void,
+  ): (() => void) => {
+    const handler = (_event: unknown, payload: BrowserViewTrafficUpdatedPayload) =>
+      callback(payload);
+    ipcRenderer.on(PlatformChannels.BrowserViewTrafficUpdated, handler);
+    return () => ipcRenderer.removeListener(PlatformChannels.BrowserViewTrafficUpdated, handler);
+  },
+  /** 流量面板控制：pause 时缓冲继续记录但停止推送。 */
+  browserViewTrafficControl: (action: BrowserViewTrafficControlAction): void => {
+    ipcRenderer.send(PlatformChannels.BrowserViewTrafficControl, action);
+  },
+  /** 按 TrafficEntry.id 拉取请求/响应 body。 */
+  browserViewTrafficGetBody: (id: string): Promise<BrowserViewTrafficBodyPayload> => {
+    return ipcRenderer.invoke(PlatformChannels.BrowserViewTrafficGetBody, id);
+  },
   /** 注册当前受控 tab viewport 变化回调，Agent 设置时用于同步自由尺寸模式。 */
   onBrowserViewViewportChanged: (
     callback: (payload: BrowserViewViewportChangedPayload) => void,
@@ -570,9 +590,6 @@ contextBridge.exposeInMainWorld("zcode", {
   },
   /** 打开外部 URL（用于 OAuth 跳转浏览器） */
   openExternal: (url: string) => ipcRenderer.send(PlatformChannels.OpenExternal, url),
-  /** 查询当前语言下是否存在可用的用户社群入口 */
-  canOpenCommunity: (locale: Locale): Promise<boolean> =>
-    ipcRenderer.invoke(PlatformChannels.CanOpenCommunity, locale),
   /** 在系统文件管理器中打开指定路径 */
   openInFileManager: (path: string) => ipcRenderer.invoke(PlatformChannels.OpenInFileManager, path),
   /** 使用系统默认应用打开本地文件 */

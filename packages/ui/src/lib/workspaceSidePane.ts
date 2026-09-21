@@ -85,6 +85,15 @@ export interface DeveloperToolsSidePaneTab {
   openedAt?: number;
 }
 
+/** AI 受控浏览器流量观测面板（Burp 式 HTTP History）。全局单例，与 developer-tools 同级。 */
+export interface BrowserTrafficSidePaneTab {
+  id: "browser-traffic";
+  type: "browser-traffic";
+  ownerTaskId?: string | null;
+  workspaceKey?: string | null;
+  openedAt?: number;
+}
+
 export interface TerminalSidePaneTab {
   id: string;
   type: "terminal";
@@ -522,6 +531,7 @@ export type WorkspaceSidePaneTab =
   | WhiteboardSidePaneTab
   | ModelTrajectorySidePaneTab
   | DeveloperToolsSidePaneTab
+  | BrowserTrafficSidePaneTab
   | TerminalSidePaneTab
   | BrowserUseSidePaneTab
   | SubagentSessionSidePaneTab
@@ -668,6 +678,14 @@ function createDeveloperToolsSidePaneTab(): DeveloperToolsSidePaneTab {
   return {
     id: "developer-tools",
     type: "developer-tools",
+    openedAt: Date.now(),
+  };
+}
+
+function createBrowserTrafficSidePaneTab(): BrowserTrafficSidePaneTab {
+  return {
+    id: "browser-traffic",
+    type: "browser-traffic",
     openedAt: Date.now(),
   };
 }
@@ -1054,6 +1072,7 @@ export function sidePaneOwnerKey(taskId: string | null | undefined): string {
 const WORKSPACE_GLOBAL_SIDE_PANE_TAB_TYPES = new Set<WorkspaceSidePaneTab["type"]>([
   "git",
   "developer-tools",
+  "browser-traffic",
   "treemapping",
 ]);
 
@@ -1584,6 +1603,12 @@ export function activateDeveloperToolsSidePane(
   current: WorkspaceSidePaneState | null,
 ): WorkspaceSidePaneState {
   return activateSidePaneTab(current, createDeveloperToolsSidePaneTab());
+}
+
+export function activateBrowserTrafficSidePane(
+  current: WorkspaceSidePaneState | null,
+): WorkspaceSidePaneState {
+  return activateSidePaneTab(current, createBrowserTrafficSidePaneTab());
 }
 
 export function openTerminalSidePane(

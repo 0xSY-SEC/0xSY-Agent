@@ -136,9 +136,39 @@
           "signature": "user: BrowserUser"
         },
         {
+          "name": "traffic",
+          "kind": "property",
+          "signature": "traffic: BrowserTrafficAPI"
+        },
+        {
           "name": "documentation",
           "kind": "method",
           "signature": "documentation(): Promise<string>"
+        }
+      ]
+    },
+    "BrowserTrafficAPI": {
+      "members": [
+        {
+          "name": "list",
+          "kind": "method",
+          "signature": "list(options?: { limit?: number; since?: number; host?: string; httpMethod?: string; statusClass?: \"2xx\" | \"3xx\" | \"4xx\" | \"5xx\" | \"error\" }): Promise<{ total: number; entries: BrowserTrafficSummaryEntry[] }>",
+          "command": "trafficList",
+          "unsupportedByDefaultIn": ["extension", "cdp"]
+        },
+        {
+          "name": "get",
+          "kind": "method",
+          "signature": "get(id: string, options?: { includeBody?: boolean }): Promise<{ entry: BrowserTrafficEntry; body?: { ok: boolean; requestBody?: string; responseBody?: string; responseBase64Encoded?: boolean; contentType?: string } }>",
+          "command": "trafficGet",
+          "unsupportedByDefaultIn": ["extension", "cdp"]
+        },
+        {
+          "name": "clear",
+          "kind": "method",
+          "signature": "clear(): Promise<void>",
+          "command": "trafficClear",
+          "unsupportedByDefaultIn": ["extension", "cdp"]
         }
       ]
     },

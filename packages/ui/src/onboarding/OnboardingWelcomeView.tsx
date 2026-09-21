@@ -22,7 +22,7 @@ export function OnboardingWelcomeView(props: { onStart: () => void; onOpenMigrat
               aria-label="ZCode"
               role="img"
             >
-              <EMonkeyAboutLogo className="h-auto w-8" />
+              <EMonkeyAboutLogo className="h-auto w-16" />
             </div>
             <div className="text-4xl font-bold tracking-tight text-foreground">
               {intl.formatMessage({ id: "onboarding.welcome.title" })}

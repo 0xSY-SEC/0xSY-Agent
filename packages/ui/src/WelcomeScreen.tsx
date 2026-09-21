@@ -483,7 +483,7 @@ function LoginPanelLogo() {
       aria-label="ZCode"
       role="img"
     >
-      <EMonkeyAboutLogo className="h-auto w-10" />
+      <EMonkeyAboutLogo className="h-auto w-14" />
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import { cn } from "@/components/lib/utils.js";
-import emonkeyMarkUrl from "@/assets/emonkey-mark.svg";
+import brandLogoUrl from "@/assets/brand-logo.png";
 
 export function WindowsTopLeftLogo({
   className,
@@ -20,9 +20,9 @@ export function WindowsTopLeftLogo({
       )}
     >
       <img
-        src={emonkeyMarkUrl}
+        src={brandLogoUrl}
         alt="EMonkey Agent"
-        className={cn("pointer-events-none size-5 select-none", imageClassName)}
+        className={cn("pointer-events-none h-5 w-auto select-none", imageClassName)}
         draggable={false}
       />
     </div>

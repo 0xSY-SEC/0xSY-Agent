@@ -4,10 +4,10 @@ import {
   AppErrorBoundary,
   Root,
   ZCodeIntlProvider,
-  applyInterfaceEffect,
+  applyBackgroundOpacity,
   generateMobileDeviceFingerprint,
   playTaskNotificationSound,
-  readStoredInterfaceEffect,
+  readStoredBackgroundOpacity,
   setStreamClientId,
   type Theme,
 } from "@zcode/ui";
@@ -68,7 +68,7 @@ function resolveWebThemePreference(defaultTheme: Theme = WEB_DEFAULT_THEME): The
   document.documentElement.classList.toggle("theme-zai-dark", appliedTheme === "zai-dark");
   // 界面效果（亚克力）首帧防闪：store 接管前先按持久化偏好挂 class。
   // Web 无 OS 窗口材质，effects-acrylic 只让浮层磨砂生效，根面保持不透明。
-  applyInterfaceEffect(readStoredInterfaceEffect());
+  applyBackgroundOpacity(readStoredBackgroundOpacity());
 }
 
 async function resolveFeedbackUrl(): Promise<string | undefined> {

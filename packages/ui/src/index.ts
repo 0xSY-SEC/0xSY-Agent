@@ -24,17 +24,14 @@ export type {
 } from "./git-graph/layout.js";
 export { SSHDialog, RemoteConnectionDialog } from "./SSHDialog.js";
 export { useTheme } from "./useTheme.js";
-export type { Theme, InterfaceEffect } from "./useTheme.js";
+export type { Theme } from "./useTheme.js";
 export {
-  applyInterfaceEffect,
+  applyBackgroundOpacity,
   applyAcrylicWindowSurface,
-  applyAcrylicOpacity,
-  readStoredInterfaceEffect,
-  readStoredAcrylicOpacity,
-  clampAcrylicOpacity,
-  DEFAULT_ACRYLIC_OPACITY,
-  MIN_ACRYLIC_OPACITY,
-  MAX_ACRYLIC_OPACITY,
+  readStoredBackgroundOpacity,
+  readStoredAcrylicMaterialEnabled,
+  normalizeBackgroundOpacity,
+  DEFAULT_BACKGROUND_OPACITY,
 } from "./useTheme.js";
 export { useTestActions } from "./test-actions.js";
 export type { TestActions } from "./test-actions.js";

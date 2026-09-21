@@ -37,8 +37,8 @@ import {
   persistTaskNotificationEnabled,
   persistTaskNotificationSoundEnabled,
 } from "@/lib/taskNotificationPreferences.js";
-import type { InterfaceEffect, Theme } from "../useTheme.js";
-import { applyInterfaceEffect, applyAcrylicOpacity, applyTheme, clampAcrylicOpacity, normalizeInterfaceEffect, normalizeThemePreference, readStoredInterfaceEffect, readStoredAcrylicOpacity, resolveTheme } from "../useTheme.js";
+import type { Theme } from "../useTheme.js";
+import { applyBackgroundOpacity, applyTheme, normalizeBackgroundOpacity, normalizeThemePreference, readStoredBackgroundOpacity, readStoredAcrylicMaterialEnabled, resolveTheme, ACRYLIC_MATERIAL_STORAGE_KEY, BACKGROUND_OPACITY_STORAGE_KEY } from "../useTheme.js";
 import {
   applyCustomBackground,
   clampBackgroundBlurPx,
@@ -117,13 +117,13 @@ export interface ZCodeState {
   theme: Theme;
   setTheme: (theme: Theme) => void;
 
-  /** 界面效果（standard / acrylic），独立于主题深浅；跨窗口广播同步 */
-  interfaceEffect: InterfaceEffect;
-  setInterfaceEffect: (effect: InterfaceEffect) => void;
+  /** 背景不透明度 0（全透）~1（不透明），<1 时应用表面半透明；跨窗口广播同步 */
+  backgroundOpacity: number;
+  setBackgroundOpacity: (opacity: number) => void;
 
-  /** 磨砂不透明度 0~0.95，仅 acrylic 效果下消费；跨窗口广播同步 */
-  acrylicOpacity: number;
-  setAcrylicOpacity: (opacity: number) => void;
+  /** 启用亚克力材料（OS 级窗口磨砂，仅 Win11/macOS 生效）；跨窗口广播同步 */
+  acrylicMaterialEnabled: boolean;
+  setAcrylicMaterialEnabled: (enabled: boolean) => void;
 
   /** 自定义背景图（dataURL，降采样后存储）；null = 未设置。跨窗口广播同步 */
   backgroundImage: string | null;
@@ -236,9 +236,9 @@ export interface ZCodeState {
 // 需要广播的字段 —— 只有这些字段的变更会发送给其他窗口
 // ============================================================================
 
-const BROADCAST_FIELDS = new Set(["theme", "interfaceEffect", "acrylicOpacity", "backgroundImage", "backgroundBlurPx", "locale", "uiFontSizePx", "interfaceMode"]);
+const BROADCAST_FIELDS = new Set(["theme", "backgroundOpacity", "acrylicMaterialEnabled", "backgroundImage", "backgroundBlurPx", "locale", "uiFontSizePx", "interfaceMode"]);
 
-type BroadcastField = "theme" | "interfaceEffect" | "acrylicOpacity" | "backgroundImage" | "backgroundBlurPx" | "locale" | "uiFontSizePx" | "interfaceMode";
+type BroadcastField = "theme" | "backgroundOpacity" | "acrylicMaterialEnabled" | "backgroundImage" | "backgroundBlurPx" | "locale" | "uiFontSizePx" | "interfaceMode";
 
 /** 广播频道名前缀 */
 const STATE_CHANNEL_PREFIX = "state:";
@@ -289,20 +289,18 @@ export function createZCodeStore(
       set({ theme: normalizedTheme });
     },
 
-    interfaceEffect: readStoredInterfaceEffect(),
-    setInterfaceEffect: (effect) => {
-      const normalizedEffect = normalizeInterfaceEffect(effect);
-      writeSafeLocalStorage("zcode-interface-effect", normalizedEffect);
-      applyInterfaceEffect(normalizedEffect);
-      set({ interfaceEffect: normalizedEffect });
+    backgroundOpacity: readStoredBackgroundOpacity(),
+    setBackgroundOpacity: (opacity) => {
+      const normalized = normalizeBackgroundOpacity(opacity);
+      writeSafeLocalStorage(BACKGROUND_OPACITY_STORAGE_KEY, String(normalized));
+      applyBackgroundOpacity(normalized);
+      set({ backgroundOpacity: normalized });
     },
 
-    acrylicOpacity: readStoredAcrylicOpacity(),
-    setAcrylicOpacity: (opacity) => {
-      const normalized = clampAcrylicOpacity(opacity);
-      writeSafeLocalStorage("zcode-acrylic-opacity", String(normalized));
-      applyAcrylicOpacity(normalized);
-      set({ acrylicOpacity: normalized });
+    acrylicMaterialEnabled: readStoredAcrylicMaterialEnabled(),
+    setAcrylicMaterialEnabled: (enabled) => {
+      writeSafeLocalStorage(ACRYLIC_MATERIAL_STORAGE_KEY, enabled ? "1" : "0");
+      set({ acrylicMaterialEnabled: enabled });
     },
 
     backgroundImage: readStoredBackgroundImage(),
@@ -532,10 +530,10 @@ export function createZCodeStore(
       const state = useStore.getState();
       if (field === "theme" && typeof msg.payload === "string") {
         state.setTheme(msg.payload as Theme);
-      } else if (field === "interfaceEffect" && (msg.payload === "standard" || msg.payload === "acrylic")) {
-        state.setInterfaceEffect(msg.payload);
-      } else if (field === "acrylicOpacity" && typeof msg.payload === "number") {
-        state.setAcrylicOpacity(msg.payload);
+      } else if (field === "backgroundOpacity" && typeof msg.payload === "number") {
+        state.setBackgroundOpacity(msg.payload);
+      } else if (field === "acrylicMaterialEnabled" && typeof msg.payload === "boolean") {
+        state.setAcrylicMaterialEnabled(msg.payload);
       } else if (field === "backgroundImage" && (msg.payload === null || typeof msg.payload === "string")) {
         state.setBackgroundImage(msg.payload);
       } else if (field === "backgroundBlurPx" && typeof msg.payload === "number") {
@@ -557,8 +555,7 @@ export function createZCodeStore(
 
   syncSystemThemeListener(useStore.getState().theme);
   applyTheme(useStore.getState().theme);
-  applyInterfaceEffect(useStore.getState().interfaceEffect);
-  applyAcrylicOpacity(useStore.getState().acrylicOpacity);
+  applyBackgroundOpacity(useStore.getState().backgroundOpacity);
   applyCustomBackground(useStore.getState().backgroundImage);
   applyUiFontSizePx(useStore.getState().uiFontSizePx);
   document.documentElement.classList.toggle(

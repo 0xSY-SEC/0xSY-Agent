@@ -463,14 +463,15 @@ body {
 
 /* 界面效果（亚克力）—— .dark 兜底主题的表面族覆盖。
  * 只覆盖浮层/结构表面 token，前景与文本 token 一律不动（DESIGN.md「Appearance Effects」）。
- * 不透明度统一由 --acrylic-opacity（0.5~0.95，默认 0.62）驱动：窗口级 token 直接取该值，
- * 浮层在其之上加偏移保证可读性。spike v3 实测 0.82+ 视觉接近纯色，禁止回调高默认值。 */
+ * 不透明度统一由 --acrylic-opacity（0~1，默认 0.55）驱动：窗口级 token 直接取该值，
+ * 浮层在其之上加偏移并用 min(100%) 钳位——偏移后百分比超过 100% 是非法 color-mix 入参
+ * （旧版 0.95+0.2=115% 即触发，token 整条失效）。spike v3 实测高不透明度视觉接近纯色。 */
 .dark.effects-acrylic {
-  --color-popover: color-mix(in oklab, var(--color-neutral-800) calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%), transparent);
-  --color-popover-header: color-mix(in oklab, var(--color-neutral-700) calc((var(--acrylic-opacity, 0.55) + 0.22) * 100%), transparent);
-  --color-menu: color-mix(in oklab, var(--color-neutral-950) calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%), transparent);
-  --color-toast: color-mix(in oklab, var(--color-neutral-900) calc((var(--acrylic-opacity, 0.55) + 0.18) * 100%), transparent);
-  --color-tooltip: color-mix(in oklab, var(--color-neutral-900) calc((var(--acrylic-opacity, 0.55) + 0.3) * 100%), transparent);
+  --color-popover: color-mix(in oklab, var(--color-neutral-800) min(100%, calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%)), transparent);
+  --color-popover-header: color-mix(in oklab, var(--color-neutral-700) min(100%, calc((var(--acrylic-opacity, 0.55) + 0.22) * 100%)), transparent);
+  --color-menu: color-mix(in oklab, var(--color-neutral-950) min(100%, calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%)), transparent);
+  --color-toast: color-mix(in oklab, var(--color-neutral-900) min(100%, calc((var(--acrylic-opacity, 0.55) + 0.18) * 100%)), transparent);
+  --color-tooltip: color-mix(in oklab, var(--color-neutral-900) min(100%, calc((var(--acrylic-opacity, 0.55) + 0.3) * 100%)), transparent);
 }
 
 /* 窗口级半透明：两种来源共享本变量块——
@@ -634,11 +635,11 @@ body {
 
 /* 界面效果（亚克力）—— Zai Light（用户可见浅色主题）的表面族覆盖。 */
 .theme-zai-light.effects-acrylic {
-  --color-popover: color-mix(in oklab, #ffffff calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%), transparent);
-  --color-popover-header: color-mix(in oklab, #f8f8f8 calc((var(--acrylic-opacity, 0.55) + 0.22) * 100%), transparent);
-  --color-menu: color-mix(in oklab, #ffffff calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%), transparent);
-  --color-toast: color-mix(in oklab, #ffffff calc((var(--acrylic-opacity, 0.55) + 0.18) * 100%), transparent);
-  --color-tooltip: color-mix(in oklab, #f0f0f0 calc((var(--acrylic-opacity, 0.55) + 0.3) * 100%), transparent);
+  --color-popover: color-mix(in oklab, #ffffff min(100%, calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%)), transparent);
+  --color-popover-header: color-mix(in oklab, #f8f8f8 min(100%, calc((var(--acrylic-opacity, 0.55) + 0.22) * 100%)), transparent);
+  --color-menu: color-mix(in oklab, #ffffff min(100%, calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%)), transparent);
+  --color-toast: color-mix(in oklab, #ffffff min(100%, calc((var(--acrylic-opacity, 0.55) + 0.18) * 100%)), transparent);
+  --color-tooltip: color-mix(in oklab, #f0f0f0 min(100%, calc((var(--acrylic-opacity, 0.55) + 0.3) * 100%)), transparent);
 }
 
 .theme-zai-light.effects-acrylic.effects-acrylic-window,
@@ -798,11 +799,11 @@ body {
 
 /* 界面效果（亚克力）—— Zai Dark（用户可见深色主题、默认主题）的表面族覆盖。 */
 .theme-zai-dark.effects-acrylic {
-  --color-popover: color-mix(in oklab, #2b2b2b calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%), transparent);
-  --color-popover-header: color-mix(in oklab, #202020 calc((var(--acrylic-opacity, 0.55) + 0.22) * 100%), transparent);
-  --color-menu: color-mix(in oklab, #2b2b2b calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%), transparent);
-  --color-toast: color-mix(in oklab, #2b2b2b calc((var(--acrylic-opacity, 0.55) + 0.18) * 100%), transparent);
-  --color-tooltip: color-mix(in oklab, #2b2b2b calc((var(--acrylic-opacity, 0.55) + 0.3) * 100%), transparent);
+  --color-popover: color-mix(in oklab, #2b2b2b min(100%, calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%)), transparent);
+  --color-popover-header: color-mix(in oklab, #202020 min(100%, calc((var(--acrylic-opacity, 0.55) + 0.22) * 100%)), transparent);
+  --color-menu: color-mix(in oklab, #2b2b2b min(100%, calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%)), transparent);
+  --color-toast: color-mix(in oklab, #2b2b2b min(100%, calc((var(--acrylic-opacity, 0.55) + 0.18) * 100%)), transparent);
+  --color-tooltip: color-mix(in oklab, #2b2b2b min(100%, calc((var(--acrylic-opacity, 0.55) + 0.3) * 100%)), transparent);
 }
 
 .theme-zai-dark.effects-acrylic.effects-acrylic-window,
@@ -816,11 +817,11 @@ body {
 
 /* 兜底：默认浅色（无主题 class）下的亚克力覆盖；带主题 class 时被上方双类选择器覆盖。 */
 .effects-acrylic {
-  --color-popover: color-mix(in oklab, var(--color-white) calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%), transparent);
-  --color-popover-header: color-mix(in oklab, var(--color-neutral-100) calc((var(--acrylic-opacity, 0.55) + 0.22) * 100%), transparent);
-  --color-menu: color-mix(in oklab, var(--color-white) calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%), transparent);
-  --color-toast: color-mix(in oklab, var(--color-white) calc((var(--acrylic-opacity, 0.55) + 0.18) * 100%), transparent);
-  --color-tooltip: color-mix(in oklab, var(--color-neutral-100) calc((var(--acrylic-opacity, 0.55) + 0.3) * 100%), transparent);
+  --color-popover: color-mix(in oklab, var(--color-white) min(100%, calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%)), transparent);
+  --color-popover-header: color-mix(in oklab, var(--color-neutral-100) min(100%, calc((var(--acrylic-opacity, 0.55) + 0.22) * 100%)), transparent);
+  --color-menu: color-mix(in oklab, var(--color-white) min(100%, calc((var(--acrylic-opacity, 0.55) + 0.2) * 100%)), transparent);
+  --color-toast: color-mix(in oklab, var(--color-white) min(100%, calc((var(--acrylic-opacity, 0.55) + 0.18) * 100%)), transparent);
+  --color-tooltip: color-mix(in oklab, var(--color-neutral-100) min(100%, calc((var(--acrylic-opacity, 0.55) + 0.3) * 100%)), transparent);
 }
 
 .effects-acrylic.effects-acrylic-window,

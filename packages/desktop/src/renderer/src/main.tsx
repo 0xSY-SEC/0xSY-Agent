@@ -8,12 +8,12 @@ import {
   GlobalDatabaseStartupLoading,
   UpdateStatusWindowRoot,
   ZCodeIntlProvider,
-  applyInterfaceEffect,
+  applyBackgroundOpacity,
   registerBaseWorkspaceServices,
   registerRemoteWorkspaceSession,
   createRemoteWorkspaceDisconnectedError,
   playTaskNotificationSound,
-  readStoredInterfaceEffect,
+  readStoredBackgroundOpacity,
   setStreamClientId,
   setReactErrorArmsReporter,
 } from "@zcode/ui";
@@ -101,7 +101,7 @@ function registerE2EStoreBridgesIfEnabled() {
   document.documentElement.classList.toggle("theme-zai-dark", appliedTheme === "zai-dark");
   // 界面效果（亚克力）首帧防闪：store 接管前先按持久化偏好挂 class。
   // 窗口级半透明（effects-acrylic-window）由根面层按平台材质可用性另行叠加。
-  applyInterfaceEffect(readStoredInterfaceEffect());
+  applyBackgroundOpacity(readStoredBackgroundOpacity());
 }
 
 const isMacDesktop = navigator.userAgent.includes("Mac");

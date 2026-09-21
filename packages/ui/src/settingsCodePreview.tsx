@@ -1,4 +1,4 @@
-import type { InterfaceEffect, Theme } from "@/useTheme.js";
+import type { Theme } from "@/useTheme.js";
 import { useState } from "react";
 import { resolveTheme } from "@/useTheme.js";
 import { Card, CardContent } from "@/components/ui/card.js";
@@ -20,7 +20,7 @@ import {
 import { getCodePreviewTheme } from "@/lib/codePreviewPreferences.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import type { CodePreviewSettings } from "@/store/index.js";
-import { INTERFACE_EFFECTS, THEME_MODES } from "@/settings/settingsPageConfig.js";
+import { THEME_MODES } from "@/settings/settingsPageConfig.js";
 import { BackgroundImageControl } from "@/settings/BackgroundImageControl.js";
 import { MAX_UI_FONT_SIZE_PX, MIN_UI_FONT_SIZE_PX } from "@/lib/uiFontSize.js";
 import { useZCodeStore } from "@/store/StoreProvider.js";
@@ -97,14 +97,15 @@ export function AppearanceSectionContent({
 }) {
   const { intl } = useZCodeIntl();
   const activePreviewMode = resolveTheme(theme);
-  // 界面效果直接订阅 store（含跨窗口广播），不经 props 透传
-  const interfaceEffect = useZCodeStore((state) => state.interfaceEffect);
-  const setInterfaceEffect = useZCodeStore((state) => state.setInterfaceEffect);
-  const acrylicOpacity = useZCodeStore((state) => state.acrylicOpacity);
-  const setAcrylicOpacity = useZCodeStore((state) => state.setAcrylicOpacity);
+  // 外观半透明体系直接订阅 store（含跨窗口广播），不经 props 透传
+  const backgroundOpacity = useZCodeStore((state) => state.backgroundOpacity);
+  const setBackgroundOpacity = useZCodeStore((state) => state.setBackgroundOpacity);
+  const acrylicMaterialEnabled = useZCodeStore((state) => state.acrylicMaterialEnabled);
+  const setAcrylicMaterialEnabled = useZCodeStore((state) => state.setAcrylicMaterialEnabled);
   const backgroundImage = useZCodeStore((state) => state.backgroundImage);
   const setBackgroundBlurPx = useZCodeStore((state) => state.setBackgroundBlurPx);
   const backgroundBlurPx = useZCodeStore((state) => state.backgroundBlurPx);
+  const surfaceTranslucencyActive = backgroundOpacity < 1;
 
   return (
     <>
@@ -147,95 +148,78 @@ export function AppearanceSectionContent({
               }
             />
             <SettingsRow
-              label={intl.formatMessage({ id: "settings.interfaceEffect" })}
+              label={intl.formatMessage({ id: "settings.backgroundOpacity" })}
               description={intl.formatMessage({
-                id: "settings.interfaceEffectDescription",
+                id: "settings.backgroundOpacityDescription",
               })}
               control={
-                <Select
-                  value={interfaceEffect}
-                  onValueChange={(value) => setInterfaceEffect(value as InterfaceEffect)}
-                >
-                  <SelectTrigger size="lg" className="w-[260px] min-w-0 justify-between">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {INTERFACE_EFFECTS.map(({ effect, icon: Icon }) => (
-                      <SelectItem key={effect} value={effect}>
-                        <div className="flex items-center gap-2">
-                          <Icon className="size-4" />
-                          {intl.formatMessage({
-                            id: `settings.interfaceEffect.${effect}`,
-                          })}
-                        </div>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <div className="flex w-[260px] min-w-0 items-center gap-3">
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={Math.round(backgroundOpacity * 100)}
+                    aria-label={intl.formatMessage({ id: "settings.backgroundOpacity" })}
+                    onChange={(event) =>
+                      setBackgroundOpacity(Number(event.currentTarget.value) / 100)
+                    }
+                    className="h-1.5 min-w-0 flex-1 accent-foreground"
+                  />
+                  <span className="w-14 shrink-0 text-right text-ui-sm tabular-nums text-foreground-subtle">
+                    {surfaceTranslucencyActive
+                      ? `${Math.round(backgroundOpacity * 100)}%`
+                      : intl.formatMessage({ id: "settings.backgroundOpacity.opaque" })}
+                  </span>
+                </div>
               }
             />
-            {interfaceEffect === "acrylic" ? (
-              <>
-                <SettingsRow
-                  label={intl.formatMessage({ id: "settings.acrylicOpacity" })}
-                  description={intl.formatMessage({
-                    id: "settings.acrylicOpacityDescription",
-                  })}
-                  control={
-                    <div className="flex w-[260px] min-w-0 items-center gap-3">
-                      <input
-                        type="range"
-                        min={0}
-                        max={95}
-                        step={5}
-                        value={Math.round(acrylicOpacity * 100)}
-                        aria-label={intl.formatMessage({ id: "settings.acrylicOpacity" })}
-                        onChange={(event) =>
-                          setAcrylicOpacity(Number(event.currentTarget.value) / 100)
-                        }
-                        className="h-1.5 min-w-0 flex-1 accent-foreground"
-                      />
-                      <span className="w-10 shrink-0 text-right text-ui-sm tabular-nums text-foreground-subtle">
-                        {Math.round(acrylicOpacity * 100)}%
-                      </span>
-                    </div>
-                  }
+            <SettingsRow
+              label={intl.formatMessage({ id: "settings.acrylicMaterial" })}
+              description={intl.formatMessage({
+                id: "settings.acrylicMaterialDescription",
+              })}
+              control={
+                <Switch
+                  checked={acrylicMaterialEnabled}
+                  onCheckedChange={setAcrylicMaterialEnabled}
+                  aria-label={intl.formatMessage({ id: "settings.acrylicMaterial" })}
                 />
-                <SettingsRow
-                  label={intl.formatMessage({ id: "settings.backgroundImage" })}
-                  description={intl.formatMessage({
-                    id: "settings.backgroundImageDescription",
-                  })}
-                  control={<BackgroundImageControl />}
-                />
-                {backgroundImage ? (
-                  <SettingsRow
-                    label={intl.formatMessage({ id: "settings.backgroundBlur" })}
-                    description={intl.formatMessage({
-                      id: "settings.backgroundBlurDescription",
-                    })}
-                    control={
-                      <div className="flex w-[260px] min-w-0 items-center gap-3">
-                        <input
-                          type="range"
-                          min={0}
-                          max={40}
-                          step={1}
-                          value={backgroundBlurPx}
-                          aria-label={intl.formatMessage({ id: "settings.backgroundBlur" })}
-                          onChange={(event) =>
-                            setBackgroundBlurPx(Number(event.currentTarget.value))
-                          }
-                          className="h-1.5 min-w-0 flex-1 accent-foreground"
-                        />
-                        <span className="w-10 shrink-0 text-right text-ui-sm tabular-nums text-foreground-subtle">
-                          {backgroundBlurPx}px
-                        </span>
-                      </div>
-                    }
-                  />
-                ) : null}
-              </>
+              }
+            />
+            <SettingsRow
+              label={intl.formatMessage({ id: "settings.backgroundImage" })}
+              description={intl.formatMessage({
+                id: "settings.backgroundImageDescription",
+              })}
+              control={<BackgroundImageControl />}
+            />
+            {backgroundImage ? (
+              <SettingsRow
+                label={intl.formatMessage({ id: "settings.backgroundBlur" })}
+                description={intl.formatMessage({
+                  id: "settings.backgroundBlurDescription",
+                })}
+                control={
+                  <div className="flex w-[260px] min-w-0 items-center gap-3">
+                    <input
+                      type="range"
+                      min={0}
+                      max={40}
+                      step={1}
+                      value={backgroundBlurPx}
+                      aria-label={intl.formatMessage({ id: "settings.backgroundBlur" })}
+                      onChange={(event) =>
+                        setBackgroundBlurPx(Number(event.currentTarget.value))
+                      }
+                      className="h-1.5 min-w-0 flex-1 accent-foreground"
+                    />
+                    <span className="w-10 shrink-0 text-right text-ui-sm tabular-nums text-foreground-subtle">
+                      {backgroundBlurPx}px
+                    </span>
+                  </div>
+                }
+              />
             ) : null}
             <SettingsRow
               label={intl.formatMessage({ id: "settings.uiFontSize" })}

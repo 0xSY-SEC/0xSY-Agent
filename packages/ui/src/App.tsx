@@ -232,6 +232,7 @@ export function App({
     handleOpenTreemapping,
     handleOpenWhiteboard,
     handleOpenDeveloperTools,
+    handleOpenBrowserTraffic,
     handleOpenTerminalTab,
     handleOpenSubagentSession,
     handleOpenBackgroundBash,
@@ -356,7 +357,8 @@ export function App({
   });
   const theme = useZCodeStore((s) => s.theme);
   const setTheme = useZCodeStore((s) => s.setTheme);
-  const interfaceEffect = useZCodeStore((s) => s.interfaceEffect);
+  const backgroundOpacity = useZCodeStore((s) => s.backgroundOpacity);
+  const acrylicMaterialEnabled = useZCodeStore((s) => s.acrylicMaterialEnabled);
   const {
     isMacFullscreen,
     desktopWindowChromeState,
@@ -380,7 +382,8 @@ export function App({
     isWindowsDesktop,
     platform,
     chromeState: desktopWindowChromeState,
-    interfaceEffect,
+    translucencyActive: backgroundOpacity < 1,
+    materialEnabled: acrylicMaterialEnabled,
   });
   const tabs = useTabStore((s) => s.tabs);
   const addTab = useTabStore((s) => s.addTab);
@@ -1256,6 +1259,7 @@ export function App({
         handleOpenTreemapping={handleOpenTreemappingIfWritable}
         handleOpenWhiteboard={handleOpenWhiteboard}
         handleOpenDeveloperTools={handleOpenDeveloperTools}
+        handleOpenBrowserTraffic={handleOpenBrowserTraffic}
         handleOpenTerminalTab={handleOpenTerminalTabIfWritable}
         handleToggleGit={handleToggleGitIfWritable}
         handleToggleSidePane={handleToggleSidePane}

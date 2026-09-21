@@ -304,6 +304,7 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
   handleOpenTreemapping,
   handleOpenWhiteboard,
   handleOpenDeveloperTools,
+  handleOpenBrowserTraffic,
   handleOpenTerminalTab,
   handleToggleGit,
   handleOpenGitReview,
@@ -1464,6 +1465,7 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
       onOpenBrowserTab={handleOpenBrowserTab}
       onOpenWhiteboard={handleOpenWhiteboard}
       onOpenDeveloperTools={handleOpenDeveloperTools}
+      onOpenBrowserTraffic={handleOpenBrowserTraffic}
       onOpenTerminalTab={handleOpenTerminalTab}
       onOpenReviewTab={handleToggleGit}
       onOpenSelectionSideConversation={handleOpenSelectionSideConversationLauncher}
@@ -1500,12 +1502,15 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
   // ErrorBoundary resetKeys 的数组如果每次 render 都重新创建，
   // 即使 workspace/task 没变化也会在 React DevTools Components 轨道里持续表现为子树 props 变化。
   const workspaceOnlyResetKeys = useMemo(() => [workspaceKey], [workspaceKey]);
-  // 窗口级亚克力根面：效果开启 + 平台材质可用（Win11 / macOS）才允许半透明根面。
-  const interfaceEffect = useZCodeStore((state) => state.interfaceEffect);
+  // 窗口级亚克力根面：表面半透明（背景不透明度<1）+「启用亚克力材料」+ 平台材质可用（Win11 / macOS）。
+  const backgroundOpacity = useZCodeStore((state) => state.backgroundOpacity);
+  const acrylicMaterialEnabled = useZCodeStore((state) => state.acrylicMaterialEnabled);
   const backgroundImage = useZCodeStore((state) => state.backgroundImage);
   const backgroundBlurPx = useZCodeStore((state) => state.backgroundBlurPx);
+  const surfaceTranslucencyActive = backgroundOpacity < 1;
   const acrylicWindowMaterialActive =
-    interfaceEffect === "acrylic" &&
+    surfaceTranslucencyActive &&
+    acrylicMaterialEnabled &&
     resolveWindowMaterialSupported({
       isDesktop,
       isMacDesktop,
@@ -1529,10 +1534,10 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
       isMacDesktop={isMacDesktop}
       isWindowsDesktop={isWindowsDesktop}
       acrylicRootSurface={acrylicWindowMaterialActive}
-      customBackground={interfaceEffect === "acrylic" && backgroundImage !== null}
+      customBackground={surfaceTranslucencyActive && backgroundImage !== null}
       headerTestId={TID_APP_HEADER}
     >
-      {backgroundImage !== null && interfaceEffect === "acrylic" ? (
+      {backgroundImage !== null && surfaceTranslucencyActive ? (
         // 自定义背景层：画在 frame 根面之上、内容之下（-z-10 仍高于祖先背景）。
         // blur 会让边缘褪透明，按模糊半径向外扩一圈避免露边。
         <div

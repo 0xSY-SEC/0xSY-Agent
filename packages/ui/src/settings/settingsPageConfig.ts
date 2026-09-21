@@ -18,11 +18,9 @@ import {
   WandSparkles,
   Keyboard,
   FileSearch,
-  Layers,
-  Square,
 } from "lucide-react";
 import { isSettingsSectionEnabled, type SettingsSectionId } from "@/lib/settingsNavigation.js";
-import type { InterfaceEffect, Theme } from "@/useTheme.js";
+import type { Theme } from "@/useTheme.js";
 
 export const THEME_MODES: Array<{
   mode: Theme;
@@ -31,15 +29,6 @@ export const THEME_MODES: Array<{
   { mode: "system", icon: Monitor },
   { mode: "zai-dark", icon: Moon },
   { mode: "zai-light", icon: Sun },
-];
-
-/** 界面效果选项：standard = 纯色表面；acrylic = 浮层/根面半透明磨砂（窗口级需 OS 材质支持）。 */
-export const INTERFACE_EFFECTS: Array<{
-  effect: InterfaceEffect;
-  icon: typeof Sun;
-}> = [
-  { effect: "standard", icon: Square },
-  { effect: "acrylic", icon: Layers },
 ];
 
 type SettingsSectionGroupId = "basics" | "agentCapabilities" | "dataAndStats";

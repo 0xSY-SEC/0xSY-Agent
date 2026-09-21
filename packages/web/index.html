@@ -61,14 +61,30 @@
         }
       })();
 
-      // 界面效果（亚克力磨砂）首帧防闪：store 初始化前先挂 class。
+      // 背景不透明度首帧防闪：store 初始化前按持久化值（含旧 interface-effect 键迁移）挂 class。
       // Web 无 OS 窗口材质，effects-acrylic 只影响浮层 token，根面保持不透明，安全。
       (() => {
         try {
+          var raw = localStorage.getItem("zcode-background-opacity");
+          var opacity;
+          if (raw !== null && raw.trim() !== "") {
+            opacity = Number(raw);
+          } else if (localStorage.getItem("zcode-interface-effect") === "acrylic") {
+            var legacy = localStorage.getItem("zcode-acrylic-opacity");
+            opacity =
+              legacy !== null && legacy.trim() !== ""
+                ? Number(legacy)
+                : 0.55;
+          } else {
+            opacity = 1;
+          }
+          if (!isFinite(opacity)) opacity = 1;
+          opacity = Math.min(1, Math.max(0, opacity));
           if (
-            localStorage.getItem("zcode-interface-effect") === "acrylic" &&
+            opacity < 1 &&
             !(window.matchMedia && window.matchMedia("(prefers-reduced-transparency: reduce)").matches)
           ) {
+            document.documentElement.style.setProperty("--acrylic-opacity", String(opacity));
             document.documentElement.classList.add("effects-acrylic");
           }
         } catch {

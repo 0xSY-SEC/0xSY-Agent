@@ -4,10 +4,10 @@ import "@zcode/ui/styles.css";
 import {
   ResourceManagerApp,
   ZCodeIntlProvider,
-  applyInterfaceEffect,
+  applyBackgroundOpacity,
   applyUiFontSizePx,
   loadUiFontSizePx,
-  readStoredInterfaceEffect,
+  readStoredBackgroundOpacity,
   subscribeToUiFontSizeStorageChanges,
 } from "@zcode/ui";
 
@@ -47,7 +47,7 @@ function applyResourceManagerTheme(): void {
   document.documentElement.classList.toggle("theme-zai-light", appliedTheme === "zai-light");
   document.documentElement.classList.toggle("theme-zai-dark", appliedTheme === "zai-dark");
   // 独立小窗跟随主窗口的界面效果偏好；该窗未声明 OS 材质，仅浮层磨砂生效。
-  applyInterfaceEffect(readStoredInterfaceEffect());
+  applyBackgroundOpacity(readStoredBackgroundOpacity());
 }
 
 applyResourceManagerTheme();

@@ -69,3 +69,8 @@ packages/desktop/.e2e-artifacts/
 packages/desktop/.e2e-cache/
 packages/desktop/.e2e-network-capture/
 .zcode-runtime/
+
+# 本地杂物（仓库根上移后的壳目录与本地数据）
+.pnpm-shim/
+.zcode-dev-home/
+ZCode-main/

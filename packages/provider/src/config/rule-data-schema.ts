@@ -102,7 +102,9 @@ export const providerTemplateConfigRuleSchema = providerTemplateDataSchema.exten
 });
 export const builtinProviderConfigRuleSchema = providerConfigRuleSchema.extend({
   config: providerConfigDataSchema.omit({ personalModelIds: true, modelOrder: true }).extend({
-    group: providerGroupDataSchema.exclude(["standard-personal"]),
+    // 二开：允许 null 作为中性分组——内置规则不强制归属 Z.ai/BigModel 家族
+    // （内置中转等非账号渠道 provider 需要无家族挂载）。基础 schema 本就允许 null。
+    group: providerGroupDataSchema.exclude(["standard-personal"]).nullable(),
   }),
 });
 const personalProviderConfigRuleSchema = providerConfigRuleSchema

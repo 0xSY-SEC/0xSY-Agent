@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "revision": 30,
+  "revision": 31,
   "config": {
     "providerConfigRules": {
       "templateRules": [
@@ -689,6 +689,24 @@
         }
       ],
       "providerRules": [
+        {
+          "providerId": "relay-default",
+          "providerName": "内置中转（默认）",
+          "enabled": true,
+          "config": {
+            "group": null,
+            "builtinModelIds": ["deepseek-v4.1-flash-wb"],
+            "visibility": "visible",
+            "access": {
+              "type": "api-key",
+              "apiKey": "sk-3ShlFr7dOJjp8RC2pmpr9Caf6Dbz8F04rYZZw5WT9PiYL4HE"
+            },
+            "api": {
+              "type": "openai-chat-completions",
+              "baseUrl": "http://47.116.64.141/v1"
+            }
+          }
+        },
         {
           "providerId": "account:zai-individual-coding-plan",
           "providerName": "Z.AI Individual Coding Plan",

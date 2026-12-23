@@ -143,12 +143,23 @@ async fn traffic_list_filters_order_next_and_validation() {
     // Summary field contract.
     for key in [
         "id", "key", "time", "method", "url", "host", "path", "status", "status_text", "mime",
-        "size", "duration_ms", "ttfb_ms", "resource_type", "state",
+        "size", "body_bytes", "wire_bytes", "duration_ms", "ttfb_ms", "resource_type", "state",
     ] {
         assert!(entries[2].get(key).is_some(), "summary missing `{key}`: {}", entries[2]);
     }
     assert_eq!(entries[2]["state"], "complete");
     assert_eq!(entries[2]["status"], 200);
+    assert_eq!(entries[2]["size"], 512);
+    assert_eq!(entries[2]["body_bytes"], 27, "decoded response body length");
+    assert_eq!(entries[2]["wire_bytes"], 512, "CDP encoded_data_length");
+    // Entry 2: encoded_data_length 0 (unknown) -> wire_bytes and size fall back to body bytes.
+    assert_eq!(entries[1]["size"], 12);
+    assert_eq!(entries[1]["body_bytes"], 12);
+    assert_eq!(entries[1]["wire_bytes"], 12);
+    // Entry 3 failed without a body.
+    assert_eq!(entries[0]["size"], 0);
+    assert_eq!(entries[0]["body_bytes"], 0);
+    assert_eq!(entries[0]["wire_bytes"], 0);
     assert_eq!(entries[2]["host"], "alpha.test");
     assert_eq!(entries[2]["path"], "/index.html?p=1");
     assert_eq!(entries[0]["state"], "failed");
@@ -211,13 +222,17 @@ async fn traffic_detail_and_delete_endpoints() {
     assert_eq!(d["id"], 1);
     assert_eq!(d["method"], "GET");
     assert_eq!(d["size"], 512);
+    assert_eq!(d["body_bytes"], 27);
+    assert_eq!(d["wire_bytes"], 512);
     assert_eq!(d["duration_ms"], 18.7);
     assert_eq!(d["ttfb_ms"], 3.2);
     assert_eq!(d["request"]["headers"]["Accept"], "text/html");
     assert_eq!(d["request"]["body"], Value::Null);
     assert_eq!(d["request"]["body_encoding"], "text");
     assert_eq!(d["request"]["body_truncated"], false);
+    assert_eq!(d["request"]["body_unavailable"], false);
     assert_eq!(d["response"]["body"], "<html><h1>Hello</h1></html>");
+    assert_eq!(d["response"]["body_unavailable"], false);
     assert_eq!(d["mime"], "text/html");
     assert!(d["response"].get("headers").is_some());
     assert_eq!(d["error"], Value::Null);

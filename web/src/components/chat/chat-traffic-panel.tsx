@@ -24,7 +24,9 @@ import {
   statusColorClass,
   type TrafficDetail,
   type TrafficSummary,
+  trafficBodyBytes,
   trafficOwnerDotClass,
+  trafficWireBytes,
 } from "@/lib/traffic";
 import { cn, errorMessage } from "@/lib/utils";
 
@@ -150,7 +152,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
   );
   const prevSelectedKeyRef = React.useRef<string | null>(null);
   const selectedSignal = selectedSummary
-    ? `${selectedSummary.id}:${selectedSummary.status}:${selectedSummary.size}:${selectedSummary.duration_ms}:${selectedSummary.state}`
+    ? `${selectedSummary.id}:${selectedSummary.status}:${selectedSummary.size}:${selectedSummary.body_bytes ?? ""}:${selectedSummary.wire_bytes ?? ""}:${selectedSummary.duration_ms}:${selectedSummary.state}`
     : null;
   React.useEffect(() => {
     if (selectedId === null || !selectedSignal) {
@@ -176,7 +178,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
   };
 
   const handleReplay = async () => {
-    if (!detail || replaying) return;
+    if (!detail || replaying || detail.request?.body_unavailable) return;
     setReplaying(true);
     setReplayInfo(null);
     try {
@@ -388,6 +390,8 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
           filteredEntries.map((entry) => {
             const selected = entry.id === selectedId;
             const isWs = isWebSocketTraffic(entry);
+            const bodyBytes = trafficBodyBytes(entry);
+            const wireBytes = trafficWireBytes(entry);
             return (
               <button
                 key={entry.id}
@@ -436,8 +440,11 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
                       <span className="truncate">{shortTrafficOwner(entry.owner, 8)}</span>
                     </span>
                   ) : null}
-                  <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground/80">
-                    {formatBytes(entry.size)}
+                  <span
+                    className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground/80"
+                    title={`正文 ${formatBytes(bodyBytes)} · 网络传输 ${formatBytes(wireBytes)}`}
+                  >
+                    {formatBytes(bodyBytes)}
                     {entry.duration_ms !== null ? ` · ${Math.round(entry.duration_ms)}ms` : ""}
                   </span>
                 </div>
@@ -476,7 +483,10 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
                 type="button"
                 variant="outline"
                 size="xs"
-                disabled={replaying || !detail}
+                disabled={replaying || !detail || Boolean(detail.request?.body_unavailable)}
+                title={
+                  detail?.request?.body_unavailable ? "请求体不可用（抓包时未返回 postData），不可原样重放" : undefined
+                }
                 onClick={() => void handleReplay()}
                 data-testid="chat-traffic-replay-btn"
                 className="h-6 gap-1 px-2 text-[11px]"
@@ -611,6 +621,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
                         detail.mime
                       }
                       emptyHint="（无响应体）"
+                      bodyUnavailableLabel="响应体不可用（未捕获到响应正文）"
                     />
                   </>
                 )}

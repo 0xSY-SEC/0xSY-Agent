@@ -79,6 +79,8 @@ pub fn har_entry(detail: &TrafficDetail) -> Value {
         .unwrap_or_default();
     let mut content = json!({
         "size": s.size,
+        "body_bytes": s.body_bytes,
+        "wire_bytes": s.wire_bytes,
         "mimeType": s.mime.clone().unwrap_or_else(|| body_mime(&res_headers, "")),
     });
     if let Some(res) = &detail.response {
@@ -201,6 +203,8 @@ mod tests {
                 status_text: Some("OK".into()),
                 mime: Some("text/plain".into()),
                 size: 5,
+                body_bytes: 5,
+                wire_bytes: 5,
                 duration_ms: Some(30.0),
                 ttfb_ms: Some(10.0),
                 resource_type: None,
@@ -219,12 +223,14 @@ mod tests {
                 body: Some("hi 'there'".into()),
                 body_encoding: BodyEncoding::Text,
                 body_truncated: false,
+                body_unavailable: false,
             }),
             response: Some(crate::traffic::TrafficBody {
                 headers: BTreeMap::new(),
                 body: Some("hello".into()),
                 body_encoding: BodyEncoding::Text,
                 body_truncated: false,
+                body_unavailable: false,
             }),
             error: None,
             frames: Vec::new(),
@@ -239,6 +245,9 @@ mod tests {
         let h = har_entry(&d);
         assert_eq!(h["startedDateTime"], "2023-11-14T22:13:20.123Z");
         assert_eq!(h["response"]["status"], 200);
+        assert_eq!(h["response"]["content"]["size"], 5);
+        assert_eq!(h["response"]["content"]["body_bytes"], 5);
+        assert_eq!(h["response"]["content"]["wire_bytes"], 5);
         assert_eq!(h["timings"]["wait"], 10.0);
         assert_eq!(h["timings"]["receive"], 20.0);
         let doc = har_document(vec![h]);

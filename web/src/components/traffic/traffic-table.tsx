@@ -10,7 +10,9 @@ import {
   methodBadgeClass,
   statusColorClass,
   type TrafficSummary,
+  trafficBodyBytes,
   trafficOwnerDotClass,
+  trafficWireBytes,
 } from "@/lib/traffic";
 import { cn } from "@/lib/utils";
 
@@ -188,6 +190,9 @@ export function TrafficTable({
               {entries.map((entry) => {
                 const selected = entry.id === selectedId;
                 const isWs = isWebSocketTraffic(entry);
+                const bodyBytes = trafficBodyBytes(entry);
+                const wireBytes = trafficWireBytes(entry);
+                const sizeTitle = `正文 ${formatBytes(bodyBytes)} · 网络传输 ${formatBytes(wireBytes)}`;
                 return (
                   <tr
                     key={entry.id}
@@ -266,8 +271,12 @@ export function TrafficTable({
                     <td className="border-b border-border/60 px-2 py-1.5">
                       <StatusCell entry={entry} />
                     </td>
-                    <td className="border-b border-border/60 px-2 py-1.5 text-right font-mono text-[11px] text-muted-foreground tabular-nums">
-                      {formatBytes(entry.size)}
+                    <td
+                      className="border-b border-border/60 px-2 py-1.5 text-right font-mono text-[11px] text-muted-foreground tabular-nums"
+                      title={sizeTitle}
+                      data-testid={`traffic-size-${entry.id}`}
+                    >
+                      {formatBytes(bodyBytes)}
                     </td>
                     <td
                       className="truncate border-b border-border/60 px-2 py-1.5 font-mono text-[11px] text-muted-foreground"

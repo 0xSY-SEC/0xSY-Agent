@@ -164,6 +164,8 @@ export function buildTrafficDraftPrompt(
   const mediaType = payload.mediaType || "application/octet-stream";
   const sizeBytes = payload.sizeBytes;
   const reportedSizeText = payload.reportedSize !== null ? String(payload.reportedSize) : "未知";
+  const reportedBodyText = payload.reportedBodyBytes !== null ? String(payload.reportedBodyBytes) : "未知";
+  const reportedWireText = payload.reportedWireBytes !== null ? String(payload.reportedWireBytes) : "未知";
   const reportRef = `（${decision.reportFilename}）`;
   const requestBodyNote = payload.usedRequestBody
     ? "\n注：该条目的响应体为空，本报告「当前分析的是请求体（响应体为空）」。"
@@ -179,7 +181,7 @@ export function buildTrafficDraftPrompt(
 
   if (decision.imageMode === "file-only" && decision.nonInlineReason === "truncated") {
     return (
-      `请分析这个图片/二进制响应数据包（${method} ${url}，状态 ${status}，原始记录大小约 ${reportedSizeText} 字节）。\n` +
+      `请分析这个图片/二进制响应数据包（${method} ${url}，状态 ${status}，原始记录大小约 ${reportedSizeText} 字节；正文 body_bytes ${reportedBodyText} 字节 / 网络传输 wire_bytes ${reportedWireText} 字节）。\n` +
       `注意：抓包存储的响应体已被截断（仅存了前 ${sizeBytes} 字节的不完整数据），所以我**没有**把残缺图片直接作为图片发给你（避免解码报错/误判）。完整上下文见附加的报告文件${reportRef}。\n` +
       `请结合 URL 与参数分析它是什么资源、接口用途与潜在测试点；如果你需要查看完整原图或完整字节，请通过可用工具（如按原 URL 用 browser/web_fetch 获取并保存到本地再用 read 工具查看，或在需要携带会话 Cookie 时用 traffic_replay 重放该请求，或用 traffic_get 按抓包条目 ID ${detail.id} 查看存储内容）获取完整内容后再分析。${requestBodyNote}`
     );
@@ -330,13 +332,25 @@ interface RequestBodyRender {
   metaLines: string[];
 }
 
+const REQUEST_BODY_UNAVAILABLE_NOTE = "请求体不可用（抓包时未返回 postData），不可原样重放";
+const RESPONSE_BODY_UNAVAILABLE_NOTE = "响应体不可用（未捕获到响应正文）";
+
 function renderRequestBody(body: TrafficMessageBody | null | undefined): RequestBodyRender {
   if (!body || body.body === null || body.body === undefined || body.body === "") {
+    if (body?.body_unavailable) {
+      return {
+        textBlock: `> 警告：${REQUEST_BODY_UNAVAILABLE_NOTE}。`,
+        metaLines: [`- 请求体不可用 (body_unavailable): **是（${REQUEST_BODY_UNAVAILABLE_NOTE}）**`],
+      };
+    }
     return { textBlock: "（无请求体）", metaLines: [] };
   }
   const isBase64 = body.body_encoding === "base64";
   const bytes = isBase64 ? decodeBase64Safe(body.body) : new TextEncoder().encode(body.body);
   const metaLines = [
+    ...(body.body_unavailable
+      ? [`- 请求体不可用标记 (body_unavailable): **是（${REQUEST_BODY_UNAVAILABLE_NOTE}）**`]
+      : []),
     `- 请求体编码: \`${isBase64 ? "base64" : "text"}\``,
     `- 解码后字节数: ${bytes.byteLength}`,
     `- 存储时是否截断: ${body.body_truncated ? "是（不完整）" : "否"}`,
@@ -379,12 +393,23 @@ function renderRequestBody(body: TrafficMessageBody | null | undefined): Request
   };
 }
 
-function renderResponseBodySummary(payload: TrafficPacketPayload, imageMode: TrafficImageMode): string {
+function renderResponseBodySummary(
+  payload: TrafficPacketPayload,
+  imageMode: TrafficImageMode,
+  responseBodyUnavailable = false,
+): string {
+  const reportedBodyBytes = payload.reportedBodyBytes ?? payload.reportedSize;
+  const reportedWireBytes = payload.reportedWireBytes ?? payload.reportedSize;
   const lines: string[] = [
     `- 实际分析对象: ${payload.usedRequestBody ? "请求体（响应体为空，已回退）" : "响应体"}`,
     `- Body 编码: \`${payload.bodyEncoding}\``,
     `- 解码后实际字节数: ${payload.sizeBytes} 字节`,
-    `- 条目记录大小 (TrafficSummary.size): ${payload.reportedSize !== null ? `${payload.reportedSize} 字节` : "未提供"}`,
+    `- 条目正文字节数 (body_bytes): ${reportedBodyBytes !== null ? `${reportedBodyBytes} 字节` : "未提供"}`,
+    `- 条目网络传输字节数 (wire_bytes): ${reportedWireBytes !== null ? `${reportedWireBytes} 字节` : "未提供"}`,
+    `- 条目记录大小 (size，兼容旧字段): ${payload.reportedSize !== null ? `${payload.reportedSize} 字节` : "未提供"}`,
+    ...(responseBodyUnavailable
+      ? [`- 响应体不可用 (body_unavailable): **是（${RESPONSE_BODY_UNAVAILABLE_NOTE}）**`]
+      : []),
     `- 抓包存储是否截断 (body_truncated): ${payload.bodyTruncated ? "**是（仅存了部分字节，数据不完整！）**" : "否"}`,
     `- 魔数嗅探图片格式: ${sniffImageMime(payload.bytes) ?? "未识别为 PNG/JPEG/GIF/WebP"}`,
   ];
@@ -476,6 +501,11 @@ export function buildTrafficPacketReport(
       }
     })();
 
+  const requestBodyUnavailable = Boolean(detail.request?.body_unavailable);
+  const responseBodyUnavailable = Boolean(detail.response?.body_unavailable);
+  const reportedBodyBytes = payload.reportedBodyBytes ?? payload.reportedSize;
+  const reportedWireBytes = payload.reportedWireBytes ?? payload.reportedSize;
+
   const basicLines = [
     `- Method: ${detail.method || "GET"}`,
     `- URL: ${detail.url || detail.path || "（无 URL）"}`,
@@ -485,7 +515,15 @@ export function buildTrafficPacketReport(
     `- 原始 Content-Type: ${rawContentType || "（未提供）"}`,
     ...(contentDisposition ? [`- Content-Disposition: ${contentDisposition}`] : []),
     `- 耗时: ${detail.duration_ms !== null && detail.duration_ms !== undefined ? `${Math.round(detail.duration_ms)} ms` : "—"}`,
-    `- 条目记录大小 (size): ${payload.reportedSize !== null ? `${payload.reportedSize} 字节` : "—"}`,
+    `- 条目正文字节数 (body_bytes): ${reportedBodyBytes !== null ? `${reportedBodyBytes} 字节` : "—"}`,
+    `- 条目网络传输字节数 (wire_bytes): ${reportedWireBytes !== null ? `${reportedWireBytes} 字节` : "—"}`,
+    `- 条目记录大小 (size，兼容旧字段): ${payload.reportedSize !== null ? `${payload.reportedSize} 字节` : "—"}`,
+    ...(requestBodyUnavailable
+      ? [`- 请求体不可用 (body_unavailable): **是（${REQUEST_BODY_UNAVAILABLE_NOTE}）**`]
+      : []),
+    ...(responseBodyUnavailable
+      ? [`- 响应体不可用 (body_unavailable): **是（${RESPONSE_BODY_UNAVAILABLE_NOTE}）**`]
+      : []),
     `- 来源会话 (session_id): ${detail.session_id || "未知"}`,
     `- 抓包条目 ID: ${detail.id}`,
     `- 抓包来源: ${detail.source || "browser"}${detail.owner ? ` / owner=${detail.owner}` : ""}`,
@@ -507,6 +545,8 @@ export function buildTrafficPacketReport(
     "",
     modeExplain,
     ...(payload.usedRequestBody ? ["", "> 注意：当前分析的是请求体（响应体为空）。"] : []),
+    ...(requestBodyUnavailable ? ["", `> 警告：${REQUEST_BODY_UNAVAILABLE_NOTE}。`] : []),
+    ...(responseBodyUnavailable ? ["", `> 警告：${RESPONSE_BODY_UNAVAILABLE_NOTE}。`] : []),
     "",
     "## 基本信息",
     "",
@@ -532,7 +572,7 @@ export function buildTrafficPacketReport(
     renderHeaders(detail.response?.headers),
     "",
     "### 响应 Body 摘要",
-    renderResponseBodySummary(payload, imageMode),
+    renderResponseBodySummary(payload, imageMode, responseBodyUnavailable),
     "",
   ];
 

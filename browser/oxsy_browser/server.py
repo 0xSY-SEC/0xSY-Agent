@@ -602,6 +602,9 @@ class Sidecar:
             result["tabs"] = state["tabs"]
             result["state_text"] = state["state_text"]
             result["elements"] = state["elements"]
+            for key in ("elements_total", "elements_truncated"):
+                if key in state:
+                    result[key] = state[key]
         else:
             loc = await engine.get_location()
             result["url"] = loc["url"]
@@ -638,7 +641,7 @@ class Sidecar:
         action = params.get("action")
         if not isinstance(action, str) or not action:
             raise RpcError("act requires an 'action' string")
-        if self._control_mode == "human" and action != "get_state":
+        if self._control_mode == "human" and action not in ("get_state", "find_elements"):
             raise RpcError("browser is under user control (human takeover)")
         secret_name: str | None = None
         secret_value: str | None = None
@@ -668,7 +671,7 @@ class Sidecar:
         owner, _tab_handle = self._owner_params(params)
         if owner is not None:
             return await self._owner_act(engine, owner, params)
-        if self._control_mode == "human" and action != "get_state":
+        if self._control_mode == "human" and action not in ("get_state", "find_elements"):
             raise RpcError("browser is under user control (human takeover)")
 
         try:
@@ -739,6 +742,14 @@ class Sidecar:
 
             if action == "get_state":
                 return await self._act_result(engine, "Got page state", with_state=True)
+
+            if action == "find_elements":
+                result = await engine.find_elements(
+                    text=params.get("text"),
+                    tag=params.get("tag"),
+                    limit=params.get("limit"),
+                )
+                return self.redact(result)
 
             if action == "screenshot":
                 full_page = bool(params.get("full_page", False))

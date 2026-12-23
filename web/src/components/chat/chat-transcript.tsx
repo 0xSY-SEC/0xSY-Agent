@@ -4,6 +4,8 @@ import { CircleAlert, CircleStop, GitBranch, Pencil, RotateCcw } from "lucide-re
 import * as React from "react";
 import { BrandMark } from "@/components/brand-mark";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { useElapsedSeconds } from "@/hooks/use-ticker";
+import { formatElapsed } from "@/lib/format";
 import type { Phase } from "@/lib/stream";
 import type { TimelineItem, ToolItem, UserItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -43,7 +45,8 @@ function AssistantAvatar({ className }: { className?: string }) {
   );
 }
 
-function ThinkingRow() {
+function ThinkingRow({ startedAt }: { startedAt?: number | null }) {
+  const elapsedSeconds = useElapsedSeconds(startedAt, true);
   return (
     <div className="flex items-center gap-3" role="status" aria-live="polite">
       <AssistantAvatar />
@@ -54,6 +57,9 @@ function ThinkingRow() {
           <span className="oxsy-dot" />
         </span>
         <span>思考中…</span>
+        <span className="font-mono text-[11px] tabular-nums text-muted-foreground/70" data-testid="thinking-elapsed">
+          {formatElapsed(elapsedSeconds)}
+        </span>
       </div>
     </div>
   );
@@ -92,6 +98,7 @@ export function ChatTranscript({
   items,
   phase,
   running,
+  runStartedAt,
   onOpenSubagent,
   onFork,
   onRetry,
@@ -101,6 +108,8 @@ export function ChatTranscript({
   items: TimelineItem[];
   phase: Phase;
   running: boolean;
+  /** Epoch ms when the active run started (drives the live thinking elapsed timer). */
+  runStartedAt?: number | null;
   onOpenSubagent?: (id: string) => void;
   onFork?: (item: TimelineItem) => void;
   onRetry?: (item: UserItem) => void;
@@ -283,7 +292,7 @@ export function ChatTranscript({
               return null;
           }
         })}
-        {showThinking ? <ThinkingRow /> : null}
+        {showThinking ? <ThinkingRow startedAt={runStartedAt} /> : null}
       </div>
 
       <Dialog

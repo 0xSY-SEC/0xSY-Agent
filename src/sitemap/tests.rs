@@ -488,6 +488,7 @@ fn script_headers_only_response_does_not_block_later_full_body() {
     assert_eq!(after["nodes"][0]["endpoint"]["hidden"], true);
 }
 
+#[test]
 fn js_and_traffic_merge_into_one_record_with_combined_metadata() {
     let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
     let store = mem_store(&traffic);

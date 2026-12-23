@@ -8,7 +8,10 @@
 
 use crate::browser::{BrowserPool, resolve_pool_for_tool};
 use crate::traffic::replay::{execute_replay, parse_replay_input};
-use crate::traffic::{TrafficDetail, TrafficFilter};
+use crate::traffic::{
+    BodyEncoding, TrafficBody, TrafficDetail, TrafficFilter, base64_decode, base64_encode,
+    is_textual_mime,
+};
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -133,6 +136,8 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
                 "url": e.url,
                 "mime": e.mime,
                 "size": e.size,
+                "body_bytes": e.body_bytes,
+                "wire_bytes": e.wire_bytes,
                 "source": e.source,
                 "session_id": e.session_id,
             });
@@ -175,15 +180,23 @@ impl Tool for TrafficGetTool {
 
     fn description(&self) -> &str {
         "Get full request/response headers and bodies (plus WebSocket frames and error info when present) \
-for one captured traffic entry by numeric `id` (from `traffic_query` or the traffic panel). Large bodies \
-and frame lists are truncated for context size."
+for one captured traffic entry by numeric `id` (from `traffic_query` or the traffic panel). Bodies are \
+returned as decoded raw bytes and paginated: by default at most 8192 bytes per body are returned. Use \
+`body_offset` (byte offset, default 0) and `body_limit` (max bytes per body, default 8192, clamped \
+1..=65536) to page through larger bodies, and `which` (both|request|response, default both) to select \
+which body to return. Each body includes `body_encoding` (text|base64), `body_truncated`, `body_offset`, \
+`body_limit`, `body_total_bytes`, `body_unavailable`, `next_body_offset` (pass as the next `body_offset` \
+when non-null) and `body_hint`. Frame lists are still truncated for context size."
     }
 
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "id": { "type": "integer", "minimum": 0, "description": "Numeric traffic entry id." }
+                "id": { "type": "integer", "minimum": 0, "description": "Numeric traffic entry id." },
+                "body_offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Byte offset into the decoded body (default 0)." },
+                "body_limit": { "type": "integer", "minimum": 1, "maximum": 65536, "default": 8192, "description": "Maximum decoded body bytes to return per body (default 8192, clamped 1..=65536)." },
+                "which": { "type": "string", "enum": ["both", "request", "response"], "default": "both", "description": "Which body to return (default both)." }
             },
             "required": ["id"]
         })
@@ -205,6 +218,21 @@ and frame lists are truncated for context size."
         if input.get("id").and_then(Value::as_u64).is_none() {
             return Err("traffic_get: `id` is required and must be a non-negative integer".into());
         }
+        if let Some(offset) = input.get("body_offset").filter(|v| !v.is_null()) {
+            if offset.as_u64().is_none() {
+                return Err("traffic_get: `body_offset` must be a non-negative integer".into());
+            }
+        }
+        if let Some(limit) = input.get("body_limit").filter(|v| !v.is_null()) {
+            if limit.as_u64().is_none() {
+                return Err("traffic_get: `body_limit` must be a non-negative integer".into());
+            }
+        }
+        if let Some(which) = input.get("which").filter(|v| !v.is_null()) {
+            if !matches!(which.as_str(), Some("both" | "request" | "response")) {
+                return Err("traffic_get: `which` must be one of \"both\", \"request\", \"response\"".into());
+            }
+        }
         Ok(())
     }
 
@@ -213,15 +241,29 @@ and frame lists are truncated for context size."
             return Ok(ToolResult::error(e));
         }
         let id = input.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let body_offset = input
+            .get("body_offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(usize::MAX as u64) as usize;
+        let body_limit = input
+            .get("body_limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_BODY_LIMIT as u64)
+            .clamp(1, MAX_BODY_LIMIT as u64) as usize;
+        let which = input.get("which").and_then(Value::as_str).unwrap_or("both");
         let pool = pool_for(&self.pool, ctx);
         let Some(detail) = pool.traffic_store().get(id) else {
             return Ok(ToolResult::error(format!("traffic entry {id} not found"))
                 .with_summary(format!("traffic_get → {id} not found")));
         };
-        let text = format_detail_for_model(&detail);
+        let text = format_detail_for_model(&detail, body_offset, body_limit, which);
         Ok(ToolResult::ok(text).with_summary(format!("traffic_get → #{id}")))
     }
 }
+
+const DEFAULT_BODY_LIMIT: usize = 8192;
+const MAX_BODY_LIMIT: usize = 65536;
 
 fn cut_chars(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max).collect();
@@ -231,24 +273,167 @@ fn cut_chars(s: &str, max: usize) -> String {
     out
 }
 
-fn format_detail_for_model(d: &TrafficDetail) -> String {
-    let mut req_v = Value::Null;
-    if let Some(r) = &d.request {
-        req_v = json!({
-            "headers": r.headers,
-            "body": r.body.as_deref().map(|b| cut_chars(b, 20_000)),
+fn format_byte_count(n: usize) -> String {
+    if n >= 1024 {
+        format!("{:.1} KB", n as f64 / 1024.0)
+    } else {
+        format!("{n} bytes")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_body_hint(
+    label: &str,
+    total: usize,
+    start: usize,
+    end: usize,
+    next: Option<usize>,
+    capture_truncated: bool,
+    limit: usize,
+    unavailable: bool,
+) -> Option<String> {
+    if unavailable && total == 0 {
+        return Some(format!(
+            "{label} body is unavailable (captured without body data)."
+        ));
+    }
+    if let Some(next) = next {
+        return Some(format!(
+            "{label} body is {total} bytes ({}); showing bytes {start}-{end}. Request more with body_offset={next}&body_limit={limit}",
+            format_byte_count(total)
+        ));
+    }
+    if start > 0 {
+        return Some(format!(
+            "{label} body is {total} bytes ({}); showing bytes {start}-{end}. Set body_offset=0 to read from the start.",
+            format_byte_count(total)
+        ));
+    }
+    if capture_truncated {
+        return Some(format!(
+            "{label} body capture was truncated at {total} bytes; the remaining bytes were not captured."
+        ));
+    }
+    None
+}
+
+fn format_body_block(
+    label: &str,
+    r: &TrafficBody,
+    fallback_mime: Option<&str>,
+    offset: usize,
+    limit: usize,
+    included: bool,
+) -> Value {
+    let stored: Vec<u8> = match r.body.as_deref() {
+        Some(s) => match r.body_encoding {
+            BodyEncoding::Base64 => base64_decode(s).unwrap_or_else(|_| s.as_bytes().to_vec()),
+            BodyEncoding::Text => s.as_bytes().to_vec(),
+        },
+        None => Vec::new(),
+    };
+    let has_body = r.body.is_some();
+    let total = stored.len();
+    let mut fields = if !included {
+        json!({
+            "body": Value::Null,
             "body_encoding": r.body_encoding.as_str(),
             "body_truncated": r.body_truncated,
-        });
+            "body_offset": offset,
+            "body_limit": limit,
+            "body_total_bytes": total,
+            "body_unavailable": r.body_unavailable,
+            "next_body_offset": Value::Null,
+            "body_hint": format!("{label} body omitted by `which`; use which=both to include it."),
+        })
+    } else if !has_body {
+        json!({
+            "body": Value::Null,
+            "body_encoding": r.body_encoding.as_str(),
+            "body_truncated": r.body_truncated,
+            "body_offset": offset,
+            "body_limit": limit,
+            "body_total_bytes": 0,
+            "body_unavailable": r.body_unavailable,
+            "next_body_offset": Value::Null,
+            "body_hint": make_body_hint(label, 0, offset, offset, None, r.body_truncated, limit, r.body_unavailable),
+        })
+    } else {
+        let mime = r
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.as_str())
+            .or(fallback_mime);
+        let text_mode = match r.body_encoding {
+            BodyEncoding::Text => true,
+            BodyEncoding::Base64 => is_textual_mime(mime) && std::str::from_utf8(&stored).is_ok(),
+        };
+        let start_limit = offset.min(total);
+        let end_limit = offset.saturating_add(limit).min(total);
+        let (body_out, returned_len, encoding_out, start, end) = if text_mode {
+            let text = std::str::from_utf8(&stored).unwrap_or("");
+            let mut start = start_limit;
+            while start < total && !text.is_char_boundary(start) {
+                start += 1;
+            }
+            let mut end = end_limit;
+            if end < start {
+                end = start;
+            }
+            while end > start && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            (text[start..end].to_string(), end - start, "text", start, end)
+        } else {
+            let raw = &stored[start_limit..end_limit];
+            (base64_encode(raw), raw.len(), "base64", start_limit, end_limit)
+        };
+        let next = if end < total { Some(end) } else { None };
+        let truncated = returned_len < total || r.body_truncated;
+        let hint = make_body_hint(
+            label,
+            total,
+            start,
+            end,
+            next,
+            r.body_truncated,
+            limit,
+            r.body_unavailable,
+        );
+        json!({
+            "body": body_out,
+            "body_encoding": encoding_out,
+            "body_truncated": truncated,
+            "body_offset": offset,
+            "body_limit": limit,
+            "body_total_bytes": total,
+            "body_unavailable": r.body_unavailable,
+            "next_body_offset": next,
+            "body_hint": hint,
+        })
+    };
+    fields["headers"] = json!(r.headers);
+    fields
+}
+
+fn format_detail_for_model(d: &TrafficDetail, body_offset: usize, body_limit: usize, which: &str) -> String {
+    let include_request = which != "response";
+    let include_response = which != "request";
+    let mut req_v = Value::Null;
+    if let Some(r) = &d.request {
+        req_v = format_body_block("Request", r, None, body_offset, body_limit, include_request);
     }
     let mut res_v = Value::Null;
     if let Some(r) = &d.response {
-        res_v = json!({
-            "headers": r.headers,
-            "body": r.body.as_deref().map(|b| cut_chars(b, 20_000)),
-            "body_encoding": r.body_encoding.as_str(),
-            "body_truncated": r.body_truncated,
-        });
+        res_v = format_body_block(
+            "Response",
+            r,
+            d.summary.mime.as_deref(),
+            body_offset,
+            body_limit,
+            include_response,
+        );
     }
     let frames_v = if d.frames.is_empty() {
         json!([])
@@ -265,6 +450,18 @@ fn format_detail_for_model(d: &TrafficDetail) -> String {
             .collect();
         json!(frames)
     };
+    let mut hints: Vec<String> = Vec::new();
+    if let Some(h) = req_v.get("body_hint").and_then(Value::as_str) {
+        hints.push(h.to_string());
+    }
+    if let Some(h) = res_v.get("body_hint").and_then(Value::as_str) {
+        hints.push(h.to_string());
+    }
+    let body_hint: Value = if hints.is_empty() {
+        Value::Null
+    } else {
+        json!(hints.join(" "))
+    };
     let out = json!({
         "id": d.summary.id,
         "url": d.summary.url,
@@ -274,6 +471,12 @@ fn format_detail_for_model(d: &TrafficDetail) -> String {
         "mime": d.summary.mime,
         "state": d.summary.state.as_str(),
         "size": d.summary.size,
+        "body_bytes": d.summary.body_bytes,
+        "wire_bytes": d.summary.wire_bytes,
+        "which": which,
+        "body_offset": body_offset,
+        "body_limit": body_limit,
+        "body_hint": body_hint,
         "source": d.summary.source,
         "replayed_from": d.replayed_from,
         "session_id": d.summary.session_id,
@@ -404,7 +607,10 @@ mod tests {
     use crate::browser::BrowserManagerConfig;
     use crate::browser::policy::BrowserPolicyConfig;
     use crate::tools::util::test_support::TempDir;
-    use crate::traffic::{TrafficConfig, TrafficStore};
+    use crate::traffic::replay::{execute_replay, parse_replay_input};
+    use crate::traffic::{
+        BodyEncoding, TrafficConfig, TrafficFilter, TrafficStore, base64_decode, base64_encode,
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn make_pool(policy: BrowserPolicyConfig) -> (Arc<TrafficStore>, Arc<BrowserPool>) {
@@ -538,7 +744,470 @@ mod tests {
         assert_eq!(entries[0].source, "repeater");
         assert_eq!(entries[0].method, "POST");
         assert_eq!(entries[0].status, Some(201));
+        assert_eq!(entries[0].body_bytes, 16, "decoded replay response body length");
+        assert_eq!(entries[0].wire_bytes, 16, "no CDP wire info -> body_bytes");
+        assert_eq!(entries[0].size, 16);
 
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), srv).await;
+    }
+
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+
+    /// Spawn a local one-shot HTTP server capturing the first `expected` requests (head text,
+    /// raw body bytes) and replying `200 OK` with body `replayed-ok-body`.
+    async fn spawn_capture_server(
+        expected: usize,
+    ) -> (u16, tokio::sync::oneshot::Receiver<Vec<(String, Vec<u8>)>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut captured: Vec<(String, Vec<u8>)> = Vec::new();
+            for _ in 0..expected {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let mut buf: Vec<u8> = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    match stream.read(&mut tmp).await {
+                        Ok(0) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                        }
+                        Err(_) => break None,
+                    }
+                };
+                let Some(he) = header_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..he]).into_owned();
+                let content_length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while buf.len() < he + content_length {
+                    match stream.read(&mut tmp).await {
+                        Ok(0) => break,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        Err(_) => break,
+                    }
+                }
+                let body = buf[he..buf.len().min(he + content_length)].to_vec();
+                captured.push((head, body));
+                let resp_body = b"replayed-ok-body";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let mut out = resp.into_bytes();
+                out.extend_from_slice(resp_body);
+                let _ = stream.write_all(&out).await;
+                let _ = stream.shutdown().await;
+            }
+            let _ = tx.send(captured);
+        });
+        (port, rx)
+    }
+
+    #[tokio::test]
+    async fn traffic_get_paginates_bodies_reports_meta_and_body_unavailable() {
+        let (store, pool) = make_pool(BrowserPolicyConfig::default());
+        let big: String = (0..9000u32)
+            .map(|i| (b'a' + (i % 26) as u8) as char)
+            .collect();
+        store.handle_notification(&json!({
+            "key": "big", "phase": "request",
+            "request": {"method": "GET", "url": "http://big.test/", "headers": {}, "timestamp_ms": 1}
+        }));
+        store.handle_notification(&json!({
+            "key": "big", "phase": "response",
+            "response": {
+                "status": 200, "body": big, "body_encoding": "text", "body_truncated": false,
+                "encoded_data_length": 0, "mime": "text/plain",
+                "headers": {"Content-Type": "text/plain"}
+            }
+        }));
+        let raw: Vec<u8> = (0..10_240u32).map(|i| (i % 256) as u8).collect();
+        let b64 = base64_encode(&raw);
+        store.handle_notification(&json!({
+            "key": "bin", "phase": "request",
+            "request": {"method": "GET", "url": "http://bin.test/", "headers": {}, "timestamp_ms": 2}
+        }));
+        store.handle_notification(&json!({
+            "key": "bin", "phase": "response",
+            "response": {
+                "status": 200, "body": b64, "body_encoding": "base64", "body_bytes": raw.len(),
+                "body_truncated": false, "encoded_data_length": 10_240,
+                "mime": "application/octet-stream",
+                "headers": {"Content-Type": "application/octet-stream"}
+            }
+        }));
+        let text_b64 = base64_encode("你好, world".as_bytes());
+        store.handle_notification(&json!({
+            "key": "small", "phase": "request",
+            "request": {
+                "method": "POST", "url": "http://small.test/", "headers": {"Content-Type": "text/plain"},
+                "body": text_b64, "body_encoding": "base64", "body_unavailable": false, "timestamp_ms": 3
+            }
+        }));
+        store.handle_notification(&json!({
+            "key": "small", "phase": "response",
+            "response": {
+                "status": 200, "body": "small body", "body_encoding": "text", "body_truncated": false,
+                "encoded_data_length": 11, "mime": "text/plain", "headers": {}
+            }
+        }));
+        store.handle_notification(&json!({
+            "key": "unavail", "phase": "request",
+            "request": {
+                "method": "POST", "url": "http://unavail.test/", "headers": {},
+                "body": null, "body_unavailable": true, "body_truncated": false, "timestamp_ms": 4
+            }
+        }));
+
+        let dir = TempDir::new("traffic-get-paging");
+        let ctx = dir.ctx();
+        let g = TrafficGetTool::with_pool(pool);
+
+        // Big text body: default limit 8192, truncated, paginatable.
+        let res = g.call(json!({"id": 1}), &ctx).await.unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        let v: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(v["id"], 1);
+        assert_eq!(v["size"], 9000);
+        assert_eq!(v["body_bytes"], 9000);
+        assert_eq!(v["wire_bytes"], 9000);
+        assert_eq!(v["response"]["body_encoding"], "text");
+        assert_eq!(v["response"]["body_offset"], 0);
+        assert_eq!(v["response"]["body_limit"], 8192);
+        assert_eq!(v["response"]["body_total_bytes"], 9000);
+        assert_eq!(v["response"]["body_unavailable"], false);
+        assert_eq!(v["response"]["body_truncated"], true);
+        assert_eq!(v["response"]["next_body_offset"], 8192);
+        let first = v["response"]["body"].as_str().unwrap().to_string();
+        assert_eq!(first.len(), 8192);
+        assert_eq!(first.as_str(), &big[..8192]);
+        let hint = v["response"]["body_hint"].as_str().unwrap();
+        assert!(hint.contains("body_offset=8192") && hint.contains("body_limit=8192"), "{hint}");
+        let top_hint = v["body_hint"].as_str().unwrap();
+        assert!(top_hint.contains("body_offset=8192"), "{top_hint}");
+
+        // Second page yields the remaining bytes and no next offset.
+        let res2 = g.call(json!({"id": 1, "body_offset": 8192}), &ctx).await.unwrap();
+        let v2: Value = serde_json::from_str(&res2.content).unwrap();
+        let second = v2["response"]["body"].as_str().unwrap();
+        assert_eq!(second.len(), 808);
+        assert_eq!(format!("{first}{second}"), big);
+        assert_eq!(v2["response"]["next_body_offset"], Value::Null);
+        assert_eq!(v2["response"]["body_offset"], 8192);
+
+        // Limit is clamped to 65536; whole body fits in one page.
+        let res_clamp = g.call(json!({"id": 1, "body_limit": 100_000}), &ctx).await.unwrap();
+        let vc: Value = serde_json::from_str(&res_clamp.content).unwrap();
+        assert_eq!(vc["response"]["body_limit"], 65536);
+        assert_eq!(vc["response"]["body"].as_str().unwrap().len(), 9000);
+        assert_eq!(vc["response"]["body_truncated"], false);
+        assert_eq!(vc["response"]["next_body_offset"], Value::Null);
+
+        // Big binary base64 body: decode-slice-reencode across pages.
+        let res = g.call(json!({"id": 2}), &ctx).await.unwrap();
+        let v: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(v["response"]["body_encoding"], "base64");
+        assert_eq!(v["response"]["body_total_bytes"], 10_240);
+        assert_eq!(v["response"]["body_truncated"], true);
+        assert_eq!(v["response"]["next_body_offset"], 8192);
+        assert_eq!(v["body_bytes"], 10_240);
+        assert_eq!(v["wire_bytes"], 10_240);
+        assert_eq!(v["size"], 10_240);
+        let page1 = base64_decode(v["response"]["body"].as_str().unwrap()).unwrap();
+        assert_eq!(page1, raw[..8192]);
+
+        let res2 = g.call(json!({"id": 2, "body_offset": 8192}), &ctx).await.unwrap();
+        let v2: Value = serde_json::from_str(&res2.content).unwrap();
+        assert_eq!(v2["response"]["body_encoding"], "base64");
+        assert_eq!(v2["response"]["next_body_offset"], Value::Null);
+        let page2 = base64_decode(v2["response"]["body"].as_str().unwrap()).unwrap();
+        assert_eq!(page2, raw[8192..]);
+
+        // Small body untouched; base64 text body decoded to text; summary sizes.
+        let res = g.call(json!({"id": 3}), &ctx).await.unwrap();
+        let v: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(v["size"], 11);
+        assert_eq!(v["body_bytes"], 10);
+        assert_eq!(v["wire_bytes"], 11);
+        assert_eq!(v["response"]["body"], "small body");
+        assert_eq!(v["response"]["body_encoding"], "text");
+        assert_eq!(v["response"]["body_truncated"], false);
+        assert_eq!(v["response"]["body_total_bytes"], 10);
+        assert_eq!(v["response"]["next_body_offset"], Value::Null);
+        assert_eq!(v["response"]["body_hint"], Value::Null);
+        assert_eq!(v["request"]["body_encoding"], "text");
+        assert_eq!(v["request"]["body"], "你好, world");
+        assert_eq!(v["request"]["body_truncated"], false);
+        assert_eq!(v["request"]["body_unavailable"], false);
+
+        // body_unavailable surfaced for request with no body.
+        let res = g.call(json!({"id": 4}), &ctx).await.unwrap();
+        let v: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(v["request"]["body"], Value::Null);
+        assert_eq!(v["request"]["body_unavailable"], true);
+        assert_eq!(v["request"]["body_total_bytes"], 0);
+        assert!(
+            v["request"]["body_hint"].as_str().unwrap().contains("unavailable"),
+            "{}",
+            v["request"]
+        );
+
+        // `which` selects a single side and omits the other body.
+        let res = g.call(json!({"id": 2, "which": "response"}), &ctx).await.unwrap();
+        let v: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(v["which"], "response");
+        assert_eq!(v["request"]["body"], Value::Null);
+        assert!(v["request"]["body_hint"].as_str().unwrap().contains("omitted"));
+        assert_eq!(v["response"]["body_encoding"], "base64");
+
+        // Validation.
+        assert!(g.validate_input(&json!({"id": 1, "body_offset": "x"}), &ctx).is_err());
+        assert!(g.validate_input(&json!({"id": 1, "which": "bogus"}), &ctx).is_err());
+        assert!(g.validate_input(&json!({"id": 1, "which": "request", "body_limit": 16}), &ctx).is_ok());
+        // body_limit is clamped to 1..=65536 (0 -> 1 byte).
+        let res0 = g.call(json!({"id": 3, "body_limit": 0}), &ctx).await.unwrap();
+        let v0: Value = serde_json::from_str(&res0.content).unwrap();
+        assert_eq!(v0["response"]["body_limit"], 1);
+        assert_eq!(v0["response"]["body"].as_str().unwrap().len(), 1);
+        assert_eq!(v0["response"]["next_body_offset"], 1);
+    }
+
+    #[tokio::test]
+    async fn traffic_get_text_pagination_respects_utf8_boundaries() {
+        let (store, pool) = make_pool(BrowserPolicyConfig::default());
+        let body = "你好世界";
+        store.handle_notification(&json!({
+            "key": "u1", "phase": "request",
+            "request": {"method": "GET", "url": "http://u.test/", "headers": {}, "timestamp_ms": 1}
+        }));
+        store.handle_notification(&json!({
+            "key": "u1", "phase": "response",
+            "response": {
+                "status": 200, "body": body, "body_encoding": "text", "body_truncated": false,
+                "mime": "text/plain", "headers": {"Content-Type": "text/plain"}
+            }
+        }));
+        let dir = TempDir::new("traffic-get-utf8");
+        let ctx = dir.ctx();
+        let g = TrafficGetTool::with_pool(pool);
+        let mut collected = String::new();
+        let mut offset: u64 = 0;
+        for _ in 0..8 {
+            let res = g
+                .call(json!({"id": 1, "body_offset": offset, "body_limit": 4}), &ctx)
+                .await
+                .unwrap();
+            let v: Value = serde_json::from_str(&res.content).unwrap();
+            let slice = v["response"]["body"].as_str().unwrap().to_string();
+            assert!(!slice.is_empty());
+            assert_eq!(slice.chars().count(), 1, "limit 4 never splits a 3-byte char: {slice}");
+            assert_eq!(v["response"]["body_total_bytes"], 12);
+            collected.push_str(&slice);
+            match v["response"]["next_body_offset"].as_u64() {
+                Some(next) => offset = next,
+                None => {
+                    assert_eq!(v["response"]["body_truncated"], true);
+                    break;
+                }
+            }
+        }
+        assert_eq!(collected, body);
+    }
+
+    #[test]
+    fn base64_request_without_body_bytes_summary_uses_decoded_length() {
+        let store = TrafficStore::new(TrafficConfig::default());
+        let raw = vec![0u8, 1, 2, 3, 4, 5, 6, 7, 8];
+        store.handle_notification(&json!({
+            "key": "b64only", "phase": "request",
+            "request": {
+                "method": "POST", "url": "http://x.test/", "headers": {},
+                "body": base64_encode(&raw), "body_encoding": "base64",
+                "body_truncated": false, "timestamp_ms": 1
+            }
+        }));
+        let rows = store.query(&TrafficFilter::default());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].body_bytes, raw.len() as u64);
+        assert_eq!(rows[0].wire_bytes, raw.len() as u64);
+        assert_eq!(rows[0].size, raw.len() as u64);
+        let detail = store.get(rows[0].id).unwrap();
+        let req = detail.request.unwrap();
+        assert_eq!(req.body_encoding, BodyEncoding::Base64);
+        assert_eq!(base64_decode(req.body.as_deref().unwrap()).unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn replay_multipart_base64_preserves_raw_bytes_and_boundary() {
+        let (port, rx) = spawn_capture_server(1).await;
+        let policy = BrowserPolicyConfig { block_private: false, ..Default::default() };
+        let (store, pool) = make_pool(policy);
+        let boundary = "----oxsyBoundary7MA4YWxkTrZu0gW";
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n"
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(&[0x00, 0x01, 0x02, 0xff, 0xfe, b'\r', b'\n']);
+        raw.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let b64 = base64_encode(&raw);
+        let url = format!("http://127.0.0.1:{port}/upload");
+        store.handle_notification(&json!({
+            "key": "mp1", "phase": "request",
+            "request": {
+                "method": "POST", "url": url,
+                "headers": {
+                    "Content-Type": format!("multipart/form-data; boundary={boundary}"),
+                    "Content-Length": raw.len().to_string()
+                },
+                "body": b64, "body_encoding": "base64", "body_bytes": raw.len(),
+                "body_truncated": false, "body_unavailable": false, "timestamp_ms": 10
+            }
+        }));
+        let rows = store.query(&TrafficFilter::default());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].body_bytes, raw.len() as u64);
+        assert_eq!(rows[0].wire_bytes, raw.len() as u64);
+        assert_eq!(rows[0].size, raw.len() as u64);
+        let orig = store.get(rows[0].id).unwrap();
+        let orig_req = orig.request.unwrap();
+        assert_eq!(orig_req.body_encoding, BodyEncoding::Base64);
+        assert_eq!(base64_decode(orig_req.body.as_deref().unwrap()).unwrap(), raw);
+
+        let input = parse_replay_input(&json!({"id": 1})).unwrap();
+        let ok = execute_replay(&pool, &input).await.unwrap();
+        assert_eq!(ok.replayed_from, Some(1));
+        assert_eq!(ok.entry_id, 2);
+        let captured = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].1, raw, "raw multipart bytes forwarded unchanged");
+        let head = &captured[0].0;
+        assert!(
+            head.contains(&format!("multipart/form-data; boundary={boundary}")),
+            "boundary preserved: {head}"
+        );
+        let head_lower = head.to_ascii_lowercase();
+        assert!(
+            head_lower.contains(&format!("content-length: {}", raw.len())),
+            "content-length matches raw bytes: {head}"
+        );
+        assert_eq!(
+            head_lower.matches("content-length:").count(),
+            1,
+            "content-length not duplicated: {head}"
+        );
+
+        // Replayed entry summary + recorded request body.
+        let rows2 = store.query(&TrafficFilter::default());
+        let rep = rows2.iter().find(|s| s.id == 2).unwrap();
+        assert_eq!(rep.source, "repeater");
+        assert_eq!(rep.body_bytes, "replayed-ok-body".len() as u64);
+        assert_eq!(rep.wire_bytes, "replayed-ok-body".len() as u64);
+        assert_eq!(rep.size, "replayed-ok-body".len() as u64);
+        let d2 = store.get(2).unwrap();
+        let req2 = d2.request.unwrap();
+        assert_eq!(req2.body_encoding, BodyEncoding::Base64);
+        assert_eq!(base64_decode(req2.body.as_deref().unwrap()).unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn replay_rejects_unavailable_and_truncated_inherited_bodies_unless_overridden() {
+        let (port, rx) = spawn_capture_server(3).await;
+        let policy = BrowserPolicyConfig { block_private: false, ..Default::default() };
+        let (store, pool) = make_pool(policy);
+        let url = format!("http://127.0.0.1:{port}/post");
+        store.handle_notification(&json!({
+            "key": "un1", "phase": "request",
+            "request": {
+                "method": "POST", "url": url,
+                "headers": {"Content-Type": "text/plain", "Content-Length": "5"},
+                "body": null, "body_unavailable": true, "body_truncated": false, "timestamp_ms": 20
+            }
+        }));
+        store.handle_notification(&json!({
+            "key": "tr1", "phase": "request",
+            "request": {
+                "method": "POST", "url": url,
+                "headers": {"Content-Type": "text/plain"},
+                "body": "abc", "body_encoding": "text", "body_truncated": true, "timestamp_ms": 21
+            }
+        }));
+
+        // Inheriting an unavailable body is rejected with a clear message.
+        let err = execute_replay(&pool, &parse_replay_input(&json!({"id": 1})).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(
+            err.message.contains("unavailable") && err.message.contains("body"),
+            "{}",
+            err.message
+        );
+        // Explicit `body: null` (Some(None)) is an intentional override -> allowed.
+        let input = parse_replay_input(&json!({"id": 1, "body": null})).unwrap();
+        let ok_null = execute_replay(&pool, &input).await.unwrap();
+        assert_eq!(ok_null.replayed_from, Some(1));
+
+        // Inheriting a truncated body is rejected unless explicit body is provided.
+        let err = execute_replay(&pool, &parse_replay_input(&json!({"id": 2})).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(
+            err.message.contains("truncated") && err.message.contains("body"),
+            "{}",
+            err.message
+        );
+        // Explicit body override for the unavailable entry succeeds and fixes Content-Length.
+        let input = parse_replay_input(&json!({"id": 1, "body": "hello!"})).unwrap();
+        let ok_override = execute_replay(&pool, &input).await.unwrap();
+        assert_eq!(ok_override.replayed_from, Some(1));
+        // Explicit body override for the truncated entry succeeds.
+        let input = parse_replay_input(&json!({"id": 2, "body": "fixed"})).unwrap();
+        let ok_fixed = execute_replay(&pool, &input).await.unwrap();
+        assert_eq!(ok_fixed.replayed_from, Some(2));
+
+        let captured = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(captured.len(), 3);
+        // 1st: explicit null -> empty body.
+        assert!(captured[0].1.is_empty(), "{:?}", captured[0]);
+        // 2nd: explicit override body.
+        assert_eq!(captured[1].1.as_slice(), b"hello!");
+        let head1 = captured[1].0.to_ascii_lowercase();
+        assert!(head1.contains("content-type: text/plain"), "{}", captured[1].0);
+        assert!(head1.contains("content-length: 6"), "{}", captured[1].0);
+        assert_eq!(head1.matches("content-length:").count(), 1, "{}", captured[1].0);
+        // 3rd: explicit override for truncated entry.
+        assert_eq!(captured[2].1.as_slice(), b"fixed");
+        assert!(captured[2].0.to_ascii_lowercase().contains("content-length: 5"));
     }
 }

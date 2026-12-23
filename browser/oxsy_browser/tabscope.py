@@ -26,6 +26,13 @@ from urllib.parse import urlparse
 
 from .control import CdpControl
 from .security import DomainPolicy, UrlBlockedError
+from .state_summary import (
+    MAX_FIND_LIMIT,
+    compact_elements,
+    compact_state_text,
+    find_matching_elements,
+    parse_find_query,
+)
 
 logger = logging.getLogger("oxsy_browser.tabscope")
 
@@ -640,7 +647,7 @@ class TabScope:
                 serialized, _ser_timing = DOMTreeSerializer(
                     tree, None, paint_order_filtering=True, session_id=str(self.session.id)
                 ).serialize_accessible_elements()
-                state_text = serialized.llm_representation() or ""
+                state_text = compact_state_text(serialized.llm_representation() or "")
                 selector_map = dict(serialized.selector_map or {})
             except asyncio.TimeoutError as exc:
                 raise TabScopeError("timed out capturing tab DOM state") from exc
@@ -890,19 +897,47 @@ class TabScope:
 
     # ------------------------------------------------------------------ public API: state
 
+    @staticmethod
+    def _public_elements(elements: list[dict]) -> tuple[list[dict], dict[str, Any]]:
+        """Cap element list in responses; full list stays in the snapshot selector_map."""
+        kept, total, truncated = compact_elements(elements)
+        meta: dict[str, Any] = {"elements": kept}
+        if truncated:
+            meta["elements_total"] = total
+            meta["elements_truncated"] = True
+        return kept, meta
+
+    async def _current_snapshot(self, target_id: str) -> TabSnapshot:
+        """Reuse the cached snapshot while the live document is unchanged; else recapture."""
+        snap = self._snapshots.get(target_id)
+        if snap is not None:
+            try:
+                info = await self._doc_info(target_id)
+            except TabScopeError:
+                info = None
+            if (
+                info is not None
+                and (info.get("url") or "") == snap.doc_url
+                and info.get("timeOrigin") == snap.doc_time_origin
+            ):
+                return snap
+            self._invalidate_snapshot(target_id)
+        return await self.capture(target_id)
+
     async def state(self, owner: str, tab_handle: str | None = None) -> dict:
         binding, _created = await self.ensure_binding(owner, tab_handle or None)
         snap = await self.capture(binding.target_id)
+        _kept, element_meta = self._public_elements(snap.elements)
         return {
             "url": snap.url,
             "title": snap.title,
             "tabs": await self.tabs_list(),
             "state_text": snap.state_text,
-            "elements": snap.elements,
             "state_version": snap.version,
             "tab_id": binding.target_id,
             "owner": owner,
             "tab_handle": binding.tab_handle,
+            **element_meta,
         }
 
     async def resolve_screencast_target(self, params: dict) -> tuple[str, bool]:
@@ -949,14 +984,15 @@ class TabScope:
         }
         if with_state:
             snap = await self.capture(binding.target_id)
+            _kept, element_meta = self._public_elements(snap.elements)
             result.update(
                 {
                     "url": snap.url,
                     "title": snap.title,
                     "tabs": await self.tabs_list(),
                     "state_text": snap.state_text,
-                    "elements": snap.elements,
                     "state_version": snap.version,
+                    **element_meta,
                 }
             )
         else:
@@ -1074,6 +1110,35 @@ class TabScope:
 
         if action == "get_state":
             return await self._with_state(binding, owner, "Got page state")
+
+        if action == "find_elements":
+            try:
+                text_q, tag_q, limit = parse_find_query(params)
+            except ValueError as exc:
+                raise TabScopeError(str(exc)) from exc
+            snap = await self._current_snapshot(tid)
+            matches, total, truncated = find_matching_elements(
+                snap.elements, text=text_q, tag=tag_q, limit=limit
+            )
+            message = f"Found {total} matching element(s)"
+            if truncated:
+                message += (
+                    f" (showing {len(matches)}; narrow text/tag or raise limit up to {MAX_FIND_LIMIT})"
+                )
+            return {
+                "ok": True,
+                "message": message,
+                "url": snap.url,
+                "title": snap.title,
+                "tabs": await self.tabs_list(),
+                "elements": matches,
+                "total_matches": total,
+                "truncated": truncated,
+                "state_version": snap.version,
+                "owner": owner,
+                "tab_handle": binding.tab_handle,
+                "tab_id": binding.target_id,
+            }
 
         if action == "click":
             if index is None:

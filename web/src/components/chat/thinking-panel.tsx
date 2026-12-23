@@ -3,7 +3,12 @@
 import { Brain, ChevronDown } from "lucide-react";
 import * as React from "react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { useElapsedSeconds } from "@/hooks/use-ticker";
+import { formatElapsed } from "@/lib/format";
 import { cn } from "@/lib/utils";
+
+/** Subtle slow-reasoning hint threshold (seconds) while thinking deltas stream. */
+const THINKING_SLOW_HINT_SECONDS = 120;
 
 export interface ThinkingPanelProps {
   text: string;
@@ -23,6 +28,13 @@ export function ThinkingPanel({ text, streaming = false, compact = false, classN
   const open = manualOpen ?? streaming;
   const bodyRef = React.useRef<HTMLDivElement>(null);
   const charCount = React.useMemo(() => Array.from(text).length, [text]);
+  const [streamingSince, setStreamingSince] = React.useState<number | null>(() => (streaming ? Date.now() : null));
+  React.useEffect(() => {
+    if (streaming) setStreamingSince((prev) => prev ?? Date.now());
+    else setStreamingSince(null);
+  }, [streaming]);
+  const elapsedSeconds = useElapsedSeconds(streamingSince, streaming);
+  const showSlowHint = streaming && elapsedSeconds >= THINKING_SLOW_HINT_SECONDS;
 
   // Keep the thinking body pinned to the bottom while deltas stream in (if it overflows).
   // biome-ignore lint/correctness/useExhaustiveDependencies: text is the trigger for pinning to the bottom
@@ -81,6 +93,12 @@ export function ThinkingPanel({ text, streaming = false, compact = false, classN
                 <span className="oxsy-dot" />
               </span>
               思考中
+              <span
+                className="font-mono text-[10px] tabular-nums text-muted-foreground/75"
+                data-testid="thinking-panel-elapsed"
+              >
+                {formatElapsed(elapsedSeconds)}
+              </span>
             </span>
           ) : null}
           <ChevronDown
@@ -93,6 +111,18 @@ export function ThinkingPanel({ text, streaming = false, compact = false, classN
           />
         </button>
       </CollapsibleTrigger>
+      {showSlowHint ? (
+        <div
+          className={cn(
+            "border-t border-dashed border-amber-500/30 bg-amber-500/10 py-1 text-[11px] text-amber-700 dark:text-amber-300",
+            compact ? "px-2.5" : "px-3",
+          )}
+          data-testid="thinking-panel-slow-hint"
+          role="status"
+        >
+          模型仍在推理，已耗时 {formatElapsed(elapsedSeconds)}
+        </div>
+      ) : null}
       <CollapsibleContent>
         <div
           ref={bodyRef}

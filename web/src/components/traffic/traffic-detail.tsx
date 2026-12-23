@@ -17,7 +17,9 @@ import {
   statusColorClass,
   type TrafficDetail,
   type TrafficMessageBody,
+  trafficBodyBytes,
   trafficHarDownloadUrl,
+  trafficWireBytes,
 } from "@/lib/traffic";
 import { cn, copyText, errorMessage } from "@/lib/utils";
 
@@ -124,25 +126,49 @@ function HeadersTable({ rows }: { rows: [string, string][] }) {
   );
 }
 
+const REQUEST_BODY_UNAVAILABLE_LABEL = "请求体不可用（抓包时未返回 postData），不可原样重放";
+
+function BodyUnavailableBanner({ label }: { label: string }) {
+  return (
+    <div
+      className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+      data-testid="body-unavailable-banner"
+      role="status"
+    >
+      {label}
+    </div>
+  );
+}
+
 export function BodySection({
   body,
   mime,
   emptyHint = "（无 Body）",
+  bodyUnavailableLabel = REQUEST_BODY_UNAVAILABLE_LABEL,
 }: {
   body: TrafficMessageBody | null;
   mime: string | null;
   emptyHint?: string;
+  bodyUnavailableLabel?: string;
 }) {
   const [mode, setMode] = React.useState<"default" | "base64" | "preview">("default");
+  const unavailable = Boolean(body?.body_unavailable);
+  const unavailableBanner = unavailable ? <BodyUnavailableBanner label={bodyUnavailableLabel} /> : null;
 
   if (!body || body.body === null || body.body === undefined) {
-    return <p className="text-xs text-muted-foreground">{emptyHint}</p>;
+    return (
+      <div className="space-y-2">
+        {unavailableBanner}
+        <p className="text-xs text-muted-foreground">{emptyHint}</p>
+      </div>
+    );
   }
 
   const raw = body.body;
   if (raw === "") {
     return (
       <div className="space-y-2">
+        {unavailableBanner}
         {body.body_truncated ? <TruncatedBanner /> : null}
         <p className="text-xs text-muted-foreground">（空 Body，0 B）</p>
       </div>
@@ -158,6 +184,7 @@ export function BodySection({
 
     return (
       <div className="space-y-2.5" data-testid="traffic-body-base64">
+        {unavailableBanner}
         {body.body_truncated ? <TruncatedBanner /> : null}
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
           <span className="font-mono text-[11px]">
@@ -231,6 +258,7 @@ export function BodySection({
 
   return (
     <div className="space-y-2" data-testid="traffic-body-text-wrap">
+      {unavailableBanner}
       {body.body_truncated ? <TruncatedBanner /> : null}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
@@ -386,6 +414,9 @@ export function TrafficDetailPanel({
   const isPending = detail.state === "pending" && !isWsDetail;
   const isFailed = detail.state === "failed";
   const showWsTab = isWsDetail || detail.frames.length > 0;
+  const bodyBytes = trafficBodyBytes(detail);
+  const wireBytes = trafficWireBytes(detail);
+  const sizeTitle = `正文 ${formatBytes(bodyBytes)} · 网络传输 ${formatBytes(wireBytes)}`;
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="traffic-detail" data-entry-id={detail.id}>
@@ -419,7 +450,15 @@ export function TrafficDetailPanel({
             <span className="font-mono text-[11px] text-muted-foreground">
               {detail.duration_ms !== null ? `${Math.round(detail.duration_ms)} ms` : "—"}
             </span>
-            <span className="font-mono text-[11px] text-muted-foreground">{formatBytes(detail.size)}</span>
+            <span
+              className="font-mono text-[11px] text-muted-foreground"
+              title={sizeTitle}
+              data-testid="traffic-detail-size"
+            >
+              {wireBytes !== bodyBytes
+                ? `正文 ${formatBytes(bodyBytes)} · 传输 ${formatBytes(wireBytes)}`
+                : formatBytes(bodyBytes)}
+            </span>
           </div>
           <Button
             type="button"
@@ -655,6 +694,7 @@ export function TrafficDetailPanel({
                       detail.response.headers["Content-Type"] ?? detail.response.headers["content-type"] ?? detail.mime
                     }
                     emptyHint={isPending ? "等待响应…" : isFailed ? "（无响应体）" : "（无响应体）"}
+                    bodyUnavailableLabel="响应体不可用（未捕获到响应正文）"
                   />
                 </section>
               </>

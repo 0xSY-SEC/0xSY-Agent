@@ -342,6 +342,44 @@ async def run_main_phase(checks: Checks, tmp: Path, base: str, ws_port: int, sit
             and "PAGE-B" in (r_b.get("state_text") or ""),
             str({k: r_b.get(k) for k in ("ok", "url", "title", "owner", "tab_id")}),
         )
+        fe_a = await c.request(
+            "act",
+            {
+                "action": "find_elements",
+                "text": "hit a",
+                "tag": "button",
+                "owner": "alice",
+                "tab_handle": "alice-tab",
+            },
+        )
+        fe_b = await c.request(
+            "act", {"action": "find_elements", "text": "Hit B", "owner": "bob"}
+        )
+        checks.check(
+            "owner find_elements reuses tab snapshot (same state_version, per-tab indices)",
+            fe_a.get("ok") is True and "state_text" not in fe_a
+            and fe_a.get("state_version") == r_a.get("state_version")
+            and fe_a.get("tab_id") == alice_tid and fe_a.get("url") == base + "/a"
+            and fe_a.get("total_matches") == 1
+            and [e.get("index") for e in fe_a.get("elements") or []] == [find_button_index(r_a, "Hit A")],
+            str(fe_a)[:300],
+        )
+        checks.check(
+            "owner find_elements stays scoped to each owner's tab",
+            fe_b.get("ok") is True and fe_b.get("tab_id") == bob_tid and fe_b.get("url") == base + "/b"
+            and fe_b.get("state_version") == r_b.get("state_version")
+            and [e.get("index") for e in fe_b.get("elements") or []] == [find_button_index(r_b, "Hit B")],
+            str(fe_b)[:300],
+        )
+        try:
+            await c.request("act", {"action": "find_elements", "owner": "alice", "tab_handle": "alice-tab"})
+            checks.check("owner find_elements requires text or tag", False, "expected RPC error")
+        except RpcError as exc:
+            checks.check(
+                "owner find_elements requires text or tag",
+                "text" in str(exc) and "tag" in str(exc),
+                str(exc),
+            )
         tabs_res = await c.request("act", {"action": "tabs"})
         tabs = tabs_res.get("tabs") or []
         checks.check(

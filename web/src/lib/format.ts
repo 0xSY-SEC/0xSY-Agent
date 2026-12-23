@@ -111,6 +111,18 @@ export function formatDuration(ms: number): string {
   return `${hours}h${String(minutes % 60).padStart(2, "0")}m`;
 }
 
+/** Elapsed whole seconds for live timers: 0 → "0s", 83 → "1m23s", 3725 → "1h02m". */
+export function formatElapsed(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "0s";
+  const total = Math.floor(seconds);
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  const secs = total % 60;
+  if (minutes < 60) return `${minutes}m${String(secs).padStart(2, "0")}s`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h${String(minutes % 60).padStart(2, "0")}m`;
+}
+
 /** Compact token count: 1234 → "1.2k", 12000 → "12k", 2_000_000 → "2M". */
 export function formatTokens(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return "0";

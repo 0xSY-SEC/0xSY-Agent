@@ -22,6 +22,7 @@ import {
   type TrafficDetail,
   type TrafficStreamEvent,
   type TrafficSummary,
+  trafficBodyBytes,
   upsertTrafficSummaries,
 } from "@/lib/traffic";
 import { cn, errorMessage, isAbortError } from "@/lib/utils";
@@ -41,7 +42,8 @@ function compareTraffic(a: TrafficSummary, b: TrafficSummary, key: TrafficSortKe
       cmp = a.time - b.time;
       break;
     case "size":
-      cmp = a.size - b.size;
+      // Sort by decoded body bytes (new backend), falling back to legacy `size`.
+      cmp = trafficBodyBytes(a) - trafficBodyBytes(b);
       break;
     case "status":
       cmp = (a.status ?? -1) - (b.status ?? -1);

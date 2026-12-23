@@ -47,6 +47,7 @@ pub const BROWSER_ACTIONS: &[&str] = &[
     "extract",
     "download",
     "click_xy",
+    "find_elements",
 ];
 
 const MAX_STATE_TEXT_CHARS: usize = 20_000;
@@ -60,7 +61,10 @@ Core actions: `navigate` (`url`), `click` (`index`), `type` (`index` plus `text`
 `tabs`, `switch_tab` (`index`). Extended actions: `new_tab` (`url?`), `close_tab` (`tab_index?`), `select_option` (`index`, \
 `values` or `value`), `hover` (`index` or `x`,`y`), `press_key` (`key` e.g. Escape, Control+a), `upload_file` (`index`, \
 `file_paths`), `evaluate_js` (`script`), `extract` (`selector`, optional `attribute`, `limit`), `download` (`url` or `index`), \
-`click_xy` (`x`, `y`). Optional params on any action: `include_screenshot` (attach PNG image to result), `browser_session` \
+`click_xy` (`x`, `y`), `find_elements` (`text` and/or `tag`, optional `limit` default 20 max 50 — targeted lookup in the \
+current selector map without a full state dump; returns matching elements with their live `[index]` markers). \
+`state_text` is compacted on long listing pages (first ~30 links / ~80 interactive lines, hard char cap, omission note \
+with counts; kept `[index]` markers are never renumbered). Optional params on any action: `include_screenshot` (attach PNG image to result), `browser_session` \
 (named browser instance handle to isolate parallel browser contexts within the session), `tab_handle` (explicit shared \
 tab handle — pass the same `tab_handle` across agents only when they should take turns operating the SAME tab; by default \
 each agent gets its own tab while sharing session cookies/login state), `state_version` (optional state version from a prior \
@@ -116,8 +120,9 @@ impl Tool for BrowserTool {
                     "description": "Browser operation to perform."
                 },
                 "url": { "type": "string", "description": "Target URL (`navigate` requires it; `new_tab`/`download` optional)." },
-                "index": { "type": "integer", "minimum": 0, "description": "Element index from state_text or tab index for switch_tab." },
-                "text": { "type": "string", "description": "Text to type (`type` requires `text` or `secret`)." },
+                "index": { "type": "integer", "minimum": 0, "description": "Element index from state_text or find_elements result, or tab index for switch_tab." },
+                "text": { "type": "string", "description": "Text to type (`type` requires `text` or `secret`) or case-insensitive substring to search for (`find_elements`)." },
+                "tag": { "type": "string", "description": "HTML tag name filter for `find_elements` (e.g. `a`, `button`, `input`; case-insensitive exact tag)." },
                 "secret": { "type": "string", "description": "Secret name (`type` only): value configured via OXSY_SECRET_<NAME> or settings sensitive_data; not echoed." },
                 "submit": { "type": "boolean", "description": "Press Enter/submit after typing (`type` only; default false)." },
                 "direction": { "type": "string", "enum": ["down", "up"], "description": "Scroll direction (`scroll` only; default `down`)." },
@@ -133,7 +138,7 @@ impl Tool for BrowserTool {
                 "script": { "type": "string", "description": "JavaScript expression to evaluate for `evaluate_js`." },
                 "selector": { "type": "string", "description": "CSS selector for `extract`." },
                 "attribute": { "type": "string", "description": "Optional attribute name to extract instead of text (`extract`)." },
-                "limit": { "type": "integer", "minimum": 0, "description": "Max items to extract (`extract` optional)." },
+                "limit": { "type": "integer", "minimum": 0, "description": "Max items to return (`extract` optional; `find_elements` optional, default 20, max 50)." },
                 "x": { "type": "number", "description": "Viewport X coordinate (`click_xy`, or `hover` without index)." },
                 "y": { "type": "number", "description": "Viewport Y coordinate (`click_xy`, or `hover` without index)." },
                 "tab_index": { "type": "integer", "minimum": 0, "description": "Tab position to close (`close_tab` optional)." },
@@ -609,6 +614,28 @@ fn validate_browser_input_with_ctx(input: &Value, ctx: Option<&ToolContext>) -> 
                 return Err("browser: `click_xy` requires numeric `x` and `y`".to_string());
             }
         }
+        "find_elements" => {
+            if let Some(v) = input.get("text").filter(|v| !v.is_null()) {
+                if !v.is_string() {
+                    return Err("browser: `text` must be a string for `find_elements`".to_string());
+                }
+            }
+            if let Some(v) = input.get("tag").filter(|v| !v.is_null()) {
+                if !v.is_string() {
+                    return Err("browser: `tag` must be a string for `find_elements`".to_string());
+                }
+            }
+            if non_empty_str(input, "text").is_none() && non_empty_str(input, "tag").is_none() {
+                return Err(
+                    "browser: `find_elements` requires a non-empty `text` or `tag` string".to_string(),
+                );
+            }
+            if let Some(l) = input.get("limit").filter(|v| !v.is_null()) {
+                if l.as_u64().is_none() {
+                    return Err("browser: `limit` must be an integer >= 0".to_string());
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -755,6 +782,19 @@ fn build_sidecar_request(action: &str, input: &Value, cwd: &Path) -> (&'static s
             "x": input.get("x").and_then(Value::as_f64).unwrap_or(0.0),
             "y": input.get("y").and_then(Value::as_f64).unwrap_or(0.0),
         }),
+        "find_elements" => {
+            let mut v = json!({"action": "find_elements"});
+            if let Some(t) = non_empty_str(input, "text") {
+                v["text"] = json!(t);
+            }
+            if let Some(t) = non_empty_str(input, "tag") {
+                v["tag"] = json!(t);
+            }
+            if let Some(l) = input.get("limit").and_then(Value::as_u64) {
+                v["limit"] = json!(l);
+            }
+            v
+        }
         _ => json!({"action": action}),
     };
     ("act", params)
@@ -833,18 +873,80 @@ pub fn format_action_result(action: &str, res: &Value) -> String {
         }
         out.push('\n');
     } else if let Some(elements) = res.get("elements").and_then(Value::as_array).filter(|e| !e.is_empty()) {
-        let serialized = serde_json::to_string(elements).unwrap_or_default();
-        let (cut, truncated) = char_truncate(&serialized, MAX_STATE_TEXT_CHARS);
+        let shown = elements.len() as u64;
+        let total = res
+            .get("total_matches")
+            .and_then(Value::as_u64)
+            .unwrap_or(shown)
+            .max(shown);
+        let truncated = res
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || total > shown;
+        let block = format_elements_block(elements, total, truncated);
+        let (cut, cut_off) = char_truncate(&block, MAX_STATE_TEXT_CHARS);
         out.push_str("\nelements:\n");
         out.push_str(&cut);
-        if truncated {
-            out.push_str("...\n");
-        } else {
-            out.push('\n');
+        if cut_off {
+            out.push_str("\n... [elements truncated at 20000 chars]");
         }
+        out.push('\n');
     }
 
     out.trim_end().to_string()
+}
+
+fn format_elements_block(elements: &[Value], total: u64, truncated: bool) -> String {
+    let shown = elements.len() as u64;
+    let mut lines: Vec<String> = Vec::with_capacity(elements.len() + 2);
+    for el in elements {
+        let idx = el.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let tag = el
+            .get("tag")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .replace(['\r', '\n'], " ");
+        let text = el
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .replace(['\r', '\n'], " ");
+        let (text, _) = char_truncate(text.trim(), 120);
+        let mut line = if text.is_empty() {
+            format!("  [{idx}] <{tag}>")
+        } else {
+            format!("  [{idx}] <{tag}> \"{text}\"")
+        };
+        if let Some(attrs) = el.get("attributes").and_then(Value::as_object) {
+            let mut pairs: Vec<(&String, &Value)> = attrs
+                .iter()
+                .filter(|(k, v)| {
+                    !matches!(k.as_str(), "style" | "class")
+                        && v.as_str().is_some_and(|s| !s.trim().is_empty())
+                })
+                .collect();
+            pairs.sort_by(|a, b| a.0.cmp(b.0));
+            for (k, v) in pairs.into_iter().take(6) {
+                let raw = v
+                    .as_str()
+                    .unwrap_or("")
+                    .replace(['\r', '\n', '\t'], " ");
+                let (val, _) = char_truncate(raw.trim(), 100);
+                line.push(' ');
+                line.push_str(k);
+                line.push('=');
+                line.push_str(&val);
+            }
+        }
+        lines.push(line);
+    }
+    if truncated {
+        lines.push(format!(
+            "  ... (showing {shown} of {total} matches; narrow `text`/`tag` or raise `limit` up to 50)"
+        ));
+    }
+    lines.join("\n")
 }
 
 fn basename_of(path: &str) -> Option<&str> {
@@ -895,11 +997,11 @@ mod tests {
         assert!(!tool.always_load());
         let schema = tool.input_schema();
         assert_eq!(schema["required"], json!(["action"]));
-        assert_eq!(schema["properties"]["action"]["enum"].as_array().unwrap().len(), 21);
+        assert_eq!(schema["properties"]["action"]["enum"].as_array().unwrap().len(), 22);
         for p in [
             "include_screenshot", "browser_session", "secret", "values", "value", "key",
             "file_paths", "script", "selector", "attribute", "limit", "x", "y", "tab_index",
-            "full_page", "url", "index", "text", "submit", "direction", "amount", "seconds",
+            "full_page", "url", "index", "text", "tag", "submit", "direction", "amount", "seconds",
         ] {
             assert!(schema["properties"].get(p).is_some(), "schema missing property {p}");
         }
@@ -1002,12 +1104,24 @@ mod tests {
         assert!(check(json!({"action": "download"})).is_err());
         assert!(check(json!({"action": "click_xy", "x": 10, "y": 20})).is_ok());
         assert!(check(json!({"action": "click_xy", "x": 10})).is_err());
+        // find_elements requires non-empty text or tag; limit must be a non-negative integer.
+        assert!(check(json!({"action": "find_elements"})).is_err());
+        assert!(check(json!({"action": "find_elements", "text": "  "})).is_err());
+        assert!(check(json!({"action": "find_elements", "tag": "  "})).is_err());
+        assert!(check(json!({"action": "find_elements", "text": 42})).is_err());
+        assert!(check(json!({"action": "find_elements", "tag": 7})).is_err());
+        assert!(check(json!({"action": "find_elements", "text": "docs"})).is_ok());
+        assert!(check(json!({"action": "find_elements", "tag": "a"})).is_ok());
+        assert!(check(json!({"action": "find_elements", "text": "docs", "tag": "a", "limit": 10})).is_ok());
+        assert!(check(json!({"action": "find_elements", "text": "docs", "limit": -1})).is_err());
+        assert!(check(json!({"action": "find_elements", "text": "docs", "limit": "10"})).is_err());
     }
 
     #[test]
     fn browser_description_and_sitemap_url_extraction() {
         assert!(BROWSER_DESCRIPTION.contains("site_map"));
         assert!(BROWSER_DESCRIPTION.contains("discovering hidden API/URL paths"));
+        assert!(BROWSER_DESCRIPTION.contains("find_elements"));
         assert_eq!(
             sitemap_target_url(&json!({"url": "https://a.test/x"}), &json!({}), "ignored"),
             Some("https://a.test/x".to_string())
@@ -1208,5 +1322,50 @@ mod tests {
         let formatted = format_action_result("screenshot", &res);
         assert!(formatted.contains("screenshot_url: /api/tool-files/browser/my-shot.png"));
         assert!(formatted.chars().count() < 22_000);
+    }
+
+    #[test]
+    fn find_elements_request_and_formatted_results() {
+        let (method, params) = build_sidecar_request(
+            "find_elements",
+            &json!({"action": "find_elements", "text": "  Docs ", "tag": " A ", "limit": 5}),
+            Path::new("."),
+        );
+        assert_eq!(method, "act");
+        assert_eq!(params["action"], "find_elements");
+        assert_eq!(params["text"], "Docs");
+        assert_eq!(params["tag"], "A");
+        assert_eq!(params["limit"], 5);
+
+        let (_, tag_only) = build_sidecar_request(
+            "find_elements",
+            &json!({"action": "find_elements", "tag": "button"}),
+            Path::new("."),
+        );
+        assert_eq!(tag_only["action"], "find_elements");
+        assert_eq!(tag_only["tag"], "button");
+        assert!(tag_only.get("text").is_none());
+        assert!(tag_only.get("limit").is_none());
+
+        let res = json!({
+            "ok": true,
+            "message": "Found 5 matching element(s) (showing 2; narrow text/tag or raise limit up to 50)",
+            "url": "https://example.test/list",
+            "title": "Listing",
+            "elements": [
+                {"index": 12, "tag": "a", "text": "Docs", "attributes": {"href": "/docs", "id": "docs-link"}},
+                {"index": 18, "tag": "a", "text": "Sign in\nnow", "attributes": {"class": "noisy"}}
+            ],
+            "total_matches": 5,
+            "truncated": true
+        });
+        let formatted = format_action_result("find_elements", &res);
+        assert!(formatted.contains("Action find_elements: Found 5 matching element(s)"), "{}", formatted);
+        assert!(formatted.contains("url: https://example.test/list"), "{}", formatted);
+        assert!(formatted.contains("  [12] <a> \"Docs\" href=/docs id=docs-link"), "{}", formatted);
+        assert!(formatted.contains("  [18] <a> \"Sign in now\""), "{}", formatted);
+        assert!(!formatted.contains("class=noisy"), "{}", formatted);
+        assert!(formatted.contains("showing 2 of 5 matches"), "{}", formatted);
+        assert!(formatted.contains("raise `limit` up to 50"), "{}", formatted);
     }
 }

@@ -23,7 +23,12 @@ export interface TrafficSummary {
   status: number | null;
   status_text: string | null;
   mime: string | null;
+  /** Legacy compatibility size (old backends only send this; prefer body_bytes via trafficBodyBytes). */
   size: number;
+  /** Decoded response body bytes (new backend); absent on old responses (fall back to `size`). */
+  body_bytes?: number;
+  /** Wire / content-encoding transfer bytes (new backend); absent on old responses (fall back to `size`). */
+  wire_bytes?: number;
   duration_ms: number | null;
   ttfb_ms: number | null;
   resource_type: string | null;
@@ -45,6 +50,8 @@ export interface TrafficMessageBody {
   body: string | null;
   body_encoding: TrafficBodyEncoding;
   body_truncated: boolean;
+  /** True when the capture backend could not provide the body (e.g. missing request postData). */
+  body_unavailable?: boolean;
 }
 
 export interface TrafficWsFrame {
@@ -148,6 +155,9 @@ export function normalizeTrafficSummary(raw: unknown): TrafficSummary | null {
   const id = nullableNumber(raw.id);
   if (id === null) return null;
   const status = nullableNumber(raw.status);
+  const bodyBytes = nullableNumber(raw.body_bytes);
+  const wireBytes = nullableNumber(raw.wire_bytes);
+  const size = nullableNumber(raw.size) ?? bodyBytes ?? 0;
   return {
     id,
     key: typeof raw.key === "string" ? raw.key : String(id),
@@ -159,7 +169,9 @@ export function normalizeTrafficSummary(raw: unknown): TrafficSummary | null {
     status,
     status_text: nullableString(raw.status_text),
     mime: nullableString(raw.mime),
-    size: nullableNumber(raw.size) ?? 0,
+    size,
+    body_bytes: bodyBytes ?? size,
+    wire_bytes: wireBytes ?? size,
     duration_ms: nullableNumber(raw.duration_ms),
     ttfb_ms: nullableNumber(raw.ttfb_ms),
     resource_type: nullableString(raw.resource_type),
@@ -186,6 +198,7 @@ function normalizeMessageBody(raw: unknown): TrafficMessageBody | null {
     body: nullableString(raw.body),
     body_encoding: raw.body_encoding === "base64" || raw.bodyEncoding === "base64" ? "base64" : "text",
     body_truncated: Boolean(raw.body_truncated ?? raw.bodyTruncated),
+    body_unavailable: Boolean(raw.body_unavailable ?? raw.bodyUnavailable),
   };
 }
 
@@ -427,6 +440,18 @@ export function upsertTrafficSummaries(prev: TrafficSummary[], incoming: Traffic
   for (const entry of incoming) map.set(entry.id, entry);
   const list = Array.from(map.values()).sort((a, b) => b.id - a.id);
   return list.length > MAX_TRAFFIC_ENTRIES ? list.slice(0, MAX_TRAFFIC_ENTRIES) : list;
+}
+
+/** Decoded body byte count; falls back to legacy `size` when `body_bytes` is absent (old backend). */
+export function trafficBodyBytes(entry: Pick<TrafficSummary, "body_bytes" | "size">): number {
+  const value = entry.body_bytes;
+  return typeof value === "number" && Number.isFinite(value) ? value : entry.size;
+}
+
+/** Wire / encoded transfer byte count; falls back to legacy `size` when `wire_bytes` is absent. */
+export function trafficWireBytes(entry: Pick<TrafficSummary, "wire_bytes" | "size">): number {
+  const value = entry.wire_bytes;
+  return typeof value === "number" && Number.isFinite(value) ? value : entry.size;
 }
 
 /** Human-friendly byte count: `123 B`, `1.5 KB`, `2.3 MB`. */
@@ -681,8 +706,12 @@ export interface TrafficPacketPayload {
   bodyEncoding: "text" | "base64";
   bodyTruncated: boolean; // 来自所选 body 的 body_truncated（兼容 bodyTruncated）
   sizeBytes: number; // bytes.byteLength
-  /** 原图 size 提示：TrafficSummary 的 size 字段（响应头/条目记录的大小） */
+  /** 原图 size 提示：TrafficSummary 的 size 字段（兼容旧后端的条目记录大小） */
   reportedSize: number | null;
+  /** TrafficSummary.body_bytes（解码后的正文字节数；旧后端回退为 reportedSize）。 */
+  reportedBodyBytes: number | null;
+  /** TrafficSummary.wire_bytes（网络传输字节数；旧后端回退为 reportedSize）。 */
+  reportedWireBytes: number | null;
   /** True when response body was empty and request body was selected instead. */
   usedRequestBody: boolean;
   /** Magic-byte sniffed standard image type, if bytes start with a known image signature. */
@@ -727,6 +756,10 @@ export function extractTrafficResponsePayload(detail: TrafficDetail): TrafficPac
   const bytes = trafficBodyToBytes(normalizedSource);
   const { filename, mediaType } = inferTrafficFileName(detail, normalizedSource);
   const reportedSize = typeof detail.size === "number" && Number.isFinite(detail.size) ? detail.size : null;
+  const reportedBodyBytes =
+    typeof detail.body_bytes === "number" && Number.isFinite(detail.body_bytes) ? detail.body_bytes : reportedSize;
+  const reportedWireBytes =
+    typeof detail.wire_bytes === "number" && Number.isFinite(detail.wire_bytes) ? detail.wire_bytes : reportedSize;
 
   return {
     filename,
@@ -736,6 +769,8 @@ export function extractTrafficResponsePayload(detail: TrafficDetail): TrafficPac
     bodyTruncated: isMessageBodyTruncated(source),
     sizeBytes: bytes.byteLength,
     reportedSize,
+    reportedBodyBytes,
+    reportedWireBytes,
     usedRequestBody,
     sniffedImageMime: sniffImageMime(bytes),
   };

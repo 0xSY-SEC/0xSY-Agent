@@ -66,10 +66,26 @@ INDEX_HTML = """<!doctype html>
 <a href="/second.html" target="_blank" id="open-second">Open second tab</a>
 <div id="api">loading</div>
 <div id="echo">echo pending</div>
+<div id="upload">upload pending</div>
+<div id="upload-raw">upload raw pending</div>
+<div id="binary">binary pending</div>
+<div id="chunked">chunked pending</div>
 <script>
 fetch('/api.json').then(r => r.json()).then(d => { document.getElementById('api').textContent = 'API: ' + d.message; });
 fetch('/api/echo', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Smoke': 'yes'}, body: JSON.stringify({ping: 1})})
   .then(r => r.json()).then(d => { document.getElementById('echo').textContent = 'Echo: ' + d.echo.ping; });
+const uploadForm = new FormData();
+uploadForm.append('field', 'multipart-smoke-value');
+uploadForm.append('file', new Blob(['file-payload-123'], {type: 'text/plain'}), 'note.txt');
+fetch('/api/upload', {method: 'POST', body: uploadForm})
+  .then(r => r.json()).then(d => { document.getElementById('upload').textContent = 'Upload: ' + d.received + ':' + d.boundary_ok + ':' + d.payload_ok; });
+const rawMultipart = '--smoke-raw-boundary\\r\\nContent-Disposition: form-data; name="raw"\\r\\n\\r\\nraw-multipart-value\\r\\n--smoke-raw-boundary--\\r\\n';
+fetch('/api/upload-raw', {method: 'POST', headers: {'Content-Type': 'multipart/form-data; boundary=smoke-raw-boundary'}, body: rawMultipart})
+  .then(r => r.json()).then(d => { document.getElementById('upload-raw').textContent = 'UploadRaw: ' + d.received + ':' + d.boundary_ok; });
+const binaryPayload = new Uint8Array([0, 1, 2, 250, 251, 255, 16, 32]);
+fetch('/api/binary', {method: 'POST', headers: {'Content-Type': 'application/octet-stream'}, body: binaryPayload})
+  .then(r => r.json()).then(d => { document.getElementById('binary').textContent = 'Binary: ' + d.received + ':' + d.hex; });
+fetch('/api/chunked').then(r => r.json()).then(d => { document.getElementById('chunked').textContent = 'Chunked: ' + d.chunked; });
 </script>
 <div style="height: 2000px">spacer</div>
 </body></html>
@@ -115,6 +131,25 @@ class SmokeHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def _send_chunked(self, status, chunks, ctype="application/json"):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            for chunk in chunks:
+                self.wfile.write(("%x\r\n" % len(chunk)).encode("ascii") + chunk + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+
+    @staticmethod
+    def _multipart_boundary(content_type: str) -> str:
+        for part in content_type.split(";")[1:]:
+            name, _, value = part.strip().partition("=")
+            if name.strip().lower() == "boundary":
+                return value.strip().strip('"')
+        return ""
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
@@ -153,6 +188,11 @@ class SmokeHandler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(payload).encode("utf-8"), ctype="application/json")
         elif path == "/pixel.png":
             self._send(200, TINY_PNG, ctype="image/png")
+        elif path == "/api/chunked":
+            payload = {"ok": True, "chunked": "yes", "payload": "chunk-one-chunk-two"}
+            raw = json.dumps(payload).encode("utf-8")
+            mid = len(raw) // 2
+            self._send_chunked(200, [raw[:mid], raw[mid:]])
         else:
             self._send(404, b"<h1>404 Not Found</h1>")
 
@@ -165,6 +205,25 @@ class SmokeHandler(BaseHTTPRequestHandler):
             except Exception:
                 data = None
             payload = {"method": "POST", "echo": data, "smoke_header": self.headers.get("X-Smoke")}
+            self._send(200, json.dumps(payload).encode("utf-8"), ctype="application/json")
+        elif self.path in ("/api/upload", "/api/upload-raw"):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            content_type = self.headers.get("Content-Type") or ""
+            boundary = self._multipart_boundary(content_type)
+            boundary_bytes = ("--" + boundary).encode("utf-8") if boundary else b""
+            payload = {
+                "ok": True,
+                "received": len(raw),
+                "boundary_ok": bool(boundary_bytes) and boundary_bytes in raw,
+                "payload_ok": b"multipart-smoke-value" in raw or b"raw-multipart-value" in raw,
+                "content_type": content_type,
+            }
+            self._send(200, json.dumps(payload).encode("utf-8"), ctype="application/json")
+        elif self.path == "/api/binary":
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            payload = {"ok": True, "received": len(raw), "hex": raw.hex()}
             self._send(200, json.dumps(payload).encode("utf-8"), ctype="application/json")
         else:
             self._send(404, b"not found")
@@ -546,19 +605,85 @@ def phase_local(checks: Checks, tmp: Path, base_url: str) -> None:
             state_text[:300],
         )
 
+        # --- targeted find_elements lookup ---
+        fe_text = client.request("act", {"action": "find_elements", "text": "increment", "tag": "button"})
+        checks.check(
+            "find_elements text+tag returns matching button (no state_text)",
+            fe_text.get("ok") is True
+            and "state_text" not in fe_text
+            and isinstance(fe_text.get("total_matches"), int)
+            and fe_text.get("total_matches", 0) >= 1
+            and isinstance(fe_text.get("truncated"), bool)
+            and any(
+                e.get("tag") == "button" and "Increment" in e.get("text", "")
+                for e in (fe_text.get("elements") or [])
+            ),
+            str(fe_text)[:300],
+        )
+        checks.check(
+            "find_elements indices match current page elements",
+            all(
+                any(e["index"] == m.get("index") for e in elements)
+                for m in (fe_text.get("elements") or [])
+            ),
+            str(fe_text)[:300],
+        )
+        fe_tag = client.request("act", {"action": "find_elements", "tag": "INPUT"})
+        checks.check(
+            "find_elements tag filter is case-insensitive",
+            fe_tag.get("ok") is True
+            and len(fe_tag.get("elements") or []) == 1
+            and fe_tag["elements"][0].get("tag") == "input",
+            str(fe_tag)[:300],
+        )
+        fe_limit = client.request("act", {"action": "find_elements", "tag": "button", "limit": 1})
+        checks.check(
+            "find_elements limit truncates with total_matches/truncated",
+            fe_limit.get("ok") is True
+            and len(fe_limit.get("elements") or []) == 1
+            and fe_limit.get("total_matches", 0) >= 2
+            and fe_limit.get("truncated") is True,
+            str(fe_limit)[:300],
+        )
+        try:
+            client.request("act", {"action": "find_elements"})
+            checks.check("find_elements without text/tag returns an error", False, "expected RPC error")
+        except RpcError as exc:
+            checks.check(
+                "find_elements without text/tag returns an error",
+                "text" in str(exc) and "tag" in str(exc),
+                str(exc),
+            )
+
         # wait for the two fetch() calls to render their results into the DOM
         current = res
         seen_api = "API: hello-from-api" in state_text
         seen_echo = "Echo: 1" in state_text
+        seen_upload = "Upload: " in state_text
+        seen_upload_raw = "UploadRaw: " in state_text
+        seen_binary = "Binary: 8:000102fafbff1020" in state_text
+        seen_chunked = "Chunked: yes" in state_text
         deadline = time.monotonic() + 8.0
-        while not (seen_api and seen_echo) and time.monotonic() < deadline:
+        while (
+            not (seen_api and seen_echo and seen_upload and seen_upload_raw and seen_binary and seen_chunked)
+            and time.monotonic() < deadline
+        ):
             time.sleep(0.15)
             current = client.request("act", {"action": "get_state"})
             text_now = current.get("state_text") or ""
             seen_api = seen_api or "API: hello-from-api" in text_now
             seen_echo = seen_echo or "Echo: 1" in text_now
+            seen_upload = seen_upload or "Upload: " in text_now
+            seen_upload_raw = seen_upload_raw or "UploadRaw: " in text_now
+            seen_binary = seen_binary or "Binary: 8:000102fafbff1020" in text_now
+            seen_chunked = seen_chunked or "Chunked: yes" in text_now
         checks.check("fetch('/api.json') result visible in state_text", seen_api, (current.get("state_text") or "")[:300])
         checks.check("POST fetch('/api/echo') result visible in state_text", seen_echo, (current.get("state_text") or "")[:300])
+        checks.check(
+            "FormData/binary/chunked fetches completed in the page",
+            seen_upload and seen_upload_raw and seen_binary and seen_chunked,
+            (current.get("state_text") or "")[-400:],
+        )
 
         # --- click the counter button by index ---
         before_elements = current.get("elements") or []
@@ -770,6 +895,20 @@ def phase_local(checks: Checks, tmp: Path, base_url: str) -> None:
         except Exception as exc:
             checks.skip("public site https://example.com", f"network unavailable: {str(exc)[:120]}")
 
+        # Make sure the local upload/binary/chunked traffic notifications arrived before stop.
+        wait_until(
+            lambda: all(
+                find_complete(client.traffic, pred, method="POST" if method else None, status=200) is not None
+                for pred, method in (
+                    (lambda u: u.split("?")[0].endswith("/api/upload"), "POST"),
+                    (lambda u: u.split("?")[0].endswith("/api/upload-raw"), "POST"),
+                    (lambda u: u.split("?")[0].endswith("/api/binary"), "POST"),
+                    (lambda u: u.split("?")[0].endswith("/api/chunked"), "GET"),
+                )
+            ),
+            timeout=6.0,
+        )
+
         # --- stop ---
         stop = client.request("stop", {}, timeout=30)
         checks.check("stop -> ok:true", stop.get("ok") is True, str(stop))
@@ -830,6 +969,31 @@ def checks_traffic(checks: Checks, traffic: list[dict], index_url: str, base_url
     )
     keys = [p.get("key") for p in traffic]
     checks.check("traffic: keys are non-empty strings", all(isinstance(k, str) and k for k in keys), str(keys[:3]))
+    request_notifs = [p for p in traffic if p.get("phase") == "request"]
+    response_notifs = [p for p in traffic if p.get("phase") == "response"]
+    checks.check(
+        "traffic: every request notification carries body metadata fields",
+        all(
+            {"body", "body_encoding", "body_truncated", "body_unavailable", "body_bytes"} <= set(p["request"])
+            and p["request"]["body_encoding"] in ("text", "base64")
+            and isinstance(p["request"]["body_truncated"], bool)
+            and isinstance(p["request"]["body_unavailable"], bool)
+            and isinstance(p["request"]["body_bytes"], int)
+            and p["request"]["body_bytes"] >= 0
+            for p in request_notifs
+        ),
+        str(request_notifs[:2])[:300],
+    )
+    checks.check(
+        "traffic: every response notification carries body_bytes (0 when body null)",
+        all(
+            isinstance(p["response"].get("body_bytes"), int)
+            and p["response"]["body_bytes"] >= 0
+            and (p["response"].get("body") is not None or p["response"]["body_bytes"] == 0)
+            for p in response_notifs
+        ),
+        str(response_notifs[:2])[:300],
+    )
 
     # --- Document GET /index.html ---
     doc = find_complete(traffic, lambda u: u.split("?")[0].endswith("/index.html"), method="GET", status=200, resource_type="Document")
@@ -845,6 +1009,9 @@ def checks_traffic(checks: Checks, traffic: list[dict], index_url: str, base_url
             and any(k.lower() == "host" for k in rq["headers"])
             and rq.get("body") is None
             and rq.get("body_encoding") == "text"
+            and rq.get("body_truncated") is False
+            and rq.get("body_unavailable") is False
+            and rq.get("body_bytes") == 0
             and isinstance(rq.get("timestamp_ms"), (int, float))
             and rq["timestamp_ms"] > 1_700_000_000_000,
             str(rq)[:300],
@@ -874,6 +1041,13 @@ def checks_traffic(checks: Checks, traffic: list[dict], index_url: str, base_url
             and timing["duration_ms"] >= 0,
             f"len={rs.get('encoded_data_length')} timing={timing}",
         )
+        checks.check(
+            "traffic: /index.html response body_bytes equals decoded UTF-8 length",
+            rs.get("body_bytes") == len((rs.get("body") or "").encode("utf-8"))
+            and rs.get("body_bytes", 0) > 0
+            and rs.get("encoded_data_length", 0) >= rs.get("body_bytes", 0),
+            f"body_bytes={rs.get('body_bytes')} encoded={rs.get('encoded_data_length')}",
+        )
 
     # --- image ---
     img = find_complete(traffic, lambda u: u.split("?")[0].endswith("/pixel.png"), method="GET", status=200, resource_type="Image")
@@ -888,8 +1062,9 @@ def checks_traffic(checks: Checks, traffic: list[dict], index_url: str, base_url
             and raw == TINY_PNG
             and str(rs.get("mime", "")).startswith("image/png")
             and rs.get("body_truncated") is False
+            and rs.get("body_bytes") == len(TINY_PNG)
             and rs.get("resource_type") == "Image",
-            f"enc={rs.get('body_encoding')} mime={rs.get('mime')} len={len(raw)}",
+            f"enc={rs.get('body_encoding')} mime={rs.get('mime')} len={len(raw)} bytes={rs.get('body_bytes')}",
         )
 
     # --- fetch('/api.json') ---
@@ -906,9 +1081,10 @@ def checks_traffic(checks: Checks, traffic: list[dict], index_url: str, base_url
             parsed == {"ok": True, "message": "hello-from-api", "items": [1, 2, 3]}
             and rs.get("body_encoding") == "text"
             and rs.get("body_truncated") is False
+            and rs.get("body_bytes") == len((rs.get("body") or "").encode("utf-8"))
             and str(rs.get("mime", "")).startswith("application/json")
             and rs.get("resource_type") in ("Fetch", "XHR"),
-            f"mime={rs.get('mime')} rtype={rs.get('resource_type')} body={str(rs.get('body'))[:100]}",
+            f"mime={rs.get('mime')} rtype={rs.get('resource_type')} body_bytes={rs.get('body_bytes')} body={str(rs.get('body'))[:100]}",
         )
 
     # --- POST fetch('/api/echo') ---
@@ -925,10 +1101,13 @@ def checks_traffic(checks: Checks, traffic: list[dict], index_url: str, base_url
             "traffic: POST request body + content-type captured",
             req_json == {"ping": 1}
             and rq.get("body_encoding") == "text"
+            and rq.get("body_truncated") is False
+            and rq.get("body_unavailable") is False
+            and rq.get("body_bytes") == len((rq.get("body") or "").encode("utf-8"))
             and "application/json" in req_headers.get("content-type", "")
             and req_headers.get("x-smoke") == "yes"
             and rs.get("resource_type") in ("Fetch", "XHR"),
-            f"body={str(rq.get('body'))[:80]!r} headers_ct={req_headers.get('content-type')!r} x={req_headers.get('x-smoke')!r} rtype={rs.get('resource_type')!r}",
+            f"body={str(rq.get('body'))[:80]!r} req_bytes={rq.get('body_bytes')} headers_ct={req_headers.get('content-type')!r} x={req_headers.get('x-smoke')!r} rtype={rs.get('resource_type')!r}",
         )
         try:
             resp_json = json.loads(rs.get("body") or "")
@@ -938,6 +1117,124 @@ def checks_traffic(checks: Checks, traffic: list[dict], index_url: str, base_url
             "traffic: POST response JSON body captured",
             isinstance(resp_json, dict) and resp_json.get("echo") == {"ping": 1} and resp_json.get("smoke_header") == "yes",
             str(rs.get("body"))[:120],
+        )
+        checks.check(
+            "traffic: POST /api/echo response body_bytes equals decoded length",
+            rs.get("body_bytes") == len((rs.get("body") or "").encode("utf-8"))
+            and rs.get("body_bytes", 0) > 0,
+            f"body_bytes={rs.get('body_bytes')} body={str(rs.get('body'))[:80]}",
+        )
+
+    # --- FormData / binary / chunked fetches ---
+    upload = find_complete(traffic, lambda u: u.split("?")[0].endswith("/api/upload"), method="POST", status=200)
+    checks.check("traffic: FormData POST /api/upload captured", upload is not None, ", ".join(sorted(entries))[:300])
+    if upload:
+        rq, rs = upload["request"], upload["response"]
+        req_headers = {k.lower(): v for k, v in (rq.get("headers") or {}).items()}
+        req_ct = req_headers.get("content-type", "")
+        boundary_match = re.search(r"boundary=([^;\s]+)", req_ct, re.I)
+        boundary = boundary_match.group(1).strip('"') if boundary_match else ""
+        try:
+            raw_req = base64.b64decode(rq.get("body") or "") if rq.get("body_encoding") == "base64" else b""
+        except Exception:
+            raw_req = b""
+        try:
+            upload_resp = json.loads(rs.get("body") or "")
+        except Exception:
+            upload_resp = None
+        checks.check(
+            "traffic: FormData multipart request body captured as base64 with boundary + payload",
+            req_ct.lower().startswith("multipart/form-data")
+            and bool(boundary)
+            and rq.get("body_encoding") == "base64"
+            and rq.get("body_truncated") is False
+            and rq.get("body_unavailable") is False
+            and isinstance(rq.get("body_bytes"), int)
+            and rq["body_bytes"] > 0
+            and len(raw_req) == rq.get("body_bytes")
+            and ("--" + boundary).encode("utf-8") in raw_req
+            and b"multipart-smoke-value" in raw_req
+            and b"file-payload-123" in raw_req,
+            f"enc={rq.get('body_encoding')} bytes={rq.get('body_bytes')} decoded={len(raw_req)} unavailable={rq.get('body_unavailable')} ct={req_ct!r}",
+        )
+        checks.check(
+            "traffic: FormData upload reached server intact + response body_bytes",
+            isinstance(upload_resp, dict)
+            and upload_resp.get("ok") is True
+            and upload_resp.get("boundary_ok") is True
+            and upload_resp.get("payload_ok") is True
+            and rs.get("body_bytes") == len((rs.get("body") or "").encode("utf-8")),
+            f"resp={str(upload_resp)[:160]} body_bytes={rs.get('body_bytes')}",
+        )
+
+    upload_raw = find_complete(traffic, lambda u: u.split("?")[0].endswith("/api/upload-raw"), method="POST", status=200)
+    checks.check("traffic: raw multipart Blob POST /api/upload-raw captured", upload_raw is not None, ", ".join(sorted(entries))[:300])
+    if upload_raw:
+        rq = upload_raw["request"]
+        req_headers = {k.lower(): v for k, v in (rq.get("headers") or {}).items()}
+        try:
+            raw_req = base64.b64decode(rq.get("body") or "") if rq.get("body_encoding") == "base64" else b""
+        except Exception:
+            raw_req = b""
+        checks.check(
+            "traffic: raw multipart Blob request kept as base64 with custom boundary",
+            rq.get("body_encoding") == "base64"
+            and rq.get("body_truncated") is False
+            and rq.get("body_unavailable") is False
+            and rq.get("body_bytes") == len(raw_req)
+            and "smoke-raw-boundary" in req_headers.get("content-type", "")
+            and b"--smoke-raw-boundary" in raw_req
+            and b"raw-multipart-value" in raw_req,
+            f"enc={rq.get('body_encoding')} bytes={rq.get('body_bytes')} ct={req_headers.get('content-type')!r}",
+        )
+
+    binary = find_complete(traffic, lambda u: u.split("?")[0].endswith("/api/binary"), method="POST", status=200)
+    checks.check("traffic: binary octet-stream POST /api/binary captured", binary is not None, ", ".join(sorted(entries))[:300])
+    if binary:
+        rq, rs = binary["request"], binary["response"]
+        req_headers = {k.lower(): v for k, v in (rq.get("headers") or {}).items()}
+        expected_binary = bytes([0, 1, 2, 250, 251, 255, 16, 32])
+        try:
+            raw_req = base64.b64decode(rq.get("body") or "") if rq.get("body_encoding") == "base64" else rq.get("body", "").encode()
+        except Exception:
+            raw_req = b""
+        try:
+            binary_resp = json.loads(rs.get("body") or "")
+        except Exception:
+            binary_resp = None
+        checks.check(
+            "traffic: binary request body preserved byte-for-byte as base64",
+            "application/octet-stream" in req_headers.get("content-type", "").lower()
+            and rq.get("body_encoding") == "base64"
+            and rq.get("body_truncated") is False
+            and rq.get("body_unavailable") is False
+            and rq.get("body_bytes") == len(expected_binary)
+            and raw_req == expected_binary
+            and isinstance(binary_resp, dict)
+            and binary_resp.get("hex") == expected_binary.hex(),
+            f"enc={rq.get('body_encoding')} bytes={rq.get('body_bytes')} decoded={raw_req.hex()} resp={str(binary_resp)[:120]}",
+        )
+
+    chunked = find_complete(traffic, lambda u: u.split("?")[0].endswith("/api/chunked"), method="GET", status=200)
+    checks.check("traffic: chunked GET /api/chunked captured", chunked is not None, ", ".join(sorted(entries))[:300])
+    if chunked:
+        rs = chunked["response"]
+        try:
+            chunked_resp = json.loads(rs.get("body") or "")
+        except Exception:
+            chunked_resp = None
+        body_len = len((rs.get("body") or "").encode("utf-8"))
+        checks.check(
+            "traffic: chunked response body_bytes decoded length + encoded_data_length >= body_bytes",
+            isinstance(chunked_resp, dict)
+            and chunked_resp.get("chunked") == "yes"
+            and rs.get("body_encoding") == "text"
+            and rs.get("body_truncated") is False
+            and rs.get("body_bytes") == body_len
+            and body_len > 0
+            and isinstance(rs.get("encoded_data_length"), int)
+            and rs["encoded_data_length"] >= body_len,
+            f"body_bytes={rs.get('body_bytes')} body_len={body_len} encoded={rs.get('encoded_data_length')} resp={str(chunked_resp)[:120]}",
         )
 
     # --- form submit document ---
@@ -959,6 +1256,7 @@ def checks_traffic(checks: Checks, traffic: list[dict], index_url: str, base_url
         and redir["response"].get("status") == 302
         and redir["response"].get("body") is None
         and redir["response"].get("body_truncated") is False
+        and redir["response"].get("body_bytes") == 0
         and {k.lower(): v for k, v in (redir["response"].get("headers") or {}).items()}.get("location") == "/second.html",
         str(redir)[:300] if redir else "missing",
     )

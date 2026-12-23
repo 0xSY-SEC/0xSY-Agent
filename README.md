@@ -104,7 +104,7 @@
 - **节点详情与四种入口动作**：详情面板展示完整 URL、方法、状态、query/模板参数、来源 JS 代码片段与行号；支持「在浏览器打开」（复用 `/api/browser/view/action`）、「重放最近请求」（复用 Repeater）、「复制 cURL」、按住节点拖拽手柄拖进聊天输入框生成 `.md` 引用附件卡（或点「发给 AI 分析」，不覆盖已有草稿、不自动发送）。
 - **AI 可读 `site_map` 工具（第 19 个内置工具）**：只读分页查询 `overview` / `list_groups`（按目录前缀聚合分组，AI 可按模块逐级下钻）/ `list_endpoints`（`source="js_only"` 专找仅在 JS 中存在的隐藏接口）/ `list_scripts` / `endpoint_context`（来源代码片段），24KB 输出保护、默认按会话隔离；`browser` 工具 `navigate`/`new_tab` 成功后自动在结果末尾附一行「本站路线图已收录 X 个 JS、Y 条候选路径（Z 条未请求）」引导模型继续挖隐藏入口；`research` 子 Agent 同样可用 `site_map`。
 - **AI 操作轨迹图层（思维链地基）**：统一图模型预留 `Thought / AgentAction / Finding` 节点与 `ReasonsAbout / NextStep / TriggeredBy` 关系；本期「AI 轨迹」图层订阅会话事件流，在节点上显示模型第几轮用哪个工具触碰过、高亮最近 15 秒走过的路径边。完整思维链气泡节点图与时间回放列入下一阶段 Roadmap。
-- **浏览器/抓包健壮性**：Linux 启动的 Chrome 设置 `PR_SET_PDEATHSIG=SIGKILL`（sidecar 被硬杀不留孤儿进程），sidecar 退出时客户端收集 stderr 并记录 WARN；过滤 `data:`/`blob:` 内联请求避免撑爆流量列表与 API 负载。修复 JS 不消费 `fetch` 响应体（或 SSE/流式响应）时 Chrome 不触发 `Network.loadingFinished` 导致流量条目永久 `Pending`、无状态码的问题——对 `Fetch/XHR/EventSource/Ping/Preflight` 响应在 0.5s 宽限期后先行发出真实状态码与响应头（`loadingFinished` 到达后仍正常补全 body），大响应/流式接口在流量面板中立即可见。
+- **浏览器/抓包健壮性**：Linux 启动的 Chrome 设置 `PR_SET_PDEATHSIG=SIGKILL`（sidecar 被硬杀不留孤儿进程），sidecar 退出时客户端收集 stderr 并记录 WARN；过滤 `data:`/`blob:` 内联请求避免撑爆流量列表与 API 负载；multipart 表单上传缺失的请求体通过 CDP `Network.getRequestPostData` 回补并以 base64 保留原始字节（boundary 不变、可原样重放），取不到时标 `body_unavailable` 并禁止原样重放；`TrafficSummary` 拆分 `body_bytes`（解码正文长度）与 `wire_bytes`（含 chunked 开销的网络传输长度），前端表格显示正文大小；`traffic_get` 默认截断 >8KB 的 body 并支持 `body_offset`/`body_limit` 分页。修复 JS 不消费 `fetch` 响应体（或 SSE/流式响应）时 Chrome 不触发 `Network.loadingFinished` 导致流量条目永久 `Pending`、无状态码的问题——对 `Fetch/XHR/EventSource/Ping/Preflight` 响应在 0.5s 宽限期后先行发出真实状态码与响应头（`loadingFinished` 到达后仍正常补全 body），大响应/流式接口在流量面板中立即可见。
 
 
 ### 7. 平台日常闭环能力
@@ -112,6 +112,8 @@
 - **附件与多模态输入**：输入框支持粘贴截图/文件、拖拽、文件选择（图片缩略图、20MB 限制、失败重传）；`read` 工具支持直接读本地图片（PNG/JPEG/GIF/WEBP）与 PDF（`pdftotext` 抽文本、扫描件自动 `pdftoppm` 渲染成图片给模型看）。
 - **会话管理闭环**：首轮完成异步生成短标题（SSE `session_meta` 实时同步侧边栏）、手动重命名、全文搜索（片段摘要、不泄露 base64）、Fork 分支 / 重试 / 编辑并重发（不污染原分支）、中断状态检测（自动补齐悬空 `tool_use` 后一键继续）。
 - **上下文占用可视化**：composer 内置 `ContextMeter` 实时展示上下文 Token 与压缩阈值占用。
+- **长推理体验**：思考中实时显示已耗时（超过 120s/180s 给出慢推理提示）；会话中断空闲时自动倒计时续跑（可取消、显式停止后不自动续跑、同中断最多 2 次），不再要求用户手动点继续。
+- **浏览器 state_text 压缩与定向查找**：`state_text` 自动限制链接/交互行/字符数（默认 30 链接 / 80 行 / 10000 字符，可配 `OXSY_STATE_TEXT_MAX_LINKS|LINES|CHARS`）并附带省略摘要，`elements` 默认最多 200 项；新增 `browser action="find_elements"`（`text` / `tag` / `limit`）按文本或标签定向查找元素索引。
 
 ### 8. MCP 完整支持
 - **双传输**：本地子进程 stdio JSON-RPC 与远程 **Streamable HTTP**（`mcp-session-id` 管理、`application/json` 与 `text/event-stream` 响应、HTTP 404 会话失效自动重新初始化、`${ENV}` / `$ENV` 请求头环境变量展开）。

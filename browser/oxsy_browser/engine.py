@@ -23,6 +23,13 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .security import DomainPolicy, UrlBlockedError
+from .state_summary import (
+    MAX_FIND_LIMIT,
+    compact_elements,
+    compact_state_text,
+    find_matching_elements,
+    parse_find_query,
+)
 from .tabscope import TabScope, TabScopeError
 
 logger = logging.getLogger("oxsy_browser.engine")
@@ -544,7 +551,13 @@ class BrowserEngine:
                 title = fresh["title"]
         return {"url": url or "", "title": title or "", "tabs": await self.get_tabs()}
 
-    async def get_state(self, include_text: bool = True, include_elements: bool = True) -> dict[str, Any]:
+    async def get_state(
+        self,
+        include_text: bool = True,
+        include_elements: bool = True,
+        *,
+        max_elements: int | None = None,
+    ) -> dict[str, Any]:
         session = self._require_session()
         try:
             summary = await asyncio.wait_for(
@@ -569,7 +582,7 @@ class BrowserEngine:
         result: dict[str, Any] = {"url": url, "title": title, "tabs": tabs}
         if include_text:
             try:
-                result["state_text"] = dom_state.llm_representation()
+                result["state_text"] = compact_state_text(dom_state.llm_representation() or "")
             except Exception as exc:
                 raise EngineError(f"failed to serialize DOM state: {_clean_error(exc)}") from exc
         if include_elements:
@@ -580,8 +593,43 @@ class BrowserEngine:
                     elements.append(_element_dict(int(idx), node))
                 except Exception as exc:
                     logger.debug("failed to describe element %s: %s", idx, exc)
-            result["elements"] = elements
+            kept, total, truncated = compact_elements(elements, max_elements=max_elements)
+            result["elements"] = kept
+            if truncated:
+                result["elements_total"] = total
+                result["elements_truncated"] = True
         return result
+
+    async def find_elements(
+        self,
+        *,
+        text: str | None = None,
+        tag: str | None = None,
+        limit: Any = None,
+    ) -> dict[str, Any]:
+        """Targeted selector-map lookup by text/tag without dumping full state_text."""
+        try:
+            text_q, tag_q, lim = parse_find_query(text=text, tag=tag, limit=limit)
+        except ValueError as exc:
+            raise EngineError(str(exc)) from exc
+        # max_elements=0 returns the full selector-map element list for filtering.
+        state = await self.get_state(include_text=False, include_elements=True, max_elements=0)
+        matches, total, truncated = find_matching_elements(
+            state.get("elements"), text=text_q, tag=tag_q, limit=lim
+        )
+        message = f"Found {total} matching element(s)"
+        if truncated:
+            message += f" (showing {len(matches)}; narrow text/tag or raise limit up to {MAX_FIND_LIMIT})"
+        return {
+            "ok": True,
+            "message": message,
+            "url": state.get("url") or "",
+            "title": state.get("title") or "",
+            "tabs": state.get("tabs") or [],
+            "elements": matches,
+            "total_matches": total,
+            "truncated": truncated,
+        }
 
     # ------------------------------------------------------------------ actions
 

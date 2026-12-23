@@ -40,6 +40,7 @@ SCRIPT_MAX_BODY_BYTES = 5 * 1024 * 1024  # 5242880 bytes (5 MiB) for Script/JS r
 WS_MAX_FRAME_CHARS = 65536  # per-frame data cap for traffic_ws notifications
 
 _REQUEST_EXTRA_WAIT = 0.25  # seconds to wait for requestWillBeSentExtraInfo
+_REQUEST_BODY_TIMEOUT = 0.8  # bounded wait for Network.getRequestPostData body recovery
 _REDIRECT_EXTRA_WAIT = 0.5  # seconds to wait for the 3xx responseReceivedExtraInfo (flushed earlier when it arrives)
 _ATTR_GRACE_S = 0.2  # buffer unbound-target notifications this long for a late owner binding
 _RESPONSE_HEADERS_GRACE_S = 0.5  # emit status+headers if loadingFinished has not arrived yet
@@ -47,6 +48,28 @@ _RESPONSE_HEADERS_GRACE_S = 0.5  # emit status+headers if loadingFinished has no
 # can legitimately never emit Network.loadingFinished (unread fetch bodies, SSE / streaming
 # responses, sendBeacon), so status + headers are forwarded early after the grace period.
 _EARLY_HEADERS_RESOURCE_TYPES = frozenset({"Fetch", "XHR", "EventSource", "Ping", "Preflight"})
+
+# Content types whose request bodies must be preserved as raw bytes (base64) even when the
+# bytes happen to be valid UTF-8. Text-ish types (JSON, form-urlencoded, plain, XML, ...) stay text.
+_BINARY_CONTENT_TYPES = frozenset(
+    {
+        "application/octet-stream",
+        "application/protobuf",
+        "application/x-protobuf",
+        "application/vnd.google.protobuf",
+        "application/grpc",
+        "application/grpc+proto",
+        "application/pdf",
+        "application/zip",
+        "application/gzip",
+        "application/x-gzip",
+        "application/x-binary",
+        "application/msgpack",
+        "application/x-msgpack",
+        "application/cbor",
+    }
+)
+
 
 _NETWORK_ENABLE_PARAMS = {
     # Keep response bodies around long enough for Network.getResponseBody;
@@ -108,37 +131,150 @@ def merge_headers(primary: Any, extra: Any) -> dict[str, str]:
     return merged
 
 
-def _encode_body(result: dict, limit_bytes: int = MAX_BODY_BYTES) -> tuple[str | None, str, bool]:
-    """Turn a ``Network.getResponseBody`` result into (body, body_encoding, truncated)."""
+def _encode_body(result: dict, limit_bytes: int = MAX_BODY_BYTES) -> tuple[str | None, str, bool, int]:
+    """Turn a ``Network.getResponseBody`` result into ``(body, encoding, truncated, body_bytes)``.
+
+    ``body_bytes`` is the decoded full body byte length BEFORE truncation.
+    """
     body = result.get("body")
     if body is None:
-        return None, "text", False
+        return None, "text", False, 0
     if result.get("base64Encoded"):
         try:
             raw = base64.b64decode(body)
         except Exception:
             raw = b""
-        truncated = len(raw) > limit_bytes
+        full_bytes = len(raw)
+        truncated = full_bytes > limit_bytes
         if truncated:
             raw = raw[:limit_bytes]
-        return base64.b64encode(raw).decode("ascii"), "base64", truncated
+        return base64.b64encode(raw).decode("ascii"), "base64", truncated, full_bytes
     # textual body
+    if not isinstance(body, str):
+        body = _hval(body)
     try:
         raw = body.encode("utf-8")
     except UnicodeEncodeError:
         body = body.encode("utf-8", errors="replace").decode("utf-8")
         raw = body.encode("utf-8")
-    if len(raw) > limit_bytes:
-        return raw[:limit_bytes].decode("utf-8", errors="ignore"), "text", True
-    return body, "text", False
+    full_bytes = len(raw)
+    if full_bytes > limit_bytes:
+        return raw[:limit_bytes].decode("utf-8", errors="ignore"), "text", True, full_bytes
+    return body, "text", False, full_bytes
 
 
-def _request_body(request: dict) -> tuple[str | None, str]:
-    """Extract the request post body (text) from a requestWillBeSent ``request`` object."""
+def _header_value(headers: Any, name: str) -> str:
+    """Case-insensitive header lookup returning the last value as a plain string."""
+    lower = name.lower()
+    if not isinstance(headers, dict):
+        return ""
+    for key, value in headers.items():
+        if str(key).lower() != lower:
+            continue
+        if isinstance(value, (list, tuple)):
+            return ", ".join(_hval(v) for v in value)
+        return _hval(value)
+    return ""
+
+
+def _is_binary_content_type(content_type: str) -> bool:
+    main = content_type.split(";", 1)[0].strip().lower()
+    if not main:
+        return False
+    if main.startswith("multipart/"):
+        return True
+    if main.startswith(("image/", "audio/", "video/", "font/")):
+        return True
+    return main in _BINARY_CONTENT_TYPES
+
+
+def _format_request_body(raw: bytes | None, content_type: str) -> tuple[str | None, str, bool, int]:
+    """Encode raw request bytes as text or base64, truncating safely on byte boundaries.
+
+    Returns ``(body, body_encoding, body_truncated, body_bytes)`` where ``body_bytes`` is the
+    full decoded request body length before truncation.
+    """
+    if raw is None:
+        return None, "text", False, 0
+    total = len(raw)
+    use_base64 = _is_binary_content_type(content_type)
+    if not use_base64:
+        try:
+            text_full = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            use_base64 = True
+        else:
+            if total > MAX_BODY_BYTES:
+                # Slice by bytes; errors="ignore" drops any incomplete trailing code point so
+                # the emitted text stays valid UTF-8.
+                text = raw[:MAX_BODY_BYTES].decode("utf-8", errors="ignore")
+                return text, "text", True, total
+            return text_full, "text", False, total
+    truncated = total > MAX_BODY_BYTES
+    payload = raw[:MAX_BODY_BYTES] if truncated else raw
+    return base64.b64encode(payload).decode("ascii"), "base64", truncated, total
+
+
+def _raw_request_body(request: dict) -> bytes | None:
+    """Extract raw request body bytes from a requestWillBeSent ``request`` object."""
+    entries = request.get("postDataEntries")
+    if isinstance(entries, list):
+        chunks: list[bytes] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            encoded = entry.get("bytes")
+            if isinstance(encoded, str) and encoded:
+                try:
+                    chunks.append(base64.b64decode(encoded))
+                except Exception:
+                    pass
+        if chunks:
+            return b"".join(chunks)
     post = request.get("postData")
-    if post is None:
-        entries = request.get("postDataEntries")
-        if isinstance(entries, list) and entries:
+    if isinstance(post, str):
+        try:
+            return post.encode("utf-8")
+        except UnicodeEncodeError:
+            return post.encode("utf-8", errors="replace")
+    return None
+
+
+def _request_body(request: dict) -> tuple[str | None, str, bool, bool, int]:
+    """Extract the request post body from a requestWillBeSent ``request`` object.
+
+    Returns ``(body, body_encoding, body_truncated, body_unavailable, body_bytes)``.
+    ``body_unavailable`` is true when Chrome reported ``hasPostData`` but the body is absent
+    (the caller then attempts ``Network.getRequestPostData`` recovery).
+    """
+    raw = _raw_request_body(request)
+    content_type = _header_value(request.get("headers"), "content-type")
+    body, body_encoding, body_truncated, body_bytes = _format_request_body(raw, content_type)
+    has_post_data = request.get("hasPostData") is True
+    body_unavailable = has_post_data and raw is None
+    return body, body_encoding, body_truncated, body_unavailable, body_bytes
+
+
+def _body_from_post_data_result(result: Any, content_type: str) -> tuple[str, str, bool, int] | None:
+    """Parse a ``Network.getRequestPostData`` result into encoded body fields, or None."""
+    if not isinstance(result, dict):
+        return None
+    raw: bytes | None = None
+    post = result.get("postData")
+    if isinstance(post, str):
+        if result.get("base64Encoded"):
+            try:
+                raw = base64.b64decode(post)
+            except Exception:
+                raw = None
+        else:
+            try:
+                raw = post.encode("utf-8")
+            except UnicodeEncodeError:
+                raw = post.encode("utf-8", errors="replace")
+    if raw is None:
+        entries = result.get("postDataEntries")
+        if isinstance(entries, list):
             chunks: list[bytes] = []
             for entry in entries:
                 if not isinstance(entry, dict):
@@ -150,17 +286,11 @@ def _request_body(request: dict) -> tuple[str | None, str]:
                     except Exception:
                         pass
             if chunks:
-                post = b"".join(chunks).decode("utf-8", errors="replace")
-    if not isinstance(post, str):
-        return None, "text"
-    try:
-        raw = post.encode("utf-8")
-    except UnicodeEncodeError:
-        post = post.encode("utf-8", errors="replace").decode("utf-8")
-        raw = post.encode("utf-8")
-    if len(raw) > MAX_BODY_BYTES:
-        post = raw[:MAX_BODY_BYTES].decode("utf-8", errors="ignore")
-    return post, "text"
+                raw = b"".join(chunks)
+    if raw is None:
+        return None
+    body, body_encoding, body_truncated, body_bytes = _format_request_body(raw, content_type)
+    return body, body_encoding, body_truncated, body_bytes
 
 
 def _round_ms(value: float | None) -> float | None:
@@ -190,7 +320,16 @@ class _Hop:
     primary_headers: Any = None
     body: str | None = None
     body_encoding: str = "text"
+    body_truncated: bool = False
+    body_unavailable: bool = False
+    body_bytes: int = 0
+    has_post_data: bool = False
+    content_type: str = ""
+    body_recovery_pending: bool = False
+    body_recovery_task: asyncio.Task | None = None
+    request_flush_requested: bool = False
     extra_request_headers: dict | None = None
+    extra_request_received: bool = False
     request_emitted: bool = False
     request_timer: asyncio.TimerHandle | None = None
     request_time: float | None = None  # CDP monotonic seconds (response.timing.requestTime)
@@ -296,12 +435,10 @@ class TrafficCapture:
         for waiter in self._redirects:
             if waiter.timer is not None:
                 waiter.timer.cancel()
+            self._cancel_hop(waiter.hop)
         self._redirects.clear()
         for hop in self._hops.values():
-            if hop.request_timer is not None:
-                hop.request_timer.cancel()
-            if hop.finish_timer is not None:
-                hop.finish_timer.cancel()
+            self._cancel_hop(hop)
         self._page_sessions.clear()
         self._session_targets.clear()
         self._net_ready_targets.clear()
@@ -486,7 +623,7 @@ class TrafficCapture:
                 self._spawn(self._on_loading_finished(session_id, params))
         elif method == "Network.loadingFailed":
             if session_id is not None:
-                self._on_loading_failed(session_id, params)
+                self._spawn(self._on_loading_failed(session_id, params))
         elif method == "Network.webSocketCreated":
             if session_id is not None:
                 self._on_ws_created(session_id, params)
@@ -502,14 +639,27 @@ class TrafficCapture:
                 if isinstance(request_id, str):
                     self._ws_sockets.pop((session_id, request_id), None)
 
+    def _cancel_hop(self, hop: _Hop) -> None:
+        if hop.request_timer is not None:
+            hop.request_timer.cancel()
+            hop.request_timer = None
+        if hop.finish_timer is not None:
+            hop.finish_timer.cancel()
+            hop.finish_timer = None
+        task, hop.body_recovery_task = hop.body_recovery_task, None
+        hop.body_recovery_pending = False
+        if task is not None and not task.done():
+            task.cancel()
+
     def _drop_session_state(self, session_id: str) -> None:
         for key in [k for k in self._hops if k[0] == session_id]:
             hop = self._hops.pop(key, None)
-            if hop is not None and hop.request_timer is not None:
-                hop.request_timer.cancel()
+            if hop is not None:
+                self._cancel_hop(hop)
         for waiter in [w for w in self._redirects if w.ident[0] == session_id]:
             if waiter.timer is not None:
                 waiter.timer.cancel()
+            self._cancel_hop(waiter.hop)
             self._redirects.remove(waiter)
 
     async def _enable_network(self, session_id: str, target_id: str = "") -> None:
@@ -619,24 +769,156 @@ class TrafficCapture:
                     "headers": headers,
                     "body": hop.body,
                     "body_encoding": hop.body_encoding,
+                    "body_truncated": hop.body_truncated,
+                    "body_unavailable": hop.body_unavailable,
+                    "body_bytes": hop.body_bytes,
                     "timestamp_ms": hop.started_at_ms,
                 },
             },
         )
 
     def _flush_request(self, hop: _Hop) -> None:
-        """Emit the request notification once (after extraInfo merged, or on timeout)."""
+        """Emit the request notification once (after body recovery + extraInfo, or on timeout).
+
+        While ``Network.getRequestPostData`` recovery is in flight the request notification is
+        held back (and the flush remembered) so neither the extraInfo timer nor a response path
+        can emit a body-less request first.
+        """
         if hop.request_emitted:
             return
+        if hop.body_recovery_pending:
+            hop.request_flush_requested = True
+            return
         hop.request_emitted = True
+        hop.request_flush_requested = False
         if hop.request_timer is not None:
             hop.request_timer.cancel()
             hop.request_timer = None
         headers = merge_headers(hop.primary_headers, hop.extra_request_headers)
         self._emit_request(hop, headers)
 
-    def _emit_redirect_response(self, hop: _Hop, redirect: dict, params: dict, extra_headers: Any) -> None:
+    def _on_request_timer(self, hop: _Hop) -> None:
+        hop.request_timer = None
         self._flush_request(hop)
+
+    @staticmethod
+    def _mark_body_unavailable(hop: _Hop) -> None:
+        hop.body = None
+        hop.body_encoding = "text"
+        hop.body_truncated = False
+        hop.body_unavailable = True
+        hop.body_bytes = 0
+
+    def _start_request_body_recovery(self, hop: _Hop) -> None:
+        hop.body_recovery_pending = True
+        hop.request_flush_requested = False
+        hop.body_recovery_task = self._spawn(self._recover_request_body(hop))
+
+    async def _recover_request_body(self, hop: _Hop) -> None:
+        """Fetch the missing request post body via ``Network.getRequestPostData`` (bounded wait)."""
+        cancelled = False
+        try:
+            result = None
+            try:
+                result = await asyncio.wait_for(
+                    self._send(
+                        "Network.getRequestPostData",
+                        {"requestId": hop.request_id},
+                        hop.session_id,
+                    ),
+                    timeout=_REQUEST_BODY_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                logger.debug(
+                    "getRequestPostData timed out for %s/%s", hop.session_id, hop.request_id
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug(
+                    "getRequestPostData unavailable for %s/%s: %s",
+                    hop.session_id,
+                    hop.request_id,
+                    exc,
+                )
+            parsed = _body_from_post_data_result(result, hop.content_type)
+            if parsed is not None:
+                body, encoding, truncated, body_bytes = parsed
+                hop.body = body
+                hop.body_encoding = encoding
+                hop.body_truncated = truncated
+                hop.body_unavailable = False
+                hop.body_bytes = body_bytes
+            else:
+                self._mark_body_unavailable(hop)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            hop.body_recovery_pending = False
+            if hop.body_recovery_task is asyncio.current_task():
+                hop.body_recovery_task = None
+            if (
+                not cancelled
+                and not self._stopping
+                and hop.request_flush_requested
+                and hop.session_id in self._page_sessions
+            ):
+                self._flush_request(hop)
+
+    async def _wait_request_body(self, hop: _Hop) -> None:
+        """Await the in-flight request body recovery so responses never race a missing body."""
+        task = hop.body_recovery_task
+        if task is None:
+            hop.body_recovery_pending = False
+            return
+        if not task.done():
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(task), timeout=_REQUEST_BODY_TIMEOUT + 0.5
+                )
+            except asyncio.TimeoutError:
+                self._mark_body_unavailable(hop)
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            except asyncio.CancelledError:
+                if task.cancelled():
+                    hop.body_recovery_pending = False
+                raise
+            except Exception:
+                pass
+        elif not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                self._mark_body_unavailable(hop)
+        if hop.body_recovery_task is task:
+            hop.body_recovery_task = None
+        hop.body_recovery_pending = False
+        if hop.has_post_data and hop.body is None and not hop.body_unavailable:
+            self._mark_body_unavailable(hop)
+
+    def _emit_redirect_response(self, hop: _Hop, redirect: dict, params: dict, extra_headers: Any) -> None:
+        if hop.body_recovery_pending and not hop.request_emitted:
+            self._spawn(self._emit_redirect_response_when_ready(hop, redirect, params, extra_headers))
+            return
+        self._flush_request(hop)
+        self._emit_redirect_response_now(hop, redirect, params, extra_headers)
+
+    async def _emit_redirect_response_when_ready(
+        self, hop: _Hop, redirect: dict, params: dict, extra_headers: Any
+    ) -> None:
+        await self._wait_request_body(hop)
+        if self._stopping:
+            return
+        self._flush_request(hop)
+        self._emit_redirect_response_now(hop, redirect, params, extra_headers)
+
+    def _emit_redirect_response_now(
+        self, hop: _Hop, redirect: dict, params: dict, extra_headers: Any
+    ) -> None:
         timing = redirect.get("timing") if isinstance(redirect.get("timing"), dict) else {}
         req_time = timing.get("requestTime") if isinstance(timing.get("requestTime"), (int, float)) else None
         ttfb = None
@@ -662,6 +944,7 @@ class TrafficCapture:
                     "body": None,
                     "body_encoding": "text",
                     "body_truncated": False,
+                    "body_bytes": 0,
                     "encoded_data_length": int(redirect.get("encodedDataLength") or 0),
                     "resource_type": hop.resource_type,
                     "timing": {
@@ -726,7 +1009,9 @@ class TrafficCapture:
             started_ms = int(round(wall * 1000))
         else:
             started_ms = int(time.time() * 1000)
-        body, body_encoding = _request_body(request)
+        body, body_encoding, body_truncated, body_unavailable, body_bytes = _request_body(request)
+        content_type = _header_value(request.get("headers"), "content-type")
+        has_post_data = request.get("hasPostData") is True
         hop = _Hop(
             key=key,
             seq=seq,
@@ -738,11 +1023,20 @@ class TrafficCapture:
             primary_headers=request.get("headers"),
             body=body,
             body_encoding=body_encoding,
+            body_truncated=body_truncated,
+            body_unavailable=body_unavailable,
+            body_bytes=body_bytes,
+            has_post_data=has_post_data,
+            content_type=content_type,
             request_id=request_id,
         )
         self._hops[ident] = hop
+        if body_unavailable:
+            # hasPostData was true but Chrome omitted postData/postDataEntries: recover it via
+            # Network.getRequestPostData before the request notification may be emitted.
+            self._start_request_body_recovery(hop)
         # Wait briefly for requestWillBeSentExtraInfo (Host, Cookie, Accept, ...), then emit anyway.
-        hop.request_timer = loop.call_later(_REQUEST_EXTRA_WAIT, self._flush_request, hop)
+        hop.request_timer = loop.call_later(_REQUEST_EXTRA_WAIT, self._on_request_timer, hop)
 
     def _on_request_extra_info(self, session_id: str, params: dict) -> None:
         if session_id not in self._page_sessions:
@@ -755,15 +1049,24 @@ class TrafficCapture:
         # A redirect hop still waiting for its 3xx extra info comes first: its request
         # extra info can arrive after the redirected requestWillBeSent was processed.
         for waiter in self._redirects:
-            if waiter.ident == ident and not waiter.hop.request_emitted:
+            if (
+                waiter.ident == ident
+                and not waiter.hop.request_emitted
+                and not waiter.hop.extra_request_received
+            ):
                 hop = waiter.hop
                 break
         if hop is None:
             current = self._hops.get(ident)
-            if current is not None and not current.request_emitted:
+            if (
+                current is not None
+                and not current.request_emitted
+                and not current.extra_request_received
+            ):
                 hop = current
         if hop is None:
             return
+        hop.extra_request_received = True
         hop.extra_request_headers = params.get("headers")
         self._flush_request(hop)
 
@@ -868,6 +1171,24 @@ class TrafficCapture:
         if self._hops.get((hop.session_id, hop.request_id)) is not hop:
             return
         hop.finish_timer = None
+        if hop.body_recovery_pending and not hop.request_emitted:
+            self._spawn(self._emit_response_headers_early_when_ready(hop))
+            return
+        self._emit_response_headers_early_now(hop)
+
+    async def _emit_response_headers_early_when_ready(self, hop: _Hop) -> None:
+        await self._wait_request_body(hop)
+        if self._stopping:
+            return
+        if hop.response is None or hop.headers_emitted:
+            return
+        if self._hops.get((hop.session_id, hop.request_id)) is not hop:
+            return
+        self._emit_response_headers_early_now(hop)
+
+    def _emit_response_headers_early_now(self, hop: _Hop) -> None:
+        if hop.response is None or hop.headers_emitted:
+            return
         hop.headers_emitted = True
         response = hop.response
         self._flush_request(hop)
@@ -884,6 +1205,7 @@ class TrafficCapture:
                     "body": None,
                     "body_encoding": "text",
                     "body_truncated": False,
+                    "body_bytes": 0,
                     "encoded_data_length": int(response.get("encodedDataLength") or 0),
                     "resource_type": hop.resource_type,
                     "timing": {
@@ -900,22 +1222,28 @@ class TrafficCapture:
         if not isinstance(request_id, str) or not request_id:
             return
         ident = (session_id, request_id)
-        hop = self._hops.pop(ident, None)
+        hop = self._hops.get(ident)
         if hop is not None and hop.finish_timer is not None:
             hop.finish_timer.cancel()
             hop.finish_timer = None
         self._flush_redirect_waiters(ident)
         if hop is None or hop.response is None:
+            self._hops.pop(ident, None)
+            return
+        await self._wait_request_body(hop)
+        if self._hops.get(ident) is hop:
+            self._hops.pop(ident, None)
+        if self._stopping:
             return
         self._flush_request(hop)
         response = hop.response
         mime_l = str(response.get("mimeType") or "").lower()
         is_script = hop.resource_type == "Script" or ("javascript" in mime_l or "ecmascript" in mime_l)
         limit_bytes = self._script_max_body_bytes if is_script else MAX_BODY_BYTES
-        body, body_encoding, truncated = None, "text", False
+        body, body_encoding, truncated, body_bytes = None, "text", False, 0
         try:
             result = await self._send("Network.getResponseBody", {"requestId": request_id}, session_id)
-            body, body_encoding, truncated = _encode_body(result, limit_bytes)
+            body, body_encoding, truncated, body_bytes = _encode_body(result, limit_bytes)
         except Exception as exc:
             logger.debug("getResponseBody unavailable for %s/%s: %s", session_id, request_id, exc)
 
@@ -942,6 +1270,7 @@ class TrafficCapture:
                     "body": body,
                     "body_encoding": body_encoding,
                     "body_truncated": truncated,
+                    "body_bytes": body_bytes,
                     "encoded_data_length": int(encoded or 0),
                     "resource_type": hop.resource_type,
                     "timing": {
@@ -953,17 +1282,22 @@ class TrafficCapture:
             }
         )
 
-    def _on_loading_failed(self, session_id: str, params: dict) -> None:
+    async def _on_loading_failed(self, session_id: str, params: dict) -> None:
         request_id = params.get("requestId")
         if not isinstance(request_id, str) or not request_id:
             return
         ident = (session_id, request_id)
-        hop = self._hops.pop(ident, None)
+        hop = self._hops.get(ident)
         if hop is not None and hop.finish_timer is not None:
             hop.finish_timer.cancel()
             hop.finish_timer = None
         self._flush_redirect_waiters(ident)
         if hop is None:
+            return
+        await self._wait_request_body(hop)
+        if self._hops.get(ident) is hop:
+            self._hops.pop(ident, None)
+        if self._stopping:
             return
         self._flush_request(hop)
         error = params.get("errorText") or ""

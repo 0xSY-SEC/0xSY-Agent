@@ -92,7 +92,16 @@ pub struct TrafficSummary {
     pub status: Option<u16>,
     pub status_text: Option<String>,
     pub mime: Option<String>,
+    /// Legacy size: `wire_bytes` when > 0, otherwise `body_bytes`.
     pub size: u64,
+    /// Decoded body byte length (response body preferred, else request body; 0 when no body).
+    /// WebSocket entries use the cumulative frame payload byte count.
+    #[serde(default)]
+    pub body_bytes: u64,
+    /// Wire/encoded length (`encoded_data_length`, including chunked overhead); falls back to
+    /// `body_bytes` when unknown. WebSocket entries use the cumulative frame payload byte count.
+    #[serde(default)]
+    pub wire_bytes: u64,
     pub duration_ms: Option<f64>,
     pub ttfb_ms: Option<f64>,
     pub resource_type: Option<String>,
@@ -116,6 +125,9 @@ pub struct TrafficBody {
     pub body: Option<String>,
     pub body_encoding: BodyEncoding,
     pub body_truncated: bool,
+    /// True when the body could not be captured at all (e.g. request postData unavailable).
+    #[serde(default)]
+    pub body_unavailable: bool,
 }
 
 /// One captured WebSocket frame (`frames` element in `TrafficDetail`).
@@ -224,10 +236,48 @@ struct StoredEntry {
     request: Option<TrafficBody>,
     response: Option<TrafficBody>,
     encoded_data_length: Option<u64>,
+    /// Full decoded request body length when supplied by the sidecar (`body_bytes`).
+    request_body_bytes: Option<u64>,
+    /// Full decoded response body length when supplied by the sidecar (`body_bytes`).
+    response_body_bytes: Option<u64>,
     error: Option<String>,
     frames: Vec<WsFrame>,
     replayed_from: Option<u64>,
     ws_total_bytes: u64,
+}
+
+/// Decoded byte length of a stored (possibly truncated) body string.
+/// Base64 bodies are decoded first; malformed trailing groups fall back to an estimate.
+pub fn decoded_body_len(body: &TrafficBody) -> u64 {
+    let Some(text) = body.body.as_deref() else {
+        return 0;
+    };
+    match body.body_encoding {
+        BodyEncoding::Text => text.len() as u64,
+        BodyEncoding::Base64 => base64_decode(text)
+            .map(|bytes| bytes.len() as u64)
+            .unwrap_or_else(|_| {
+                let chars = text
+                    .bytes()
+                    .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+                    .count();
+                (chars * 3 / 4) as u64
+            }),
+    }
+}
+
+fn effective_body_bytes(request: Option<&TrafficBody>, response: Option<&TrafficBody>) -> u64 {
+    if let Some(resp) = response
+        && resp.body.is_some()
+    {
+        return decoded_body_len(resp);
+    }
+    if let Some(req) = request
+        && req.body.is_some()
+    {
+        return decoded_body_len(req);
+    }
+    0
 }
 
 impl StoredEntry {
@@ -243,13 +293,60 @@ impl StoredEntry {
     }
 
     fn from_detail(d: TrafficDetail) -> Self {
-        let ws_total_bytes = d.summary.size;
-        let encoded_data_length = if d.response.is_some() { Some(d.summary.size) } else { None };
+        let mut summary = d.summary;
+        let request = d.request;
+        let response = d.response;
+        let is_ws = summary.method == "WS"
+            || summary.key.starts_with("ws:")
+            || summary.resource_type.as_deref() == Some("WebSocket");
+        let mut ws_total_bytes = 0u64;
+        if is_ws {
+            ws_total_bytes = summary.size;
+            summary.body_bytes = ws_total_bytes;
+            summary.wire_bytes = ws_total_bytes;
+            summary.size = ws_total_bytes;
+        } else if summary.body_bytes == 0 && summary.wire_bytes == 0 {
+            // Migrate old persisted entries: derive decoded body length from stored bodies and
+            // treat the previous `size` as the wire length when a response was captured; fall back
+            // to the decoded body length when no wire length is known.
+            let body = effective_body_bytes(request.as_ref(), response.as_ref());
+            let wire = if response.is_some() && summary.size > 0 {
+                summary.size
+            } else {
+                body
+            };
+            summary.body_bytes = body;
+            summary.wire_bytes = wire;
+            summary.size = if wire > 0 { wire } else { body };
+        } else {
+            summary.size = if summary.wire_bytes > 0 {
+                summary.wire_bytes
+            } else {
+                summary.body_bytes
+            };
+        }
+        let encoded_data_length = if response.is_some() && summary.wire_bytes > 0 {
+            Some(summary.wire_bytes)
+        } else {
+            None
+        };
+        let request_body_bytes = if response.is_none() && summary.body_bytes > 0 {
+            Some(summary.body_bytes)
+        } else {
+            None
+        };
+        let response_body_bytes = if response.is_some() && summary.body_bytes > 0 {
+            Some(summary.body_bytes)
+        } else {
+            None
+        };
         Self {
-            summary: d.summary,
-            request: d.request,
-            response: d.response,
+            summary,
+            request,
+            response,
             encoded_data_length,
+            request_body_bytes,
+            response_body_bytes,
             error: d.error,
             frames: d.frames,
             replayed_from: d.replayed_from,
@@ -258,19 +355,32 @@ impl StoredEntry {
     }
 
     fn refresh_size(&mut self) {
-        let encoded = self.encoded_data_length.filter(|n| *n > 0);
-        let body_bytes = self
-            .response
-            .as_ref()
-            .and_then(|r| r.body.as_ref())
-            .map(|b| b.len())
-            .or_else(|| {
-                self.request
-                    .as_ref()
-                    .and_then(|r| r.body.as_ref())
-                    .map(|b| b.len())
-            });
-        self.summary.size = encoded.or_else(|| body_bytes.map(|n| n as u64)).unwrap_or(0);
+        if self.ws_total_bytes > 0
+            || self.summary.method == "WS"
+            || self.summary.key.starts_with("ws:")
+            || self.summary.resource_type.as_deref() == Some("WebSocket")
+        {
+            self.summary.body_bytes = self.ws_total_bytes;
+            self.summary.wire_bytes = self.ws_total_bytes;
+            self.summary.size = self.ws_total_bytes;
+            return;
+        }
+        let request_bytes = self.request_body_bytes.or_else(|| {
+            self.request
+                .as_ref()
+                .and_then(|r| r.body.as_ref().map(|_| decoded_body_len(r)))
+        });
+        let response_bytes = self.response_body_bytes.or_else(|| {
+            self.response
+                .as_ref()
+                .and_then(|r| r.body.as_ref().map(|_| decoded_body_len(r)))
+        });
+        let body = response_bytes.or(request_bytes).unwrap_or(0);
+        let encoded = self.encoded_data_length.filter(|n| *n > 0).unwrap_or(0);
+        let wire = if encoded > 0 { encoded } else { body };
+        self.summary.body_bytes = body;
+        self.summary.wire_bytes = wire;
+        self.summary.size = if wire > 0 { wire } else { body };
     }
 }
 
@@ -522,6 +632,8 @@ impl TrafficStore {
                         status_text: None,
                         mime: None,
                         size: 0,
+                        body_bytes: 0,
+                        wire_bytes: 0,
                         duration_ms: None,
                         ttfb_ms: None,
                         resource_type: None,
@@ -535,6 +647,8 @@ impl TrafficStore {
                     request: None,
                     response: None,
                     encoded_data_length: None,
+                    request_body_bytes: None,
+                    response_body_bytes: None,
                     error: None,
                     frames: Vec::new(),
                     replayed_from: None,
@@ -637,6 +751,8 @@ impl TrafficStore {
                 }
                 entry.ws_total_bytes = entry.ws_total_bytes.saturating_add(data_len);
                 entry.summary.size = entry.ws_total_bytes;
+                entry.summary.body_bytes = entry.ws_total_bytes;
+                entry.summary.wire_bytes = entry.ws_total_bytes;
                 entry.summary.state = TrafficState::Complete;
                 entry.summary.resource_type = Some("WebSocket".to_string());
                 entry.summary.method = "WS".to_string();
@@ -673,6 +789,8 @@ impl TrafficStore {
                         status_text: Some("Switching Protocols".to_string()),
                         mime: None,
                         size: data_len,
+                        body_bytes: data_len,
+                        wire_bytes: data_len,
                         duration_ms: None,
                         ttfb_ms: None,
                         resource_type: Some("WebSocket".to_string()),
@@ -686,6 +804,8 @@ impl TrafficStore {
                     request: None,
                     response: None,
                     encoded_data_length: None,
+                    request_body_bytes: None,
+                    response_body_bytes: None,
                     error: None,
                     frames: vec![WsFrame { time: ts, direction, opcode, data, truncated }],
                     replayed_from: None,
@@ -717,6 +837,8 @@ impl TrafficStore {
         url: &str,
         request_body: TrafficBody,
         response_body: TrafficBody,
+        // Decoded full response body length before any capture truncation.
+        response_body_bytes: u64,
         status: u16,
         status_text: String,
         mime: Option<String>,
@@ -759,6 +881,8 @@ impl TrafficStore {
                 status_text: Some(status_text),
                 mime,
                 size: 0,
+                body_bytes: response_body_bytes,
+                wire_bytes: response_body_bytes,
                 duration_ms: Some(duration_ms),
                 ttfb_ms: None,
                 resource_type: Some("Other".to_string()),
@@ -772,6 +896,8 @@ impl TrafficStore {
             request: Some(request_body),
             response: Some(response_body),
             encoded_data_length: None,
+            request_body_bytes: None,
+            response_body_bytes: Some(response_body_bytes),
             error: None,
             frames: Vec::new(),
             replayed_from,
@@ -970,11 +1096,13 @@ fn apply_phase(entry: &mut StoredEntry, phase: &str, params: &Value, cfg: &Traff
                 if let Some(ts) = json_u64(req.get("timestamp_ms")) {
                     entry.summary.time = ts;
                 }
+                entry.request_body_bytes = json_u64(req.get("body_bytes"));
                 entry.request = Some(build_body(
                     req.get("headers"),
                     req.get("body"),
                     req.get("body_encoding"),
                     req.get("body_truncated").and_then(Value::as_bool).unwrap_or(false),
+                    req.get("body_unavailable").and_then(Value::as_bool).unwrap_or(false),
                     max_body,
                 ));
             }
@@ -982,6 +1110,7 @@ fn apply_phase(entry: &mut StoredEntry, phase: &str, params: &Value, cfg: &Traff
             entry.response = None;
             entry.error = None;
             entry.encoded_data_length = None;
+            entry.response_body_bytes = None;
             entry.summary.status = None;
             entry.summary.status_text = None;
             entry.summary.duration_ms = None;
@@ -1000,6 +1129,7 @@ fn apply_phase(entry: &mut StoredEntry, phase: &str, params: &Value, cfg: &Traff
                 entry.summary.resource_type =
                     res.get("resource_type").and_then(Value::as_str).map(str::to_string);
                 entry.encoded_data_length = json_u64(res.get("encoded_data_length"));
+                entry.response_body_bytes = json_u64(res.get("body_bytes"));
                 if let Some(timing) = res.get("timing").and_then(Value::as_object) {
                     entry.summary.duration_ms =
                         timing.get("duration_ms").and_then(Value::as_f64);
@@ -1023,6 +1153,7 @@ fn apply_phase(entry: &mut StoredEntry, phase: &str, params: &Value, cfg: &Traff
                     res.get("body"),
                     res.get("body_encoding"),
                     res.get("body_truncated").and_then(Value::as_bool).unwrap_or(false),
+                    false,
                     resp_limit,
                 ));
                 entry.error = None;
@@ -1050,6 +1181,7 @@ pub fn build_body_for_limit(
     body: Option<String>,
     encoding: BodyEncoding,
     incoming_truncated: bool,
+    body_unavailable: bool,
     max_body: usize,
 ) -> TrafficBody {
     let (body_str, cut) = match body {
@@ -1064,6 +1196,7 @@ pub fn build_body_for_limit(
         body: body_str,
         body_encoding: encoding,
         body_truncated: incoming_truncated || cut,
+        body_unavailable,
     }
 }
 
@@ -1072,6 +1205,7 @@ fn build_body(
     body: Option<&Value>,
     encoding: Option<&Value>,
     incoming_truncated: bool,
+    body_unavailable: bool,
     max_body: usize,
 ) -> TrafficBody {
     let mut header_map = BTreeMap::new();
@@ -1087,7 +1221,14 @@ fn build_body(
     }
     let enc = BodyEncoding::parse(encoding);
     let raw_body = body.and_then(Value::as_str);
-    build_body_for_limit(header_map, raw_body.map(str::to_string), enc, incoming_truncated, max_body)
+    build_body_for_limit(
+        header_map,
+        raw_body.map(str::to_string),
+        enc,
+        incoming_truncated,
+        body_unavailable,
+        max_body,
+    )
 }
 
 /// Truncate `text` to at most `max_bytes` bytes, respecting UTF-8 boundaries for text and
@@ -1127,6 +1268,20 @@ pub fn is_script_mime(mime: Option<&str>) -> bool {
         l.contains("javascript") || l.contains("ecmascript")
     })
     .unwrap_or(false)
+}
+
+/// Whether `mime` looks like a textual payload (HTML/JSON/XML/JS/form/svg/text).
+pub fn is_textual_mime(mime: Option<&str>) -> bool {
+    let Some(m) = mime.map(|s| s.to_ascii_lowercase()) else { return false };
+    m.contains("text/")
+        || m.contains("json")
+        || m.contains("xml")
+        || m.contains("javascript")
+        || m.contains("ecmascript")
+        || m.contains("x-www-form-urlencoded")
+        || m.contains("svg")
+        || m.contains("graphql")
+        || m.contains("html")
 }
 
 /// Whether a response is a Script resource by CDP `resource_type` or MIME.
@@ -1323,6 +1478,8 @@ mod tests {
         assert_eq!(d.summary.status, Some(200));
         assert_eq!(d.summary.status_text.as_deref(), Some("OK"));
         assert_eq!(d.summary.size, 1234);
+        assert_eq!(d.summary.body_bytes, 15);
+        assert_eq!(d.summary.wire_bytes, 1234);
         assert_eq!(d.summary.duration_ms, Some(45.6));
         assert_eq!(d.summary.ttfb_ms, Some(12.3));
         assert_eq!(d.summary.mime.as_deref(), Some("text/html"));
@@ -1497,6 +1654,8 @@ mod tests {
         assert_eq!(d.summary.state, TrafficState::Complete);
         assert!(d.summary.status == Some(101) || d.summary.status.is_none());
         assert_eq!(d.summary.size, 12, "cumulative bytes of frames (5 + 7)");
+        assert_eq!(d.summary.body_bytes, 12);
+        assert_eq!(d.summary.wire_bytes, 12);
         assert_eq!(d.summary.host, "example.com");
         assert_eq!(d.summary.path, "/ws?a=1");
         assert_eq!(d.frames.len(), 2);
@@ -1515,6 +1674,8 @@ mod tests {
         let d2 = store.get(1).unwrap();
         assert_eq!(d2.frames.len(), MAX_WS_FRAMES_PER_ENTRY);
         assert_eq!(d2.summary.size, 12 + 600 * 4);
+        assert_eq!(d2.summary.body_bytes, 12 + 600 * 4);
+        assert_eq!(d2.summary.wire_bytes, 12 + 600 * 4);
     }
 
     #[test]
@@ -1640,5 +1801,188 @@ mod tests {
         let r3 = d3.response.unwrap();
         assert_eq!(r3.body.as_deref().map(str::len), Some(262_144));
         assert!(r3.body_truncated);
+    }
+
+    #[test]
+    fn size_semantics_body_wire_bytes_and_body_unavailable() {
+        let store = TrafficStore::new(TrafficConfig::default());
+        let raw = vec![0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let b64 = base64_encode(&raw);
+
+        // Request phase with payload body_bytes (decoded length); wire unknown -> size = body.
+        store.handle_notification(&json!({
+            "key": "b64req", "phase": "request",
+            "request": {
+                "method": "POST", "url": "http://x.test/upload",
+                "headers": {"Content-Type": "application/octet-stream"},
+                "body": b64, "body_encoding": "base64", "body_bytes": raw.len(),
+                "body_truncated": false, "body_unavailable": false, "timestamp_ms": 10
+            }
+        }));
+        let s = store.query(&TrafficFilter::default());
+        let row = s.iter().find(|e| e.key == "b64req").unwrap();
+        assert_eq!(row.body_bytes, raw.len() as u64);
+        assert_eq!(row.wire_bytes, raw.len() as u64, "unknown wire length falls back to body_bytes");
+        assert_eq!(row.size, raw.len() as u64);
+        let detail = store.get(row.id).unwrap();
+        let req = detail.request.unwrap();
+        assert!(!req.body_unavailable);
+        assert_eq!(decoded_body_len(&req), raw.len() as u64);
+
+        // Request without payload body_bytes derives decoded base64 length from stored body.
+        store.handle_notification(&json!({
+            "key": "b64derive", "phase": "request",
+            "request": {
+                "method": "POST", "url": "http://x.test/derive", "headers": {},
+                "body": b64, "body_encoding": "base64", "timestamp_ms": 11
+            }
+        }));
+        let row = store
+            .query(&TrafficFilter::default())
+            .into_iter()
+            .find(|e| e.key == "b64derive")
+            .unwrap();
+        assert_eq!(row.body_bytes, raw.len() as u64);
+        assert_eq!(row.wire_bytes, raw.len() as u64);
+        assert_eq!(row.size, raw.len() as u64);
+
+        // Response phase: body_bytes from payload, wire_bytes from encoded_data_length.
+        store.handle_notification(&json!({
+            "key": "b64req", "phase": "response",
+            "response": {
+                "status": 200, "mime": "application/octet-stream",
+                "headers": {"Content-Type": "application/octet-stream"},
+                "body": b64, "body_encoding": "base64", "body_bytes": raw.len(),
+                "body_truncated": false, "encoded_data_length": 4321
+            }
+        }));
+        let row = store
+            .query(&TrafficFilter::default())
+            .into_iter()
+            .find(|e| e.key == "b64req")
+            .unwrap();
+        assert_eq!(row.body_bytes, raw.len() as u64);
+        assert_eq!(row.wire_bytes, 4321);
+        assert_eq!(row.size, 4321);
+
+        // Encoded length 0 -> size falls back to decoded body bytes.
+        store.handle_notification(&json!({
+            "key": "nowire", "phase": "response",
+            "response": {
+                "status": 200, "headers": {},
+                "body": "hello", "body_encoding": "text", "encoded_data_length": 0
+            }
+        }));
+        let row = store
+            .query(&TrafficFilter::default())
+            .into_iter()
+            .find(|e| e.key == "nowire")
+            .unwrap();
+        assert_eq!(row.body_bytes, 5);
+        assert_eq!(row.wire_bytes, 5, "encoded_data_length 0 is unknown -> body_bytes");
+        assert_eq!(row.size, 5);
+
+        // body_unavailable parsed for request; response defaults to false.
+        store.handle_notification(&json!({
+            "key": "unavail", "phase": "request",
+            "request": {
+                "method": "POST", "url": "http://x.test/no-postdata", "headers": {},
+                "body": null, "body_unavailable": true, "timestamp_ms": 12
+            }
+        }));
+        let detail = store
+            .get(
+                store
+                    .query(&TrafficFilter::default())
+                    .into_iter()
+                    .find(|e| e.key == "unavail")
+                    .unwrap()
+                    .id,
+            )
+            .unwrap();
+        assert!(detail.request.as_ref().unwrap().body_unavailable);
+        assert_eq!(detail.summary.body_bytes, 0);
+        let j = serde_json::to_value(&detail).unwrap();
+        assert_eq!(j["request"]["body_unavailable"], true);
+        assert_eq!(j["body_bytes"], 0);
+        assert_eq!(j["wire_bytes"], 0);
+        assert_eq!(j["size"], 0);
+    }
+
+    #[test]
+    fn migration_derives_body_and_wire_bytes_and_preserves_new_fields() {
+        let dir = std::env::temp_dir().join(format!("oxsy-traffic-sizes-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("traffic.jsonl");
+
+        // Old persisted entry: no body_bytes/wire_bytes, response body 10 bytes, old size 500.
+        let old_with_response = json!({
+            "id": 1, "key": "old1", "time": 100, "method": "GET", "url": "http://old.test/a",
+            "host": "old.test", "path": "/a", "status": 200, "status_text": "OK", "mime": "text/plain",
+            "size": 500, "duration_ms": 1.0, "ttfb_ms": 0.5, "resource_type": "Document", "state": "complete",
+            "request": {"headers": {}, "body": null, "body_encoding": "text", "body_truncated": false},
+            "response": {"headers": {}, "body": "0123456789", "body_encoding": "text", "body_truncated": false},
+            "error": null
+        });
+        // Old persisted pending entry with request body: wire unknown -> size = body bytes.
+        let old_pending = json!({
+            "id": 2, "key": "old2", "time": 101, "method": "POST", "url": "http://old.test/b",
+            "host": "old.test", "path": "/b", "status": null, "status_text": null, "mime": null,
+            "size": 0, "duration_ms": null, "ttfb_ms": null, "resource_type": null, "state": "pending",
+            "request": {"headers": {}, "body": "reqbody", "body_encoding": "text", "body_truncated": false},
+            "response": null, "error": null
+        });
+        std::fs::write(
+            &path,
+            format!("{old_with_response}\n{old_pending}\n"),
+        )
+        .unwrap();
+
+        {
+            let store = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
+            let rows = store.query(&TrafficFilter::default());
+            assert_eq!(rows.len(), 2);
+            let with_resp = rows.iter().find(|r| r.key == "old1").unwrap();
+            assert_eq!(with_resp.body_bytes, 10);
+            assert_eq!(with_resp.wire_bytes, 500);
+            assert_eq!(with_resp.size, 500);
+            let pending = rows.iter().find(|r| r.key == "old2").unwrap();
+            assert_eq!(pending.body_bytes, 7);
+            assert_eq!(pending.wire_bytes, 7);
+            assert_eq!(pending.size, 7);
+            // Loaded legacy body_unavailable defaults to false.
+            assert!(!store.get(with_resp.id).unwrap().request.unwrap().body_unavailable);
+        }
+
+        // New-format fields survive persist -> reopen.
+        {
+            let store = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
+            store.handle_notification(&json!({
+                "key": "new1", "phase": "request",
+                "request": {
+                    "method": "POST", "url": "http://new.test/", "headers": {},
+                    "body": "你好", "body_encoding": "text", "body_bytes": 6, "timestamp_ms": 200
+                }
+            }));
+            store.handle_notification(&json!({
+                "key": "new1", "phase": "response",
+                "response": {
+                    "status": 200, "headers": {}, "body": "abcd", "body_encoding": "text",
+                    "body_bytes": 1234, "encoded_data_length": 1500
+                }
+            }));
+        }
+        {
+            let store = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
+            let row = store
+                .query(&TrafficFilter::default())
+                .into_iter()
+                .find(|r| r.key == "new1")
+                .unwrap();
+            assert_eq!(row.body_bytes, 1234);
+            assert_eq!(row.wire_bytes, 1500);
+            assert_eq!(row.size, 1500);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

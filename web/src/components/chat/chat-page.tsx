@@ -35,6 +35,7 @@ import { useSidebar } from "@/components/ui/sidebar";
 import { Textarea } from "@/components/ui/textarea";
 import { useChatTraffic } from "@/hooks/use-chat-traffic";
 import { useSessionEvents } from "@/hooks/use-session-events";
+import { useElapsedSeconds } from "@/hooks/use-ticker";
 import {
   ApiError,
   abortSession,
@@ -60,7 +61,7 @@ import {
   revokePendingAttachmentPreview,
 } from "@/lib/attachments";
 import { type BrowserStatus, getBrowserStatus } from "@/lib/browser";
-import { formatTokens } from "@/lib/format";
+import { formatElapsed, formatTokens } from "@/lib/format";
 import { historyToTimeline, resolveMessageIndex } from "@/lib/history";
 import {
   buildSitemapDropMarkdown,
@@ -105,6 +106,15 @@ const RETRY_CLEAR_EVENT_TYPES = new Set<string>([
   "turn_done",
   "error",
 ]);
+
+/** Show a slow-reasoning reminder after this many seconds in the thinking phase. */
+const LONG_THINKING_NOTICE_SECONDS = 180;
+
+/** Delay before automatically resuming an interrupted idle session. */
+const AUTO_CONTINUE_COUNTDOWN_SECONDS = 8;
+
+/** Max auto-continue attempts allowed for the same interruption before staying manual. */
+const AUTO_CONTINUE_MAX_ATTEMPTS = 2;
 
 function newClientId(): string {
   try {
@@ -211,9 +221,20 @@ export function ChatPage() {
   // Context usage meter + interrupted-run recovery banner.
   const [contextTokens, setContextTokens] = React.useState<number | null>(null);
   const [compactThreshold, setCompactThreshold] = React.useState<number | undefined>(undefined);
-  const [interrupted, setInterrupted] = React.useState<{ reason: string | null } | null>(null);
+  const [interrupted, setInterrupted] = React.useState<{ reason: string | null; at: number } | null>(null);
   const [continuing, setContinuing] = React.useState(false);
+  const [autoContinuing, setAutoContinuing] = React.useState(false);
+  const [autoContinue, setAutoContinue] = React.useState<{ sig: string; secondsLeft: number } | null>(null);
+  const [runStartedAt, setRunStartedAt] = React.useState<number | null>(null);
   const continuingRef = React.useRef(false);
+  /** Session id that the user explicitly stopped (suppresses auto-continue until a new user run). */
+  const userStopRef = React.useRef<string | null>(null);
+  const autoContinueInFlightRef = React.useRef(false);
+  const autoContinueAttemptsRef = React.useRef<{ sig: string | null; count: number }>({ sig: null, count: 0 });
+  const autoContinueCancelledSigRef = React.useRef<string | null>(null);
+  const autoContinueFailedSigRef = React.useRef<string | null>(null);
+  const autoContinueStartedSigRef = React.useRef<string | null>(null);
+  const interruptedSigRef = React.useRef<string | null>(null);
 
   // Pending local attachments (uploaded on send, allowing new-draft paste before a session exists).
   const [pendingAttachments, setPendingAttachments] = React.useState<PendingAttachment[]>([]);
@@ -249,6 +270,13 @@ export function ChatPage() {
   const scrollRef = React.useRef<HTMLDivElement>(null);
   const stickRef = React.useRef(true);
   const [showScrollDown, setShowScrollDown] = React.useState(false);
+
+  // Stable signature for one interruption instance (session + moment detected); reset per session switch.
+  const interruptionSig = interrupted && activeId ? `${activeId}:${interrupted.at}` : null;
+  interruptedSigRef.current = interruptionSig;
+  const longThinkingActive = running && run.phase === "thinking";
+  const thinkingElapsedSeconds = useElapsedSeconds(runStartedAt, longThinkingActive);
+  const showLongThinkingNotice = longThinkingActive && thinkingElapsedSeconds >= LONG_THINKING_NOTICE_SECONDS;
 
   const commitPending = React.useCallback((next: PendingAttachment[]) => {
     pendingRef.current = next;
@@ -346,6 +374,12 @@ export function ChatPage() {
     currentRunIdRef.current = null;
     stoppingTaskIdRef.current = null;
     continuingRef.current = false;
+    autoContinueInFlightRef.current = false;
+    autoContinueAttemptsRef.current = { sig: null, count: 0 };
+    autoContinueCancelledSigRef.current = null;
+    autoContinueFailedSigRef.current = null;
+    autoContinueStartedSigRef.current = null;
+    interruptedSigRef.current = null;
     branchBusyRef.current = false;
     setRunning(false);
     setStopping(false);
@@ -357,6 +391,9 @@ export function ChatPage() {
     setCompactThreshold(undefined);
     setInterrupted(null);
     setContinuing(false);
+    setAutoContinuing(false);
+    setAutoContinue(null);
+    setRunStartedAt(null);
     setDragActive(false);
     setBranchBusy(false);
     setEditTarget(null);
@@ -412,6 +449,10 @@ export function ChatPage() {
       if (event.type === "run_start") {
         setRetryNotice(null);
         setInterrupted(null);
+        setAutoContinue(null);
+        setRunStartedAt(Date.now());
+        autoContinueStartedSigRef.current = null;
+        userStopRef.current = null;
         currentRunIdRef.current = event.run_id ?? null;
         runningRef.current = true;
         setRunning(true);
@@ -438,6 +479,16 @@ export function ChatPage() {
           setCompactThreshold(event.compact_threshold);
         }
         setRetryNotice(null);
+        setRunStartedAt(null);
+        setAutoContinue(null);
+        if (!event.cancelled && event.ok !== false) {
+          // A completed run resets the auto-continue attempt budget for future interruptions.
+          autoContinueAttemptsRef.current = { sig: null, count: 0 };
+          autoContinueCancelledSigRef.current = null;
+          autoContinueFailedSigRef.current = null;
+          autoContinueStartedSigRef.current = null;
+          userStopRef.current = null;
+        }
         currentRunIdRef.current = null;
         dispatch({ type: "event", event });
         if (runningRef.current || stoppingRef.current) {
@@ -462,6 +513,7 @@ export function ChatPage() {
         if (!runningRef.current) {
           runningRef.current = true;
           setRunning(true);
+          setRunStartedAt((prev) => prev ?? Date.now());
           stoppingRef.current = false;
           setStopping(false);
           if (sessionId) setRunningSessionId(sessionId);
@@ -576,7 +628,7 @@ export function ChatPage() {
             ? detail.compact_threshold
             : undefined,
         );
-        setInterrupted(detail.interrupted ? { reason: detail.interrupted_reason ?? null } : null);
+        setInterrupted(detail.interrupted ? { reason: detail.interrupted_reason ?? null, at: Date.now() } : null);
         loadedIdRef.current = id;
         loadingIdRef.current = null;
         // Apply live events that arrived while history was loading (after the history reset above).
@@ -638,6 +690,7 @@ export function ChatPage() {
       stoppingRef.current = false;
       postingRef.current = false;
       stoppingTaskIdRef.current = null;
+      autoContinueInFlightRef.current = false;
       for (const item of pendingRef.current) revokePendingAttachmentPreview(item);
       pendingRef.current = [];
       setRunningSessionId(null);
@@ -744,6 +797,14 @@ export function ChatPage() {
       const text = raw.trim();
       const items = options?.attachments ?? (options?.sessionId ? [] : pendingRef.current);
       if ((!text && items.length === 0) || postingRef.current) return false;
+
+      // An explicit user send resets auto-continue tracking and the manual-stop guard.
+      userStopRef.current = null;
+      autoContinueAttemptsRef.current = { sig: null, count: 0 };
+      autoContinueCancelledSigRef.current = null;
+      autoContinueFailedSigRef.current = null;
+      autoContinueStartedSigRef.current = null;
+      setAutoContinue(null);
 
       const targetOverride = options?.sessionId && options.sessionId !== activeIdRef.current ? options.sessionId : null;
       const isRunning = targetOverride ? false : runningRef.current;
@@ -915,11 +976,12 @@ export function ChatPage() {
     [adoptCreatedSession, commitPending, resetScroll, setOpenMobile, selectedModel, selectedEffort],
   );
 
-  const handleContinue = React.useCallback(async () => {
+  const continueRun = React.useCallback(async (auto: boolean) => {
     const id = activeIdRef.current;
     if (!id || continuingRef.current) return;
     continuingRef.current = true;
-    setContinuing(true);
+    if (auto) setAutoContinuing(true);
+    else setContinuing(true);
     try {
       await continueSession(id);
       if (activeIdRef.current !== id) return;
@@ -927,14 +989,95 @@ export function ChatPage() {
       setInterrupted(null);
     } catch (error) {
       if (activeIdRef.current !== id) return;
-      toast.error("继续运行失败", { description: errorMessage(error) });
+      if (auto) {
+        // Stop the auto path on failure: keep the manual banner (and its toast) instead.
+        const sig = interruptedSigRef.current;
+        if (sig) autoContinueFailedSigRef.current = sig;
+        setAutoContinue(null);
+      }
+      toast.error(auto ? "自动续跑失败" : "继续运行失败", { description: errorMessage(error) });
     } finally {
-      if (continuingRef.current) {
-        continuingRef.current = false;
-        setContinuing(false);
+      continuingRef.current = false;
+      if (activeIdRef.current === id) {
+        if (auto) setAutoContinuing(false);
+        else setContinuing(false);
       }
     }
   }, []);
+
+  const handleContinue = React.useCallback(() => {
+    // Manual action takes over: cancel any pending countdown and do not re-arm it for this interruption.
+    const sig = interruptedSigRef.current;
+    if (sig) autoContinueCancelledSigRef.current = sig;
+    setAutoContinue(null);
+    void continueRun(false);
+  }, [continueRun]);
+
+  const handleCancelAutoContinue = React.useCallback(() => {
+    const sig = interruptedSigRef.current;
+    if (sig) autoContinueCancelledSigRef.current = sig;
+    setAutoContinue(null);
+  }, []);
+
+  // Start an auto-continue countdown once per interruption when the session is idle and eligible.
+  React.useEffect(() => {
+    if (!interruptionSig || !activeId || running || loadingSession) return;
+    if (continuing || autoContinuing || continuingRef.current || autoContinueInFlightRef.current) return;
+    if (userStopRef.current === activeId) return;
+    if (autoContinueStartedSigRef.current === interruptionSig) return;
+    if (autoContinueCancelledSigRef.current === interruptionSig) return;
+    if (autoContinueFailedSigRef.current === interruptionSig) return;
+    const attempts = autoContinueAttemptsRef.current;
+    if (attempts.sig === interruptionSig && attempts.count >= AUTO_CONTINUE_MAX_ATTEMPTS) return;
+    autoContinueStartedSigRef.current = interruptionSig;
+    setAutoContinue({ sig: interruptionSig, secondsLeft: AUTO_CONTINUE_COUNTDOWN_SECONDS });
+  }, [interruptionSig, activeId, running, loadingSession, continuing, autoContinuing]);
+
+  // Drop any stale countdown once the interruption resolves or the session changes.
+  React.useEffect(() => {
+    if (!interruptionSig) setAutoContinue(null);
+  }, [interruptionSig]);
+
+  const autoContinueCounting = Boolean(
+    autoContinue && interruptionSig && autoContinue.sig === interruptionSig && !running,
+  );
+  React.useEffect(() => {
+    if (!autoContinueCounting) return;
+    const timer = window.setInterval(() => {
+      setAutoContinue((prev) => {
+        if (!prev) return prev;
+        return prev.secondsLeft > 0 ? { ...prev, secondsLeft: prev.secondsLeft - 1 } : prev;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [autoContinueCounting]);
+
+  React.useEffect(() => {
+    if (!autoContinue || autoContinue.secondsLeft > 0) return;
+    if (autoContinue.sig !== interruptionSig) {
+      setAutoContinue(null);
+      return;
+    }
+    if (running || continuingRef.current || autoContinueInFlightRef.current) return;
+    if (userStopRef.current && userStopRef.current === activeIdRef.current) {
+      setAutoContinue(null);
+      return;
+    }
+    const sig = autoContinue.sig;
+    const attempts = autoContinueAttemptsRef.current;
+    const count = attempts.sig === sig ? attempts.count : 0;
+    if (count >= AUTO_CONTINUE_MAX_ATTEMPTS) {
+      autoContinueFailedSigRef.current = sig;
+      setAutoContinue(null);
+      return;
+    }
+    autoContinueAttemptsRef.current = { sig, count: count + 1 };
+    autoContinueInFlightRef.current = true;
+    setAutoContinue(null);
+    void continueRun(true).finally(() => {
+      autoContinueInFlightRef.current = false;
+    });
+  }, [autoContinue, interruptionSig, running, continueRun]);
 
   /** Fork a session at a message index (resolving exact raw `messages` index from fresh detail). */
   const runBranchAction = React.useCallback(
@@ -1116,6 +1259,11 @@ export function ChatPage() {
   const stop = React.useCallback(async () => {
     const id = activeIdRef.current;
     if (!id || stoppingRef.current) return;
+    // Explicit user stop suppresses auto-continue for this session until a new user run.
+    userStopRef.current = id;
+    const sig = interruptedSigRef.current;
+    if (sig) autoContinueCancelledSigRef.current = sig;
+    setAutoContinue(null);
     stoppingRef.current = true;
     setStopping(true);
     try {
@@ -1237,6 +1385,10 @@ export function ChatPage() {
   }, [activeId, hasActiveAsync, tasksSupported, eventsConnected, refreshTasks]);
 
   const showReconnecting = Boolean(activeId) && eventsState === "reconnecting";
+  const showAutoContinueCountdown =
+    interrupted && activeId && !running && autoContinue && interruptionSig && autoContinue.sig === interruptionSig
+      ? autoContinue.secondsLeft
+      : null;
 
   // Low-key browser sidecar indicator: one lightweight fetch on session open, then a slow poll
   // only if a `browser` tool has actually run in this conversation.
@@ -1512,6 +1664,7 @@ export function ChatPage() {
                   items={run.items}
                   phase={run.phase}
                   running={running}
+                  runStartedAt={runStartedAt}
                   onOpenSubagent={setSubagentKey}
                   onFork={handleForkMessage}
                   onRetry={handleRetryMessage}
@@ -1559,6 +1712,19 @@ export function ChatPage() {
                   </span>
                 </div>
               ) : null}
+              {showLongThinkingNotice ? (
+                <div
+                  className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+                  role="status"
+                  data-testid="long-thinking-notice"
+                  data-elapsed={thinkingElapsedSeconds}
+                >
+                  <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 break-words">
+                    上游模型推理较慢，已耗时 {formatElapsed(thinkingElapsedSeconds)}，可继续等待或中断后继续
+                  </span>
+                </div>
+              ) : null}
               <SubagentBar
                 entries={subagents}
                 activeKey={subagentKey}
@@ -1571,20 +1737,54 @@ export function ChatPage() {
                   className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
                   role="alert"
                   data-testid="interrupted-banner"
+                  data-auto-continue={
+                    showAutoContinueCountdown !== null ? "counting" : autoContinuing ? "running" : "manual"
+                  }
                 >
                   <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
-                  <span className="min-w-0 flex-1 break-words">{interrupted.reason || "上次运行未正常结束"}</span>
+                  <span className="min-w-0 flex-1 break-words">
+                    检测到上次运行中断：{interrupted.reason || "上次运行未正常结束"}
+                    {showAutoContinueCountdown !== null ? (
+                      <>
+                        {" · "}
+                        <span data-testid="auto-continue-countdown" className="font-mono tabular-nums">
+                          {showAutoContinueCountdown} 秒后自动继续…
+                        </span>
+                      </>
+                    ) : null}
+                    {autoContinuing ? (
+                      <span
+                        className="ml-1.5 inline-flex items-center gap-1 font-medium"
+                        data-testid="auto-continue-running"
+                      >
+                        <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                        正在自动续跑…
+                      </span>
+                    ) : null}
+                  </span>
+                  {showAutoContinueCountdown !== null ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={handleCancelAutoContinue}
+                      data-testid="auto-continue-cancel"
+                      className="h-7 shrink-0 text-amber-800 hover:bg-amber-500/15 dark:text-amber-200 dark:hover:bg-amber-500/20"
+                    >
+                      取消自动续跑
+                    </Button>
+                  ) : null}
                   <Button
                     type="button"
                     variant="outline"
                     size="xs"
                     onClick={() => void handleContinue()}
-                    disabled={continuing}
+                    disabled={continuing || autoContinuing}
                     data-testid="continue-run-button"
                     className="h-7 shrink-0 gap-1 border-amber-500/40 bg-background/70 text-amber-800 hover:bg-amber-500/15 dark:text-amber-200 dark:hover:bg-amber-500/20"
                   >
-                    {continuing ? <Loader2 className="size-3 animate-spin" /> : null}
-                    {continuing ? "正在继续…" : "继续运行"}
+                    {continuing || autoContinuing ? <Loader2 className="size-3 animate-spin" /> : null}
+                    {continuing || autoContinuing ? "正在继续…" : "继续运行"}
                   </Button>
                 </div>
               ) : null}

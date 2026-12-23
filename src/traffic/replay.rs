@@ -13,6 +13,7 @@
 
 use super::{
     BodyEncoding, TrafficBody, TrafficStore, base64_decode, base64_encode, build_body_for_limit,
+    is_textual_mime,
 };
 use crate::browser::policy::{check_url_policy_async, parse_url_parts};
 use crate::browser::pool::BrowserPool;
@@ -176,6 +177,7 @@ pub fn parse_replay_input(value: &Value) -> Result<ReplayInput, ReplayError> {
     })
 }
 
+#[derive(Debug)]
 pub struct ReplaySuccess {
     pub entry_id: u64,
     pub replayed_from: Option<u64>,
@@ -192,11 +194,63 @@ impl ReplaySuccess {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ResolvedBody {
+    bytes: Vec<u8>,
+    /// `Base64` for binary/multipart payloads inherited from captured base64 bodies; `Text` otherwise.
+    encoding: BodyEncoding,
+}
+
+fn is_multipart_headers(headers: &BTreeMap<String, String>) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-type") && v.to_ascii_lowercase().contains("multipart")
+    })
+}
+
+/// Resolve the request body inherited from a captured original request (raw bytes preserved).
+fn inherited_body(orig: &TrafficBody) -> Result<Option<ResolvedBody>, ReplayError> {
+    let Some(text) = orig.body.as_deref() else {
+        if orig.body_unavailable {
+            return Err(ReplayError::bad_request(
+                "original request body unavailable (captured without postData); cannot replay unchanged; provide explicit `body`",
+            ));
+        }
+        if orig.body_truncated {
+            return Err(ReplayError::bad_request(
+                "original request body was truncated; provide explicit `body`",
+            ));
+        }
+        return Ok(None);
+    };
+    if orig.body_truncated {
+        return Err(ReplayError::bad_request(
+            "original request body was truncated; provide explicit `body`",
+        ));
+    }
+    if orig.body_encoding == BodyEncoding::Base64 || is_multipart_headers(&orig.headers) {
+        match base64_decode(text) {
+            Ok(bytes) => Ok(Some(ResolvedBody { bytes, encoding: BodyEncoding::Base64 })),
+            Err(e) if orig.body_encoding == BodyEncoding::Base64 => Err(ReplayError::bad_request(
+                format!("original request body is not valid base64 ({e}); provide explicit `body`"),
+            )),
+            Err(_) => Ok(Some(ResolvedBody {
+                bytes: text.as_bytes().to_vec(),
+                encoding: BodyEncoding::Text,
+            })),
+        }
+    } else {
+        Ok(Some(ResolvedBody {
+            bytes: text.as_bytes().to_vec(),
+            encoding: BodyEncoding::Text,
+        }))
+    }
+}
+
 struct ResolvedReplay {
     method: String,
     url: String,
     headers: BTreeMap<String, String>,
-    body: Option<String>,
+    body: Option<ResolvedBody>,
     follow_redirects: bool,
     timeout_ms: u64,
     insecure_tls: bool,
@@ -239,7 +293,7 @@ fn resolve_input(
         .map_err(|_| ReplayError::bad_request(format!("invalid HTTP `method` `{raw_method}`")))?;
     let method = raw_method.to_ascii_uppercase();
 
-    let headers = match &input.headers {
+    let mut headers = match &input.headers {
         Some(h) => h.clone(),
         None => orig
             .as_ref()
@@ -256,12 +310,27 @@ fn resolve_input(
     }
 
     let body = match &input.body {
-        Some(b) => b.clone(),
-        None => orig
-            .as_ref()
-            .and_then(|d| d.request.as_ref())
-            .and_then(|r| r.body.clone()),
+        Some(b) => b.as_ref().map(|s| ResolvedBody {
+            bytes: s.as_bytes().to_vec(),
+            encoding: BodyEncoding::Text,
+        }),
+        None => match orig.as_ref().and_then(|d| d.request.as_ref()) {
+            Some(r) => inherited_body(r)?,
+            None => None,
+        },
     };
+    // Drop a stale Content-Length that no longer matches the raw body bytes (e.g. body override).
+    let body_len = body.as_ref().map(|b| b.bytes.len()).unwrap_or(0);
+    let stale_content_lengths: Vec<String> = headers
+        .iter()
+        .filter(|(k, v)| {
+            k.eq_ignore_ascii_case("content-length") && v.trim().parse::<usize>().ok() != Some(body_len)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in stale_content_lengths {
+        headers.remove(&key);
+    }
     let session_id = input
         .session_id
         .clone()
@@ -282,24 +351,38 @@ fn resolve_input(
     })
 }
 
-fn is_textual_mime(mime: Option<&str>) -> bool {
-    let Some(m) = mime.map(|s| s.to_ascii_lowercase()) else { return false };
-    m.contains("text/")
-        || m.contains("json")
-        || m.contains("xml")
-        || m.contains("javascript")
-        || m.contains("ecmascript")
-        || m.contains("x-www-form-urlencoded")
-        || m.contains("svg")
-        || m.contains("graphql")
-        || m.contains("html")
-}
-
 fn bytes_to_text_or_base64(bytes: &[u8], mime: Option<&str>) -> (String, BodyEncoding) {
     if is_textual_mime(mime) || std::str::from_utf8(bytes).is_ok() {
         (String::from_utf8_lossy(bytes).into_owned(), BodyEncoding::Text)
     } else {
         (base64_encode(bytes), BodyEncoding::Base64)
+    }
+}
+
+/// Build the recorded request `TrafficBody` from resolved raw bytes, preserving binary encoding.
+fn build_replay_request_body(
+    headers: &BTreeMap<String, String>,
+    body: Option<&ResolvedBody>,
+    max_body: usize,
+) -> TrafficBody {
+    match body {
+        None => build_body_for_limit(headers.clone(), None, BodyEncoding::Text, false, false, max_body),
+        Some(b) if b.encoding == BodyEncoding::Base64 => build_body_for_limit(
+            headers.clone(),
+            Some(base64_encode(&b.bytes)),
+            BodyEncoding::Base64,
+            false,
+            false,
+            max_body,
+        ),
+        Some(b) => build_body_for_limit(
+            headers.clone(),
+            Some(String::from_utf8_lossy(&b.bytes).into_owned()),
+            BodyEncoding::Text,
+            false,
+            false,
+            max_body,
+        ),
     }
 }
 
@@ -372,7 +455,7 @@ async fn execute_reqwest(
         req_builder = req_builder.header(name, val);
     }
     if let Some(b) = &resolved.body {
-        req_builder = req_builder.body(b.clone().into_bytes());
+        req_builder = req_builder.body(b.bytes.clone());
     }
 
     let start = Instant::now();
@@ -430,23 +513,25 @@ async fn execute_reqwest(
     }
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
 
+    let full_body_bytes = bytes.len() as u64;
     let (body_text, enc) = bytes_to_text_or_base64(&bytes, content_type.as_deref());
     let max_body = pool.traffic_store().config().max_body_bytes;
-    let resp_body = build_body_for_limit(resp_headers.clone(), Some(body_text), enc, overflowed, max_body);
-
-    let req_body = build_body_for_limit(
-        resolved.headers.clone(),
-        resolved.body.clone(),
-        BodyEncoding::Text,
+    let resp_body = build_body_for_limit(
+        resp_headers.clone(),
+        Some(body_text),
+        enc,
+        overflowed,
         false,
         max_body,
     );
+    let req_body = build_replay_request_body(&resolved.headers, resolved.body.as_ref(), max_body);
     let store: &TrafficStore = &pool.traffic_store();
     let summary = store.record_replay(
         &resolved.method,
         &resolved.url,
         req_body,
         resp_body.clone(),
+        full_body_bytes,
         status,
         status_text.clone(),
         mime_summary,
@@ -479,12 +564,19 @@ async fn execute_in_browser(
     let url_lit = serde_json::to_string(&resolved.url).unwrap_or_default();
     let method_lit = serde_json::to_string(&resolved.method).unwrap_or_default();
     let headers_lit = serde_json::to_string(&resolved.headers).unwrap_or_else(|_| "{}".into());
-    let body_lit = match &resolved.body {
-        Some(b) => serde_json::to_string(b).unwrap_or_else(|_| "null".into()),
-        None => "null".to_string(),
+    let (body_lit, body_is_base64) = match &resolved.body {
+        None => ("null".to_string(), false),
+        Some(b) if b.encoding == BodyEncoding::Text && std::str::from_utf8(&b.bytes).is_ok() => {
+            let text = std::str::from_utf8(&b.bytes).unwrap_or("");
+            (serde_json::to_string(text).unwrap_or_else(|_| "null".into()), false)
+        }
+        Some(b) => (
+            serde_json::to_string(&base64_encode(&b.bytes)).unwrap_or_else(|_| "null".into()),
+            true,
+        ),
     };
     let script = format!(
-        "(async () => {{ try {{ const __b = {body_lit}; const __init = {{ method: {method_lit}, headers: {headers_lit}, credentials: \"include\" }}; if (__b !== null) __init.body = __b; const r = await fetch({url_lit}, __init); const buf = await r.arrayBuffer(); const u8 = new Uint8Array(buf); let bin = \"\"; for (let i = 0; i < u8.length; i += 32768) {{ bin += String.fromCharCode.apply(null, u8.subarray(i, i + 32768)); }} const hs = {{}}; r.headers.forEach((v, k) => {{ hs[k] = hs[k] ? (hs[k] + \", \" + v) : v; }}); return JSON.stringify({{ ok: true, status: r.status, status_text: r.statusText || \"\", headers: hs, body_base64: btoa(bin) }}); }} catch (e) {{ return JSON.stringify({{ ok: false, error: String((e && e.message) ? e.message : e) }}); }} }})()"
+        "(async () => {{ try {{ const __b = {body_lit}; const __b64 = {body_is_base64}; const __init = {{ method: {method_lit}, headers: {headers_lit}, credentials: \"include\" }}; if (__b !== null) __init.body = __b64 ? Uint8Array.from(atob(__b), c => c.charCodeAt(0)) : __b; const r = await fetch({url_lit}, __init); const buf = await r.arrayBuffer(); const u8 = new Uint8Array(buf); let bin = \"\"; for (let i = 0; i < u8.length; i += 32768) {{ bin += String.fromCharCode.apply(null, u8.subarray(i, i + 32768)); }} const hs = {{}}; r.headers.forEach((v, k) => {{ hs[k] = hs[k] ? (hs[k] + \", \" + v) : v; }}); return JSON.stringify({{ ok: true, status: r.status, status_text: r.statusText || \"\", headers: hs, body_base64: btoa(bin) }}); }} catch (e) {{ return JSON.stringify({{ ok: false, error: String((e && e.message) ? e.message : e) }}); }} }})()"
     );
 
     let start = Instant::now();
@@ -555,16 +647,18 @@ async fn execute_in_browser(
     let b64 = obj.get("body_base64").and_then(Value::as_str).unwrap_or("");
     let bytes = base64_decode(b64)
         .map_err(|e| ReplayError::bad_gateway(format!("invalid base64 body from browser fetch: {e}")))?;
+    let full_body_bytes = bytes.len() as u64;
     let (body_text, enc) = bytes_to_text_or_base64(&bytes, content_type.as_deref());
     let max_body = pool.traffic_store().config().max_body_bytes;
-    let resp_body = build_body_for_limit(resp_headers.clone(), Some(body_text), enc, false, max_body);
-    let req_body = build_body_for_limit(
-        resolved.headers.clone(),
-        resolved.body.clone(),
-        BodyEncoding::Text,
+    let resp_body = build_body_for_limit(
+        resp_headers.clone(),
+        Some(body_text),
+        enc,
+        false,
         false,
         max_body,
     );
+    let req_body = build_replay_request_body(&resolved.headers, resolved.body.as_ref(), max_body);
 
     let store: &TrafficStore = &pool.traffic_store();
     let summary = store.record_replay(
@@ -572,6 +666,7 @@ async fn execute_in_browser(
         &resolved.url,
         req_body,
         resp_body.clone(),
+        full_body_bytes,
         status,
         status_text.clone(),
         mime_summary,

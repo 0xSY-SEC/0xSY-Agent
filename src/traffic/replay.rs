@@ -207,8 +207,21 @@ fn is_multipart_headers(headers: &BTreeMap<String, String>) -> bool {
     })
 }
 
+/// Parsed numeric `Content-Length` header of a captured request, if any.
+fn content_length_header(body: &TrafficBody) -> Option<usize> {
+    body.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+}
+
 /// Resolve the request body inherited from a captured original request (raw bytes preserved).
 fn inherited_body(orig: &TrafficBody) -> Result<Option<ResolvedBody>, ReplayError> {
+    if orig.body_partial {
+        return Err(ReplayError::bad_request(
+            "original request body is incomplete (some bytes, e.g. multipart file content, were not captured); cannot replay unchanged; provide explicit `body`",
+        ));
+    }
     let Some(text) = orig.body.as_deref() else {
         if orig.body_unavailable {
             return Err(ReplayError::bad_request(
@@ -309,6 +322,8 @@ fn resolve_input(
             .map_err(|_| ReplayError::bad_request(format!("invalid value for header `{k}`")))?;
     }
 
+    // Explicit `body` (including explicit `null`) overrides the captured body.
+    let body_overridden = input.body.is_some();
     let body = match &input.body {
         Some(b) => b.as_ref().map(|s| ResolvedBody {
             bytes: s.as_bytes().to_vec(),
@@ -319,6 +334,21 @@ fn resolve_input(
             None => None,
         },
     };
+    // Reject an inherited captured body that disagrees with the original request's
+    // Content-Length (incomplete capture, e.g. multipart file content omitted, or an old
+    // record persisted before `body_partial`). Explicit `body` overrides stay allowed; a stale
+    // Content-Length is dropped below when it does not match the override bytes.
+    if !body_overridden
+        && let Some(r) = orig.as_ref().and_then(|d| d.request.as_ref())
+        && let Some(declared) = content_length_header(r)
+    {
+        let captured_len = body.as_ref().map(|b| b.bytes.len()).unwrap_or(0);
+        if declared != captured_len {
+            return Err(ReplayError::bad_request(format!(
+                "original request body is incomplete: captured {captured_len} bytes but Content-Length is {declared}; cannot replay unchanged; provide explicit `body`"
+            )));
+        }
+    }
     // Drop a stale Content-Length that no longer matches the raw body bytes (e.g. body override).
     let body_len = body.as_ref().map(|b| b.bytes.len()).unwrap_or(0);
     let stale_content_lengths: Vec<String> = headers
@@ -366,11 +396,12 @@ fn build_replay_request_body(
     max_body: usize,
 ) -> TrafficBody {
     match body {
-        None => build_body_for_limit(headers.clone(), None, BodyEncoding::Text, false, false, max_body),
+        None => build_body_for_limit(headers.clone(), None, BodyEncoding::Text, false, false, false, max_body),
         Some(b) if b.encoding == BodyEncoding::Base64 => build_body_for_limit(
             headers.clone(),
             Some(base64_encode(&b.bytes)),
             BodyEncoding::Base64,
+            false,
             false,
             false,
             max_body,
@@ -379,6 +410,7 @@ fn build_replay_request_body(
             headers.clone(),
             Some(String::from_utf8_lossy(&b.bytes).into_owned()),
             BodyEncoding::Text,
+            false,
             false,
             false,
             max_body,
@@ -522,6 +554,7 @@ async fn execute_reqwest(
         enc,
         overflowed,
         false,
+        false,
         max_body,
     );
     let req_body = build_replay_request_body(&resolved.headers, resolved.body.as_ref(), max_body);
@@ -654,6 +687,7 @@ async fn execute_in_browser(
         resp_headers.clone(),
         Some(body_text),
         enc,
+        false,
         false,
         false,
         max_body,

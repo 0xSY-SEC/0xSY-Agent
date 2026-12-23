@@ -187,7 +187,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
   };
 
   const handleReplay = async () => {
-    if (!detail || replaying || detail.request?.body_unavailable) return;
+    if (!detail || replaying || detail.request?.body_unavailable || detail.request?.body_partial) return;
     setReplaying(true);
     setReplayInfo(null);
     try {
@@ -498,9 +498,15 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
                 type="button"
                 variant="outline"
                 size="xs"
-                disabled={replaying || !detail || Boolean(detail.request?.body_unavailable)}
+                disabled={
+                  replaying || !detail || Boolean(detail.request?.body_unavailable || detail.request?.body_partial)
+                }
                 title={
-                  detail?.request?.body_unavailable ? "请求体不可用（抓包时未返回 postData），不可原样重放" : undefined
+                  detail?.request?.body_unavailable
+                    ? "请求体不可用（抓包时未返回 postData），不可原样重放"
+                    : detail?.request?.body_partial
+                      ? "请求体不完整（部分内容未捕获），不可原样重放"
+                      : undefined
                 }
                 onClick={() => void handleReplay()}
                 data-testid="chat-traffic-replay-btn"

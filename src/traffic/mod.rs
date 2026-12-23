@@ -128,6 +128,10 @@ pub struct TrafficBody {
     /// True when the body could not be captured at all (e.g. request postData unavailable).
     #[serde(default)]
     pub body_unavailable: bool,
+    /// True when the captured body is incomplete (some bytes were not captured, e.g. Chrome
+    /// CDP omits multipart file contents even though `Content-Length` reports the full length).
+    #[serde(default)]
+    pub body_partial: bool,
 }
 
 /// One captured WebSocket frame (`frames` element in `TrafficDetail`).
@@ -1103,6 +1107,7 @@ fn apply_phase(entry: &mut StoredEntry, phase: &str, params: &Value, cfg: &Traff
                     req.get("body_encoding"),
                     req.get("body_truncated").and_then(Value::as_bool).unwrap_or(false),
                     req.get("body_unavailable").and_then(Value::as_bool).unwrap_or(false),
+                    req.get("body_partial").and_then(Value::as_bool).unwrap_or(false),
                     max_body,
                 ));
             }
@@ -1154,6 +1159,7 @@ fn apply_phase(entry: &mut StoredEntry, phase: &str, params: &Value, cfg: &Traff
                     res.get("body_encoding"),
                     res.get("body_truncated").and_then(Value::as_bool).unwrap_or(false),
                     false,
+                    false,
                     resp_limit,
                 ));
                 entry.error = None;
@@ -1182,6 +1188,7 @@ pub fn build_body_for_limit(
     encoding: BodyEncoding,
     incoming_truncated: bool,
     body_unavailable: bool,
+    body_partial: bool,
     max_body: usize,
 ) -> TrafficBody {
     let (body_str, cut) = match body {
@@ -1197,6 +1204,7 @@ pub fn build_body_for_limit(
         body_encoding: encoding,
         body_truncated: incoming_truncated || cut,
         body_unavailable,
+        body_partial,
     }
 }
 
@@ -1206,6 +1214,7 @@ fn build_body(
     encoding: Option<&Value>,
     incoming_truncated: bool,
     body_unavailable: bool,
+    body_partial: bool,
     max_body: usize,
 ) -> TrafficBody {
     let mut header_map = BTreeMap::new();
@@ -1227,6 +1236,7 @@ fn build_body(
         enc,
         incoming_truncated,
         body_unavailable,
+        body_partial,
         max_body,
     )
 }
@@ -1910,6 +1920,47 @@ mod tests {
     }
 
     #[test]
+    fn body_partial_parsed_for_requests_and_defaults_false() {
+        let store = TrafficStore::new(TrafficConfig::default());
+        store.handle_notification(&json!({
+            "key": "partial", "phase": "request",
+            "request": {
+                "method": "POST", "url": "http://x.test/upload",
+                "headers": {"Content-Type": "multipart/form-data; boundary=b", "Content-Length": "244"},
+                "body": "cGFydGlhbA==", "body_encoding": "base64", "body_bytes": 202,
+                "body_truncated": false, "body_unavailable": false, "body_partial": true,
+                "timestamp_ms": 1
+            }
+        }));
+        store.handle_notification(&json!({
+            "key": "partial", "phase": "response",
+            "response": {
+                "status": 200, "headers": {}, "body": "ok", "body_encoding": "text",
+                "body_truncated": false, "body_partial": true, "encoded_data_length": 2
+            }
+        }));
+        let detail = store.get(1).unwrap();
+        assert!(detail.request.as_ref().unwrap().body_partial);
+        assert!(!detail.response.as_ref().unwrap().body_partial, "response body_partial is always false");
+        let j = serde_json::to_value(&detail).unwrap();
+        assert_eq!(j["request"]["body_partial"], true);
+        assert_eq!(j["response"]["body_partial"], false);
+
+        // Legacy JSON lacking body_partial deserializes with the default false.
+        let legacy: TrafficBody = serde_json::from_value(json!({
+            "headers": {}, "body": "x", "body_encoding": "text", "body_truncated": false
+        }))
+        .unwrap();
+        assert!(!legacy.body_partial);
+        let legacy_old: TrafficBody = serde_json::from_value(json!({
+            "headers": {}, "body": null, "body_encoding": "text", "body_truncated": false,
+            "body_unavailable": true
+        }))
+        .unwrap();
+        assert!(!legacy_old.body_partial);
+    }
+
+    #[test]
     fn migration_derives_body_and_wire_bytes_and_preserves_new_fields() {
         let dir = std::env::temp_dir().join(format!("oxsy-traffic-sizes-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1950,8 +2001,10 @@ mod tests {
             assert_eq!(pending.body_bytes, 7);
             assert_eq!(pending.wire_bytes, 7);
             assert_eq!(pending.size, 7);
-            // Loaded legacy body_unavailable defaults to false.
-            assert!(!store.get(with_resp.id).unwrap().request.unwrap().body_unavailable);
+            // Loaded legacy body_unavailable and body_partial default to false.
+            let loaded_req = store.get(with_resp.id).unwrap().request.unwrap();
+            assert!(!loaded_req.body_unavailable);
+            assert!(!loaded_req.body_partial);
         }
 
         // New-format fields survive persist -> reopen.

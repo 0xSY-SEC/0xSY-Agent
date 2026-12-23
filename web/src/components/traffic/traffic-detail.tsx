@@ -159,6 +159,8 @@ function BodyUnavailableBanner({ label }: { label: string }) {
   );
 }
 
+const BODY_PARTIAL_LABEL = "请求体不完整：部分字节未捕获（如 multipart 文件内容），直接重放可能缺失";
+
 export function BodySection({
   body,
   mime,
@@ -166,6 +168,7 @@ export function BodySection({
   bodyUnavailableLabel = REQUEST_BODY_UNAVAILABLE_LABEL,
   bodyUncapturedLabel,
   bodyUncapturedTestId = "traffic-body-uncaptured",
+  bodyPartialTestId = "traffic-body-partial",
 }: {
   body: TrafficMessageBody | null;
   mime: string | null;
@@ -174,15 +177,26 @@ export function BodySection({
   /** Inferred warning when the body is null but the request likely had one (old/multipart capture). */
   bodyUncapturedLabel?: string;
   bodyUncapturedTestId?: string;
+  bodyPartialTestId?: string;
 }) {
   const [mode, setMode] = React.useState<"default" | "base64" | "preview">("default");
   const unavailable = Boolean(body?.body_unavailable);
   const unavailableBanner = unavailable ? <BodyUnavailableBanner label={bodyUnavailableLabel} /> : null;
+  const partialBanner = body?.body_partial ? (
+    <div
+      className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+      data-testid={bodyPartialTestId}
+      role="status"
+    >
+      {BODY_PARTIAL_LABEL}
+    </div>
+  ) : null;
 
   if (!body || body.body === null || body.body === undefined) {
     return (
       <div className="space-y-2">
         {unavailableBanner}
+        {partialBanner}
         {!unavailable && bodyUncapturedLabel ? (
           <div
             className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-300"
@@ -202,6 +216,7 @@ export function BodySection({
     return (
       <div className="space-y-2">
         {unavailableBanner}
+        {partialBanner}
         {body.body_truncated ? <TruncatedBanner /> : null}
         <p className="text-xs text-muted-foreground">（空 Body，0 B）</p>
       </div>
@@ -218,6 +233,7 @@ export function BodySection({
     return (
       <div className="space-y-2.5" data-testid="traffic-body-base64">
         {unavailableBanner}
+        {partialBanner}
         {body.body_truncated ? <TruncatedBanner /> : null}
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
           <span className="font-mono text-[11px]">
@@ -292,6 +308,7 @@ export function BodySection({
   return (
     <div className="space-y-2" data-testid="traffic-body-text-wrap">
       {unavailableBanner}
+      {partialBanner}
       {body.body_truncated ? <TruncatedBanner /> : null}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">

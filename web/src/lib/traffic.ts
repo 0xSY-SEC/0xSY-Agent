@@ -52,6 +52,8 @@ export interface TrafficMessageBody {
   body_truncated: boolean;
   /** True when the capture backend could not provide the body (e.g. missing request postData). */
   body_unavailable?: boolean;
+  /** True when the captured body is incomplete (e.g. CDP omitted multipart file-content bytes). */
+  body_partial?: boolean;
 }
 
 export interface TrafficWsFrame {
@@ -199,6 +201,7 @@ function normalizeMessageBody(raw: unknown): TrafficMessageBody | null {
     body_encoding: raw.body_encoding === "base64" || raw.bodyEncoding === "base64" ? "base64" : "text",
     body_truncated: Boolean(raw.body_truncated ?? raw.bodyTruncated),
     body_unavailable: Boolean(raw.body_unavailable ?? raw.bodyUnavailable),
+    body_partial: Boolean(raw.body_partial ?? raw.bodyPartial),
   };
 }
 

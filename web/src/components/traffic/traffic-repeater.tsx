@@ -208,15 +208,19 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
 
   const requestBodyUnavailable = Boolean(detail.request?.body_unavailable);
   const requestBodyUncaptured = isTrafficRequestBodyLikelyUncaptured(detail);
+  const requestBodyPartial = Boolean(detail.request?.body_partial);
   const bodyMissing = (requestBodyUnavailable || requestBodyUncaptured) && body.length === 0;
+  const bodyUnchangedPartial = requestBodyPartial && body === (detail.request?.body ?? "");
   const sendDisabledTitle = requestBodyUnavailable
     ? "请求体不可用（抓包时未返回 postData），不可原样重放；请先填写 Body"
     : requestBodyUncaptured
       ? "原请求体未捕获/可能缺失（旧记录或未返回 postData）；请确认并填写 Body 后再发送"
-      : undefined;
+      : bodyUnchangedPartial
+        ? "请求体不完整（部分内容如 multipart 文件内容未捕获），不可原样重放；请填写完整 Body 或重新抓包后再发送"
+        : undefined;
 
   const handleSend = async () => {
-    if (sending || !url.trim() || bodyMissing) return;
+    if (sending || !url.trim() || bodyMissing || bodyUnchangedPartial) return;
     const headers: Record<string, string> = {};
     for (const row of rows) {
       const k = row.key.trim();
@@ -444,13 +448,22 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
               {body.length > 0 ? "；已手动填写 Body，将以新 Body 发送" : "；请确认并填写 Body 后再发送"}
             </div>
           ) : null}
+          {requestBodyPartial ? (
+            <div
+              className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+              data-testid="repeater-body-partial"
+              role="status"
+            >
+              请求体不完整（部分内容如 multipart 文件内容未捕获），不可原样重放；请填写完整 Body 或重新抓包后再发送
+            </div>
+          ) : null}
         </div>
 
         <Button
           type="button"
           onClick={() => void handleSend()}
-          disabled={sending || !url.trim() || bodyMissing}
-          title={bodyMissing ? sendDisabledTitle : undefined}
+          disabled={sending || !url.trim() || bodyMissing || bodyUnchangedPartial}
+          title={bodyMissing || bodyUnchangedPartial ? sendDisabledTitle : undefined}
           data-testid="repeater-send"
           className="w-full gap-1.5 sm:w-auto"
         >

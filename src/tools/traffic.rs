@@ -216,9 +216,11 @@ for one captured traffic entry by numeric `id` (from `traffic_query` or the traf
 returned as decoded raw bytes and paginated: by default at most 8192 bytes per body are returned. Use \
 `body_offset` (byte offset, default 0) and `body_limit` (max bytes per body, default 8192, clamped \
 1..=65536) to page through larger bodies, and `which` (both|request|response, default both) to select \
-which body to return. Each body includes `body_encoding` (text|base64), `body_truncated`, `body_offset`, \
-`body_limit`, `body_total_bytes`, `body_unavailable`, `next_body_offset` (pass as the next `body_offset` \
-when non-null) and `body_hint`. Frame lists are still truncated for context size."
+which body to return. Each body includes `body_encoding` (text|base64), `body_truncated`, `body_partial` \
+(true when the captured body is incomplete, e.g. multipart file content not captured by CDP; replaying \
+unchanged will fail, provide explicit `body`), `body_offset`, `body_limit`, `body_total_bytes`, \
+`body_unavailable`, `next_body_offset` (pass as the next `body_offset` when non-null) and `body_hint`. \
+Frame lists are still truncated for context size."
     }
 
     fn input_schema(&self) -> Value {
@@ -314,6 +316,12 @@ fn format_byte_count(n: usize) -> String {
     }
 }
 
+fn partial_body_warning(label: &str) -> String {
+    format!(
+        "{label} body is incomplete: some bytes (e.g. multipart file content) were not captured; replaying unchanged will fail — provide an explicit `body`."
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_body_hint(
     label: &str,
@@ -324,30 +332,36 @@ fn make_body_hint(
     capture_truncated: bool,
     limit: usize,
     unavailable: bool,
+    partial: bool,
 ) -> Option<String> {
-    if unavailable && total == 0 {
-        return Some(format!(
+    let partial_note = partial.then(|| partial_body_warning(label));
+    let base = if unavailable && total == 0 {
+        Some(format!(
             "{label} body is unavailable (captured without body data)."
-        ));
-    }
-    if let Some(next) = next {
-        return Some(format!(
+        ))
+    } else if let Some(next) = next {
+        Some(format!(
             "{label} body is {total} bytes ({}); showing bytes {start}-{end}. Request more with body_offset={next}&body_limit={limit}",
             format_byte_count(total)
-        ));
-    }
-    if start > 0 {
-        return Some(format!(
+        ))
+    } else if start > 0 {
+        Some(format!(
             "{label} body is {total} bytes ({}); showing bytes {start}-{end}. Set body_offset=0 to read from the start.",
             format_byte_count(total)
-        ));
-    }
-    if capture_truncated {
-        return Some(format!(
+        ))
+    } else if capture_truncated {
+        Some(format!(
             "{label} body capture was truncated at {total} bytes; the remaining bytes were not captured."
-        ));
+        ))
+    } else {
+        None
+    };
+    match (base, partial_note) {
+        (Some(base), Some(partial)) => Some(format!("{base} {partial}")),
+        (Some(base), None) => Some(base),
+        (None, Some(partial)) => Some(partial),
+        (None, None) => None,
     }
-    None
 }
 
 fn format_body_block(
@@ -368,6 +382,14 @@ fn format_body_block(
     let has_body = r.body.is_some();
     let total = stored.len();
     let mut fields = if !included {
+        let hint = if r.body_partial {
+            format!(
+                "{label} body omitted by `which`; use which=both to include it. {}",
+                partial_body_warning(label)
+            )
+        } else {
+            format!("{label} body omitted by `which`; use which=both to include it.")
+        };
         json!({
             "body": Value::Null,
             "body_encoding": r.body_encoding.as_str(),
@@ -376,8 +398,9 @@ fn format_body_block(
             "body_limit": limit,
             "body_total_bytes": total,
             "body_unavailable": r.body_unavailable,
+            "body_partial": r.body_partial,
             "next_body_offset": Value::Null,
-            "body_hint": format!("{label} body omitted by `which`; use which=both to include it."),
+            "body_hint": hint,
         })
     } else if !has_body {
         json!({
@@ -388,8 +411,9 @@ fn format_body_block(
             "body_limit": limit,
             "body_total_bytes": 0,
             "body_unavailable": r.body_unavailable,
+            "body_partial": r.body_partial,
             "next_body_offset": Value::Null,
-            "body_hint": make_body_hint(label, 0, offset, offset, None, r.body_truncated, limit, r.body_unavailable),
+            "body_hint": make_body_hint(label, 0, offset, offset, None, r.body_truncated, limit, r.body_unavailable, r.body_partial),
         })
     } else {
         let mime = r
@@ -433,6 +457,7 @@ fn format_body_block(
             r.body_truncated,
             limit,
             r.body_unavailable,
+            r.body_partial,
         );
         json!({
             "body": body_out,
@@ -442,6 +467,7 @@ fn format_body_block(
             "body_limit": limit,
             "body_total_bytes": total,
             "body_unavailable": r.body_unavailable,
+            "body_partial": r.body_partial,
             "next_body_offset": next,
             "body_hint": hint,
         })
@@ -678,7 +704,9 @@ Provide `id` of an existing traffic entry (its method/url/headers/body/session_i
 by any explicit fields) OR `url` directly. Optional: `method`, `headers` (object), `body` (string|null), \
 `follow_redirects` (default false), `timeout_ms` (default 15000), `insecure_tls` (default false), \
 `via` (reqwest|browser — browser runs fetch inside the page to reuse browser cookies). SSRF policy \
-applies (private/metadata IPs blocked unless allowed). Result is recorded as a new repeater entry. \
+applies (private/metadata IPs blocked unless allowed). An inherited captured body that is incomplete \
+(`body_partial`, e.g. multipart file content not captured) or inconsistent with its Content-Length is \
+rejected with 400 unless you provide an explicit `body`. Result is recorded as a new repeater entry. \
 Optional `annotate` (category + verdict + confidence/param/payload/note/related_traffic_ids) records a \
 vulnerability annotation after a successful replay; `annotate_target` chooses original, replay or both \
 (default both links the original and replay entries)."
@@ -758,10 +786,20 @@ vulnerability annotation after a successful replay; `annotate_target` chooses or
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let parsed = match parse_replay_input(&input) {
+        let mut parsed = match parse_replay_input(&input) {
             Ok(p) => p,
             Err(e) => return Ok(ToolResult::error(format!("traffic_replay: {}", e.message))),
         };
+        // URL-only (or otherwise unattributed) replays belong to the calling agent session so
+        // the stored repeater entry is visible to session-scoped traffic/sitemap views.
+        if parsed.session_id.is_none() {
+            parsed.session_id = ctx
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
         let annotation = match parse_replay_annotate(&input) {
             Ok(a) => a,
             Err(e) => return Ok(ToolResult::error(e)),
@@ -1259,6 +1297,18 @@ mod tests {
                 "body": null, "body_unavailable": true, "body_truncated": false, "timestamp_ms": 4
             }
         }));
+        store.handle_notification(&json!({
+            "key": "partial", "phase": "request",
+            "request": {
+                "method": "POST", "url": "http://partial.test/upload",
+                "headers": {
+                    "Content-Type": "multipart/form-data; boundary=x",
+                    "Content-Length": "244"
+                },
+                "body": base64_encode(b"partial-body"), "body_encoding": "base64",
+                "body_partial": true, "body_truncated": false, "timestamp_ms": 5
+            }
+        }));
 
         let dir = TempDir::new("traffic-get-paging");
         let ctx = dir.ctx();
@@ -1340,6 +1390,8 @@ mod tests {
         assert_eq!(v["request"]["body"], "你好, world");
         assert_eq!(v["request"]["body_truncated"], false);
         assert_eq!(v["request"]["body_unavailable"], false);
+        assert_eq!(v["request"]["body_partial"], false);
+        assert_eq!(v["response"]["body_partial"], false);
 
         // body_unavailable surfaced for request with no body.
         let res = g.call(json!({"id": 4}), &ctx).await.unwrap();
@@ -1352,6 +1404,16 @@ mod tests {
             "{}",
             v["request"]
         );
+
+        // body_partial surfaced with an incomplete-body replay warning.
+        let res = g.call(json!({"id": 5}), &ctx).await.unwrap();
+        let v: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(v["request"]["body_partial"], true);
+        assert_eq!(v["request"]["body_total_bytes"], 12);
+        let req_hint = v["request"]["body_hint"].as_str().unwrap();
+        assert!(req_hint.contains("incomplete") && req_hint.contains("multipart"), "{req_hint}");
+        assert!(req_hint.contains("explicit `body`"), "{req_hint}");
+        assert!(v["body_hint"].as_str().unwrap().contains("incomplete"), "{}", v["body_hint"]);
 
         // `which` selects a single side and omits the other body.
         let res = g.call(json!({"id": 2, "which": "response"}), &ctx).await.unwrap();
@@ -1595,6 +1657,184 @@ mod tests {
         // 3rd: explicit override for truncated entry.
         assert_eq!(captured[2].1.as_slice(), b"fixed");
         assert!(captured[2].0.to_ascii_lowercase().contains("content-length: 5"));
+    }
+
+    #[tokio::test]
+    async fn replay_rejects_partial_and_content_length_mismatched_inherited_bodies() {
+        let (port, rx) = spawn_capture_server(4).await;
+        let policy = BrowserPolicyConfig { block_private: false, ..Default::default() };
+        let (store, pool) = make_pool(policy);
+        let url = format!("http://127.0.0.1:{port}/upload");
+
+        // 1) body_partial flag set -> 400 even when Content-Length matches the captured bytes.
+        store.handle_notification(&json!({
+            "key": "p1", "phase": "request",
+            "request": {
+                "method": "POST", "url": url,
+                "headers": {
+                    "Content-Type": "multipart/form-data; boundary=b",
+                    "Content-Length": "5"
+                },
+                "body": "hello", "body_encoding": "text", "body_bytes": 5,
+                "body_truncated": false, "body_unavailable": false, "body_partial": true,
+                "timestamp_ms": 1
+            }
+        }));
+        let err = execute_replay(&pool, &parse_replay_input(&json!({"id": 1})).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(err.message.contains("incomplete") && err.message.contains("multipart"), "{}", err.message);
+        assert!(
+            err.message.contains("cannot replay unchanged") && err.message.contains("explicit `body`"),
+            "{}",
+            err.message
+        );
+
+        // 2) Old pre-flag record: 202 captured bytes vs Content-Length 244 -> 400.
+        let captured_202 = vec![b'x'; 202];
+        store.handle_notification(&json!({
+            "key": "old1467", "phase": "request",
+            "request": {
+                "method": "POST", "url": url,
+                "headers": {
+                    "Content-Type": "multipart/form-data; boundary=b",
+                    "Content-Length": "244"
+                },
+                "body": base64_encode(&captured_202), "body_encoding": "base64", "body_bytes": 202,
+                "body_truncated": false, "timestamp_ms": 2
+            }
+        }));
+        let err = execute_replay(&pool, &parse_replay_input(&json!({"id": 2})).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(err.message.contains("captured 202 bytes"), "{}", err.message);
+        assert!(err.message.contains("Content-Length is 244"), "{}", err.message);
+        assert!(err.message.contains("explicit `body`"), "{}", err.message);
+
+        // 3) Missing captured body with positive Content-Length -> 400.
+        store.handle_notification(&json!({
+            "key": "nobody", "phase": "request",
+            "request": {
+                "method": "POST", "url": url,
+                "headers": {"Content-Length": "10"},
+                "body": null, "body_truncated": false, "timestamp_ms": 3
+            }
+        }));
+        let err = execute_replay(&pool, &parse_replay_input(&json!({"id": 3})).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(
+            err.message.contains("captured 0 bytes") && err.message.contains("Content-Length is 10"),
+            "{}",
+            err.message
+        );
+
+        // 4) Matching Content-Length (decoded base64 length) replays unchanged.
+        store.handle_notification(&json!({
+            "key": "ok", "phase": "request",
+            "request": {
+                "method": "POST", "url": url,
+                "headers": {
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": "3"
+                },
+                "body": base64_encode(b"abc"), "body_encoding": "base64", "body_bytes": 3,
+                "body_truncated": false, "body_partial": false, "timestamp_ms": 4
+            }
+        }));
+        // 5) GET with no body and no Content-Length (seeded before any replays so ids are stable).
+        store.handle_notification(&json!({
+            "key": "get", "phase": "request",
+            "request": {
+                "method": "GET", "url": url, "headers": {},
+                "body": null, "timestamp_ms": 5
+            }
+        }));
+        let ok = execute_replay(&pool, &parse_replay_input(&json!({"id": 4})).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ok.replayed_from, Some(4));
+
+        // 5) Explicit body override on the partial entry is allowed (stale CL 5 dropped).
+        let ok_partial = execute_replay(
+            &pool,
+            &parse_replay_input(&json!({"id": 1, "body": "override!"})).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_partial.replayed_from, Some(1));
+
+        // 6) Explicit body override on the old mismatched entry is allowed.
+        let ok_old = execute_replay(
+            &pool,
+            &parse_replay_input(&json!({"id": 2, "body": "fixed"})).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_old.replayed_from, Some(2));
+
+        // 7) GET with no body and no Content-Length is unaffected.
+        let ok_get = execute_replay(&pool, &parse_replay_input(&json!({"id": 5})).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ok_get.replayed_from, Some(5));
+
+        let captured = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(captured.len(), 4);
+        // Matching base64 Content-Length: raw bytes forwarded with the original header.
+        assert_eq!(captured[0].1, b"abc");
+        assert!(
+            captured[0].0.to_ascii_lowercase().contains("content-length: 3"),
+            "{}",
+            captured[0].0
+        );
+        // Override body on the partial entry: stale CL 5 replaced by the override length 9.
+        assert_eq!(captured[1].1, b"override!");
+        let head1 = captured[1].0.to_ascii_lowercase();
+        assert_eq!(head1.matches("content-length:").count(), 1, "{}", captured[1].0);
+        assert!(head1.contains("content-length: 9"), "{}", captured[1].0);
+        // Override body on the old mismatched entry: stale CL 244 replaced by 5.
+        assert_eq!(captured[2].1, b"fixed");
+        let head2 = captured[2].0.to_ascii_lowercase();
+        assert_eq!(head2.matches("content-length:").count(), 1, "{}", captured[2].0);
+        assert!(head2.contains("content-length: 5"), "{}", captured[2].0);
+        // GET replay has no body.
+        assert!(captured[3].1.is_empty(), "captured: {:?}", captured);
+    }
+
+    #[tokio::test]
+    async fn replay_tool_url_only_replay_uses_callers_session_id() {
+        let (port, _rx) = spawn_capture_server(2).await;
+        let policy = BrowserPolicyConfig { block_private: false, ..Default::default() };
+        let (store, pool) = make_pool(policy);
+        let url = format!("http://127.0.0.1:{port}/session");
+        let dir = TempDir::new("traffic-replay-session");
+        let mut ctx = dir.ctx();
+        ctx.session_id = Some("agent-session-42".into());
+        ctx.caller_id = Some("main".into());
+        let tool = TrafficReplayTool::with_pool(pool);
+
+        // URL-only replay inherits the calling agent's session id.
+        let res = tool.call(json!({"url": url, "method": "GET"}), &ctx).await.unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        // An explicit input session_id still wins over the context default.
+        let res2 = tool
+            .call(json!({"url": url, "method": "GET", "session_id": "explicit-sess"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!res2.is_error, "{}", res2.content);
+
+        let rows = store.query(&TrafficFilter::default());
+        assert_eq!(rows.len(), 2);
+        let row = |id: u64| rows.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(row(1).session_id.as_deref(), Some("agent-session-42"));
+        assert_eq!(row(2).session_id.as_deref(), Some("explicit-sess"));
     }
 
     #[test]

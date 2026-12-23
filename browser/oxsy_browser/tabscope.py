@@ -241,6 +241,7 @@ class TabScope:
         screenshot_dir: Path,
         download_dir: Path,
         max_tabs: int = 16,
+        upload_registry: Any | None = None,
     ):
         self.session = session
         self._policy = policy
@@ -248,6 +249,7 @@ class TabScope:
         self.screenshot_dir = Path(screenshot_dir)
         self.download_dir = Path(download_dir)
         self.max_tabs = max(1, int(max_tabs))
+        self._upload_registry = upload_registry
         self._bindings: dict[str, Binding] = {}
         self._snapshots: dict[str, TabSnapshot] = {}
         self._versions: dict[str, int] = {}
@@ -278,6 +280,16 @@ class TabScope:
             if handle_owner is None:
                 handle_owner = binding.owner
         return handle_owner
+
+    def _record_uploaded_files(self, paths: list[str]) -> None:
+        registry = self._upload_registry
+        if registry is None:
+            return
+        for path in paths:
+            try:
+                registry.record_path(path)
+            except Exception as exc:  # registry read errors must never fail the action
+                logger.debug("upload registry could not record %s: %s", path, exc)
 
     async def _page_target_infos(self) -> dict[str, dict]:
         try:
@@ -1280,6 +1292,7 @@ class TabScope:
                 raise TabScopeError("upload_file timed out") from exc
             except Exception as exc:
                 raise TabScopeError(str(exc) or type(exc).__name__) from exc
+            self._record_uploaded_files(resolved)
             names = ", ".join(Path(p).name for p in resolved)
             return await self._with_state(
                 binding, owner, f"Uploaded {len(resolved)} file(s) to element {index}: {names}"

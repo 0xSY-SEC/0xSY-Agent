@@ -71,7 +71,7 @@
 
 ### 3. Burp 风格流量子系统 + 对话内嵌面板
 - **抓包与实时流**：`TrafficStore` 环形缓冲 + SSE 实时推送 + JSONL 磁盘持久化（重启后恢复历史流量）；支持按 `session_id` / `instance_key` / `owner` / URL / 方法 / 状态码过滤。
-- **Repeater 重放**：支持 `reqwest`（纯 HTTP 重发）与 `browser`（浏览器上下文重发）双引擎，API 与工具双通道可用。
+- **Repeater 重放**：支持 `reqwest`（纯 HTTP 重发）与 `browser`（浏览器上下文重发）双引擎，API 与工具双通道可用；未抓到正文或 `body_partial` 的不完整请求体拒绝原样重放（400 提示显式 `body` 覆盖），继承 body 与原始 `Content-Length` 不一致时同样中止而不是静默发送残缺请求；`traffic_replay` 仅传 `url` 时自动归属调用方会话，重放端点可在该会话的路径图中看到。
 - **导出与协议细节**：一键导出 HAR 1.2、复制 cURL / Python 请求脚本；WebSocket 连接与帧（`traffic_ws`）查看；响应图片多模态展示。
 - **Agent 可直接用流量干活**：内置 `traffic_query` / `traffic_get` / `traffic_replay` 工具，模型能直接检索接口响应、提取 token/数据并改参重放。
 - **对话内嵌 + 一键分析**：流量面板内嵌在 `/chat/` 右侧分栏（窄屏自动抽屉），实时计数徽章不中断对话；「发给 Agent 分析」一键把抓到的响应体转成附件交给模型分析。
@@ -104,7 +104,7 @@
 - **节点详情与四种入口动作**：详情面板展示完整 URL、方法、状态、query/模板参数、来源 JS 代码片段与行号；支持「在浏览器打开」（复用 `/api/browser/view/action`）、「重放最近请求」（复用 Repeater）、「复制 cURL」、按住节点拖拽手柄拖进聊天输入框生成 `.md` 引用附件卡（或点「发给 AI 分析」，不覆盖已有草稿、不自动发送）。
 - **AI 可读 `site_map` 工具（第 19 个内置工具）**：只读分页查询 `overview` / `list_groups`（按目录前缀聚合分组，AI 可按模块逐级下钻）/ `list_endpoints`（`source="js_only"` 专找仅在 JS 中存在的隐藏接口）/ `list_scripts` / `endpoint_context`（来源代码片段），24KB 输出保护、默认按会话隔离；`browser` 工具 `navigate`/`new_tab` 成功后自动在结果末尾附一行「本站路线图已收录 X 个 JS、Y 条候选路径（Z 条未请求）」引导模型继续挖隐藏入口；`research` 子 Agent 同样可用 `site_map`。
 - **AI 操作轨迹图层（思维链地基）**：统一图模型预留 `Thought / AgentAction / Finding` 节点与 `ReasonsAbout / NextStep / TriggeredBy` 关系；本期「AI 轨迹」图层订阅会话事件流，在节点上显示模型第几轮用哪个工具触碰过、高亮最近 15 秒走过的路径边。完整思维链气泡节点图与时间回放列入下一阶段 Roadmap。
-- **浏览器/抓包健壮性**：Linux 启动的 Chrome 设置 `PR_SET_PDEATHSIG=SIGKILL`（sidecar 被硬杀不留孤儿进程），sidecar 退出时客户端收集 stderr 并记录 WARN；过滤 `data:`/`blob:` 内联请求避免撑爆流量列表与 API 负载；multipart 表单上传缺失的请求体通过 CDP `Network.getRequestPostData` 回补并以 base64 保留原始字节（boundary 不变、可原样重放），取不到时标 `body_unavailable` 并禁止原样重放；`TrafficSummary` 拆分 `body_bytes`（解码正文长度）与 `wire_bytes`（含 chunked 开销的网络传输长度），前端表格显示正文大小；`traffic_get` 默认截断 >8KB 的 body 并支持 `body_offset`/`body_limit` 分页；流量页“清空”需弹窗确认（清空全部会话流量与重放记录），HAR 导出区分“当前会话 / 当前筛选 / 单条”，流量表每页 100 行并提示仅显示最近 500 条，旧记录缺失请求体时显示“请求体未捕获，重放可能缺失”。修复 JS 不消费 `fetch` 响应体（或 SSE/流式响应）时 Chrome 不触发 `Network.loadingFinished` 导致流量条目永久 `Pending`、无状态码的问题——对 `Fetch/XHR/EventSource/Ping/Preflight` 响应在 0.5s 宽限期后先行发出真实状态码与响应头（`loadingFinished` 到达后仍正常补全 body），大响应/流式接口在流量面板中立即可见。
+- **浏览器/抓包健壮性**：Linux 启动的 Chrome 设置 `PR_SET_PDEATHSIG=SIGKILL`（sidecar 被硬杀不留孤儿进程），sidecar 退出时客户端收集 stderr 并记录 WARN；过滤 `data:`/`blob:` 内联请求避免撑爆流量列表与 API 负载；multipart 表单上传缺失的请求体通过 CDP `Network.getRequestPostData` 回补并以 base64 保留原始字节（boundary 不变、可原样重放），但 Chrome CDP 会剥离原生 `<form>` 文件上传的文件内容（`Network.getRequestPostData` 只返回空文件段的 202B 骨架，而 Content-Length 为 244B），sidecar 现由 `UploadRegistry` 记录 `upload_file` 实际设置的文件字节并在请求发出前重建 multipart 文件段、校验 `Content-Length`；仍无法补齐时请求体标 `body_partial=true`（Rust `TrafficBody.body_partial`，`traffic_get` 输出并告警），`traffic_replay` 与前端 Repeater/详情据此阻止或警告残缺重放（显式提供 `body` 可覆盖），取不到正文时标 `body_unavailable` 并禁止原样重放；`TrafficSummary` 拆分 `body_bytes`（解码正文长度）与 `wire_bytes`（含 chunked 开销的网络传输长度），前端表格显示正文大小；`traffic_get` 默认截断 >8KB 的 body 并支持 `body_offset`/`body_limit` 分页；流量页“清空”需弹窗确认（清空全部会话流量与重放记录），HAR 导出区分“当前会话 / 当前筛选 / 单条”，流量表每页 100 行并提示仅显示最近 500 条，旧记录缺失请求体时显示“请求体未捕获，重放可能缺失”。修复 JS 不消费 `fetch` 响应体（或 SSE/流式响应）时 Chrome 不触发 `Network.loadingFinished` 导致流量条目永久 `Pending`、无状态码的问题——对 `Fetch/XHR/EventSource/Ping/Preflight` 响应在 0.5s 宽限期后先行发出真实状态码与响应头（`loadingFinished` 到达后仍正常补全 body），大响应/流式接口在流量面板中立即可见。
 
 
 ### 6. 流量漏洞标注与漏洞库（AI 测试结论沉淀）
@@ -133,7 +133,7 @@
 
 ### 9. 上下文工程与跨会话长期记忆
 - **系统提示词分层**：静态段与动态段分离，内置工具注册顺序固定以保持稳定 prompt cache 前缀；加载 CLAUDE.md 层级、环境信息、可用技能清单与延迟工具清单（`tool_search` 按需加载 MCP 工具）。
-- **上下文压缩**：自动 `compact`（阈值触发摘要压缩）+ `microcompact`（无模型成本清理过期工具结果文本与图片块）+ 超大工具输出落盘按需读取。
+- **上下文压缩**：自动 `compact`（阈值触发摘要压缩）+ `microcompact`（无模型成本清理过期工具结果文本与图片块；仅当有效上下文超过自动压缩阈值的 3/4 才触发，轻量会话保留全部工具结果）+ 超大工具输出落盘按需读取。
 - **跨会话长期记忆 `memory` 工具**：支持 `search` / `list` / `read` / `write` / `delete`，双层存储——用户全局级 `~/.0xsy/memory/`（尊重 `OXSY_HOME`）与项目级 `<cwd>/.0xsy/memory/`，各自维护 `MEMORY.md` 索引并自动注入系统提示词（索引超 6000 字符截断保护）。
 
 ### 10. 多 Provider、推理参数与结构化输出
@@ -211,8 +211,8 @@ flowchart TD
 | 11 | `send_message` | 向运行中的子 Agent 发送后续指令 |
 | 12 | `browser` | 21 个浏览器动作（自动按调用方 `owner` 隔离标签，支持 `tab_handle` / `state_version` / `include_screenshot` / `browser_session` / 凭据注入） |
 | 13 | `traffic_query` | 查询抓包条目（URL、方法、状态、会话、owner 等过滤） |
-| 14 | `traffic_get` | 获取某条流量完整请求/响应详情或 WS 帧 |
-| 15 | `traffic_replay` | 重放请求（支持修改方法/URL/Header/Body 后重发） |
+| 14 | `traffic_get` | 获取某条流量完整请求/响应详情或 WS 帧（含 `body_partial` 请求体不完整告警与 annotations） |
+| 15 | `traffic_replay` | 重放请求（支持修改方法/URL/Header/Body 后重发；不完整/CL 不符的 captured body 拒绝原样重放，URL-only 重放归属调用方会话） |
 | 16 | `memory` | 跨会话长期记忆的检索、列出、读取、写入与删除 |
 | 17 | `web_search` | 多源联网搜索（Parallel/Exa/AnySearch 免 Key + Tavily/Brave/SearXNG 配 Key），支持 `domains`/`exclude_domains`/`site:`/`recency`/`mode(failover/merge)`，带熔断与域名防截胡 |
 | 18 | `web_fetch` | 网页抓取（GitHub/X/arXiv/公众号专用解析 + 本地正文提取 + BM25 `objective` 抽取 + `offset` 分页 + ETag 缓存 + jina 与浏览器池兜底），`include_images` 可附图给模型看 |
@@ -460,12 +460,13 @@ cd ..
 ## 测试与验收
 
 ```bash
-# 1. Rust 全量单元与集成测试（当前主干 733 lib + 3 bin = 736 测试全绿，全部离线 mock 不依赖外网）
+# 1. Rust 全量单元与集成测试（当前主干 779 lib + 3 bin = 782 测试全绿，全部离线 mock 不依赖外网）
 cargo test
 
 # 2. Sidecar Python 冒烟测试（Linux/WSL，需先 uv sync）
 cd browser
-uv run python smoke_test.py          # 95 项基础动作与生命周期
+uv run python test_traffic_unit.py   # 29 项抓包编解码 / multipart 文件回补单元测试
+uv run python smoke_test.py          # 123 项基础动作、生命周期与原生表单文件上传抓包
 uv run python smoke_test_ext.py      # 141 项扩展：流量、接管、策略、多模态等
 uv run python smoke_test_owners.py   # 61 项多 owner 标签隔离并发专项
 uv run python smoke_test_input.py    # 31 项人机接管键盘/粘贴输入专项

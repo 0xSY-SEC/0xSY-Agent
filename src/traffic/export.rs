@@ -224,6 +224,7 @@ mod tests {
                 body_encoding: BodyEncoding::Text,
                 body_truncated: false,
                 body_unavailable: false,
+                body_partial: false,
             }),
             response: Some(crate::traffic::TrafficBody {
                 headers: BTreeMap::new(),
@@ -231,6 +232,7 @@ mod tests {
                 body_encoding: BodyEncoding::Text,
                 body_truncated: false,
                 body_unavailable: false,
+                body_partial: false,
             }),
             error: None,
             frames: Vec::new(),

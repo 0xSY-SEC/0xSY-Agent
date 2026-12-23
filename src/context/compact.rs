@@ -8,9 +8,10 @@
 //!   [`LlmProvider`] (with no tools and a dedicated summarizer system prompt) for a summary
 //!   and replaces the history with one `<summary>` user message.
 //!
-//! The agent loop runs microcompact and then autocompact at the start of every turn. The
-//! summarization call is a direct provider call, so it never re-enters the loop and cannot
-//! trigger compaction recursively.
+//! The agent loop runs microcompact (only once the context exceeds 3/4 of the autocompact
+//! threshold) and then autocompact at the start of every turn. The summarization call is a
+//! direct provider call, so it never re-enters the loop and cannot trigger compaction
+//! recursively.
 
 use crate::config::Config;
 use crate::prompts::SystemPrompt;
@@ -293,6 +294,19 @@ pub fn should_autocompact(
     settings.auto_compact
         && effective_context_tokens(messages, last_context_tokens)
             > settings.auto_compact_threshold_tokens
+}
+
+/// Whether microcompact should run for the next request: enabled and the effective context
+/// has grown past 3/4 of the autocompact threshold. Below that, clearing old tool results
+/// every turn would destroy useful context for no benefit.
+pub fn should_microcompact(
+    messages: &[MessageParam],
+    last_context_tokens: Option<usize>,
+    settings: &CompactSettings,
+) -> bool {
+    settings.microcompact
+        && effective_context_tokens(messages, last_context_tokens)
+            > settings.auto_compact_threshold_tokens.saturating_mul(3) / 4
 }
 
 /// Summarize the conversation when its effective size exceeds the threshold, replacing
@@ -779,6 +793,31 @@ mod tests {
         assert_eq!(recent[0]["type"], "text");
         assert_eq!(recent[1]["type"], "image");
         assert_eq!(recent[1]["source"]["data"], "QUFB");
+    }
+
+    #[test]
+    fn should_microcompact_threshold_is_three_quarters_of_autocompact_threshold() {
+        let settings = CompactSettings {
+            auto_compact_threshold_tokens: 1_000,
+            ..CompactSettings::default()
+        };
+        let messages = vec![user_text("hi")];
+        // Threshold 1000 -> microcompact only above 750 effective tokens.
+        assert!(!should_microcompact(&messages, Some(750), &settings));
+        assert!(should_microcompact(&messages, Some(751), &settings));
+        // The message heuristic estimate participates too: 400 chars ~= 100 tokens.
+        let big = vec![user_text(&"a".repeat(3_040))]; // 760 tokens
+        assert!(should_microcompact(&big, None, &settings));
+        assert!(!should_microcompact(&[user_text(&"a".repeat(3_000))], None, &settings)); // 750
+        // Disabled microcompact never runs, whatever the context size.
+        let disabled = CompactSettings { microcompact: false, ..settings.clone() };
+        assert!(!should_microcompact(&big, Some(999_999), &disabled));
+        // Normal/default threshold: tiny history stays untouched until near the limit.
+        let defaults = CompactSettings::default();
+        assert!(!should_microcompact(&messages, Some(1_000), &defaults));
+        assert!(!should_microcompact(&big, None, &defaults));
+        assert!(should_microcompact(&big, Some(112_501), &defaults));
+        assert!(!should_microcompact(&big, Some(112_500), &defaults));
     }
 
     // ---------- autocompact ----------

@@ -26,8 +26,10 @@ if str(HERE) not in sys.path:
 
 from oxsy_browser import traffic  # noqa: E402
 from oxsy_browser.traffic import TrafficCapture, _encode_body, _request_body  # noqa: E402
+from oxsy_browser.upload_registry import UploadRegistry  # noqa: E402
 
 MULTIPART_BOUNDARY = "----oxsySmokeBoundary7MA4YWxkTrZu0gW"
+MULTIPART_FILE_BYTES = bytes([0, 1, 2, 250, 251, 255])
 MULTIPART_RAW = (
     "--" + MULTIPART_BOUNDARY + "\r\n"
     "Content-Disposition: form-data; name=\"field\"\r\n\r\n"
@@ -35,9 +37,11 @@ MULTIPART_RAW = (
     "--" + MULTIPART_BOUNDARY + "\r\n"
     "Content-Disposition: form-data; name=\"file\"; filename=\"note.bin\"\r\n"
     "Content-Type: application/octet-stream\r\n\r\n"
-).encode("utf-8") + bytes([0, 1, 2, 250, 251, 255]) + (
+).encode("utf-8") + MULTIPART_FILE_BYTES + (
     "\r\n--" + MULTIPART_BOUNDARY + "--\r\n"
 ).encode("utf-8")
+# What CDP returns for a native multipart form: the file content region is empty.
+MULTIPART_PARTIAL_RAW = MULTIPART_RAW.replace(MULTIPART_FILE_BYTES, b"", 1)
 
 
 def _make_request(method: str, url: str, headers: dict, **extra) -> dict:
@@ -258,9 +262,9 @@ class ResponseBodyUnitTests(unittest.TestCase):
 
 
 class _FakeCaptureMixin:
-    def make_capture(self, send):
+    def make_capture(self, send, upload_registry=None):
         emitted: list[dict] = []
-        cap = TrafficCapture("ws://unused.invalid", emitted.append)
+        cap = TrafficCapture("ws://unused.invalid", emitted.append, upload_registry=upload_registry)
         cap._page_sessions.add("sess-1")
         cap._send = send  # type: ignore[method-assign]
         return cap, emitted
@@ -582,6 +586,181 @@ class RequestBodyRecoveryTests(_FakeCaptureMixin, unittest.IsolatedAsyncioTestCa
         self.assertEqual(
             second_notifs[0]["request"]["body_bytes"], len(second_body.encode("utf-8"))
         )
+
+
+class MultipartRepairTests(_FakeCaptureMixin, unittest.IsolatedAsyncioTestCase):
+    def partial_params(self, request_id: str) -> dict:
+        return {
+            "requestId": request_id,
+            "type": "Document",
+            "wallTime": 1790000003.0,
+            "request": _make_request(
+                "POST",
+                "http://127.0.0.1/api/upload-form",
+                {"Content-Type": "multipart/form-data; boundary=" + MULTIPART_BOUNDARY},
+                hasPostData=True,
+            ),
+        }
+
+    async def emit_recovered_partial(self, request_id, extra_headers, registry):
+        async def fake_send(method, params=None, session_id=None):
+            if method == "Network.getRequestPostData":
+                return {
+                    "postData": base64.b64encode(MULTIPART_PARTIAL_RAW).decode("ascii"),
+                    "base64Encoded": True,
+                }
+            return {}
+
+        cap, emitted = self.make_capture(fake_send, upload_registry=registry)
+        cap._on_request_will_be_sent("sess-1", self.partial_params(request_id))
+        cap._on_request_extra_info(
+            "sess-1", {"requestId": request_id, "headers": extra_headers}
+        )
+        for _ in range(150):
+            if emitted:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0]["phase"], "request")
+        return emitted[0]["request"]
+
+    async def test_partial_multipart_with_content_length_is_repaired(self) -> None:
+        registry = UploadRegistry()
+        registry.record("note.bin", MULTIPART_FILE_BYTES)
+        req = await self.emit_recovered_partial(
+            "req-partial-fill",
+            {"Content-Length": str(len(MULTIPART_RAW))},
+            registry,
+        )
+        self.assertFalse(req["body_partial"])
+        self.assertFalse(req["body_unavailable"])
+        self.assertFalse(req["body_truncated"])
+        self.assertEqual(req["body_encoding"], "base64")
+        self.assertEqual(req["body_bytes"], len(MULTIPART_RAW))
+        decoded = base64.b64decode(req["body"])
+        self.assertEqual(decoded, MULTIPART_RAW)
+        self.assertIn(MULTIPART_FILE_BYTES, decoded)
+        headers = {k.lower(): v for k, v in req["headers"].items()}
+        self.assertEqual(headers.get("content-length"), str(len(MULTIPART_RAW)))
+
+    async def test_partial_multipart_missing_registry_keeps_body_and_marks_partial(self) -> None:
+        req = await self.emit_recovered_partial(
+            "req-partial-missing",
+            {"Content-Length": str(len(MULTIPART_RAW))},
+            None,
+        )
+        self.assertTrue(req["body_partial"])
+        self.assertFalse(req["body_unavailable"])
+        self.assertEqual(req["body_encoding"], "base64")
+        self.assertEqual(req["body_bytes"], len(MULTIPART_PARTIAL_RAW))
+        self.assertEqual(base64.b64decode(req["body"]), MULTIPART_PARTIAL_RAW)
+
+    async def test_partial_multipart_wrong_registry_size_keeps_body_and_marks_partial(self) -> None:
+        registry = UploadRegistry()
+        registry.record("note.bin", b"wrong-size")
+        req = await self.emit_recovered_partial(
+            "req-partial-wrong-size",
+            {"Content-Length": str(len(MULTIPART_RAW))},
+            registry,
+        )
+        self.assertTrue(req["body_partial"])
+        self.assertFalse(req["body_unavailable"])
+        self.assertEqual(req["body_encoding"], "base64")
+        self.assertEqual(req["body_bytes"], len(MULTIPART_PARTIAL_RAW))
+        self.assertEqual(base64.b64decode(req["body"]), MULTIPART_PARTIAL_RAW)
+
+    async def test_partial_multipart_without_content_length_repairs_when_parts_filled(self) -> None:
+        registry = UploadRegistry()
+        registry.record("note.bin", MULTIPART_FILE_BYTES)
+        req = await self.emit_recovered_partial("req-no-cl-fill", {}, registry)
+        self.assertFalse(req["body_partial"])
+        self.assertEqual(req["body_bytes"], len(MULTIPART_RAW))
+        self.assertEqual(base64.b64decode(req["body"]), MULTIPART_RAW)
+
+    async def test_partial_multipart_without_content_length_missing_registry_marks_partial(self) -> None:
+        req = await self.emit_recovered_partial("req-no-cl-missing", {}, None)
+        self.assertTrue(req["body_partial"])
+        self.assertEqual(base64.b64decode(req["body"]), MULTIPART_PARTIAL_RAW)
+
+    async def test_complete_multipart_body_is_untouched(self) -> None:
+        registry = UploadRegistry()
+        # Non-empty captured bytes must never be overwritten from the registry.
+        registry.record("note.bin", b"registry-should-not-win")
+
+        async def fake_send(method, params=None, session_id=None):
+            return {}
+
+        cap, emitted = self.make_capture(fake_send, upload_registry=registry)
+        params = {
+            "requestId": "req-complete",
+            "type": "Document",
+            "wallTime": 1790000004.0,
+            "request": _make_request(
+                "POST",
+                "http://127.0.0.1/api/upload-form",
+                {"Content-Type": "multipart/form-data; boundary=" + MULTIPART_BOUNDARY},
+                hasPostData=True,
+                postDataEntries=[
+                    {"bytes": base64.b64encode(MULTIPART_RAW).decode("ascii")}
+                ],
+            ),
+        }
+        cap._on_request_will_be_sent("sess-1", params)
+        cap._on_request_extra_info(
+            "sess-1",
+            {
+                "requestId": "req-complete",
+                "headers": {"Content-Length": str(len(MULTIPART_RAW))},
+            },
+        )
+        await asyncio.sleep(0.02)
+        self.assertEqual(len(emitted), 1)
+        req = emitted[0]["request"]
+        self.assertFalse(req["body_partial"])
+        self.assertFalse(req["body_unavailable"])
+        self.assertEqual(req["body_encoding"], "base64")
+        self.assertEqual(req["body_bytes"], len(MULTIPART_RAW))
+        self.assertEqual(base64.b64decode(req["body"]), MULTIPART_RAW)
+
+
+class UploadRegistryTests(unittest.TestCase):
+    def test_record_path_and_get_by_basename(self) -> None:
+        import tempfile
+
+        registry = UploadRegistry()
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "payload.bin"
+            path.write_bytes(b"registry-bytes")
+            self.assertTrue(registry.record_path(path))
+        self.assertEqual(registry.get("payload.bin"), b"registry-bytes")
+        self.assertEqual(registry.get("C:\\fakepath\\payload.bin"), b"registry-bytes")
+        self.assertIsNone(registry.get("other.bin"))
+        self.assertEqual(len(registry), 1)
+
+    def test_record_path_skips_oversized_and_unreadable(self) -> None:
+        registry = UploadRegistry(max_file_bytes=4)
+        self.assertFalse(registry.record_path("/definitely/missing/file.bin"))
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            small = Path(td) / "small.bin"
+            small.write_bytes(b"1234")
+            big = Path(td) / "big.bin"
+            big.write_bytes(b"12345")
+            self.assertTrue(registry.record_path(small))
+            self.assertFalse(registry.record_path(big))
+        self.assertEqual(registry.get("small.bin"), b"1234")
+        self.assertIsNone(registry.get("big.bin"))
+
+    def test_record_bounds_entries(self) -> None:
+        registry = UploadRegistry(max_entries=2)
+        registry.record("a.bin", b"a")
+        registry.record("b.bin", b"b")
+        registry.record("c.bin", b"c")
+        self.assertEqual(len(registry), 2)
+        self.assertIsNone(registry.get("a.bin"))
+        self.assertEqual(registry.get("b.bin"), b"b")
+        self.assertEqual(registry.get("c.bin"), b"c")
 
 
 if __name__ == "__main__":

@@ -384,8 +384,8 @@ fn traffic_owner_tab_id_serialization_filter_and_jsonl_legacy_compat() {
     // Repeater entry -> also has keys present (null).
     store.record_replay(
         "GET", "http://rep.test/",
-        crate::traffic::build_body_for_limit(BTreeMap::new(), None, crate::traffic::BodyEncoding::Text, false, false, 1000),
-        crate::traffic::build_body_for_limit(BTreeMap::new(), Some("ok".into()), crate::traffic::BodyEncoding::Text, false, false, 1000),
+        crate::traffic::build_body_for_limit(BTreeMap::new(), None, crate::traffic::BodyEncoding::Text, false, false, false, 1000),
+        crate::traffic::build_body_for_limit(BTreeMap::new(), Some("ok".into()), crate::traffic::BodyEncoding::Text, false, false, false, 1000),
         2,
         200, "OK".into(), Some("text/plain".into()), 5.0, Some(1), None, None,
     );

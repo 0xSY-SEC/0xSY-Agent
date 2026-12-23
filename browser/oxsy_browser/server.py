@@ -47,6 +47,7 @@ from .engine import BrowserEngine, EngineError
 from .security import DomainPolicy, redact_obj, redact_text, secret_values
 from .tabscope import TabScopeError
 from .traffic import TrafficCapture
+from .upload_registry import UploadRegistry
 
 logger = logging.getLogger("oxsy_browser")
 
@@ -386,13 +387,14 @@ class Sidecar:
         control: CdpControl | None = None
         engine: BrowserEngine | None = None
         traffic: TrafficCapture | None = None
+        upload_registry = UploadRegistry()
         try:
             if browser_ws_url:
                 control = CdpControl(browser_ws_url, notify=self.notify)
                 await control.start()
                 await control.wait_connected(timeout=10.0)
             download_backend: str | Path = download_dir if (not external or stored_udd) else Path(DEFAULT_DOWNLOAD_DIR)
-            engine = BrowserEngine(screenshot_path, download_backend)
+            engine = BrowserEngine(screenshot_path, download_backend, upload_registry=upload_registry)
             await engine.attach(
                 emitted_cdp_url,
                 headless=headless,
@@ -409,6 +411,7 @@ class Sidecar:
                         emit_ws=lambda p: self.notify("traffic_ws", p),
                         owner_lookup=self.owner_for_target,
                         script_max_body_bytes=params.get("script_max_body_bytes"),
+                        upload_registry=upload_registry,
                     )
                     await traffic.start()
                     await traffic.wait_ready(timeout=10.0)

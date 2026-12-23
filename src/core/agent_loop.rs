@@ -8,7 +8,7 @@
 //! (CLAUDE.md + current date) as a meta user message that is never stored in history.
 
 use crate::context::attachments::ContextView;
-use crate::context::compact::{AutoCompactOutcome, autocompact, microcompact};
+use crate::context::compact::{AutoCompactOutcome, autocompact, microcompact, should_microcompact};
 use crate::core::context::AgentContext;
 use crate::core::events::{AgentEvent, AssistantTurn, ToolUseInfo, TurnDone, UsageTotals};
 use crate::core::structured::{self, STRUCTURED_OUTPUT_TOOL_NAME};
@@ -621,14 +621,15 @@ async fn wait_for_background_tasks(ctx: &AgentContext) {
 
 /// Run the per-request context pipeline (design doc §3.1 step 3, simplified):
 ///
-/// 1. **microcompact** — clear the content of old tool results (cheap, no API call);
+/// 1. **microcompact** — when the context exceeds 3/4 of the autocompact threshold, clear
+///    the content of old tool results (cheap, no API call);
 /// 2. **autocompact** — when the context approaches the threshold, summarize the
 ///    conversation with the same provider (no tools) and replace the history with the
 ///    summary; a failure is logged and never interrupts the main loop;
 /// 3. **attachments** — collect volatile context (e.g. a date rollover) and append each as
 ///    a meta user message.
 async fn prepare_request_context(ctx: &mut AgentContext, turn: u32) {
-    if ctx.compact.microcompact {
+    if should_microcompact(&ctx.messages, ctx.last_context_tokens, &ctx.compact) {
         let stats = microcompact(&mut ctx.messages, ctx.compact.microcompact_keep_tool_results);
         if stats.cleared > 0 {
             tracing::debug!(
@@ -1730,6 +1731,10 @@ mod tests {
         ]);
         let mut ctx = test_ctx(provider.clone(), 20);
         ctx.compact.microcompact_keep_tool_results = 2;
+        // Force the 3/4 threshold gate open (tiny threshold) so microcompact has to run;
+        // disable autocompact so the summarizer does not consume scripted replies.
+        ctx.compact.auto_compact_threshold_tokens = 1;
+        ctx.compact.auto_compact = false;
 
         let (tx, _rx) = mpsc::unbounded_channel();
         let done = run_agent_loop(&mut ctx, tx).await.unwrap();
@@ -1758,6 +1763,56 @@ mod tests {
             .unwrap();
         assert_eq!(cleared["tool_use_id"], "toolu_a");
         assert_ne!(cleared["is_error"], true, "a non-error result stays non-error");
+    }
+
+    #[tokio::test]
+    async fn microcompact_keeps_tool_results_below_threshold_in_the_loop() {
+        // Four tool-result turns under the default/normal 150k threshold: microcompact must
+        // NOT run, so every tool result stays intact (previously the oldest one was cleared
+        // on every request once there were more than keep_recent results).
+        let tool_turn = |id: &str| ScriptedReply::Message {
+            deltas: vec![],
+            message: message_json(
+                json!([tool_use_block(id, "echo", json!({"text": id}))]),
+                "tool_use",
+            ),
+        };
+        let provider = ScriptedProvider::new(vec![
+            tool_turn("toolu_a"),
+            tool_turn("toolu_b"),
+            tool_turn("toolu_c"),
+            tool_turn("toolu_d"),
+            ScriptedReply::Message {
+                deltas: vec!["final".into()],
+                message: message_json(json!([text_block("final")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 20);
+        assert_eq!(ctx.compact.auto_compact_threshold_tokens, 150_000);
+        assert_eq!(ctx.compact.microcompact_keep_tool_results, 3);
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 5);
+
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 5);
+        for request in &seen {
+            let serialized = request.messages.to_string();
+            assert!(
+                !serialized.contains(crate::context::CLEARED_TOOL_RESULT_PLACEHOLDER),
+                "no tool result may be cleared below the microcompact threshold: {serialized}"
+            );
+        }
+        let last_request = seen.last().unwrap().messages.as_array().unwrap();
+        let results: Vec<&str> = last_request
+            .iter()
+            .filter_map(|m| m["content"].as_array())
+            .flatten()
+            .filter(|block| block["type"] == "tool_result")
+            .filter_map(|block| block["content"].as_str())
+            .collect();
+        assert_eq!(results, vec!["echo:toolu_a", "echo:toolu_b", "echo:toolu_c", "echo:toolu_d"]);
     }
 
     // ---------- unified execution pipeline in the loop (hooks / permissions) ----------

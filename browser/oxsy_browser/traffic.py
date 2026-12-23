@@ -27,7 +27,9 @@ import base64
 import json
 import logging
 import os
+import re
 import time
+import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -240,6 +242,18 @@ def _raw_request_body(request: dict) -> bytes | None:
     return None
 
 
+def _request_body_with_raw(
+    request: dict,
+) -> tuple[bytes | None, str | None, str, bool, bool, int]:
+    """Extract both the raw request body bytes and the encoded body fields."""
+    raw = _raw_request_body(request)
+    content_type = _header_value(request.get("headers"), "content-type")
+    body, body_encoding, body_truncated, body_bytes = _format_request_body(raw, content_type)
+    has_post_data = request.get("hasPostData") is True
+    body_unavailable = has_post_data and raw is None
+    return raw, body, body_encoding, body_truncated, body_unavailable, body_bytes
+
+
 def _request_body(request: dict) -> tuple[str | None, str, bool, bool, int]:
     """Extract the request post body from a requestWillBeSent ``request`` object.
 
@@ -247,16 +261,19 @@ def _request_body(request: dict) -> tuple[str | None, str, bool, bool, int]:
     ``body_unavailable`` is true when Chrome reported ``hasPostData`` but the body is absent
     (the caller then attempts ``Network.getRequestPostData`` recovery).
     """
-    raw = _raw_request_body(request)
-    content_type = _header_value(request.get("headers"), "content-type")
-    body, body_encoding, body_truncated, body_bytes = _format_request_body(raw, content_type)
-    has_post_data = request.get("hasPostData") is True
-    body_unavailable = has_post_data and raw is None
+    (
+        _raw,
+        body,
+        body_encoding,
+        body_truncated,
+        body_unavailable,
+        body_bytes,
+    ) = _request_body_with_raw(request)
     return body, body_encoding, body_truncated, body_unavailable, body_bytes
 
 
-def _body_from_post_data_result(result: Any, content_type: str) -> tuple[str, str, bool, int] | None:
-    """Parse a ``Network.getRequestPostData`` result into encoded body fields, or None."""
+def _raw_from_post_data_result(result: Any) -> bytes | None:
+    """Extract raw bytes from a ``Network.getRequestPostData`` result, or None."""
     if not isinstance(result, dict):
         return None
     raw: bytes | None = None
@@ -287,10 +304,264 @@ def _body_from_post_data_result(result: Any, content_type: str) -> tuple[str, st
                         pass
             if chunks:
                 raw = b"".join(chunks)
+    return raw
+
+
+def _body_from_post_data_result(result: Any, content_type: str) -> tuple[str, str, bool, int] | None:
+    """Parse a ``Network.getRequestPostData`` result into encoded body fields, or None."""
+    raw = _raw_from_post_data_result(result)
     if raw is None:
         return None
     body, body_encoding, body_truncated, body_bytes = _format_request_body(raw, content_type)
     return body, body_encoding, body_truncated, body_bytes
+
+
+_MULTIPART_BOUNDARY_RE = re.compile(r'(?:^|;)\s*boundary\s*=\s*(?:"([^"]*)"|([^;\s]+))', re.IGNORECASE)
+_FILENAME_STAR_RE = re.compile(r"(?:^|;)\s*filename\*\s*=\s*([^;]+)", re.IGNORECASE)
+_FILENAME_RE = re.compile(r'(?:^|;)\s*filename\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;]*))', re.IGNORECASE)
+_CONTENT_LENGTH_RE = re.compile(r"^\s*([0-9]+)\s*$")
+
+
+@dataclass
+class _MultipartPart:
+    headers: bytes
+    content_start: int
+    content_end: int
+
+
+def _is_multipart_content_type(content_type: str) -> bool:
+    main = (content_type or "").split(";", 1)[0].strip().lower()
+    return main.startswith("multipart/")
+
+
+def _multipart_boundary(content_type: str) -> str | None:
+    match = _MULTIPART_BOUNDARY_RE.search(content_type or "")
+    if not match:
+        return None
+    boundary = match.group(1) if match.group(1) is not None else match.group(2)
+    boundary = (boundary or "").strip()
+    return boundary or None
+
+
+def _parse_content_length(value: str) -> int | None:
+    match = _CONTENT_LENGTH_RE.match(value or "")
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
+def _basename(name: str) -> str:
+    return re.split(r"[\\/]", name)[-1]
+
+
+def _part_filename(headers: bytes) -> str | None:
+    """Return the basename from a part's Content-Disposition filename parameter."""
+    try:
+        text = headers.decode("utf-8")
+    except UnicodeDecodeError:
+        text = headers.decode("latin-1", errors="replace")
+    # Unfold obs-fold continuation lines before splitting headers.
+    text = re.sub(r"\r?\n[ \t]+", " ", text)
+    disposition: str | None = None
+    for line in re.split(r"\r?\n", text):
+        name, sep, rest = line.partition(":")
+        if sep and name.strip().lower() == "content-disposition":
+            disposition = rest.strip()
+            break
+    if not disposition:
+        return None
+    star = _FILENAME_STAR_RE.search(disposition)
+    if star:
+        raw_value = star.group(1).strip().strip('"')
+        charset, _, encoded = raw_value.partition("''")
+        if encoded:
+            try:
+                decoded = urllib.parse.unquote(
+                    encoded, encoding=(charset.strip() or "utf-8"), errors="replace"
+                )
+            except LookupError:
+                decoded = urllib.parse.unquote(encoded, errors="replace")
+        else:
+            decoded = urllib.parse.unquote(raw_value, errors="replace")
+        basename = _basename(decoded.strip())
+        if basename:
+            return basename
+    match = _FILENAME_RE.search(disposition)
+    if not match:
+        return None
+    if match.group(1) is not None:
+        value = re.sub(r"\\(.)", r"\1", match.group(1))
+    else:
+        value = (match.group(2) or "").strip()
+    basename = _basename(value.strip())
+    return basename or None
+
+
+def _parse_multipart_parts(raw: bytes, boundary: str) -> list[_MultipartPart] | None:
+    """Split a multipart body into parts with byte offsets into ``raw``."""
+    if not boundary:
+        return None
+    delim = b"--" + boundary.encode("utf-8", errors="replace")
+
+    def _is_delimiter_line(idx: int) -> bool:
+        if idx < 0:
+            return False
+        if idx == 0:
+            pass
+        elif idx >= 2 and raw[idx - 2 : idx] == b"\r\n":
+            pass
+        elif idx >= 1 and raw[idx - 1 : idx] == b"\n":
+            pass
+        else:
+            return False
+        after = idx + len(delim)
+        return (
+            raw[after : after + 2] in (b"\r\n", b"--")
+            or raw[after : after + 1] == b"\n"
+        )
+
+    start = -1
+    scan = 0
+    while True:
+        idx = raw.find(delim, scan)
+        if idx < 0:
+            return None
+        if _is_delimiter_line(idx):
+            start = idx
+            break
+        scan = idx + 1
+
+    parts: list[_MultipartPart] = []
+    pos = start
+    while True:
+        after = pos + len(delim)
+        if raw[after : after + 2] == b"--":
+            return parts
+        if raw[after : after + 2] == b"\r\n":
+            cursor = after + 2
+        elif raw[after : after + 1] == b"\n":
+            cursor = after + 1
+        else:
+            return None
+        hdr_end = raw.find(b"\r\n\r\n", cursor)
+        sep_len = 4
+        lf_end = raw.find(b"\n\n", cursor)
+        if lf_end >= 0 and (hdr_end < 0 or lf_end < hdr_end):
+            hdr_end = lf_end
+            sep_len = 2
+        if hdr_end < 0:
+            return None
+        headers = raw[cursor:hdr_end]
+        content_start = hdr_end + sep_len
+        next_pos = -1
+        scan = content_start
+        while True:
+            idx = raw.find(delim, scan)
+            if idx < 0:
+                return None
+            if _is_delimiter_line(idx):
+                next_pos = idx
+                break
+            scan = idx + 1
+        if next_pos >= 2 and raw[next_pos - 2 : next_pos] == b"\r\n":
+            content_end = next_pos - 2
+        elif next_pos >= 1 and raw[next_pos - 1 : next_pos] == b"\n":
+            content_end = next_pos - 1
+        else:
+            return None
+        if content_end < content_start:
+            return None
+        parts.append(
+            _MultipartPart(
+                headers=headers,
+                content_start=content_start,
+                content_end=content_end,
+            )
+        )
+        pos = next_pos
+
+
+def _registry_bytes(registry: Any, name: str) -> bytes | None:
+    if registry is None:
+        return None
+    try:
+        data = registry.get(name)
+    except Exception:
+        return None
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return bytes(data)
+    return None
+
+
+def _repair_multipart_body(
+    raw: bytes | None,
+    content_type: str,
+    content_length: int | None,
+    registry: Any,
+    has_post_data: bool = False,
+) -> tuple[bytes | None, bool]:
+    """Fill empty file parts of a CDP-captured multipart body from the upload registry.
+
+    Returns ``(repaired_raw_or_None, body_partial)``. ``repaired_raw`` is None when
+    the captured body should be kept unchanged (including when repair is impossible).
+    """
+    if not _is_multipart_content_type(content_type):
+        return None, False
+    if raw is None:
+        partial = (content_length is not None and content_length > 0) or (
+            content_length is None and has_post_data
+        )
+        return None, partial
+    boundary = _multipart_boundary(content_type)
+    if not boundary:
+        return None, content_length is not None and len(raw) < content_length
+    parts = _parse_multipart_parts(raw, boundary)
+    if parts is None:
+        return None, content_length is not None and len(raw) < content_length
+
+    insertions: list[tuple[int, bytes]] = []
+    unfilled = 0
+    for part in parts:
+        filename = _part_filename(part.headers)
+        if not filename:
+            continue
+        if part.content_end > part.content_start:
+            continue  # Never overwrite captured bytes.
+        data = _registry_bytes(registry, filename)
+        if data is None:
+            unfilled += 1
+            continue
+        if data:
+            insertions.append((part.content_start, data))
+    if insertions:
+        pieces: list[bytes] = []
+        last = 0
+        for position, data in sorted(insertions, key=lambda item: item[0]):
+            pieces.append(raw[last:position])
+            pieces.append(data)
+            last = position
+        pieces.append(raw[last:])
+        reconstructed = b"".join(pieces)
+    else:
+        reconstructed = raw
+
+    if content_length is not None:
+        complete = len(reconstructed) == content_length
+    else:
+        complete = unfilled == 0
+
+    if complete:
+        if reconstructed == raw:
+            return None, False
+        return reconstructed, False
+
+    partial = unfilled > 0 or (
+        content_length is not None and len(raw) < content_length
+    )
+    return None, partial
 
 
 def _round_ms(value: float | None) -> float | None:
@@ -318,10 +589,12 @@ class _Hop:
     method: str = "GET"
     url: str = ""
     primary_headers: Any = None
+    raw_body: bytes | None = None
     body: str | None = None
     body_encoding: str = "text"
     body_truncated: bool = False
     body_unavailable: bool = False
+    body_partial: bool = False
     body_bytes: int = 0
     has_post_data: bool = False
     content_type: str = ""
@@ -361,11 +634,13 @@ class TrafficCapture:
         emit_ws: Callable[[dict], None] | None = None,
         owner_lookup: Callable[[str], str | None] | None = None,
         script_max_body_bytes: int | None = None,
+        upload_registry: Any | None = None,
     ):
         self._ws_url = ws_url
         self._emit = emit
         self._emit_ws = emit_ws
         self._owner_lookup = owner_lookup
+        self._upload_registry = upload_registry
         if script_max_body_bytes is None:
             try:
                 script_max_body_bytes = int(os.environ.get("OXSY_TRAFFIC_SCRIPT_MAX_BODY_BYTES", ""))
@@ -771,11 +1046,40 @@ class TrafficCapture:
                     "body_encoding": hop.body_encoding,
                     "body_truncated": hop.body_truncated,
                     "body_unavailable": hop.body_unavailable,
+                    "body_partial": hop.body_partial,
                     "body_bytes": hop.body_bytes,
                     "timestamp_ms": hop.started_at_ms,
                 },
             },
         )
+
+    def _repair_request_body(self, hop: _Hop, headers: dict[str, str]) -> None:
+        """Restore multipart file content stripped by CDP before emitting the request."""
+        content_type = _header_value(headers, "content-type") or hop.content_type
+        if not _is_multipart_content_type(content_type):
+            return
+        content_length = _parse_content_length(_header_value(headers, "content-length"))
+        try:
+            repaired_raw, body_partial = _repair_multipart_body(
+                hop.raw_body,
+                content_type,
+                content_length,
+                self._upload_registry,
+                has_post_data=hop.has_post_data,
+            )
+        except Exception as exc:  # never let body repair break traffic capture
+            logger.debug("multipart body repair failed for %s: %s", hop.key, exc)
+            return
+        hop.body_partial = body_partial
+        if repaired_raw is not None:
+            body, body_encoding, body_truncated, body_bytes = _format_request_body(
+                repaired_raw, content_type
+            )
+            hop.body = body
+            hop.body_encoding = body_encoding
+            hop.body_truncated = body_truncated
+            hop.body_bytes = body_bytes
+            hop.body_unavailable = False
 
     def _flush_request(self, hop: _Hop) -> None:
         """Emit the request notification once (after body recovery + extraInfo, or on timeout).
@@ -795,6 +1099,7 @@ class TrafficCapture:
             hop.request_timer.cancel()
             hop.request_timer = None
         headers = merge_headers(hop.primary_headers, hop.extra_request_headers)
+        self._repair_request_body(hop, headers)
         self._emit_request(hop, headers)
 
     def _on_request_timer(self, hop: _Hop) -> None:
@@ -841,9 +1146,12 @@ class TrafficCapture:
                     hop.request_id,
                     exc,
                 )
-            parsed = _body_from_post_data_result(result, hop.content_type)
-            if parsed is not None:
-                body, encoding, truncated, body_bytes = parsed
+            raw_body = _raw_from_post_data_result(result)
+            if raw_body is not None:
+                body, encoding, truncated, body_bytes = _format_request_body(
+                    raw_body, hop.content_type
+                )
+                hop.raw_body = raw_body
                 hop.body = body
                 hop.body_encoding = encoding
                 hop.body_truncated = truncated
@@ -1009,7 +1317,9 @@ class TrafficCapture:
             started_ms = int(round(wall * 1000))
         else:
             started_ms = int(time.time() * 1000)
-        body, body_encoding, body_truncated, body_unavailable, body_bytes = _request_body(request)
+        raw_body, body, body_encoding, body_truncated, body_unavailable, body_bytes = (
+            _request_body_with_raw(request)
+        )
         content_type = _header_value(request.get("headers"), "content-type")
         has_post_data = request.get("hasPostData") is True
         hop = _Hop(
@@ -1021,6 +1331,7 @@ class TrafficCapture:
             method=str(request.get("method") or "GET"),
             url=str(request.get("url") or ""),
             primary_headers=request.get("headers"),
+            raw_body=raw_body,
             body=body,
             body_encoding=body_encoding,
             body_truncated=body_truncated,

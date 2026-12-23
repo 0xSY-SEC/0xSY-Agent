@@ -51,6 +51,8 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 TINY_PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 )
+NATIVE_UPLOAD_FILENAME = "native-upload-payload.bin"
+NATIVE_UPLOAD_PAYLOAD = b"native-form-upload-payload-0123456789-\x00\xfe\xff\x7f"
 
 INDEX_HTML = """<!doctype html>
 <html><head><meta charset="utf-8"><title>0xSY Smoke Test</title></head>
@@ -106,6 +108,25 @@ RESULT_HTML = """<!doctype html>
 <h1>Result</h1>
 <p id="received">Received: __Q__</p>
 <p>Query string: __Q__</p>
+</body></html>
+"""
+
+UPLOAD_FORM_HTML = """<!doctype html>
+<html><head><meta charset="utf-8"><title>Native Upload Form</title></head>
+<body>
+<h1>Native Upload Form</h1>
+<form id="upload-form" action="/api/upload-form" method="post" enctype="multipart/form-data">
+  <input id="file-input" type="file" name="filename">
+  <button type="submit" id="upload-submit">Submit Upload</button>
+</form>
+</body></html>
+"""
+
+NATIVE_UPLOAD_RESULT_HTML = """<!doctype html>
+<html><head><meta charset="utf-8"><title>Native Upload Result</title></head>
+<body>
+<h1>Native Upload Result</h1>
+<p id="native-upload-result">__TEXT__</p>
 </body></html>
 """
 
@@ -188,6 +209,8 @@ class SmokeHandler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(payload).encode("utf-8"), ctype="application/json")
         elif path == "/pixel.png":
             self._send(200, TINY_PNG, ctype="image/png")
+        elif path == "/upload-form.html":
+            self._send(200, UPLOAD_FORM_HTML.encode("utf-8"))
         elif path == "/api/chunked":
             payload = {"ok": True, "chunked": "yes", "payload": "chunk-one-chunk-two"}
             raw = json.dumps(payload).encode("utf-8")
@@ -225,6 +248,23 @@ class SmokeHandler(BaseHTTPRequestHandler):
             raw = self.rfile.read(length) if length else b""
             payload = {"ok": True, "received": len(raw), "hex": raw.hex()}
             self._send(200, json.dumps(payload).encode("utf-8"), ctype="application/json")
+        elif self.path == "/api/upload-form":
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            content_type = self.headers.get("Content-Type") or ""
+            boundary = self._multipart_boundary(content_type)
+            boundary_ok = bool(boundary) and ("--" + boundary).encode("utf-8") in raw
+            payload_ok = NATIVE_UPLOAD_PAYLOAD in raw
+            filename_ok = (b'name="filename"' in raw) and (
+                ('filename="' + NATIVE_UPLOAD_FILENAME + '"').encode("utf-8") in raw
+            )
+            text = (
+                f"Native Upload: received={len(raw)}; boundary={'yes' if boundary_ok else 'no'}; "
+                f"payload={'yes' if payload_ok else 'no'}; "
+                f"filename={'yes' if filename_ok else 'no'}"
+            )
+            page = NATIVE_UPLOAD_RESULT_HTML.replace("__TEXT__", html.escape(text))
+            self._send(200, page.encode("utf-8"))
         else:
             self._send(404, b"not found")
 
@@ -870,6 +910,103 @@ def phase_local(checks: Checks, tmp: Path, base_url: str) -> None:
             str(gs)[:200],
         )
 
+        # --- native multipart form upload (real <input type=file> + form submit) ---
+        print("== native form upload ==")
+        native_file = tmp / NATIVE_UPLOAD_FILENAME
+        native_file.write_bytes(NATIVE_UPLOAD_PAYLOAD)
+        res = client.request("act", {"action": "navigate", "url": base_url + "/upload-form.html"}, timeout=60)
+        checks.check(
+            "native upload: navigate to form page",
+            res.get("ok") is True
+            and (res.get("url") or "").endswith("/upload-form.html")
+            and res.get("title") == "Native Upload Form",
+            str(res)[:200],
+        )
+        form_elements = res.get("elements") or []
+        file_input = next(
+            (
+                e
+                for e in form_elements
+                if e.get("tag") == "input"
+                and str((e.get("attributes") or {}).get("type", "")).lower() == "file"
+            ),
+            None,
+        )
+        if file_input is None:
+            file_input = next((e for e in form_elements if e.get("tag") == "input"), None)
+        submit_button = next(
+            (
+                e
+                for e in form_elements
+                if e.get("tag") == "button" and "Submit Upload" in (e.get("text") or "")
+            ),
+            None,
+        )
+        checks.check(
+            "native upload: form exposes file input + submit button",
+            file_input is not None and submit_button is not None,
+            str(form_elements)[:300],
+        )
+        if file_input is not None:
+            try:
+                res_up = client.request(
+                    "act",
+                    {
+                        "action": "upload_file",
+                        "index": file_input["index"],
+                        "file_paths": [str(native_file)],
+                    },
+                    timeout=60,
+                )
+                checks.check(
+                    "native upload: upload_file -> ok",
+                    res_up.get("ok") is True and "Uploaded 1 file(s)" in (res_up.get("message") or ""),
+                    str(res_up)[:250],
+                )
+                form_elements = res_up.get("elements") or form_elements
+                submit_button = next(
+                    (
+                        e
+                        for e in form_elements
+                        if e.get("tag") == "button" and "Submit Upload" in (e.get("text") or "")
+                    ),
+                    submit_button,
+                )
+            except RpcError as exc:
+                checks.check("native upload: upload_file -> ok", False, str(exc))
+        if submit_button is not None:
+            try:
+                click_res = client.request(
+                    "act", {"action": "click", "index": submit_button["index"]}, timeout=60
+                )
+                checks.check(
+                    "native upload: click form submit -> ok",
+                    click_res.get("ok") is True,
+                    str(click_res)[:250],
+                )
+            except RpcError as exc:
+                checks.check("native upload: click form submit -> ok", False, str(exc))
+
+        def native_upload_page():
+            try:
+                st = client.request("act", {"action": "get_state"})
+            except RpcError:
+                return None
+            text = st.get("state_text") or ""
+            if "/api/upload-form" in (st.get("url") or "") and "Native Upload:" in text:
+                return st
+            return None
+
+        native_state = wait_until(native_upload_page, timeout=10.0, interval=0.2)
+        native_text = (native_state or {}).get("state_text") or ""
+        checks.check(
+            "native upload: form POST reached server with multipart boundary + file payload",
+            native_state is not None
+            and "payload=yes" in native_text
+            and "boundary=yes" in native_text,
+            native_text[:300] if native_text else "no upload result page",
+        )
+
         # --- optional public site (skipped silently when the network is unavailable) ---
         print("== optional: public HTTPS site ==")
         try:
@@ -901,6 +1038,7 @@ def phase_local(checks: Checks, tmp: Path, base_url: str) -> None:
                 find_complete(client.traffic, pred, method="POST" if method else None, status=200) is not None
                 for pred, method in (
                     (lambda u: u.split("?")[0].endswith("/api/upload"), "POST"),
+                    (lambda u: u.split("?")[0].endswith("/api/upload-form"), "POST"),
                     (lambda u: u.split("?")[0].endswith("/api/upload-raw"), "POST"),
                     (lambda u: u.split("?")[0].endswith("/api/binary"), "POST"),
                     (lambda u: u.split("?")[0].endswith("/api/chunked"), "GET"),
@@ -983,6 +1121,14 @@ def checks_traffic(checks: Checks, traffic: list[dict], index_url: str, base_url
             for p in request_notifs
         ),
         str(request_notifs[:2])[:300],
+    )
+    checks.check(
+        "traffic: every request notification carries body_partial bool",
+        all(
+            isinstance(p["request"].get("body_partial"), bool)
+            for p in request_notifs
+        ),
+        str(request_notifs[:3])[:300],
     )
     checks.check(
         "traffic: every response notification carries body_bytes (0 when body null)",
@@ -1165,6 +1311,48 @@ def checks_traffic(checks: Checks, traffic: list[dict], index_url: str, base_url
             and upload_resp.get("payload_ok") is True
             and rs.get("body_bytes") == len((rs.get("body") or "").encode("utf-8")),
             f"resp={str(upload_resp)[:160]} body_bytes={rs.get('body_bytes')}",
+        )
+
+    # --- native multipart form upload through engine upload_file + form submit ---
+    native_upload = find_complete(
+        traffic,
+        lambda u: u.split("?")[0].endswith("/api/upload-form"),
+        method="POST",
+        status=200,
+    )
+    checks.check(
+        "traffic: native form POST /api/upload-form captured",
+        native_upload is not None,
+        ", ".join(sorted(entries))[:300],
+    )
+    if native_upload:
+        rq, rs = native_upload["request"], native_upload["response"]
+        req_headers = {k.lower(): v for k, v in (rq.get("headers") or {}).items()}
+        content_length = str(req_headers.get("content-length", ""))
+        try:
+            raw_req = base64.b64decode(rq.get("body") or "") if rq.get("body_encoding") == "base64" else b""
+        except Exception:
+            raw_req = b""
+        checks.check(
+            "traffic: native multipart form request fully reconstructed (body_partial false, Content-Length matches decoded body, file payload present)",
+            rq.get("body_partial") is False
+            and rq.get("body_unavailable") is False
+            and rq.get("body_truncated") is False
+            and rq.get("body_encoding") == "base64"
+            and content_length.isdigit()
+            and int(content_length) == len(raw_req)
+            and rq.get("body_bytes") == len(raw_req)
+            and NATIVE_UPLOAD_PAYLOAD in raw_req
+            and b'name="filename"' in raw_req,
+            f"partial={rq.get('body_partial')} CL={content_length!r} decoded={len(raw_req)} "
+            f"body_bytes={rq.get('body_bytes')} enc={rq.get('body_encoding')} "
+            f"payload={NATIVE_UPLOAD_PAYLOAD in raw_req}",
+        )
+        checks.check(
+            "traffic: native form upload response rendered the server result",
+            "Native Upload:" in (rs.get("body") or "")
+            and "payload=yes" in (rs.get("body") or ""),
+            str(rs.get("body"))[:160],
         )
 
     upload_raw = find_complete(traffic, lambda u: u.split("?")[0].endswith("/api/upload-raw"), method="POST", status=200)

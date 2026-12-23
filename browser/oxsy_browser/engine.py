@@ -159,9 +159,15 @@ def _element_dict(index: int, node: Any) -> dict[str, Any]:
 class BrowserEngine:
     """Thin, deterministic wrapper around browser-use's low-level browser session."""
 
-    def __init__(self, screenshot_dir: str | Path, download_dir: str | Path | None = None):
+    def __init__(
+        self,
+        screenshot_dir: str | Path,
+        download_dir: str | Path | None = None,
+        upload_registry: Any | None = None,
+    ):
         self.screenshot_dir = Path(screenshot_dir).expanduser().resolve()
         self.screenshot_dir.mkdir(parents=True, exist_ok=True)
+        self._upload_registry = upload_registry
         if download_dir is not None:
             self.download_dir = Path(download_dir).expanduser().resolve()
         else:
@@ -244,6 +250,7 @@ class BrowserEngine:
             screenshot_dir=self.screenshot_dir,
             download_dir=self.download_dir,
             max_tabs=max_tabs,
+            upload_registry=self._upload_registry,
         )
         logger.info("browser-use attached to %s in %.2fs (max_tabs=%d)", cdp_url, time.monotonic() - started, max_tabs)
 
@@ -1028,8 +1035,19 @@ class BrowserEngine:
             raise EngineError("upload_file timed out") from exc
         except Exception as exc:
             raise EngineError(_clean_error(exc)) from exc
+        self._record_uploaded_files(resolved)
         names = ", ".join(Path(p).name for p in resolved)
         return f"Uploaded {len(resolved)} file(s) to element {index}: {names}"
+
+    def _record_uploaded_files(self, paths: list[str]) -> None:
+        registry = self._upload_registry
+        if registry is None:
+            return
+        for path in paths:
+            try:
+                registry.record_path(path)
+            except Exception as exc:  # registry read errors must never fail the action
+                logger.debug("upload registry could not record %s: %s", path, exc)
 
     async def evaluate_js(self, script: str) -> str:
         self._require_session()

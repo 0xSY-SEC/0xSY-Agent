@@ -20,6 +20,7 @@ pub use attachments::{
 pub use compact::{
     AutoCompactOutcome, CLEARED_TOOL_RESULT_PLACEHOLDER, CompactSettings, MicrocompactStats,
     autocompact, effective_context_tokens, estimate_tokens, microcompact, should_autocompact,
+    should_microcompact,
 };
 pub use system_context::{SystemContext, collect_system_context};
 pub use user_context::{ClaudeMdFile, ClaudeMdLoader, ClaudeMdScope, UserContext};

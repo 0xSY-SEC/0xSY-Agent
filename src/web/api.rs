@@ -710,7 +710,8 @@ async fn post_message(
 /// * brand-new sessions (no transcript yet, or an empty transcript) get fresh metadata with
 ///   `title_auto: false` so the supervisor auto-titles after the first completed run;
 /// * pre-existing sessions without metadata get derived metadata with `title_auto: true`
-///   so older conversations keep their fallback title and never burn an auto-title call.
+///   (and `title_user_messages: 0`) so older conversations keep their fallback title
+///   until one refresh on their next successful user run.
 /// Existing metadata (including fork or renamed metadata) is never overwritten.
 pub(crate) fn ensure_initial_meta_before_first_run(
     state: &WebState,

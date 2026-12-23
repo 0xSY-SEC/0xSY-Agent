@@ -1,13 +1,13 @@
 "use client";
 
-import { Loader2, Pause, Play, Search, Trash2 } from "lucide-react";
+import { Download, Loader2, Pause, Play, Search, Trash2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { formatTrafficOwnerLabel } from "@/lib/traffic";
+import { formatTrafficOwnerLabel, TRAFFIC_RECENT_LIMIT, trafficHarDownloadUrl } from "@/lib/traffic";
 import { cn } from "@/lib/utils";
 
 export type TrafficStatusFilter = "all" | "2xx" | "3xx" | "4xx" | "5xx" | "failed";
@@ -66,6 +66,18 @@ export function TrafficToolbar({
 }: TrafficToolbarProps) {
   const live = connectionState === "connected" && !paused;
   const liveLabel = paused ? "实时更新已暂停" : live ? "实时捕获中" : "实时连接未就绪";
+  const hasSessionFilter = sessionFilter !== "all";
+  const safeSessionSegment = sessionFilter.replace(/[^A-Za-z0-9._-]/g, "_");
+  const sessionHarUrl = hasSessionFilter ? trafficHarDownloadUrl({ sessionId: sessionFilter }) : "";
+  // Backend export supports session/owner/method/q; status class and hideStatic are client-only filters.
+  const filterHarUrl = trafficHarDownloadUrl({
+    sessionId: hasSessionFilter ? sessionFilter : null,
+    owner: ownerFilter !== "all" ? ownerFilter : null,
+    method: methodFilter !== "all" ? methodFilter : null,
+    q: query.trim() || null,
+  });
+  const hasBackendFilter = hasSessionFilter || ownerFilter !== "all" || methodFilter !== "all" || query.trim() !== "";
+  const filterHarFilename = hasBackendFilter ? "traffic-filtered.har" : "traffic.har";
 
   return (
     <div className="shrink-0 space-y-2.5 border-b bg-background px-3 py-2.5 sm:px-4" data-testid="traffic-toolbar">
@@ -98,6 +110,15 @@ export function TrafficToolbar({
             />
             <span className="hidden sm:inline">{paused ? "已暂停" : live ? "实时" : "未连接"}</span>
           </span>
+          {totalCount >= TRAFFIC_RECENT_LIMIT ? (
+            <span
+              className="text-[11px] text-amber-700 dark:text-amber-300"
+              data-testid="traffic-limit-hint"
+              title="后端 GET /api/traffic 默认只返回最近 500 条；可通过会话 / 来源 / 方法 / 搜索筛选缩小范围，或导出 HAR 获取完整记录"
+            >
+              仅显示最近 {TRAFFIC_RECENT_LIMIT} 条（后端上限；可用筛选缩小范围）
+            </span>
+          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -151,13 +172,52 @@ export function TrafficToolbar({
             </span>
           ) : null}
 
+          {hasSessionFilter ? (
+            <Button asChild variant="outline" size="sm" className="h-8 gap-1.5 text-xs">
+              <a
+                href={sessionHarUrl}
+                download={`traffic-session-${safeSessionSegment}.har`}
+                data-testid="traffic-export-har-session"
+                title={`仅导出当前会话（session_id: ${sessionFilter}）的 HAR，不包含其它会话流量`}
+              >
+                <Download className="size-3.5" />
+                导出当前会话 HAR
+              </a>
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled
+              data-testid="traffic-export-har-session"
+              title="请先选择会话（session_id）后再导出当前会话 HAR"
+              className="h-8 gap-1.5 text-xs"
+            >
+              <Download className="size-3.5" />
+              导出当前会话 HAR
+            </Button>
+          )}
+
+          <Button asChild variant="outline" size="sm" className="h-8 gap-1.5 text-xs">
+            <a
+              href={filterHarUrl}
+              download={filterHarFilename}
+              data-testid="traffic-export-har-filter"
+              title={`按当前筛选导出 HAR（方法 / 会话 / 来源 / 搜索${hasBackendFilter ? "" : "；当前无筛选，等同全部流量"}）；搜索按 URL/Path 子串匹配，状态类别与隐藏静态资源仅在本页生效，不包含在导出中`}
+            >
+              <Download className="size-3.5" />
+              导出当前筛选 HAR
+            </a>
+          </Button>
+
           <Button
             type="button"
             variant="outline"
             size="sm"
             onClick={onClear}
             disabled={clearing}
-            title="清空所有已捕获的流量（DELETE /api/traffic）"
+            title="清空所有会话的流量与重放记录（需要确认）"
             data-testid="traffic-clear"
             className="h-8 gap-1.5 text-xs text-muted-foreground hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
           >

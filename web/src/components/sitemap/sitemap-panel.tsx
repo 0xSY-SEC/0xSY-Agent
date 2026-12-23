@@ -1438,7 +1438,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                 variant="ghost"
                 size="xs"
                 className="h-7 gap-1 text-[11px] font-normal text-muted-foreground"
-                data-testid="sitemap-panel-dock-btn"
+                data-testid="sitemap-dock-btn"
                 title="停靠到聊天右侧栏"
                 onClick={onRequestDock}
               >

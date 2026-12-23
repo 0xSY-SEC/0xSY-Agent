@@ -1,6 +1,17 @@
 "use client";
 
-import { Activity, ArrowDown, ArrowUp, ArrowUpDown, Loader2, MessageSquare, SearchX } from "lucide-react";
+import {
+  Activity,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  ChevronLeft,
+  ChevronRight,
+  Loader2,
+  MessageSquare,
+  SearchX,
+} from "lucide-react";
+import * as React from "react";
 import { AppLink } from "@/components/app-link";
 import { Button } from "@/components/ui/button";
 import {
@@ -19,6 +30,9 @@ import { cn } from "@/lib/utils";
 export type TrafficSortKey = "id" | "time" | "method" | "host" | "path" | "status" | "size" | "mime" | "duration_ms";
 export type TrafficSortDir = "asc" | "desc";
 
+/** Rows rendered per page so large snapshots (500+) stay light in the DOM/a11y tree. */
+export const TRAFFIC_PAGE_SIZE = 100;
+
 export interface TrafficTableProps {
   entries: TrafficSummary[];
   totalCount: number;
@@ -26,6 +40,8 @@ export interface TrafficTableProps {
   selectedId: number | null;
   sortKey: TrafficSortKey;
   sortDir: TrafficSortDir;
+  /** Changes whenever client-side filters change, resetting pagination to page 1. */
+  resetKey?: string;
   onToggleSort: (key: TrafficSortKey) => void;
   onSelect: (id: number) => void;
   onResetFilters: () => void;
@@ -96,10 +112,62 @@ export function TrafficTable({
   selectedId,
   sortKey,
   sortDir,
+  resetKey,
   onToggleSort,
   onSelect,
   onResetFilters,
 }: TrafficTableProps) {
+  const [page, setPage] = React.useState(0);
+  const scrollRef = React.useRef<HTMLDivElement | null>(null);
+  const prevSelectedRef = React.useRef<number | null>(selectedId);
+
+  const pageCount = Math.max(1, Math.ceil(entries.length / TRAFFIC_PAGE_SIZE));
+  const safePage = Math.min(page, pageCount - 1);
+  const pageStart = safePage * TRAFFIC_PAGE_SIZE;
+  const pageEntries = entries.slice(pageStart, pageStart + TRAFFIC_PAGE_SIZE);
+  const safePageRef = React.useRef(safePage);
+  safePageRef.current = safePage;
+
+  // Reset to page 1 whenever filters or sort change (adjust-state-during-render pattern).
+  const resetSignature = `${resetKey ?? ""}\u0000${sortKey}\u0000${sortDir}`;
+  const [prevResetSignature, setPrevResetSignature] = React.useState(resetSignature);
+  if (prevResetSignature !== resetSignature) {
+    setPrevResetSignature(resetSignature);
+    setPage(0);
+  }
+
+  // Keep the stored page in range when entries shrink (clear / filters / live updates).
+  React.useEffect(() => {
+    if (page > pageCount - 1) setPage(pageCount - 1);
+  }, [page, pageCount]);
+
+  // Jump to the page containing an externally-selected entry (e.g. Repeater result link).
+  React.useEffect(() => {
+    if (selectedId === null) {
+      prevSelectedRef.current = null;
+      return;
+    }
+    if (prevSelectedRef.current === selectedId) return;
+    const index = entries.findIndex((entry) => entry.id === selectedId);
+    if (index < 0) return;
+    prevSelectedRef.current = selectedId;
+    const targetPage = Math.floor(index / TRAFFIC_PAGE_SIZE);
+    if (targetPage !== safePageRef.current) {
+      setPage(targetPage);
+      scrollRef.current?.scrollTo({ top: 0 });
+    }
+  }, [selectedId, entries]);
+
+  const goToPage = (next: number) => {
+    const clamped = Math.max(0, Math.min(pageCount - 1, next));
+    if (clamped === safePage) return;
+    setPage(clamped);
+    scrollRef.current?.scrollTo({ top: 0 });
+  };
+
+  const rangeStart = entries.length > 0 ? pageStart + 1 : 0;
+  const rangeEnd = Math.min(pageStart + TRAFFIC_PAGE_SIZE, entries.length);
+
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-testid="traffic-table-pane">
       {loading && totalCount === 0 ? (
@@ -148,151 +216,198 @@ export function TrafficTable({
           </div>
         )
       ) : (
-        <div className="scrollbar-thin min-h-0 flex-1 overflow-auto" data-testid="traffic-table-scroll">
-          <table className="w-full min-w-[640px] table-fixed border-separate border-spacing-0 text-xs">
-            <thead>
-              <tr>
-                {COLUMNS.map((col) => {
-                  const active = sortKey === col.key;
-                  const Icon = active ? (sortDir === "asc" ? ArrowUp : ArrowDown) : ArrowUpDown;
+        <>
+          <div
+            ref={scrollRef}
+            className="scrollbar-thin min-h-0 flex-1 overflow-auto"
+            data-testid="traffic-table-scroll"
+          >
+            <table className="w-full min-w-[640px] table-fixed border-separate border-spacing-0 text-xs">
+              <thead>
+                <tr>
+                  {COLUMNS.map((col) => {
+                    const active = sortKey === col.key;
+                    const Icon = active ? (sortDir === "asc" ? ArrowUp : ArrowDown) : ArrowUpDown;
+                    return (
+                      <th
+                        key={col.key}
+                        scope="col"
+                        aria-sort={active ? (sortDir === "asc" ? "ascending" : "descending") : "none"}
+                        className={cn(
+                          "sticky top-0 z-10 border-b border-border bg-muted/95 px-2 py-2 text-[11px] font-medium whitespace-nowrap text-muted-foreground shadow-[0_1px_0_var(--border)] backdrop-blur",
+                          col.className,
+                        )}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onToggleSort(col.key)}
+                          className={cn(
+                            "flex w-full items-center gap-1 rounded-sm text-left outline-none transition-colors hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring",
+                            col.align === "right" && "justify-end",
+                            active && "font-semibold text-foreground",
+                          )}
+                          title={`按 ${col.label} 排序`}
+                        >
+                          <span>{col.label}</span>
+                          <Icon
+                            className={cn("size-3 shrink-0", active ? "opacity-100" : "opacity-45")}
+                            aria-hidden="true"
+                          />
+                        </button>
+                      </th>
+                    );
+                  })}
+                </tr>
+              </thead>
+              <tbody data-testid="traffic-tbody">
+                {pageEntries.map((entry) => {
+                  const selected = entry.id === selectedId;
+                  const isWs = isWebSocketTraffic(entry);
+                  const bodyBytes = trafficBodyBytes(entry);
+                  const wireBytes = trafficWireBytes(entry);
+                  const sizeTitle = `正文 ${formatBytes(bodyBytes)} · 网络传输 ${formatBytes(wireBytes)}`;
                   return (
-                    <th
-                      key={col.key}
-                      scope="col"
-                      aria-sort={active ? (sortDir === "asc" ? "ascending" : "descending") : "none"}
+                    <tr
+                      key={entry.id}
+                      tabIndex={0}
+                      aria-selected={selected}
+                      data-state={selected ? "selected" : undefined}
+                      data-testid={`traffic-row-${entry.id}`}
+                      data-entry-id={entry.id}
+                      data-owner={entry.owner ?? undefined}
+                      data-tab-id={entry.tab_id ?? undefined}
+                      onClick={() => onSelect(entry.id)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
+                          onSelect(entry.id);
+                        }
+                      }}
                       className={cn(
-                        "sticky top-0 z-10 border-b border-border bg-muted/95 px-2 py-2 text-[11px] font-medium whitespace-nowrap text-muted-foreground shadow-[0_1px_0_var(--border)] backdrop-blur",
-                        col.className,
+                        "cursor-pointer outline-none transition-colors hover:bg-accent/40 focus-visible:bg-accent/50",
+                        selected && "bg-accent/60 hover:bg-accent/60",
                       )}
                     >
-                      <button
-                        type="button"
-                        onClick={() => onToggleSort(col.key)}
+                      <td
                         className={cn(
-                          "flex w-full items-center gap-1 rounded-sm text-left outline-none transition-colors hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring",
-                          col.align === "right" && "justify-end",
-                          active && "font-semibold text-foreground",
+                          "border-b border-border/60 px-2 py-1.5 font-mono text-[11px] text-muted-foreground tabular-nums",
+                          selected && "shadow-[inset_2px_0_0_0_var(--primary)]",
                         )}
-                        title={`按 ${col.label} 排序`}
                       >
-                        <span>{col.label}</span>
-                        <Icon
-                          className={cn("size-3 shrink-0", active ? "opacity-100" : "opacity-45")}
-                          aria-hidden="true"
-                        />
-                      </button>
-                    </th>
+                        {entry.id}
+                      </td>
+                      <td className="border-b border-border/60 px-2 py-1.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+                        {formatClockTime(entry.time)}
+                      </td>
+                      <td className="border-b border-border/60 px-2 py-1.5">
+                        <span
+                          className={cn(
+                            "inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10.5px] leading-none font-semibold",
+                            methodBadgeClass(isWs ? "WS" : entry.method),
+                          )}
+                        >
+                          {isWs ? "WS" : entry.method}
+                        </span>
+                      </td>
+                      <td
+                        className="border-b border-border/60 px-2 py-1.5 font-mono text-[11.5px]"
+                        title={
+                          entry.owner
+                            ? `${entry.host}\n来源 owner: ${entry.owner}${entry.tab_id ? `\ntab_id: ${entry.tab_id}` : ""}`
+                            : entry.host
+                        }
+                      >
+                        <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+                          {entry.owner ? (
+                            <span
+                              className={cn("size-1.5 shrink-0 rounded-full", trafficOwnerDotClass(entry.owner))}
+                              data-testid={`traffic-owner-dot-${entry.id}`}
+                              title={`owner: ${entry.owner}`}
+                            />
+                          ) : null}
+                          <span className="truncate">{entry.host || "—"}</span>
+                        </div>
+                      </td>
+                      <td className="border-b border-border/60 px-2 py-1.5" title={entry.url || entry.path}>
+                        <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+                          {entry.source === "repeater" ? (
+                            <span
+                              className="inline-flex shrink-0 items-center rounded border border-amber-500/30 bg-amber-500/10 px-1 py-0.5 text-[10px] leading-none font-medium text-amber-700 dark:text-amber-300"
+                              data-testid={`traffic-repeater-badge-${entry.id}`}
+                            >
+                              重放
+                            </span>
+                          ) : null}
+                          <span className="truncate font-mono text-[11.5px]">{entry.path || "/"}</span>
+                        </div>
+                      </td>
+                      <td className="border-b border-border/60 px-2 py-1.5">
+                        <StatusCell entry={entry} />
+                      </td>
+                      <td
+                        className="border-b border-border/60 px-2 py-1.5 text-right font-mono text-[11px] text-muted-foreground tabular-nums"
+                        title={sizeTitle}
+                        data-testid={`traffic-size-${entry.id}`}
+                      >
+                        {formatBytes(bodyBytes)}
+                      </td>
+                      <td
+                        className="truncate border-b border-border/60 px-2 py-1.5 font-mono text-[11px] text-muted-foreground"
+                        title={entry.mime || undefined}
+                      >
+                        {entry.mime || "—"}
+                      </td>
+                      <td className="border-b border-border/60 px-2 py-1.5 text-right font-mono text-[11px] text-muted-foreground tabular-nums">
+                        {entry.duration_ms !== null ? `${Math.round(entry.duration_ms)} ms` : "—"}
+                      </td>
+                    </tr>
                   );
                 })}
-              </tr>
-            </thead>
-            <tbody data-testid="traffic-tbody">
-              {entries.map((entry) => {
-                const selected = entry.id === selectedId;
-                const isWs = isWebSocketTraffic(entry);
-                const bodyBytes = trafficBodyBytes(entry);
-                const wireBytes = trafficWireBytes(entry);
-                const sizeTitle = `正文 ${formatBytes(bodyBytes)} · 网络传输 ${formatBytes(wireBytes)}`;
-                return (
-                  <tr
-                    key={entry.id}
-                    tabIndex={0}
-                    aria-selected={selected}
-                    data-state={selected ? "selected" : undefined}
-                    data-testid={`traffic-row-${entry.id}`}
-                    data-entry-id={entry.id}
-                    data-owner={entry.owner ?? undefined}
-                    data-tab-id={entry.tab_id ?? undefined}
-                    onClick={() => onSelect(entry.id)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" || event.key === " ") {
-                        event.preventDefault();
-                        onSelect(entry.id);
-                      }
-                    }}
-                    className={cn(
-                      "cursor-pointer outline-none transition-colors hover:bg-accent/40 focus-visible:bg-accent/50",
-                      selected && "bg-accent/60 hover:bg-accent/60",
-                    )}
-                  >
-                    <td
-                      className={cn(
-                        "border-b border-border/60 px-2 py-1.5 font-mono text-[11px] text-muted-foreground tabular-nums",
-                        selected && "shadow-[inset_2px_0_0_0_var(--primary)]",
-                      )}
-                    >
-                      {entry.id}
-                    </td>
-                    <td className="border-b border-border/60 px-2 py-1.5 font-mono text-[11px] text-muted-foreground tabular-nums">
-                      {formatClockTime(entry.time)}
-                    </td>
-                    <td className="border-b border-border/60 px-2 py-1.5">
-                      <span
-                        className={cn(
-                          "inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10.5px] leading-none font-semibold",
-                          methodBadgeClass(isWs ? "WS" : entry.method),
-                        )}
-                      >
-                        {isWs ? "WS" : entry.method}
-                      </span>
-                    </td>
-                    <td
-                      className="border-b border-border/60 px-2 py-1.5 font-mono text-[11.5px]"
-                      title={
-                        entry.owner
-                          ? `${entry.host}\n来源 owner: ${entry.owner}${entry.tab_id ? `\ntab_id: ${entry.tab_id}` : ""}`
-                          : entry.host
-                      }
-                    >
-                      <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
-                        {entry.owner ? (
-                          <span
-                            className={cn("size-1.5 shrink-0 rounded-full", trafficOwnerDotClass(entry.owner))}
-                            data-testid={`traffic-owner-dot-${entry.id}`}
-                            title={`owner: ${entry.owner}`}
-                          />
-                        ) : null}
-                        <span className="truncate">{entry.host || "—"}</span>
-                      </div>
-                    </td>
-                    <td className="border-b border-border/60 px-2 py-1.5" title={entry.url || entry.path}>
-                      <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
-                        {entry.source === "repeater" ? (
-                          <span
-                            className="inline-flex shrink-0 items-center rounded border border-amber-500/30 bg-amber-500/10 px-1 py-0.5 text-[10px] leading-none font-medium text-amber-700 dark:text-amber-300"
-                            data-testid={`traffic-repeater-badge-${entry.id}`}
-                          >
-                            重放
-                          </span>
-                        ) : null}
-                        <span className="truncate font-mono text-[11.5px]">{entry.path || "/"}</span>
-                      </div>
-                    </td>
-                    <td className="border-b border-border/60 px-2 py-1.5">
-                      <StatusCell entry={entry} />
-                    </td>
-                    <td
-                      className="border-b border-border/60 px-2 py-1.5 text-right font-mono text-[11px] text-muted-foreground tabular-nums"
-                      title={sizeTitle}
-                      data-testid={`traffic-size-${entry.id}`}
-                    >
-                      {formatBytes(bodyBytes)}
-                    </td>
-                    <td
-                      className="truncate border-b border-border/60 px-2 py-1.5 font-mono text-[11px] text-muted-foreground"
-                      title={entry.mime || undefined}
-                    >
-                      {entry.mime || "—"}
-                    </td>
-                    <td className="border-b border-border/60 px-2 py-1.5 text-right font-mono text-[11px] text-muted-foreground tabular-nums">
-                      {entry.duration_ms !== null ? `${Math.round(entry.duration_ms)} ms` : "—"}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+              </tbody>
+            </table>
+          </div>
+
+          <div
+            className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t bg-background px-2.5 py-1.5 text-[11px] text-muted-foreground"
+            data-testid="traffic-table-footer"
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="font-mono tabular-nums" data-testid="traffic-pagination-info">
+                第 {safePage + 1} / {pageCount} 页 · 显示 {rangeStart}–{rangeEnd} / 共 {entries.length} 条
+              </span>
+            </div>
+            <div className="flex items-center gap-1">
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => goToPage(safePage - 1)}
+                disabled={safePage <= 0}
+                aria-label="上一页"
+                title="上一页"
+                data-testid="traffic-page-prev"
+                className="h-6 gap-0.5 px-1.5 text-[11px]"
+              >
+                <ChevronLeft className="size-3" aria-hidden="true" />
+                上一页
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => goToPage(safePage + 1)}
+                disabled={safePage >= pageCount - 1}
+                aria-label="下一页"
+                title="下一页"
+                data-testid="traffic-page-next"
+                className="h-6 gap-0.5 px-1.5 text-[11px]"
+              >
+                下一页
+                <ChevronRight className="size-3" aria-hidden="true" />
+              </Button>
+            </div>
+          </div>
+        </>
       )}
     </div>
   );

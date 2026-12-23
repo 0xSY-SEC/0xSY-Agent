@@ -512,7 +512,9 @@ async fn run_supervisor(
             "context_tokens": ctx.last_context_tokens,
             "compact_threshold": ctx.compact.auto_compact_threshold_tokens,
         }));
-        if ok && !cancelled {
+        // Background-task-only (`auto_continue`) runs inject no real user text, so they
+        // must never refresh the auto title.
+        if ok && !cancelled && spec.trigger != "auto_continue" {
             maybe_schedule_auto_title(&state, &session_id, &slot, &ctx);
         }
         // Background subagents may still hold a clone of the run's event sender: keep
@@ -528,9 +530,13 @@ async fn run_supervisor(
     }
 }
 
-/// After a successful run, if the session has no custom title and has not yet had an
-/// automatic title attempt, mark `title_auto` immediately (persisting before spawning so
-/// concurrent completions cannot trigger twice) and spawn a background LLM title task.
+/// After a successful run, schedule an automatic title or refresh it when a later user
+/// turn has arrived (unless `custom_title` is set, which always wins).
+///
+/// `title_auto` and `title_user_messages` are persisted **before** spawning the background
+/// task so concurrent/rapid completions see the pending request and do not duplicate it. If
+/// the LLM call fails or times out the previous title is kept and `title_user_messages` stays
+/// advanced, so a retry happens on the next real user turn rather than immediately.
 fn maybe_schedule_auto_title(
     state: &Arc<WebState>,
     session_id: &str,
@@ -540,13 +546,22 @@ fn maybe_schedule_auto_title(
     if ctx.messages.is_empty() || tokio::runtime::Handle::try_current().is_err() {
         return;
     }
+    let user_count = session_meta::count_user_text_messages(&ctx.messages);
+    if user_count == 0 {
+        return;
+    }
     let session_dir = state.session_dir.clone();
     let mut meta = session_meta::load(&session_dir, session_id)
         .unwrap_or_else(|| session_meta::load_or_derive(&session_dir, session_id, &ctx.messages));
-    if meta.custom_title || meta.title_auto {
+    if !session_meta::should_schedule_auto_title(&meta, user_count) {
+        return;
+    }
+    let excerpt = session_meta::conversation_excerpt(&ctx.messages, 1500);
+    if excerpt.trim().is_empty() {
         return;
     }
     meta.title_auto = true;
+    meta.title_user_messages = user_count;
     if meta.cwd.is_empty() {
         meta.cwd = ctx.cwd.to_string_lossy().into_owned();
     }
@@ -554,10 +569,7 @@ fn maybe_schedule_auto_title(
         return;
     }
 
-    let excerpt = session_meta::conversation_excerpt(&ctx.messages, 1500);
-    if excerpt.trim().is_empty() {
-        return;
-    }
+    let scheduled_count = user_count;
     let llm = Arc::clone(&state.llm);
     let weak_slot = Arc::downgrade(slot);
     let session_id = session_id.to_string();
@@ -617,6 +629,10 @@ fn maybe_schedule_auto_title(
         };
         // Never clobber a manual rename that happened while the title request was running.
         if latest.custom_title {
+            return;
+        }
+        // A newer user turn already scheduled a fresher title request: let that one win.
+        if latest.title_user_messages != scheduled_count {
             return;
         }
         latest.title = cleaned.clone();

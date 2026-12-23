@@ -350,26 +350,103 @@ export async function replayTraffic(payload: TrafficReplayRequest, signal?: Abor
 
 export type TrafficExportFormat = "curl" | "python" | "har";
 
+/** `GET /api/traffic/{id}/export?format=curl|python|har` JSON endpoint URL. */
+export function trafficEntryExportUrl(id: number, format: TrafficExportFormat = "har"): string {
+  return `/api/traffic/${encodeURIComponent(String(id))}/export?format=${encodeURIComponent(format)}`;
+}
+
+/** Single-entry HAR export JSON endpoint URL (`{format, content}`). */
+export function trafficEntryHarDownloadUrl(id: number): string {
+  return trafficEntryExportUrl(id, "har");
+}
+
 /** GET /api/traffic/{id}/export?format=curl|python|har */
 export async function fetchTrafficExport(
   id: number,
   format: TrafficExportFormat,
   signal?: AbortSignal,
 ): Promise<{ format: string; content: string }> {
-  const data = await requestJson<{ format?: unknown; content?: unknown }>(
-    `/api/traffic/${encodeURIComponent(String(id))}/export?format=${encodeURIComponent(format)}`,
-    { headers: { Accept: "application/json" }, signal },
-  );
+  const data = await requestJson<{ format?: unknown; content?: unknown }>(trafficEntryExportUrl(id, format), {
+    headers: { Accept: "application/json" },
+    signal,
+  });
   return {
     format: typeof data.format === "string" ? data.format : format,
     content: typeof data.content === "string" ? data.content : "",
   };
 }
 
-/** Download URL for full-session HAR export (`Content-Disposition: attachment`). */
-export function trafficHarDownloadUrl(sessionId?: string | null): string {
-  const sid = sessionId?.trim();
-  return sid ? `/api/traffic/export.har?session_id=${encodeURIComponent(sid)}` : "/api/traffic/export.har";
+export interface TrafficHarDownloadParams {
+  sessionId?: string | null;
+  owner?: string | null;
+  method?: string | null;
+  /** Exact numeric HTTP status code only (`2xx`/`failed` classes are client-side). */
+  status?: number | string | null;
+  host?: string | null;
+  q?: string | null;
+}
+
+/**
+ * Download URL for HAR export (`/api/traffic/export.har`, `Content-Disposition: attachment`).
+ * Accepts either a legacy session id string or a filter params object; only clean values are
+ * forwarded as query parameters (`session_id`, `owner`, `method`, `status`, `host`, `q`).
+ */
+export function trafficHarDownloadUrl(opts?: TrafficHarDownloadParams | string | null): string {
+  const search = new URLSearchParams();
+  if (typeof opts === "string") {
+    const sid = opts.trim();
+    if (sid) search.set("session_id", sid);
+  } else if (opts) {
+    const sid = opts.sessionId?.trim();
+    if (sid) search.set("session_id", sid);
+    const owner = opts.owner?.trim();
+    if (owner) search.set("owner", owner);
+    const method = opts.method?.trim();
+    if (method) search.set("method", method);
+    const status = opts.status === null || opts.status === undefined ? "" : String(opts.status).trim();
+    if (/^\d+$/.test(status)) search.set("status", status);
+    const host = opts.host?.trim();
+    if (host) search.set("host", host);
+    const q = opts.q?.trim();
+    if (q) search.set("q", q);
+  }
+  const query = search.toString();
+  return query ? `/api/traffic/export.har?${query}` : "/api/traffic/export.har";
+}
+
+/** Default backend snapshot limit (`GET /api/traffic?limit=...`; backend default/cap is 500/2000). */
+export const TRAFFIC_RECENT_LIMIT = 500;
+
+const BODY_EXPECTED_CONTENT_TYPES = [
+  "multipart/form-data",
+  "application/x-www-form-urlencoded",
+  "application/json",
+  "application/octet-stream",
+];
+
+/**
+ * True when a request probably had a body but the captured body is `null` (old record / missing
+ * postData) and no explicit `body_unavailable` flag was set. Method-based rules (POST/PUT/PATCH)
+ * and body-bearing headers (Content-Type / Content-Length > 0) are treated as hints, not proof.
+ */
+export function isTrafficRequestBodyLikelyUncaptured(detail: Pick<TrafficDetail, "method" | "request">): boolean {
+  const body = detail.request?.body;
+  if (body !== null && body !== undefined) return false;
+  if (detail.request?.body_unavailable) return false;
+  const method = (detail.method || "").toUpperCase();
+  if (method === "POST" || method === "PUT" || method === "PATCH") return true;
+  const headers = detail.request?.headers;
+  if (!headers) return false;
+  const contentType = headerValueCI(headers, "content-type")?.toLowerCase() ?? "";
+  if (BODY_EXPECTED_CONTENT_TYPES.some((type) => contentType.includes(type)) || contentType.includes("+json")) {
+    return true;
+  }
+  const contentLength = headerValueCI(headers, "content-length");
+  if (contentLength) {
+    const parsed = Number(contentLength.trim());
+    if (Number.isFinite(parsed) && parsed > 0) return true;
+  }
+  return false;
 }
 
 /** Parse one SSE `data:` payload into a typed traffic stream event. */

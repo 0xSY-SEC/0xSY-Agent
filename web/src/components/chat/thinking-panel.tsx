@@ -23,7 +23,7 @@ export interface ThinkingPanelProps {
  * Collapsible "思考过程" panel: auto-expanded while streaming and auto-collapsed when streaming ends
  * (or the turn's text starts); a manual toggle always wins so users can re-expand / pin it open.
  */
-export function ThinkingPanel({ text, streaming = false, compact = false, className }: ThinkingPanelProps) {
+function ThinkingPanelInner({ text, streaming = false, compact = false, className }: ThinkingPanelProps) {
   const [manualOpen, setManualOpen] = React.useState<boolean | null>(null);
   const open = manualOpen ?? streaming;
   const bodyRef = React.useRef<HTMLDivElement>(null);
@@ -137,3 +137,5 @@ export function ThinkingPanel({ text, streaming = false, compact = false, classN
     </Collapsible>
   );
 }
+
+export const ThinkingPanel = React.memo(ThinkingPanelInner);

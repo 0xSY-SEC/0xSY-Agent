@@ -130,7 +130,7 @@ export interface ToolCallCardProps {
   onOpenSubagent?: (id: string) => void;
 }
 
-export function ToolCallCard({ item, step, connectBelow = false, nested = false, onOpenSubagent }: ToolCallCardProps) {
+function ToolCallCardInner({ item, step, connectBelow = false, nested = false, onOpenSubagent }: ToolCallCardProps) {
   const running = item.status === "running";
   const isError = item.status === "error" || Boolean(item.isError);
   const isBrowser = item.name.toLowerCase() === "browser";
@@ -361,16 +361,25 @@ export function ToolCallCard({ item, step, connectBelow = false, nested = false,
   );
 }
 
-/** Vertical stepped tool-call chain: numbered steps, connector rail, parallel-batch tags. */
-export function ToolChain({
-  tools,
-  nested = false,
-  onOpenSubagent,
-}: {
+export const ToolCallCard = React.memo(ToolCallCardInner);
+
+function sameToolList(a: ToolItem[], b: ToolItem[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export interface ToolChainProps {
   tools: ToolItem[];
   nested?: boolean;
   onOpenSubagent?: (id: string) => void;
-}) {
+}
+
+/** Vertical stepped tool-call chain: numbered steps, connector rail, parallel-batch tags. */
+function ToolChainInner({ tools, nested = false, onOpenSubagent }: ToolChainProps) {
   const parallelBatches = React.useMemo(() => getParallelBatches(tools), [tools]);
   const steps = React.useMemo(
     () =>
@@ -417,3 +426,8 @@ export function ToolChain({
     </div>
   );
 }
+
+export const ToolChain = React.memo(ToolChainInner, (prev, next) => {
+  if (prev.nested !== next.nested || prev.onOpenSubagent !== next.onOpenSubagent) return false;
+  return sameToolList(prev.tools, next.tools);
+});

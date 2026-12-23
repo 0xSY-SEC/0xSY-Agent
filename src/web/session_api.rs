@@ -353,6 +353,7 @@ async fn fork_session(
         title: title.clone(),
         custom_title,
         title_auto: true,
+        title_user_messages: session_meta::count_user_text_messages(&prefix),
         cwd: orig_meta.cwd.clone(),
         created_at_ms: now,
         updated_at_ms: now,
@@ -601,7 +602,10 @@ mod tests {
     #[tokio::test]
     async fn rename_sets_custom_title_and_list_sessions_keeps_it() {
         let dir = TempDir::new("rename");
-        let provider = Arc::new(ScriptedProvider::new(vec![end_turn_reply("回复")]));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            end_turn_reply("回复"),
+            end_turn_reply("第二轮回复"),
+        ]));
         let state = state_with(test_config(&dir), provider.clone(), ToolRegistry::new());
         let app = app_for(&state);
         let id = session::new_session_id();
@@ -677,6 +681,29 @@ mod tests {
         let (st, detail) = send(&app, get_req(&format!("/api/sessions/{id}"))).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(detail["title"], "我的自定义标题");
+
+        // A later user turn must still never trigger an automatic title request.
+        let before = state.slot(&id).events.last_seq();
+        let (st, _) = send(
+            &app,
+            post_req(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "补充：端口应该是 9999"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let events = wait_for_done(&state, &id, before).await;
+        assert!(events.iter().any(|e| e["type"] == "done" && e["ok"] == true));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(
+            provider.seen().len(),
+            2,
+            "manual title must never trigger an extra title LLM call"
+        );
+        let meta = session_meta::load(&state.session_dir, &id).unwrap();
+        assert_eq!(meta.title, "我的自定义标题");
+        assert!(meta.custom_title);
     }
 
     #[tokio::test]
@@ -715,6 +742,10 @@ mod tests {
         assert_eq!(meta.title, "修复登录过期");
         assert!(!meta.custom_title);
         assert!(meta.title_auto, "title_auto persisted to avoid re-generation");
+        assert_eq!(
+            meta.title_user_messages, 1,
+            "user message count persisted when the title request was scheduled"
+        );
 
         // `session_meta` event published on session stream.
         let has_event = wait_until(
@@ -736,6 +767,126 @@ mod tests {
         assert_eq!(seen[1].reasoning_effort.as_deref(), Some("none"));
         assert!(seen[1].tool_names.is_empty());
         assert!(seen[1].messages.to_string().contains("不要引号"));
+    }
+
+    #[tokio::test]
+    async fn auto_title_refreshes_after_later_user_correction_and_skips_without_new_user_turn() {
+        let dir = TempDir::new("auto-title-refresh");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            end_turn_reply("继续完成原任务"),
+            end_turn_reply("好的，端口改成 9999"),
+            end_turn_reply("「排查本地服务端口 9999」"),
+        ]));
+        let state = state_with(test_config(&dir), provider.clone(), ToolRegistry::new());
+        let app = app_for(&state);
+        let id = session::new_session_id();
+        session::save_session(
+            &state.session_dir,
+            &id,
+            &[
+                MessageParam::user("排查服务 http://127.0.0.1:8787/ 无法访问的问题"),
+                MessageParam::assistant("先检查 8787 端口"),
+            ],
+        )
+        .unwrap();
+        let now = session_meta::now_unix_ms();
+        let meta = SessionMeta {
+            id: id.clone(),
+            title: "旧标题: 排查 8787".to_string(),
+            custom_title: false,
+            title_auto: true,
+            title_user_messages: 1,
+            cwd: state.cwd.to_string_lossy().into_owned(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            forked_from: None,
+        };
+        session_meta::save(&state.session_dir, &meta).unwrap();
+
+        // Continuation only adds the synthetic continue prompt (no new real user text):
+        // the persisted count matches, so no title LLM request is made.
+        let before = state.slot(&id).events.last_seq();
+        let (st, body) = send(&app, post_empty(&format!("/api/sessions/{id}/continue"))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let events = wait_for_done(&state, &id, before).await;
+        assert!(events.iter().any(|e| e["type"] == "done" && e["ok"] == true), "{events:?}");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(
+            provider.seen().len(),
+            1,
+            "no new user turn must not trigger a title request"
+        );
+        let unchanged = session_meta::load(&state.session_dir, &id).unwrap();
+        assert_eq!(unchanged.title, "旧标题: 排查 8787");
+        assert_eq!(unchanged.title_user_messages, 1);
+
+        // A later user correction raises the count and refreshes the title.
+        let before = state.slot(&id).events.last_seq();
+        let (st, body) = send(
+            &app,
+            post_req(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "不对，端口应该是 9999，重新检查"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let events = wait_for_done(&state, &id, before).await;
+        assert!(events.iter().any(|e| e["type"] == "done" && e["ok"] == true), "{events:?}");
+
+        let updated = wait_until(
+            || {
+                session_meta::load(&state.session_dir, &id)
+                    .is_some_and(|m| m.title == "排查本地服务端口 9999")
+            },
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            updated,
+            "title did not refresh after later correction: {:?}",
+            session_meta::load(&state.session_dir, &id)
+        );
+        let meta = session_meta::load(&state.session_dir, &id).unwrap();
+        assert_eq!(meta.title, "排查本地服务端口 9999");
+        assert!(!meta.custom_title);
+        assert!(meta.title_auto);
+        assert_eq!(meta.title_user_messages, 2);
+
+        let seen = provider.seen();
+        assert_eq!(
+            seen.len(),
+            3,
+            "continuation + correction turn + refreshed title request: {seen:?}"
+        );
+        assert_eq!(seen[2].reasoning_effort.as_deref(), Some("none"));
+        assert!(seen[2].tool_names.is_empty());
+        let title_prompt = seen[2].messages.to_string();
+        assert!(
+            title_prompt.contains("9999"),
+            "title prompt must include the latest correction: {title_prompt}"
+        );
+        assert!(
+            title_prompt.contains("127.0.0.1:8787"),
+            "title prompt should keep earlier context: {title_prompt}"
+        );
+
+        let has_event = wait_until(
+            || {
+                state.slot(&id).events.replay_since(0).iter().any(|e| {
+                    e["type"] == "session_meta"
+                        && e["session_id"] == id
+                        && e["title"] == "排查本地服务端口 9999"
+                })
+            },
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(
+            has_event,
+            "expected refreshed session_meta event in {:?}",
+            state.slot(&id).events.replay_since(0)
+        );
     }
 
     #[tokio::test]
@@ -878,6 +1029,10 @@ mod tests {
         assert_eq!(fork_meta.forked_from.as_deref(), Some(orig_id));
         assert!(!fork_meta.custom_title);
         assert!(fork_meta.title_auto);
+        assert_eq!(
+            fork_meta.title_user_messages, 1,
+            "forked prefix already has one real user message"
+        );
 
         // include_message = true with custom title.
         let (st, fork_res2) = send(

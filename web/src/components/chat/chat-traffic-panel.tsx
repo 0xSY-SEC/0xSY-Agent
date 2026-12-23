@@ -6,7 +6,7 @@ import { toast } from "sonner";
 import { AppLink } from "@/components/app-link";
 import { CopyIconButton } from "@/components/chat/tool-call-card";
 import { SendTrafficToAgentButton } from "@/components/traffic/send-to-agent-button";
-import { BodySection } from "@/components/traffic/traffic-detail";
+import { BodySection, REQUEST_BODY_UNCAPTURED_LABEL } from "@/components/traffic/traffic-detail";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -17,6 +17,7 @@ import {
   fetchTrafficDetail,
   formatBytes,
   formatTrafficOwnerLabel,
+  isTrafficRequestBodyLikelyUncaptured,
   isWebSocketTraffic,
   methodBadgeClass,
   replayTraffic,
@@ -588,6 +589,10 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
                         detail.mime
                       }
                       emptyHint="（无请求体）"
+                      bodyUncapturedLabel={
+                        isTrafficRequestBodyLikelyUncaptured(detail) ? REQUEST_BODY_UNCAPTURED_LABEL : undefined
+                      }
+                      bodyUncapturedTestId="traffic-request-body-uncaptured"
                     />
                   </>
                 ) : (

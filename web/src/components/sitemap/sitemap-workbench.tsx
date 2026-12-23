@@ -1,6 +1,6 @@
 "use client";
 
-import { GripVertical, Minus, PanelRightClose, Waypoints, X } from "lucide-react";
+import { GripVertical, Minus, Waypoints, X } from "lucide-react";
 import * as React from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -162,18 +162,6 @@ export function SitemapWorkbench({ sessionId }: { sessionId: string | null }) {
             onClick={() => sitemapUiActions.setMinimized(true)}
           >
             <Minus />
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            className="cursor-default h-6 gap-1 px-1.5 text-[11px]"
-            title="停靠到聊天右侧栏路径图标签"
-            data-testid="sitemap-dock-btn"
-            onClick={() => sitemapUiActions.requestDockToSidebar()}
-          >
-            <PanelRightClose className="size-3" />
-            停靠
           </Button>
           <Button
             type="button"

@@ -1,9 +1,11 @@
 //! Per-session metadata (`<session_dir>/<id>.meta.json`) and session-management helpers.
 //!
 //! Metadata stores the display title, whether the user chose it manually
-//! (`custom_title`), whether an automatic title has already been attempted
-//! (`title_auto`), `cwd`, timestamps (unix milliseconds) and the optional source session
-//! id when forked. Every field has a serde default so older or partial files still load.
+//! (`custom_title`), whether automatic titling is enabled / has been attempted
+//! (`title_auto`), how many real user messages existed when the last automatic title
+//! request was scheduled (`title_user_messages`), `cwd`, timestamps (unix milliseconds)
+//! and the optional source session id when forked. Every field has a serde default so
+//! older or partial files still load.
 //!
 //! Also holds the shared attachments-directory convention and pure message helpers used
 //! by `web::api` and `web::session_api` (title derivation, searchable text extraction that
@@ -45,11 +47,18 @@ pub struct SessionMeta {
     pub id: String,
     pub title: String,
     pub custom_title: bool,
-    /// Defaults to `true` when absent in an existing JSON file (never auto-retitle a
-    /// pre-existing titled session that predates this field); fresh in-memory defaults use
-    /// `false` so brand-new sessions may auto-title once.
+    /// Whether automatic titling is enabled / has been attempted at least once. Defaults
+    /// to `true` when absent in an existing JSON file (pre-existing titled sessions keep
+    /// their title until a later user turn refreshes it once); fresh in-memory defaults use
+    /// `false` so brand-new sessions auto-title after their first completed run.
     #[serde(default = "default_true")]
     pub title_auto: bool,
+    /// Number of real user text messages (`count_user_text_messages`) in the conversation
+    /// when the last automatic title request was scheduled. Auto-titled sessions refresh
+    /// their title when a later user turn raises this count. Missing in older meta files →
+    /// `0`, which allows one refresh on the next successful user run.
+    #[serde(default)]
+    pub title_user_messages: usize,
     pub cwd: String,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -63,6 +72,7 @@ impl Default for SessionMeta {
             title: DEFAULT_TITLE.to_string(),
             custom_title: false,
             title_auto: false,
+            title_user_messages: 0,
             cwd: String::new(),
             created_at_ms: 0,
             updated_at_ms: 0,
@@ -72,7 +82,8 @@ impl Default for SessionMeta {
 }
 
 impl SessionMeta {
-    /// Construct fresh metadata for a brand-new session (`title_auto: false`).
+    /// Construct fresh metadata for a brand-new session (`title_auto: false`,
+    /// `title_user_messages: 0`).
     pub fn fresh(id: impl Into<String>, title: impl Into<String>, cwd: impl Into<String>) -> Self {
         let now = now_unix_ms();
         Self {
@@ -80,6 +91,7 @@ impl SessionMeta {
             title: title.into(),
             custom_title: false,
             title_auto: false,
+            title_user_messages: 0,
             cwd: cwd.into(),
             created_at_ms: now,
             updated_at_ms: now,
@@ -157,7 +169,8 @@ fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
 
 /// Load `<id>.meta.json`, or derive default metadata from fallback messages when the file
 /// does not exist or is corrupt. Derived metadata uses `custom_title: false` and
-/// `title_auto: true` so already-titled older sessions are not auto-retitled for free.
+/// `title_auto: true` (with the legacy `title_user_messages: 0`) so older sessions get at
+/// most one title refresh on their next successful user run.
 pub fn load_or_derive(
     session_dir: &Path,
     session_id: &str,
@@ -172,6 +185,7 @@ pub fn load_or_derive(
         title: title_from_messages(fallback_messages),
         custom_title: false,
         title_auto: true,
+        title_user_messages: 0,
         cwd: String::new(),
         created_at_ms: now,
         updated_at_ms: now,
@@ -267,35 +281,99 @@ pub fn clean_generated_title(raw: &str) -> String {
     s.chars().take(40).collect()
 }
 
+/// Count real user text turns for auto-title tracking: user-role messages carrying
+/// non-empty plain text, skipping pure `tool_result` messages, image-only blocks,
+/// `<task-notification>` injections and the synthetic [`CONTINUE_PROMPT`].
+pub fn count_user_text_messages(messages: &[MessageParam]) -> usize {
+    messages
+        .iter()
+        .filter(|message| message.kind() == "user")
+        .filter(|message| {
+            let text = plain_text_of_message(message);
+            let text = text.trim();
+            !text.is_empty() && !looks_like_task_notification(text) && text != CONTINUE_PROMPT
+        })
+        .count()
+}
+
+/// Whether a successful run should (re)generate an automatic title:
+/// * a manual rename (`custom_title`) always wins and is never touched;
+/// * no real user text yet → nothing to title;
+/// * a fresh session (`title_auto == false`) auto-titles once;
+/// * an already auto-titled session refreshes only after a later user turn raised the real
+///   user message count above `title_user_messages` (legacy meta files default the count
+///   to `0`, allowing one refresh on their next successful user run).
+pub fn should_schedule_auto_title(meta: &SessionMeta, user_count: usize) -> bool {
+    if meta.custom_title || user_count == 0 {
+        return false;
+    }
+    if !meta.title_auto {
+        return true;
+    }
+    user_count > meta.title_user_messages
+}
+
 /// Build a short conversation excerpt (user + assistant plain text, skipping tool results,
-/// image base64 and `<task-notification>` blocks) capped at `max_chars` characters.
+/// image base64, `<task-notification>` blocks and the synthetic [`CONTINUE_PROMPT`]) capped
+/// at `max_chars` characters.
+///
+/// When the conversation does not fit, the tail is anchored at the latest real user turn
+/// (plus everything after it) so a later correction is never dropped; any remaining budget
+/// is filled from the start of the conversation, separated by `…` when the middle was
+/// omitted.
 pub fn conversation_excerpt(messages: &[MessageParam], max_chars: usize) -> String {
-    let mut out = String::new();
-    let mut count = 0usize;
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut entries: Vec<(bool, String)> = Vec::new();
     for message in messages {
-        if count >= max_chars {
-            break;
-        }
         let role = message.kind();
         if role != "user" && role != "assistant" {
             continue;
         }
         let text = plain_text_of_message(message);
         let text = text.trim();
-        if text.is_empty() || looks_like_task_notification(text) {
+        if text.is_empty() || looks_like_task_notification(text) || text == CONTINUE_PROMPT {
             continue;
         }
-        let label = if role == "user" { "用户" } else { "助手" };
-        let piece = format!("{label}：{text}\n");
-        for ch in piece.chars() {
-            if count >= max_chars {
-                return out;
-            }
-            out.push(ch);
-            count += 1;
-        }
+        let is_user = role == "user";
+        let label = if is_user { "用户" } else { "助手" };
+        entries.push((is_user, format!("{label}：{text}\n")));
     }
-    out
+    if entries.is_empty() {
+        return String::new();
+    }
+    let total_chars: usize = entries.iter().map(|(_, piece)| piece.chars().count()).sum();
+    if total_chars <= max_chars {
+        return entries.into_iter().map(|(_, piece)| piece).collect();
+    }
+
+    let latest_user = entries
+        .iter()
+        .rposition(|(is_user, _)| *is_user)
+        .unwrap_or(0);
+    let recent: String = entries[latest_user..]
+        .iter()
+        .map(|(_, piece)| piece.as_str())
+        .collect();
+    let recent_chars = recent.chars().count();
+    if recent_chars >= max_chars {
+        return recent.chars().take(max_chars).collect();
+    }
+    let earlier: String = entries[..latest_user]
+        .iter()
+        .map(|(_, piece)| piece.as_str())
+        .collect();
+    if earlier.is_empty() {
+        return recent;
+    }
+    let marker = "…\n";
+    let remaining = max_chars.saturating_sub(recent_chars + marker.chars().count());
+    if remaining == 0 {
+        return recent;
+    }
+    let head: String = earlier.chars().take(remaining).collect();
+    format!("{head}{marker}{recent}")
 }
 
 fn plain_text_of_message(message: &MessageParam) -> String {
@@ -823,17 +901,20 @@ mod tests {
         assert_eq!(derived.title, "帮我修复 登录 bug");
         assert!(!derived.custom_title);
         assert!(derived.title_auto);
+        assert_eq!(derived.title_user_messages, 0);
 
         let mut custom = derived.clone();
         custom.title = "手动标题".to_string();
         custom.custom_title = true;
         custom.title_auto = true;
+        custom.title_user_messages = 3;
         custom.forked_from = Some("origin".to_string());
         save(&dir, &custom).unwrap();
         let loaded = load(&dir, sid).unwrap();
         assert_eq!(loaded, custom);
+        assert_eq!(loaded.title_user_messages, 3);
 
-        // Missing fields default cleanly when reading older JSON.
+        // Missing fields default cleanly when reading older JSON (title_user_messages → 0).
         std::fs::write(
             meta_path(&dir, sid),
             json!({"id": sid, "title": "partial"}).to_string(),
@@ -843,6 +924,7 @@ mod tests {
         assert_eq!(partial.title, "partial");
         assert!(!partial.custom_title);
         assert!(partial.title_auto);
+        assert_eq!(partial.title_user_messages, 0);
 
         // Corrupt JSON derives cleanly without failing.
         std::fs::write(meta_path(&dir, sid), "{not json").unwrap();
@@ -878,6 +960,89 @@ mod tests {
         assert_eq!(title_from_messages(&[MessageParam::user("   \n ")]), "新对话");
         let long = "字".repeat(100);
         assert_eq!(title_from_messages(&[MessageParam::user(long)]).chars().count(), 80);
+    }
+
+    #[test]
+    fn count_user_text_messages_skips_tool_results_notifications_and_continue_prompt() {
+        let tool_result = serde_json::from_value(json!({
+            "type": "tool_result", "tool_use_id": "t1", "content": "result"
+        }))
+        .unwrap();
+        let messages = vec![
+            MessageParam::user("第一问"),
+            MessageParam::assistant("回答"),
+            MessageParam::user("<task-notification>task finished</task-notification>"),
+            MessageParam::user(MessageContentParam::Blocks(vec![tool_result])),
+            MessageParam::user(MessageContentParam::Blocks(vec![
+                serde_json::from_value(json!({
+                    "type": "tool_result", "tool_use_id": "t2", "content": "result"
+                }))
+                .unwrap(),
+                ContentBlockParam::from(CONTINUE_PROMPT),
+            ])),
+            MessageParam::user("其实端口应该是 9999"),
+            MessageParam::user("   \n "),
+        ];
+        assert_eq!(count_user_text_messages(&messages), 2);
+        assert_eq!(count_user_text_messages(&[]), 0);
+    }
+
+    #[test]
+    fn should_schedule_auto_title_rules() {
+        let mut meta = SessionMeta::default();
+        // Fresh session: needs real user text, then auto-titles once.
+        assert!(!should_schedule_auto_title(&meta, 0));
+        assert!(should_schedule_auto_title(&meta, 1));
+
+        // Already auto-titled: refresh only after a new real user turn.
+        meta.title_auto = true;
+        meta.title_user_messages = 2;
+        assert!(!should_schedule_auto_title(&meta, 2));
+        assert!(!should_schedule_auto_title(&meta, 1));
+        assert!(should_schedule_auto_title(&meta, 3));
+
+        // Legacy meta without title_user_messages (0): one refresh on the next user run.
+        meta.title_user_messages = 0;
+        assert!(!should_schedule_auto_title(&meta, 0));
+        assert!(should_schedule_auto_title(&meta, 1));
+
+        // Manual rename always wins.
+        meta.custom_title = true;
+        assert!(!should_schedule_auto_title(&meta, 5));
+    }
+
+    #[test]
+    fn conversation_excerpt_keeps_latest_user_correction_when_truncated() {
+        let mut messages = vec![
+            MessageParam::user("最初的问题：服务监听 http://127.0.0.1:8787/ 无法访问"),
+            MessageParam::assistant("旧回答"),
+        ];
+        for i in 0..40 {
+            messages.push(MessageParam::user(format!(
+                "中间追问 {i}：{}",
+                "细节".repeat(80)
+            )));
+            messages.push(MessageParam::assistant("中间回答"));
+        }
+        messages.push(MessageParam::user("其实端口应该是 9999"));
+        let excerpt = conversation_excerpt(&messages, 1500);
+        assert!(excerpt.chars().count() <= 1500, "len {}", excerpt.chars().count());
+        assert!(excerpt.contains("其实端口应该是 9999"), "{excerpt}");
+        assert!(excerpt.contains("最初的问题"), "head context kept: {excerpt}");
+        assert!(excerpt.contains('…'));
+
+        // Short conversations are returned whole; notifications and continue prompts skipped.
+        let short = vec![
+            MessageParam::user("<task-notification>x</task-notification>"),
+            MessageParam::user(CONTINUE_PROMPT),
+            MessageParam::user("短问题"),
+            MessageParam::assistant("短回答"),
+        ];
+        let short_excerpt = conversation_excerpt(&short, 1500);
+        assert!(!short_excerpt.contains("task-notification"));
+        assert!(!short_excerpt.contains("请继续完成"));
+        assert!(short_excerpt.contains("用户：短问题"));
+        assert!(short_excerpt.contains("助手：短回答"));
     }
 
     #[test]

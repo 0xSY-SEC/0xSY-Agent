@@ -17,7 +17,7 @@ import { useSearchParams } from "next/navigation";
 import * as React from "react";
 import { toast } from "sonner";
 import { useAppStore } from "@/components/app-store";
-import { BrowserViewSheet } from "@/components/browser-view-sheet";
+import { BLANK_BROWSER_PAGE_TITLE, BrowserViewSheet, normalizeBrowserPageTitle } from "@/components/browser-view-sheet";
 import { SitemapPanel } from "@/components/sitemap/sitemap-panel";
 import { SitemapWorkbench } from "@/components/sitemap/sitemap-workbench";
 import { Badge } from "@/components/ui/badge";
@@ -125,9 +125,37 @@ function newClientId(): string {
   return `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function tasksToMap(list: AgentTask[]): Record<string, AgentTask> {
+function agentTasksEqual(a: AgentTask, b: AgentTask): boolean {
+  return (
+    a.id === b.id &&
+    a.kind === b.kind &&
+    a.status === b.status &&
+    a.description === b.description &&
+    a.agent_type === b.agent_type &&
+    a.model === b.model &&
+    a.started_at === b.started_at &&
+    a.ended_at === b.ended_at &&
+    a.duration_ms === b.duration_ms &&
+    a.turns === b.turns &&
+    a.input_tokens === b.input_tokens &&
+    a.output_tokens === b.output_tokens &&
+    a.error === b.error
+  );
+}
+
+/** Merge task snapshots while preserving object identity for unchanged tasks (and the map itself). */
+function reconcileTaskMap(prev: Record<string, AgentTask>, list: AgentTask[]): Record<string, AgentTask> {
+  const prevKeys = Object.keys(prev);
+  let unchanged = prevKeys.length === list.length;
   const next: Record<string, AgentTask> = {};
-  for (const task of list) next[task.id] = task;
+  for (let i = 0; i < list.length; i += 1) {
+    const task = list[i];
+    const existing = prev[task.id];
+    const kept = existing && agentTasksEqual(existing, task) ? existing : task;
+    next[task.id] = kept;
+    if (kept !== existing || prevKeys[i] !== task.id) unchanged = false;
+  }
+  if (unchanged && Object.keys(next).length === prevKeys.length) return prev;
   return next;
 }
 
@@ -406,13 +434,13 @@ export function ChatPage() {
     try {
       const list = await getSessionTasks(sessionId);
       if (seq !== tasksReqSeqRef.current || activeIdRef.current !== sessionId) return;
-      setTasksById(tasksToMap(list));
+      setTasksById((prev) => reconcileTaskMap(prev, list));
       setTasksSupported(true);
     } catch (error) {
       if (seq !== tasksReqSeqRef.current || activeIdRef.current !== sessionId) return;
       if (error instanceof ApiError && error.status === 404) {
         // Old backend without the tasks endpoint: stop polling quietly for this session.
-        setTasksById({});
+        setTasksById((prev) => (Object.keys(prev).length === 0 ? prev : {}));
         setTasksSupported(false);
       }
       // Network / transient errors are ignored silently; polling keeps retrying while needed.
@@ -425,7 +453,8 @@ export function ChatPage() {
       const sessionId = activeIdRef.current;
 
       if (event.type === "tasks") {
-        setTasksById(tasksToMap(normalizeTaskList(event.tasks)));
+        const list = normalizeTaskList(event.tasks);
+        setTasksById((prev) => reconcileTaskMap(prev, list));
         setTasksSupported(true);
         return;
       }
@@ -1432,7 +1461,10 @@ export function ChatPage() {
 
   const browserChip = React.useMemo(() => {
     if (!browserStatus?.running) return null;
-    let label = browserStatus.title || "运行中";
+    const normalizedTitle = normalizeBrowserPageTitle(browserStatus.title);
+    const placeholderTitle = Boolean(browserStatus.title && !normalizedTitle);
+    const titleLabel = normalizedTitle ?? (placeholderTitle ? BLANK_BROWSER_PAGE_TITLE : "");
+    let label = titleLabel || "运行中";
     if (browserStatus.url) {
       try {
         label = new URL(browserStatus.url).host || browserStatus.url;
@@ -1440,7 +1472,7 @@ export function ChatPage() {
         label = browserStatus.url;
       }
     }
-    const tooltip = `${[browserStatus.title, browserStatus.url].filter(Boolean).join("\n") || "浏览器正在运行"}\n点击查看 / 接管实时画面`;
+    const tooltip = `${[titleLabel, browserStatus.url].filter(Boolean).join("\n") || "浏览器正在运行"}\n点击查看 / 接管实时画面`;
     return (
       <button
         type="button"

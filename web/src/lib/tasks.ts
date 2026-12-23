@@ -195,6 +195,49 @@ export async function stopTaskById(
   return { ok: Boolean(data.ok), was_running: Boolean(data.was_running) };
 }
 
+/** Shallow structural equality across every normalized TaskItem field. */
+export function taskItemsEqual(a: TaskItem, b: TaskItem): boolean {
+  return (
+    a.id === b.id &&
+    a.kind === b.kind &&
+    a.session_id === b.session_id &&
+    a.status === b.status &&
+    a.description === b.description &&
+    a.command === b.command &&
+    a.cwd === b.cwd &&
+    a.started_at === b.started_at &&
+    a.ended_at === b.ended_at &&
+    a.duration_ms === b.duration_ms &&
+    a.turns === b.turns &&
+    a.input_tokens === b.input_tokens &&
+    a.output_tokens === b.output_tokens &&
+    a.error === b.error &&
+    (a.pid ?? null) === (b.pid ?? null) &&
+    (a.elapsed_ms ?? null) === (b.elapsed_ms ?? null) &&
+    (a.agent_type ?? null) === (b.agent_type ?? null)
+  );
+}
+
+/**
+ * Reconcile a freshly fetched task list with the previous snapshot: unchanged tasks keep
+ * their previous object identity (so memoized rows skip re-rendering) and the previous
+ * array identity is preserved when the whole list is unchanged.
+ */
+export function reconcileTaskList(prev: TaskItem[], next: TaskItem[]): TaskItem[] {
+  const prevById = new Map<string, TaskItem>();
+  for (const task of prev) prevById.set(task.id, task);
+  let arraySame = prev.length === next.length;
+  const merged: TaskItem[] = new Array(next.length);
+  for (let i = 0; i < next.length; i += 1) {
+    const incoming = next[i];
+    const existing = prevById.get(incoming.id);
+    const kept = existing && taskItemsEqual(existing, incoming) ? existing : incoming;
+    merged[i] = kept;
+    if (arraySame && prev[i] !== kept) arraySame = false;
+  }
+  return arraySame ? prev : merged;
+}
+
 /** Convert epoch seconds or milliseconds to epoch ms (0 when absent/invalid). */
 export function toEpochMs(timestamp: number): number {
   if (!Number.isFinite(timestamp) || timestamp <= 0) return 0;

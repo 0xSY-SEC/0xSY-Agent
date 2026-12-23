@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import {
   fetchTrafficExport,
   formatBytes,
+  isTrafficRequestBodyLikelyUncaptured,
   isWebSocketTraffic,
   methodBadgeClass,
   statusColorClass,
@@ -98,6 +99,18 @@ function downloadBase64(base64: string, mime: string | null) {
   }
 }
 
+function triggerTextDownload(filename: string, content: string, mime = "application/json") {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
 function HeadersTable({ rows }: { rows: [string, string][] }) {
   if (rows.length === 0) {
     return <p className="text-xs text-muted-foreground">（无 Headers）</p>;
@@ -127,6 +140,8 @@ function HeadersTable({ rows }: { rows: [string, string][] }) {
 }
 
 const REQUEST_BODY_UNAVAILABLE_LABEL = "请求体不可用（抓包时未返回 postData），不可原样重放";
+export const REQUEST_BODY_UNCAPTURED_LABEL =
+  "请求体未捕获（可能缺失）：抓包时未返回 postData 或为旧记录，重放可能缺失请求体";
 
 function BodyUnavailableBanner({ label }: { label: string }) {
   return (
@@ -145,11 +160,16 @@ export function BodySection({
   mime,
   emptyHint = "（无 Body）",
   bodyUnavailableLabel = REQUEST_BODY_UNAVAILABLE_LABEL,
+  bodyUncapturedLabel,
+  bodyUncapturedTestId = "traffic-body-uncaptured",
 }: {
   body: TrafficMessageBody | null;
   mime: string | null;
   emptyHint?: string;
   bodyUnavailableLabel?: string;
+  /** Inferred warning when the body is null but the request likely had one (old/multipart capture). */
+  bodyUncapturedLabel?: string;
+  bodyUncapturedTestId?: string;
 }) {
   const [mode, setMode] = React.useState<"default" | "base64" | "preview">("default");
   const unavailable = Boolean(body?.body_unavailable);
@@ -159,6 +179,15 @@ export function BodySection({
     return (
       <div className="space-y-2">
         {unavailableBanner}
+        {!unavailable && bodyUncapturedLabel ? (
+          <div
+            className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+            data-testid={bodyUncapturedTestId}
+            role="status"
+          >
+            {bodyUncapturedLabel}
+          </div>
+        ) : null}
         <p className="text-xs text-muted-foreground">{emptyHint}</p>
       </div>
     );
@@ -341,7 +370,7 @@ export function TrafficDetailPanel({
   onTabChange,
 }: TrafficDetailPanelProps) {
   const [tab, setTab] = React.useState<TrafficDetailTab>("request");
-  const [exportingFormat, setExportingFormat] = React.useState<"curl" | "python" | null>(null);
+  const [exportingFormat, setExportingFormat] = React.useState<"curl" | "python" | "har" | null>(null);
   const lastDetailIdRef = React.useRef<number | null>(null);
   const detailId = detail?.id ?? null;
   const isWsDetail = Boolean(detail && isWebSocketTraffic(detail));
@@ -371,6 +400,21 @@ export function TrafficDetailPanel({
         return;
       }
       toast.success(format === "curl" ? "已复制 cURL 命令" : "已复制 Python 请求脚本");
+    } catch (err) {
+      toast.error("导出失败", { description: errorMessage(err) });
+    } finally {
+      setExportingFormat(null);
+    }
+  };
+
+  const downloadSingleHar = async () => {
+    if (!detail || exportingFormat !== null) return;
+    setExportingFormat("har");
+    try {
+      const res = await fetchTrafficExport(detail.id, "har");
+      const filename = `traffic-${detail.id}.har`;
+      triggerTextDownload(filename, res.content, "application/json");
+      toast.success("已导出单条 HAR", { description: filename });
     } catch (err) {
       toast.error("导出失败", { description: errorMessage(err) });
     } finally {
@@ -417,6 +461,7 @@ export function TrafficDetailPanel({
   const bodyBytes = trafficBodyBytes(detail);
   const wireBytes = trafficWireBytes(detail);
   const sizeTitle = `正文 ${formatBytes(bodyBytes)} · 网络传输 ${formatBytes(wireBytes)}`;
+  const requestBodyLikelyUncaptured = isTrafficRequestBodyLikelyUncaptured(detail);
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="traffic-detail" data-entry-id={detail.id}>
@@ -562,16 +607,48 @@ export function TrafficDetailPanel({
               {exportingFormat === "python" ? <Loader2 className="size-3 animate-spin" /> : null}
               复制 Python
             </Button>
-            <Button asChild variant="outline" size="xs" className="h-6 gap-1 px-2 text-[11px]">
-              <a
-                href={trafficHarDownloadUrl()}
-                download="traffic.har"
+            {detail.session_id ? (
+              <Button asChild variant="outline" size="xs" className="h-6 gap-1 px-2 text-[11px]">
+                <a
+                  href={trafficHarDownloadUrl({ sessionId: detail.session_id })}
+                  download={`traffic-session-${detail.session_id.replace(/[^A-Za-z0-9._-]/g, "_")}.har`}
+                  data-testid="traffic-export-har"
+                  title={`仅导出当前会话 HAR（session_id: ${detail.session_id}），不包含其它会话流量`}
+                >
+                  <Download className="size-3" />
+                  导出当前会话 HAR
+                </a>
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled
                 data-testid="traffic-export-har"
-                title="下载全部流量 HAR 文件"
+                title="当前条目没有 session_id，无法按会话导出；请使用「导出单条 HAR」"
+                className="h-6 gap-1 px-2 text-[11px]"
               >
                 <Download className="size-3" />
-                导出 HAR
-              </a>
+                导出当前会话 HAR
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={exportingFormat !== null}
+              onClick={() => void downloadSingleHar()}
+              data-testid="traffic-export-har-single"
+              title={`仅导出当前单条请求 #${detail.id} 的 HAR（/api/traffic/${detail.id}/export?format=har），不包含其它请求`}
+              className="h-6 gap-1 px-2 text-[11px]"
+            >
+              {exportingFormat === "har" ? (
+                <Loader2 className="size-3 animate-spin" />
+              ) : (
+                <Download className="size-3" />
+              )}
+              导出单条 HAR
             </Button>
           </div>
         </div>
@@ -632,6 +709,8 @@ export function TrafficDetailPanel({
                 body={detail.request}
                 mime={detail.request?.headers["Content-Type"] ?? detail.request?.headers["content-type"] ?? detail.mime}
                 emptyHint="（无请求体）"
+                bodyUncapturedLabel={requestBodyLikelyUncaptured ? REQUEST_BODY_UNCAPTURED_LABEL : undefined}
+                bodyUncapturedTestId="traffic-request-body-uncaptured"
               />
             </section>
           </>

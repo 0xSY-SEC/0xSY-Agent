@@ -289,7 +289,14 @@ export function OverviewPage() {
                         {formatRelativeTime(session.updated_at) || "—"}
                       </TableCell>
                       <TableCell className="py-3 pr-5 text-right text-muted-foreground">
-                        <ChevronRight className="ml-auto size-4 transition-transform group-hover:translate-x-0.5" />
+                        <span className="sr-only" data-testid="overview-open-label">
+                          打开会话：{session.title || session.id}
+                        </span>
+                        <ChevronRight
+                          className="ml-auto size-4 transition-transform group-hover:translate-x-0.5"
+                          aria-hidden="true"
+                          data-testid="overview-open-chevron"
+                        />
                       </TableCell>
                     </TableRow>
                   ))}

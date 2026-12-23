@@ -34,7 +34,7 @@ import {
   postBrowserViewAction,
   postBrowserViewInput,
 } from "@/lib/browser-view";
-import { type BrowserPageInfo, normalizeNavigationUrl } from "@/lib/browser-view-nav";
+import { type BrowserPageInfo, type BrowserViewTab, normalizeNavigationUrl } from "@/lib/browser-view-nav";
 import { cn, errorMessage, isAbortError } from "@/lib/utils";
 
 export interface BrowserViewSheetProps {
@@ -50,6 +50,42 @@ type StreamConnState = "connecting" | "connected" | "reconnecting";
 
 const PASTE_CHUNK_CHARS = 5000;
 const PASTE_MAX_CHARS = 50000;
+
+/** Display label for browser-use's about:blank screensaver tab / page. */
+export const BLANK_BROWSER_PAGE_TITLE = "空白起始页";
+const BROWSER_USE_START_TITLE_RE = /^\s*Starting agent\b/i;
+const BLANK_PAGE_TITLE_RE = /^(?:about:blank|空白页?|空白起始页?|新标签页?|new tab)$/i;
+
+export function isBrowserUseStartTitle(title: string | null | undefined): boolean {
+  return typeof title === "string" && BROWSER_USE_START_TITLE_RE.test(title);
+}
+
+export function isBlankBrowserUrl(url: string | null | undefined): boolean {
+  if (typeof url !== "string") return true;
+  const trimmed = url.trim().toLowerCase();
+  return trimmed === "" || trimmed === "about:blank";
+}
+
+/** Normalize a live page title, discarding browser-use `Starting agent …` placeholder titles. */
+export function normalizeBrowserPageTitle(title: string | null | undefined): string | null {
+  if (typeof title !== "string") return null;
+  const trimmed = title.trim();
+  if (!trimmed || isBrowserUseStartTitle(trimmed) || BLANK_PAGE_TITLE_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+/**
+ * Human-readable label for a browser tab: hides the browser-use `Starting agent <id>...`
+ * start-page title and replaces blank / about:blank start pages with a stable label.
+ */
+export function normalizeBrowserTabTitle(tab: Pick<BrowserViewTab, "title" | "url">): string {
+  if (isBrowserUseStartTitle(tab.title)) return BLANK_BROWSER_PAGE_TITLE;
+  const title = typeof tab.title === "string" ? tab.title.trim() : "";
+  if (title && !BLANK_PAGE_TITLE_RE.test(title)) return title;
+  const url = typeof tab.url === "string" ? tab.url.trim() : "";
+  if (url && !isBlankBrowserUrl(url)) return url;
+  return BLANK_BROWSER_PAGE_TITLE;
+}
 
 function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -718,15 +754,18 @@ export function BrowserViewSheet({ open, onOpenChange, sessionId, browserSession
         ? tab.targetId === pageInfo.activeTargetId
         : tab.active,
   );
-  const currentPageTitle = pageInfo
+  const rawPageTitle = pageInfo
     ? pageInfo.title || activeTab?.title || null
     : activeInstance?.title || status?.title || null;
-  const displayUrl = currentUrl && currentUrl !== "about:blank" ? currentUrl : "";
+  const currentPageTitle = normalizeBrowserPageTitle(rawPageTitle);
+  const currentTitleIsPlaceholder = isBrowserUseStartTitle(rawPageTitle);
+  const currentUrlIsBlank = isBlankBrowserUrl(currentUrl);
+  const displayUrl = currentUrl && !currentUrlIsBlank ? currentUrl : "";
   displayUrlRef.current = displayUrl;
   const sidecarMissing = Boolean(status && !status.available);
-  const showBlankHint =
-    isRunning &&
-    (!currentUrl || currentUrl === "about:blank" || Boolean(currentPageTitle?.startsWith("Starting agent")));
+  const showBlankHint = isRunning && (currentUrlIsBlank || currentTitleIsPlaceholder);
+  const pageHeaderTitle = currentPageTitle ?? (currentUrlIsBlank ? BLANK_BROWSER_PAGE_TITLE : "当前页面");
+  const pageHeaderTooltip = currentUrl ? `${pageHeaderTitle} · ${currentUrl}` : pageHeaderTitle;
 
   React.useEffect(() => {
     if (!urlFocused && !urlInputFocusedRef.current) {
@@ -785,15 +824,14 @@ export function BrowserViewSheet({ open, onOpenChange, sessionId, browserSession
                   {connLabel}
                 </span>
               </div>
-              <SheetDescription className="truncate text-xs text-muted-foreground" title={currentUrl || undefined}>
+              <SheetDescription className="truncate text-xs text-muted-foreground" title={pageHeaderTooltip}>
                 {!isRunning ? (
                   "浏览器尚未启动（输入网址回车可自动拉起并接管）"
-                ) : !currentUrl || currentUrl === "about:blank" ? (
-                  "空白页 · about:blank"
+                ) : currentUrlIsBlank ? (
+                  `${BLANK_BROWSER_PAGE_TITLE} · about:blank`
                 ) : (
                   <>
-                    <span className="font-medium text-foreground/80">{currentPageTitle || "当前页面"}</span> ·{" "}
-                    {currentUrl}
+                    <span className="font-medium text-foreground/80">{pageHeaderTitle}</span> · {currentUrl}
                   </>
                 )}
               </SheetDescription>
@@ -1010,7 +1048,8 @@ export function BrowserViewSheet({ open, onOpenChange, sessionId, browserSession
                 : pageInfo.activeTargetId
                   ? tab.targetId === pageInfo.activeTargetId
                   : tab.active;
-              const label = tab.title || tab.url || "空白页";
+              const label = normalizeBrowserTabTitle(tab);
+              const tabUrl = isBlankBrowserUrl(tab.url) ? "" : tab.url.trim();
               return (
                 <div
                   key={tab.targetId}
@@ -1028,7 +1067,7 @@ export function BrowserViewSheet({ open, onOpenChange, sessionId, browserSession
                     type="button"
                     disabled={navBusy !== null}
                     aria-current={isActive ? "page" : undefined}
-                    title={tab.url ? `${tab.title}\n${tab.url}` : label}
+                    title={tabUrl ? `${label}\n${tabUrl}` : label}
                     onClick={() => void runViewAction("activate_tab", { tab_id: tab.targetId })}
                     className="max-w-[180px] truncate text-left outline-none"
                   >

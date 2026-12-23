@@ -1,5 +1,6 @@
 "use client";
 
+import { Loader2, Trash2 } from "lucide-react";
 import { useSearchParams } from "next/navigation";
 import * as React from "react";
 import { toast } from "sonner";
@@ -10,6 +11,15 @@ import {
   type TrafficStatusFilter,
   TrafficToolbar,
 } from "@/components/traffic/traffic-toolbar";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { ApiError } from "@/lib/api";
 import { type BrowserStatus, getBrowserStatus } from "@/lib/browser";
 import {
@@ -19,6 +29,7 @@ import {
   isStaticTrafficEntry,
   isWebSocketTraffic as isWebSocketEntry,
   openTrafficStream,
+  TRAFFIC_RECENT_LIMIT,
   type TrafficDetail,
   type TrafficStreamEvent,
   type TrafficSummary,
@@ -27,7 +38,7 @@ import {
 } from "@/lib/traffic";
 import { cn, errorMessage, isAbortError } from "@/lib/utils";
 
-const INITIAL_LIMIT = 500;
+const INITIAL_LIMIT = TRAFFIC_RECENT_LIMIT;
 const DETAIL_REFRESH_DEBOUNCE_MS = 200;
 const DETAIL_CACHE_MAX = 50;
 
@@ -106,6 +117,7 @@ export function TrafficPage() {
   const [sortKey, setSortKey] = React.useState<TrafficSortKey>("id");
   const [sortDir, setSortDir] = React.useState<TrafficSortDir>("desc");
   const [clearing, setClearing] = React.useState(false);
+  const [clearDialogOpen, setClearDialogOpen] = React.useState(false);
   const [detailTab, setDetailTab] = React.useState<TrafficDetailTab>("request");
 
   const pausedRef = React.useRef(false);
@@ -344,6 +356,7 @@ export function TrafficPage() {
       detailCacheRef.current.clear();
       detailSeqRef.current += 1;
       detailAbortRef.current?.abort();
+      setClearDialogOpen(false);
       toast.success("已清空流量记录");
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) {
@@ -475,6 +488,16 @@ export function TrafficPage() {
     return list;
   }, [entries, query, methodFilter, statusFilter, sessionFilter, ownerFilter, hideStatic, sortKey, sortDir]);
 
+  const tableResetKey = `${query}\u0000${methodFilter}\u0000${statusFilter}\u0000${sessionFilter}\u0000${ownerFilter}\u0000${hideStatic}`;
+
+  const clearSessionCount = React.useMemo(() => {
+    const set = new Set<string>();
+    for (const entry of entries) {
+      if (entry.session_id?.trim()) set.add(entry.session_id.trim());
+    }
+    return set.size;
+  }, [entries]);
+
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col" data-testid="traffic-page">
       <TrafficToolbar
@@ -499,7 +522,7 @@ export function TrafficPage() {
         onQueryChange={setQuery}
         onHideStaticChange={setHideStatic}
         onTogglePause={handleTogglePause}
-        onClear={() => void handleClear()}
+        onClear={() => setClearDialogOpen(true)}
       />
 
       {loadError && entries.length === 0 ? (
@@ -527,6 +550,7 @@ export function TrafficPage() {
             selectedId={selectedId}
             sortKey={sortKey}
             sortDir={sortDir}
+            resetKey={tableResetKey}
             onToggleSort={handleToggleSort}
             onSelect={handleSelect}
             onResetFilters={resetFilters}
@@ -554,6 +578,59 @@ export function TrafficPage() {
           />
         </div>
       </div>
+
+      <Dialog
+        open={clearDialogOpen}
+        onOpenChange={(open) => {
+          if (!clearing) setClearDialogOpen(open);
+        }}
+      >
+        <DialogContent data-testid="traffic-clear-dialog" showCloseButton={false} className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base">
+              <Trash2 className="size-4 text-destructive" aria-hidden="true" />
+              清空全部流量？
+            </DialogTitle>
+            <DialogDescription className="space-y-2 text-xs leading-relaxed">
+              <span className="block">
+                此操作会
+                <strong className="font-semibold text-destructive">永久清空所有会话</strong>
+                的流量记录与 Repeater 重放记录（包括未在当前列表加载的历史记录），且
+                <strong className="font-semibold">不可撤销</strong>。
+              </span>
+              <span className="block" data-testid="traffic-clear-summary">
+                当前已加载 {entries.length} 条流量
+                {clearSessionCount > 0 ? `（${clearSessionCount} 个会话）` : ""}。
+              </span>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setClearDialogOpen(false)}
+              disabled={clearing}
+              data-testid="traffic-clear-cancel"
+              className="h-8 text-xs"
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              onClick={() => void handleClear()}
+              disabled={clearing}
+              data-testid="traffic-clear-confirm"
+              className="h-8 gap-1.5 text-xs"
+            >
+              {clearing ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
+              {clearing ? "清空中…" : "确认清空"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

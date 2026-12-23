@@ -13,10 +13,10 @@ import { Card } from "@/components/ui/card";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { useTicker } from "@/hooks/use-ticker";
 import {
   fetchTasks,
   isTaskActive,
+  reconcileTaskList,
   shortSessionId,
   stopTaskById,
   TaskApiError,
@@ -66,7 +66,7 @@ export function TasksPage() {
     try {
       const list = await fetchTasks();
       if (!mountedRef.current) return;
-      setTasks(list);
+      setTasks((prev) => reconcileTaskList(prev, list));
       setLoadError(null);
       unsupportedRef.current = false;
       setLastUpdatedAt(Date.now());
@@ -159,6 +159,18 @@ export function TasksPage() {
     setLogOpen(true);
   }, []);
 
+  // Stable wrapper so memoized rows skip re-rendering when the page state updates.
+  const handleStopTaskClick = React.useCallback(
+    (task: TaskItem) => {
+      void handleStopTask(task);
+    },
+    [handleStopTask],
+  );
+
+  const handleLogRefreshRequest = React.useCallback(() => {
+    void loadTasks({ manual: true });
+  }, [loadTasks]);
+
   const hasActiveFilters =
     kindFilter !== "all" || statusFilter !== "all" || sessionFilter !== "all" || query.trim() !== "";
 
@@ -178,19 +190,21 @@ export function TasksPage() {
   const agentCount = tasks.reduce((sum, t) => sum + (t.kind === "agent" ? 1 : 0), 0);
   const bashCount = tasks.length - agentCount;
 
-  const keyword = query.trim().toLowerCase();
-  const filteredTasks = tasks.filter((task) => {
-    if (kindFilter !== "all" && task.kind !== kindFilter) return false;
-    if (statusFilter !== "all" && task.status !== statusFilter) return false;
-    if (sessionFilter !== "all" && task.session_id !== sessionFilter) return false;
-    if (keyword) {
-      const haystack = `${task.description}\n${task.command ?? ""}\n${task.id}\n${task.session_id ?? ""}`.toLowerCase();
-      if (!haystack.includes(keyword)) return false;
-    }
-    return true;
-  });
+  const filteredTasks = React.useMemo(() => {
+    const keyword = query.trim().toLowerCase();
+    return tasks.filter((task) => {
+      if (kindFilter !== "all" && task.kind !== kindFilter) return false;
+      if (statusFilter !== "all" && task.status !== statusFilter) return false;
+      if (sessionFilter !== "all" && task.session_id !== sessionFilter) return false;
+      if (keyword) {
+        const haystack =
+          `${task.description}\n${task.command ?? ""}\n${task.id}\n${task.session_id ?? ""}`.toLowerCase();
+        if (!haystack.includes(keyword)) return false;
+      }
+      return true;
+    });
+  }, [tasks, kindFilter, statusFilter, sessionFilter, query]);
 
-  const now = useTicker(tasks.some((t) => isTaskActive(t.status)));
   const activeLogTask = selectedTaskId
     ? (tasks.find((t) => t.id === selectedTaskId) ?? selectedSnapshot)
     : selectedSnapshot;
@@ -429,12 +443,11 @@ export function TasksPage() {
             <TaskListTable
               tasks={filteredTasks}
               totalCount={tasks.length}
-              now={now}
               stoppingIds={stoppingIds}
               hasActiveFilters={hasActiveFilters}
               onClearFilters={clearFilters}
               onOpenLog={openLog}
-              onStopTask={(task) => void handleStopTask(task)}
+              onStopTask={handleStopTaskClick}
             />
           </Card>
         </>
@@ -444,7 +457,7 @@ export function TasksPage() {
         task={activeLogTask}
         open={logOpen}
         onOpenChange={setLogOpen}
-        onRefreshRequest={() => void loadTasks({ manual: true })}
+        onRefreshRequest={handleLogRefreshRequest}
       />
     </PageContainer>
   );

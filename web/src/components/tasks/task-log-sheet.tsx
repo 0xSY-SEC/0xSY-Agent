@@ -36,7 +36,7 @@ export interface TaskLogSheetProps {
   onRefreshRequest?: () => void;
 }
 
-export function TaskLogSheet({ task, open, onOpenChange, onRefreshRequest }: TaskLogSheetProps) {
+function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskLogSheetProps) {
   const taskId = task?.id ?? null;
   const taskKind = task?.kind ?? "bash";
 
@@ -486,3 +486,5 @@ export function TaskLogSheet({ task, open, onOpenChange, onRefreshRequest }: Tas
     </Sheet>
   );
 }
+
+export const TaskLogSheet = React.memo(TaskLogSheetInner);

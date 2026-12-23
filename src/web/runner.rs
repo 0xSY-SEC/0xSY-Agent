@@ -1,0 +1,666 @@
+//! Per-session supervisor: drives runs sequentially, handles queued / interrupt messages,
+//! and auto-continues when background tasks complete (design doc §12.4 P1-2..P1-4).
+//!
+//! `POST /api/sessions/{id}/messages` only validates and submits work; the supervisor owns
+//! the session's [`AgentContext`] while the session is active and decides after every run:
+//!
+//! 1. pending interrupt FIFO non-empty → run with `trigger: "interrupt"`;
+//! 2. main inbox non-empty → continuation run (`trigger: "continuation"`);
+//! 3. pending `<task-notification>`s → auto-continue run (`trigger: "auto_continue"`);
+//! 4. otherwise store the context back and mark the slot idle.
+//!
+//! All run events are published to the slot's [`super::SessionEvents`] with the run's
+//! `run_id` and a monotonic `seq` (added by [`SessionEvents::publish`]).
+
+use super::api::{event_to_json, tasks_to_json};
+use super::{InterruptMessage, SessionSlot, WebState};
+use crate::core::{
+    AgentContext, AgentEvent, AgentLoopError, CANCELLED_ERROR_MESSAGE, run_agent_loop,
+};
+use crate::mcp::apply_instructions;
+use crate::prompts::SystemPrompt;
+use crate::providers::LlmTurnRequest;
+use crate::session::{self, SessionError};
+use crate::session_meta;
+use crate::skills::expand_slash_command;
+use anthropic::types::messages::MessageParam;
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+/// Build a fresh agent context for `session_id`, restoring any persisted transcript.
+pub(crate) fn build_context(
+    state: &Arc<WebState>,
+    session_id: &str,
+    slot: &Arc<SessionSlot>,
+) -> Result<AgentContext, String> {
+    let mut ctx = AgentContext::from_config(
+        &state.config,
+        Arc::clone(&state.llm),
+        Arc::clone(&state.tools),
+    );
+    if !state.config.coordinator_mode {
+        apply_instructions(&state.mcp, &mut ctx.system_prompt);
+    }
+    // Tests / custom deployments can inject a provider factory (model switch overrides).
+    if state.llm_factory.is_some() {
+        ctx.llm_factory = state.llm_factory.clone();
+    }
+    ctx = ctx.with_session_id(session_id);
+    ctx.session_dir = state.session_dir.clone();
+    match session::load_session(&state.session_dir, session_id) {
+        Ok(messages) => ctx.messages = messages,
+        Err(SessionError::NotFound { .. }) => {}
+        Err(err) => return Err(err.to_string()),
+    }
+    configure_ctx(state, session_id, slot, &mut ctx);
+    Ok(ctx)
+}
+
+/// Wire the slot-owned channels, task registry and flags into `ctx` before every run.
+pub(crate) fn configure_ctx(
+    state: &WebState,
+    session_id: &str,
+    slot: &SessionSlot,
+    ctx: &mut AgentContext,
+) {
+    ctx.session_id = session_id.to_string();
+    ctx.tool_ctx.session_id = Some(session_id.to_string());
+    ctx.session_dir = state.session_dir.clone();
+    ctx.cancel_flag = Some(Arc::clone(&slot.cancel));
+    ctx.tasks = Arc::clone(&slot.tasks);
+    ctx.tool_ctx.tasks = Some(Arc::clone(&slot.tasks));
+    ctx.inbox = Some(Arc::clone(&slot.inbox));
+    ctx.agent_background_default = state.config.agent_background_default;
+    ctx.wait_background_on_end = state.config.wait_background_on_end;
+}
+
+/// Apply a model override to `ctx`, rebuilding the provider through `ctx.llm_factory` when
+/// the model actually changes. Returns an error when the factory cannot build a provider.
+pub(crate) fn apply_model_override(ctx: &mut AgentContext, model: &str) -> Result<(), String> {
+    if model == ctx.model {
+        return Ok(());
+    }
+    match ctx.llm_factory.clone() {
+        Some(factory) => match factory(model) {
+            Ok(llm) => {
+                ctx.llm = llm;
+                ctx.model = model.to_string();
+                Ok(())
+            }
+            Err(err) => Err(format!("cannot build provider for model `{model}`: {err}")),
+        },
+        None => {
+            // Manually built contexts may have no factory: keep the existing provider but
+            // still record the requested model on the context.
+            tracing::debug!(
+                %model,
+                "no LLM factory available; keeping the existing provider for the model override"
+            );
+            ctx.model = model.to_string();
+            Ok(())
+        }
+    }
+}
+
+/// Apply a reasoning-effort override to `ctx` (persists for subsequent turns).
+pub(crate) fn apply_effort_override(ctx: &mut AgentContext, effort: Option<String>) {
+    if let Some(level) = effort {
+        ctx.reasoning_effort = Some(level);
+    }
+}
+
+fn apply_overrides_logged(ctx: &mut AgentContext, model: Option<String>, effort: Option<String>) {
+    apply_effort_override(ctx, effort);
+    if let Some(model) = model
+        && let Err(err) = apply_model_override(ctx, &model)
+    {
+        tracing::warn!(%err, %model, "failed to apply queued model override; keeping the current provider");
+    }
+}
+
+async fn take_pending_overrides(slot: &SessionSlot) -> (Option<String>, Option<String>) {
+    let mut coord = slot.coord.lock().await;
+    (coord.pending_model.take(), coord.pending_effort.take())
+}
+
+/// Publish the full task list as a `tasks` session event.
+pub(crate) fn publish_tasks_snapshot(slot: &SessionSlot) {
+    let tasks = tasks_to_json(&slot.tasks);
+    slot.events.publish(json!({ "type": "tasks", "tasks": tasks }));
+}
+
+/// Publish one loop event to the session event stream, tagged with `run_id` (and `seq` added
+/// by [`super::SessionEvents::publish`]). Inbox drain events become `user_message` events
+/// with `source: "queued"` and the correlated `client_id`.
+fn publish_agent_event(slot: &SessionSlot, run_id: &str, event: &AgentEvent) {
+    match event {
+        AgentEvent::InboxMessage { text } => {
+            let mut value = json!({
+                "type": "user_message",
+                "text": text,
+                "source": "queued",
+                "run_id": run_id,
+            });
+            if let Some(client_id) = slot.take_queued_client_id(text) {
+                value["client_id"] = json!(client_id);
+            }
+            slot.events.publish(value);
+        }
+        _ => {
+            let mut value = event_to_json(event);
+            if let Some(object) = value.as_object_mut() {
+                object.insert("run_id".to_string(), json!(run_id));
+            }
+            slot.events.publish(value);
+        }
+    }
+}
+
+/// Metadata for one run's `run_start`.
+pub(crate) struct RunSpec {
+    trigger: &'static str,
+    client_id: Option<String>,
+}
+
+/// Build a `RunSpec` with an explicit `trigger` (`"user"`, `"continuation"`, ...) and
+/// optional `client_id` echoed on `run_start`.
+pub(crate) fn run_spec(trigger: &'static str, client_id: Option<String>) -> RunSpec {
+    RunSpec { trigger, client_id }
+}
+
+/// Spawn the per-slot supervisor task. `first` is `Some` for a `trigger: "user"` run whose
+/// fresh user message was already pushed by the POST handler; `None` makes the supervisor
+/// choose its first action from the interrupt FIFO / inbox / task notifications.
+pub(crate) fn spawn_supervisor(
+    state: Arc<WebState>,
+    session_id: String,
+    slot: Arc<SessionSlot>,
+    ctx: AgentContext,
+    first: Option<RunSpec>,
+) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        tracing::error!(session_id = %session_id, "cannot start session supervisor: no Tokio runtime");
+        slot.running.store(false, Ordering::SeqCst);
+        slot.active.store(false, Ordering::SeqCst);
+        return;
+    };
+    handle.spawn(async move {
+        run_supervisor(state, session_id, slot, ctx, first).await;
+    });
+}
+
+/// The POST handler's initial run spec (`trigger: "user"`, client id echoed in `run_start`).
+pub(crate) fn user_run_spec(client_id: Option<String>) -> RunSpec {
+    run_spec("user", client_id)
+}
+
+/// A rich (attachment-bearing) user message waiting for the next run on a session slot.
+#[derive(Debug)]
+pub(crate) struct PendingRich {
+    pub message: MessageParam,
+    pub client_id: Option<String>,
+    /// `trigger` for the follow-up run: `"user"` (queue mode) or `"interrupt"` (interrupt mode).
+    pub trigger: &'static str,
+}
+
+/// Per-slot rich-message FIFO. Kept here (rather than on `SessionSlot`) so `SessionSlot`'s
+/// definition in `web::mod` stays untouched; entries are popped by the slot's supervisor
+/// and removed from the map once the queue drains.
+static PENDING_RICH: OnceLock<Mutex<HashMap<usize, VecDeque<PendingRich>>>> = OnceLock::new();
+
+fn pending_rich_map() -> &'static Mutex<HashMap<usize, VecDeque<PendingRich>>> {
+    PENDING_RICH.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn slot_key(slot: &SessionSlot) -> usize {
+    slot as *const SessionSlot as usize
+}
+
+/// Queue a rich user message to start as the next run once the current run finishes.
+/// `mode` is `"queue"` (`trigger: "user"`) or `"interrupt"` (`trigger: "interrupt"`).
+pub(crate) fn push_pending_rich(
+    slot: &SessionSlot,
+    message: MessageParam,
+    client_id: Option<String>,
+    mode: &str,
+) {
+    let trigger = if mode == "interrupt" { "interrupt" } else { "user" };
+    let mut map = pending_rich_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.entry(slot_key(slot))
+        .or_default()
+        .push_back(PendingRich {
+            message,
+            client_id,
+            trigger,
+        });
+}
+
+fn pop_pending_rich(slot: &SessionSlot) -> Option<PendingRich> {
+    let mut map = pending_rich_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = slot_key(slot);
+    let (item, now_empty) = match map.get_mut(&key) {
+        Some(queue) => {
+            let item = queue.pop_front();
+            (item, queue.is_empty())
+        }
+        None => (None, false),
+    };
+    if now_empty {
+        map.remove(&key);
+    }
+    item
+}
+
+fn has_pending_rich(slot: &SessionSlot) -> bool {
+    let map = pending_rich_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.get(&slot_key(slot)).is_some_and(|q| !q.is_empty())
+}
+
+/// Wake the supervisor from the task watcher when work is waiting and the slot is idle.
+/// Serialized with `POST /messages` and the supervisor's idle transition through `coord`.
+pub(crate) fn wake_if_idle(slot: &Arc<SessionSlot>, session_id: &str) {
+    let Some(state) = slot.state.get().and_then(Weak::upgrade) else { return };
+    let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+    let slot = Arc::clone(slot);
+    let session_id = session_id.to_string();
+    handle.spawn(async move {
+        let coord = slot.coord.lock().await;
+        if slot.active.load(Ordering::SeqCst) {
+            return;
+        }
+        let has_work = !coord.interrupts.is_empty()
+            || !slot.inbox.lock().await.is_empty()
+            || has_pending_rich(&slot)
+            || slot.tasks.has_pending_notifications();
+        if !has_work {
+            return;
+        }
+        slot.active.store(true, Ordering::SeqCst);
+        let existing = { slot.ctx.lock().await.take() };
+        let ctx = match existing {
+            Some(ctx) => ctx,
+            None => match build_context(&state, &session_id, &slot) {
+                Ok(ctx) => ctx,
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        %err,
+                        "failed to build context for background continuation"
+                    );
+                    slot.active.store(false, Ordering::SeqCst);
+                    return;
+                }
+            },
+        };
+        drop(coord);
+        spawn_supervisor(state, session_id, slot, ctx, None);
+    });
+}
+
+enum NextAction {
+    Rich(PendingRich),
+    Interrupt(InterruptMessage),
+    Continuation,
+    AutoContinue,
+}
+
+async fn run_supervisor(
+    state: Arc<WebState>,
+    session_id: String,
+    slot: Arc<SessionSlot>,
+    mut ctx: AgentContext,
+    mut first: Option<RunSpec>,
+) {
+    loop {
+        let is_initial = first.is_some();
+        let spec: RunSpec = match first.take() {
+            Some(spec) => {
+                // `trigger:"user"`: the POST handler already pushed the fresh user message
+                // and armed `running` / cleared `cancel`; don't overwrite an abort that
+                // arrived after the POST returned.
+                spec
+            }
+            None => {
+                let action = {
+                    let mut coord = slot.coord.lock().await;
+                    if ctx.max_turns == 0 {
+                        // Never spin on a run that cannot make progress.
+                        *slot.ctx.lock().await = Some(ctx);
+                        slot.active.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                    if let Some(rich) = pop_pending_rich(&slot) {
+                        NextAction::Rich(rich)
+                    } else if let Some(message) = coord.interrupts.pop_front() {
+                        NextAction::Interrupt(message)
+                    } else if !slot.inbox.lock().await.is_empty() {
+                        NextAction::Continuation
+                    } else if slot.tasks.has_pending_notifications() {
+                        NextAction::AutoContinue
+                    } else {
+                        // Idle: store the context back while still holding `coord` so a
+                        // concurrent POST either sees the active slot or starts cleanly.
+                        *slot.ctx.lock().await = Some(ctx);
+                        slot.active.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                };
+                configure_ctx(&state, &session_id, &slot, &mut ctx);
+                let (pending_model, pending_effort) = take_pending_overrides(&slot).await;
+                apply_overrides_logged(&mut ctx, pending_model, pending_effort);
+                match action {
+                    NextAction::Rich(rich) => {
+                        ctx.trim_trailing_user_messages();
+                        ctx.messages.push(rich.message);
+                        slot.cancel.store(false, Ordering::SeqCst);
+                        slot.running.store(true, Ordering::SeqCst);
+                        RunSpec { trigger: rich.trigger, client_id: rich.client_id }
+                    }
+                    NextAction::Interrupt(message) => {
+                        apply_overrides_logged(
+                            &mut ctx,
+                            message.model.clone(),
+                            message.reasoning_effort.clone(),
+                        );
+                        let expanded = expand_slash_command(&ctx.skills, &ctx.cwd, &message.content)
+                            .await
+                            .unwrap_or(message.content);
+                        ctx.trim_trailing_user_messages();
+                        ctx.push_user_message(expanded);
+                        // Clean cancel flag + running flag, then no further clears so an abort
+                        // arriving after `run_start` is honored.
+                        slot.cancel.store(false, Ordering::SeqCst);
+                        slot.running.store(true, Ordering::SeqCst);
+                        RunSpec { trigger: "interrupt", client_id: message.client_id }
+                    }
+                    NextAction::Continuation => {
+                        // The loop drains the main inbox (and any task notifications) at the
+                        // start of its first round.
+                        ctx.trim_trailing_user_messages();
+                        slot.cancel.store(false, Ordering::SeqCst);
+                        slot.running.store(true, Ordering::SeqCst);
+                        RunSpec { trigger: "continuation", client_id: None }
+                    }
+                    NextAction::AutoContinue => {
+                        // The loop injects pending `<task-notification>` user messages at the
+                        // start of its first round.
+                        ctx.trim_trailing_user_messages();
+                        slot.cancel.store(false, Ordering::SeqCst);
+                        slot.running.store(true, Ordering::SeqCst);
+                        RunSpec { trigger: "auto_continue", client_id: None }
+                    }
+                }
+            }
+        };
+
+        let run_id = slot.next_run_id();
+        if is_initial {
+            slot.running.store(true, Ordering::SeqCst);
+        }
+        let mut run_start = json!({
+            "type": "run_start",
+            "run_id": run_id,
+            "trigger": spec.trigger,
+        });
+        if let Some(client_id) = &spec.client_id {
+            run_start["client_id"] = json!(client_id);
+        }
+        slot.events.publish(run_start);
+
+        configure_ctx(&state, &session_id, &slot, &mut ctx);
+        if let Some(pending) = slot
+            .pending_output_format
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            match pending {
+                crate::web::PendingOutputFormat::Set(schema) => {
+                    if let Err(err) = ctx.try_set_output_format(schema) {
+                        tracing::warn!(%err, "invalid pending output schema ignored");
+                    }
+                }
+                crate::web::PendingOutputFormat::Clear => ctx.clear_output_format(),
+            }
+        }
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+        let mut loop_handle = tokio::spawn(async move {
+            let result = run_agent_loop(&mut ctx, ev_tx).await;
+            (ctx, result)
+        });
+        // Process events concurrently with the loop, but stop when the loop itself returns:
+        // background subagents keep a clone of the event sender after the run ends, and
+        // their late events must not block the run's `done` event or the supervisor.
+        let mut join_result = None;
+        loop {
+            tokio::select! {
+                // `biased` must check loop completion FIRST: background subagents share `ev_tx`
+                // and can keep `ev_rx` continuously non-empty after the main loop returned.
+                // If `ev_rx` were polled first under `biased`, a busy stream of subagent deltas
+                // would starve `loop_handle` and block `done` (and follow-up user messages).
+                biased;
+                result = &mut loop_handle => {
+                    // Drain every event the loop already queued before it returned.
+                    while let Ok(event) = ev_rx.try_recv() {
+                        publish_agent_event(&slot, &run_id, &event);
+                    }
+                    join_result = Some(result);
+                    break;
+                }
+                maybe_event = ev_rx.recv() => {
+                    match maybe_event {
+                        Some(event) => publish_agent_event(&slot, &run_id, &event),
+                        None => break,
+                    }
+                }
+            }
+        }
+        let join_result = match join_result {
+            Some(result) => result,
+            None => loop_handle.await,
+        };
+        let (ctx_back, result) = match join_result {
+            Ok((ctx, result)) => (ctx, result),
+            Err(join_err) => {
+                tracing::warn!(session_id = %session_id, error = %join_err, "agent loop task failed");
+                match build_context(&state, &session_id, &slot) {
+                    Ok(rebuilt) => (
+                        rebuilt,
+                        Err(AgentLoopError::new(
+                            0,
+                            format!("agent loop task failed: {join_err}"),
+                        )),
+                    ),
+                    Err(err) => {
+                        tracing::warn!(session_id = %session_id, %err, "failed to rebuild context after loop failure");
+                        slot.running.store(false, Ordering::SeqCst);
+                        slot.events.publish(json!({
+                            "type": "done",
+                            "session_id": session_id,
+                            "run_id": run_id,
+                            "ok": false,
+                            "cancelled": false,
+                            "context_tokens": Value::Null,
+                            "compact_threshold": state.config.auto_compact_threshold_tokens,
+                        }));
+                        slot.active.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            }
+        };
+        ctx = ctx_back;
+        let ok = result.is_ok();
+        let cancelled = matches!(&result, Err(err) if err.message == CANCELLED_ERROR_MESSAGE);
+        slot.running.store(false, Ordering::SeqCst);
+        slot.events.publish(json!({
+            "type": "done",
+            "session_id": session_id,
+            "run_id": run_id,
+            "ok": ok,
+            "cancelled": cancelled,
+            "context_tokens": ctx.last_context_tokens,
+            "compact_threshold": ctx.compact.auto_compact_threshold_tokens,
+        }));
+        if ok && !cancelled {
+            maybe_schedule_auto_title(&state, &session_id, &slot, &ctx);
+        }
+        // Background subagents may still hold a clone of the run's event sender: keep
+        // forwarding their remaining events (tagged with the launching run id) until they
+        // finish, without blocking the run's `done` event above.
+        let late_slot = Arc::clone(&slot);
+        let late_run_id = run_id.clone();
+        tokio::spawn(async move {
+            while let Some(event) = ev_rx.recv().await {
+                publish_agent_event(&late_slot, &late_run_id, &event);
+            }
+        });
+    }
+}
+
+/// After a successful run, if the session has no custom title and has not yet had an
+/// automatic title attempt, mark `title_auto` immediately (persisting before spawning so
+/// concurrent completions cannot trigger twice) and spawn a background LLM title task.
+fn maybe_schedule_auto_title(
+    state: &Arc<WebState>,
+    session_id: &str,
+    slot: &Arc<SessionSlot>,
+    ctx: &AgentContext,
+) {
+    if ctx.messages.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let session_dir = state.session_dir.clone();
+    let mut meta = session_meta::load(&session_dir, session_id)
+        .unwrap_or_else(|| session_meta::load_or_derive(&session_dir, session_id, &ctx.messages));
+    if meta.custom_title || meta.title_auto {
+        return;
+    }
+    meta.title_auto = true;
+    if meta.cwd.is_empty() {
+        meta.cwd = ctx.cwd.to_string_lossy().into_owned();
+    }
+    if session_meta::save(&session_dir, &meta).is_err() {
+        return;
+    }
+
+    let excerpt = session_meta::conversation_excerpt(&ctx.messages, 1500);
+    if excerpt.trim().is_empty() {
+        return;
+    }
+    let llm = Arc::clone(&state.llm);
+    let weak_slot = Arc::downgrade(slot);
+    let session_id = session_id.to_string();
+    tokio::spawn(async move {
+        // Brief debounce: never compete with a rapid follow-up turn on the session (or
+        // with a user rename arriving right after the first reply).
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        if weak_slot.upgrade().is_some_and(|s| s.is_busy()) {
+            return;
+        }
+        match session_meta::load(&session_dir, &session_id) {
+            Some(m) if !m.custom_title => {}
+            _ => return,
+        }
+        let system = SystemPrompt::from_text(
+            "你是会话标题生成器。根据用户和助手的对话生成不超过 14 个字的简短标题，只输出标题文字本身。",
+        );
+        let prompt = format!(
+            "根据这段对话生成不超过 14 个字的简短标题，只输出标题文字本身，不要引号、不要句号、不要解释：\n\n{excerpt}"
+        );
+        let messages = vec![MessageParam::user(prompt)];
+        let mut collected = String::new();
+        let call = async {
+            let mut on_text = |delta: &str| {
+                collected.push_str(delta);
+            };
+            let mut on_thinking = |_delta: &str| {};
+            llm.stream_turn(
+                LlmTurnRequest {
+                    system: &system,
+                    messages: &messages,
+                    tools: Vec::new(),
+                    reasoning_effort: Some("none"),
+                    on_retry: None,
+                },
+                &mut on_text,
+                &mut on_thinking,
+            )
+            .await
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(15), call).await;
+        let Ok(Ok(response)) = outcome else {
+            // Timeout or LLM failure: keep the fallback-derived title silently.
+            return;
+        };
+        let raw = if collected.trim().is_empty() {
+            response.message.text()
+        } else {
+            collected
+        };
+        let cleaned = session_meta::clean_generated_title(&raw);
+        if cleaned.is_empty() {
+            return;
+        }
+        let Some(mut latest) = session_meta::load(&session_dir, &session_id) else {
+            return;
+        };
+        // Never clobber a manual rename that happened while the title request was running.
+        if latest.custom_title {
+            return;
+        }
+        latest.title = cleaned.clone();
+        if session_meta::save(&session_dir, &latest).is_err() {
+            return;
+        }
+        if let Some(slot) = weak_slot.upgrade() {
+            slot.events.publish(json!({
+                "type": "session_meta",
+                "session_id": session_id,
+                "title": cleaned,
+            }));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn llm_retry_events_bridge_to_session_events_with_run_id_and_truncated_reason() {
+        let slot = SessionSlot::new();
+        let event = AgentEvent::LlmRetry {
+            attempt: 2,
+            max_attempts: 4,
+            delay_ms: 750,
+            reason: "x".repeat(300),
+            model: "backup-model".to_string(),
+            phase: "fallback".to_string(),
+        };
+        publish_agent_event(&slot, "r-7", &event);
+
+        let log = slot.events.replay_since(0);
+        assert_eq!(log.len(), 1, "{log:?}");
+        let event = &log[0];
+        assert_eq!(event["type"], "llm_retry");
+        assert_eq!(event["attempt"], 2);
+        assert_eq!(event["max_attempts"], 4);
+        assert_eq!(event["delay_ms"], 750);
+        assert_eq!(event["reason"].as_str().unwrap().chars().count(), 200);
+        assert_eq!(event["model"], "backup-model");
+        assert_eq!(event["phase"], "fallback");
+        assert_eq!(event["run_id"], "r-7");
+        assert_eq!(event["seq"], 1);
+    }
+}

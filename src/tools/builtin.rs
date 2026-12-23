@@ -1,0 +1,181 @@
+//! Assembly of the built-in tool set.
+//!
+//! [`builtin_tools`] is the single source of truth for which tools ship with the agent and in
+//! which order they are registered. The order is model-facing and part of the prompt-cache
+//! prefix, so it must stay fixed: `bash`, `read`, `write`, `edit`, `glob`, `grep`, `agent`,
+//! `skill`, `task_output`, `task_stop`, `send_message`, `browser`, the traffic tools
+//! `traffic_query`, `traffic_get`, `traffic_replay`, then the memory tool `memory`, and finally
+//! `web_search` and `web_fetch` (appended at the end in that order), then `site_map` (19th).
+
+use crate::fetch::WebFetchTool;
+use crate::search::WebSearchTool;
+use crate::sitemap::SiteMapTool;
+use crate::tools::bash::BashTool;
+use crate::tools::browser::BrowserTool;
+use crate::tools::contract::Tool;
+use crate::tools::file_edit::EditTool;
+use crate::tools::file_read::ReadTool;
+use crate::tools::file_write::WriteTool;
+use crate::tools::glob::GlobTool;
+use crate::tools::grep::GrepTool;
+use crate::tools::memory::MemoryTool;
+use crate::tools::send_message::SendMessageTool;
+use crate::tools::skill::SkillTool;
+use crate::tools::spawn_agent::SpawnAgentTool;
+use crate::tools::task_output::TaskOutputTool;
+use crate::tools::task_stop::TaskStopTool;
+use crate::tools::traffic::{TrafficGetTool, TrafficQueryTool, TrafficReplayTool};
+use std::sync::Arc;
+
+/// All built-in tools in their fixed registration order.
+pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(BashTool::new()),
+        Arc::new(ReadTool::new()),
+        Arc::new(WriteTool::new()),
+        Arc::new(EditTool::new()),
+        Arc::new(GlobTool::new()),
+        Arc::new(GrepTool::new()),
+        Arc::new(SpawnAgentTool::new()),
+        Arc::new(SkillTool::new()),
+        Arc::new(TaskOutputTool::new()),
+        Arc::new(TaskStopTool::new()),
+        Arc::new(SendMessageTool::new()),
+        Arc::new(BrowserTool::new()),
+        Arc::new(TrafficQueryTool::new()),
+        Arc::new(TrafficGetTool::new()),
+        Arc::new(TrafficReplayTool::new()),
+        Arc::new(MemoryTool::new()),
+        Arc::new(WebSearchTool::new()),
+        Arc::new(WebFetchTool::new()),
+        Arc::new(SiteMapTool::new()),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::registry::ToolRegistry;
+    use serde_json::json;
+
+    #[test]
+    fn builtin_tools_have_fixed_order_and_unique_names() {
+        let tools = builtin_tools();
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        let all_names = vec![
+            "bash", "read", "write", "edit", "glob", "grep", "agent", "skill", "task_output",
+            "task_stop", "send_message", "browser", "traffic_query", "traffic_get",
+            "traffic_replay", "memory", "web_search", "web_fetch", "site_map",
+        ];
+        assert_eq!(names, all_names);
+        assert_eq!(tools.len(), 19);
+
+        let mut registry = ToolRegistry::new();
+        for tool in tools {
+            registry.register(tool);
+        }
+        assert_eq!(registry.names(), all_names);
+        assert!(!registry.is_empty());
+        assert_eq!(registry.len(), 19);
+
+        // Every tool converts to a valid SDK tool definition with an object schema.
+        let sdk_tools = registry.to_sdk_tools();
+        assert_eq!(sdk_tools.len(), 19);
+        for tool in sdk_tools {
+            let json = serde_json::to_value(&tool).unwrap();
+            assert_eq!(json["input_schema"]["type"], "object", "{json}");
+            assert!(!json["description"].as_str().unwrap_or("").is_empty(), "{json}");
+        }
+    }
+
+    #[test]
+    fn builtin_tool_flags_and_required_fields() {
+        let tools = builtin_tools();
+        let find = |name: &str| tools.iter().find(|t| t.name() == name).unwrap().clone();
+
+        let input = json!({});
+        let read = find("read");
+        assert!(read.is_read_only(&input) && read.is_concurrency_safe(&input));
+        let write = find("write");
+        assert!(!write.is_read_only(&input) && !write.is_concurrency_safe(&input));
+        let edit = find("edit");
+        assert!(!edit.is_read_only(&input) && !edit.is_concurrency_safe(&input));
+        let glob = find("glob");
+        assert!(glob.is_read_only(&input) && glob.is_concurrency_safe(&input));
+        let grep = find("grep");
+        assert!(grep.is_read_only(&input) && grep.is_concurrency_safe(&input));
+        let bash = find("bash");
+        assert!(!bash.is_read_only(&input) && !bash.is_concurrency_safe(&input));
+        let agent = find("agent");
+        assert!(agent.is_read_only(&input) && agent.is_concurrency_safe(&input));
+        let skill = find("skill");
+        assert!(!skill.is_read_only(&input) && !skill.is_concurrency_safe(&input));
+        let task_output = find("task_output");
+        assert!(task_output.is_read_only(&input) && task_output.is_concurrency_safe(&input));
+        let task_stop = find("task_stop");
+        assert!(!task_stop.is_read_only(&input) && task_stop.is_concurrency_safe(&input));
+        let send_message = find("send_message");
+        assert!(!send_message.is_read_only(&input) && send_message.is_concurrency_safe(&input));
+        let browser = find("browser");
+        assert!(!browser.is_read_only(&input) && !browser.is_concurrency_safe(&input));
+        assert!(!browser.should_defer());
+
+        let required = |name: &str| find(name).input_schema()["required"].clone();
+        assert_eq!(required("bash"), json!(["command"]));
+        assert_eq!(required("read"), json!(["file_path"]));
+        assert_eq!(required("write"), json!(["file_path", "content"]));
+        assert_eq!(required("edit"), json!(["file_path", "old_string", "new_string"]));
+        assert_eq!(required("glob"), json!(["pattern"]));
+        assert_eq!(required("grep"), json!(["pattern"]));
+        assert_eq!(required("agent"), json!(["description", "prompt"]));
+        assert_eq!(required("skill"), json!(["name"]));
+        assert_eq!(required("task_output"), json!(["task_id"]));
+        assert_eq!(required("task_stop"), json!(["task_id"]));
+        assert_eq!(required("send_message"), json!(["to", "message"]));
+        assert_eq!(required("browser"), json!(["action"]));
+        assert_eq!(required("traffic_query"), json!(null));
+        assert_eq!(required("traffic_get"), json!(["id"]));
+        assert_eq!(required("traffic_replay"), json!(null));
+        assert_eq!(required("memory"), json!(["action"]));
+        assert_eq!(required("web_search"), json!(["query"]));
+        assert_eq!(required("web_fetch"), json!(["url"]));
+        assert_eq!(required("site_map"), json!(["action"]));
+        let sm = find("site_map");
+        assert!(sm.is_read_only(&input));
+
+        let tq = find("traffic_query");
+        let tg = find("traffic_get");
+        let tr = find("traffic_replay");
+        assert!(tq.is_read_only(&input) && tq.is_concurrency_safe(&input));
+        assert!(tg.is_read_only(&input) && tg.is_concurrency_safe(&input));
+        assert!(!tr.is_read_only(&input) && !tr.is_concurrency_safe(&input));
+
+        let memory = find("memory");
+        assert!(!memory.is_read_only(&input) && !memory.is_concurrency_safe(&input));
+        let memory_read = json!({"action": "read"});
+        assert!(memory.is_read_only(&memory_read) && memory.is_concurrency_safe(&memory_read));
+    }
+
+    #[test]
+    fn web_tools_flags_and_schemas() {
+        let tools = builtin_tools();
+        let find = |name: &str| tools.iter().find(|t| t.name() == name).unwrap().clone();
+
+        let web_search = find("web_search");
+        assert!(web_search.is_read_only(&json!({"query": "rust"})));
+        assert!(web_search.is_concurrency_safe(&json!({"query": "rust"})));
+        assert!(!web_search.should_defer());
+        assert_eq!(web_search.permission_subject(&json!({"query": "rust"})), Some("rust".to_string()));
+        assert_eq!(web_search.input_schema()["required"], json!(["query"]));
+
+        let web_fetch = find("web_fetch");
+        assert!(web_fetch.is_read_only(&json!({"url": "https://example.com"})));
+        assert!(web_fetch.is_concurrency_safe(&json!({"url": "https://example.com"})));
+        assert!(!web_fetch.should_defer());
+        assert_eq!(
+            web_fetch.permission_subject(&json!({"url": "https://example.com"})),
+            Some("https://example.com".to_string())
+        );
+        assert_eq!(web_fetch.input_schema()["required"], json!(["url"]));
+    }
+}

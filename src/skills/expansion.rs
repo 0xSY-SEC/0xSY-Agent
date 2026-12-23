@@ -1,0 +1,987 @@
+//! Skill prompt expansion (design doc §7.2, §7.5).
+//!
+//! [`expand_skill`] substitutes arguments into a skill's markdown body:
+//!
+//! * `$ARGUMENTS` (and `${ARGUMENTS}`) — the whole argument string;
+//! * `$1`..`$9` (and `${1}`..`${9}`) — positional arguments split on whitespace, with
+//!   simple single/double quote handling (`"b c"` is one argument);
+//! * with no arguments, every placeholder expands to the empty string.
+//!
+//! [`expand_skill_with_shell`] additionally executes embedded shell commands written as
+//! `` !`<command>` `` outside fenced code blocks and substitutes their stdout:
+//!
+//! * the command runs in the skill's working directory via `bash -lc <command>` on Unix (or
+//!   `cmd /C <command>` on Windows) with sensitive environment variables stripped (same
+//!   filter as the `bash` tool), a 30s timeout and process-group kill on timeout;
+//! * stdout replaces the fragment with trailing newlines trimmed; a failing command (non-zero
+//!   exit, timeout, spawn failure) is replaced by a `[shell command failed: ...]` marker
+//!   (with a short stderr summary) and never aborts the rest of the expansion;
+//! * fenced code blocks (``` / ~~~) are left untouched, and a backtick escaped as `` \` ``
+//!   inside a command is treated as a literal backtick rather than the closing delimiter.
+//!
+//! [`expand_slash_command`] resolves a user-typed `/name args` invocation against a
+//! [`SkillRegistry`] and expands the matching user-invocable skill to
+//! `# Skill: <name>\n\n<expanded>` (the same shape as the inline `skill` tool).
+
+use crate::core::context::AgentContext;
+use crate::skills::definition::{SkillContext, SkillDefinition};
+use crate::skills::registry::SkillRegistry;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+
+/// Timeout for one embedded shell command (`` !`<command>` ``).
+pub const SHELL_EMBED_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Valid reasoning-effort levels accepted by `effort` frontmatter / overrides.
+pub const VALID_EFFORT_LEVELS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
+
+/// Normalize a raw reasoning-effort string (trims whitespace, case-insensitive) against the
+/// whitelist `none`, `low`, `medium`, `high`, `xhigh`, `max`. Invalid values return `None`
+/// without panicking.
+pub fn parse_effort(raw: &str) -> Option<String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    VALID_EFFORT_LEVELS
+        .iter()
+        .any(|level| *level == normalized.as_str())
+        .then_some(normalized)
+}
+
+/// Alias of [`parse_effort`] for callers using "normalize" terminology.
+pub fn normalize_effort(raw: &str) -> Option<String> {
+    parse_effort(raw)
+}
+
+/// Apply `skill.effort` to `ctx.reasoning_effort`.
+///
+/// Valid levels replace `ctx.reasoning_effort` and persist on `ctx` until the next override
+/// (matching per-session effort override semantics). Skills without an `effort` or with an
+/// invalid `effort` leave `ctx.reasoning_effort` unchanged and return `None`. Returns the
+/// applied normalized level on success.
+pub fn apply_skill_effort(ctx: &mut AgentContext, skill: &SkillDefinition) -> Option<String> {
+    let applied = ctx.apply_skill_effort(skill.effort.as_deref());
+    if applied.is_none()
+        && let Some(raw) = skill.effort.as_deref()
+        && parse_effort(raw).is_none()
+    {
+        tracing::warn!(skill = %skill.name, effort = %raw, "ignoring invalid skill effort value");
+    }
+    applied
+}
+
+/// Resolve the normalized `effort` for a user slash invocation (`/name args`) against
+/// `skills`, without expanding the body. Returns `None` when `input` is not a valid skill
+/// slash invocation or the matched skill has no valid `effort`.
+pub fn slash_command_effort(skills: &SkillRegistry, input: &str) -> Option<String> {
+    let (name, _args) = parse_slash_invocation(input)?;
+    let skill = skills.get(name)?;
+    skill.effort.as_deref().and_then(parse_effort)
+}
+
+/// Human-readable note appended to expanded skill text when the skill declared an invalid
+/// `effort` value (so neither the model nor the user is left wondering why it was ignored).
+pub(crate) fn invalid_effort_note(skill: &SkillDefinition) -> Option<String> {
+    let raw = skill.effort.as_deref()?;
+    if parse_effort(raw).is_some() {
+        return None;
+    }
+    Some(format!(
+        "\n\n[note: skill `{}` has invalid effort `{raw}` (ignored); expected one of {}]",
+        skill.name,
+        VALID_EFFORT_LEVELS.join(", ")
+    ))
+}
+
+/// Upper bound for the stderr summary appended to a failure marker.
+const MAX_STDERR_SUMMARY_CHARS: usize = 200;
+/// How long to wait for the stdout/stderr pipes to close after the shell exits.
+const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Expand `skill.body` with `args` (arguments only; embedded shell commands are left as-is).
+/// Use [`expand_skill_with_shell`] to also execute `` !`<command>` `` fragments.
+pub fn expand_skill(skill: &SkillDefinition, args: Option<&str>) -> String {
+    expand_arguments(&skill.body, args)
+}
+
+/// [`expand_skill`] plus embedded shell execution (`` !`<command>` ``) in `cwd`.
+pub async fn expand_skill_with_shell(
+    skill: &SkillDefinition,
+    args: Option<&str>,
+    cwd: &Path,
+) -> String {
+    expand_text_with_shell(&skill.body, args, cwd, SHELL_EMBED_TIMEOUT).await
+}
+
+/// Resolve `input` as a user slash invocation (`/<name> [args]`).
+///
+/// Returns the expanded prompt (`# Skill: <name>\n\n<expanded>`) when `input` starts with
+/// `/` and names a registered skill with `user_invocable == true`; user-invocable skills
+/// always take precedence. When no skill matches and `input` is a `/mcp__...` command,
+/// delegates to [`crate::mcp::slash::try_expand`] for MCP prompt expansion. Returns `None`
+/// otherwise so the caller sends the original text unchanged.
+pub async fn expand_slash_command(
+    skills: &SkillRegistry,
+    cwd: &Path,
+    input: &str,
+) -> Option<String> {
+    if let Some((name, args)) = parse_slash_invocation(input)
+        && let Some(skill) = skills.get(name)
+        && skill.user_invocable
+    {
+        let args = (!args.is_empty()).then_some(args);
+        let mut expanded = expand_skill_with_shell(skill, args, cwd).await;
+        if skill.context == SkillContext::Inline
+            && let Some(note) = invalid_effort_note(skill)
+        {
+            expanded.push_str(&note);
+        }
+        return Some(format!("# Skill: {}\n\n{}", skill.name, expanded));
+    }
+    if input.trim_start().starts_with("/mcp__") {
+        return crate::mcp::slash::try_expand(input).await;
+    }
+    None
+}
+
+/// Parse `/name [args]` into `(name, args)` (leading whitespace allowed; the name must be
+/// non-empty). Returns `None` when `input` is not a slash invocation.
+pub fn parse_slash_invocation(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim_start();
+    let rest = trimmed.strip_prefix('/')?;
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let name = parts.next().unwrap_or("");
+    if name.is_empty() {
+        return None;
+    }
+    let args = parts.next().unwrap_or("").trim();
+    Some((name, args))
+}
+
+fn expand_arguments(body: &str, args: Option<&str>) -> String {
+    let raw_args = args.unwrap_or("").trim();
+    let positional = split_arguments(raw_args);
+    let chars: Vec<char> = body.chars().collect();
+    let mut out = String::with_capacity(body.len() + raw_args.len());
+    let mut i = 0;
+
+    while i < chars.len() {
+        if chars[i] != '$' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+
+        // `${...}` form: `${ARGUMENTS}` or `${1}`..`${9}`.
+        if chars.get(i + 1) == Some(&'{') {
+            if let Some(end_rel) = chars[i + 2..].iter().position(|&ch| ch == '}') {
+                let inner: String = chars[i + 2..i + 2 + end_rel].iter().collect();
+                let inner = inner.trim();
+                let replacement = if inner == "ARGUMENTS" {
+                    Some(raw_args.to_string())
+                } else if let Ok(index) = inner.parse::<usize>() {
+                    Some(positional_arg(&positional, index))
+                } else {
+                    None
+                };
+                if let Some(replacement) = replacement {
+                    out.push_str(&replacement);
+                    i = i + 2 + end_rel + 1;
+                    continue;
+                }
+            }
+            out.push('$');
+            i += 1;
+            continue;
+        }
+
+        // `$ARGUMENTS` (word-boundary so `$ARGUMENTS_FOO` is left alone).
+        const KEYWORD: &str = "ARGUMENTS";
+        let keyword_start = i + 1;
+        if chars.len() >= keyword_start + KEYWORD.len() {
+            let matches_keyword = KEYWORD
+                .chars()
+                .enumerate()
+                .all(|(offset, expected)| chars[keyword_start + offset] == expected);
+            let at_boundary = chars
+                .get(keyword_start + KEYWORD.len())
+                .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || *ch == '_'));
+            if matches_keyword && at_boundary {
+                out.push_str(raw_args);
+                i = keyword_start + KEYWORD.len();
+                continue;
+            }
+        }
+
+        // `$1`..`$9`: a single digit (so `$10` is `$1` followed by `0`, like the shell).
+        if let Some(next) = chars.get(i + 1)
+            && let Some(digit) = next.to_digit(10)
+        {
+            if (1..=9).contains(&digit) {
+                out.push_str(&positional_arg(&positional, digit as usize));
+                i += 2;
+                continue;
+            }
+        }
+
+        out.push('$');
+        i += 1;
+    }
+
+    out
+}
+
+/// 1-based positional lookup; missing, zero or out-of-range arguments expand to "".
+fn positional_arg(positional: &[String], index: usize) -> String {
+    index
+        .checked_sub(1)
+        .and_then(|idx| positional.get(idx))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Split an argument string on whitespace, honoring simple single/double quotes.
+///
+/// Quotes are stripped from the resulting tokens; a backslash inside double quotes escapes
+/// the next character. An empty quoted token (`""`) produces an empty argument.
+fn split_arguments(input: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('"') => match ch {
+                '\\' => {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                    } else {
+                        current.push('\\');
+                    }
+                }
+                '"' => quote = None,
+                other => current.push(other),
+            },
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                other if other.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                other => {
+                    current.push(other);
+                    in_token = true;
+                }
+            },
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+// ---------------------------------------------------------------------------
+// Embedded shell commands (`` !`<command>` ``)
+// ---------------------------------------------------------------------------
+
+async fn expand_text_with_shell(
+    body: &str,
+    args: Option<&str>,
+    cwd: &Path,
+    timeout: Duration,
+) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    let fences = find_fenced_code_ranges(&chars);
+    let mut out = String::with_capacity(body.len());
+    let mut pending = String::new();
+    let mut i = 0usize;
+    let mut fence_idx = 0usize;
+    // Index right after the most recent shell embed, so adjacent embeds (`` !`a`!`b` ``)
+    // are recognized even though the preceding character is a backtick.
+    let mut last_embed_end: Option<usize> = None;
+
+    while i < chars.len() {
+        // Fenced code block: copy verbatim (argument placeholders still expand), never run
+        // embedded shell commands inside it.
+        if let Some(&(start, end)) = fences.get(fence_idx)
+            && i == start
+        {
+            pending.extend(chars[start..end].iter());
+            i = end;
+            fence_idx += 1;
+            continue;
+        }
+
+        if chars[i] == '!'
+            && chars.get(i + 1) == Some(&'`')
+            && (last_embed_end == Some(i)
+                || can_start_shell_embed(i.checked_sub(1).map(|prev| chars[prev])))
+            && let Some(close) = find_closing_backtick(&chars, i + 2)
+        {
+            let raw_command: String = chars[i + 2..close].iter().collect();
+            let command = unescape_backticks(&raw_command);
+            let command = command.trim();
+            out.push_str(&expand_arguments(&pending, args));
+            pending.clear();
+            if !command.is_empty() {
+                out.push_str(&run_shell_embedding(command, cwd, timeout).await);
+            }
+            i = close + 1;
+            last_embed_end = Some(i);
+            continue;
+        }
+
+        pending.push(chars[i]);
+        i += 1;
+    }
+
+    out.push_str(&expand_arguments(&pending, args));
+    out
+}
+
+/// Whether an inline shell embed may start after `prev` (start of text, whitespace, or
+/// punctuation such as `:` / `[` / `（`). Avoids false matches like `foo!`bar``, `$!`x``,
+/// `` `!` `` and escaped `\!`.
+fn can_start_shell_embed(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(ch) => {
+            ch.is_whitespace() || (!ch.is_alphanumeric() && !matches!(ch, '`' | '!' | '$' | '\\'))
+        }
+    }
+}
+
+/// Find the `!`-embed's closing backtick starting at `from`.
+///
+/// `\`` is an escaped literal backtick and never closes the command. A backtick that looks
+/// like the start of a nested shell command substitution (preceded by whitespace or one of
+/// `"` `'` `(` `=` `:`, followed by a non-whitespace non-backtick character — as in
+/// `` !`echo `date`` ``) is matched with its own closing backtick instead of terminating the
+/// embed early.
+fn find_closing_backtick(chars: &[char], from: usize) -> Option<usize> {
+    let mut i = from;
+    let mut nested_depth = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\\' && chars.get(i + 1) == Some(&'`') {
+            i += 2;
+            continue;
+        }
+        if chars[i] == '`' {
+            if nested_depth > 0 {
+                nested_depth -= 1;
+            } else if is_nested_backtick_open(chars, i) {
+                nested_depth += 1;
+            } else {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Heuristic for a backtick that opens a nested command substitution inside an embed.
+fn is_nested_backtick_open(chars: &[char], index: usize) -> bool {
+    let Some(&next) = chars.get(index + 1) else {
+        return false;
+    };
+    if next.is_whitespace() || next == '`' {
+        return false;
+    }
+    match index.checked_sub(1).map(|prev| chars[prev]) {
+        None => true,
+        Some(prev) => {
+            prev.is_whitespace() || matches!(prev, '"' | '\'' | '(' | '=' | ':')
+        }
+    }
+}
+
+fn unescape_backticks(raw: &str) -> String {
+    raw.replace("\\`", "`")
+}
+
+/// Character ranges `(start, end)` (end exclusive, fence lines included) of markdown fenced
+/// code blocks: a line indented at most 3 spaces starting with >= 3 backticks or tildes,
+/// closed by a line with at least as many of the same fence character and only whitespace
+/// after it (an unclosed fence runs to the end of the text).
+fn find_fenced_code_ranges(chars: &[char]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut line_start = 0usize;
+    while line_start < chars.len() {
+        let opening_end = line_end_at(chars, line_start);
+        if let Some((fence_char, fence_len)) = fence_opening(chars, line_start, opening_end) {
+            // Search subsequent lines for the closing fence.
+            let mut scan = next_line_start(chars, line_start).unwrap_or(chars.len());
+            let mut closed = false;
+            while scan < chars.len() {
+                let line_end = line_end_at(chars, scan);
+                if is_fence_closing(chars, scan, line_end, fence_char, fence_len) {
+                    let end = if line_end < chars.len() { line_end + 1 } else { line_end };
+                    ranges.push((line_start, end));
+                    line_start = end;
+                    closed = true;
+                    break;
+                }
+                scan = next_line_start(chars, scan).unwrap_or(chars.len());
+            }
+            if !closed {
+                ranges.push((line_start, chars.len()));
+                break;
+            }
+        } else {
+            match next_line_start(chars, line_start) {
+                Some(next) => line_start = next,
+                None => break,
+            }
+        }
+    }
+    ranges
+}
+
+/// If the line starting at `start` opens a fenced code block, return `(fence_char, run_len)`.
+fn fence_opening(chars: &[char], start: usize, line_end: usize) -> Option<(char, usize)> {
+    let mut k = start;
+    let mut indent = 0usize;
+    while k < line_end && chars[k] == ' ' && indent < 4 {
+        k += 1;
+        indent += 1;
+    }
+    if indent > 3 || k >= line_end {
+        return None;
+    }
+    let ch = chars[k];
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let mut len = 0usize;
+    while k + len < line_end && chars[k + len] == ch {
+        len += 1;
+    }
+    (len >= 3).then_some((ch, len))
+}
+
+fn is_fence_closing(
+    chars: &[char],
+    start: usize,
+    line_end: usize,
+    fence_char: char,
+    fence_len: usize,
+) -> bool {
+    let mut k = start;
+    let mut indent = 0usize;
+    while k < line_end && chars[k] == ' ' && indent < 4 {
+        k += 1;
+        indent += 1;
+    }
+    if indent > 3 {
+        return false;
+    }
+    let mut len = 0usize;
+    while k + len < line_end && chars[k + len] == fence_char {
+        len += 1;
+    }
+    len >= fence_len && chars[k + len..line_end].iter().all(|ch| ch.is_whitespace())
+}
+
+fn line_end_at(chars: &[char], start: usize) -> usize {
+    let mut i = start;
+    while i < chars.len() && chars[i] != '\n' {
+        i += 1;
+    }
+    i
+}
+
+fn next_line_start(chars: &[char], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i < chars.len() {
+        if chars[i] == '\n' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Shell execution
+// ---------------------------------------------------------------------------
+
+async fn run_shell_embedding(command: &str, cwd: &Path, timeout: Duration) -> String {
+    match run_embedded_shell(command, cwd, timeout).await {
+        Ok(stdout) => stdout,
+        Err(marker) => marker,
+    }
+}
+
+/// Run `command` in `cwd` and return its stdout (trailing newlines trimmed), or an error
+/// marker string (`[shell command failed: ...]`) on non-zero exit / timeout / spawn failure.
+async fn run_embedded_shell(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut cmd = shell_command(command, cwd);
+    let mut child = cmd.spawn().map_err(|err| format!("[shell command failed: {err}]"))?;
+    let mut stdout_pipe = child.stdout.take().expect("embedded shell stdout is piped");
+    let mut stderr_pipe = child.stderr.take().expect("embedded shell stderr is piped");
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf).await;
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf).await;
+        buf
+    });
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            let stdout = collect_pipe(stdout_task).await;
+            let stderr = collect_pipe(stderr_task).await;
+            let stdout_text = String::from_utf8_lossy(&stdout).into_owned();
+            let stderr_text = String::from_utf8_lossy(&stderr).into_owned();
+            if status.success() {
+                Ok(trim_trailing_newlines(&stdout_text))
+            } else {
+                let reason = match status.code() {
+                    Some(code) => format!("exit {code}"),
+                    None => "killed by signal".to_string(),
+                };
+                Err(format_shell_failure(&reason, &stderr_text))
+            }
+        }
+        Ok(Err(err)) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            Err(format!("[shell command failed: {err}]"))
+        }
+        Err(_) => {
+            crate::tools::bash::kill_process_tree(&mut child);
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            stdout_task.abort();
+            stderr_task.abort();
+            Err(format!(
+                "[shell command failed: timeout after {}]",
+                format_timeout_label(timeout)
+            ))
+        }
+    }
+}
+
+/// Build the platform shell command (`bash -lc` on Unix with its own process group, `cmd /C`
+/// on Windows), wired to piped stdio with the shared sensitive-env filter applied.
+fn shell_command(command: &str, cwd: &Path) -> tokio::process::Command {
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut cmd = tokio::process::Command::new("bash");
+        cmd.arg("-lc").arg(command);
+        cmd.process_group(0);
+        cmd
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = tokio::process::Command::new("cmd");
+        cmd.arg("/C").arg(command);
+        cmd
+    };
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::tools::bash::apply_env_filter(&mut cmd);
+    cmd
+}
+
+/// Wait briefly for a pipe reader task to finish; abort it if it does not.
+async fn collect_pipe(mut handle: tokio::task::JoinHandle<Vec<u8>>) -> Vec<u8> {
+    match tokio::time::timeout(PIPE_DRAIN_TIMEOUT, &mut handle).await {
+        Ok(Ok(buf)) => buf,
+        _ => {
+            handle.abort();
+            Vec::new()
+        }
+    }
+}
+
+fn trim_trailing_newlines(text: &str) -> String {
+    text.trim_end_matches(|ch| ch == '\n' || ch == '\r').to_string()
+}
+
+fn format_shell_failure(reason: &str, stderr: &str) -> String {
+    let mut out = format!("[shell command failed: {reason}]");
+    let detail = summarize_stderr(stderr);
+    if !detail.is_empty() {
+        out.push(' ');
+        out.push_str(&detail);
+    }
+    out
+}
+
+fn summarize_stderr(stderr: &str) -> String {
+    let collapsed: String = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= MAX_STDERR_SUMMARY_CHARS {
+        return collapsed;
+    }
+    let mut out: String = collapsed.chars().take(MAX_STDERR_SUMMARY_CHARS - 1).collect();
+    out.push('…');
+    out
+}
+
+fn format_timeout_label(timeout: Duration) -> String {
+    let secs = timeout.as_secs_f64();
+    if secs.fract() == 0.0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{secs:.1}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skills::definition::{SkillContext, SkillSource};
+    use std::path::{Path, PathBuf};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("oxsy-skillexp-{label}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir.canonicalize().unwrap())
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn skill_with(body: &str) -> SkillDefinition {
+        SkillDefinition {
+            name: "test".into(),
+            description: "test skill".into(),
+            when_to_use: None,
+            body: body.into(),
+            allowed_tools: Vec::new(),
+            argument_hint: None,
+            arguments: Vec::new(),
+            model: None,
+            effort: None,
+            disable_model_invocation: false,
+            user_invocable: true,
+            context: SkillContext::Inline,
+            agent: None,
+            paths: Vec::new(),
+            base_dir: None,
+            source: SkillSource::Project,
+        }
+    }
+
+    #[test]
+    fn replaces_arguments_and_positional_placeholders() {
+        let skill = skill_with("All: $ARGUMENTS\nFirst: $1\nSecond: $2\nThird: ${3}\nMissing: $4");
+        let expanded = expand_skill(&skill, Some("alpha \"beta gamma\" delta"));
+        assert_eq!(
+            expanded,
+            "All: alpha \"beta gamma\" delta\nFirst: alpha\nSecond: beta gamma\nThird: delta\nMissing: "
+        );
+    }
+
+    #[test]
+    fn handles_single_quotes_and_braced_arguments() {
+        let skill = skill_with("$1|$2|${ARGUMENTS}");
+        let expanded = expand_skill(&skill, Some("'one two' three"));
+        assert_eq!(expanded, "one two|three|'one two' three");
+    }
+
+    #[test]
+    fn missing_or_empty_arguments_expand_to_empty_strings() {
+        let skill = skill_with("A[$ARGUMENTS] B[$1] C[${2}] D[${ARGUMENTS}]");
+        assert_eq!(expand_skill(&skill, None), "A[] B[] C[] D[]");
+        assert_eq!(expand_skill(&skill, Some("   ")), "A[] B[] C[] D[]");
+        assert_eq!(expand_skill(&skill, Some("only")), "A[only] B[only] C[] D[only]");
+    }
+
+    #[test]
+    fn leaves_unrelated_dollar_text_and_bodies_without_placeholders_untouched() {
+        let plain = skill_with("No placeholders here.\n");
+        assert_eq!(expand_skill(&plain, Some("ignored")), "No placeholders here.\n");
+
+        let odd = skill_with("$HOME $0 $ x$y $ARGUMENTS_EXTRA");
+        assert_eq!(expand_skill(&odd, Some("arg")), "$HOME $0 $ x$y $ARGUMENTS_EXTRA");
+    }
+
+    #[test]
+    fn ten_dollar_is_first_argument_followed_by_zero_like_the_shell() {
+        let skill = skill_with("$10-$1");
+        assert_eq!(expand_skill(&skill, Some("a b")), "a0-a");
+    }
+
+    #[test]
+    fn splits_arguments_with_quotes_and_empty_tokens() {
+        assert_eq!(
+            split_arguments("a \"b c\" 'd e' f"),
+            vec!["a", "b c", "d e", "f"]
+        );
+        assert_eq!(split_arguments("  \"\"  x  "), vec!["", "x"]);
+        assert_eq!(split_arguments("\"a \\\"b\\\"\""), vec!["a \"b\""]);
+        assert!(split_arguments("   ").is_empty());
+    }
+
+    #[test]
+    fn sync_expand_skill_leaves_shell_embeds_untouched() {
+        let skill = skill_with("Run !`echo hi` for $ARGUMENTS");
+        assert_eq!(expand_skill(&skill, Some("me")), "Run !`echo hi` for me");
+    }
+
+    // ---------- embedded shell commands (`` !`<command>` ``) ----------
+
+    #[tokio::test]
+    async fn shell_embed_replaces_commands_and_keeps_argument_expansion() {
+        let dir = TempDir::new("inline");
+        let skill = skill_with("Args: $ARGUMENTS\nA: !`echo hi`\nB: !`echo two`");
+        let expanded = expand_skill_with_shell(&skill, Some("value"), dir.path()).await;
+        assert_eq!(expanded, "Args: value\nA: hi\nB: two");
+    }
+
+    #[tokio::test]
+    async fn shell_embed_handles_multiple_segments_and_skips_fenced_code_blocks() {
+        let dir = TempDir::new("fence");
+        let body = "```sh\n!`echo not-run`\n```\nRun !`echo yes` and !`echo done`.";
+        let skill = skill_with(body);
+        let expanded = expand_skill_with_shell(&skill, None, dir.path()).await;
+        assert!(expanded.contains("!`echo not-run`"), "{expanded}");
+        assert!(expanded.ends_with("Run yes and done."), "{expanded}");
+        // Also when the fenced block uses tildes or an unclosed fence.
+        let tilde = skill_with("~~~\n!`echo nope`\n~~~\n!`echo yep`");
+        assert_eq!(
+            expand_skill_with_shell(&tilde, None, dir.path()).await,
+            "~~~\n!`echo nope`\n~~~\nyep"
+        );
+        let unclosed = skill_with("```\n!`echo never`");
+        assert_eq!(
+            expand_skill_with_shell(&unclosed, None, dir.path()).await,
+            "```\n!`echo never`"
+        );
+        // Adjacent embeds without separators still both run.
+        let adjacent = skill_with("!`echo one`!`echo two`");
+        assert_eq!(expand_skill_with_shell(&adjacent, None, dir.path()).await, "onetwo");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_embed_handles_nested_backtick_command_substitution() {
+        let dir = TempDir::new("nested");
+        let skill = skill_with("Nested: !`echo `echo inner-ok`` and !`echo after`");
+        let expanded = expand_skill_with_shell(&skill, None, dir.path()).await;
+        assert!(expanded.contains("Nested: inner-ok"), "{expanded}");
+        assert!(expanded.ends_with(" and after"), "{expanded}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_embed_runs_in_cwd_and_supports_escaped_backticks() {
+        let dir = TempDir::new("cwd");
+        std::fs::write(dir.path().join("marker.txt"), "from-cwd\n").unwrap();
+        let skill = skill_with("CWD: !`cat marker.txt`\nTicks: !`echo '\\`hi\\`'`");
+        let expanded = expand_skill_with_shell(&skill, None, dir.path()).await;
+        assert!(expanded.contains("CWD: from-cwd"), "{expanded}");
+        assert!(expanded.contains("Ticks: `hi`"), "{expanded}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_embed_failure_is_replaced_by_marker_without_aborting() {
+        let dir = TempDir::new("fail");
+        let skill = skill_with("before !`echo boom >&2; exit 7` after");
+        let expanded = expand_skill_with_shell(&skill, None, dir.path()).await;
+        assert!(expanded.starts_with("before [shell command failed: exit 7]"), "{expanded}");
+        assert!(expanded.contains("boom"), "{expanded}");
+        assert!(expanded.ends_with(" after"), "{expanded}");
+
+        // A failed `!` command does not stop later commands from running.
+        let two = skill_with("!`exit 2` then !`echo still-runs`");
+        let expanded = expand_skill_with_shell(&two, None, dir.path()).await;
+        assert!(expanded.starts_with("[shell command failed: exit 2] then "), "{expanded}");
+        assert!(expanded.ends_with("still-runs"), "{expanded}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_embed_timeout_kills_the_command_and_returns_marker() {
+        let dir = TempDir::new("timeout");
+        let started = std::time::Instant::now();
+        let result = run_embedded_shell("sleep 5", dir.path(), Duration::from_millis(200)).await;
+        assert!(started.elapsed() < Duration::from_secs(2), "timeout took too long");
+        let marker = result.unwrap_err();
+        assert!(marker.contains("[shell command failed: timeout after 0.2s]"), "{marker}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_embed_strips_sensitive_env_vars() {
+        // Unique test-only names so parallel tests are unaffected; guarded by a local lock.
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let secret = "oxsy-embed-secret-4d1f";
+        let plain = "oxsy-embed-plain-9a2c";
+        // SAFETY: unique test-only variable names guarded by ENV_LOCK.
+        unsafe {
+            std::env::set_var("OXSY_TEST_EMBED_API_KEY", secret);
+            std::env::set_var("OXSY_TEST_EMBED_PLAIN", plain);
+        }
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: see above.
+                unsafe {
+                    std::env::remove_var("OXSY_TEST_EMBED_API_KEY");
+                    std::env::remove_var("OXSY_TEST_EMBED_PLAIN");
+                }
+            }
+        }
+        let _guard = EnvGuard;
+
+        let dir = TempDir::new("env");
+        let skill = skill_with(
+            "secret[!`printenv OXSY_TEST_EMBED_API_KEY; echo status=$?`]\n\
+plain[!`echo $OXSY_TEST_EMBED_PLAIN`]\n\
+api[!`printenv ANTHROPIC_API_KEY || true`]",
+        );
+        let expanded = expand_skill_with_shell(&skill, None, dir.path()).await;
+        assert!(!expanded.contains(secret), "secret leaked: {expanded}");
+        assert!(expanded.contains("secret[status=1]"), "{expanded}");
+        assert!(expanded.contains(&format!("plain[{plain}]")), "{expanded}");
+        assert!(expanded.ends_with("api[]"), "ANTHROPIC_API_KEY must not leak: {expanded}");
+    }
+
+    // ---------- slash invocation ----------
+
+    #[tokio::test]
+    async fn slash_invocation_expands_user_invocable_skills() {
+        let dir = TempDir::new("slash");
+        let mut hidden = skill_with("Hidden $ARGUMENTS");
+        hidden.name = "hidden".into();
+        hidden.user_invocable = false;
+        let mut hello = skill_with("Hello $ARGUMENTS");
+        hello.name = "hello".into();
+        hello.disable_model_invocation = true;
+        let mut embed = skill_with("Embed: !`echo shell-embed-88`");
+        embed.name = "embed".into();
+        let registry = SkillRegistry::from_skills(vec![hello, hidden, embed]);
+
+        assert_eq!(parse_slash_invocation("/hello world  "), Some(("hello", "world")));
+        assert_eq!(parse_slash_invocation("/hello"), Some(("hello", "")));
+        assert_eq!(parse_slash_invocation("  /hello x"), Some(("hello", "x")));
+        assert_eq!(parse_slash_invocation("no slash"), None);
+        assert_eq!(parse_slash_invocation("/"), None);
+        assert_eq!(parse_slash_invocation("/ hello"), None);
+
+        // disable_model_invocation does not affect user invocation.
+        let expanded = expand_slash_command(&registry, dir.path(), "/hello big world").await.unwrap();
+        assert_eq!(expanded, "# Skill: hello\n\nHello big world");
+
+        let embedded = expand_slash_command(&registry, dir.path(), "/embed").await.unwrap();
+        assert_eq!(embedded, "# Skill: embed\n\nEmbed: shell-embed-88");
+
+        // Non user-invocable and unknown slash commands are left for the caller.
+        assert!(expand_slash_command(&registry, dir.path(), "/hidden x").await.is_none());
+        assert!(expand_slash_command(&registry, dir.path(), "/unknown x").await.is_none());
+        assert!(expand_slash_command(&registry, dir.path(), "plain text").await.is_none());
+        assert!(expand_slash_command(&registry, dir.path(), "/helloX").await.is_none());
+    }
+
+    // ---------- effort normalization & application ----------
+
+    #[test]
+    fn parse_effort_accepts_whitelist_case_and_whitespace_and_rejects_invalid() {
+        assert_eq!(parse_effort("low"), Some("low".into()));
+        assert_eq!(parse_effort("  HIGH  "), Some("high".into()));
+        assert_eq!(parse_effort("Medium"), Some("medium".into()));
+        assert_eq!(parse_effort("XHigh"), Some("xhigh".into()));
+        assert_eq!(parse_effort("MAX"), Some("max".into()));
+        assert_eq!(parse_effort(" None "), Some("none".into()));
+        for invalid in ["", "   ", "turbo", "maximal", "high\nlow", "ultra", "0"] {
+            assert_eq!(parse_effort(invalid), None, "should reject {invalid:?}");
+        }
+        assert_eq!(normalize_effort("Low"), Some("low".to_string()));
+    }
+
+    #[test]
+    fn apply_skill_effort_updates_context_only_for_valid_effort() {
+        use crate::agents::testing::{ScriptedProvider, fake_tool_registry};
+        let dir = TempDir::new("apply-effort");
+        let mut parent = crate::agents::testing::parent_context(
+            std::sync::Arc::new(ScriptedProvider::new(Vec::new())),
+            fake_tool_registry(),
+            dir.path(),
+            crate::agents::registry::AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        parent.reasoning_effort = Some("high".to_string());
+        let mut ctx = parent;
+
+        let mut low = skill_with("Low effort body");
+        low.effort = Some("Low".into());
+        assert_eq!(apply_skill_effort(&mut ctx, &low).as_deref(), Some("low"));
+        assert_eq!(ctx.reasoning_effort.as_deref(), Some("low"));
+
+        // Skill without effort leaves current reasoning_effort untouched (persists until next override).
+        let plain = skill_with("Plain body");
+        assert_eq!(apply_skill_effort(&mut ctx, &plain), None);
+        assert_eq!(ctx.reasoning_effort.as_deref(), Some("low"));
+
+        // Invalid effort is ignored (no panic, prior level kept).
+        let mut bad = skill_with("Bad effort body");
+        bad.effort = Some("warp-speed".into());
+        assert_eq!(apply_skill_effort(&mut ctx, &bad), None);
+        assert_eq!(ctx.reasoning_effort.as_deref(), Some("low"));
+        assert!(invalid_effort_note(&bad).is_some_and(|n| n.contains("warp-speed")));
+        assert!(invalid_effort_note(&plain).is_none());
+    }
+
+    #[tokio::test]
+    async fn slash_skill_effort_resolves_from_invocation_and_notes_invalid_in_expansion() {
+        let dir = TempDir::new("slash-effort");
+        let mut fast = skill_with("Fast body");
+        fast.name = "fast".into();
+        fast.effort = Some(" LOW ".into());
+        let mut bad = skill_with("Bad body");
+        bad.name = "bad".into();
+        bad.effort = Some("wrong".into());
+        let registry = SkillRegistry::from_skills(vec![fast, bad]);
+
+        assert_eq!(slash_command_effort(&registry, "/fast go"), Some("low".to_string()));
+        assert_eq!(slash_command_effort(&registry, "/unknown go"), None);
+        assert_eq!(slash_command_effort(&registry, "plain"), None);
+
+        let expanded = expand_slash_command(&registry, dir.path(), "/fast go").await.unwrap();
+        assert_eq!(expanded, "# Skill: fast\n\nFast body");
+        assert!(slash_command_effort(&registry, "/bad go").is_none());
+        let bad_expanded = expand_slash_command(&registry, dir.path(), "/bad").await.unwrap();
+        assert!(bad_expanded.contains("invalid effort `wrong`"), "{bad_expanded}");
+    }
+}

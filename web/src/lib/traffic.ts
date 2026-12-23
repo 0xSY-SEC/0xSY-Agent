@@ -1,0 +1,742 @@
+// Types, fetch helpers, and native EventSource stream helper for the Burp-style traffic view.
+
+import { ApiError } from "./api";
+import { sniffImageMime } from "./traffic-packet";
+import { isRecord } from "./utils";
+
+export type { SupportedImageMime } from "./traffic-packet";
+export { sniffImageMime } from "./traffic-packet";
+
+export type TrafficState = "pending" | "complete" | "failed";
+export type TrafficBodyEncoding = "text" | "base64";
+
+export interface TrafficSummary {
+  id: number;
+  key: string;
+  /** Epoch milliseconds. */
+  time: number;
+  method: string;
+  url: string;
+  host: string;
+  /** Path + query. */
+  path: string;
+  status: number | null;
+  status_text: string | null;
+  mime: string | null;
+  size: number;
+  duration_ms: number | null;
+  ttfb_ms: number | null;
+  resource_type: string | null;
+  state: TrafficState;
+  /** Owning chat session id (E2 browser instance pool); null/absent for unscoped entries. */
+  session_id?: string | null;
+  /** Browser instance pool key. */
+  instance_key?: string | null;
+  /** `"browser"` (default) or `"repeater"`. */
+  source?: string;
+  /** Caller / agent that produced the traffic: `"main"` for main Agent, subagent id/type, or null. */
+  owner?: string | null;
+  /** Browser tab target id. */
+  tab_id?: string | null;
+}
+
+export interface TrafficMessageBody {
+  headers: Record<string, string>;
+  body: string | null;
+  body_encoding: TrafficBodyEncoding;
+  body_truncated: boolean;
+}
+
+export interface TrafficWsFrame {
+  time: number;
+  direction: "sent" | "received";
+  opcode: number;
+  data: string;
+}
+
+export interface TrafficDetail extends TrafficSummary {
+  request: TrafficMessageBody | null;
+  response: TrafficMessageBody | null;
+  error: string | null;
+  /** WebSocket frames (empty array for non-WS entries). */
+  frames: TrafficWsFrame[];
+  /** Original entry id when this entry was produced by Repeater replay. */
+  replayed_from: number | null;
+  source: string;
+}
+
+export type TrafficStreamAction = "new" | "update" | "clear";
+
+export interface TrafficStreamEvent {
+  type: "traffic";
+  action: TrafficStreamAction;
+  entry?: TrafficSummary;
+}
+
+export interface TrafficListResponse {
+  entries: TrafficSummary[];
+  next: number;
+}
+
+export interface TrafficListParams {
+  since?: number;
+  limit?: number;
+  method?: string;
+  /** Numeric HTTP status code only (never `2xx` or `failed` — status class filtering is client-side). */
+  status?: number;
+  host?: string;
+  q?: string;
+  /** Exact session_id filter. */
+  session_id?: string | null;
+  /** Exact caller / agent owner filter. */
+  owner?: string | null;
+  signal?: AbortSignal;
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(path, { cache: "no-store", ...init });
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") throw error;
+    throw new ApiError(0, "无法连接后端服务");
+  }
+  if (!res.ok) {
+    let message = `请求失败（HTTP ${res.status}）`;
+    try {
+      const text = (await res.text()).trim();
+      if (text) {
+        try {
+          const parsed: unknown = JSON.parse(text);
+          if (isRecord(parsed) && typeof parsed.error === "string" && parsed.error.trim()) {
+            message = parsed.error.trim();
+          } else {
+            message = text.slice(0, 200);
+          }
+        } catch {
+          message = text.slice(0, 200);
+        }
+      }
+    } catch {
+      // Ignore body read failures; keep default message.
+    }
+    throw new ApiError(res.status, message);
+  }
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new ApiError(res.status, "后端返回了无法解析的数据");
+  }
+}
+
+function nullableNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function nullableString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function normalizeState(raw: unknown, status: number | null): TrafficState {
+  if (raw === "pending" || raw === "complete" || raw === "failed") return raw;
+  if (status === null) return "pending";
+  return "complete";
+}
+
+export function normalizeTrafficSummary(raw: unknown): TrafficSummary | null {
+  if (!isRecord(raw)) return null;
+  const id = nullableNumber(raw.id);
+  if (id === null) return null;
+  const status = nullableNumber(raw.status);
+  return {
+    id,
+    key: typeof raw.key === "string" ? raw.key : String(id),
+    time: nullableNumber(raw.time) ?? 0,
+    method: typeof raw.method === "string" && raw.method ? raw.method : "GET",
+    url: typeof raw.url === "string" ? raw.url : "",
+    host: typeof raw.host === "string" ? raw.host : "",
+    path: typeof raw.path === "string" ? raw.path : "/",
+    status,
+    status_text: nullableString(raw.status_text),
+    mime: nullableString(raw.mime),
+    size: nullableNumber(raw.size) ?? 0,
+    duration_ms: nullableNumber(raw.duration_ms),
+    ttfb_ms: nullableNumber(raw.ttfb_ms),
+    resource_type: nullableString(raw.resource_type),
+    state: normalizeState(raw.state, status),
+    session_id: nullableString(raw.session_id),
+    instance_key: nullableString(raw.instance_key),
+    source: typeof raw.source === "string" && raw.source ? raw.source : "browser",
+    owner: nullableString(raw.owner),
+    tab_id: nullableString(raw.tab_id),
+  };
+}
+
+function normalizeMessageBody(raw: unknown): TrafficMessageBody | null {
+  if (!isRecord(raw)) return null;
+  const headers: Record<string, string> = {};
+  if (isRecord(raw.headers)) {
+    for (const [key, value] of Object.entries(raw.headers)) {
+      if (typeof value === "string") headers[key] = value;
+      else if (value !== undefined && value !== null) headers[key] = String(value);
+    }
+  }
+  return {
+    headers,
+    body: nullableString(raw.body),
+    body_encoding: raw.body_encoding === "base64" || raw.bodyEncoding === "base64" ? "base64" : "text",
+    body_truncated: Boolean(raw.body_truncated ?? raw.bodyTruncated),
+  };
+}
+
+function normalizeWsFrames(raw: unknown): TrafficWsFrame[] {
+  if (!Array.isArray(raw)) return [];
+  const frames: TrafficWsFrame[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    frames.push({
+      time: nullableNumber(item.time) ?? 0,
+      direction: item.direction === "received" ? "received" : "sent",
+      opcode: nullableNumber(item.opcode) ?? 1,
+      data: typeof item.data === "string" ? item.data : "",
+    });
+  }
+  return frames;
+}
+
+export function normalizeTrafficDetail(raw: unknown): TrafficDetail | null {
+  const summary = normalizeTrafficSummary(raw);
+  if (!summary || !isRecord(raw)) return null;
+  return {
+    ...summary,
+    source: summary.source ?? "browser",
+    request: normalizeMessageBody(raw.request),
+    response: normalizeMessageBody(raw.response),
+    error: nullableString(raw.error),
+    frames: normalizeWsFrames(raw.frames),
+    replayed_from: nullableNumber(raw.replayed_from),
+  };
+}
+
+/** GET /api/traffic — returns entries sorted by id descending (newest first). */
+export async function fetchTraffic(params: TrafficListParams = {}): Promise<TrafficListResponse> {
+  const search = new URLSearchParams();
+  if (params.since !== undefined && Number.isFinite(params.since)) search.set("since", String(params.since));
+  if (params.limit !== undefined && Number.isFinite(params.limit)) search.set("limit", String(params.limit));
+  if (params.method?.trim()) search.set("method", params.method.trim());
+  if (params.status !== undefined && Number.isFinite(params.status)) search.set("status", String(params.status));
+  if (params.host?.trim()) search.set("host", params.host.trim());
+  if (params.q?.trim()) search.set("q", params.q.trim());
+  if (params.session_id?.trim()) search.set("session_id", params.session_id.trim());
+  if (params.owner?.trim()) search.set("owner", params.owner.trim());
+  const query = search.toString();
+  const path = query ? `/api/traffic?${query}` : "/api/traffic";
+
+  const data = await requestJson<unknown>(path, {
+    headers: { Accept: "application/json" },
+    signal: params.signal,
+  });
+  const record = isRecord(data) ? data : {};
+  const rawEntries = Array.isArray(record.entries) ? record.entries : [];
+  const entries: TrafficSummary[] = [];
+  for (const item of rawEntries) {
+    const normalized = normalizeTrafficSummary(item);
+    if (normalized) entries.push(normalized);
+  }
+  entries.sort((a, b) => b.id - a.id);
+  const next = nullableNumber(record.next) ?? (entries.length > 0 ? entries[0].id : 0);
+  return { entries, next };
+}
+
+/** GET /api/traffic/{id} — throws ApiError(404) for unknown ids. */
+export async function fetchTrafficDetail(id: number, signal?: AbortSignal): Promise<TrafficDetail> {
+  const data = await requestJson<unknown>(`/api/traffic/${encodeURIComponent(String(id))}`, {
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  const detail = normalizeTrafficDetail(data);
+  if (!detail) throw new ApiError(500, "响应详情格式无效");
+  return detail;
+}
+
+/** DELETE /api/traffic — clears all captured traffic entries. */
+export async function clearTraffic(signal?: AbortSignal): Promise<{ ok: boolean }> {
+  const data = await requestJson<{ ok?: unknown }>("/api/traffic", {
+    method: "DELETE",
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  return { ok: Boolean(data?.ok ?? true) };
+}
+
+// ---------------------------------------------------------------------------
+// Repeater replay & export helpers
+// ---------------------------------------------------------------------------
+
+export type TrafficReplayVia = "reqwest" | "browser";
+
+export interface TrafficReplayRequest {
+  id?: number;
+  method?: string;
+  url?: string;
+  headers?: Record<string, string>;
+  body?: string | null;
+  follow_redirects?: boolean;
+  timeout_ms?: number;
+  insecure_tls?: boolean;
+  via?: TrafficReplayVia;
+}
+
+export interface TrafficReplayResponse {
+  status: number;
+  status_text: string | null;
+  headers: Record<string, string>;
+  body: string | null;
+  body_encoding: TrafficBodyEncoding;
+  body_truncated: boolean;
+  duration_ms: number | null;
+}
+
+export interface TrafficReplayResult {
+  entry_id: number;
+  replayed_from: number | null;
+  response: TrafficReplayResponse;
+}
+
+/** POST /api/traffic/replay — throws ApiError(403 SSRF / 400 / 404 / 502) with the backend `error` message. */
+export async function replayTraffic(payload: TrafficReplayRequest, signal?: AbortSignal): Promise<TrafficReplayResult> {
+  const raw = await requestJson<unknown>("/api/traffic/replay", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (!isRecord(raw) || !isRecord(raw.response)) throw new ApiError(500, "重放响应格式无效");
+  const r = raw.response;
+  const headers: Record<string, string> = {};
+  if (isRecord(r.headers)) {
+    for (const [k, v] of Object.entries(r.headers)) {
+      if (typeof v === "string") headers[k] = v;
+      else if (v !== undefined && v !== null) headers[k] = String(v);
+    }
+  }
+  return {
+    entry_id: nullableNumber(raw.entry_id) ?? 0,
+    replayed_from: nullableNumber(raw.replayed_from),
+    response: {
+      status: nullableNumber(r.status) ?? 0,
+      status_text: nullableString(r.status_text),
+      headers,
+      body: nullableString(r.body),
+      body_encoding: r.body_encoding === "base64" ? "base64" : "text",
+      body_truncated: Boolean(r.body_truncated),
+      duration_ms: nullableNumber(r.duration_ms),
+    },
+  };
+}
+
+export type TrafficExportFormat = "curl" | "python" | "har";
+
+/** GET /api/traffic/{id}/export?format=curl|python|har */
+export async function fetchTrafficExport(
+  id: number,
+  format: TrafficExportFormat,
+  signal?: AbortSignal,
+): Promise<{ format: string; content: string }> {
+  const data = await requestJson<{ format?: unknown; content?: unknown }>(
+    `/api/traffic/${encodeURIComponent(String(id))}/export?format=${encodeURIComponent(format)}`,
+    { headers: { Accept: "application/json" }, signal },
+  );
+  return {
+    format: typeof data.format === "string" ? data.format : format,
+    content: typeof data.content === "string" ? data.content : "",
+  };
+}
+
+/** Download URL for full-session HAR export (`Content-Disposition: attachment`). */
+export function trafficHarDownloadUrl(sessionId?: string | null): string {
+  const sid = sessionId?.trim();
+  return sid ? `/api/traffic/export.har?session_id=${encodeURIComponent(sid)}` : "/api/traffic/export.har";
+}
+
+/** Parse one SSE `data:` payload into a typed traffic stream event. */
+export function parseTrafficStreamEvent(data: string): TrafficStreamEvent | null {
+  const trimmed = data.trim();
+  if (!trimmed || trimmed === "[DONE]") return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed) || parsed.type !== "traffic") return null;
+  const action = parsed.action;
+  if (action !== "new" && action !== "update" && action !== "clear") return null;
+  const entry = normalizeTrafficSummary(parsed.entry);
+  if ((action === "new" || action === "update") && !entry) return null;
+  return { type: "traffic", action, ...(entry ? { entry } : {}) };
+}
+
+export interface TrafficStreamHandlers {
+  onEvent: (event: TrafficStreamEvent) => void;
+  onOpen?: () => void;
+  onError?: () => void;
+}
+
+/**
+ * Open `/api/traffic/stream` with native EventSource (same-origin GET, auto-reconnect handled by
+ * the browser). Returns a disposer that closes the EventSource.
+ */
+export function openTrafficStream(handlers: TrafficStreamHandlers): () => void {
+  if (typeof EventSource === "undefined") {
+    handlers.onError?.();
+    return () => {};
+  }
+  const source = new EventSource("/api/traffic/stream");
+  const handleMessage = (event: MessageEvent<string>) => {
+    if (typeof event.data !== "string") return;
+    const parsed = parseTrafficStreamEvent(event.data);
+    if (parsed) handlers.onEvent(parsed);
+  };
+  source.onopen = () => handlers.onOpen?.();
+  source.onerror = () => handlers.onError?.();
+  source.onmessage = handleMessage;
+  // Tolerate servers that emit named `event: traffic` frames in addition to unnamed ones.
+  source.addEventListener("traffic", handleMessage as EventListener);
+  return () => {
+    source.onopen = null;
+    source.onerror = null;
+    source.onmessage = null;
+    source.removeEventListener("traffic", handleMessage as EventListener);
+    source.close();
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Presentation & client-side filtering helpers
+// ---------------------------------------------------------------------------
+
+/** Client-side retention cap so very long captures stay responsive. */
+export const MAX_TRAFFIC_ENTRIES = 2000;
+
+/** Merge (upsert by id) summaries into the canonical newest-first list, capped at MAX_TRAFFIC_ENTRIES. */
+export function upsertTrafficSummaries(prev: TrafficSummary[], incoming: TrafficSummary[]): TrafficSummary[] {
+  if (incoming.length === 0) return prev;
+  const map = new Map<number, TrafficSummary>();
+  for (const entry of prev) map.set(entry.id, entry);
+  for (const entry of incoming) map.set(entry.id, entry);
+  const list = Array.from(map.values()).sort((a, b) => b.id - a.id);
+  return list.length > MAX_TRAFFIC_ENTRIES ? list.slice(0, MAX_TRAFFIC_ENTRIES) : list;
+}
+
+/** Human-friendly byte count: `123 B`, `1.5 KB`, `2.3 MB`. */
+export function formatBytes(size: number): string {
+  if (!Number.isFinite(size) || size < 0) return "—";
+  if (size < 1024) return `${Math.round(size)} B`;
+  if (size < 1024 * 1024) {
+    const kb = size / 1024;
+    return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB`;
+  }
+  const mb = size / (1024 * 1024);
+  return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`;
+}
+
+/** Local HH:MM:SS for the Time column. */
+export function formatClockTime(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "—";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/** Subtle per-method badge palette. */
+export function methodBadgeClass(method: string): string {
+  switch ((method || "").toUpperCase()) {
+    case "WS":
+      return "border-indigo-500/25 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300";
+    case "GET":
+      return "border-teal-500/25 bg-teal-500/10 text-teal-700 dark:text-teal-300";
+    case "POST":
+      return "border-blue-500/25 bg-blue-500/10 text-blue-700 dark:text-blue-300";
+    case "PUT":
+      return "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300";
+    case "PATCH":
+      return "border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-300";
+    case "DELETE":
+      return "border-red-500/25 bg-red-500/10 text-red-700 dark:text-red-300";
+    default:
+      return "border-border bg-muted/50 text-muted-foreground";
+  }
+}
+
+/** Status text colour by class (2xx green / 3xx blue / 4xx amber / 5xx red). */
+export function statusColorClass(status: number | null): string {
+  if (status === null) return "text-muted-foreground";
+  if (status === 101) return "text-indigo-600 dark:text-indigo-400";
+  if (status >= 200 && status < 300) return "text-emerald-600 dark:text-emerald-400";
+  if (status >= 300 && status < 400) return "text-blue-600 dark:text-blue-400";
+  if (status >= 400 && status < 500) return "text-amber-600 dark:text-amber-400";
+  if (status >= 500) return "text-red-600 dark:text-red-400";
+  return "text-muted-foreground";
+}
+
+const STATIC_RESOURCE_TYPES = new Set(["image", "stylesheet", "font", "media"]);
+const STATIC_EXT_RE =
+  /\.(png|jpe?g|gif|webp|ico|svg|bmp|avif|css|woff2?|ttf|otf|eot|mp4|webm|ogg|mp3|wav|m4a|mov)(?:$|\?)/i;
+
+/** Human label for an `owner` value in dropdowns (`main` → `主 Agent`). */
+export function formatTrafficOwnerLabel(owner: string): string {
+  if (owner === "main") return "主 Agent";
+  return owner;
+}
+
+/** Short compact owner label for inline badges (`main` stays `main`, long ids shorten). */
+export function shortTrafficOwner(owner: string, maxLen = 10): string {
+  if (owner === "main") return "main";
+  const chars = Array.from(owner);
+  return chars.length > maxLen ? `${chars.slice(0, maxLen).join("")}…` : owner;
+}
+
+/** Distinct dot colour per caller source (main Agent vs subagent / other). */
+export function trafficOwnerDotClass(owner?: string | null): string {
+  if (!owner) return "bg-muted-foreground/40";
+  if (owner === "main") return "bg-sky-500";
+  return "bg-violet-500";
+}
+
+/** True for WebSocket connection entries (`resource_type === "WebSocket"` or `method === "WS"`). */
+export function isWebSocketTraffic(entry: Pick<TrafficSummary, "resource_type" | "method">): boolean {
+  return (
+    entry.resource_type?.toLowerCase() === "websocket" ||
+    (entry.resource_type == null && entry.method?.toUpperCase() === "WS")
+  );
+}
+
+/** True for Image / Stylesheet / Font / Media resource types or static file extensions. */
+export function isStaticTrafficEntry(entry: TrafficSummary): boolean {
+  const type = entry.resource_type?.toLowerCase() ?? "";
+  if (STATIC_RESOURCE_TYPES.has(type)) return true;
+  const path = entry.path || entry.url;
+  const clean = path.split("#")[0];
+  return STATIC_EXT_RE.test(clean);
+}
+
+// ---------------------------------------------------------------------------
+// Traffic body → File (for handing a captured response to the Agent as attachment)
+// ---------------------------------------------------------------------------
+
+function headerValueCI(headers: Record<string, string> | undefined, name: string): string | null {
+  if (!headers) return null;
+  const lower = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === lower) return value;
+  }
+  return null;
+}
+
+function sanitizeFilename(raw: string): string {
+  const base = raw.split(/[\\/]/).filter(Boolean).pop() ?? "";
+  const cleaned = Array.from(base)
+    .filter((ch) => ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) !== 127 && !'<>:"|?*'.includes(ch))
+    .join("")
+    .replace(/^\.+/, "")
+    .trim();
+  return cleaned.slice(0, 120);
+}
+
+function extForTrafficMime(mime: string): string {
+  const m = mime.split(";")[0].trim().toLowerCase();
+  if (m === "application/json" || m.endsWith("+json")) return ".json";
+  if (m === "application/pdf") return ".pdf";
+  if (m === "image/png") return ".png";
+  if (m === "image/jpeg") return ".jpg";
+  if (m === "image/gif") return ".gif";
+  if (m === "image/webp") return ".webp";
+  if (m === "image/svg+xml") return ".svg";
+  if (m.includes("html")) return ".html";
+  if (m === "text/markdown" || m === "text/x-markdown") return ".md";
+  if (m === "text/csv") return ".csv";
+  if (m === "application/xml" || m === "text/xml" || m.endsWith("+xml")) return ".xml";
+  if (m.startsWith("text/") || m === "application/javascript") return ".txt";
+  if (m.includes("zip") || m.includes("compressed")) return ".zip";
+  if (m === "application/octet-stream" || !m) return ".bin";
+  const sub = m
+    .split("/")[1]
+    ?.replace(/^x-/, "")
+    .replace(/[^a-z0-9]/g, "");
+  return sub && sub.length <= 8 ? `.${sub}` : ".bin";
+}
+
+function binaryStringToBytes(binary: string): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+export function trafficBodyToBytes(body: TrafficMessageBody): Uint8Array<ArrayBuffer> {
+  const raw = body.body ?? "";
+  if (body.body_encoding === "base64") {
+    const clean = raw.replace(/\s+/g, "").replace(/[^A-Za-z0-9+/=]/g, "");
+    if (!clean) return new Uint8Array(0);
+    // Well-formed base64 (padded or unpadded 2/3 remainder) decodes directly without losing bytes.
+    try {
+      return binaryStringToBytes(atob(clean));
+    } catch {
+      // Fall through: storage truncation may leave an incomplete trailing quantum.
+    }
+    // Cut off anything from the first '=' padding marker, then drop the 1..3 trailing characters
+    // that do not form a complete 4-char quantum so `atob` never throws InvalidCharacterError.
+    let unpadded = clean;
+    const eqIndex = unpadded.indexOf("=");
+    if (eqIndex !== -1) unpadded = unpadded.slice(0, eqIndex);
+    const remainder = unpadded.length % 4;
+    if (remainder !== 0) unpadded = unpadded.slice(0, unpadded.length - remainder);
+    if (!unpadded) return new Uint8Array(0);
+    try {
+      return binaryStringToBytes(atob(unpadded));
+    } catch {
+      return new Uint8Array(0);
+    }
+  }
+  return new TextEncoder().encode(raw);
+}
+
+function parseContentDispositionFilename(disposition: string | null): string | null {
+  if (!disposition) return null;
+  const star = disposition.match(/filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)/i);
+  if (star?.[1]) {
+    try {
+      const decoded = decodeURIComponent(star[1].trim().replace(/^"|"$/g, ""));
+      if (decoded.trim()) return decoded.trim();
+    } catch {
+      // Fall through to plain filename= parsing.
+    }
+  }
+  const plain = disposition.match(/filename\s*=\s*(?:"([^"]*)"|([^;\s]+))/i);
+  const value = (plain?.[1] ?? plain?.[2] ?? "").trim();
+  return value || null;
+}
+
+/** Infer a sensible `{ filename, mediaType }` for a traffic response/request body. */
+export function inferTrafficFileName(
+  detail: TrafficDetail,
+  message: TrafficMessageBody,
+): { filename: string; mediaType: string } {
+  const rawMime = headerValueCI(message.headers, "content-type") || detail.mime || "application/octet-stream";
+  const mediaType = rawMime.split(";")[0].trim() || "application/octet-stream";
+  const ext = extForTrafficMime(mediaType);
+
+  const dispositionName = parseContentDispositionFilename(headerValueCI(message.headers, "content-disposition"));
+  if (dispositionName) {
+    const clean = sanitizeFilename(dispositionName);
+    if (clean) {
+      return { filename: /\.[A-Za-z0-9]{1,8}$/.test(clean) ? clean : `${clean}${ext}`, mediaType };
+    }
+  }
+
+  let segment = "";
+  try {
+    const u = new URL(detail.url || detail.path, "http://localhost");
+    const parts = u.pathname.split("/").filter(Boolean);
+    if (parts.length > 0) segment = decodeURIComponent(parts[parts.length - 1]);
+  } catch {
+    segment = (detail.path || "").split("?")[0].split("/").filter(Boolean).pop() ?? "";
+  }
+  const cleanSegment = sanitizeFilename(segment);
+  if (cleanSegment && cleanSegment !== "." && cleanSegment !== "..") {
+    return {
+      filename: /\.[A-Za-z0-9]{1,8}$/.test(cleanSegment) ? cleanSegment : `${cleanSegment}${ext}`,
+      mediaType,
+    };
+  }
+
+  return { filename: `traffic-${String(detail.id).slice(0, 6)}${ext}`, mediaType };
+}
+
+/**
+ * Convert a traffic entry's response body (base64-decoded when needed, raw text otherwise) into a
+ * `File` suitable for the chat attachment pipeline. Falls back to request body if response is empty.
+ *
+ * Legacy export kept for compatibility: prefer `extractTrafficResponsePayload` + packet report
+ * so truncated / non-standard images are never blindly attached as inline images.
+ */
+export function trafficDetailToFile(detail: TrafficDetail): File {
+  const source =
+    detail.response && detail.response.body !== null && detail.response.body !== undefined
+      ? detail.response
+      : detail.request;
+  if (!source || source.body === null || source.body === undefined) {
+    throw new Error("该流量条目没有可发送给 Agent 分析的内容");
+  }
+  const bytes = trafficBodyToBytes(source);
+  if (bytes.byteLength === 0) throw new Error("该流量条目的响应内容为空");
+  const { filename, mediaType } = inferTrafficFileName(detail, source);
+  return new File([bytes], filename, { type: mediaType });
+}
+
+export interface TrafficPacketPayload {
+  filename: string; // 响应文件名推断（清洗后）
+  mediaType: string; // 不含参数的 MIME（如 image/jpeg）
+  bytes: Uint8Array<ArrayBuffer>; // 解码后的字节
+  bodyEncoding: "text" | "base64";
+  bodyTruncated: boolean; // 来自所选 body 的 body_truncated（兼容 bodyTruncated）
+  sizeBytes: number; // bytes.byteLength
+  /** 原图 size 提示：TrafficSummary 的 size 字段（响应头/条目记录的大小） */
+  reportedSize: number | null;
+  /** True when response body was empty and request body was selected instead. */
+  usedRequestBody: boolean;
+  /** Magic-byte sniffed standard image type, if bytes start with a known image signature. */
+  sniffedImageMime: "image/png" | "image/jpeg" | "image/gif" | "image/webp" | null;
+}
+
+function isMessageBodyTruncated(message: TrafficMessageBody): boolean {
+  const raw = message as TrafficMessageBody & { bodyTruncated?: unknown };
+  return Boolean(message.body_truncated ?? raw.bodyTruncated);
+}
+
+function isMessageBase64(message: TrafficMessageBody): boolean {
+  const raw = message as TrafficMessageBody & { bodyEncoding?: unknown };
+  return message.body_encoding === "base64" || raw.bodyEncoding === "base64";
+}
+
+function hasNonEmptyBody(message: TrafficMessageBody | null | undefined): message is TrafficMessageBody {
+  return Boolean(message && message.body !== null && message.body !== undefined && message.body !== "");
+}
+
+/**
+ * Safely extract response bytes + metadata for packet analysis.
+ * Prefers non-empty `response.body`; falls back to non-empty `request.body` (flagged via
+ * `usedRequestBody`). Never throws on truncated/unaligned base64; header-only packets (e.g. 204)
+ * return a 0-byte payload so their headers/URL context can still be analyzed.
+ */
+export function extractTrafficResponsePayload(detail: TrafficDetail): TrafficPacketPayload {
+  const emptySource: TrafficMessageBody = {
+    headers: detail.response?.headers ?? {},
+    body: "",
+    body_encoding: "text",
+    body_truncated: false,
+  };
+  const useResponse = hasNonEmptyBody(detail.response) || !hasNonEmptyBody(detail.request);
+  const source: TrafficMessageBody = useResponse
+    ? (detail.response ?? detail.request ?? emptySource)
+    : (detail.request ?? detail.response ?? emptySource);
+  const usedRequestBody = !useResponse;
+
+  const bodyEncoding: "text" | "base64" = isMessageBase64(source) ? "base64" : "text";
+  const normalizedSource: TrafficMessageBody = { ...source, body_encoding: bodyEncoding };
+  const bytes = trafficBodyToBytes(normalizedSource);
+  const { filename, mediaType } = inferTrafficFileName(detail, normalizedSource);
+  const reportedSize = typeof detail.size === "number" && Number.isFinite(detail.size) ? detail.size : null;
+
+  return {
+    filename,
+    mediaType,
+    bytes,
+    bodyEncoding,
+    bodyTruncated: isMessageBodyTruncated(source),
+    sizeBytes: bytes.byteLength,
+    reportedSize,
+    usedRequestBody,
+    sniffedImageMime: sniffImageMime(bytes),
+  };
+}

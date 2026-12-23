@@ -1,0 +1,217 @@
+//! `write` tool: create or overwrite a text file (creating parent directories as needed).
+//!
+//! Behavior:
+//! - `file_path` may be absolute or relative to `ctx.cwd`; `content` is the complete new
+//!   file content and replaces anything already in the file.
+//! - Missing parent directories are created automatically.
+//! - Returns the number of bytes and lines written.
+//! - Not read-only and not safe for concurrent execution (file edits must be serialized).
+
+use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
+use crate::tools::util::{display_path, input_schema_for, resolve_path};
+use async_trait::async_trait;
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+pub const WRITE_DESCRIPTION: &str = "Write a text file to the filesystem, creating parent directories as needed and \
+overwriting the file if it already exists. `file_path` is required and may be absolute or relative to \
+the working directory; `content` is required and is the complete new content of the file (it replaces \
+whatever was there before). Returns the path, the number of bytes written and the number of lines. \
+To change part of an existing file, prefer the `edit` tool instead of rewriting the whole file.";
+
+/// Input schema for the `write` tool.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WriteInput {
+    /// Absolute path, or path relative to the working directory, of the file to write.
+    pub file_path: String,
+    /// Complete new content of the file. Replaces any existing content.
+    pub content: String,
+}
+
+/// The `write` tool.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WriteTool;
+
+impl WriteTool {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+fn write_error(shown_path: &str, reason: &str, message: String) -> ToolResult {
+    ToolResult::error(message).with_summary(format!("write {shown_path} → {reason}"))
+}
+
+#[async_trait]
+impl Tool for WriteTool {
+    fn name(&self) -> &str {
+        "write"
+    }
+
+    fn description(&self) -> &str {
+        WRITE_DESCRIPTION
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        input_schema_for::<WriteInput>()
+    }
+
+    fn is_read_only(&self, _input: &serde_json::Value) -> bool {
+        false
+    }
+
+    fn is_concurrency_safe(&self, _input: &serde_json::Value) -> bool {
+        false
+    }
+
+    fn validate_input(&self, input: &serde_json::Value, _ctx: &ToolContext) -> Result<(), String> {
+        match input.get("file_path").and_then(serde_json::Value::as_str) {
+            Some(path) if !path.trim().is_empty() => Ok(()),
+            Some(_) => Err("write: `file_path` must not be empty".to_string()),
+            None => Err("write: `file_path` is required and must be a string".to_string()),
+        }
+    }
+
+    fn permission_subject(&self, input: &serde_json::Value) -> Option<String> {
+        input.get("file_path").and_then(serde_json::Value::as_str).map(str::to_string)
+    }
+
+    async fn call(&self, input: serde_json::Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+        let parsed: WriteInput = serde_json::from_value(input)
+            .map_err(|e| ToolError::new(format!("invalid input for write: {e}")))?;
+        let raw_path = parsed.file_path.trim();
+        if raw_path.is_empty() {
+            return Err(ToolError::new("write: `file_path` must not be empty"));
+        }
+        let path = resolve_path(&ctx.cwd, raw_path);
+        let shown_path = display_path(&path, &ctx.cwd);
+
+        let existed = match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => {
+                return Ok(write_error(
+                    &shown_path,
+                    "is a directory",
+                    format!("write: {} is a directory; cannot overwrite a directory with a file.", path.display()),
+                ));
+            }
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Ok(write_error(
+                    &shown_path,
+                    "cannot access",
+                    format!("write: cannot access {}: {e}", path.display()),
+                ));
+            }
+        };
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    return Ok(write_error(
+                        &shown_path,
+                        "cannot create directory",
+                        format!("write: cannot create parent directory {}: {e}", parent.display()),
+                    ));
+                }
+            }
+        }
+
+        let bytes = parsed.content.len();
+        let lines = parsed.content.lines().count();
+        if let Err(e) = std::fs::write(&path, parsed.content.as_bytes()) {
+            return Ok(write_error(
+                &shown_path,
+                "write failed",
+                format!("write: failed to write {}: {e}", path.display()),
+            ));
+        }
+
+        let action = if existed { "overwrote existing file" } else { "created new file" };
+        let line_word = if lines == 1 { "line" } else { "lines" };
+        Ok(ToolResult::ok(format!(
+            "Wrote {bytes} bytes ({lines} {line_word}) to {shown_path} ({action})."
+        ))
+        .with_summary(format!("write {shown_path} → {bytes} bytes, {lines} {line_word}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::util::test_support::TempDir;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn creates_parent_directories_and_overwrites() {
+        let dir = TempDir::new("write");
+        let ctx = dir.ctx();
+
+        let result = WriteTool::new()
+            .call(json!({"file_path": "nested/dir/notes.txt", "content": "hello\nworld\n"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!result.is_error, "content: {}", result.content);
+        assert!(result.content.contains("12 bytes"), "{}", result.content);
+        assert!(result.content.contains("2 lines"), "{}", result.content);
+        assert!(result.content.contains("created new file"), "{}", result.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("nested/dir/notes.txt")).unwrap(),
+            "hello\nworld\n"
+        );
+        assert_eq!(result.summary.unwrap(), "write nested/dir/notes.txt → 12 bytes, 2 lines");
+
+        // Overwrite the same file with shorter content.
+        let result = WriteTool::new()
+            .call(json!({"file_path": "nested/dir/notes.txt", "content": "bye"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!result.is_error, "content: {}", result.content);
+        assert!(result.content.contains("3 bytes"), "{}", result.content);
+        assert!(result.content.contains("1 line)"), "{}", result.content);
+        assert!(result.content.contains("overwrote existing file"), "{}", result.content);
+        assert_eq!(std::fs::read_to_string(dir.path().join("nested/dir/notes.txt")).unwrap(), "bye");
+
+        // Absolute path and empty content are accepted.
+        let abs = dir.path().join("empty.txt");
+        let result = WriteTool::new()
+            .call(json!({"file_path": abs.to_string_lossy(), "content": ""}), &ctx)
+            .await
+            .unwrap();
+        assert!(!result.is_error, "content: {}", result.content);
+        assert!(result.content.contains("0 bytes"), "{}", result.content);
+        assert_eq!(std::fs::read(&abs).unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn rejects_directories_and_invalid_input() {
+        let dir = TempDir::new("write");
+        let ctx = dir.ctx();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+
+        let result = WriteTool::new()
+            .call(json!({"file_path": "sub", "content": "x"}), &ctx)
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert!(result.content.contains("is a directory"), "{}", result.content);
+
+        assert!(WriteTool::new().call(json!({"file_path": "  ", "content": "x"}), &ctx).await.is_err());
+        assert!(WriteTool::new().call(json!({"file_path": "a.txt"}), &ctx).await.is_err());
+        assert!(WriteTool::new().call(json!({"content": "x"}), &ctx).await.is_err());
+    }
+
+    #[test]
+    fn schema_and_flags() {
+        let tool = WriteTool::new();
+        let schema = tool.input_schema();
+        assert!(schema["properties"]["file_path"].is_object(), "{schema}");
+        assert!(schema["properties"]["content"].is_object(), "{schema}");
+        assert_eq!(schema["required"], json!(["file_path", "content"]), "{schema}");
+        assert!(schema.get("$schema").is_none(), "{schema}");
+        let input = json!({});
+        assert!(!tool.is_read_only(&input));
+        assert!(!tool.is_concurrency_safe(&input));
+        assert_eq!(tool.name(), "write");
+    }
+}

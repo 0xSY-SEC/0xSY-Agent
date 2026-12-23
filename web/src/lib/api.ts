@@ -1,0 +1,701 @@
+// Same-origin API client for `oxsy web` plus the session-level SSE event stream reader.
+
+import { shortModelName } from "./format";
+import {
+  DEFAULT_REASONING_LEVELS,
+  deriveModelProvider,
+  isValidReasoningLevel,
+  normalizeReasoningLevels,
+} from "./models";
+import type {
+  AgentTask,
+  AgentTaskStatus,
+  AgentTranscript,
+  Meta,
+  ModelInfo,
+  SessionDetail,
+  SessionSummary,
+  SseEvent,
+} from "./types";
+import { isAbortError, isRecord } from "./utils";
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+const BASE = "/api";
+
+async function request(path: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(`${BASE}${path}`, init);
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") throw error;
+    throw new ApiError(0, "无法连接后端服务");
+  }
+}
+
+async function readError(res: Response): Promise<string> {
+  try {
+    const text = (await res.text()).trim();
+    if (text) {
+      try {
+        const data: unknown = JSON.parse(text);
+        if (isRecord(data) && typeof data.error === "string" && data.error.trim()) return data.error.trim();
+      } catch {
+        // Not JSON — fall through to the raw body snippet.
+      }
+      return text.slice(0, 300);
+    }
+  } catch {
+    // Body already consumed or unreadable.
+  }
+  return `请求失败（HTTP ${res.status}）`;
+}
+
+async function readJson<T>(res: Response): Promise<T> {
+  if (!res.ok) throw new ApiError(res.status, await readError(res));
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new ApiError(res.status, "后端返回了无法解析的数据");
+  }
+}
+
+function normalizeSession(raw: unknown): SessionSummary {
+  const data = isRecord(raw) ? raw : {};
+  const title = typeof data.title === "string" ? data.title.trim() : "";
+  return {
+    id: String(data.id ?? ""),
+    title: title || "新对话",
+    updated_at: Number(data.updated_at) || 0,
+    message_count: Number(data.message_count) || 0,
+    ...(typeof data.custom_title === "boolean" ? { custom_title: data.custom_title } : {}),
+  };
+}
+
+function normalizeModelInfo(raw: unknown): ModelInfo | null {
+  if (!isRecord(raw)) return null;
+  const id = typeof raw.id === "string" ? raw.id.trim() : "";
+  if (!id) return null;
+  const displayName = typeof raw.display_name === "string" ? raw.display_name.trim() : "";
+  const providerRaw = typeof raw.provider === "string" ? raw.provider.trim() : "";
+  const provider = providerRaw || deriveModelProvider(id);
+  const contextWindow =
+    typeof raw.context_window === "number" && Number.isFinite(raw.context_window) && raw.context_window > 0
+      ? raw.context_window
+      : undefined;
+  return {
+    id,
+    display_name: displayName || shortModelName(id) || id,
+    provider,
+    reasoning_levels: normalizeReasoningLevels(raw.reasoning_levels),
+    ...(contextWindow !== undefined ? { context_window: contextWindow } : {}),
+  };
+}
+
+export async function getMeta(): Promise<Meta> {
+  const res = await request("/meta", { headers: { Accept: "application/json" }, cache: "no-store" });
+  const data = await readJson<Partial<Meta>>(res);
+  const model = typeof data.model === "string" ? data.model : "";
+  const rawModels = Array.isArray(data.models) ? data.models.map(normalizeModelInfo) : [];
+  const models = rawModels.filter((entry): entry is ModelInfo => entry !== null);
+  // The configured model is always selectable, even if the gateway catalog doesn't list it.
+  if (model && !models.some((entry) => entry.id === model)) {
+    models.unshift({
+      id: model,
+      display_name: shortModelName(model) || model,
+      provider: deriveModelProvider(model),
+      reasoning_levels: [...DEFAULT_REASONING_LEVELS],
+    });
+  }
+  const reasoning_effort = isValidReasoningLevel(data.reasoning_effort) ? data.reasoning_effort : "none";
+  return {
+    name: typeof data.name === "string" ? data.name : "0xSY Agent",
+    version: typeof data.version === "string" ? data.version : "",
+    cwd: typeof data.cwd === "string" ? data.cwd : "",
+    model,
+    permission_mode: typeof data.permission_mode === "string" ? data.permission_mode : "",
+    coordinator_mode: data.coordinator_mode,
+    tools: Array.isArray(data.tools) ? data.tools : [],
+    skills: Array.isArray(data.skills) ? data.skills : [],
+    agents: Array.isArray(data.agents) ? data.agents : [],
+    reasoning_effort,
+    models,
+  };
+}
+
+export async function listSessions(): Promise<SessionSummary[]> {
+  const res = await request("/sessions", { headers: { Accept: "application/json" }, cache: "no-store" });
+  const data = await readJson<{ sessions?: unknown[] } | unknown[]>(res);
+  const list = Array.isArray(data) ? data : Array.isArray(data?.sessions) ? data.sessions : [];
+  return list.map(normalizeSession).filter((s) => s.id !== "");
+}
+
+export async function createSession(): Promise<SessionSummary> {
+  const res = await request("/sessions", { method: "POST", headers: { Accept: "application/json" } });
+  return normalizeSession(await readJson<unknown>(res));
+}
+
+export async function getSession(id: string): Promise<SessionDetail> {
+  const res = await request(`/sessions/${encodeURIComponent(id)}`, {
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+  });
+  const data = await readJson<Partial<SessionDetail>>(res);
+  return {
+    id: String(data.id ?? id),
+    title: typeof data.title === "string" ? data.title : "",
+    updated_at: Number(data.updated_at) || 0,
+    messages: Array.isArray(data.messages) ? data.messages : [],
+    context_tokens:
+      typeof data.context_tokens === "number" && Number.isFinite(data.context_tokens) ? data.context_tokens : null,
+    ...(typeof data.compact_threshold === "number" && Number.isFinite(data.compact_threshold)
+      ? { compact_threshold: data.compact_threshold }
+      : {}),
+    interrupted: Boolean(data.interrupted),
+    interrupted_reason: typeof data.interrupted_reason === "string" ? data.interrupted_reason : null,
+  };
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function normalizeTaskStatus(raw: unknown): AgentTaskStatus {
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (value === "pending" || value === "running" || value === "completed" || value === "failed" || value === "killed") {
+    return value;
+  }
+  if (value === "in_progress" || value === "queued") return "running";
+  if (value === "canceled" || value === "cancelled" || value === "aborted") return "killed";
+  if (value === "error") return "failed";
+  return "unknown";
+}
+
+function normalizeAgentTask(raw: unknown): AgentTask | null {
+  if (!isRecord(raw)) return null;
+  const id = typeof raw.id === "string" ? raw.id.trim() : "";
+  if (!id) return null;
+  const endedAt = finiteNumber(raw.ended_at);
+  return {
+    id,
+    kind: typeof raw.kind === "string" && raw.kind.trim() ? raw.kind.trim() : "agent",
+    status: normalizeTaskStatus(raw.status),
+    description: typeof raw.description === "string" ? raw.description : "",
+    agent_type: typeof raw.agent_type === "string" ? raw.agent_type : "",
+    model: typeof raw.model === "string" ? raw.model : undefined,
+    started_at: finiteNumber(raw.started_at),
+    ended_at: endedAt ?? null,
+    duration_ms: finiteNumber(raw.duration_ms),
+    turns: finiteNumber(raw.turns),
+    input_tokens: finiteNumber(raw.input_tokens),
+    output_tokens: finiteNumber(raw.output_tokens),
+    error: typeof raw.error === "string" ? raw.error : null,
+  };
+}
+
+/** Normalize a raw task list (array, or `{tasks:[...]}`) into AgentTask records. */
+export function normalizeTaskList(raw: unknown): AgentTask[] {
+  const rawList = Array.isArray(raw) ? raw : isRecord(raw) && Array.isArray(raw.tasks) ? raw.tasks : [];
+  const tasks: AgentTask[] = [];
+  for (const entry of rawList) {
+    const task = normalizeAgentTask(entry);
+    if (task) tasks.push(task);
+  }
+  return tasks;
+}
+
+/**
+ * Background agent tasks of a session. Throws ApiError(404) on backends that predate the endpoint.
+ */
+export async function getSessionTasks(id: string, signal?: AbortSignal): Promise<AgentTask[]> {
+  const res = await request(`/sessions/${encodeURIComponent(id)}/tasks`, {
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+    signal,
+  });
+  return normalizeTaskList(await readJson<unknown>(res));
+}
+
+/** Stop one background subagent task (`POST /sessions/{id}/tasks/{task_id}/stop`). Throws ApiError(404) if unknown. */
+export async function stopTask(
+  sessionId: string,
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<{ ok: boolean; was_running: boolean }> {
+  const res = await request(`/sessions/${encodeURIComponent(sessionId)}/tasks/${encodeURIComponent(taskId)}/stop`, {
+    method: "POST",
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  const data = await readJson<{ ok?: boolean; was_running?: boolean }>(res);
+  return { ok: Boolean(data.ok), was_running: Boolean(data.was_running) };
+}
+
+/**
+ * Persisted transcript of any subagent (sync or async). Throws ApiError(404) while unavailable.
+ */
+export async function getAgentTranscript(agentId: string, signal?: AbortSignal): Promise<AgentTranscript> {
+  const res = await request(`/agents/${encodeURIComponent(agentId)}/transcript`, {
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+    signal,
+  });
+  const data = await readJson<Partial<AgentTranscript>>(res);
+  return {
+    id: typeof data.id === "string" && data.id ? data.id : agentId,
+    meta: isRecord(data.meta) ? data.meta : null,
+    messages: Array.isArray(data.messages) ? data.messages : [],
+  };
+}
+
+export type MessageMode = "queue" | "interrupt";
+
+export type MessageAttachmentKind = "image" | "file";
+
+/** Attachment descriptor sent in `POST /sessions/{id}/messages`. */
+export interface MessageAttachment {
+  id: string;
+  filename?: string;
+  media_type?: string;
+  kind?: MessageAttachmentKind;
+}
+
+export interface PostMessageOptions {
+  content: string;
+  model?: string;
+  reasoning_effort?: string;
+  /** While a run is active: `queue` (default) delivers at the next model turn; `interrupt` cancels it. */
+  mode?: MessageMode;
+  /** Client-generated id echoed back by `run_start` / `user_message` events. */
+  client_id?: string;
+  /** Uploaded attachments to attach to this user message. */
+  attachments?: MessageAttachment[];
+}
+
+export interface PostMessageResult {
+  accepted: "started" | "queued";
+  session_id: string;
+}
+
+/**
+ * Deliver a message to the session (`POST /sessions/{id}/messages`). Returns immediately with
+ * `{accepted, session_id}`; run progress arrives on the session events stream.
+ */
+export async function postMessage(
+  id: string,
+  options: PostMessageOptions,
+  signal?: AbortSignal,
+): Promise<PostMessageResult> {
+  const body: Record<string, unknown> = { content: options.content };
+  const model = options.model?.trim();
+  if (model) body.model = model;
+  const effort = options.reasoning_effort?.trim();
+  if (effort) body.reasoning_effort = effort;
+  if (options.mode === "queue" || options.mode === "interrupt") body.mode = options.mode;
+  const clientId = options.client_id?.trim();
+  if (clientId) body.client_id = clientId;
+  if (Array.isArray(options.attachments) && options.attachments.length > 0) {
+    body.attachments = options.attachments.map((att) => ({
+      id: att.id,
+      ...(att.filename ? { filename: att.filename } : {}),
+      ...(att.media_type ? { media_type: att.media_type } : {}),
+      ...(att.kind ? { kind: att.kind } : {}),
+    }));
+  }
+  const res = await request(`/sessions/${encodeURIComponent(id)}/messages`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+  const data = await readJson<{ accepted?: unknown; session_id?: unknown }>(res);
+  return {
+    accepted: data.accepted === "queued" ? "queued" : "started",
+    session_id: typeof data.session_id === "string" && data.session_id ? data.session_id : id,
+  };
+}
+
+export async function abortSession(id: string): Promise<{ ok: boolean; was_running?: boolean }> {
+  const res = await request(`/sessions/${encodeURIComponent(id)}/abort`, {
+    method: "POST",
+    headers: { Accept: "application/json" },
+  });
+  const data = await readJson<{ ok?: boolean; was_running?: boolean }>(res);
+  return { ok: Boolean(data.ok), was_running: data.was_running };
+}
+
+export async function deleteSession(id: string): Promise<{ ok: boolean }> {
+  const res = await request(`/sessions/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: { Accept: "application/json" },
+  });
+  const data = await readJson<{ ok?: boolean }>(res);
+  return { ok: Boolean(data.ok) };
+}
+
+// ---------------------------------------------------------------------------
+// Session management: rename, search, fork, continue
+// ---------------------------------------------------------------------------
+
+export async function renameSession(id: string, title: string): Promise<{ ok: boolean; id: string; title: string }> {
+  const res = await request(`/sessions/${encodeURIComponent(id)}/rename`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ title }),
+  });
+  const data = await readJson<{ ok?: unknown; id?: unknown; title?: unknown }>(res);
+  return {
+    ok: data.ok !== false,
+    id: typeof data.id === "string" && data.id ? data.id : id,
+    title: typeof data.title === "string" && data.title.trim() ? data.title.trim() : title,
+  };
+}
+
+export interface SessionSearchResult {
+  id: string;
+  title: string;
+  snippet: string;
+  updated_at: number;
+  match_count: number;
+}
+
+export async function searchSessions(query: string, limit = 30, signal?: AbortSignal): Promise<SessionSearchResult[]> {
+  const params = `q=${encodeURIComponent(query)}&limit=${encodeURIComponent(String(limit))}`;
+  const res = await request(`/sessions/search?${params}`, {
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+    signal,
+  });
+  const data = await readJson<unknown>(res);
+  const rawList = Array.isArray(data) ? data : isRecord(data) && Array.isArray(data.results) ? data.results : [];
+  const out: SessionSearchResult[] = [];
+  for (const entry of rawList) {
+    if (!isRecord(entry)) continue;
+    const id = typeof entry.id === "string" ? entry.id : "";
+    if (!id) continue;
+    out.push({
+      id,
+      title: typeof entry.title === "string" && entry.title.trim() ? entry.title : "新对话",
+      snippet: typeof entry.snippet === "string" ? entry.snippet : "",
+      updated_at: Number(entry.updated_at) || 0,
+      match_count: Math.max(1, Math.round(Number(entry.match_count) || 1)),
+    });
+  }
+  return out;
+}
+
+export interface ForkSessionOptions {
+  message_index: number;
+  include_message: boolean;
+  title?: string;
+}
+
+export async function forkSession(
+  id: string,
+  options: ForkSessionOptions,
+): Promise<{ session_id: string; title: string; copied_messages: number }> {
+  const body: Record<string, unknown> = {
+    message_index: options.message_index,
+    include_message: options.include_message,
+  };
+  if (options.title?.trim()) body.title = options.title.trim();
+  const res = await request(`/sessions/${encodeURIComponent(id)}/fork`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await readJson<{ session_id?: unknown; title?: unknown; copied_messages?: unknown }>(res);
+  const sessionId = typeof data.session_id === "string" && data.session_id ? data.session_id : "";
+  if (!sessionId) throw new ApiError(500, "后端未返回新分支会话 ID");
+  return {
+    session_id: sessionId,
+    title: typeof data.title === "string" ? data.title : "",
+    copied_messages: Number(data.copied_messages) || 0,
+  };
+}
+
+export async function continueSession(id: string): Promise<{ ok: boolean; session_id: string }> {
+  const res = await request(`/sessions/${encodeURIComponent(id)}/continue`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: "{}",
+  });
+  const data = await readJson<{ ok?: unknown; session_id?: unknown }>(res);
+  return {
+    ok: data.ok !== false,
+    session_id: typeof data.session_id === "string" && data.session_id ? data.session_id : id,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Attachments (raw-byte upload, direct binary download URL)
+// ---------------------------------------------------------------------------
+
+export interface AttachmentInfo {
+  id: string;
+  filename: string;
+  path: string;
+  media_type: string;
+  kind: MessageAttachmentKind;
+  size: number;
+}
+
+/**
+ * Upload one attachment as raw request bytes (NOT multipart/form-data).
+ * Endpoint: `POST /api/sessions/{id}/attachments?filename=...&media_type=...` (max 20 MB).
+ */
+export async function uploadAttachment(
+  sessionId: string,
+  file: File | Blob,
+  filename: string,
+  mediaType?: string,
+): Promise<AttachmentInfo> {
+  const mime = (mediaType || file.type || "application/octet-stream").trim() || "application/octet-stream";
+  const query = `filename=${encodeURIComponent(filename)}&media_type=${encodeURIComponent(mime)}`;
+  const url = `${BASE}/sessions/${encodeURIComponent(sessionId)}/attachments?${query}`;
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: { Accept: "application/json" },
+      body: file,
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") throw error;
+    throw new ApiError(0, "无法连接后端服务");
+  }
+  if (!res.ok) {
+    const detail = await readError(res);
+    if (res.status === 413) {
+      const suffix = detail && detail !== `请求失败（HTTP ${res.status}）` ? `（${detail}）` : "";
+      throw new ApiError(413, `文件超过 20MB 限制${suffix}`);
+    }
+    throw new ApiError(res.status, detail);
+  }
+  try {
+    const raw: unknown = await res.json();
+    const data = isRecord(raw) ? raw : {};
+    const id = typeof data.id === "string" && data.id ? data.id : "";
+    if (!id) throw new ApiError(res.status, "后端未返回附件 ID");
+    return {
+      id,
+      filename: typeof data.filename === "string" && data.filename ? data.filename : filename,
+      path: typeof data.path === "string" ? data.path : "",
+      media_type: typeof data.media_type === "string" && data.media_type ? data.media_type : mime,
+      kind: data.kind === "image" ? "image" : "file",
+      size: Number(data.size) || file.size,
+    };
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw new ApiError(res.status, "后端返回了无法解析的附件数据");
+  }
+}
+
+/** Download URL for a previously uploaded attachment. */
+export function attachmentDownloadUrl(sessionId: string, fileId: string): string {
+  return `${BASE}/attachments/${encodeURIComponent(sessionId)}/${encodeURIComponent(fileId)}`;
+}
+
+// ---------------------------------------------------------------------------
+// SSE parsing (fetch → ReadableStream → TextDecoder)
+// ---------------------------------------------------------------------------
+
+/** One decoded SSE frame: `id:` / `event:` / joined `data:` lines (comments ignored). */
+export interface SseMessage {
+  id?: string;
+  event?: string;
+  data: string;
+}
+
+/**
+ * Parse one SSE frame (lines separated by "\n"). Comment lines (`:...`) and blank lines are
+ * ignored; `data:` lines are joined, `id:` and `event:` fields are captured.
+ */
+export function parseSseMessage(frame: string): SseMessage | null {
+  let id: string | undefined;
+  let eventName: string | undefined;
+  const dataLines: string[] = [];
+  for (const rawLine of frame.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (!line || line.startsWith(":")) continue;
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? "" : line.slice(colon + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+    if (field === "data") dataLines.push(value);
+    else if (field === "id") id = value;
+    else if (field === "event") eventName = value;
+  }
+  if (dataLines.length === 0) return null;
+  return { id, event: eventName, data: dataLines.join("\n") };
+}
+
+/**
+ * Parse one SSE frame into a typed event. Returns null for non-JSON / typeless / id-only frames.
+ */
+export function parseSseFrame(frame: string): SseEvent | null {
+  const message = parseSseMessage(frame);
+  if (!message) return null;
+  const payload = message.data.trim();
+  if (!payload || payload === "[DONE]") return null;
+  try {
+    const parsed: unknown = JSON.parse(payload);
+    if (isRecord(parsed) && typeof parsed.type === "string") return parsed as unknown as SseEvent;
+  } catch {
+    // Malformed JSON frame — skip it rather than breaking the stream.
+  }
+  return null;
+}
+
+export interface SessionEventsOptions {
+  /** Resume cursor: replays buffered events with `seq > since`, then live. Omit for live-only. */
+  since?: number | null;
+  signal?: AbortSignal;
+  /** Called for each parsed event with its sequence number (from JSON `seq` or the SSE `id:` line). */
+  onEvent: (event: SseEvent, seq: number | null) => void;
+  /** Called once the HTTP response is open and events start flowing. */
+  onOpen?: () => void;
+  /** Called when the connection fails before/while streaming (never for deliberate aborts). */
+  onError?: (error: unknown) => void;
+}
+
+/**
+ * Open the long-lived session event stream (`GET /sessions/{id}/events[?since=N]`) and dispatch
+ * parsed events until the stream ends, errors, or `signal` aborts. Resolves when the server closes
+ * the stream cleanly; rejects on fetch/stream errors (rethrow of the error passed to `onError`).
+ */
+export async function openSessionEvents(sessionId: string, options: SessionEventsOptions): Promise<void> {
+  const { since, signal, onEvent, onOpen, onError } = options;
+  const cursor = typeof since === "number" && Number.isFinite(since) ? Math.max(0, Math.floor(since)) : null;
+  const query = cursor !== null ? `?since=${cursor}` : "";
+
+  let res: Response;
+  try {
+    res = await request(`/sessions/${encodeURIComponent(sessionId)}/events${query}`, {
+      headers: { Accept: "text/event-stream" },
+      cache: "no-store",
+      signal,
+    });
+    if (!res.ok) throw new ApiError(res.status, await readError(res));
+    if (!res.body) throw new ApiError(0, "事件流不可用");
+  } catch (error) {
+    if (!isAbortError(error) && !signal?.aborted) onError?.(error);
+    throw error;
+  }
+
+  onOpen?.();
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let reachedEnd = false;
+
+  const emitFrame = (frame: string) => {
+    const message = parseSseMessage(frame);
+    if (!message) return;
+    const payload = message.data.trim();
+    if (!payload || payload === "[DONE]") return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      return; // Malformed JSON frame — skip it rather than breaking the stream.
+    }
+    if (!isRecord(parsed) || typeof parsed.type !== "string") return;
+    const event = parsed as unknown as SseEvent;
+    let seq: number | null = typeof event.seq === "number" && Number.isFinite(event.seq) ? event.seq : null;
+    if (seq === null && message.id !== undefined && /^\d+$/.test(message.id.trim())) {
+      seq = Number(message.id.trim());
+    }
+    onEvent(event, seq);
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        reachedEnd = true;
+        break;
+      }
+      if (value) buffer += decoder.decode(value, { stream: true });
+      buffer = buffer.replace(/\r\n/g, "\n");
+      let sep = buffer.indexOf("\n\n");
+      while (sep !== -1) {
+        const frame = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        emitFrame(frame);
+        sep = buffer.indexOf("\n\n");
+      }
+    }
+    buffer += decoder.decode();
+    buffer = buffer.replace(/\r\n/g, "\n");
+    if (buffer.trim()) emitFrame(buffer);
+  } catch (error) {
+    if (!signal?.aborted && !isAbortError(error)) onError?.(error);
+    throw error;
+  } finally {
+    if (!reachedEnd) {
+      // Consumer stopped early (abort/unmount): tell the browser we no longer need the body.
+      try {
+        await reader.cancel();
+      } catch {
+        // Stream already closed / errored — nothing to cancel.
+      }
+    }
+    reader.releaseLock();
+  }
+}
+
+/**
+ * Incrementally decode an SSE response body into events. Frames are separated by a blank line
+ * (`\n\n`, tolerating `\r\n`); partial chunks are buffered until the separator arrives.
+ * Kept for any caller that still consumes a raw text/event-stream Response.
+ */
+export async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator<SseEvent> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let reachedEnd = false;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        reachedEnd = true;
+        break;
+      }
+      if (value) buffer += decoder.decode(value, { stream: true });
+      buffer = buffer.replace(/\r\n/g, "\n");
+      let sep = buffer.indexOf("\n\n");
+      while (sep !== -1) {
+        const frame = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        const event = parseSseFrame(frame);
+        if (event) yield event;
+        sep = buffer.indexOf("\n\n");
+      }
+    }
+    buffer += decoder.decode();
+    buffer = buffer.replace(/\r\n/g, "\n");
+    if (buffer.trim()) {
+      const event = parseSseFrame(buffer);
+      if (event) yield event;
+    }
+  } finally {
+    if (!reachedEnd) {
+      // The consumer stopped early (e.g. after `done`): tell the browser we no longer need the body.
+      try {
+        await reader.cancel();
+      } catch {
+        // Stream already closed / errored — nothing to cancel.
+      }
+    }
+    reader.releaseLock();
+  }
+}

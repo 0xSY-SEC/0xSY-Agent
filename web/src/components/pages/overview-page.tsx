@@ -1,0 +1,389 @@
+"use client";
+
+import {
+  Bot,
+  ChevronRight,
+  Cpu,
+  FolderGit2,
+  GitBranch,
+  MessageSquare,
+  Settings,
+  Shield,
+  Sparkles,
+  SquarePen,
+  Wrench,
+} from "lucide-react";
+import type * as React from "react";
+import { AppLink } from "@/components/app-link";
+import { useAppStore } from "@/components/app-store";
+import { ConnectionBanner, PageContainer, PageHeader } from "@/components/page-chrome";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { formatDateTime, formatRelativeTime, shortModelName } from "@/lib/format";
+import { cwdBasename } from "@/lib/nav";
+import { toolVisual } from "@/lib/tool-meta";
+import { cn } from "@/lib/utils";
+
+const RECENT_LIMIT = 8;
+
+function StatCard({
+  label,
+  value,
+  hint,
+  icon: Icon,
+  loading,
+}: {
+  label: string;
+  value: React.ReactNode;
+  hint: string;
+  icon: React.ComponentType<{ className?: string }>;
+  loading: boolean;
+}) {
+  return (
+    <Card className="gap-3 py-5">
+      <CardHeader className="px-5">
+        <CardDescription className="flex items-center justify-between gap-2 text-xs font-medium">
+          <span>{label}</span>
+          <span className="flex size-7 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+            <Icon className="size-3.5" />
+          </span>
+        </CardDescription>
+        <CardTitle className="text-3xl font-semibold tracking-tight tabular-nums">
+          {loading ? <Skeleton className="h-8 w-14" /> : value}
+        </CardTitle>
+      </CardHeader>
+      <CardFooter className="px-5 text-xs text-muted-foreground">
+        <span className="truncate" title={hint}>
+          {loading ? <Skeleton className="h-3.5 w-32" /> : hint}
+        </span>
+      </CardFooter>
+    </Card>
+  );
+}
+
+function EnvRow({
+  label,
+  icon: Icon,
+  children,
+}: {
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="flex flex-col gap-1 py-3 first:pt-0 last:pb-0 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
+      <dt className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+        <Icon className="size-3.5" />
+        {label}
+      </dt>
+      <dd className="min-w-0 text-sm sm:text-right">{children}</dd>
+    </div>
+  );
+}
+
+export function OverviewPage() {
+  const { meta, sessions, loading, error, refreshAll } = useAppStore();
+
+  const tools = meta?.tools ?? [];
+  const skills = meta?.skills ?? [];
+  const agents = meta?.agents ?? [];
+  const recent = sessions.slice(0, RECENT_LIMIT);
+  const latest = sessions[0];
+  const totalMessages = sessions.reduce((sum, s) => sum + s.message_count, 0);
+  const categories = Array.from(new Set(tools.map((t) => toolVisual(t.name).category))).slice(0, 4);
+  const metaUnavailable = !loading && !meta;
+  const serviceBadge = loading ? (
+    <Badge variant="outline" className="gap-1.5 font-normal text-muted-foreground">
+      <span className="size-1.5 rounded-full bg-muted-foreground/50" />
+      正在连接
+    </Badge>
+  ) : error || !meta ? (
+    <Badge variant="outline" className="gap-1.5 border-destructive/30 font-normal text-destructive">
+      <span className="size-1.5 rounded-full bg-destructive" />
+      服务未连接
+    </Badge>
+  ) : (
+    <Badge variant="outline" className="gap-1.5 font-normal text-muted-foreground">
+      <span className="size-1.5 rounded-full bg-emerald-500" />
+      服务运行中
+    </Badge>
+  );
+
+  return (
+    <PageContainer className="max-w-7xl">
+      <PageHeader
+        title="概览"
+        description="0xSY Agent 控制台 · 环境状态与最近会话一览"
+        badge={serviceBadge}
+        actions={
+          <Button asChild>
+            <AppLink href="/chat">
+              <SquarePen />
+              新建对话
+            </AppLink>
+          </Button>
+        }
+      />
+
+      {error ? <ConnectionBanner onRetry={() => void refreshAll()} /> : null}
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <StatCard
+          label="会话数"
+          icon={MessageSquare}
+          loading={loading}
+          value={sessions.length}
+          hint={
+            metaUnavailable
+              ? "后端未连接，暂无数据"
+              : latest
+                ? `最近更新 ${formatRelativeTime(latest.updated_at)} · 共 ${totalMessages} 条消息`
+                : "暂无会话记录"
+          }
+        />
+        <StatCard
+          label="可用工具"
+          icon={Wrench}
+          loading={loading}
+          value={metaUnavailable ? "—" : tools.length}
+          hint={metaUnavailable ? "后端未连接，暂无数据" : categories.length ? categories.join(" · ") : "暂无可用工具"}
+        />
+        <StatCard
+          label="技能"
+          icon={Sparkles}
+          loading={loading}
+          value={metaUnavailable ? "—" : skills.length}
+          hint={
+            metaUnavailable
+              ? "后端未连接，暂无数据"
+              : skills.length
+                ? skills
+                    .slice(0, 3)
+                    .map((s) => s.name)
+                    .join(" · ")
+                : "暂无可用技能"
+          }
+        />
+        <StatCard
+          label="Agents"
+          icon={Bot}
+          loading={loading}
+          value={metaUnavailable ? "—" : agents.length}
+          hint={
+            metaUnavailable
+              ? "后端未连接，暂无数据"
+              : agents.length
+                ? agents
+                    .slice(0, 3)
+                    .map((a) => a.name)
+                    .join(" · ")
+                : "暂无可用 Agents"
+          }
+        />
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3 lg:gap-5">
+        <Card className="gap-0 overflow-hidden py-0 lg:col-span-2">
+          <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
+            <CardTitle className="text-base">最近会话</CardTitle>
+            <CardDescription>点击任意会话继续对话</CardDescription>
+            <CardAction>
+              <Button variant="outline" size="sm" asChild>
+                <AppLink href="/chat">
+                  <SquarePen />
+                  新建对话
+                </AppLink>
+              </Button>
+            </CardAction>
+          </CardHeader>
+          <CardContent className="px-0">
+            {loading ? (
+              <div className="space-y-4 p-5">
+                {[0, 1, 2, 3].map((index) => (
+                  <div key={index} className="flex items-center gap-3">
+                    <Skeleton className="size-8 shrink-0 rounded-lg" />
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <Skeleton className="h-4 w-1/3" />
+                      <Skeleton className="h-3 w-1/2" />
+                    </div>
+                    <Skeleton className="h-3 w-14" />
+                  </div>
+                ))}
+              </div>
+            ) : recent.length === 0 ? (
+              <Empty className="py-10 md:py-12">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <MessageSquare />
+                  </EmptyMedia>
+                  <EmptyTitle>还没有会话</EmptyTitle>
+                  <EmptyDescription>
+                    {error ? "后端未连接，暂时无法读取会话列表。" : "开始第一段对话，会话会出现在这里。"}
+                  </EmptyDescription>
+                </EmptyHeader>
+                <EmptyContent className="items-center">
+                  <Button size="sm" asChild>
+                    <AppLink href="/chat">
+                      <SquarePen />
+                      新建对话
+                    </AppLink>
+                  </Button>
+                </EmptyContent>
+              </Empty>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow className="hover:bg-transparent">
+                    <TableHead className="h-9 w-full pl-5 text-xs font-medium text-muted-foreground">会话</TableHead>
+                    <TableHead className="hidden h-9 w-20 text-right text-xs font-medium text-muted-foreground sm:table-cell">
+                      消息数
+                    </TableHead>
+                    <TableHead className="h-9 w-24 text-right text-xs font-medium text-muted-foreground">
+                      更新时间
+                    </TableHead>
+                    <TableHead className="h-9 w-10 pr-5">
+                      <span className="sr-only">打开</span>
+                    </TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {recent.map((session) => (
+                    <TableRow key={session.id} className="group relative cursor-pointer">
+                      <TableCell className="w-full max-w-0 py-3 pl-5">
+                        <div className="flex min-w-0 items-center gap-3">
+                          <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border bg-muted/40 text-muted-foreground">
+                            <MessageSquare className="size-3.5" />
+                          </div>
+                          <div className="min-w-0">
+                            <AppLink
+                              href={`/chat?session=${encodeURIComponent(session.id)}`}
+                              className="block truncate text-sm font-medium outline-none after:absolute after:inset-0 focus-visible:underline"
+                            >
+                              {session.title}
+                            </AppLink>
+                            <span className="block truncate font-mono text-[11px] text-muted-foreground">
+                              {session.id}
+                            </span>
+                          </div>
+                        </div>
+                      </TableCell>
+                      <TableCell className="hidden py-3 text-right text-sm tabular-nums text-muted-foreground sm:table-cell">
+                        {session.message_count}
+                      </TableCell>
+                      <TableCell
+                        className="whitespace-nowrap py-3 text-right text-xs text-muted-foreground"
+                        title={formatDateTime(session.updated_at)}
+                      >
+                        {formatRelativeTime(session.updated_at) || "—"}
+                      </TableCell>
+                      <TableCell className="py-3 pr-5 text-right text-muted-foreground">
+                        <ChevronRight className="ml-auto size-4 transition-transform group-hover:translate-x-0.5" />
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </CardContent>
+          {sessions.length > RECENT_LIMIT ? (
+            <CardFooter className="border-t px-5 py-3 text-xs text-muted-foreground [.border-t]:pt-3">
+              仅显示最近 {RECENT_LIMIT} 条会话，共 {sessions.length} 条
+            </CardFooter>
+          ) : null}
+        </Card>
+
+        <Card className="gap-0 overflow-hidden py-0">
+          <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
+            <CardTitle className="text-base">当前环境</CardTitle>
+            <CardDescription>来自后端的实时配置</CardDescription>
+            <CardAction>
+              <Button variant="ghost" size="icon-sm" asChild>
+                <AppLink href="/settings" aria-label="打开设置" title="设置">
+                  <Settings />
+                </AppLink>
+              </Button>
+            </CardAction>
+          </CardHeader>
+          <CardContent className="px-5 py-4">
+            {loading && !meta ? (
+              <div className="space-y-4 py-1">
+                {[0, 1, 2, 3, 4].map((index) => (
+                  <div key={index} className="flex items-center justify-between gap-4">
+                    <Skeleton className="h-3.5 w-16" />
+                    <Skeleton className="h-3.5 w-28" />
+                  </div>
+                ))}
+              </div>
+            ) : meta ? (
+              <dl className="divide-y">
+                <EnvRow label="模型" icon={Cpu}>
+                  <span className="font-mono text-xs break-all" title={meta.model}>
+                    {shortModelName(meta.model) || "—"}
+                  </span>
+                </EnvRow>
+                <EnvRow label="工作目录" icon={FolderGit2}>
+                  <span className="font-mono text-xs break-all" title={meta.cwd}>
+                    {meta.cwd || "—"}
+                  </span>
+                </EnvRow>
+                <EnvRow label="权限模式" icon={Shield}>
+                  {meta.permission_mode ? (
+                    <Badge variant="outline" className="font-mono text-[11px] font-normal">
+                      {meta.permission_mode}
+                    </Badge>
+                  ) : (
+                    <span className="text-muted-foreground">—</span>
+                  )}
+                </EnvRow>
+                <EnvRow label="版本" icon={GitBranch}>
+                  <span className="font-mono text-xs">{meta.version || "—"}</span>
+                </EnvRow>
+                <EnvRow label="协调器" icon={Bot}>
+                  <Badge variant={meta.coordinator_mode ? "default" : "secondary"} className="text-[11px] font-normal">
+                    {meta.coordinator_mode ? "已启用" : "未启用"}
+                  </Badge>
+                </EnvRow>
+              </dl>
+            ) : (
+              <div className="py-8 text-center text-sm text-muted-foreground">暂未获取到环境信息</div>
+            )}
+          </CardContent>
+          <CardFooter className="border-t px-5 py-3 text-xs text-muted-foreground [.border-t]:pt-3">
+            <div className="flex w-full items-center justify-between gap-2">
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                <span
+                  className={cn(
+                    "size-1.5 shrink-0 rounded-full",
+                    loading ? "bg-muted-foreground/50" : error || !meta ? "bg-destructive" : "bg-emerald-500",
+                  )}
+                />
+                <span className="truncate">
+                  {loading
+                    ? "正在检查服务…"
+                    : error || !meta
+                      ? "服务未连接"
+                      : `已连接 · ${cwdBasename(meta.cwd) || meta.name}`}
+                </span>
+              </span>
+              <AppLink href="/settings" className="shrink-0 font-medium text-foreground hover:underline">
+                全部设置
+              </AppLink>
+            </div>
+          </CardFooter>
+        </Card>
+      </div>
+    </PageContainer>
+  );
+}

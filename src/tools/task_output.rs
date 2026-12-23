@@ -1,0 +1,793 @@
+//! `task_output` tool: inspect a background task (design doc §2.7).
+//!
+//! With `block=true` (the default) the call waits until the task reaches a terminal status
+//! or `timeout_ms` elapses (default 600 000 ms), using the registry's version channel
+//! ([`TaskRegistry::wait_for_terminal`]). With `block=false` it returns immediately. The
+//! output shows the status plus the result (completed), the error (failed), or the recent
+//! progress (running: status, agent type, elapsed seconds, pending message count).
+
+use crate::prompts::TOOL_TASK_OUTPUT;
+use crate::tasks::{TaskKind, TaskRegistry, TaskState, TaskStatus};
+use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
+use crate::tools::util::input_schema_for;
+use async_trait::async_trait;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::time::Duration;
+
+/// Default maximum wait for `block=true` when the model does not pass `timeout_ms`.
+pub const DEFAULT_TASK_OUTPUT_TIMEOUT_MS: u64 = 600_000;
+/// Default number of bytes returned per incremental read of a Bash task log.
+pub const DEFAULT_BASH_LIMIT_BYTES: u64 = 32_768;
+/// Smallest accepted `limit_bytes` value.
+pub const MIN_BASH_LIMIT_BYTES: u64 = 1_024;
+/// Largest accepted `limit_bytes` value.
+pub const MAX_BASH_LIMIT_BYTES: u64 = 131_072;
+/// Cap on how long `task_output` blocks waiting for new Bash log output or process exit.
+pub const MAX_BASH_BLOCK_WAIT_MS: u64 = 5_000;
+
+pub const TASK_OUTPUT_DESCRIPTION: &str = "Get the status and output of a background task (an agent \
+launched with the `agent` tool and `run_in_background=true`, or a background command launched with `bash` and \
+`run_in_background=true`). For background agents, `block=true` (default) waits until the task finishes or \
+`timeout_ms` elapses (default 600000 ms) and returns the result/error/progress. For background commands, \
+reads incremental log output from byte `offset` (default 0, use `next_offset` from the previous read to \
+continue without re-reading bytes), up to `limit_bytes` (default 32768, clamped to 1024..=131072); with \
+`block=true` waits up to 5s (or `timeout_ms` if smaller) for new output or completion. Set `block=false` to \
+return the current status and any new output immediately.";
+
+/// Input schema for the `task_output` tool.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskOutputInput {
+    /// Task id / agent id of the background task.
+    pub task_id: String,
+    /// Wait for the task to finish (default true). Set false to return the current state.
+    #[serde(default)]
+    pub block: Option<bool>,
+    /// Maximum wait time in milliseconds when block=true (default 600000).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Byte offset in the log file to start reading from (Bash tasks only, default 0).
+    #[serde(default)]
+    pub offset: Option<u64>,
+    /// Maximum number of bytes to read per call for Bash tasks (default 32768, clamped 1024..=131072).
+    #[serde(default)]
+    pub limit_bytes: Option<u64>,
+}
+
+struct ParsedTaskOutput {
+    task_id: String,
+    block: bool,
+    timeout_ms: u64,
+    offset: u64,
+    limit_bytes: u64,
+}
+
+fn parse_input(input: &Value) -> Result<ParsedTaskOutput, String> {
+    let task_id = match input.get("task_id") {
+        Some(Value::String(id)) if !id.trim().is_empty() => id.trim().to_string(),
+        Some(Value::String(_)) => return Err("task_output: `task_id` must not be empty".to_string()),
+        Some(_) => return Err("task_output: `task_id` must be a string".to_string()),
+        None => return Err("task_output: `task_id` is required".to_string()),
+    };
+    let block = match input.get("block") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err("task_output: `block` must be a boolean".to_string()),
+    };
+    let timeout_ms = match input.get("timeout_ms") {
+        None | Some(Value::Null) => DEFAULT_TASK_OUTPUT_TIMEOUT_MS,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| "task_output: `timeout_ms` must be a non-negative integer".to_string())?,
+    };
+    let offset = match input.get("offset") {
+        None | Some(Value::Null) => 0,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| "task_output: `offset` must be a non-negative integer".to_string())?,
+    };
+    let limit_bytes = match input.get("limit_bytes") {
+        None | Some(Value::Null) => DEFAULT_BASH_LIMIT_BYTES,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| "task_output: `limit_bytes` must be a non-negative integer".to_string())?
+            .clamp(MIN_BASH_LIMIT_BYTES, MAX_BASH_LIMIT_BYTES),
+    };
+    Ok(ParsedTaskOutput { task_id, block, timeout_ms, offset, limit_bytes })
+}
+
+fn registry<'a>(ctx: &'a ToolContext) -> Result<&'a TaskRegistry, ToolError> {
+    ctx.tasks
+        .as_deref()
+        .ok_or_else(|| ToolError::new("task_output: task registry is not available"))
+}
+
+/// Render a task state for the model: status always, plus result / error / progress.
+pub(crate) fn format_task_output(task: &TaskState) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("Task: {}\n", task.id));
+    out.push_str(&format!("Status: {}\n", task.status.as_str()));
+    out.push_str(&format!("Description: {}\n", task.description));
+    out.push_str(&format!("Agent type: {}\n", task.agent_type));
+    match task.status {
+        TaskStatus::Completed => {
+            out.push_str(&format!(
+                "Turns: {}, input_tokens: {}, output_tokens: {}, duration_ms: {}\n",
+                task.turns, task.input_tokens, task.output_tokens, task.duration_ms
+            ));
+            out.push_str("Result:\n");
+            out.push_str(task.result.as_deref().unwrap_or(""));
+        }
+        TaskStatus::Failed => {
+            out.push_str("Error:\n");
+            out.push_str(task.error.as_deref().unwrap_or("(unknown error)"));
+            if let Some(result) = task.result.as_deref().filter(|text| !text.is_empty()) {
+                out.push_str("\nPartial result:\n");
+                out.push_str(result);
+            }
+        }
+        TaskStatus::Killed => {
+            out.push_str("The task was stopped before completion.\n");
+            if let Some(result) = task.result.as_deref().filter(|text| !text.is_empty()) {
+                out.push_str("Partial result:\n");
+                out.push_str(result);
+            }
+        }
+        TaskStatus::Pending | TaskStatus::Running => {
+            let elapsed_ms = task.elapsed_ms();
+            out.push_str(&format!("Running for: {:.1}s\n", elapsed_ms as f64 / 1000.0));
+            out.push_str(&format!("Pending messages: {}\n", task.pending_messages.len()));
+            out.push_str(&format!("Output file: {}\n", task.output_file.display()));
+            if let Some(result) = task.result.as_deref().filter(|text| !text.is_empty()) {
+                out.push_str("Partial result:\n");
+                out.push_str(result);
+            }
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// Result of reading one incremental slice of a Bash task log.
+pub(crate) struct BashLogSlice {
+    pub text: String,
+    pub next_offset: u64,
+    pub file_len: u64,
+    pub status: TaskStatus,
+}
+
+impl BashLogSlice {
+    pub fn is_eof(&self) -> bool {
+        self.status.is_terminal() && self.next_offset >= self.file_len
+    }
+}
+
+/// Length in bytes of the prefix of `buf` that is safe to emit without splitting an
+/// incomplete trailing UTF-8 code point. Held-back trailing bytes are left for the next read
+/// so `next_offset` only advances by the bytes actually emitted. Interior invalid bytes (not
+/// caused by chunk boundaries) still advance by 1 byte so binary output cannot stall the cursor.
+pub(crate) fn utf8_complete_prefix_len(buf: &[u8]) -> usize {
+    let mut i = 0;
+    let mut good = 0;
+    while i < buf.len() {
+        let b = buf[i];
+        let width = if b < 0x80 {
+            1
+        } else if b >> 5 == 0b110 {
+            2
+        } else if b >> 4 == 0b1110 {
+            3
+        } else if b >> 3 == 0b11110 && b <= 0xF4 {
+            4
+        } else {
+            1
+        };
+        if i + width > buf.len() {
+            // Incomplete code point at the very end of this chunk: hold back for next read.
+            break;
+        }
+        if std::str::from_utf8(&buf[i..i + width]).is_ok() {
+            good = i + width;
+        } else {
+            good = i + 1;
+        }
+        i += width;
+    }
+    good
+}
+
+fn read_file_slice(path: &Path, offset: u64, limit_bytes: u64) -> (u64, u64, String) {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (0, offset, String::new());
+    };
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = offset.min(file_len);
+    if start >= file_len {
+        return (file_len, start, String::new());
+    }
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return (file_len, start, String::new());
+    }
+    let mut buf = Vec::new();
+    if file.take(limit_bytes).read_to_end(&mut buf).is_err() {
+        return (file_len, start, String::new());
+    }
+    let valid = utf8_complete_prefix_len(&buf);
+    let text = String::from_utf8_lossy(&buf[..valid]).into_owned();
+    (file_len, start + valid as u64, text)
+}
+
+/// Read one non-blocking incremental slice of a Bash task's log file starting at `offset`.
+pub(crate) fn read_bash_log_once(task: &TaskState, offset: u64, limit_bytes: u64) -> BashLogSlice {
+    let limit = limit_bytes.clamp(MIN_BASH_LIMIT_BYTES, MAX_BASH_LIMIT_BYTES);
+    let (file_len, next_offset, text) = read_file_slice(&task.output_file, offset, limit);
+    BashLogSlice { text, next_offset, file_len, status: task.status }
+}
+
+/// Read incremental Bash log output, optionally waiting (at most 5s or `timeout_ms` if smaller)
+/// for new output to appear or for the task to reach a terminal status.
+pub(crate) async fn read_bash_log(
+    registry: &TaskRegistry,
+    task: &TaskState,
+    offset: u64,
+    limit_bytes: u64,
+    block: bool,
+    timeout_ms: u64,
+) -> BashLogSlice {
+    let limit = limit_bytes.clamp(MIN_BASH_LIMIT_BYTES, MAX_BASH_LIMIT_BYTES);
+    let current = registry.get(&task.id).unwrap_or_else(|| task.clone());
+    let mut out = read_bash_log_once(&current, offset, limit);
+    if block && out.text.is_empty() && !out.status.is_terminal() {
+        let max_wait = Duration::from_millis(timeout_ms.min(MAX_BASH_BLOCK_WAIT_MS));
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
+            let Some(latest) = registry.get(&task.id) else { break };
+            let chunk = read_bash_log_once(&latest, offset, limit);
+            let finished = !chunk.text.is_empty()
+                || chunk.status.is_terminal()
+                || tokio::time::Instant::now() >= deadline;
+            out = chunk;
+            if finished {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The `task_output` tool.
+#[derive(Debug, Default, Clone)]
+pub struct TaskOutputTool;
+
+impl TaskOutputTool {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl Tool for TaskOutputTool {
+    fn name(&self) -> &str {
+        TOOL_TASK_OUTPUT
+    }
+
+    fn description(&self) -> &str {
+        TASK_OUTPUT_DESCRIPTION
+    }
+
+    fn input_schema(&self) -> Value {
+        input_schema_for::<TaskOutputInput>()
+    }
+
+    fn is_read_only(&self, _input: &Value) -> bool {
+        true
+    }
+
+    fn is_concurrency_safe(&self, _input: &Value) -> bool {
+        true
+    }
+
+    fn validate_input(&self, input: &Value, _ctx: &ToolContext) -> Result<(), String> {
+        parse_input(input).map(|_| ())
+    }
+
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+        let parsed = parse_input(&input).map_err(ToolError::new)?;
+        let registry = registry(ctx)?;
+        if registry.get(&parsed.task_id).is_none() {
+            return Err(ToolError::new(format!(
+                "task_output: unknown task id `{}`",
+                parsed.task_id
+            )));
+        }
+
+        if let Some(initial) = registry.get(&parsed.task_id).filter(|t| t.kind == TaskKind::Bash) {
+            let slice = read_bash_log(
+                registry,
+                &initial,
+                parsed.offset,
+                parsed.limit_bytes,
+                parsed.block,
+                parsed.timeout_ms,
+            )
+            .await;
+            let body = if slice.text.is_empty() {
+                "(no new output)".to_string()
+            } else {
+                slice.text.clone()
+            };
+            let content = format!(
+                "[bash task {} status={} next_offset={} eof={}]\n{}",
+                initial.id,
+                slice.status.as_str(),
+                slice.next_offset,
+                slice.is_eof(),
+                body
+            );
+            let summary = format!(
+                "task {} → {} (next_offset={})",
+                initial.id,
+                slice.status.as_str(),
+                slice.next_offset
+            );
+            return Ok(ToolResult::ok(content).with_summary(summary));
+        }
+
+        let state = if parsed.block {
+            registry
+                .wait_for_terminal(&parsed.task_id, Duration::from_millis(parsed.timeout_ms))
+                .await
+                .ok_or_else(|| {
+                    ToolError::new(format!("task_output: unknown task id `{}`", parsed.task_id))
+                })?
+        } else {
+            registry.get(&parsed.task_id).ok_or_else(|| {
+                ToolError::new(format!("task_output: unknown task id `{}`", parsed.task_id))
+            })?
+        };
+
+        let summary = if state.status.is_terminal() {
+            format!("task {} → {}", state.id, state.status.as_str())
+        } else {
+            format!(
+                "task {} → {} ({:.1}s)",
+                state.id,
+                state.status.as_str(),
+                state.elapsed_ms() as f64 / 1000.0
+            )
+        };
+        Ok(ToolResult::ok(format_task_output(&state)).with_summary(summary))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tasks::TaskState;
+    use crate::tools::contract::ToolContext;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn ctx_with_registry() -> (ToolContext, Arc<TaskRegistry>) {
+        let registry = Arc::new(TaskRegistry::new());
+        let ctx = ToolContext {
+            caller_id: None,
+            session_id: None,
+            cwd: PathBuf::from("."),
+            bash_timeout_ms: 1_000,
+            max_result_size_chars: 30_000,
+            tool_output_dir: std::env::temp_dir(),
+            parent_agent: None,
+            parent_tool_use_id: None,
+            subagent_event_tx: None,
+            skills: None,
+            tasks: Some(Arc::clone(&registry)),
+            tools: None,
+        };
+        (ctx, registry)
+    }
+
+    fn running_task(id: &str, description: &str) -> TaskState {
+        let mut task = TaskState::new_agent(
+            id,
+            description,
+            "explore",
+            "test-model",
+            PathBuf::from(format!("/tmp/agents/{id}.jsonl")),
+        );
+        task.status = TaskStatus::Running;
+        task
+    }
+
+    #[test]
+    fn schema_and_flags() {
+        let tool = TaskOutputTool::new();
+        let input = serde_json::json!({});
+        assert_eq!(tool.name(), "task_output");
+        assert!(tool.is_read_only(&input));
+        assert!(tool.is_concurrency_safe(&input));
+        let schema = tool.input_schema();
+        assert_eq!(schema["required"], serde_json::json!(["task_id"]));
+        assert!(schema["properties"]["block"].is_object());
+        assert!(schema["properties"]["timeout_ms"].is_object());
+        assert!(tool.validate_input(&serde_json::json!({"task_id": "a1"}), &ctx_with_registry().0).is_ok());
+        assert!(tool.validate_input(&serde_json::json!({}), &ctx_with_registry().0).is_err());
+        assert!(tool.validate_input(&serde_json::json!({"task_id": " "}), &ctx_with_registry().0).is_err());
+        assert!(
+            tool.validate_input(&serde_json::json!({"task_id": "a1", "block": "yes"}), &ctx_with_registry().0)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_task_and_missing_registry_are_errors() {
+        let tool = TaskOutputTool::new();
+        let (ctx, _registry) = ctx_with_registry();
+        let err = tool
+            .call(serde_json::json!({"task_id": "nope"}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("unknown task id `nope`"), "{}", err.message);
+
+        let mut bare = ctx.clone();
+        bare.tasks = None;
+        let err = tool.call(serde_json::json!({"task_id": "a1"}), &bare).await.unwrap_err();
+        assert!(err.message.contains("task registry is not available"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn non_blocking_returns_completed_failed_and_running_views() {
+        let tool = TaskOutputTool::new();
+        let (ctx, registry) = ctx_with_registry();
+
+        // Completed task.
+        registry.register(running_task("a1", "list files"));
+        registry.update("a1", |task| {
+            task.turns = 2;
+            task.input_tokens = 24;
+            task.output_tokens = 14;
+            task.duration_ms = 300;
+        });
+        registry.complete("a1", "alpha.txt, beta.txt");
+        let result = tool
+            .call(serde_json::json!({"task_id": "a1", "block": false}), &ctx)
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        assert!(result.content.contains("Status: completed"), "{}", result.content);
+        assert!(result.content.contains("Result:\nalpha.txt, beta.txt"), "{}", result.content);
+        assert!(result.content.contains("Turns: 2, input_tokens: 24, output_tokens: 14"), "{}", result.content);
+        assert_eq!(result.summary.as_deref(), Some("task a1 → completed"));
+
+        // Failed task.
+        registry.register(running_task("a2", "flaky"));
+        registry.fail("a2", "subagent `explore` failed: boom");
+        let result = tool
+            .call(serde_json::json!({"task_id": "a2", "block": false}), &ctx)
+            .await
+            .unwrap();
+        assert!(result.content.contains("Status: failed"), "{}", result.content);
+        assert!(result.content.contains("Error:\nsubagent `explore` failed: boom"), "{}", result.content);
+
+        // Running task: progress view with elapsed seconds and pending message count.
+        registry.register(running_task("a3", "long job"));
+        registry.update("a3", |task| {
+            task.start_time = task.start_time.saturating_sub(2_000);
+            task.pending_messages.push("hello".into());
+        });
+        let result = tool
+            .call(serde_json::json!({"task_id": "a3", "block": false}), &ctx)
+            .await
+            .unwrap();
+        assert!(result.content.contains("Status: running"), "{}", result.content);
+        assert!(result.content.contains("Agent type: explore"), "{}", result.content);
+        assert!(result.content.contains("Running for: 2."), "{}", result.content);
+        assert!(result.content.contains("Pending messages: 1"), "{}", result.content);
+        let summary = result.summary.clone().unwrap();
+        assert!(summary.starts_with("task a3 → running"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn blocking_waits_for_completion() {
+        let tool = TaskOutputTool::new();
+        let (ctx, registry) = ctx_with_registry();
+        registry.register(running_task("a4", "wait for me"));
+
+        let completer = Arc::clone(&registry);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            completer.complete("a4", "finished while blocked");
+        });
+
+        let started = std::time::Instant::now();
+        let result = tool
+            .call(serde_json::json!({"task_id": "a4", "timeout_ms": 5_000}), &ctx)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5), "must wake on completion");
+        assert!(result.content.contains("Status: completed"), "{}", result.content);
+        assert!(result.content.contains("finished while blocked"), "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn blocking_times_out_and_reports_running_progress() {
+        let tool = TaskOutputTool::new();
+        let (ctx, registry) = ctx_with_registry();
+        registry.register(running_task("a5", "slow job"));
+
+        let started = std::time::Instant::now();
+        let result = tool
+            .call(serde_json::json!({"task_id": "a5", "block": true, "timeout_ms": 50}), &ctx)
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(40), "must wait for the timeout");
+        assert!(!result.is_error);
+        assert!(result.content.contains("Status: running"), "{}", result.content);
+        assert!(result.content.contains("Running for: "), "{}", result.content);
+        assert!(result.content.contains("Pending messages: 0"), "{}", result.content);
+    }
+
+    #[test]
+    fn utf8_complete_prefix_len_never_splits_a_char() {
+        let s = "A中B文C🚀Dé";
+        let bytes = s.as_bytes();
+        for end in 0..=bytes.len() {
+            let n = utf8_complete_prefix_len(&bytes[..end]);
+            assert!(n <= end);
+            assert!(std::str::from_utf8(&bytes[..n]).is_ok(), "valid prefix at {end} -> {n}");
+            assert!(end - n < 4, "at most 3 bytes held back at {end}, got n={n}");
+        }
+        // Chunked reading with any chunk size >= 4 (always satisfied by MIN_BASH_LIMIT_BYTES = 1024)
+        // reassembles the exact original string and always makes progress.
+        for chunk in 4..=bytes.len() {
+            let mut cursor = 0usize;
+            let mut reassembled = Vec::new();
+            while cursor < bytes.len() {
+                let end = (cursor + chunk).min(bytes.len());
+                let n = utf8_complete_prefix_len(&bytes[cursor..end]);
+                assert!(n > 0, "must always make progress when >= 4 bytes remain or file is complete");
+                reassembled.extend_from_slice(&bytes[cursor..cursor + n]);
+                cursor += n;
+            }
+            assert_eq!(String::from_utf8(reassembled).unwrap(), s, "chunk size {chunk}");
+        }
+    }
+
+    struct BashTestCtx {
+        dir: PathBuf,
+        task_ids: Vec<String>,
+        ctx: ToolContext,
+        registry: Arc<TaskRegistry>,
+    }
+
+    impl BashTestCtx {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("oxsy-taskout-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let registry = Arc::new(TaskRegistry::new());
+            let ctx = ToolContext {
+                caller_id: None,
+                session_id: Some("sess-inc-test".to_string()),
+                cwd: dir.clone(),
+                bash_timeout_ms: 5_000,
+                max_result_size_chars: 30_000,
+                tool_output_dir: dir.join("tool-output"),
+                parent_agent: None,
+                parent_tool_use_id: None,
+                subagent_event_tx: None,
+                skills: None,
+                tasks: Some(Arc::clone(&registry)),
+                tools: None,
+            };
+            Self { dir, task_ids: Vec::new(), ctx, registry }
+        }
+
+        async fn launch(&mut self, command: &str) -> String {
+            let result = crate::tools::bash::BashTool::new()
+                .call(
+                    serde_json::json!({"command": command, "run_in_background": true}),
+                    &self.ctx,
+                )
+                .await
+                .unwrap();
+            assert!(!result.is_error, "{}", result.content);
+            assert!(result.content.contains("Background command started."), "{}", result.content);
+            let id = result
+                .content
+                .lines()
+                .find_map(|l| l.strip_prefix("task_id: "))
+                .expect("task_id line")
+                .trim()
+                .to_string();
+            assert!(result.content.contains(&format!("Use task_output with task_id=\"{id}\" and offset=0 to read incremental output; task_stop to stop the process tree.")));
+            assert!(result.content.contains("log_file:"));
+            assert!(result.content.contains("pid:"));
+            self.task_ids.push(id.clone());
+            id
+        }
+    }
+
+    impl Drop for BashTestCtx {
+        fn drop(&mut self) {
+            let tasks_dir = crate::tasks::bash_tasks_dir();
+            for id in &self.task_ids {
+                let _ = std::fs::remove_file(tasks_dir.join(format!("{id}.log")));
+                let _ = std::fs::remove_file(tasks_dir.join(format!("{id}.json")));
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn parse_bash_header(content: &str) -> (String, u64, bool, &str) {
+        let (header, body) = content.split_once('\n').expect("header line + body");
+        assert!(header.starts_with("[bash task "), "header: {header}");
+        let inner = header.trim_start_matches("[bash task ").trim_end_matches(']');
+        let mut parts = inner.split_whitespace();
+        let _id = parts.next().unwrap();
+        let status = parts.next().unwrap().trim_start_matches("status=").to_string();
+        let next_offset: u64 = parts
+            .next()
+            .unwrap()
+            .trim_start_matches("next_offset=")
+            .parse()
+            .unwrap();
+        let eof_raw = parts.next().unwrap().trim_start_matches("eof=");
+        let eof = eof_raw == "true";
+        assert!(eof || eof_raw == "false", "unexpected eof token: {eof_raw}");
+        (status, next_offset, eof, body)
+    }
+
+    #[tokio::test]
+    async fn bash_incremental_reads_do_not_repeat_and_preserve_utf8_boundaries() {
+        let mut env = BashTestCtx::new();
+        // `line1\n` is 6 bytes; `limit_bytes=1024` then cuts 1018 bytes into the Chinese run,
+        // and 1018 % 3 == 1 -> right inside a 3-byte UTF-8 character (汉).
+        let id = env
+            .launch("echo line1; sleep 0.5; printf '中文行开始'; for i in $(seq 1 400); do printf '汉'; done; printf '中文行结束\\n'")
+            .await;
+
+        {
+            let state = env.registry.get(&id).expect("registered task");
+            assert_eq!(state.kind, TaskKind::Bash);
+            assert_eq!(state.status, TaskStatus::Running);
+            assert!(state.command.is_some());
+            assert_eq!(state.cwd.as_deref(), Some(env.dir.as_path()));
+        }
+
+        let tool = TaskOutputTool::new();
+        let mut offset = 0u64;
+        let mut assembled = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let mut saw_eof = false;
+        while tokio::time::Instant::now() < deadline {
+            let res = tool
+                .call(
+                    serde_json::json!({
+                        "task_id": id,
+                        "block": false,
+                        "offset": offset,
+                        "limit_bytes": 1024,
+                    }),
+                    &env.ctx,
+                )
+                .await
+                .unwrap();
+            assert!(!res.is_error);
+            let (status, next_offset, eof, body) = parse_bash_header(&res.content);
+            assert!(next_offset >= offset, "cursor never goes backwards");
+            if next_offset == offset {
+                assert_eq!(body, "(no new output)", "no bytes emitted -> placeholder body ({status})");
+            } else {
+                assert_ne!(body, "(no new output)");
+                assert!(std::str::from_utf8(body.as_bytes()).is_ok());
+                assert!(!body.contains('\u{FFFD}'), "broken UTF-8 character emitted: {body}");
+                assembled.push_str(body);
+            }
+            offset = next_offset;
+            if eof {
+                assert_eq!(status, "completed", "eof implies terminal status");
+                saw_eof = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(saw_eof, "task should reach eof, assembled {} bytes so far", assembled.len());
+        assert_eq!(offset as usize, assembled.len(), "every emitted byte advanced the cursor once");
+        assert!(assembled.starts_with("line1\n中文行开始"), "head: {}", &assembled[..assembled.len().min(60)]);
+        assert!(assembled.contains(&"汉".repeat(400)), "all 400 汉 chars intact");
+        assert!(assembled.trim_end().ends_with("中文行结束"), "tail: {}", &assembled[assembled.len().saturating_sub(80)..]);
+        assert_eq!(assembled.matches("line1").count(), 1, "no duplicated bytes across reads");
+
+        let final_state = env.registry.get(&id).unwrap();
+        assert_eq!(final_state.status, TaskStatus::Completed);
+        assert_eq!(final_state.exit_code, Some(0));
+        let notes = env.registry.drain_notifications();
+        assert_eq!(notes.len(), 1, "exactly one completion notification");
+        assert!(notes[0].contains("<status>completed</status>"), "{}", notes[0]);
+        assert!(notes[0].contains("<summary>Background command"), "{}", notes[0]);
+        assert!(notes[0].contains("duration_ms:"), "{}", notes[0]);
+    }
+
+    #[tokio::test]
+    async fn bash_block_true_waits_for_output_or_short_timeout() {
+        let mut env = BashTestCtx::new();
+        let tool = TaskOutputTool::new();
+
+        // Waits until delayed output appears and returns it without manual polling.
+        let id = env.launch("sleep 0.4; echo delayed-marker-ok").await;
+        let started = std::time::Instant::now();
+        let res = tool
+            .call(
+                serde_json::json!({"task_id": id, "block": true, "timeout_ms": 3_000, "offset": 0}),
+                &env.ctx,
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(300), "blocked until output was ready: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "returned promptly once output arrived: {elapsed:?}");
+        assert!(res.content.contains("delayed-marker-ok"), "{}", res.content);
+
+        // Short timeout_ms caps the wait well below the 5s default cap.
+        let slow_id = env.launch("sleep 20").await;
+        let started = std::time::Instant::now();
+        let res = tool
+            .call(
+                serde_json::json!({"task_id": slow_id, "block": true, "timeout_ms": 250, "offset": 0}),
+                &env.ctx,
+            )
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(2), "timeout_ms caps bash wait");
+        assert!(res.content.contains("(no new output)"), "{}", res.content);
+        assert!(res.content.contains("status=running"), "{}", res.content);
+
+        // Stop the slow sleeper so nothing lingers.
+        crate::tools::task_stop::TaskStopTool::new()
+            .call(serde_json::json!({"task_id": slow_id}), &env.ctx)
+            .await
+            .unwrap();
+
+        // Schema exposes offset and limit_bytes.
+        let schema = tool.input_schema();
+        assert!(schema["properties"]["offset"].is_object());
+        assert!(schema["properties"]["limit_bytes"].is_object());
+        assert_eq!(schema["required"], serde_json::json!(["task_id"]));
+    }
+
+    #[tokio::test]
+    async fn bash_nonzero_exit_records_failed_with_exit_code() {
+        let mut env = BashTestCtx::new();
+        let id = env.launch("echo bad-news; exit 7").await;
+        let state = env
+            .registry
+            .wait_for_terminal(&id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(state.status, TaskStatus::Failed);
+        assert_eq!(state.exit_code, Some(7));
+        assert!(state.error.as_deref().unwrap_or("").contains("exit code 7"), "{:?}", state.error);
+        assert!(state.error.as_deref().unwrap_or("").contains("bad-news"), "{:?}", state.error);
+
+        let notes = env.registry.drain_notifications();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("<status>failed</status>"), "{}", notes[0]);
+        assert!(notes[0].contains("<result>"), "{}", notes[0]);
+
+        // Manifest on disk reflects failed status and exit code.
+        let manifest_path = crate::tasks::bash_tasks_dir().join(format!("{id}.json"));
+        let raw = std::fs::read_to_string(&manifest_path).expect("manifest persisted");
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["status"], "failed");
+        assert_eq!(value["exit_code"], 7);
+        assert_eq!(value["command"], "echo bad-news; exit 7");
+    }
+}

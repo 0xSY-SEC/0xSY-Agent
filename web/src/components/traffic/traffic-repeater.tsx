@@ -1,0 +1,513 @@
+"use client";
+
+import { ArrowRight, Loader2, Plus, Send, Trash2 } from "lucide-react";
+import * as React from "react";
+import { toast } from "sonner";
+import { CopyIconButton } from "@/components/chat/tool-call-card";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
+import { ApiError } from "@/lib/api";
+import {
+  formatBytes,
+  replayTraffic,
+  statusColorClass,
+  type TrafficDetail,
+  type TrafficReplayResult,
+  type TrafficReplayVia,
+} from "@/lib/traffic";
+import { cn, errorMessage } from "@/lib/utils";
+
+export interface TrafficRepeaterPanelProps {
+  detail: TrafficDetail;
+  onOpenEntry?: (id: number) => void;
+}
+
+interface HeaderRow {
+  localId: string;
+  key: string;
+  value: string;
+}
+
+let headerRowSeq = 0;
+function nextHeaderRowId(): string {
+  headerRowSeq += 1;
+  return `hr-${headerRowSeq}`;
+}
+
+function prettyMaybeJson(text: string | null): string {
+  if (!text) return "";
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      return JSON.stringify(JSON.parse(trimmed), null, 2) ?? text;
+    } catch {
+      // Not JSON — return raw.
+    }
+  }
+  return text;
+}
+
+function textByteSize(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+/** Count lines that differ between the original and new response bodies (for a subtle diff hint). */
+function countDiffLines(origText: string, newText: string): number {
+  if (origText.length > 200_000 || newText.length > 200_000) return 0;
+  const origLines = origText.split("\n");
+  const newLines = newText.split("\n");
+  if (origLines.length > 1000 || newLines.length > 1000) return 0;
+  const max = Math.max(origLines.length, newLines.length);
+  let diff = 0;
+  for (let i = 0; i < max; i++) {
+    if ((origLines[i] ?? "") !== (newLines[i] ?? "")) diff += 1;
+  }
+  return diff;
+}
+
+function ReplayResponseCard({
+  title,
+  status,
+  statusText,
+  headers,
+  bodyText,
+  bodyEncoding,
+  durationMs,
+  metaExtra,
+  bodyTestId,
+  otherBodyText,
+  children,
+}: {
+  title: string;
+  status: number | null;
+  statusText?: string | null;
+  headers: Record<string, string>;
+  bodyText: string | null;
+  bodyEncoding: "text" | "base64";
+  durationMs: number | null;
+  metaExtra?: React.ReactNode;
+  bodyTestId: string;
+  otherBodyText?: string;
+  children?: React.ReactNode;
+}) {
+  const displayBody = bodyEncoding === "base64" ? bodyText || "" : prettyMaybeJson(bodyText);
+  const headerEntries = Object.entries(headers);
+  const diffCount =
+    bodyEncoding !== "base64" && otherBodyText !== undefined ? countDiffLines(otherBodyText, displayBody) : 0;
+
+  return (
+    <div
+      className="flex min-w-0 flex-col rounded-xl border bg-card"
+      data-testid={title === "原响应" ? "repeater-original-response" : "repeater-new-response"}
+    >
+      <div className="space-y-1.5 border-b bg-muted/20 px-3 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-semibold">{title}</span>
+          {children}
+        </div>
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px]">
+          {status !== null ? (
+            <span className={cn("font-mono font-semibold", statusColorClass(status))}>
+              {status} {statusText || ""}
+            </span>
+          ) : (
+            <span className="font-mono text-muted-foreground">—</span>
+          )}
+          <span className="font-mono text-muted-foreground">
+            {durationMs !== null ? `${Math.round(durationMs)} ms` : "—"}
+          </span>
+          <span className="font-mono text-muted-foreground">
+            {bodyEncoding === "base64"
+              ? `base64 · ${bodyText?.length ?? 0} chars`
+              : formatBytes(textByteSize(displayBody))}
+          </span>
+          {metaExtra}
+          {diffCount > 0 ? (
+            <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-400">
+              {diffCount} 行不同
+            </span>
+          ) : otherBodyText !== undefined ? (
+            <span className="text-muted-foreground/70">内容一致</span>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="space-y-2.5 p-3">
+        <details className="group rounded-lg border bg-muted/10">
+          <summary className="cursor-pointer px-2.5 py-1.5 text-[11px] font-medium text-muted-foreground select-none hover:text-foreground">
+            Headers（{headerEntries.length}）
+          </summary>
+          <div className="border-t px-2.5 py-1.5">
+            {headerEntries.length === 0 ? (
+              <p className="text-[11px] text-muted-foreground">（无）</p>
+            ) : (
+              headerEntries.map(([k, v]) => (
+                <div key={k} className="flex gap-2 py-0.5 font-mono text-[11px] leading-relaxed">
+                  <span className="shrink-0 text-muted-foreground">{k}:</span>
+                  <span className="min-w-0 break-all">{v}</span>
+                </div>
+              ))
+            )}
+          </div>
+        </details>
+
+        {bodyText === null || bodyText === "" ? (
+          <p className="text-xs text-muted-foreground">（空响应体）</p>
+        ) : (
+          <pre
+            data-testid={bodyTestId}
+            className="scrollbar-thin max-h-72 overflow-auto rounded-lg border bg-muted/30 p-2 font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap select-text"
+          >
+            {displayBody}
+          </pre>
+        )}
+        {bodyText ? (
+          <div className="flex justify-end">
+            <CopyIconButton text={displayBody} label={`复制${title} Body`} />
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPanelProps) {
+  const [method, setMethod] = React.useState(() => (detail.method === "WS" ? "GET" : detail.method || "GET"));
+  const [url, setUrl] = React.useState(detail.url);
+  const [rows, setRows] = React.useState<HeaderRow[]>(() =>
+    Object.entries(detail.request?.headers ?? {}).map(([key, value]) => ({ localId: nextHeaderRowId(), key, value })),
+  );
+  const [body, setBody] = React.useState(detail.request?.body ?? "");
+  const [via, setVia] = React.useState<TrafficReplayVia>("reqwest");
+  const [followRedirects, setFollowRedirects] = React.useState(false);
+  const [insecureTls, setInsecureTls] = React.useState(false);
+
+  const [sending, setSending] = React.useState(false);
+  const [result, setResult] = React.useState<TrafficReplayResult | null>(null);
+  const [replayError, setReplayError] = React.useState<{ status: number; message: string } | null>(null);
+  const abortRef = React.useRef<AbortController | null>(null);
+
+  React.useEffect(() => {
+    return () => abortRef.current?.abort();
+  }, []);
+
+  const updateRow = (localId: string, patch: Partial<Omit<HeaderRow, "localId">>) => {
+    setRows((prev) => prev.map((row) => (row.localId === localId ? { ...row, ...patch } : row)));
+  };
+  const removeRow = (localId: string) => {
+    setRows((prev) => prev.filter((row) => row.localId !== localId));
+  };
+  const addRow = () => {
+    setRows((prev) => [...prev, { localId: nextHeaderRowId(), key: "", value: "" }]);
+  };
+
+  const handleSend = async () => {
+    if (sending || !url.trim()) return;
+    const headers: Record<string, string> = {};
+    for (const row of rows) {
+      const k = row.key.trim();
+      if (k) headers[k] = row.value;
+    }
+    const controller = new AbortController();
+    abortRef.current?.abort();
+    abortRef.current = controller;
+
+    setSending(true);
+    setReplayError(null);
+    try {
+      const res = await replayTraffic(
+        {
+          id: detail.id,
+          method: (method.trim() || "GET").toUpperCase(),
+          url: url.trim(),
+          headers,
+          body: body.length > 0 ? body : null,
+          follow_redirects: followRedirects,
+          insecure_tls: insecureTls,
+          timeout_ms: 15000,
+          via,
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      setResult(res);
+      toast.success("重放完成", { description: `新响应 ${res.response.status} · 已写入流量列表 #${res.entry_id}` });
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      setResult(null);
+      setReplayError({
+        status: error instanceof ApiError ? error.status : 0,
+        message: errorMessage(error),
+      });
+    } finally {
+      if (!controller.signal.aborted) setSending(false);
+    }
+  };
+
+  const originalBodyText = prettyMaybeJson(detail.response?.body ?? null);
+  const errorTitle =
+    replayError?.status === 403
+      ? "请求被 SSRF / 安全策略拦截（HTTP 403）"
+      : replayError?.status === 404
+        ? "原请求条目不存在（HTTP 404）"
+        : replayError?.status === 400
+          ? "重放参数错误（HTTP 400）"
+          : replayError?.status === 502
+            ? "上游连接失败（HTTP 502）"
+            : `重放失败${replayError && replayError.status > 0 ? `（HTTP ${replayError.status}）` : ""}`;
+
+  return (
+    <div className="space-y-4" data-testid="traffic-repeater" data-source-id={detail.id}>
+      <section className="space-y-3 rounded-xl border bg-muted/10 p-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold">Repeater 改包重放</span>
+          <span className="text-[11px] text-muted-foreground">基于 #{detail.id} 预填，发送前可修改</span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Input
+            value={method}
+            onChange={(e) => setMethod(e.target.value)}
+            aria-label="重放方法"
+            data-testid="repeater-method"
+            className="h-8 w-24 font-mono text-xs font-semibold uppercase"
+          />
+          <Input
+            value={url}
+            onChange={(e) => setUrl(e.target.value)}
+            aria-label="重放 URL"
+            data-testid="repeater-url"
+            placeholder="https://example.com/api"
+            className="h-8 min-w-[200px] flex-1 font-mono text-xs"
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          <span className="text-[11px] font-medium text-muted-foreground">发送方式</span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setVia("reqwest")}
+              aria-pressed={via === "reqwest"}
+              data-testid="repeater-via-reqwest"
+              className={cn(
+                "rounded-md border px-2.5 py-1.5 text-xs transition-colors",
+                via === "reqwest"
+                  ? "border-primary/40 bg-primary text-primary-foreground"
+                  : "bg-background text-muted-foreground hover:text-foreground",
+              )}
+            >
+              reqwest 直接发
+            </button>
+            <button
+              type="button"
+              onClick={() => setVia("browser")}
+              aria-pressed={via === "browser"}
+              data-testid="repeater-via-browser"
+              className={cn(
+                "rounded-md border px-2.5 py-1.5 text-xs transition-colors",
+                via === "browser"
+                  ? "border-primary/40 bg-primary text-primary-foreground"
+                  : "bg-background text-muted-foreground hover:text-foreground",
+              )}
+            >
+              browser 浏览器内发（带 Cookie）
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+          <div className="flex items-center gap-2">
+            <Switch
+              id="repeater-follow-redirects"
+              checked={followRedirects}
+              onCheckedChange={setFollowRedirects}
+              data-testid="repeater-follow-redirects"
+              className="data-[state=unchecked]:bg-muted-foreground/25"
+            />
+            <Label htmlFor="repeater-follow-redirects" className="cursor-pointer text-xs font-normal">
+              跟随重定向
+            </Label>
+          </div>
+          <div className="flex items-center gap-2">
+            <Switch
+              id="repeater-insecure-tls"
+              checked={insecureTls}
+              onCheckedChange={setInsecureTls}
+              data-testid="repeater-insecure-tls"
+              className="data-[state=unchecked]:bg-muted-foreground/25"
+            />
+            <Label htmlFor="repeater-insecure-tls" className="cursor-pointer text-xs font-normal">
+              忽略 TLS 证书错误
+            </Label>
+          </div>
+          <span className="text-[11px] text-muted-foreground">超时 15s</span>
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-medium text-muted-foreground">Headers（{rows.length}）</span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={addRow}
+              data-testid="repeater-add-header"
+              className="h-6 gap-1 text-[11px]"
+            >
+              <Plus className="size-3" />
+              添加 Header
+            </Button>
+          </div>
+          <div className="space-y-1.5">
+            {rows.map((row, index) => (
+              <div key={row.localId} className="flex items-center gap-1.5" data-testid={`repeater-header-row-${index}`}>
+                <Input
+                  value={row.key}
+                  onChange={(e) => updateRow(row.localId, { key: e.target.value })}
+                  placeholder="Header"
+                  aria-label={`Header 名称 ${index}`}
+                  data-testid={`repeater-header-key-${index}`}
+                  className="h-8 w-1/3 min-w-0 font-mono text-xs"
+                />
+                <Input
+                  value={row.value}
+                  onChange={(e) => updateRow(row.localId, { value: e.target.value })}
+                  placeholder="Value"
+                  aria-label={`Header 值 ${index}`}
+                  data-testid={`repeater-header-value-${index}`}
+                  className="h-8 min-w-0 flex-1 font-mono text-xs"
+                />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  onClick={() => removeRow(row.localId)}
+                  aria-label={`删除 Header ${row.key || index}`}
+                  data-testid={`repeater-header-remove-${index}`}
+                  className="shrink-0 text-muted-foreground hover:text-destructive"
+                >
+                  <Trash2 className="size-3.5" />
+                </Button>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-medium text-muted-foreground">Body</span>
+            {detail.request?.body_encoding === "base64" ? (
+              <span className="text-[10px] text-amber-600 dark:text-amber-400">原请求体为 Base64 文本</span>
+            ) : null}
+          </div>
+          <Textarea
+            value={body}
+            onChange={(e) => setBody(e.target.value)}
+            rows={5}
+            spellCheck={false}
+            aria-label="重放请求体"
+            data-testid="repeater-body"
+            className="min-h-24 font-mono text-xs leading-relaxed"
+          />
+        </div>
+
+        <Button
+          type="button"
+          onClick={() => void handleSend()}
+          disabled={sending || !url.trim()}
+          data-testid="repeater-send"
+          className="w-full gap-1.5 sm:w-auto"
+        >
+          {sending ? <Loader2 className="size-4 animate-spin" /> : <Send className="size-4" />}
+          {sending ? "发送中…" : "发送（Send）"}
+        </Button>
+      </section>
+
+      {replayError ? (
+        <div
+          className="space-y-1 rounded-xl border border-destructive/30 bg-destructive/5 px-3 py-2.5 text-xs text-destructive"
+          data-testid="repeater-error"
+          data-status={replayError.status}
+          role="alert"
+        >
+          <p className="font-medium">{errorTitle}</p>
+          <p className="leading-relaxed break-words whitespace-pre-wrap">{replayError.message}</p>
+        </div>
+      ) : null}
+
+      <section className="space-y-2">
+        <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+          <ArrowRight className="size-3.5" aria-hidden="true" />
+          响应对比（原响应 vs 新响应）
+        </div>
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+          <ReplayResponseCard
+            title="原响应"
+            bodyTestId="repeater-original-body"
+            status={detail.status}
+            statusText={detail.status_text}
+            headers={detail.response?.headers ?? {}}
+            bodyText={detail.response?.body ?? null}
+            bodyEncoding={detail.response?.body_encoding ?? "text"}
+            durationMs={detail.duration_ms}
+          >
+            <Badge variant="outline" className="h-5 font-mono text-[10px] font-normal">
+              #{detail.id}
+            </Badge>
+          </ReplayResponseCard>
+
+          {result ? (
+            <ReplayResponseCard
+              title="新响应"
+              bodyTestId="repeater-new-body"
+              status={result.response.status}
+              statusText={result.response.status_text}
+              headers={result.response.headers}
+              bodyText={result.response.body}
+              bodyEncoding={result.response.body_encoding}
+              durationMs={result.response.duration_ms}
+              otherBodyText={originalBodyText}
+              metaExtra={
+                result.replayed_from !== null ? (
+                  <span className="font-mono text-muted-foreground/80">(原 #{result.replayed_from})</span>
+                ) : undefined
+              }
+            >
+              {result.entry_id > 0 && onOpenEntry ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onClick={() => onOpenEntry(result.entry_id)}
+                  data-testid="repeater-open-entry"
+                  className="h-5 px-1.5 font-mono text-[10px]"
+                >
+                  条目 #{result.entry_id}
+                </Button>
+              ) : null}
+            </ReplayResponseCard>
+          ) : (
+            <div
+              className="flex min-h-36 flex-col items-center justify-center gap-2 rounded-xl border border-dashed bg-muted/10 p-4 text-center text-xs text-muted-foreground"
+              data-testid="repeater-new-response-placeholder"
+            >
+              {sending ? (
+                <>
+                  <Loader2 className="size-4 animate-spin" />
+                  <span>正在通过 {via} 发送重放请求…</span>
+                </>
+              ) : (
+                <span>点击「发送」后在这里查看新响应，与原响应并排对比</span>
+              )}
+            </div>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

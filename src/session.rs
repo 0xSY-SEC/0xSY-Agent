@@ -1,0 +1,602 @@
+//! Session persistence and recovery (design doc §3.8) plus the simplified session memory
+//! file (design doc §3.5).
+//!
+//! Layout under the session directory (default `~/.0xsy/sessions`, overridable through
+//! `session_dir` in settings, `OXSY_SESSION_DIR`, or `OXSY_HOME`):
+//!
+//! * `<session_id>.jsonl` — the main agent's conversation, one serialized `MessageParam`
+//!   per line. The file is rewritten atomically (temp file + rename) whenever the history
+//!   changes;
+//! * `index.json` — `{ "<absolute cwd>": "<last session id>" }`, used by `--continue`;
+//! * `<session_id>.memory.md` — append-only session memory: autocompact summaries, each
+//!   under a timestamped heading.
+//!
+//! Only the main agent (`agent_depth == 0`) persists to these files; subagents keep their
+//! own transcripts under `~/.0xsy/agents/` (see [`crate::agents::runtime`]).
+
+use crate::config::oxsy_home_dir;
+use anthropic::types::messages::MessageParam;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Directory name under the 0xSY home holding session files.
+pub const SESSIONS_DIR_NAME: &str = "sessions";
+/// File name of the cwd -> last session id index.
+pub const SESSION_INDEX_FILE: &str = "index.json";
+/// Extension of a persisted conversation transcript.
+pub const SESSION_TRANSCRIPT_EXT: &str = "jsonl";
+/// Suffix (after `<session_id>.`) of the session memory file.
+pub const SESSION_MEMORY_SUFFIX: &str = "memory.md";
+
+/// Default directory for session files: `~/.0xsy/sessions` (honoring `OXSY_HOME`), or a
+/// temp directory when no home directory can be determined.
+pub fn default_session_dir() -> PathBuf {
+    match oxsy_home_dir() {
+        Some(home) => home.join(SESSIONS_DIR_NAME),
+        None => std::env::temp_dir().join("oxsy-sessions"),
+    }
+}
+
+/// Generate a fresh session id (UUID v4).
+pub fn new_session_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// Errors returned by the session helpers.
+#[derive(Debug)]
+pub enum SessionError {
+    /// The session id is empty or contains characters that could escape the session dir.
+    InvalidId(String),
+    /// No transcript exists for the requested session id.
+    NotFound { session_id: String, path: PathBuf },
+    /// `--continue` was used but the cwd has no recorded session.
+    NoSessionForCwd { cwd: PathBuf },
+    /// `--continue` and `--resume` were given together.
+    ConflictingFlags,
+    /// Filesystem failure.
+    Io { path: PathBuf, source: std::io::Error },
+    /// A transcript line could not be parsed into a message.
+    Parse { path: PathBuf, line: usize, message: String },
+    /// A message or the index could not be serialized.
+    Serialize(String),
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SessionError::InvalidId(id) => write!(
+                f,
+                "invalid session id {id:?} (must be a plain file name without path separators)"
+            ),
+            SessionError::NotFound { session_id, path } => {
+                write!(f, "session `{session_id}` not found ({})", path.display())
+            }
+            SessionError::NoSessionForCwd { cwd } => write!(
+                f,
+                "no previous session found for {} (run oxsy without --continue first)",
+                cwd.display()
+            ),
+            SessionError::ConflictingFlags => {
+                write!(f, "cannot use --continue and --resume together")
+            }
+            SessionError::Io { path, source } => {
+                write!(f, "cannot access session file {}: {source}", path.display())
+            }
+            SessionError::Parse { path, line, message } => {
+                write!(f, "invalid session file {} (line {line}): {message}", path.display())
+            }
+            SessionError::Serialize(message) => {
+                write!(f, "failed to serialize session data: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SessionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            SessionError::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// Reject session ids that are empty or could escape the session directory.
+pub fn validate_session_id(session_id: &str) -> Result<(), SessionError> {
+    let valid = !session_id.is_empty()
+        && session_id.len() <= 200
+        && session_id != "."
+        && session_id != ".."
+        && session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if valid {
+        Ok(())
+    } else {
+        Err(SessionError::InvalidId(session_id.to_string()))
+    }
+}
+
+/// Absolute path of the persisted transcript for `session_id`.
+pub fn transcript_path(session_dir: &Path, session_id: &str) -> Result<PathBuf, SessionError> {
+    validate_session_id(session_id)?;
+    Ok(session_dir.join(format!("{session_id}.{SESSION_TRANSCRIPT_EXT}")))
+}
+
+/// Absolute path of the session memory file for `session_id`.
+pub fn memory_path(session_dir: &Path, session_id: &str) -> Result<PathBuf, SessionError> {
+    validate_session_id(session_id)?;
+    Ok(session_dir.join(format!("{session_id}.{SESSION_MEMORY_SUFFIX}")))
+}
+
+/// Canonicalize `cwd` for the session index (falls back to the path as given).
+pub fn normalize_cwd(cwd: &Path) -> PathBuf {
+    std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+}
+
+/// Overwrite `<session_dir>/<session_id>.jsonl` with `messages`, one JSON object per line.
+///
+/// The write goes to a temp file that is renamed over the transcript, so a crash mid-write
+/// never leaves a half-written transcript behind.
+pub fn save_session(
+    session_dir: &Path,
+    session_id: &str,
+    messages: &[MessageParam],
+) -> Result<(), SessionError> {
+    validate_session_id(session_id)?;
+    std::fs::create_dir_all(session_dir).map_err(|source| SessionError::Io {
+        path: session_dir.to_path_buf(),
+        source,
+    })?;
+
+    let mut content = String::new();
+    for message in messages {
+        let line = serde_json::to_string(message)
+            .map_err(|err| SessionError::Serialize(err.to_string()))?;
+        content.push_str(&line);
+        content.push('\n');
+    }
+    let path = transcript_path(session_dir, session_id)?;
+    write_atomic(&path, content.as_bytes()).map_err(|source| SessionError::Io {
+        path: path.clone(),
+        source,
+    })
+}
+
+/// Load the messages persisted for `session_id`. A missing transcript is
+/// [`SessionError::NotFound`]; a malformed line is [`SessionError::Parse`].
+pub fn load_session(session_dir: &Path, session_id: &str) -> Result<Vec<MessageParam>, SessionError> {
+    let path = transcript_path(session_dir, session_id)?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(SessionError::NotFound {
+                session_id: session_id.to_string(),
+                path,
+            });
+        }
+        Err(source) => return Err(SessionError::Io { path, source }),
+    };
+
+    let mut messages = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_str(line).map_err(|err| SessionError::Parse {
+            path: path.clone(),
+            line: index + 1,
+            message: err.to_string(),
+        })?;
+        let message = MessageParam::try_from(value).map_err(|err| SessionError::Parse {
+            path: path.clone(),
+            line: index + 1,
+            message: err.to_string(),
+        })?;
+        messages.push(message);
+    }
+    Ok(messages)
+}
+
+/// Like [`load_session`], but skips malformed JSON lines instead of failing the whole
+/// session (used by recovery / continuation paths that must survive a partially written
+/// trailing line after an unclean shutdown).
+pub fn load_session_tolerant(
+    session_dir: &Path,
+    session_id: &str,
+) -> Result<Vec<MessageParam>, SessionError> {
+    let path = transcript_path(session_dir, session_id)?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(SessionError::NotFound {
+                session_id: session_id.to_string(),
+                path,
+            });
+        }
+        Err(source) => return Err(SessionError::Io { path, source }),
+    };
+    let mut messages = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value.get("role").and_then(Value::as_str).is_some() {
+            messages.push(MessageParam::from_raw(value));
+        }
+    }
+    Ok(messages)
+}
+
+/// Read the `cwd -> session id` index. Missing or corrupt files yield an empty map.
+fn read_index(session_dir: &Path) -> BTreeMap<String, String> {
+    let path = session_dir.join(SESSION_INDEX_FILE);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return BTreeMap::new();
+    };
+    match serde_json::from_str::<BTreeMap<String, String>>(&text) {
+        Ok(map) => map,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), %err, "ignoring corrupt session index");
+            BTreeMap::new()
+        }
+    }
+}
+
+fn cwd_key(cwd: &Path) -> String {
+    normalize_cwd(cwd).to_string_lossy().into_owned()
+}
+
+/// Record `cwd -> session_id` in `<session_dir>/index.json`, keeping other entries intact.
+pub fn update_session_index(
+    session_dir: &Path,
+    cwd: &Path,
+    session_id: &str,
+) -> Result<(), SessionError> {
+    validate_session_id(session_id)?;
+    std::fs::create_dir_all(session_dir).map_err(|source| SessionError::Io {
+        path: session_dir.to_path_buf(),
+        source,
+    })?;
+    let mut index = read_index(session_dir);
+    index.insert(cwd_key(cwd), session_id.to_string());
+    let path = session_dir.join(SESSION_INDEX_FILE);
+    let content =
+        serde_json::to_string_pretty(&index).map_err(|err| SessionError::Serialize(err.to_string()))?;
+    write_atomic(&path, content.as_bytes()).map_err(|source| SessionError::Io {
+        path: path.clone(),
+        source,
+    })
+}
+
+/// The most recent session id recorded for `cwd`, if any (`--continue`).
+pub fn latest_session_for_cwd(session_dir: &Path, cwd: &Path) -> Option<String> {
+    read_index(session_dir).get(&cwd_key(cwd)).cloned()
+}
+
+/// Resolve the `--continue` / `--resume` CLI flags into the session to restore.
+///
+/// Returns `Ok(None)` for a fresh session, or `Ok(Some((session_id, messages)))` when a
+/// persisted session should be restored. Both flags together, an unknown session id, or
+/// `--continue` without any recorded session for `cwd` are errors.
+pub fn select_session(
+    continue_flag: bool,
+    resume: Option<&str>,
+    session_dir: &Path,
+    cwd: &Path,
+) -> Result<Option<(String, Vec<MessageParam>)>, SessionError> {
+    if continue_flag && resume.is_some() {
+        return Err(SessionError::ConflictingFlags);
+    }
+    if let Some(raw) = resume {
+        let session_id = raw.trim();
+        let messages = load_session(session_dir, session_id)?;
+        return Ok(Some((session_id.to_string(), messages)));
+    }
+    if continue_flag {
+        let Some(session_id) = latest_session_for_cwd(session_dir, cwd) else {
+            return Err(SessionError::NoSessionForCwd { cwd: cwd.to_path_buf() });
+        };
+        let messages = load_session(session_dir, &session_id)?;
+        return Ok(Some((session_id, messages)));
+    }
+    Ok(None)
+}
+
+/// Append an autocompact summary to `<session_dir>/<session_id>.memory.md` (created on
+/// first use) under a UTC timestamped heading.
+pub fn append_session_memory(
+    session_dir: &Path,
+    session_id: &str,
+    summary: &str,
+) -> Result<(), SessionError> {
+    let path = memory_path(session_dir, session_id)?;
+    std::fs::create_dir_all(session_dir).map_err(|source| SessionError::Io {
+        path: session_dir.to_path_buf(),
+        source,
+    })?;
+    let existed = path.exists();
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|source| SessionError::Io { path: path.clone(), source })?;
+
+    let mut text = String::new();
+    if !existed {
+        text.push_str(&format!("# Session memory ({session_id})\n\n"));
+    }
+    text.push_str(&format!(
+        "## Session summary — {}\n\n{}\n\n",
+        utc_timestamp(SystemTime::now()),
+        summary.trim()
+    ));
+    file.write_all(text.as_bytes()).map_err(|source| SessionError::Io {
+        path: path.clone(),
+        source,
+    })
+}
+
+/// Format `now` as `YYYY-MM-DD HH:MM:SS UTC` without a date/time crate.
+pub fn utc_timestamp(now: SystemTime) -> String {
+    let secs = now.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let rem = secs % 86_400;
+    format!(
+        "{} {:02}:{:02}:{:02} UTC",
+        crate::prompts::format_date_utc(UNIX_EPOCH + Duration::from_secs(secs)),
+        rem / 3_600,
+        (rem % 3_600) / 60,
+        rem % 60
+    )
+}
+
+/// Write `content` to `path` via a sibling temp file + rename. Falls back to removing the
+/// destination first (Windows cannot rename over an existing file) and finally to a direct
+/// write.
+fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    std::fs::write(&tmp, content)?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let _ = std::fs::remove_file(path);
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    std::fs::write(path, content)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::util::test_support::TempDir;
+    use anthropic::types::messages::{ContentBlockParam, MessageContentParam};
+    use serde_json::json;
+
+    fn sample_messages() -> Vec<MessageParam> {
+        let tool_use: ContentBlockParam = serde_json::from_value(json!({
+            "type": "tool_use",
+            "id": "toolu_1",
+            "name": "echo",
+            "input": {"text": "hi"}
+        }))
+        .unwrap();
+        let tool_result: ContentBlockParam = serde_json::from_value(json!({
+            "type": "tool_result",
+            "tool_use_id": "toolu_1",
+            "content": "echo:hi",
+            "is_error": false
+        }))
+        .unwrap();
+        vec![
+            MessageParam::user("hello"),
+            MessageParam::assistant(MessageContentParam::Blocks(vec![tool_use])),
+            MessageParam::user(MessageContentParam::Blocks(vec![tool_result])),
+            MessageParam::assistant("done"),
+        ]
+    }
+
+    #[test]
+    fn save_and_load_roundtrip_preserves_text_and_tool_blocks() {
+        let dir = TempDir::new("session-roundtrip");
+        let messages = sample_messages();
+
+        save_session(dir.path(), "sess-1", &messages).unwrap();
+
+        // One JSON object per line, `<id>.jsonl` on disk.
+        let transcript = transcript_path(dir.path(), "sess-1").unwrap();
+        assert_eq!(transcript, dir.path().join("sess-1.jsonl"));
+        let text = std::fs::read_to_string(&transcript).unwrap();
+        assert_eq!(text.lines().count(), 4);
+        for line in text.lines() {
+            let value: Value = serde_json::from_str(line).unwrap();
+            assert!(value.is_object(), "{line}");
+        }
+
+        let loaded = load_session(dir.path(), "sess-1").unwrap();
+        assert_eq!(loaded, messages);
+        assert_eq!(loaded[0].content().unwrap().as_ref(), &MessageContentParam::Text("hello".into()));
+        assert_eq!(loaded[1].kind(), "assistant");
+        assert_eq!(loaded[2].kind(), "user");
+        assert_eq!(loaded[3].kind(), "assistant");
+
+        // Saving again overwrites the transcript completely.
+        save_session(dir.path(), "sess-1", &messages[..2]).unwrap();
+        let reloaded = load_session(dir.path(), "sess-1").unwrap();
+        assert_eq!(reloaded, messages[..2]);
+    }
+
+    #[test]
+    fn load_session_reports_missing_and_malformed_files() {
+        let dir = TempDir::new("session-missing");
+        let err = load_session(dir.path(), "nope").unwrap_err();
+        assert!(matches!(err, SessionError::NotFound { .. }), "{err}");
+        assert!(err.to_string().contains("session `nope` not found"), "{err}");
+        assert!(err.to_string().contains("nope.jsonl"), "{err}");
+
+        std::fs::write(dir.path().join("bad.jsonl"), "{\"role\":\"user\",\"content\":\"ok\"}\nnot json\n").unwrap();
+        let err = load_session(dir.path(), "bad").unwrap_err();
+        match err {
+            SessionError::Parse { line, .. } => assert_eq!(line, 2),
+            other => panic!("expected Parse, got {other:?}"),
+        }
+
+        // Valid JSON that is not a valid message also reports its line.
+        std::fs::write(dir.path().join("bad2.jsonl"), "{\"role\":\"nonsense\"}\n").unwrap();
+        let err = load_session(dir.path(), "bad2").unwrap_err();
+        match err {
+            SessionError::Parse { line, .. } => assert_eq!(line, 1),
+            other => panic!("expected Parse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_session_ids_are_rejected() {
+        let dir = TempDir::new("session-ids");
+        for bad in ["", ".", "..", "../escape", "a/b", "a\\b", "has space"] {
+            assert!(validate_session_id(bad).is_err(), "{bad:?} should be invalid");
+            assert!(matches!(
+                save_session(dir.path(), bad, &[]),
+                Err(SessionError::InvalidId(_))
+            ));
+            assert!(matches!(
+                load_session(dir.path(), bad),
+                Err(SessionError::InvalidId(_))
+            ));
+        }
+        assert!(validate_session_id(&new_session_id()).is_ok());
+        assert_ne!(new_session_id(), new_session_id());
+    }
+
+    #[test]
+    fn index_maps_each_cwd_to_its_latest_session() {
+        let dir = TempDir::new("session-index");
+        let a = dir.path().join("project-a");
+        let b = dir.path().join("project-b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+
+        assert_eq!(latest_session_for_cwd(dir.path(), &a), None);
+
+        update_session_index(dir.path(), &a, "sess-a1").unwrap();
+        update_session_index(dir.path(), &b, "sess-b1").unwrap();
+        assert_eq!(latest_session_for_cwd(dir.path(), &a).as_deref(), Some("sess-a1"));
+        assert_eq!(latest_session_for_cwd(dir.path(), &b).as_deref(), Some("sess-b1"));
+
+        // A newer session for `a` replaces only `a`'s entry.
+        update_session_index(dir.path(), &a, "sess-a2").unwrap();
+        assert_eq!(latest_session_for_cwd(dir.path(), &a).as_deref(), Some("sess-a2"));
+        assert_eq!(latest_session_for_cwd(dir.path(), &b).as_deref(), Some("sess-b1"));
+
+        // The index key is the absolute cwd path.
+        let index: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(SESSION_INDEX_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(index[normalize_cwd(&a).to_string_lossy().as_ref()], "sess-a2");
+        assert_eq!(index.as_object().unwrap().len(), 2);
+
+        // Corrupt index files are ignored (lookups yield None) and recover on next update.
+        std::fs::write(dir.path().join(SESSION_INDEX_FILE), "{ not json").unwrap();
+        assert_eq!(latest_session_for_cwd(dir.path(), &a), None);
+        update_session_index(dir.path(), &a, "sess-a3").unwrap();
+        assert_eq!(latest_session_for_cwd(dir.path(), &a).as_deref(), Some("sess-a3"));
+    }
+
+    #[test]
+    fn select_session_handles_resume_continue_conflict_and_missing() {
+        let dir = TempDir::new("session-select");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let sessions = dir.path().join("sessions");
+
+        // No flags -> fresh session.
+        assert!(select_session(false, None, &sessions, &cwd).unwrap().is_none());
+
+        // --continue without a recorded session is an error.
+        let err = select_session(true, None, &sessions, &cwd).unwrap_err();
+        assert!(matches!(err, SessionError::NoSessionForCwd { .. }), "{err}");
+        assert!(err.to_string().contains("--continue"), "{err}");
+
+        // Persist a session + index entry.
+        let messages = sample_messages();
+        save_session(&sessions, "sess-1", &messages).unwrap();
+        update_session_index(&sessions, &cwd, "sess-1").unwrap();
+
+        // --continue restores the latest session for the cwd.
+        let (id, restored) = select_session(true, None, &sessions, &cwd).unwrap().unwrap();
+        assert_eq!(id, "sess-1");
+        assert_eq!(restored, messages);
+
+        // --resume restores a specific session by id (even from another cwd).
+        save_session(&sessions, "sess-2", &messages[..1]).unwrap();
+        let (id, restored) = select_session(false, Some("sess-2"), &sessions, &cwd).unwrap().unwrap();
+        assert_eq!(id, "sess-2");
+        assert_eq!(restored, messages[..1]);
+        // --continue still points at the indexed session.
+        let (id, _) = select_session(true, None, &sessions, &cwd).unwrap().unwrap();
+        assert_eq!(id, "sess-1");
+
+        // Both flags together -> conflict (even if the resume id is invalid).
+        let err = select_session(true, Some("sess-2"), &sessions, &cwd).unwrap_err();
+        assert!(matches!(err, SessionError::ConflictingFlags), "{err}");
+        assert!(err.to_string().contains("--continue"), "{err}");
+        assert!(err.to_string().contains("--resume"), "{err}");
+
+        // Unknown resume id -> NotFound.
+        let err = select_session(false, Some("missing"), &sessions, &cwd).unwrap_err();
+        assert!(matches!(err, SessionError::NotFound { .. }), "{err}");
+
+        // Path traversal in --resume is rejected.
+        let err = select_session(false, Some("../sess-1"), &sessions, &cwd).unwrap_err();
+        assert!(matches!(err, SessionError::InvalidId(_)), "{err}");
+    }
+
+    #[test]
+    fn session_memory_file_is_created_with_header_and_appended_with_timestamps() {
+        let dir = TempDir::new("session-memory");
+        let path = memory_path(dir.path(), "sess-m").unwrap();
+        assert_eq!(path, dir.path().join("sess-m.memory.md"));
+        assert!(!path.exists());
+
+        append_session_memory(dir.path(), "sess-m", "FIRST SUMMARY").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# Session memory (sess-m)\n"), "{text}");
+        assert!(text.contains("## Session summary — "), "{text}");
+        assert!(text.contains("UTC"), "{text}");
+        assert!(text.contains("FIRST SUMMARY"), "{text}");
+
+        append_session_memory(dir.path(), "sess-m", "SECOND SUMMARY").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("# Session memory").count(), 1, "header written once");
+        assert_eq!(text.matches("## Session summary — ").count(), 2, "{text}");
+        let first = text.find("FIRST SUMMARY").unwrap();
+        let second = text.find("SECOND SUMMARY").unwrap();
+        assert!(first < second, "summaries are appended in order");
+    }
+
+    #[test]
+    fn utc_timestamp_formats_known_instants() {
+        assert_eq!(
+            utc_timestamp(UNIX_EPOCH + Duration::from_secs(1_735_689_600 + 3_661)),
+            "2025-01-01 01:01:01 UTC"
+        );
+        assert_eq!(utc_timestamp(UNIX_EPOCH), "1970-01-01 00:00:00 UTC");
+    }
+}

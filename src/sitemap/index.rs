@@ -1,0 +1,2482 @@
+//! In-memory site/JS/endpoint graph with traffic subscription, dedup, quotas and snapshots.
+
+use crate::browser::BrowserPool;
+use crate::sitemap::extract::{extract, is_third_party_script};
+use crate::sitemap::normalize::{host_of, normalize_path, origin_of, path_from_full_url, query_keys_of};
+use crate::sitemap::persist::{self, PersistSite};
+use crate::sitemap::SitemapConfig;
+use crate::traffic::{BodyEncoding, TrafficState, TrafficStore, now_unix_ms};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Duration;
+use tokio::sync::broadcast;
+
+const MAX_PROCESSED_TRAFFIC_IDS: usize = 200_000;
+const MAX_LAST_DOC_TABS: usize = 2_000;
+const GLOBAL_MAX_ENDPOINTS: usize = 500_000;
+const MAX_TRAFFIC_IDS_PER_EP: usize = 50;
+const MAX_RAW_SAMPLES: usize = 5;
+const MAX_PARAM_HINTS: usize = 10;
+const MAX_OWNERS: usize = 20;
+const MAX_SNIPPETS: usize = 6;
+
+pub fn browser_node_id(instance_key: &str) -> String {
+    format!("b_{}", hash16_hex(instance_key))
+}
+
+fn hash16_hex(text: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in text.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(digest.len() * 2);
+    for &b in digest.iter() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn site_map_key(inst_key: &str, origin: &str) -> String {
+    format!("{inst_key}\n{origin}")
+}
+
+fn site_node_id(inst_key: &str, origin: &str) -> String {
+    format!("st_{}", hash16_hex(&site_map_key(inst_key, origin)))
+}
+
+fn conf_rank(c: &str) -> u8 {
+    match c {
+        "traffic" => 3,
+        "callsite" => 2,
+        _ => 1,
+    }
+}
+
+fn instance_key_of(s: &crate::traffic::TrafficSummary) -> String {
+    if let Some(k) = s.instance_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        return k.to_string();
+    }
+    if let Some(sid) = s.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return sid.to_string();
+    }
+    "default".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnippetRecord {
+    pub script_node_id: String,
+    pub script_url: String,
+    pub snippet: String,
+    pub line: usize,
+    pub column: usize,
+    pub offset: usize,
+    pub inferred_method: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndpointRecord {
+    pub key: String,
+    pub node_id: String,
+    pub site_origin: String,
+    pub browser_instance_key: String,
+    pub resolved_origin: String,
+    pub path: String,
+    pub resolved_url: String,
+    #[serde(default)]
+    pub raw_samples: Vec<String>,
+    #[serde(default)]
+    pub methods: BTreeSet<String>,
+    #[serde(default)]
+    pub query_keys: BTreeSet<String>,
+    #[serde(default)]
+    pub statuses: BTreeSet<u16>,
+    #[serde(default)]
+    pub last_status: Option<u16>,
+    #[serde(default)]
+    pub last_seen: u64,
+    #[serde(default)]
+    pub first_seen: u64,
+    #[serde(default)]
+    pub from_js: bool,
+    #[serde(default)]
+    pub from_traffic: bool,
+    #[serde(default)]
+    pub confidence: String,
+    #[serde(default)]
+    pub inferred_method: Option<String>,
+    #[serde(default)]
+    pub param_hints: Vec<String>,
+    #[serde(default)]
+    pub asset: bool,
+    #[serde(default)]
+    pub js_set: BTreeSet<String>,
+    #[serde(default)]
+    pub traffic_ids: Vec<u64>,
+    #[serde(default)]
+    pub owners: BTreeSet<String>,
+    #[serde(default)]
+    pub session_ids: BTreeSet<String>,
+    #[serde(default)]
+    pub snippets: Vec<SnippetRecord>,
+    #[serde(default)]
+    pub origin_guessed: bool,
+}
+
+impl EndpointRecord {
+    fn new(
+        site_node_id: &str,
+        site_origin: &str,
+        inst_key: &str,
+        resolved_origin: &str,
+        path: &str,
+        time: u64,
+    ) -> Self {
+        let key = format!("{resolved_origin}{path}");
+        let node_id = format!("ep_{}", hash16_hex(&format!("{site_node_id}\n{key}")));
+        Self {
+            key,
+            node_id,
+            site_origin: site_origin.to_string(),
+            browser_instance_key: inst_key.to_string(),
+            resolved_origin: resolved_origin.to_string(),
+            path: path.to_string(),
+            resolved_url: format!("{resolved_origin}{path}"),
+            raw_samples: Vec::new(),
+            methods: BTreeSet::new(),
+            query_keys: BTreeSet::new(),
+            statuses: BTreeSet::new(),
+            last_status: None,
+            last_seen: time,
+            first_seen: time,
+            from_js: false,
+            from_traffic: false,
+            confidence: "string".to_string(),
+            inferred_method: None,
+            param_hints: Vec::new(),
+            asset: false,
+            js_set: BTreeSet::new(),
+            traffic_ids: Vec::new(),
+            owners: BTreeSet::new(),
+            session_ids: BTreeSet::new(),
+            snippets: Vec::new(),
+            origin_guessed: false,
+        }
+    }
+
+    fn push_owner(&mut self, owner: &Option<String>) {
+        if let Some(o) = owner.as_deref().map(str::trim).filter(|o| !o.is_empty())
+            && self.owners.len() < MAX_OWNERS
+        {
+            self.owners.insert(o.to_string());
+        }
+    }
+
+    fn push_session(&mut self, session_id: &Option<String>) {
+        if let Some(sid) = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.session_ids.insert(sid.to_string());
+        }
+    }
+
+    fn push_query_keys<I: IntoIterator<Item = String>>(&mut self, keys: I) {
+        for k in keys {
+            if self.query_keys.len() >= 30 {
+                break;
+            }
+            self.query_keys.insert(k);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptRecord {
+    pub script_key: String,
+    pub node_id: String,
+    pub script_url: String,
+    pub filename: String,
+    pub site_origin: String,
+    pub browser_instance_key: String,
+    pub traffic_id: u64,
+    pub size_bytes: u64,
+    pub body_sha256: String,
+    pub truncated: bool,
+    pub status: Option<u16>,
+    pub third_party: bool,
+    pub sourcemap: Option<String>,
+    pub extracted_count: usize,
+    pub asset_count: usize,
+    pub last_seen: u64,
+    pub first_seen: u64,
+    #[serde(default)]
+    pub owners: BTreeSet<String>,
+    #[serde(default)]
+    pub session_ids: BTreeSet<String>,
+    #[serde(default)]
+    pub owned_ep_keys: BTreeSet<String>,
+}
+
+struct SiteData {
+    key: String,
+    node_id: String,
+    browser_instance_key: String,
+    origin: String,
+    host: String,
+    session_ids: BTreeSet<String>,
+    owners: BTreeSet<String>,
+    page_paths: BTreeSet<String>,
+    doc_count: u64,
+    last_seen: u64,
+    first_seen: u64,
+    scripts: HashMap<String, ScriptRecord>,
+    endpoints: HashMap<String, EndpointRecord>,
+}
+
+impl SiteData {
+    fn new(inst_key: &str, origin: &str, time: u64) -> Self {
+        Self {
+            key: site_map_key(inst_key, origin),
+            node_id: site_node_id(inst_key, origin),
+            browser_instance_key: inst_key.to_string(),
+            origin: origin.to_string(),
+            host: host_of(origin),
+            session_ids: BTreeSet::new(),
+            owners: BTreeSet::new(),
+            page_paths: BTreeSet::new(),
+            doc_count: 0,
+            last_seen: time,
+            first_seen: time,
+            scripts: HashMap::new(),
+            endpoints: HashMap::new(),
+        }
+    }
+
+    fn touch_meta(&mut self, time: u64, session_id: &Option<String>, owner: &Option<String>) {
+        self.last_seen = self.last_seen.max(time);
+        self.first_seen = self.first_seen.min(time);
+        if let Some(sid) = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.session_ids.insert(sid.to_string());
+        }
+        if let Some(o) = owner.as_deref().map(str::trim).filter(|o| !o.is_empty())
+            && self.owners.len() < MAX_OWNERS
+        {
+            self.owners.insert(o.to_string());
+        }
+    }
+
+    fn hidden_count(&self) -> usize {
+        self.endpoints.values().filter(|e| !e.from_traffic).count()
+    }
+
+    fn script_hidden_count(&self, s: &ScriptRecord) -> usize {
+        s.owned_ep_keys
+            .iter()
+            .filter_map(|k| self.endpoints.get(k))
+            .filter(|e| !e.from_traffic)
+            .count()
+    }
+
+    fn unauthorized_count(&self) -> usize {
+        self.endpoints
+            .values()
+            .filter(|e| e.statuses.iter().any(|st| *st == 401 || *st == 403))
+            .count()
+    }
+
+    fn page_count(&self) -> usize {
+        self.page_paths.len()
+    }
+
+    fn script_counts(&self, s: &ScriptRecord) -> (usize, usize) {
+        let mut non_asset = 0usize;
+        let mut asset = 0usize;
+        for k in &s.owned_ep_keys {
+            if let Some(ep) = self.endpoints.get(k) {
+                if ep.asset {
+                    asset += 1;
+                } else {
+                    non_asset += 1;
+                }
+            }
+        }
+        (non_asset, asset)
+    }
+
+    fn to_persist(&self) -> PersistSite {
+        PersistSite {
+            browser_instance_key: self.browser_instance_key.clone(),
+            origin: self.origin.clone(),
+            session_ids: self.session_ids.clone(),
+            owners: self.owners.clone(),
+            page_paths: self.page_paths.iter().take(5_000).cloned().collect(),
+            doc_count: self.doc_count,
+            last_seen: self.last_seen,
+            first_seen: self.first_seen,
+            scripts: self.scripts.values().cloned().collect(),
+            endpoints: self.endpoints.values().cloned().collect(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum NodeLocator {
+    Site { site_key: String },
+    Script { site_key: String, script_key: String },
+    Endpoint { site_key: String, ep_key: String },
+}
+
+#[derive(Default)]
+struct IndexInner {
+    sites: HashMap<String, SiteData>,
+    node_locs: HashMap<String, NodeLocator>,
+    last_doc_origin_by_tab: HashMap<String, (String, u64)>,
+    last_doc_origin_by_instance: HashMap<String, (String, u64)>,
+}
+
+impl IndexInner {
+    fn rebuild_locs(&mut self) {
+        self.node_locs.clear();
+        for (sk, site) in &self.sites {
+            self.node_locs.insert(site.node_id.clone(), NodeLocator::Site { site_key: sk.clone() });
+            for (k, s) in &site.scripts {
+                self.node_locs.insert(
+                    s.node_id.clone(),
+                    NodeLocator::Script { site_key: sk.clone(), script_key: k.clone() },
+                );
+            }
+            for (ek, e) in &site.endpoints {
+                self.node_locs.insert(
+                    e.node_id.clone(),
+                    NodeLocator::Endpoint { site_key: sk.clone(), ep_key: ek.clone() },
+                );
+            }
+        }
+    }
+
+    fn remove_endpoint(&mut self, site_key: &str, ep_key: &str) {
+        let Self { sites, node_locs, .. } = self;
+        if let Some(site) = sites.get_mut(site_key) {
+            if let Some(ep) = site.endpoints.remove(ep_key) {
+                node_locs.remove(&ep.node_id);
+            }
+            for s in site.scripts.values_mut() {
+                s.owned_ep_keys.remove(ep_key);
+            }
+        }
+    }
+
+    fn detach_script(&mut self, site_key: &str, script_key: &str) {
+        let Self { sites, node_locs, .. } = self;
+        let Some(site) = sites.get_mut(site_key) else { return };
+        let Some(script) = site.scripts.remove(script_key) else { return };
+        node_locs.remove(&script.node_id);
+        let mut to_remove = Vec::new();
+        for ep_key in &script.owned_ep_keys {
+            if let Some(ep) = site.endpoints.get_mut(ep_key) {
+                ep.js_set.remove(&script.node_id);
+                ep.from_js = !ep.js_set.is_empty();
+                ep.snippets.retain(|s| s.script_node_id != script.node_id);
+                if ep.js_set.is_empty() && !ep.from_traffic {
+                    to_remove.push((ep_key.clone(), ep.node_id.clone()));
+                }
+            }
+        }
+        for (ep_key, node_id) in to_remove {
+            site.endpoints.remove(&ep_key);
+            node_locs.remove(&node_id);
+        }
+    }
+
+    fn enforce_quotas(&mut self, site_key: &str, max_endpoints: usize, max_scripts: usize) {
+        loop {
+            let over_scripts = self
+                .sites
+                .get(site_key)
+                .is_some_and(|s| s.scripts.len() > max_scripts);
+            if !over_scripts {
+                break;
+            }
+            let oldest_key = self.sites.get(site_key).and_then(|site| {
+                site.scripts
+                    .iter()
+                    .min_by(|a, b| (a.1.last_seen, &a.0).cmp(&(b.1.last_seen, &b.0)))
+                    .map(|(k, _)| k.clone())
+            });
+            match oldest_key {
+                Some(k) => self.detach_script(site_key, &k),
+                None => break,
+            }
+        }
+
+        loop {
+            let over_eps = self
+                .sites
+                .get(site_key)
+                .is_some_and(|s| s.endpoints.len() > max_endpoints);
+            if !over_eps {
+                break;
+            }
+            let victim = self.sites.get(site_key).and_then(|site| {
+                let mut candidates: Vec<(u8, u64, String)> = site
+                    .endpoints
+                    .iter()
+                    .map(|(k, e)| {
+                        let tier = if !e.from_traffic && e.confidence != "callsite" {
+                            0
+                        } else if !e.from_traffic {
+                            1
+                        } else {
+                            2
+                        };
+                        (tier, e.last_seen, k.clone())
+                    })
+                    .collect();
+                candidates.sort();
+                candidates.first().map(|(_, _, k)| k.clone())
+            });
+            match victim {
+                Some(k) => self.remove_endpoint(site_key, &k),
+                None => break,
+            }
+        }
+    }
+
+    fn enforce_global_quota(&mut self, global_max: usize) {
+        let total: usize = self.sites.values().map(|s| s.endpoints.len()).sum();
+        if total <= global_max {
+            return;
+        }
+        let mut victims: Vec<(u8, u64, String, String)> = Vec::new();
+        for (sk, site) in &self.sites {
+            for (ek, e) in &site.endpoints {
+                let tier = if !e.from_traffic && e.confidence != "callsite" {
+                    0
+                } else if !e.from_traffic {
+                    1
+                } else {
+                    2
+                };
+                victims.push((tier, e.last_seen, sk.clone(), ek.clone()));
+            }
+        }
+        victims.sort();
+        let mut excess = total - global_max;
+        for (_, _, sk, ek) in victims {
+            if excess == 0 {
+                break;
+            }
+            self.remove_endpoint(&sk, &ek);
+            excess -= 1;
+        }
+    }
+
+    fn clear_matching(
+        &mut self,
+        inst_filter: Option<&str>,
+        site_filter: Option<&str>,
+        pool: Option<&BrowserPool>,
+    ) -> usize {
+        let inst_f = inst_filter.map(str::trim).filter(|s| !s.is_empty());
+        let mut to_clear: Vec<String> = Vec::new();
+        for (sk, site) in &self.sites {
+            let inst_ok = match inst_f {
+                None => true,
+                Some(bi) => {
+                    site.browser_instance_key == bi
+                        || site.session_ids.contains(bi)
+                        || pool
+                            .and_then(|p| p.find_by_key(&site.browser_instance_key))
+                            .is_some_and(|inst| inst.key == bi || inst.session_id.as_deref() == Some(bi))
+                }
+            };
+            if !inst_ok {
+                continue;
+            }
+            let site_ok = site_filter
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(|sf| site_matches_param(site, sf));
+            if site_ok {
+                to_clear.push(sk.clone());
+            }
+        }
+        let mut removed_items = 0usize;
+        for sk in to_clear {
+            if let Some(site) = self.sites.remove(&sk) {
+                removed_items += site.endpoints.len() + site.scripts.len();
+                self.node_locs.remove(&site.node_id);
+                for s in site.scripts.values() {
+                    self.node_locs.remove(&s.node_id);
+                }
+                for e in site.endpoints.values() {
+                    self.node_locs.remove(&e.node_id);
+                }
+            }
+        }
+        if inst_f.is_none() {
+            self.last_doc_origin_by_tab.clear();
+            self.last_doc_origin_by_instance.clear();
+        }
+        removed_items
+    }
+}
+
+fn site_matches_param(site: &SiteData, param: &str) -> bool {
+    let sp = param.trim();
+    if sp.is_empty() {
+        return true;
+    }
+    let sp_low = sp.trim_end_matches('/').to_ascii_lowercase();
+    let origin_low = site.origin.trim_end_matches('/').to_ascii_lowercase();
+    let host_low = site.host.to_ascii_lowercase();
+    if origin_low == sp_low || host_low == sp_low {
+        return true;
+    }
+    let host_part = sp_low
+        .strip_prefix("https://")
+        .or_else(|| sp_low.strip_prefix("http://"))
+        .unwrap_or(&sp_low)
+        .split(['/', ':'])
+        .next()
+        .unwrap_or("");
+    !host_part.is_empty() && (host_low.contains(host_part) || origin_low.contains(&sp_low))
+}
+
+fn best_matching_site<'a>(candidates: Vec<&'a SiteData>, site_param: Option<&str>) -> Option<&'a SiteData> {
+    let mut scored: Vec<(u8, u64, &SiteData)> = Vec::new();
+    let sp = site_param.map(str::trim).filter(|s| !s.is_empty());
+    let sp_low = sp.map(|s| s.trim_end_matches('/').to_ascii_lowercase());
+    let host_part = sp_low.as_deref().map(|s| {
+        s.strip_prefix("https://")
+            .or_else(|| s.strip_prefix("http://"))
+            .unwrap_or(s)
+            .split(['/', ':'])
+            .next()
+            .unwrap_or("")
+            .to_string()
+    });
+    for s in candidates {
+        let origin_low = s.origin.trim_end_matches('/').to_ascii_lowercase();
+        let host_low = s.host.to_ascii_lowercase();
+        let score = match (&sp_low, &host_part) {
+            (None, _) => 4u8,
+            (Some(sl), hp) => {
+                if origin_low == *sl {
+                    0
+                } else if hp.as_deref().is_some_and(|h| !h.is_empty() && host_low == h)
+                    || host_low == sl.as_str()
+                {
+                    1
+                } else if let Some(hp) = hp.as_deref().filter(|h| !h.is_empty()) {
+                    if host_low.starts_with(hp) {
+                        2
+                    } else if host_low.contains(hp) || origin_low.contains(sl.as_str()) {
+                        3
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+        };
+        scored.push((score, s.last_seen, s));
+    }
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.origin.cmp(&b.2.origin))
+    });
+    scored.first().map(|(_, _, s)| *s)
+}
+
+fn browser_meta(
+    pool: Option<&BrowserPool>,
+    inst_key: &str,
+    known_sid: Option<String>,
+) -> (Option<String>, Option<String>, bool, String) {
+    if let Some(inst) = pool.and_then(|p| p.find_by_key(inst_key)) {
+        return (
+            inst.session_id.clone(),
+            inst.browser_session.clone(),
+            inst.manager.is_running(),
+            inst.manager.control_mode(),
+        );
+    }
+    (known_sid, None, false, "agent".to_string())
+}
+
+fn base_stats() -> Value {
+    json!({
+        "scripts": 0, "endpoints": 0, "hidden": 0, "pages": 0,
+        "unauthorized": 0, "size_bytes": 0, "child_count": 0, "remaining": 0
+    })
+}
+
+fn browser_node_value(
+    pool: Option<&BrowserPool>,
+    inst_key: &str,
+    known_sid: Option<String>,
+    sites_count: usize,
+    scripts_count: usize,
+    endpoints_count: usize,
+) -> Value {
+    let (sid, bsid, running, mode) = browser_meta(pool, inst_key, known_sid);
+    let mut stats = base_stats();
+    stats["scripts"] = json!(scripts_count);
+    stats["endpoints"] = json!(endpoints_count);
+    stats["child_count"] = json!(sites_count);
+    json!({
+        "id": browser_node_id(inst_key),
+        "kind": "browser",
+        "parent_id": null,
+        "label": inst_key,
+        "title": inst_key,
+        "url": null,
+        "path": null,
+        "stats": stats,
+        "browser": {
+            "instance_key": inst_key,
+            "session_id": sid,
+            "browser_session": bsid,
+            "running": running,
+            "control_mode": mode,
+        },
+        "script": null,
+        "endpoint": null,
+    })
+}
+
+fn script_node_value(site: &SiteData, s: &ScriptRecord) -> Value {
+    let (non_asset, asset_cnt) = site.script_counts(s);
+    let mut stats = base_stats();
+    stats["scripts"] = json!(1);
+    stats["endpoints"] = json!(non_asset);
+    stats["hidden"] = json!(site.script_hidden_count(s));
+    stats["size_bytes"] = json!(s.size_bytes);
+    stats["child_count"] = json!(non_asset);
+    let script_path = path_from_full_url(&s.script_url);
+    json!({
+        "id": s.node_id,
+        "kind": "script",
+        "parent_id": site.node_id,
+        "label": s.filename,
+        "title": s.script_url,
+        "url": s.script_url,
+        "path": script_path,
+        "stats": stats,
+        "browser": null,
+        "script": {
+            "script_id": s.node_id,
+            "traffic_id": s.traffic_id,
+            "size_bytes": s.size_bytes,
+            "truncated": s.truncated,
+            "third_party": s.third_party,
+            "sourcemap": s.sourcemap,
+            "endpoint_count": non_asset,
+            "asset_count": asset_cnt,
+            "owners": s.owners.iter().cloned().collect::<Vec<_>>(),
+        },
+        "endpoint": null,
+    })
+}
+
+fn endpoint_node_value(site: &SiteData, e: &EndpointRecord, parent_id: &str) -> Value {
+    let mut methods: BTreeSet<String> = e.methods.clone();
+    if methods.is_empty()
+        && let Some(m) = &e.inferred_method
+    {
+        methods.insert(m.clone());
+    }
+    let sources: Vec<&str> = match (e.from_js, e.from_traffic) {
+        (true, true) => vec!["js", "traffic"],
+        (true, false) => vec!["js"],
+        (false, true) => vec!["traffic"],
+        (false, false) => Vec::new(),
+    };
+    let cross_origin = e.resolved_origin != site.origin;
+    let mut stats = base_stats();
+    stats["child_count"] = json!(e.js_set.len());
+    json!({
+        "id": e.node_id,
+        "kind": "endpoint",
+        "parent_id": parent_id,
+        "label": e.path,
+        "title": e.resolved_url,
+        "url": e.resolved_url,
+        "path": e.path,
+        "stats": stats,
+        "browser": null,
+        "script": null,
+        "endpoint": {
+            "methods": methods.into_iter().collect::<Vec<_>>(),
+            "sources": sources,
+            "hidden": !e.from_traffic,
+            "query_keys": e.query_keys.iter().take(30).cloned().collect::<Vec<_>>(),
+            "last_status": e.last_status,
+            "statuses": e.statuses.iter().copied().collect::<Vec<_>>(),
+            "param_hints": e.param_hints.iter().take(10).cloned().collect::<Vec<_>>(),
+            "confidence": e.confidence,
+            "asset": e.asset,
+            "cross_origin": cross_origin,
+            "traffic_ids": e.traffic_ids.iter().copied().collect::<Vec<_>>(),
+            "js_count": e.js_set.len(),
+            "owners": e.owners.iter().take(20).cloned().collect::<Vec<_>>(),
+        },
+    })
+}
+
+fn traffic_sample_value(s: &crate::traffic::TrafficSummary) -> Value {
+    json!({
+        "id": s.id,
+        "method": s.method,
+        "url": s.url,
+        "status": s.status,
+        "time": s.time,
+        "mime": s.mime,
+        "duration_ms": s.duration_ms,
+    })
+}
+
+fn pass_ep_filters(e: &EndpointRecord, q: Option<&str>, source: &str, include_assets: bool) -> bool {
+    if e.asset && !include_assets {
+        return false;
+    }
+    match source {
+        "js_only" if !(e.from_js && !e.from_traffic) => return false,
+        "requested_only" if !e.from_traffic => return false,
+        _ => {}
+    }
+    if let Some(ql) = q.map(str::trim).filter(|s| !s.is_empty()) {
+        let ql = ql.to_ascii_lowercase();
+        let hit = e.path.to_ascii_lowercase().contains(&ql)
+            || e.resolved_url.to_ascii_lowercase().contains(&ql);
+        if !hit {
+            return false;
+        }
+    }
+    true
+}
+
+fn paginated_json(
+    nodes: Vec<Value>,
+    total: usize,
+    offset: usize,
+    limit: usize,
+    enabled: bool,
+) -> Value {
+    let n = nodes.len();
+    let has_more = offset.saturating_add(n) < total;
+    let next_offset = if has_more { offset.saturating_add(n) } else { total };
+    json!({
+        "ok": true,
+        "enabled": enabled,
+        "nodes": nodes,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": has_more,
+        "next_offset": next_offset,
+    })
+}
+
+const RISK_KEYS: [&str; 7] = ["write", "upload", "export", "auth", "admin", "read", "other"];
+
+fn primary_risk_category(path: &str) -> &'static str {
+    let p = path.to_ascii_lowercase();
+    let hit = |words: &[&str]| words.iter().any(|w| p.contains(w));
+    if hit(&[
+        "save", "update", "delete", "remove", "add", "edit", "insert", "create", "batch", "drop", "truncate", "exec",
+    ]) {
+        return "write";
+    }
+    if hit(&["upload", "import", "oss", "attach", "file"]) {
+        return "upload";
+    }
+    if hit(&["export", "download", "excel", "pdf", "word", "print"]) {
+        return "export";
+    }
+    if hit(&["login", "logout", "auth", "token", "cas", "oauth", "sso", "sign", "pwd", "passw"]) {
+        return "auth";
+    }
+    if hit(&["admin", "role", "permission", "menu", "right", "config", "system", "manage"]) {
+        return "admin";
+    }
+    if hit(&["list", "query", "page", "get", "find", "search", "select", "detail", "info", "tree", "count"]) {
+        return "read";
+    }
+    "other"
+}
+
+fn risk_index(cat: &str) -> usize {
+    RISK_KEYS.iter().position(|k| *k == cat).unwrap_or(RISK_KEYS.len() - 1)
+}
+
+fn primary_risk_of_counts(counts: &[usize; 7]) -> usize {
+    let mut idx = RISK_KEYS.len() - 1;
+    let mut best = 0usize;
+    for (i, &c) in counts.iter().enumerate() {
+        if c > best {
+            best = c;
+            idx = i;
+        }
+    }
+    idx
+}
+
+fn risk_counts_json(counts: &[usize; 7]) -> Value {
+    let mut obj = serde_json::Map::new();
+    for (i, k) in RISK_KEYS.iter().enumerate() {
+        obj.insert((*k).to_string(), json!(counts[i]));
+    }
+    Value::Object(obj)
+}
+
+fn tree_entry_name(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rsplit('/').next() {
+        Some(seg) if !seg.is_empty() => seg.to_string(),
+        _ => "/".to_string(),
+    }
+}
+
+fn normalize_tree_prefix(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() || t == "/" {
+        return String::new();
+    }
+    let mut p = String::with_capacity(t.len() + 1);
+    if !t.starts_with('/') {
+        p.push('/');
+    }
+    p.push_str(t);
+    while p.len() > 1 && p.ends_with('/') {
+        p.pop();
+    }
+    if p == "/" { String::new() } else { p }
+}
+
+fn path_under_prefix(path: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    path == prefix || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+}
+
+fn endpoint_unauthorized(e: &EndpointRecord) -> bool {
+    e.statuses.iter().any(|st| *st == 401 || *st == 403)
+}
+
+#[derive(Default)]
+struct TreeGroupAcc {
+    count: usize,
+    hidden: usize,
+    requested: usize,
+    unauthorized: usize,
+    risk: [usize; 7],
+}
+
+impl TreeGroupAcc {
+    fn add(&mut self, e: &EndpointRecord) {
+        self.count += 1;
+        if e.from_traffic {
+            self.requested += 1;
+        } else {
+            self.hidden += 1;
+        }
+        if endpoint_unauthorized(e) {
+            self.unauthorized += 1;
+        }
+        let idx = risk_index(primary_risk_category(&e.path));
+        self.risk[idx] += 1;
+    }
+}
+
+struct TreeEntry<'a> {
+    is_group: bool,
+    path: String,
+    count: usize,
+    hidden_count: usize,
+    requested_count: usize,
+    unauthorized_count: usize,
+    risk_counts: [usize; 7],
+    leaf: Option<&'a EndpointRecord>,
+}
+
+fn leaf_tree_entry<'a>(e: &'a EndpointRecord) -> TreeEntry<'a> {
+    let mut risk = [0usize; 7];
+    risk[risk_index(primary_risk_category(&e.path))] = 1;
+    TreeEntry {
+        is_group: false,
+        path: e.path.clone(),
+        count: 1,
+        hidden_count: usize::from(!e.from_traffic),
+        requested_count: usize::from(e.from_traffic),
+        unauthorized_count: usize::from(endpoint_unauthorized(e)),
+        risk_counts: risk,
+        leaf: Some(e),
+    }
+}
+
+fn tree_entry_value(site: &SiteData, entry: &TreeEntry<'_>) -> Value {
+    let dominant = primary_risk_of_counts(&entry.risk_counts);
+    if let Some(e) = entry.leaf {
+        json!({
+            "kind": "endpoint",
+            "path": entry.path.as_str(),
+            "name": tree_entry_name(&entry.path),
+            "count": entry.count,
+            "hidden_count": entry.hidden_count,
+            "requested_count": entry.requested_count,
+            "unauthorized_count": entry.unauthorized_count,
+            "has_children": false,
+            "risk_counts": risk_counts_json(&entry.risk_counts),
+            "primary": RISK_KEYS[dominant],
+            "node": endpoint_node_value(site, e, &site.node_id),
+        })
+    } else {
+        json!({
+            "kind": "group",
+            "path": entry.path.as_str(),
+            "name": tree_entry_name(&entry.path),
+            "count": entry.count,
+            "hidden_count": entry.hidden_count,
+            "requested_count": entry.requested_count,
+            "unauthorized_count": entry.unauthorized_count,
+            "has_children": true,
+            "risk_counts": risk_counts_json(&entry.risk_counts),
+            "primary": RISK_KEYS[dominant],
+            "node": Value::Null,
+        })
+    }
+}
+
+fn tree_response(
+    enabled: bool,
+    mode: &str,
+    prefix: &str,
+    total: usize,
+    hidden_count: usize,
+    entry_total: usize,
+    offset: usize,
+    limit: usize,
+    entries: Vec<Value>,
+) -> Value {
+    let next_offset = offset.saturating_add(entries.len());
+    let has_more = next_offset < entry_total;
+    json!({
+        "ok": true,
+        "enabled": enabled,
+        "mode": mode,
+        "prefix": prefix,
+        "total": total,
+        "hidden_count": hidden_count,
+        "entry_total": entry_total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": has_more,
+        "next_offset": next_offset,
+        "entries": entries,
+    })
+}
+
+/// Parameters for `/api/sitemap/tree` and `site_map(action="list_groups")`.
+#[derive(Debug, Clone)]
+pub struct TreeParams {
+    pub browser_instance: String,
+    pub site: String,
+    pub prefix: String,
+    pub script: Option<String>,
+    pub q: Option<String>,
+    pub flat: bool,
+    pub source: String,
+    pub include_assets: bool,
+    pub sort: String,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+/// Parameters for `/api/sitemap/children` and internal callers.
+#[derive(Debug, Clone)]
+pub struct ChildrenParams {
+    pub parent_kind: String,
+    pub browser_instance: String,
+    pub site: String,
+    pub script: Option<String>,
+    pub view: String,
+    pub offset: usize,
+    pub limit: usize,
+    pub q: Option<String>,
+    pub source: String,
+    pub include_assets: bool,
+    pub hide_third_party: bool,
+}
+
+/// Summary row used by overview and `site_map` tool.
+#[derive(Debug, Clone)]
+pub struct SiteSummary {
+    pub site_key: String,
+    pub origin: String,
+    pub host: String,
+    pub browser_instance_key: String,
+    pub pages: usize,
+    pub scripts: usize,
+    pub third_party_scripts: usize,
+    pub endpoints: usize,
+    pub hidden: usize,
+    pub unauthorized: usize,
+    pub last_seen: u64,
+}
+
+/// Shared in-memory roadmap store attached to [`BrowserPool`].
+pub struct SiteMapStore {
+    pub config: SitemapConfig,
+    pub enabled: bool,
+    pub traffic: Arc<TrafficStore>,
+    inner: RwLock<IndexInner>,
+    processed_traffic: Mutex<HashSet<u64>>,
+    persist_known: Mutex<BTreeSet<PathBuf>>,
+    revision: AtomicU64,
+    rev_tx: broadcast::Sender<u64>,
+    dirty: AtomicBool,
+}
+
+impl std::fmt::Debug for SiteMapStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SiteMapStore")
+            .field("enabled", &self.enabled)
+            .field("persist", &self.config.persist)
+            .field("revision", &self.revision())
+            .finish()
+    }
+}
+
+impl SiteMapStore {
+    /// Create store, restore snapshots when `persist` is set, and (when inside a Tokio runtime)
+    /// spawn the single subscription + backfill + persist task. Safe to call outside Tokio.
+    pub fn new(config: SitemapConfig, traffic: Arc<TrafficStore>) -> Arc<Self> {
+        let enabled = config.enabled;
+        let mut inner = IndexInner::default();
+        let mut known_files = BTreeSet::new();
+        if config.persist {
+            for ps in persist::load_all(&config.persist_dir) {
+                let sk = site_map_key(&ps.browser_instance_key, &ps.origin);
+                known_files.insert(persist::snapshot_path(&config.persist_dir, &ps.browser_instance_key));
+                let mut site = SiteData::new(&ps.browser_instance_key, &ps.origin, ps.last_seen);
+                site.session_ids = ps.session_ids;
+                site.owners = ps.owners;
+                site.page_paths = ps.page_paths;
+                site.doc_count = ps.doc_count;
+                site.first_seen = ps.first_seen;
+                for s in ps.scripts {
+                    site.scripts.insert(s.script_key.clone(), s);
+                }
+                for e in ps.endpoints {
+                    site.endpoints.insert(e.key.clone(), e);
+                }
+                inner.sites.insert(sk, site);
+            }
+            inner.rebuild_locs();
+        }
+        let initial_rev = if inner.sites.is_empty() { 0 } else { 1 };
+        let (rev_tx, _) = broadcast::channel::<u64>(16);
+        let store = Arc::new(Self {
+            config,
+            enabled,
+            traffic,
+            inner: RwLock::new(inner),
+            processed_traffic: Mutex::new(HashSet::new()),
+            persist_known: Mutex::new(known_files),
+            revision: AtomicU64::new(initial_rev),
+            rev_tx,
+            dirty: AtomicBool::new(false),
+        });
+        store.spawn_background();
+        store
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    pub fn subscribe_revisions(&self) -> broadcast::Receiver<u64> {
+        self.rev_tx.subscribe()
+    }
+
+    fn bump_revision(&self) -> u64 {
+        let r = self.revision.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        let _ = self.rev_tx.send(r);
+        r
+    }
+
+    fn notify_changed(&self) {
+        self.dirty.store(true, Ordering::SeqCst);
+        self.bump_revision();
+    }
+
+    fn is_processed(&self, id: u64) -> bool {
+        self.processed_traffic
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&id)
+    }
+
+    fn spawn_background(self: &Arc<Self>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut rx = self.traffic.subscribe();
+        let weak_store: Weak<SiteMapStore> = Arc::downgrade(self);
+        let weak_traffic: Weak<TrafficStore> = Arc::downgrade(&self.traffic);
+        handle.spawn(async move {
+            match (weak_store.upgrade(), weak_traffic.upgrade()) {
+                (Some(store), Some(traffic)) => {
+                    let list = traffic.summaries(5_000);
+                    for s in list {
+                        if s.state != TrafficState::Complete || store.is_processed(s.id) {
+                            continue;
+                        }
+                        if let Some(d) = traffic.get(s.id) {
+                            store.ingest_detail(&d);
+                        }
+                    }
+                }
+                _ => return,
+            }
+
+            let mut ticker = tokio::time::interval(Duration::from_secs(5));
+            ticker.tick().await;
+
+            loop {
+                tokio::select! {
+                    ev = rx.recv() => {
+                        let Some(store) = weak_store.upgrade() else { break };
+                        match ev {
+                            Ok(e) => {
+                                if e.action == "clear" {
+                                    store.on_traffic_clear();
+                                } else if matches!(e.action.as_str(), "new" | "update")
+                                    && let Some(s) = &e.entry
+                                    && s.state == TrafficState::Complete
+                                    && !store.is_processed(s.id)
+                                    && let Some(t) = weak_traffic.upgrade()
+                                    && let Some(d) = t.get(s.id)
+                                {
+                                    store.ingest_detail(&d);
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if let Some(t) = weak_traffic.upgrade() {
+                                    for s in t.summaries(2_000) {
+                                        if s.state != TrafficState::Complete || store.is_processed(s.id) {
+                                            continue;
+                                        }
+                                        if let Some(d) = t.get(s.id) {
+                                            store.ingest_detail(&d);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let Some(store) = weak_store.upgrade() else { break };
+                        if store.config.persist && store.dirty.swap(false, Ordering::SeqCst) {
+                            store.persist_now();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn on_traffic_clear(&self) {
+        {
+            let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            g.sites.clear();
+            g.node_locs.clear();
+            g.last_doc_origin_by_tab.clear();
+            g.last_doc_origin_by_instance.clear();
+        }
+        self.processed_traffic
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.notify_changed();
+        if self.config.persist {
+            self.persist_now();
+        }
+    }
+
+    fn find_recent_doc_origin_in_traffic(
+        &self,
+        summary: &crate::traffic::TrafficSummary,
+        inst_key: &str,
+    ) -> Option<String> {
+        // Use cheap summaries (no cloned response bodies): query() would clone up to 500
+        // full details including multi-MB JS bodies for every traffic entry lacking an origin.
+        let rows = self.traffic.summaries(500);
+        for s in rows.iter().rev() {
+            if s.resource_type.as_deref() != Some("Document") {
+                continue;
+            }
+            let s_inst = instance_key_of(&s);
+            if s_inst == inst_key || (s.session_id.is_some() && s.session_id == summary.session_id) {
+                if let Some(o) = origin_of(&s.url) {
+                    return Some(o);
+                }
+            }
+        }
+        None
+    }
+
+    /// Ingest a completed traffic detail into the index (idempotent per `traffic id`).
+    pub fn ingest_detail(&self, d: &crate::traffic::TrafficDetail) {
+        if !self.enabled || d.summary.state != TrafficState::Complete {
+            return;
+        }
+        // Hold `processed_traffic` guard for the whole synchronous ingest so that once
+        // `ingest_detail` returns (or skips as already-processed), the entry is guaranteed
+        // to be fully committed into `inner` (prevents concurrent backfill+manual overlap).
+        // Lock order is always processed_traffic -> inner; inner code never locks processed_traffic.
+        let mut done = self.processed_traffic.lock().unwrap_or_else(|p| p.into_inner());
+        if !done.insert(d.summary.id) {
+            return;
+        }
+        if done.len() > MAX_PROCESSED_TRAFFIC_IDS {
+            done.clear();
+        }
+        // A malformed/unexpected bundle must never kill the background sitemap task: catch
+        // panics per entry, log, and leave the traffic id available for later updates.
+        let changed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.ingest_detail_inner(d)
+        })) {
+            Ok(changed) => changed,
+            Err(_) => {
+                tracing::warn!(
+                    traffic_id = d.summary.id,
+                    url = %d.summary.url,
+                    "sitemap ingest panicked; skipping this entry"
+                );
+                done.remove(&d.summary.id);
+                false
+            }
+        };
+        // A headers-only response (emitted early while loadingFinished is slow or never shown)
+        // carries no script body yet. Keep the traffic id unprocessed so the later full-body
+        // update for the same entry can still be extracted.
+        let script_missing_body = crate::traffic::is_script_resource(
+            d.summary.resource_type.as_deref(),
+            d.summary.mime.as_deref(),
+        ) && d.response.as_ref().and_then(|r| r.body.as_ref()).is_none();
+        if !changed && script_missing_body {
+            done.remove(&d.summary.id);
+        }
+        drop(done);
+        if changed {
+            self.notify_changed();
+        }
+    }
+
+    fn ingest_detail_inner(&self, d: &crate::traffic::TrafficDetail) -> bool {
+        let s = &d.summary;
+        let inst_key = instance_key_of(s);
+        let url = s.url.trim();
+        let rt = s.resource_type.as_deref();
+        let is_script = crate::traffic::is_script_resource(rt, s.mime.as_deref());
+        let is_doc = rt == Some("Document");
+        let session_id = s
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(str::to_string);
+        let tab_id = s.tab_id.as_deref().map(str::trim).filter(|x| !x.is_empty());
+        let owner = s
+            .owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|o| !o.is_empty())
+            .map(str::to_string);
+        let time = if s.time == 0 { now_unix_ms() } else { s.time };
+
+        if is_script {
+            let Some(resp) = d.response.as_ref() else { return false };
+            let Some(body) = resp.body.as_ref() else { return false };
+            let raw_bytes = if resp.body_encoding == BodyEncoding::Base64 {
+                crate::traffic::base64_decode(body).unwrap_or_else(|_| body.as_bytes().to_vec())
+            } else {
+                body.as_bytes().to_vec()
+            };
+            let full_len = raw_bytes.len();
+            let body_sha256 = sha256_hex(&raw_bytes);
+            let cap = self.config.max_script_bytes.max(1);
+            let capped = raw_bytes.len() > cap;
+            let slice = if capped { &raw_bytes[..cap] } else { &raw_bytes[..] };
+            let text = String::from_utf8_lossy(slice).into_owned();
+
+            let Some(script_own_origin) = origin_of(url) else {
+                return false;
+            };
+            let tab_key = tab_id.map(|t| format!("{inst_key}\n{t}"));
+            let site_origin = {
+                let from_maps = {
+                    let g = self.inner.read().unwrap_or_else(|p| p.into_inner());
+                    tab_key
+                        .as_ref()
+                        .and_then(|k| g.last_doc_origin_by_tab.get(k).map(|(o, _)| o.clone()))
+                        .or_else(|| {
+                            g.last_doc_origin_by_instance
+                                .get(&inst_key)
+                                .map(|(o, _)| o.clone())
+                        })
+                };
+                match from_maps {
+                    Some(o) => o,
+                    None => match self.find_recent_doc_origin_in_traffic(s, &inst_key) {
+                        Some(o) => o,
+                        None => script_own_origin,
+                    },
+                }
+            };
+            let script_url = url.split('#').next().unwrap_or(url).to_string();
+            let (extracted, sourcemap) = extract(&text, &site_origin);
+            let third_party = is_third_party_script(&script_url, &site_origin);
+            let script_key = format!("{site_origin}\n{script_url}");
+            let node_id = format!("js_{}", hash16_hex(&script_key));
+            let filename = crate::sitemap::normalize::script_filename(&script_url);
+            let truncated_flag = resp.body_truncated || capped;
+            let size_bytes = if s.size > 0 { s.size } else { full_len as u64 };
+
+            let site_key = site_map_key(&inst_key, &site_origin);
+            {
+                let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
+                let IndexInner { sites, node_locs, .. } = &mut *g;
+                let site = sites
+                    .entry(site_key.clone())
+                    .or_insert_with(|| SiteData::new(&inst_key, &site_origin, time));
+                site.touch_meta(time, &session_id, &owner);
+                node_locs.insert(
+                    site.node_id.clone(),
+                    NodeLocator::Site { site_key: site_key.clone() },
+                );
+
+                if let Some(old) = site.scripts.get(&script_key)
+                    && old.body_sha256 == body_sha256
+                    && old.truncated == truncated_flag
+                {
+                    if let Some(m) = site.scripts.get_mut(&script_key) {
+                        m.traffic_id = s.id;
+                        m.last_seen = m.last_seen.max(time);
+                        m.status = s.status.or(m.status);
+                        if let Some(sid) = &session_id {
+                            m.session_ids.insert(sid.clone());
+                        }
+                        if let Some(o) = &owner
+                            && m.owners.len() < MAX_OWNERS
+                        {
+                            m.owners.insert(o.clone());
+                        }
+                    }
+                    return false;
+                }
+
+                // Clean old script references before merging new extraction.
+                let prev_script = site.scripts.remove(&script_key);
+                if let Some(old) = &prev_script {
+                    node_locs.remove(&old.node_id);
+                    let mut stale_eps = Vec::new();
+                    for ep_key in &old.owned_ep_keys {
+                        if let Some(ep) = site.endpoints.get_mut(ep_key) {
+                            ep.js_set.remove(&old.node_id);
+                            ep.from_js = !ep.js_set.is_empty();
+                            ep.snippets
+                                .retain(|sn| sn.script_node_id != old.node_id && sn.script_node_id != node_id);
+                            if ep.js_set.is_empty() && !ep.from_traffic {
+                                stale_eps.push((ep_key.clone(), ep.node_id.clone()));
+                            }
+                        }
+                    }
+                    for (ek, nid) in stale_eps {
+                        site.endpoints.remove(&ek);
+                        node_locs.remove(&nid);
+                    }
+                }
+
+                let mut owned = BTreeSet::new();
+                for ex in extracted {
+                    let ep_key = format!("{}{}", ex.resolved_origin, ex.path);
+                    owned.insert(ep_key.clone());
+                    if !site.endpoints.contains_key(&ep_key) {
+                        let mut ep = EndpointRecord::new(
+                            &site.node_id,
+                            &site_origin,
+                            &inst_key,
+                            &ex.resolved_origin,
+                            &ex.path,
+                            time,
+                        );
+                        ep.asset = ex.asset;
+                        node_locs.insert(
+                            ep.node_id.clone(),
+                            NodeLocator::Endpoint {
+                                site_key: site_key.clone(),
+                                ep_key: ep_key.clone(),
+                            },
+                        );
+                        site.endpoints.insert(ep_key.clone(), ep);
+                    }
+                    if let Some(ep) = site.endpoints.get_mut(&ep_key) {
+                        ep.from_js = true;
+                        ep.js_set.insert(node_id.clone());
+                        ep.last_seen = ep.last_seen.max(time);
+                        ep.first_seen = ep.first_seen.min(time);
+                        if conf_rank(&ex.confidence) >= conf_rank(&ep.confidence) && !ep.from_traffic {
+                            ep.confidence = ex.confidence.clone();
+                        }
+                        if let Some(m) = &ex.inferred_method {
+                            ep.inferred_method = Some(m.clone());
+                            ep.methods.insert(m.clone());
+                        }
+                        if !ex.raw_sample.is_empty()
+                            && ep.raw_samples.len() < MAX_RAW_SAMPLES
+                            && !ep.raw_samples.contains(&ex.raw_sample)
+                        {
+                            ep.raw_samples.push(ex.raw_sample.clone());
+                        }
+                        ep.push_query_keys(ex.query_keys);
+                        ep.push_owner(&owner);
+                        ep.push_session(&session_id);
+                        for h in ex.param_hints {
+                            if ep.param_hints.len() >= MAX_PARAM_HINTS {
+                                break;
+                            }
+                            if !ep.param_hints.contains(&h) {
+                                ep.param_hints.push(h);
+                            }
+                        }
+                        let has_script_snippet =
+                            ep.snippets.iter().any(|sn| sn.script_node_id == node_id);
+                        if !has_script_snippet && ep.snippets.len() < MAX_SNIPPETS {
+                            ep.snippets.push(SnippetRecord {
+                                script_node_id: node_id.clone(),
+                                script_url: script_url.clone(),
+                                snippet: ex.snippet.chars().take(240).collect(),
+                                line: ex.line,
+                                column: ex.column,
+                                offset: ex.offset,
+                                inferred_method: ex.inferred_method.clone(),
+                            });
+                        }
+                    }
+                }
+
+                let mut merged_owners = prev_script
+                    .as_ref()
+                    .map(|p| p.owners.clone())
+                    .unwrap_or_default();
+                if let Some(o) = owner.as_deref().map(str::trim).filter(|o| !o.is_empty())
+                    && merged_owners.len() < MAX_OWNERS
+                {
+                    merged_owners.insert(o.to_string());
+                }
+                let mut session_ids = prev_script
+                    .as_ref()
+                    .map(|p| p.session_ids.clone())
+                    .unwrap_or_default();
+                if let Some(sid) = &session_id {
+                    session_ids.insert(sid.clone());
+                }
+                let first_seen = prev_script
+                    .as_ref()
+                    .map(|p| p.first_seen.min(time))
+                    .unwrap_or(time);
+
+                let mut rec = ScriptRecord {
+                    script_key: script_key.clone(),
+                    node_id: node_id.clone(),
+                    script_url,
+                    filename,
+                    site_origin: site_origin.clone(),
+                    browser_instance_key: inst_key.clone(),
+                    traffic_id: s.id,
+                    size_bytes,
+                    body_sha256,
+                    truncated: truncated_flag,
+                    status: s.status,
+                    third_party,
+                    sourcemap,
+                    extracted_count: 0,
+                    asset_count: 0,
+                    last_seen: time,
+                    first_seen,
+                    owners: merged_owners,
+                    session_ids,
+                    owned_ep_keys: owned,
+                };
+                let (non_asset, asset_cnt) = {
+                    let mut na = 0usize;
+                    let mut ac = 0usize;
+                    for k in &rec.owned_ep_keys {
+                        if let Some(ep) = site.endpoints.get(k) {
+                            if ep.asset {
+                                ac += 1;
+                            } else {
+                                na += 1;
+                            }
+                        }
+                    }
+                    (na, ac)
+                };
+                rec.extracted_count = non_asset;
+                rec.asset_count = asset_cnt;
+                node_locs.insert(
+                    rec.node_id.clone(),
+                    NodeLocator::Script {
+                        site_key: site_key.clone(),
+                        script_key: script_key.clone(),
+                    },
+                );
+                site.scripts.insert(script_key.clone(), rec);
+            }
+
+            {
+                let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
+                g.enforce_quotas(
+                    &site_key,
+                    self.config.max_endpoints_per_site,
+                    self.config.max_scripts_per_site,
+                );
+                g.enforce_global_quota(GLOBAL_MAX_ENDPOINTS);
+            }
+            return true;
+        }
+
+        let skip_rt = matches!(
+            rt,
+            Some("Image" | "Stylesheet" | "Font" | "Media" | "Manifest" | "TextTrack")
+        );
+        if skip_rt || url.is_empty() {
+            return false;
+        }
+        let Some(req_origin) = origin_of(url) else {
+            return false;
+        };
+        let path = path_from_full_url(url);
+        let qkeys = query_keys_of(url);
+
+        let tab_key = tab_id.map(|t| format!("{inst_key}\n{t}"));
+        let page_origin_opt = {
+            let g = self.inner.read().unwrap_or_else(|p| p.into_inner());
+            tab_key
+                .as_ref()
+                .and_then(|k| g.last_doc_origin_by_tab.get(k).map(|(o, _)| o.clone()))
+                .or_else(|| {
+                    g.last_doc_origin_by_instance
+                        .get(&inst_key)
+                        .map(|(o, _)| o.clone())
+                })
+        };
+        let site_origin = if is_doc {
+            req_origin.clone()
+        } else if let Some(po) = page_origin_opt {
+            po
+        } else if let Some(o) = self.find_recent_doc_origin_in_traffic(s, &inst_key) {
+            o
+        } else {
+            req_origin.clone()
+        };
+
+        let site_key = site_map_key(&inst_key, &site_origin);
+        {
+            let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            let IndexInner {
+                sites,
+                node_locs,
+                last_doc_origin_by_tab,
+                last_doc_origin_by_instance,
+            } = &mut *g;
+            if is_doc {
+                last_doc_origin_by_instance.insert(inst_key.clone(), (site_origin.clone(), time));
+                if last_doc_origin_by_instance.len() > MAX_LAST_DOC_TABS * 2
+                    && let Some(k) = last_doc_origin_by_instance.keys().next().cloned()
+                {
+                    last_doc_origin_by_instance.remove(&k);
+                }
+                if let Some(t) = tab_id {
+                    last_doc_origin_by_tab
+                        .insert(format!("{inst_key}\n{t}"), (site_origin.clone(), time));
+                    if last_doc_origin_by_tab.len() > MAX_LAST_DOC_TABS
+                        && let Some(k) = last_doc_origin_by_tab.keys().next().cloned()
+                    {
+                        last_doc_origin_by_tab.remove(&k);
+                    }
+                }
+            }
+
+            let site = sites
+                .entry(site_key.clone())
+                .or_insert_with(|| SiteData::new(&inst_key, &site_origin, time));
+            site.touch_meta(time, &session_id, &owner);
+            node_locs.insert(
+                site.node_id.clone(),
+                NodeLocator::Site { site_key: site_key.clone() },
+            );
+            if is_doc {
+                site.doc_count += 1;
+                if site.page_paths.len() < 5_000 {
+                    site.page_paths.insert(path.clone());
+                }
+            }
+            let ep_key = format!("{req_origin}{path}");
+            if !site.endpoints.contains_key(&ep_key) {
+                let ep = EndpointRecord::new(
+                    &site.node_id,
+                    &site_origin,
+                    &inst_key,
+                    &req_origin,
+                    &path,
+                    time,
+                );
+                node_locs.insert(
+                    ep.node_id.clone(),
+                    NodeLocator::Endpoint {
+                        site_key: site_key.clone(),
+                        ep_key: ep_key.clone(),
+                    },
+                );
+                site.endpoints.insert(ep_key.clone(), ep);
+            }
+            if let Some(ep) = site.endpoints.get_mut(&ep_key) {
+                ep.from_traffic = true;
+                ep.confidence = "traffic".to_string();
+                if !s.method.trim().is_empty() {
+                    ep.methods.insert(s.method.trim().to_ascii_uppercase());
+                }
+                if let Some(st) = s.status {
+                    ep.statuses.insert(st);
+                    ep.last_status = Some(st);
+                }
+                ep.last_seen = ep.last_seen.max(time);
+                ep.first_seen = ep.first_seen.min(time);
+                ep.push_query_keys(qkeys);
+                ep.push_owner(&owner);
+                ep.push_session(&session_id);
+                if !ep.traffic_ids.contains(&s.id) {
+                    ep.traffic_ids.push(s.id);
+                    if ep.traffic_ids.len() > MAX_TRAFFIC_IDS_PER_EP {
+                        let excess = ep.traffic_ids.len() - MAX_TRAFFIC_IDS_PER_EP;
+                        ep.traffic_ids.drain(0..excess);
+                    }
+                }
+            }
+        }
+        {
+            let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            g.enforce_quotas(
+                &site_key,
+                self.config.max_endpoints_per_site,
+                self.config.max_scripts_per_site,
+            );
+            g.enforce_global_quota(GLOBAL_MAX_ENDPOINTS);
+        }
+        true
+    }
+
+    fn build_persist_groups(&self) -> Vec<(String, Vec<PersistSite>)> {
+        let g = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        let mut grouped: HashMap<String, Vec<PersistSite>> = HashMap::new();
+        for site in g.sites.values() {
+            grouped
+                .entry(site.browser_instance_key.clone())
+                .or_default()
+                .push(site.to_persist());
+        }
+        grouped.into_iter().collect()
+    }
+
+    /// Write current snapshots to disk (best effort; only touches files it manages).
+    pub fn persist_now(&self) {
+        if !self.config.persist {
+            return;
+        }
+        let groups = self.build_persist_groups();
+        let dir = self.config.persist_dir.clone();
+        let mut known = self.persist_known.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(err) = persist::write_grouped(&dir, &groups, &mut known) {
+            tracing::warn!(path = %dir.display(), %err, "failed to persist sitemap snapshots");
+        }
+    }
+
+    fn site_in_scope(
+        pool: Option<&BrowserPool>,
+        site: &SiteData,
+        browser_instance: Option<&str>,
+        session_id: Option<&str>,
+    ) -> bool {
+        if let Some(bi) = browser_instance.map(str::trim).filter(|s| !s.is_empty()) {
+            return site.browser_instance_key == bi
+                || site.session_ids.contains(bi)
+                || pool
+                    .and_then(|p| p.find_by_key(&site.browser_instance_key))
+                    .is_some_and(|inst| inst.key == bi || inst.session_id.as_deref() == Some(bi));
+        }
+        if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return site.session_ids.contains(sid) || site.browser_instance_key == sid;
+        }
+        true
+    }
+
+    pub fn site_summaries(
+        &self,
+        browser_instance: Option<&str>,
+        session_id: Option<&str>,
+        site_filter: Option<&str>,
+    ) -> Vec<SiteSummary> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let g = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        let mut out: Vec<SiteSummary> = g
+            .sites
+            .values()
+            .filter(|s| Self::site_in_scope(None, s, browser_instance, session_id))
+            .filter(|s| {
+                site_filter
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .is_none_or(|sf| site_matches_param(s, sf))
+            })
+            .map(|s| SiteSummary {
+                site_key: s.key.clone(),
+                origin: s.origin.clone(),
+                host: s.host.clone(),
+                browser_instance_key: s.browser_instance_key.clone(),
+                pages: s.page_count(),
+                scripts: s.scripts.len(),
+                third_party_scripts: s.scripts.values().filter(|sc| sc.third_party).count(),
+                endpoints: s.endpoints.len(),
+                hidden: s.hidden_count(),
+                unauthorized: s.unauthorized_count(),
+                last_seen: s.last_seen,
+            })
+            .collect();
+        out.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| a.origin.cmp(&b.origin)));
+        out
+    }
+
+    pub fn site_endpoints_snapshot(&self, site_key: &str) -> Vec<EndpointRecord> {
+        let g = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        g.sites
+            .get(site_key)
+            .map(|s| s.endpoints.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn site_scripts_snapshot(&self, site_key: &str) -> Vec<ScriptRecord> {
+        let g = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        g.sites
+            .get(site_key)
+            .map(|s| s.scripts.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Resolve best matching site map key within scope (optional `site` param).
+    pub fn resolve_site_key(
+        &self,
+        browser_instance: Option<&str>,
+        session_id: Option<&str>,
+        site_filter: Option<&str>,
+    ) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let g = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        let candidates: Vec<&SiteData> = g
+            .sites
+            .values()
+            .filter(|s| Self::site_in_scope(None, s, browser_instance, session_id))
+            .collect();
+        best_matching_site(candidates, site_filter).map(|s| s.key.clone())
+    }
+
+    pub fn overview_json(
+        &self,
+        pool: &BrowserPool,
+        browser_instance: Option<&str>,
+        session_id: Option<&str>,
+        site_filter: Option<&str>,
+    ) -> Value {
+        if !self.enabled {
+            return json!({
+                "ok": true,
+                "enabled": false,
+                "browsers": [],
+                "totals": { "browsers": 0, "sites": 0, "scripts": 0, "endpoints": 0, "hidden": 0 }
+            });
+        }
+
+        struct BEntry {
+            inst_key: String,
+            sites: Vec<Value>,
+            max_last: u64,
+            sum_scripts: usize,
+            sum_endpoints: usize,
+            sum_hidden: usize,
+            total_sites: usize,
+            known_sid: Option<String>,
+            last_used: u64,
+        }
+        let mut by_inst: HashMap<String, BEntry> = HashMap::new();
+
+        {
+            let g = self.inner.read().unwrap_or_else(|p| p.into_inner());
+            let mut scoped: Vec<&SiteData> = g
+                .sites
+                .values()
+                .filter(|s| Self::site_in_scope(Some(pool), s, browser_instance, session_id))
+                .filter(|s| {
+                    site_filter
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .is_none_or(|sf| site_matches_param(s, sf))
+                })
+                .collect();
+            scoped.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| a.origin.cmp(&b.origin)));
+            for s in scoped {
+                let entry = by_inst
+                    .entry(s.browser_instance_key.clone())
+                    .or_insert_with(|| BEntry {
+                        inst_key: s.browser_instance_key.clone(),
+                        sites: Vec::new(),
+                        max_last: 0,
+                        sum_scripts: 0,
+                        sum_endpoints: 0,
+                        sum_hidden: 0,
+                        total_sites: 0,
+                        known_sid: s.session_ids.iter().next().cloned(),
+                        last_used: 0,
+                    });
+                entry.max_last = entry.max_last.max(s.last_seen);
+                entry.sum_scripts += s.scripts.len();
+                entry.sum_endpoints += s.endpoints.len();
+                entry.sum_hidden += s.hidden_count();
+                entry.total_sites += 1;
+                entry.sites.push(json!({
+                    "id": s.node_id,
+                    "origin": s.origin,
+                    "host": s.host,
+                    "page_count": s.page_count(),
+                    "script_count": s.scripts.len(),
+                    "third_party_scripts": s.scripts.values().filter(|sc| sc.third_party).count(),
+                    "endpoint_count": s.endpoints.len(),
+                    "hidden_count": s.hidden_count(),
+                    "unauthorized_count": s.unauthorized_count(),
+                    "last_seen": s.last_seen,
+                }));
+            }
+        }
+
+        for inst in pool.all_instances() {
+            let in_scope = if let Some(bi) = browser_instance.map(str::trim).filter(|x| !x.is_empty()) {
+                inst.key == bi || inst.session_id.as_deref() == Some(bi)
+            } else if let Some(sid) = session_id.map(str::trim).filter(|x| !x.is_empty()) {
+                inst.session_id.as_deref() == Some(sid) || inst.key == sid
+            } else {
+                true
+            };
+            if !in_scope {
+                continue;
+            }
+            by_inst
+                .entry(inst.key.clone())
+                .or_insert_with(|| BEntry {
+                    inst_key: inst.key.clone(),
+                    sites: Vec::new(),
+                    max_last: 0,
+                    sum_scripts: 0,
+                    sum_endpoints: 0,
+                    sum_hidden: 0,
+                    total_sites: 0,
+                    known_sid: inst.session_id.clone(),
+                    last_used: inst.manager.last_used_ms(),
+                });
+        }
+
+        let mut entries: Vec<BEntry> = by_inst.into_values().collect();
+        entries.sort_by(|a, b| {
+            b.max_last
+                .cmp(&a.max_last)
+                .then_with(|| b.last_used.cmp(&a.last_used))
+                .then_with(|| a.inst_key.cmp(&b.inst_key))
+        });
+        let mut browsers = Vec::new();
+        let (mut t_sites, mut t_scripts, mut t_endpoints, mut t_hidden) = (0usize, 0usize, 0usize, 0usize);
+        for e in entries {
+            let (sid, bsid, running, mode) = browser_meta(Some(pool), &e.inst_key, e.known_sid);
+            t_sites += e.total_sites;
+            t_scripts += e.sum_scripts;
+            t_endpoints += e.sum_endpoints;
+            t_hidden += e.sum_hidden;
+            browsers.push(json!({
+                "id": browser_node_id(&e.inst_key),
+                "instance_key": e.inst_key,
+                "session_id": sid,
+                "browser_session": bsid,
+                "running": running,
+                "control_mode": mode,
+                "sites": e.sites,
+            }));
+        }
+        let browsers_len = browsers.len();
+        json!({
+            "ok": true,
+            "enabled": true,
+            "browsers": browsers,
+            "totals": {
+                "browsers": browsers_len,
+                "sites": t_sites,
+                "scripts": t_scripts,
+                "endpoints": t_endpoints,
+                "hidden": t_hidden,
+            }
+        })
+    }
+
+    pub fn children_json(
+        &self,
+        pool: Option<&BrowserPool>,
+        p: &ChildrenParams,
+    ) -> Result<Value, String> {
+        if p.parent_kind != "site" && p.parent_kind != "script" {
+            return Err(format!(
+                "invalid `parent_kind` `{}` (expected `site` or `script`)",
+                p.parent_kind
+            ));
+        }
+        if p.browser_instance.trim().is_empty() {
+            return Err("`browser_instance` is required and must be non-empty".to_string());
+        }
+        if p.site.trim().is_empty() {
+            return Err("`site` is required and must be non-empty".to_string());
+        }
+        if p.parent_kind == "script"
+            && p.script
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        {
+            return Err("`script` is required when `parent_kind` is `script`".to_string());
+        }
+
+        let limit = p.limit.min(500);
+        if !self.enabled {
+            return Ok(paginated_json(Vec::new(), 0, p.offset, limit, false));
+        }
+
+        let g = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        let candidates: Vec<&SiteData> = g
+            .sites
+            .values()
+            .filter(|s| Self::site_in_scope(pool, s, Some(&p.browser_instance), None))
+            .collect();
+        let Some(site) = best_matching_site(candidates, Some(&p.site)) else {
+            return Ok(paginated_json(Vec::new(), 0, p.offset, limit, true));
+        };
+
+        if p.parent_kind == "site" && p.view != "paths" {
+            let q = p
+                .q
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase);
+            let mut scripts: Vec<&ScriptRecord> = site
+                .scripts
+                .values()
+                .filter(|s| !p.hide_third_party || !s.third_party)
+                .filter(|s| {
+                    q.as_ref().is_none_or(|ql| {
+                        s.filename.to_ascii_lowercase().contains(ql.as_str())
+                            || s.script_url.to_ascii_lowercase().contains(ql.as_str())
+                    })
+                })
+                .collect();
+            scripts.sort_by(|a, b| {
+                a.third_party
+                    .cmp(&b.third_party)
+                    .then_with(|| b.last_seen.cmp(&a.last_seen))
+            });
+            let total = scripts.len();
+            let start = p.offset.min(total);
+            let end = start.saturating_add(limit).min(total);
+            let nodes: Vec<Value> = scripts[start..end]
+                .iter()
+                .map(|s| script_node_value(site, s))
+                .collect();
+            return Ok(paginated_json(nodes, total, p.offset, limit, true));
+        }
+
+        if p.parent_kind == "site" {
+            let mut eps: Vec<&EndpointRecord> = site
+                .endpoints
+                .values()
+                .filter(|e| pass_ep_filters(e, p.q.as_deref(), &p.source, p.include_assets))
+                .collect();
+            eps.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.resolved_origin.cmp(&b.resolved_origin)));
+            let total = eps.len();
+            let start = p.offset.min(total);
+            let end = start.saturating_add(limit).min(total);
+            let nodes: Vec<Value> = eps[start..end]
+                .iter()
+                .map(|e| endpoint_node_value(site, e, &site.node_id))
+                .collect();
+            return Ok(paginated_json(nodes, total, p.offset, limit, true));
+        }
+
+        let sp = p.script.as_deref().map(str::trim).unwrap_or("");
+        let mut matched: Vec<&ScriptRecord> =
+            site.scripts.values().filter(|s| &s.node_id == sp).collect();
+        if matched.is_empty() {
+            matched = site
+                .scripts
+                .values()
+                .filter(|s| s.script_url == sp)
+                .collect();
+        }
+        if matched.is_empty() {
+            matched = site
+                .scripts
+                .values()
+                .filter(|s| s.filename.contains(sp))
+                .collect();
+        }
+        matched.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+        let Some(script) = matched.first().copied() else {
+            return Ok(paginated_json(Vec::new(), 0, p.offset, limit, true));
+        };
+        let mut eps: Vec<&EndpointRecord> = script
+            .owned_ep_keys
+            .iter()
+            .filter_map(|k| site.endpoints.get(k))
+            .filter(|e| pass_ep_filters(e, p.q.as_deref(), &p.source, p.include_assets))
+            .collect();
+        eps.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.resolved_origin.cmp(&b.resolved_origin)));
+        let total = eps.len();
+        let start = p.offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+        let nodes: Vec<Value> = eps[start..end]
+            .iter()
+            .map(|e| endpoint_node_value(site, e, &script.node_id))
+            .collect();
+        Ok(paginated_json(nodes, total, p.offset, limit, true))
+    }
+
+    /// Directory-tree / flat-search view of a site's endpoints.
+    pub fn tree_json(&self, pool: Option<&BrowserPool>, p: &TreeParams) -> Result<Value, String> {
+        if p.browser_instance.trim().is_empty() {
+            return Err("`browser_instance` is required and must be non-empty".to_string());
+        }
+        if p.site.trim().is_empty() {
+            return Err("`site` is required and must be non-empty".to_string());
+        }
+        let limit = p.limit.clamp(1, 500);
+        let prefix = normalize_tree_prefix(&p.prefix);
+        let q_opt = p.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let flat_mode = p.flat || q_opt.is_some();
+        let mode = if flat_mode { "flat" } else { "tree" };
+
+        if !self.enabled {
+            return Ok(tree_response(false, mode, &prefix, 0, 0, 0, p.offset, limit, Vec::new()));
+        }
+
+        let g = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        let candidates: Vec<&SiteData> = g
+            .sites
+            .values()
+            .filter(|s| Self::site_in_scope(pool, s, Some(&p.browser_instance), None))
+            .collect();
+        let Some(site) = best_matching_site(candidates, Some(&p.site)) else {
+            return Ok(tree_response(true, mode, &prefix, 0, 0, 0, p.offset, limit, Vec::new()));
+        };
+
+        let script_filter = p.script.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let mut script_missing = false;
+        let owned_ep_keys: Option<BTreeSet<String>> = match script_filter {
+            Some(sp) => {
+                let mut matched: Vec<&ScriptRecord> =
+                    site.scripts.values().filter(|s| s.node_id == sp).collect();
+                if matched.is_empty() {
+                    matched = site.scripts.values().filter(|s| s.script_url == sp).collect();
+                }
+                if matched.is_empty() {
+                    matched = site.scripts.values().filter(|s| s.filename.contains(sp)).collect();
+                }
+                matched.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+                match matched.first() {
+                    Some(script) => Some(script.owned_ep_keys.clone()),
+                    None => {
+                        script_missing = true;
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        if script_missing {
+            return Ok(tree_response(true, mode, &prefix, 0, 0, 0, p.offset, limit, Vec::new()));
+        }
+
+        let scope_eps: Vec<&EndpointRecord> = site
+            .endpoints
+            .values()
+            .filter(|e| owned_ep_keys.as_ref().is_none_or(|keys| keys.contains(&e.key)))
+            .filter(|e| pass_ep_filters(e, None, &p.source, p.include_assets))
+            .collect();
+
+        if flat_mode {
+            let mut matched: Vec<&EndpointRecord> = scope_eps
+                .into_iter()
+                .filter(|e| pass_ep_filters(e, q_opt, &p.source, p.include_assets))
+                .filter(|e| path_under_prefix(&e.path, &prefix))
+                .collect();
+            matched.sort_by(|a, b| {
+                a.path
+                    .cmp(&b.path)
+                    .then_with(|| a.resolved_origin.cmp(&b.resolved_origin))
+            });
+            let total = matched.len();
+            let hidden_count = matched.iter().filter(|e| !e.from_traffic).count();
+            let start = p.offset.min(total);
+            let end = start.saturating_add(limit).min(total);
+            let entries: Vec<Value> = matched[start..end]
+                .iter()
+                .map(|e| {
+                    let entry = leaf_tree_entry(e);
+                    tree_entry_value(site, &entry)
+                })
+                .collect();
+            return Ok(tree_response(
+                true, "flat", &prefix, total, hidden_count, total, p.offset, limit, entries,
+            ));
+        }
+
+        let mut filtered: Vec<&EndpointRecord> = scope_eps
+            .into_iter()
+            .filter(|e| path_under_prefix(&e.path, &prefix))
+            .collect();
+        filtered.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then_with(|| a.resolved_origin.cmp(&b.resolved_origin))
+        });
+        let total = filtered.len();
+        let hidden_count = filtered.iter().filter(|e| !e.from_traffic).count();
+
+        let mut groups: HashMap<String, TreeGroupAcc> = HashMap::new();
+        let mut leaves: HashMap<String, &EndpointRecord> = HashMap::new();
+        for e in filtered {
+            let rel: &str = if prefix.is_empty() {
+                e.path.trim_start_matches('/')
+            } else if e.path == prefix {
+                ""
+            } else {
+                e.path
+                    .strip_prefix(&prefix)
+                    .and_then(|r| r.strip_prefix('/'))
+                    .unwrap_or("")
+            };
+            if rel.is_empty() {
+                leaves.entry(e.path.clone()).or_insert(e);
+                continue;
+            }
+            let leading_prefix = if prefix.is_empty() {
+                String::new()
+            } else {
+                prefix.clone()
+            };
+            match rel.find('/') {
+                Some(pos) if pos + 1 < rel.len() => {
+                    let seg = &rel[..pos];
+                    let cpath = format!("{leading_prefix}/{seg}");
+                    groups.entry(cpath).or_default().add(e);
+                }
+                _ => {
+                    let seg = rel.split('/').next().unwrap_or(rel);
+                    let cpath = format!("{leading_prefix}/{seg}");
+                    leaves.entry(cpath).or_insert(e);
+                }
+            }
+        }
+
+        // Exact leaf path colliding with a group path: fold leaf stats into the group.
+        let collided: Vec<String> = leaves
+            .keys()
+            .filter(|path| groups.contains_key(*path))
+            .cloned()
+            .collect();
+        for path in collided {
+            if let Some(e) = leaves.remove(&path)
+                && let Some(gacc) = groups.get_mut(&path)
+            {
+                gacc.add(e);
+            }
+        }
+
+        let mut tree_entries: Vec<TreeEntry<'_>> = Vec::with_capacity(groups.len() + leaves.len());
+        for (path, gacc) in groups {
+            tree_entries.push(TreeEntry {
+                is_group: true,
+                path,
+                count: gacc.count,
+                hidden_count: gacc.hidden,
+                requested_count: gacc.requested,
+                unauthorized_count: gacc.unauthorized,
+                risk_counts: gacc.risk,
+                leaf: None,
+            });
+        }
+        for (path, e) in leaves {
+            let mut entry = leaf_tree_entry(e);
+            entry.path = path;
+            tree_entries.push(entry);
+        }
+
+        let sort_value = p.sort.trim().eq_ignore_ascii_case("path");
+        tree_entries.sort_by(|a, b| {
+            if sort_value {
+                a.path.cmp(&b.path)
+            } else {
+                match (a.is_group, b.is_group) {
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    (true, true) => b.count.cmp(&a.count).then_with(|| a.path.cmp(&b.path)),
+                    (false, false) => a.path.cmp(&b.path),
+                }
+            }
+        });
+
+        let entry_total = tree_entries.len();
+        let start = p.offset.min(entry_total);
+        let end = start.saturating_add(limit).min(entry_total);
+        let entries: Vec<Value> = tree_entries[start..end]
+            .iter()
+            .map(|entry| tree_entry_value(site, entry))
+            .collect();
+        Ok(tree_response(
+            true, "tree", &prefix, total, hidden_count, entry_total, p.offset, limit, entries,
+        ))
+    }
+
+    pub fn detail_json(&self, traffic: &TrafficStore, node_id: &str) -> Option<Value> {
+        let nid = node_id.trim();
+        if nid.is_empty() {
+            return None;
+        }
+        let g = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        match g.node_locs.get(nid).cloned() {
+            Some(NodeLocator::Endpoint { site_key, ep_key }) => {
+                let site = g.sites.get(&site_key)?;
+                let e = site.endpoints.get(&ep_key)?;
+                let node = endpoint_node_value(site, e, &site.node_id);
+                let sources: Vec<Value> = e
+                    .snippets
+                    .iter()
+                    .take(10)
+                    .map(|s| {
+                        json!({
+                            "script_id": s.script_node_id,
+                            "script_url": s.script_url,
+                            "snippet": s.snippet,
+                            "line": s.line,
+                            "column": s.column,
+                            "inferred_method": s.inferred_method,
+                        })
+                    })
+                    .collect();
+                let mut sums: Vec<crate::traffic::TrafficSummary> = Vec::new();
+                for tid in &e.traffic_ids {
+                    if let Some(d) = traffic.get(*tid) {
+                        sums.push(d.summary);
+                    }
+                }
+                sums.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| b.id.cmp(&a.id)));
+                sums.truncate(20);
+                let traffic_samples: Vec<Value> = sums.iter().map(traffic_sample_value).collect();
+                let total_source_refs = e.js_set.len().max(e.snippets.len());
+                Some(json!({
+                    "ok": true,
+                    "node": node,
+                    "resolved_url": e.resolved_url,
+                    "raw_samples": e.raw_samples,
+                    "sources": sources,
+                    "traffic_samples": traffic_samples,
+                    "total_source_refs": total_source_refs,
+                }))
+            }
+            Some(NodeLocator::Script { site_key, script_key }) => {
+                let site = g.sites.get(&site_key)?;
+                let s = site.scripts.get(&script_key)?;
+                let node = script_node_value(site, s);
+                let mut traffic_samples = Vec::new();
+                if let Some(d) = traffic.get(s.traffic_id) {
+                    traffic_samples.push(traffic_sample_value(&d.summary));
+                }
+                Some(json!({
+                    "ok": true,
+                    "node": node,
+                    "resolved_url": s.script_url,
+                    "raw_samples": [],
+                    "sources": [],
+                    "traffic_samples": traffic_samples,
+                    "total_source_refs": 0,
+                }))
+            }
+            Some(NodeLocator::Site { site_key }) => {
+                let site = g.sites.get(&site_key)?;
+                let mut stats = base_stats();
+                stats["scripts"] = json!(site.scripts.len());
+                stats["endpoints"] = json!(site.endpoints.len());
+                stats["hidden"] = json!(site.hidden_count());
+                stats["pages"] = json!(site.page_count());
+                stats["unauthorized"] = json!(site.unauthorized_count());
+                stats["child_count"] = json!(site.scripts.len());
+                let node = json!({
+                    "id": site.node_id,
+                    "kind": "site",
+                    "parent_id": browser_node_id(&site.browser_instance_key),
+                    "label": site.host,
+                    "title": site.origin,
+                    "url": site.origin,
+                    "path": null,
+                    "stats": stats,
+                    "browser": null,
+                    "script": null,
+                    "endpoint": null,
+                });
+                Some(json!({
+                    "ok": true,
+                    "node": node,
+                    "resolved_url": site.origin,
+                    "raw_samples": [],
+                    "sources": [],
+                    "traffic_samples": [],
+                    "total_source_refs": 0,
+                }))
+            }
+            None => {
+                for site in g.sites.values() {
+                    if browser_node_id(&site.browser_instance_key) == nid {
+                        let inst_sites: Vec<&SiteData> = g
+                            .sites
+                            .values()
+                            .filter(|s| s.browser_instance_key == site.browser_instance_key)
+                            .collect();
+                        let scripts: usize = inst_sites.iter().map(|s| s.scripts.len()).sum();
+                        let eps: usize = inst_sites.iter().map(|s| s.endpoints.len()).sum();
+                        return Some(json!({
+                            "ok": true,
+                            "node": browser_node_value(None, &site.browser_instance_key, site.session_ids.iter().next().cloned(), inst_sites.len(), scripts, eps),
+                            "resolved_url": site.browser_instance_key,
+                            "raw_samples": [],
+                            "sources": [],
+                            "traffic_samples": [],
+                            "total_source_refs": 0,
+                        }));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    pub fn clear(&self, browser_instance: Option<&str>, site: Option<&str>) -> usize {
+        self.clear_with_pool_opt(None, browser_instance, site)
+    }
+
+    pub fn clear_with_pool(
+        &self,
+        pool: &BrowserPool,
+        browser_instance: Option<&str>,
+        site: Option<&str>,
+    ) -> usize {
+        self.clear_with_pool_opt(Some(pool), browser_instance, site)
+    }
+
+    fn clear_with_pool_opt(
+        &self,
+        pool: Option<&BrowserPool>,
+        browser_instance: Option<&str>,
+        site: Option<&str>,
+    ) -> usize {
+        let cleared = {
+            let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            g.clear_matching(browser_instance, site, pool)
+        };
+        self.processed_traffic
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.notify_changed();
+        if self.config.persist {
+            self.persist_now();
+        }
+        cleared
+    }
+
+    /// Roadmap hint line appended to successful `browser` `navigate` / `new_tab` results.
+    pub fn nav_summary_line(&self, url: &str) -> Option<String> {
+        let u = url.trim();
+        if !(u.starts_with("http://") || u.starts_with("https://")) || !self.enabled {
+            return None;
+        }
+        let origin = origin_of(u);
+        let host = host_of(u);
+        let found = {
+            let g = self.inner.read().unwrap_or_else(|p| p.into_inner());
+            let mut best: Option<&SiteData> = None;
+            for s in g.sites.values() {
+                let matches_origin = origin.as_deref() == Some(s.origin.as_str());
+                let matches_host = !host.is_empty() && s.host == host;
+                if (matches_origin || matches_host) && best.is_none_or(|b| s.last_seen > b.last_seen) {
+                    best = Some(s);
+                }
+            }
+            best.map(|s| (s.host.clone(), s.scripts.len(), s.endpoints.len(), s.hidden_count()))
+        };
+        match found {
+            Some((h, scripts, total, hidden)) => Some(format!(
+                "[路线图] 本站（{h}）路线图已收录 {scripts} 个 JS、{total} 条候选路径（{hidden} 条未请求）。挖掘隐藏接口请调 site_map(action=\"list_endpoints\", site=\"{h}\", source=\"js_only\")"
+            )),
+            None => Some(
+                "[路线图] 路线图正在自动索引本站 JS 与接口，稍后可用 site_map(action=\"overview\") 查看已发现的隐藏入口。"
+                    .to_string(),
+            ),
+        }
+    }
+
+    pub fn url_origin(url: &str) -> Option<String> {
+        origin_of(url)
+    }
+
+    pub fn endpoint_aggregate_key(resolved_origin: &str, path: &str) -> String {
+        format!("{}{}", resolved_origin.trim_end_matches('/'), normalize_path(path))
+    }
+}

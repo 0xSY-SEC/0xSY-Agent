@@ -1,0 +1,159 @@
+// Types and same-origin fetch helpers for the editable whitelist configuration (`/api/config`).
+// Secrets such as `api_key` are never part of the returned model and are stripped on write.
+
+import { ApiError } from "./api";
+import { isRecord } from "./utils";
+
+export interface AppConfig {
+  model: string;
+  cwd: string;
+  permission_mode: string;
+  reasoning_effort: string;
+  max_turns: number;
+  max_tokens: number;
+  auto_compact: boolean;
+  microcompact: boolean;
+  auto_compact_threshold_tokens: number;
+  bash_timeout_ms: number;
+  browser_headless: boolean;
+  browser_idle_timeout_ms: number;
+  browser_block_private: boolean;
+  llm_max_retries: number;
+  llm_retry_base_ms: number;
+  llm_retry_max_ms: number;
+  llm_fallback_models: string[];
+}
+
+export const CONFIG_PATCH_KEYS = [
+  "model",
+  "permission_mode",
+  "reasoning_effort",
+  "max_turns",
+  "max_tokens",
+  "auto_compact",
+  "microcompact",
+  "auto_compact_threshold_tokens",
+  "bash_timeout_ms",
+  "browser_headless",
+  "browser_idle_timeout_ms",
+  "browser_block_private",
+  "llm_max_retries",
+  "llm_retry_base_ms",
+  "llm_retry_max_ms",
+  "llm_fallback_models",
+] as const;
+
+export type ConfigPatchKey = (typeof CONFIG_PATCH_KEYS)[number];
+export type ConfigPatch = Partial<Pick<AppConfig, ConfigPatchKey>>;
+
+function str(value: unknown, fallbackValue: string): string {
+  return typeof value === "string" ? value : fallbackValue;
+}
+
+function num(value: unknown, fallbackValue: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallbackValue;
+}
+
+function bool(value: unknown, fallbackValue: boolean): boolean {
+  return typeof value === "boolean" ? value : fallbackValue;
+}
+
+function modelsList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === "string" && item.trim()) out.push(item.trim());
+  }
+  return out;
+}
+
+/** Pick only known whitelist fields from raw backend JSON (never copies `api_key` or unknown fields). */
+export function normalizeAppConfig(raw: unknown): AppConfig {
+  const data = isRecord(raw) ? raw : {};
+  return {
+    model: str(data.model, ""),
+    cwd: str(data.cwd, ""),
+    permission_mode: str(data.permission_mode, "bypassPermissions"),
+    reasoning_effort: str(data.reasoning_effort, "none"),
+    max_turns: num(data.max_turns, 50),
+    max_tokens: num(data.max_tokens, 16000),
+    auto_compact: bool(data.auto_compact, true),
+    microcompact: bool(data.microcompact, true),
+    auto_compact_threshold_tokens: num(data.auto_compact_threshold_tokens, 150000),
+    bash_timeout_ms: num(data.bash_timeout_ms, 120000),
+    browser_headless: bool(data.browser_headless, true),
+    browser_idle_timeout_ms: num(data.browser_idle_timeout_ms, 600000),
+    browser_block_private: bool(data.browser_block_private, true),
+    llm_max_retries: num(data.llm_max_retries, 4),
+    llm_retry_base_ms: num(data.llm_retry_base_ms, 500),
+    llm_retry_max_ms: num(data.llm_retry_max_ms, 15000),
+    llm_fallback_models: modelsList(data.llm_fallback_models),
+  };
+}
+
+/** Pick only whitelisted keys from a partial patch before serializing to the wire. */
+export function sanitizeConfigPatch(patch: ConfigPatch): ConfigPatch {
+  const source = patch as Record<string, unknown>;
+  const body: Record<string, unknown> = {};
+  for (const key of CONFIG_PATCH_KEYS) {
+    if (Object.hasOwn(source, key) && source[key] !== undefined) {
+      body[key] = source[key];
+    }
+  }
+  return body as ConfigPatch;
+}
+
+async function request(path: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(`/api${path}`, init);
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") throw error;
+    throw new ApiError(0, "无法连接后端服务");
+  }
+}
+
+async function readError(res: Response): Promise<string> {
+  try {
+    const text = (await res.text()).trim();
+    if (text) {
+      try {
+        const data: unknown = JSON.parse(text);
+        if (isRecord(data) && typeof data.error === "string" && data.error.trim()) return data.error.trim();
+      } catch {
+        // Not JSON — fall back to raw body snippet.
+      }
+      return text.slice(0, 300);
+    }
+  } catch {
+    // Body already consumed or unreadable.
+  }
+  return `请求失败（HTTP ${res.status}）`;
+}
+
+async function readJson(res: Response): Promise<unknown> {
+  if (!res.ok) throw new ApiError(res.status, await readError(res));
+  try {
+    return await res.json();
+  } catch {
+    throw new ApiError(res.status, "后端返回了无法解析的数据");
+  }
+}
+
+export async function getConfig(signal?: AbortSignal): Promise<AppConfig> {
+  const res = await request("/config", {
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+    signal,
+  });
+  return normalizeAppConfig(await readJson(res));
+}
+
+export async function updateConfig(patch: ConfigPatch, signal?: AbortSignal): Promise<AppConfig> {
+  const res = await request("/config", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(sanitizeConfigPatch(patch)),
+    signal,
+  });
+  return normalizeAppConfig(await readJson(res));
+}

@@ -1,0 +1,922 @@
+//! Permission system: modes, rule matching, and the per-call permission decision
+//! (design doc §5.3 step 5, §8.3).
+//!
+//! Evaluation order for one tool call ([`PermissionChecker::evaluate`]):
+//!
+//! 1. **deny rules** match -> `Deny` immediately (every mode, including
+//!    `bypassPermissions`: deny always wins);
+//! 2. [`Tool::check_permissions`] returning a hard `Deny` -> `Deny` immediately (it wins
+//!    over allow/ask rules and over `bypassPermissions`); the check runs once and its `Ask`
+//!    is kept for step 6;
+//! 3. `bypassPermissions` -> `Allow` (ask/allow rules and the mode fallback are skipped, but steps 1–2
+//!    already ran);
+//! 4. **ask rules** match -> [`PermissionPrompter`] decides (in `dontAsk` mode: `Deny`);
+//! 5. **allow rules** match -> `Allow` (wins over a tool-level `Ask`);
+//! 6. a tool-level `Ask` -> the prompter decides (or becomes a denial in `dontAsk` mode);
+//! 7. **mode fallback** when nothing else decided:
+//!    - `bypassPermissions` -> `Allow`;
+//!    - `acceptEdits` -> `Allow` for read-only tools and for `write` / `edit`, otherwise `Ask`;
+//!    - `plan` -> `Allow` for read-only tools, otherwise `Deny("plan mode: ...")`;
+//!    - `dontAsk` -> `Ask` is converted to `Deny`;
+//!    - `default` -> `Ask`.
+//!
+//! Rule syntax: `tool` (matches every call of that tool) or `tool(pattern)` where `pattern` is a
+//! glob matched against [`Tool::permission_subject`] (`*` is a wildcard; a `tool(pattern)` rule
+//! never matches when the tool has no subject). `*` as the tool name matches every tool; simple
+//! wildcards in the tool name (`mcp__*`) are supported too.
+
+use crate::tools::contract::{Tool, ToolContext};
+use globset::{GlobBuilder, GlobMatcher};
+use serde_json::Value;
+use std::fmt;
+use std::str::FromStr;
+
+/// How permission checks resolve calls that no rule or tool-level check decides.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PermissionMode {
+    /// Ask the user (through the prompter) unless a rule allows the call.
+    #[default]
+    Default,
+    /// Auto-allow file edits (`write`, `edit`) and read-only tools; ask for everything else.
+    AcceptEdits,
+    /// Read-only planning: only read-only tools are allowed, everything else is denied.
+    Plan,
+    /// Allow everything except deny rules and tool-level hard denies.
+    BypassPermissions,
+    /// Never ask: anything that would ask is denied.
+    DontAsk,
+}
+
+impl PermissionMode {
+    /// Canonical name as written in settings / environment variables.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "acceptEdits",
+            Self::Plan => "plan",
+            Self::BypassPermissions => "bypassPermissions",
+            Self::DontAsk => "dontAsk",
+        }
+    }
+}
+
+impl fmt::Display for PermissionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PermissionMode {
+    type Err = String;
+
+    /// Accepts the canonical names case-insensitively, in `camelCase` or `snake_case`
+    /// (`acceptEdits`, `accept_edits`, `ACCEPTEDITS`, ...).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let normalized: String = s
+            .trim()
+            .chars()
+            .filter(|c| *c != '_' && *c != '-')
+            .collect::<String>()
+            .to_ascii_lowercase();
+        match normalized.as_str() {
+            "default" => Ok(Self::Default),
+            "acceptedits" => Ok(Self::AcceptEdits),
+            "plan" => Ok(Self::Plan),
+            "bypasspermissions" => Ok(Self::BypassPermissions),
+            "dontask" => Ok(Self::DontAsk),
+            _ => Err(format!(
+                "invalid permission mode {s:?} (expected one of default, acceptEdits, plan, \
+                 bypassPermissions, dontAsk)"
+            )),
+        }
+    }
+}
+
+impl serde::Serialize for PermissionMode {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PermissionMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Outcome of a permission evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionDecision {
+    /// The tool call may run.
+    Allow,
+    /// The tool call is rejected; the reason is sent back to the model.
+    Deny(String),
+    /// The call needs confirmation; handed to a [`PermissionPrompter`].
+    Ask(String),
+}
+
+/// Rule lists from `permissions` in `settings.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct PermissionSettings {
+    /// Rules that allow a call without asking.
+    pub allow: Vec<String>,
+    /// Rules that force a confirmation prompt (unless a deny rule matches first).
+    pub ask: Vec<String>,
+    /// Rules that always deny a call (takes precedence over everything else).
+    pub deny: Vec<String>,
+}
+
+/// One parsed permission rule (`tool` or `tool(pattern)`).
+#[derive(Debug, Clone)]
+pub struct PermissionRule {
+    /// Rule text exactly as written in the settings (used in messages).
+    pub raw: String,
+    /// Tool name the rule applies to (`*` = any tool).
+    pub tool: String,
+    /// Compiled glob for wildcard tool names (e.g. `mcp__*`).
+    tool_matcher: Option<GlobMatcher>,
+    /// Compiled glob matched against [`Tool::permission_subject`]; `None` = whole tool.
+    pattern: Option<GlobMatcher>,
+}
+
+impl PermissionRule {
+    /// Parse `tool` or `tool(pattern)`. The pattern is a glob (`*` matches any sequence,
+    /// including `/`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let text = raw.trim();
+        if text.is_empty() {
+            return Err("empty permission rule".to_string());
+        }
+        let (tool, pattern) = match text.find('(') {
+            Some(open) if text.ends_with(')') && open > 0 => {
+                (&text[..open], Some(&text[open + 1..text.len() - 1]))
+            }
+            Some(_) => {
+                return Err(format!(
+                    "invalid permission rule {raw:?} (expected `tool` or `tool(pattern)`)"
+                ));
+            }
+            None => (text, None),
+        };
+        let tool = tool.trim();
+        if tool.is_empty() {
+            return Err(format!("invalid permission rule {raw:?}: missing tool name"));
+        }
+        let tool_matcher = if tool.contains(['*', '?']) {
+            Some(
+                GlobBuilder::new(tool)
+                    .literal_separator(false)
+                    .build()
+                    .map_err(|e| format!("invalid tool name in permission rule {raw:?}: {e}"))?
+                    .compile_matcher(),
+            )
+        } else {
+            None
+        };
+        let pattern = match pattern {
+            Some(pattern) => Some(
+                GlobBuilder::new(pattern)
+                    .literal_separator(false)
+                    .build()
+                    .map_err(|e| format!("invalid pattern in permission rule {raw:?}: {e}"))?
+                    .compile_matcher(),
+            ),
+            None => None,
+        };
+        Ok(Self {
+            raw: text.to_string(),
+            tool: tool.to_string(),
+            tool_matcher,
+            pattern,
+        })
+    }
+
+    /// Whether this rule matches a call to `tool_name` with the given subject.
+    pub fn matches(&self, tool_name: &str, subject: Option<&str>) -> bool {
+        let tool_matches = match &self.tool_matcher {
+            Some(matcher) => matcher.is_match(tool_name),
+            None => self.tool == "*" || self.tool == tool_name,
+        };
+        if !tool_matches {
+            return false;
+        }
+        match &self.pattern {
+            None => true,
+            // A `tool(pattern)` rule never matches a tool without a subject.
+            Some(matcher) => subject.is_some_and(|subject| matcher.is_match(subject)),
+        }
+    }
+}
+
+/// Decides `Ask` permission decisions. The default [`DenyPrompter`] rejects them
+/// (non-interactive / fail-closed); a future REPL prompter can ask the user.
+pub trait PermissionPrompter: Send + Sync {
+    /// Resolve `decision`. `Ask` decisions are normally turned into `Allow` or `Deny`;
+    /// non-`Ask` decisions should be returned unchanged.
+    fn decide(&self, tool_name: &str, decision: PermissionDecision) -> PermissionDecision;
+}
+
+/// Default prompter for non-interactive runs: every `Ask` becomes a `Deny`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DenyPrompter;
+
+impl PermissionPrompter for DenyPrompter {
+    fn decide(&self, tool_name: &str, decision: PermissionDecision) -> PermissionDecision {
+        match decision {
+            PermissionDecision::Ask(_) => PermissionDecision::Deny(format!(
+                "permission required for {tool_name}; denied (non-interactive)"
+            )),
+            other => other,
+        }
+    }
+}
+
+/// Rules + mode. One instance lives in [`crate::core::AgentContext`] and is consulted for
+/// every tool call by the execution pipeline.
+#[derive(Debug, Clone)]
+pub struct PermissionChecker {
+    mode: PermissionMode,
+    allow: Vec<PermissionRule>,
+    ask: Vec<PermissionRule>,
+    deny: Vec<PermissionRule>,
+}
+
+impl PermissionChecker {
+    /// Build a checker from a mode and the merged rule lists. Invalid rules are logged and
+    /// ignored so a typo never silently widens permissions.
+    pub fn new(mode: PermissionMode, settings: &PermissionSettings) -> Self {
+        Self {
+            mode,
+            allow: parse_rules(&settings.allow),
+            ask: parse_rules(&settings.ask),
+            deny: parse_rules(&settings.deny),
+        }
+    }
+
+    /// The mode used for calls that no rule decides.
+    pub fn mode(&self) -> PermissionMode {
+        self.mode
+    }
+
+    /// Evaluate the permission for one tool call: deny rules -> tool-level Deny -> bypass ->
+    /// ask rules -> allow rules -> tool-level Ask -> mode logic.
+    pub fn evaluate(
+        &self,
+        tool: &dyn Tool,
+        input: &Value,
+        ctx: &ToolContext,
+        prompter: &dyn PermissionPrompter,
+    ) -> PermissionDecision {
+        let tool_name = tool.name();
+        let subject = tool.permission_subject(input);
+        let subject = subject.as_deref();
+
+        // 1. Deny rules always win, in every mode.
+        if let Some(rule) = find_match(&self.deny, tool_name, subject) {
+            return PermissionDecision::Deny(format!(
+                "permission denied by rule `{}` for tool `{}`",
+                rule.raw, tool_name
+            ));
+        }
+
+        // 2. A tool-level hard deny is checked before bypass mode and before the allow
+        //    rules, so a tool can never be allowed past its own safety guard. The check is
+        //    done once; an `Ask` is kept for step 6.
+        let tool_check = tool.check_permissions(input, ctx);
+        if let PermissionDecision::Deny(reason) = &tool_check {
+            return PermissionDecision::Deny(reason.clone());
+        }
+
+        // 3. Bypass mode allows everything that is not denied, skipping ask/allow rules and
+        //    the mode fallback.
+        if self.mode == PermissionMode::BypassPermissions {
+            return PermissionDecision::Allow;
+        }
+
+        // 4. Ask rules go to the prompter (or become a denial in dontAsk mode).
+        if let Some(rule) = find_match(&self.ask, tool_name, subject) {
+            return self.resolve_ask(
+                tool_name,
+                format!("permission rule `{}` requires confirmation for `{}`", rule.raw, tool_name),
+                prompter,
+            );
+        }
+
+        // 5. Allow rules allow the call outright (even over a tool-level `Ask`).
+        if find_match(&self.allow, tool_name, subject).is_some() {
+            return PermissionDecision::Allow;
+        }
+
+        // 6. Tool-level `Ask` (a tool-level `Allow` falls through to the mode fallback).
+        if let PermissionDecision::Ask(reason) = tool_check {
+            return self.resolve_ask(tool_name, reason, prompter);
+        }
+
+        // 7. Mode fallback.
+        match self.mode {
+            // Handled in step 3.
+            PermissionMode::BypassPermissions => PermissionDecision::Allow,
+            PermissionMode::AcceptEdits => {
+                if tool.is_read_only(input) || matches!(tool_name, "write" | "edit") {
+                    PermissionDecision::Allow
+                } else {
+                    self.resolve_ask(
+                        tool_name,
+                        format!("`{}` requires confirmation (acceptEdits mode)", tool_name),
+                        prompter,
+                    )
+                }
+            }
+            PermissionMode::Plan => {
+                if tool.is_read_only(input) {
+                    PermissionDecision::Allow
+                } else {
+                    PermissionDecision::Deny(format!(
+                        "plan mode: `{}` is not allowed (only read-only tools may run in plan mode)",
+                        tool_name
+                    ))
+                }
+            }
+            PermissionMode::DontAsk => {
+                self.resolve_ask(tool_name, format!("`{}` requires permission", tool_name), prompter)
+            }
+            PermissionMode::Default => {
+                self.resolve_ask(tool_name, format!("`{}` requires permission", tool_name), prompter)
+            }
+        }
+    }
+
+    /// Resolve an `Ask`: `dontAsk` denies it outright; otherwise the prompter decides.
+    fn resolve_ask(
+        &self,
+        tool_name: &str,
+        reason: String,
+        prompter: &dyn PermissionPrompter,
+    ) -> PermissionDecision {
+        if self.mode == PermissionMode::DontAsk {
+            return PermissionDecision::Deny(format!(
+                "permission required for {tool_name}; denied (dontAsk mode)"
+            ));
+        }
+        prompter.decide(tool_name, PermissionDecision::Ask(reason))
+    }
+}
+
+fn find_match<'a>(
+    rules: &'a [PermissionRule],
+    tool_name: &str,
+    subject: Option<&str>,
+) -> Option<&'a PermissionRule> {
+    rules.iter().find(|rule| rule.matches(tool_name, subject))
+}
+
+fn parse_rules(raw: &[String]) -> Vec<PermissionRule> {
+    raw.iter()
+        .filter_map(|text| match PermissionRule::parse(text) {
+            Ok(rule) => Some(rule),
+            Err(err) => {
+                tracing::warn!(rule = %text, %err, "ignoring invalid permission rule");
+                None
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::contract::{ToolError, ToolResult};
+    use async_trait::async_trait;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn ctx() -> ToolContext {
+        ToolContext {
+            caller_id: None,
+            session_id: None,
+            cwd: PathBuf::from("."),
+            bash_timeout_ms: 1_000,
+            max_result_size_chars: 30_000,
+            tool_output_dir: std::env::temp_dir(),
+            parent_agent: None,
+            parent_tool_use_id: None,
+            subagent_event_tx: None,
+            skills: None,
+            tasks: None,
+            tools: None,
+        }
+    }
+
+    /// Fake tool with configurable name, read-only flag and `check_permissions` result.
+    struct FakeTool {
+        name: &'static str,
+        read_only: bool,
+        check: PermissionDecision,
+        subject: Option<String>,
+    }
+
+    impl FakeTool {
+        fn new(name: &'static str) -> Self {
+            Self { name, read_only: false, check: PermissionDecision::Allow, subject: None }
+        }
+        fn read_only(mut self) -> Self {
+            self.read_only = true;
+            self
+        }
+        fn check(mut self, decision: PermissionDecision) -> Self {
+            self.check = decision;
+            self
+        }
+        fn subject(mut self, subject: &str) -> Self {
+            self.subject = Some(subject.to_string());
+            self
+        }
+    }
+
+    #[async_trait]
+    impl Tool for FakeTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "fake"
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object", "properties": {}})
+        }
+        async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::ok("ok"))
+        }
+        fn is_read_only(&self, _input: &Value) -> bool {
+            self.read_only
+        }
+        fn check_permissions(&self, _input: &Value, _ctx: &ToolContext) -> PermissionDecision {
+            self.check.clone()
+        }
+        fn permission_subject(&self, input: &Value) -> Option<String> {
+            match &self.subject {
+                Some(_) => input.get("subject").and_then(Value::as_str).map(str::to_string),
+                None => None,
+            }
+        }
+    }
+
+    /// Prompter that records how often it was called and returns a fixed answer.
+    struct RecordingPrompter {
+        calls: Arc<AtomicUsize>,
+        answer: PermissionDecision,
+    }
+
+    impl RecordingPrompter {
+        fn denying(calls: Arc<AtomicUsize>) -> Self {
+            Self { calls, answer: PermissionDecision::Deny("denied by test prompter".into()) }
+        }
+        fn allowing(calls: Arc<AtomicUsize>) -> Self {
+            Self { calls, answer: PermissionDecision::Allow }
+        }
+    }
+
+    impl PermissionPrompter for RecordingPrompter {
+        fn decide(&self, _tool_name: &str, decision: PermissionDecision) -> PermissionDecision {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match decision {
+                PermissionDecision::Ask(_) => self.answer.clone(),
+                other => other,
+            }
+        }
+    }
+
+    fn settings(allow: &[&str], ask: &[&str], deny: &[&str]) -> PermissionSettings {
+        PermissionSettings {
+            allow: allow.iter().map(|s| s.to_string()).collect(),
+            ask: ask.iter().map(|s| s.to_string()).collect(),
+            deny: deny.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    // ---------- mode parsing ----------
+
+    #[test]
+    fn permission_mode_parses_canonical_camel_and_snake_case() {
+        let cases = [
+            ("default", PermissionMode::Default),
+            ("DEFAULT", PermissionMode::Default),
+            ("acceptEdits", PermissionMode::AcceptEdits),
+            ("acceptedits", PermissionMode::AcceptEdits),
+            ("accept_edits", PermissionMode::AcceptEdits),
+            ("ACCEPT-EDITS", PermissionMode::AcceptEdits),
+            ("plan", PermissionMode::Plan),
+            ("Plan", PermissionMode::Plan),
+            ("bypassPermissions", PermissionMode::BypassPermissions),
+            ("bypass_permissions", PermissionMode::BypassPermissions),
+            ("BYPASSPERMISSIONS", PermissionMode::BypassPermissions),
+            ("dontAsk", PermissionMode::DontAsk),
+            ("dont_ask", PermissionMode::DontAsk),
+            ("DONTASK", PermissionMode::DontAsk),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(text.parse::<PermissionMode>().unwrap(), expected, "{text}");
+        }
+        assert!("auto".parse::<PermissionMode>().is_err());
+        assert!("".parse::<PermissionMode>().is_err());
+    }
+
+    #[test]
+    fn permission_mode_serde_roundtrip() {
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Plan,
+            PermissionMode::BypassPermissions,
+            PermissionMode::DontAsk,
+        ] {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(json, format!("\"{}\"", mode.as_str()));
+            assert_eq!(serde_json::from_str::<PermissionMode>(&json).unwrap(), mode);
+        }
+        assert_eq!(serde_json::from_str::<PermissionMode>("\"accept_edits\"").unwrap(), PermissionMode::AcceptEdits);
+        assert!(serde_json::from_str::<PermissionMode>("\"nope\"").is_err());
+    }
+
+    // ---------- rule parsing / matching ----------
+
+    #[test]
+    fn rule_parsing_tool_and_pattern_forms() {
+        let whole = PermissionRule::parse("bash").unwrap();
+        assert_eq!(whole.tool, "bash");
+        assert!(whole.matches("bash", Some("anything")));
+        assert!(whole.matches("bash", None));
+        assert!(!whole.matches("read", Some("anything")));
+
+        let patterned = PermissionRule::parse("bash(git *)").unwrap();
+        assert_eq!(patterned.tool, "bash");
+        assert!(patterned.matches("bash", Some("git status")));
+        assert!(patterned.matches("bash", Some("git commit -m x")));
+        assert!(!patterned.matches("bash", Some("cargo test")));
+        assert!(!patterned.matches("read", Some("git status")));
+        // `tool(pattern)` never matches a tool without a subject.
+        assert!(!patterned.matches("bash", None));
+
+        // Parentheses inside the pattern are part of the pattern.
+        let nested = PermissionRule::parse("bash(echo (hi))").unwrap();
+        assert!(nested.matches("bash", Some("echo (hi)")));
+        assert!(!nested.matches("bash", Some("echo hi")));
+
+        // Bare `*` matches every tool; wildcard tool names work too.
+        let all = PermissionRule::parse("*").unwrap();
+        assert!(all.matches("bash", Some("x")));
+        assert!(all.matches("read", None));
+        let mcp = PermissionRule::parse("mcp__*").unwrap();
+        assert!(mcp.matches("mcp__fs__read", None));
+        assert!(!mcp.matches("bash", None));
+
+        assert!(PermissionRule::parse("").is_err());
+        assert!(PermissionRule::parse("   ").is_err());
+        assert!(PermissionRule::parse("bash(").is_err());
+        assert!(PermissionRule::parse("(rm *)").is_err());
+        assert!(PermissionRule::parse("bash([)").is_err());
+    }
+
+    #[test]
+    fn invalid_rules_are_ignored_not_fatal() {
+        let perms = settings(&["read", "bash(["], &[], &[""]);
+        let checker = PermissionChecker::new(PermissionMode::Default, &perms);
+        let read = FakeTool::new("read").read_only();
+        assert_eq!(checker.evaluate(&read, &json!({}), &ctx(), &DenyPrompter), PermissionDecision::Allow);
+    }
+
+    // ---------- modes x rules ----------
+
+    #[test]
+    fn default_mode_asks_and_prompter_decides() {
+        let perms = PermissionSettings::default();
+        let tool = FakeTool::new("bash");
+        let checker = PermissionChecker::new(PermissionMode::Default, &perms);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let decision = checker.evaluate(&tool, &json!({}), &ctx(), &DenyPrompter);
+        assert_eq!(
+            decision,
+            PermissionDecision::Deny("permission required for bash; denied (non-interactive)".into())
+        );
+
+        // A custom prompter is consulted and its answer is used.
+        let allow = checker.evaluate(&tool, &json!({}), &ctx(), &RecordingPrompter::allowing(Arc::clone(&calls)));
+        assert_eq!(allow, PermissionDecision::Allow);
+        let deny = checker.evaluate(&tool, &json!({}), &ctx(), &RecordingPrompter::denying(Arc::clone(&calls)));
+        assert_eq!(deny, PermissionDecision::Deny("denied by test prompter".into()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn allow_rule_skips_prompter_and_pattern_matching_applies() {
+        let perms = settings(&["bash(git *)"], &[], &[]);
+        let tool = FakeTool::new("bash").subject("git status");
+        let checker = PermissionChecker::new(PermissionMode::Default, &perms);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // Pattern matches the subject -> allowed without prompting.
+        let decision = checker.evaluate(&tool, &json!({"subject": "git status"}), &ctx(), &RecordingPrompter::denying(Arc::clone(&calls)));
+        assert_eq!(decision, PermissionDecision::Allow);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Pattern does not match -> falls through to the mode (ask).
+        let decision = checker.evaluate(&tool, &json!({"subject": "rm -rf /"}), &ctx(), &DenyPrompter);
+        assert_eq!(
+            decision,
+            PermissionDecision::Deny("permission required for bash; denied (non-interactive)".into())
+        );
+
+        // A tool without a subject never matches a `tool(pattern)` rule.
+        let plain = FakeTool::new("bash");
+        let decision = checker.evaluate(&plain, &json!({}), &ctx(), &DenyPrompter);
+        assert!(matches!(decision, PermissionDecision::Deny(_)));
+    }
+
+    #[test]
+    fn deny_rule_beats_allow_and_ask_rules() {
+        let perms = settings(&["bash", "bash(rm *)"], &["bash"], &["bash(rm *)"]);
+        let tool = FakeTool::new("bash").subject("rm -rf /");
+        let checker = PermissionChecker::new(PermissionMode::Default, &perms);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let decision = checker.evaluate(&tool, &json!({"subject": "rm -rf /"}), &ctx(), &RecordingPrompter::allowing(Arc::clone(&calls)));
+        match decision {
+            PermissionDecision::Deny(reason) => {
+                assert!(reason.contains("permission denied by rule `bash(rm *)`"), "{reason}");
+            }
+            other => panic!("expected deny, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "deny rules must not prompt");
+
+        // A non-denied command still hits the ask rule before the allow rule.
+        let decision = checker.evaluate(&tool, &json!({"subject": "git status"}), &ctx(), &DenyPrompter);
+        assert_eq!(
+            decision,
+            PermissionDecision::Deny("permission required for bash; denied (non-interactive)".into())
+        );
+    }
+
+    #[test]
+    fn ask_rule_prompts_even_when_an_allow_rule_matches() {
+        let perms = settings(&["bash"], &["bash(git push*)"], &[]);
+        let tool = FakeTool::new("bash").subject("git push origin main");
+        let checker = PermissionChecker::new(PermissionMode::Default, &perms);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let decision = checker.evaluate(&tool, &json!({"subject": "git push origin main"}), &ctx(), &RecordingPrompter::denying(Arc::clone(&calls)));
+        assert_eq!(decision, PermissionDecision::Deny("denied by test prompter".into()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let decision = checker.evaluate(&tool, &json!({"subject": "git status"}), &ctx(), &RecordingPrompter::denying(Arc::clone(&calls)));
+        assert_eq!(decision, PermissionDecision::Allow);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "ask rule must not fire for other commands");
+    }
+
+    #[test]
+    fn bypass_mode_allows_everything_but_deny_rules_still_block() {
+        let perms = settings(&[], &["bash"], &["bash(rm *)"]);
+        let tool = FakeTool::new("bash").subject("rm -rf /");
+        let checker = PermissionChecker::new(PermissionMode::BypassPermissions, &perms);
+
+        // Deny rule still blocks in bypass mode.
+        match checker.evaluate(&tool, &json!({"subject": "rm -rf /"}), &ctx(), &DenyPrompter) {
+            PermissionDecision::Deny(reason) => assert!(reason.contains("bash(rm *)"), "{reason}"),
+            other => panic!("expected deny, got {other:?}"),
+        }
+
+        // Everything else is allowed, including the ask-rule match and non-read-only tools.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let decision = checker.evaluate(&tool, &json!({"subject": "echo hi"}), &ctx(), &RecordingPrompter::denying(Arc::clone(&calls)));
+        assert_eq!(decision, PermissionDecision::Allow);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "bypass mode must not prompt");
+
+        // Tool-level hard deny is respected even in bypass mode.
+        let hard_deny = FakeTool::new("bash").check(PermissionDecision::Deny("tool says no".into()));
+        assert_eq!(
+            checker.evaluate(&hard_deny, &json!({}), &ctx(), &DenyPrompter),
+            PermissionDecision::Deny("tool says no".into())
+        );
+    }
+
+    #[test]
+    fn accept_edits_allows_write_edit_and_read_only_and_asks_for_the_rest() {
+        let perms = PermissionSettings::default();
+        let checker = PermissionChecker::new(PermissionMode::AcceptEdits, &perms);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let prompter = RecordingPrompter::denying(Arc::clone(&calls));
+
+        for name in ["write", "edit", "read", "glob", "grep"] {
+            let tool = if name == "write" || name == "edit" {
+                FakeTool::new(name)
+            } else {
+                FakeTool::new(name).read_only()
+            };
+            assert_eq!(
+                checker.evaluate(&tool, &json!({}), &ctx(), &prompter),
+                PermissionDecision::Allow,
+                "{name} should be auto-allowed in acceptEdits mode"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // bash is neither read-only nor an edit tool -> ask.
+        let bash = FakeTool::new("bash");
+        let decision = checker.evaluate(&bash, &json!({}), &ctx(), &prompter);
+        assert_eq!(decision, PermissionDecision::Deny("denied by test prompter".into()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // With the default prompter the same call becomes a non-interactive denial.
+        let decision = checker.evaluate(&bash, &json!({}), &ctx(), &DenyPrompter);
+        assert_eq!(
+            decision,
+            PermissionDecision::Deny("permission required for bash; denied (non-interactive)".into())
+        );
+    }
+
+    #[test]
+    fn plan_mode_allows_read_only_and_denies_writes() {
+        let perms = PermissionSettings::default();
+        let checker = PermissionChecker::new(PermissionMode::Plan, &perms);
+
+        let read = FakeTool::new("read").read_only();
+        assert_eq!(checker.evaluate(&read, &json!({}), &ctx(), &DenyPrompter), PermissionDecision::Allow);
+
+        let write = FakeTool::new("write");
+        match checker.evaluate(&write, &json!({}), &ctx(), &DenyPrompter) {
+            PermissionDecision::Deny(reason) => {
+                assert!(reason.starts_with("plan mode: "), "{reason}");
+                assert!(reason.contains("write"), "{reason}");
+            }
+            other => panic!("expected deny, got {other:?}"),
+        }
+
+        // Write/edit fast-paths from acceptEdits do not apply in plan mode.
+        let edit = FakeTool::new("edit");
+        assert!(matches!(
+            checker.evaluate(&edit, &json!({}), &ctx(), &DenyPrompter),
+            PermissionDecision::Deny(reason) if reason.starts_with("plan mode: ")
+        ));
+
+        // An explicit allow rule still allows a non-read-only tool in plan mode.
+        let perms = settings(&["bash(git status)"], &[], &[]);
+        let checker = PermissionChecker::new(PermissionMode::Plan, &perms);
+        let tool = FakeTool::new("bash").subject("git status");
+        assert_eq!(
+            checker.evaluate(&tool, &json!({"subject": "git status"}), &ctx(), &DenyPrompter),
+            PermissionDecision::Allow
+        );
+    }
+
+    #[test]
+    fn dont_ask_converts_ask_to_deny_but_keeps_allow_rules() {
+        let perms = settings(&["read"], &["bash(git push*)"], &[]);
+        let checker = PermissionChecker::new(PermissionMode::DontAsk, &perms);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let prompter = RecordingPrompter::allowing(Arc::clone(&calls));
+
+        // Default fallback would ask -> denied, prompter is never called.
+        let bash = FakeTool::new("bash").subject("git status");
+        match checker.evaluate(&bash, &json!({"subject": "git status"}), &ctx(), &prompter) {
+            PermissionDecision::Deny(reason) => assert!(reason.contains("dontAsk"), "{reason}"),
+            other => panic!("expected deny, got {other:?}"),
+        }
+
+        // Ask rule -> also denied.
+        match checker.evaluate(&bash, &json!({"subject": "git push origin"}), &ctx(), &prompter) {
+            PermissionDecision::Deny(reason) => assert!(reason.contains("dontAsk"), "{reason}"),
+            other => panic!("expected deny, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "dontAsk must never prompt");
+
+        // Explicit allow rule still allows.
+        let read = FakeTool::new("read").read_only();
+        assert_eq!(checker.evaluate(&read, &json!({}), &ctx(), &prompter), PermissionDecision::Allow);
+
+        // Tool-level Ask is also converted to Deny.
+        let asker = FakeTool::new("custom").check(PermissionDecision::Ask("need approval".into()));
+        match checker.evaluate(&asker, &json!({}), &ctx(), &prompter) {
+            PermissionDecision::Deny(reason) => assert!(reason.contains("dontAsk"), "{reason}"),
+            other => panic!("expected deny, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn tool_check_permissions_deny_and_ask_are_adopted() {
+        // No allow rule matches `custom`, so the tool's own check decides.
+        let checker = PermissionChecker::new(PermissionMode::Default, &PermissionSettings::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // Deny from the tool is adopted without prompting.
+        let deny_tool = FakeTool::new("custom").check(PermissionDecision::Deny("safety guard".into()));
+        assert_eq!(
+            checker.evaluate(&deny_tool, &json!({}), &ctx(), &RecordingPrompter::allowing(Arc::clone(&calls))),
+            PermissionDecision::Deny("safety guard".into())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // A tool-level Deny wins over allow (and ask) rules: the tool's own safety guard
+        // can never be bypassed by configuration.
+        let with_allow = PermissionChecker::new(PermissionMode::Default, &settings(&["custom"], &[], &[]));
+        assert_eq!(
+            with_allow.evaluate(&deny_tool, &json!({}), &ctx(), &RecordingPrompter::allowing(Arc::clone(&calls))),
+            PermissionDecision::Deny("safety guard".into())
+        );
+        let with_allow_and_ask = PermissionChecker::new(
+            PermissionMode::Default,
+            &settings(&["custom"], &["custom"], &[]),
+        );
+        assert_eq!(
+            with_allow_and_ask.evaluate(&deny_tool, &json!({}), &ctx(), &RecordingPrompter::allowing(Arc::clone(&calls))),
+            PermissionDecision::Deny("safety guard".into())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "tool-level Deny must not prompt");
+
+        // Ask from the tool goes to the prompter.
+        let ask_tool = FakeTool::new("risky").check(PermissionDecision::Ask("needs review".into()));
+        let decision = checker.evaluate(&ask_tool, &json!({}), &ctx(), &RecordingPrompter::allowing(Arc::clone(&calls)));
+        assert_eq!(decision, PermissionDecision::Allow);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let decision = checker.evaluate(&ask_tool, &json!({}), &ctx(), &DenyPrompter);
+        assert_eq!(
+            decision,
+            PermissionDecision::Deny("permission required for risky; denied (non-interactive)".into())
+        );
+
+        // An explicit allow rule still wins over a tool-level Ask (the prompter is skipped).
+        let allow_risky = PermissionChecker::new(PermissionMode::Default, &settings(&["risky"], &[], &[]));
+        assert_eq!(
+            allow_risky.evaluate(&ask_tool, &json!({}), &ctx(), &RecordingPrompter::denying(Arc::clone(&calls))),
+            PermissionDecision::Allow
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "allow rule must not prompt");
+
+        // Tool-level Deny applies in bypass mode too, even with a matching allow rule.
+        let checker_bypass = PermissionChecker::new(
+            PermissionMode::BypassPermissions,
+            &settings(&["custom"], &[], &[]),
+        );
+        assert_eq!(
+            checker_bypass.evaluate(&deny_tool, &json!({}), &ctx(), &DenyPrompter),
+            PermissionDecision::Deny("safety guard".into())
+        );
+    }
+
+    #[test]
+    fn tool_level_deny_precedes_bypass_ask_and_allow_rules_but_deny_rules_still_come_first() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let deny_tool = FakeTool::new("guarded").check(PermissionDecision::Deny("tool guard".into()));
+
+        // `deny` rules are reported with the rule text even when the tool also denies.
+        let both = PermissionChecker::new(PermissionMode::Default, &settings(&[], &[], &["guarded"]));
+        match both.evaluate(&deny_tool, &json!({}), &ctx(), &DenyPrompter) {
+            PermissionDecision::Deny(reason) => {
+                assert!(reason.contains("permission denied by rule `guarded`"), "{reason}");
+            }
+            other => panic!("expected deny rule, got {other:?}"),
+        }
+
+        // Without a deny rule, every mode adopts the tool-level Deny without prompting.
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Plan,
+            PermissionMode::BypassPermissions,
+            PermissionMode::DontAsk,
+        ] {
+            let perms = settings(&["guarded"], &[], &[]);
+            let checker = PermissionChecker::new(mode, &perms);
+            assert_eq!(
+                checker.evaluate(&deny_tool, &json!({}), &ctx(), &RecordingPrompter::allowing(Arc::clone(&calls))),
+                PermissionDecision::Deny("tool guard".into()),
+                "mode {mode}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "tool-level Deny must never prompt");
+    }
+
+    #[test]
+    fn deny_prompter_only_rewrites_ask() {
+        let prompter = DenyPrompter;
+        assert_eq!(
+            prompter.decide("bash", PermissionDecision::Ask("?".into())),
+            PermissionDecision::Deny("permission required for bash; denied (non-interactive)".into())
+        );
+        assert_eq!(prompter.decide("bash", PermissionDecision::Allow), PermissionDecision::Allow);
+        assert_eq!(
+            prompter.decide("bash", PermissionDecision::Deny("nope".into())),
+            PermissionDecision::Deny("nope".into())
+        );
+    }
+}

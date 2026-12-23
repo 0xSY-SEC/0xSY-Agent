@@ -1,0 +1,1327 @@
+//! Session-management endpoints (design doc §14.3):
+//!
+//! * `POST /api/sessions/{id}/rename` — manual title rename (`custom_title: true`);
+//! * `GET /api/sessions/search?q=...&limit=...` — title + plain-text body search (never base64);
+//! * `POST /api/sessions/{id}/fork` — non-destructive checkpoint branch into a new session;
+//! * `POST /api/sessions/{id}/continue` — repair dangling `tool_use` blocks and resume the run.
+//!
+//! This router contains only brand-new paths and must be merged before `api::router()`
+//! (which ends with a `/api/{*rest}` fallback).
+
+use super::api::{extract_title, json_error, load_transcript_values};
+use super::runner::{
+    build_context, configure_ctx, run_spec, spawn_supervisor, wake_if_idle,
+};
+use super::{QueuedMeta, WebState};
+use crate::session;
+use crate::session_meta::{self, SessionMeta};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::SystemTime;
+
+/// Routes owned by session management (state attached by `web::router`).
+pub fn router() -> Router<Arc<WebState>> {
+    Router::new()
+        .route("/api/sessions/{id}/rename", post(rename_session))
+        .route("/api/sessions/search", get(search_sessions))
+        .route("/api/sessions/{id}/fork", post(fork_session))
+        .route("/api/sessions/{id}/continue", post(continue_session))
+}
+
+fn validate_id(id: &str) -> Result<(), Response> {
+    session::validate_session_id(id)
+        .map_err(|err| json_error(StatusCode::BAD_REQUEST, err.to_string()))
+}
+
+fn unix_secs(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn mtime_secs(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(unix_secs)
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/sessions/{id}/rename
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RenameRequest {
+    title: String,
+}
+
+async fn rename_session(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    payload: Result<Json<RenameRequest>, JsonRejection>,
+) -> Response {
+    if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    let Json(body) = match payload {
+        Ok(json) => json,
+        Err(rejection) => return json_error(StatusCode::BAD_REQUEST, rejection.body_text()),
+    };
+    let title = body.title.trim();
+    if title.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "title must not be empty");
+    }
+    if title.chars().count() > session_meta::MAX_RENAME_CHARS {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("title must be at most {} characters", session_meta::MAX_RENAME_CHARS),
+        );
+    }
+
+    let fallback_messages = session::load_session_tolerant(&state.session_dir, &id).unwrap_or_default();
+    let mut meta = session_meta::load_or_derive(&state.session_dir, &id, &fallback_messages);
+    meta.id = id.clone();
+    meta.title = title.to_string();
+    meta.custom_title = true;
+    if meta.cwd.is_empty() {
+        meta.cwd = state.cwd.to_string_lossy().into_owned();
+    }
+    meta.updated_at_ms = session_meta::now_unix_ms();
+    if let Err(err) = session_meta::save(&state.session_dir, &meta) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+    }
+    Json(json!({
+        "ok": true,
+        "id": id,
+        "title": meta.title,
+    }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/sessions/search?q=<query>&limit=<n>
+// ---------------------------------------------------------------------------
+
+/// Number of characters of context before and after the first match in `snippet`.
+const SNIPPET_CONTEXT_CHARS: usize = 40;
+
+/// Build a snippet around `char_pos` (character index in `text`) with ~40 chars on either
+/// side. Never slices by raw byte offset on non-boundaries.
+fn make_snippet(text: &str, char_pos: usize, needle_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let center = char_pos.min(chars.len());
+    let start = center.saturating_sub(SNIPPET_CONTEXT_CHARS);
+    let end = (center + needle_chars + SNIPPET_CONTEXT_CHARS).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(chars[start..end].iter());
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+/// First match of `needle_lower` inside `hay`: `(char_pos_in_hay, match_count)`.
+/// `char_pos_in_hay` is mapped back to character indices of the original `hay` by counting
+/// chars of the lowercase slice prefix (robust for CJK and multi-byte UTF-8).
+fn find_in_text(hay: &str, needle_lower: &str) -> Option<(usize, usize)> {
+    if needle_lower.is_empty() {
+        return None;
+    }
+    let lower = hay.to_lowercase();
+    let mut count = 0usize;
+    let mut first_char_pos = None;
+    for (byte_idx, _) in lower.match_indices(needle_lower) {
+        if first_char_pos.is_none() {
+            first_char_pos = Some(lower[..byte_idx].chars().count());
+        }
+        count += 1;
+    }
+    first_char_pos.map(|pos| (pos, count))
+}
+
+async fn search_sessions(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let q = query.get("q").map(|s| s.trim()).unwrap_or("");
+    if q.is_empty() {
+        return Json(json!({ "results": [] })).into_response();
+    }
+    let limit = query
+        .get("limit")
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(30)
+        .min(100);
+
+    let needle_lower = q.to_lowercase();
+    let needle_chars = q.chars().count();
+
+    let read_dir = match std::fs::read_dir(&state.session_dir) {
+        Ok(read_dir) => read_dir,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Json(json!({ "results": [] })).into_response();
+        }
+        Err(err) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("cannot read session directory: {err}"),
+            );
+        }
+    };
+
+    let mut files: Vec<(PathBuf, String, u64)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some(session::SESSION_TRANSCRIPT_EXT) {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if session::validate_session_id(id).is_err() {
+            continue;
+        }
+        let mtime = mtime_secs(&path);
+        let id = id.to_string();
+        files.push((path, id, mtime));
+    }
+    files.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+    files.truncate(200);
+
+    let mut results: Vec<Value> = Vec::new();
+    for (path, id, mtime) in files {
+        if results.len() >= limit {
+            break;
+        }
+        let meta = session_meta::load(&state.session_dir, &id);
+        // Read line by line, skipping malformed JSON lines instead of dropping the session.
+        let Ok(raw_text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let raw_messages: Vec<Value> = raw_text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect();
+        let title = match &meta {
+            Some(m) if !m.title.trim().is_empty() => m.title.clone(),
+            _ => extract_title(&raw_messages),
+        };
+        let updated_at = match &meta {
+            Some(m) if m.updated_at_ms > 0 => (m.updated_at_ms / 1000).max(mtime),
+            _ => mtime,
+        };
+
+        let mut match_count = 0usize;
+        let mut title_match: Option<usize> = None;
+        if let Some((char_pos, count)) = find_in_text(&title, &needle_lower) {
+            match_count += count;
+            title_match = Some(char_pos);
+        }
+
+        let mut body_snippet: Option<String> = None;
+        for message in &raw_messages {
+            let text = session_meta::searchable_text_from_value(message);
+            if text.is_empty() {
+                continue;
+            }
+            if let Some((char_pos, count)) = find_in_text(&text, &needle_lower) {
+                match_count += count;
+                if body_snippet.is_none() {
+                    body_snippet = Some(make_snippet(&text, char_pos, needle_chars));
+                }
+            }
+        }
+
+        if match_count == 0 {
+            continue;
+        }
+        let snippet = body_snippet.unwrap_or_else(|| {
+            let char_pos = title_match.unwrap_or(0);
+            make_snippet(&title, char_pos, needle_chars)
+        });
+        results.push(json!({
+            "id": id,
+            "title": title,
+            "snippet": snippet,
+            "updated_at": updated_at,
+            "match_count": match_count,
+        }));
+    }
+
+    Json(json!({ "results": results })).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/sessions/{id}/fork
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ForkRequest {
+    message_index: usize,
+    #[serde(default)]
+    include_message: Option<bool>,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+async fn fork_session(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    payload: Result<Json<ForkRequest>, JsonRejection>,
+) -> Response {
+    if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    let Json(body) = match payload {
+        Ok(json) => json,
+        Err(rejection) => return json_error(StatusCode::BAD_REQUEST, rejection.body_text()),
+    };
+    let path = match session::transcript_path(&state.session_dir, &id) {
+        Ok(path) => path,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    if !path.exists() {
+        return json_error(StatusCode::NOT_FOUND, "session not found");
+    }
+    // Parse the same non-empty JSON lines `GET /api/sessions/{id}` exposes so `message_index`
+    // indexes into exactly that `messages` array (`from_raw` keeps every line 1:1).
+    let Ok(Some(raw_values)) = load_transcript_values(&path) else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "cannot read transcript");
+    };
+    let messages: Vec<anthropic::types::messages::MessageParam> = raw_values
+        .into_iter()
+        .map(anthropic::types::messages::MessageParam::from_raw)
+        .collect();
+
+    if body.message_index > messages.len() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "message_index {} out of range (messages length {})",
+                body.message_index,
+                messages.len()
+            ),
+        );
+    }
+
+    let end = if body.include_message.unwrap_or(false) {
+        body.message_index.saturating_add(1).min(messages.len())
+    } else {
+        body.message_index
+    };
+    let prefix: Vec<anthropic::types::messages::MessageParam> = messages[..end].to_vec();
+
+    let fallback = session::load_session_tolerant(&state.session_dir, &id).unwrap_or_default();
+    let orig_meta = session_meta::load_or_derive(&state.session_dir, &id, &fallback);
+    let custom_title = body.title.is_some();
+    let title: String = match body.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => custom.chars().take(session_meta::MAX_TITLE_CHARS).collect(),
+        None => format!("{} (分支)", orig_meta.title)
+            .chars()
+            .take(session_meta::MAX_TITLE_CHARS)
+            .collect(),
+    };
+
+    let new_id = session::new_session_id();
+    if let Err(err) = session::save_session(&state.session_dir, &new_id, &prefix) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+    }
+    // Deliberately do NOT call `session::update_session_index`: forking must not steal the
+    // cwd's `--continue` target from the original session.
+
+    let now = session_meta::now_unix_ms();
+    let meta = SessionMeta {
+        id: new_id.clone(),
+        title: title.clone(),
+        custom_title,
+        title_auto: true,
+        cwd: orig_meta.cwd.clone(),
+        created_at_ms: now,
+        updated_at_ms: now,
+        forked_from: Some(id.clone()),
+    };
+    if let Err(err) = session_meta::save(&state.session_dir, &meta) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+    }
+
+    Json(json!({
+        "session_id": new_id,
+        "title": title,
+        "copied_messages": prefix.len(),
+    }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/sessions/{id}/continue
+// ---------------------------------------------------------------------------
+
+async fn continue_session(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    let path = match session::transcript_path(&state.session_dir, &id) {
+        Ok(path) => path,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    if !path.exists() {
+        return json_error(StatusCode::NOT_FOUND, "session not found");
+    }
+    let mut messages = match session::load_session_tolerant(&state.session_dir, &id) {
+        Ok(messages) => messages,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    session_meta::repair_dangling_tool_results(&mut messages);
+
+    let slot = state.slot(&id);
+    let coord = slot.coord.lock().await;
+    if slot.active.load(Ordering::SeqCst) {
+        // Currently running: deliver the continuation prompt through the normal inbox so
+        // the active loop drains it on its next round.
+        slot.inbox.lock().await.push(session_meta::CONTINUE_PROMPT.to_string());
+        slot.queued_meta
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push_back(QueuedMeta {
+                content: session_meta::CONTINUE_PROMPT.to_string(),
+                client_id: None,
+            });
+        drop(coord);
+        wake_if_idle(&slot, &id);
+        return Json(json!({ "ok": true, "session_id": id })).into_response();
+    }
+
+    // Idle: restore context (from slot or built from config + disk transcript) with the
+    // repaired message history and start a continuation run directly. Starting directly
+    // avoids trimming away trailing tool_result user messages via `trim_trailing_user_messages`.
+    let existing = { slot.ctx.lock().await.take() };
+    let mut ctx = match existing {
+        Some(ctx) => ctx,
+        None => match build_context(&state, &id, &slot) {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                drop(coord);
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+            }
+        },
+    };
+    ctx.messages = messages;
+    let last_idx = ctx.messages.len().checked_sub(1);
+    let need_prompt = match last_idx {
+        Some(idx) if ctx.messages[idx].kind() == "user" => {
+            if !session_meta::user_message_has_text(&ctx.messages[idx]) {
+                session_meta::append_text_to_user_message(
+                    &mut ctx.messages[idx],
+                    session_meta::CONTINUE_PROMPT,
+                );
+            }
+            false
+        }
+        _ => true,
+    };
+    if need_prompt {
+        ctx.push_user_message(session_meta::CONTINUE_PROMPT);
+    }
+
+    if let Err(err) = session::save_session(&state.session_dir, &id, &ctx.messages) {
+        tracing::warn!(session_id = %id, %err, "failed to persist repaired transcript before continue");
+    }
+    configure_ctx(&state, &id, &slot, &mut ctx);
+    slot.cancel.store(false, Ordering::SeqCst);
+    slot.active.store(true, Ordering::SeqCst);
+    slot.running.store(true, Ordering::SeqCst);
+    let spec = run_spec("continuation", None);
+    drop(coord);
+    spawn_supervisor(
+        Arc::clone(&state),
+        id.clone(),
+        Arc::clone(&slot),
+        ctx,
+        Some(spec),
+    );
+
+    Json(json!({ "ok": true, "session_id": id })).into_response()
+}
+
+/// Helper used by tests to find tool_use ids in history.
+#[cfg(test)]
+fn history_tool_result_ids(
+    messages: &[anthropic::types::messages::MessageParam],
+) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for m in messages {
+        if m.kind() != "user" {
+            continue;
+        }
+        if let Some(content) = m.content() {
+            if let anthropic::types::messages::MessageContentParam::Blocks(blocks) = &*content {
+                for b in blocks {
+                    if let anthropic::types::messages::ContentBlockParam::ToolResult(t) = b {
+                        out.insert(t.tool_use_id.clone());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::testing::{
+        ScriptedProvider, ScriptedReply, TempDir, end_turn_reply,
+    };
+    use crate::config::Config;
+    use crate::core::AgentContext;
+    use crate::mcp::McpManager;
+    use crate::providers::{
+        LlmError, LlmProvider, LlmTurnRequest, LlmTurnResponse, TextCallback, ThinkingCallback,
+    };
+    use crate::tools::ToolRegistry;
+    use anthropic::types::messages::{ContentBlockParam, MessageContentParam, MessageParam};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use serde_json::json;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    fn test_config(dir: &TempDir) -> Config {
+        Config {
+            model: "test-model".into(),
+            cwd: dir.path().to_path_buf(),
+            session_dir: Some(dir.path().join("sessions")),
+            wait_background_on_end: false,
+            traffic_persist: false,
+            ..Config::default()
+        }
+    }
+
+    fn state_with(
+        config: Config,
+        provider: Arc<dyn LlmProvider>,
+        tools: ToolRegistry,
+    ) -> Arc<WebState> {
+        Arc::new(WebState::new(
+            config,
+            provider,
+            Arc::new(tools),
+            Arc::new(McpManager::empty()),
+            None,
+        ))
+    }
+
+    fn app_for(state: &Arc<WebState>) -> Router {
+        // Mirror production merge order: session_api before api's `/api/{*rest}` catch-all.
+        Router::new()
+            .merge(super::router())
+            .merge(super::super::api::router())
+            .with_state(Arc::clone(state))
+    }
+
+    fn get_req(uri: &str) -> Request<Body> {
+        Request::builder().uri(uri).body(Body::empty()).unwrap()
+    }
+
+    fn post_req(uri: &str, body: Value) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    }
+
+    fn post_empty(uri: &str) -> Request<Body> {
+        Request::builder().method("POST").uri(uri).body(Body::empty()).unwrap()
+    }
+
+    async fn send(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let val: Value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes)}));
+        (status, val)
+    }
+
+    async fn wait_until(mut cond: impl FnMut() -> bool, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if cond() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn wait_for_done(state: &Arc<WebState>, id: &str, after_seq: u64) -> Vec<Value> {
+        let ok = wait_until(
+            || {
+                state
+                    .slot(id)
+                    .events
+                    .replay_since(after_seq)
+                    .iter()
+                    .any(|e| e["type"] == "done")
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+        let events = state.slot(id).events.replay_since(after_seq);
+        assert!(ok, "timed out waiting for done in {id}: {events:?}");
+        events
+    }
+
+    #[tokio::test]
+    async fn rename_sets_custom_title_and_list_sessions_keeps_it() {
+        let dir = TempDir::new("rename");
+        let provider = Arc::new(ScriptedProvider::new(vec![end_turn_reply("回复")]));
+        let state = state_with(test_config(&dir), provider.clone(), ToolRegistry::new());
+        let app = app_for(&state);
+        let id = session::new_session_id();
+
+        // Invalid ids and invalid titles → 400.
+        let (st, _) = send(&app, post_req("/api/sessions/bad%20id/rename", json!({"title":"x"}))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        for bad_title in [json!("   "), json!("字".repeat(201)), json!("")] {
+            let (st, _) = send(
+                &app,
+                post_req(&format!("/api/sessions/{id}/rename"), json!({"title": bad_title})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_title}");
+        }
+
+        // Rename before any message exists still persists custom title.
+        let (st, body) = send(
+            &app,
+            post_req(&format!("/api/sessions/{id}/rename"), json!({"title": "  我的自定义标题  "})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["id"], id);
+        assert_eq!(body["title"], "我的自定义标题");
+
+        // 200-char title accepted.
+        let ok200 = "长".repeat(200);
+        let (st, _) = send(
+            &app,
+            post_req(&format!("/api/sessions/{id}/rename"), json!({"title": ok200})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let _ = send(
+            &app,
+            post_req(&format!("/api/sessions/{id}/rename"), json!({"title": "我的自定义标题"})),
+        )
+        .await;
+
+        // Run first turn: custom title must NOT be overwritten by auto-title or fallback.
+        let before = state.slot(&id).events.last_seq();
+        let (st, _) = send(
+            &app,
+            post_req(&format!("/api/sessions/{id}/messages"), json!({"content": "原始问题文本"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let events = wait_for_done(&state, &id, before).await;
+        assert!(events.iter().any(|e| e["type"] == "done" && e["ok"] == true));
+
+        // Give any hypothetical spawned background task a moment to misbehave.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(provider.seen().len(), 1, "custom title must not trigger title LLM call");
+
+        let meta = session_meta::load(&state.session_dir, &id).unwrap();
+        assert_eq!(meta.title, "我的自定义标题");
+        assert!(meta.custom_title);
+        assert!(meta.title_auto);
+
+        let (st, list) = send(&app, get_req("/api/sessions")).await;
+        assert_eq!(st, StatusCode::OK);
+        let row = list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .expect("session in list");
+        assert_eq!(row["title"], "我的自定义标题");
+        assert_eq!(row["custom_title"], true);
+
+        let (st, detail) = send(&app, get_req(&format!("/api/sessions/{id}"))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(detail["title"], "我的自定义标题");
+    }
+
+    #[tokio::test]
+    async fn auto_title_generates_after_first_run_and_publishes_session_meta_event() {
+        let dir = TempDir::new("auto-title");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            end_turn_reply("好的，登录报错是因为 token 过期。"),
+            end_turn_reply("「修复登录过期」。\n忽略我"),
+        ]));
+        let state = state_with(test_config(&dir), provider.clone(), ToolRegistry::new());
+        let app = app_for(&state);
+        let id = session::new_session_id();
+
+        let before = state.slot(&id).events.last_seq();
+        let (st, body) = send(
+            &app,
+            post_req(&format!("/api/sessions/{id}/messages"), json!({"content": "登录报错 token 过期怎么修"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["accepted"], "started");
+        wait_for_done(&state, &id, before).await;
+
+        // Poll up to 2s for meta.title update by background task.
+        let updated = wait_until(
+            || {
+                session_meta::load(&state.session_dir, &id)
+                    .is_some_and(|m| m.title == "修复登录过期")
+            },
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(updated, "meta title was not auto-generated in 2s");
+
+        let meta = session_meta::load(&state.session_dir, &id).unwrap();
+        assert_eq!(meta.title, "修复登录过期");
+        assert!(!meta.custom_title);
+        assert!(meta.title_auto, "title_auto persisted to avoid re-generation");
+
+        // `session_meta` event published on session stream.
+        let has_event = wait_until(
+            || {
+                state.slot(&id).events.replay_since(0).iter().any(|e| {
+                    e["type"] == "session_meta"
+                        && e["session_id"] == id
+                        && e["title"] == "修复登录过期"
+                })
+            },
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(has_event, "expected session_meta event in {:?}", state.slot(&id).events.replay_since(0));
+
+        // Exactly one title request made, with reasoning_effort "none", no tools, short prompt.
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 2, "one conversation turn + one title request: {seen:?}");
+        assert_eq!(seen[1].reasoning_effort.as_deref(), Some("none"));
+        assert!(seen[1].tool_names.is_empty());
+        assert!(seen[1].messages.to_string().contains("不要引号"));
+    }
+
+    #[tokio::test]
+    async fn search_matches_title_and_body_but_never_base64() {
+        let dir = TempDir::new("search");
+        let state = state_with(
+            test_config(&dir),
+            Arc::new(ScriptedProvider::new(vec![])),
+            ToolRegistry::new(),
+        );
+        let app = app_for(&state);
+        let sid = "search-s1";
+
+        let fake_b64 = "QkFTRTY0RkFLRVNUUklOR19QTl9EWFla".repeat(12); // long base64-looking string
+        let b64_chunk = &fake_b64[20..60];
+        let image_block: ContentBlockParam = serde_json::from_value(json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": fake_b64}
+        }))
+        .unwrap();
+        let messages = vec![
+            MessageParam::user("排查线上数据库连接超时问题"),
+            MessageParam::user(MessageContentParam::Blocks(vec![
+                image_block,
+                ContentBlockParam::from(format!("正文里有一个独特暗号 ZEBRA_SECRET_42，附件见图")),
+            ])),
+        ];
+        session::save_session(&state.session_dir, sid, &messages).unwrap();
+
+        // Rename title so search also hits meta.title.
+        let (st, _) = send(
+            &app,
+            post_req(&format!("/api/sessions/{sid}/rename"), json!({"title": "数据库专项排查记录"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Empty q → empty results.
+        let (st, body) = send(&app, get_req("/api/sessions/search?q=%20%20")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["results"], json!([]));
+
+        // Case-insensitive body hit with context snippet.
+        let (st, body) = send(&app, get_req("/api/sessions/search?q=zebra_secret_42")).await;
+        assert_eq!(st, StatusCode::OK);
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1, "{body}");
+        assert_eq!(results[0]["id"], sid);
+        assert_eq!(results[0]["title"], "数据库专项排查记录");
+        assert!(results[0]["snippet"].as_str().unwrap().contains("ZEBRA_SECRET_42"));
+        assert!(results[0]["snippet"].as_str().unwrap().contains("正文里"));
+        assert!(results[0]["match_count"].as_u64().unwrap() >= 1);
+        assert!(results[0]["updated_at"].as_u64().unwrap() > 1_500_000_000);
+
+        // Search must NOT find or leak image base64.
+        let (st, body) = send(&app, get_req(&format!("/api/sessions/search?q={b64_chunk}"))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["results"].as_array().unwrap().len(), 0, "base64 must never match: {body}");
+
+        // Title hit works.
+        let (st, body) = send(&app, get_req("/api/sessions/search?q=专项排查")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["results"].as_array().unwrap().len(), 1);
+        assert_eq!(body["results"][0]["id"], sid);
+
+        // Long before/after context produces snippet around first hit.
+        let long_prefix = "前".repeat(100);
+        let long_suffix = "后".repeat(100);
+        let s2 = "search-s2";
+        session::save_session(
+            &state.session_dir,
+            s2,
+            &[MessageParam::user(format!("{long_prefix}独特关键词XYZ{long_suffix}"))],
+        )
+        .unwrap();
+        let (_, body) = send(&app, get_req("/api/sessions/search?q=独特关键词xyz&limit=1")).await;
+        assert_eq!(body["results"].as_array().unwrap().len(), 1);
+        let snippet = body["results"][0]["snippet"].as_str().unwrap();
+        assert!(snippet.contains("独特关键词XYZ"), "{snippet}");
+        assert!(snippet.chars().count() < 110, "snippet should be trimmed to context: {}", snippet.chars().count());
+    }
+
+    #[tokio::test]
+    async fn fork_copies_prefix_keeps_original_and_continues_in_new_session() {
+        let dir = TempDir::new("fork");
+        let provider = Arc::new(ScriptedProvider::new(vec![end_turn_reply("分支里的新回答")]));
+        let state = state_with(test_config(&dir), provider, ToolRegistry::new());
+        let app = app_for(&state);
+        let orig_id = "fork-orig";
+
+        let orig_messages = vec![
+            MessageParam::user("第一轮问题"),
+            MessageParam::assistant("第一轮回答"),
+            MessageParam::user("第二轮问题"),
+            MessageParam::assistant("第二轮回答"),
+        ];
+        session::save_session(&state.session_dir, orig_id, &orig_messages).unwrap();
+
+        // Out-of-range index → 400; missing source → 404; invalid id → 400.
+        let (st, _) = send(
+            &app,
+            post_req(&format!("/api/sessions/{orig_id}/fork"), json!({"message_index": 5})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _) = send(
+            &app,
+            post_req("/api/sessions/no-such-session/fork", json!({"message_index": 0})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _) = send(&app, post_req("/api/sessions/a%20b/fork", json!({"message_index": 1}))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Fork at message_index = 2 without include_message → copies messages[0..2].
+        let (st, fork_res) = send(
+            &app,
+            post_req(&format!("/api/sessions/{orig_id}/fork"), json!({"message_index": 2})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{fork_res}");
+        assert_eq!(fork_res["copied_messages"], 2);
+        assert_eq!(fork_res["title"], "第一轮问题 (分支)");
+        let new_id = fork_res["session_id"].as_str().unwrap().to_string();
+        assert_ne!(new_id, orig_id);
+
+        // Original unchanged.
+        let orig_after = session::load_session(&state.session_dir, orig_id).unwrap();
+        assert_eq!(orig_after, orig_messages);
+        // index.json was NOT modified to point to new_id.
+        assert_ne!(
+            session::latest_session_for_cwd(&state.session_dir, &state.cwd).as_deref(),
+            Some(new_id.as_str())
+        );
+
+        let fork_msgs = session::load_session(&state.session_dir, &new_id).unwrap();
+        assert_eq!(fork_msgs, orig_messages[..2]);
+
+        let fork_meta = session_meta::load(&state.session_dir, &new_id).unwrap();
+        assert_eq!(fork_meta.forked_from.as_deref(), Some(orig_id));
+        assert!(!fork_meta.custom_title);
+        assert!(fork_meta.title_auto);
+
+        // include_message = true with custom title.
+        let (st, fork_res2) = send(
+            &app,
+            post_req(
+                &format!("/api/sessions/{orig_id}/fork"),
+                json!({"message_index": 1, "include_message": true, "title": "  指定分支标题  "}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(fork_res2["copied_messages"], 2);
+        assert_eq!(fork_res2["title"], "指定分支标题");
+        let new_id2 = fork_res2["session_id"].as_str().unwrap().to_string();
+        let meta2 = session_meta::load(&state.session_dir, &new_id2).unwrap();
+        assert!(meta2.custom_title);
+        assert_eq!(meta2.title, "指定分支标题");
+
+        // message_index = 0 with include_message = false → 0 copied messages, still listed.
+        let (st, fork_res0) = send(
+            &app,
+            post_req(&format!("/api/sessions/{orig_id}/fork"), json!({"message_index": 0})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(fork_res0["copied_messages"], 0);
+        let new_id0 = fork_res0["session_id"].as_str().unwrap().to_string();
+
+        // List includes forked sessions (scanning *.jsonl).
+        let (st, list) = send(&app, get_req("/api/sessions")).await;
+        assert_eq!(st, StatusCode::OK);
+        let ids: Vec<&str> = list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert!(ids.contains(&orig_id) && ids.contains(&new_id.as_str()) && ids.contains(&new_id2.as_str()));
+        assert!(ids.contains(&new_id0.as_str()), "zero-message fork appears in list: {ids:?}");
+
+        // GET messages aligns with fork index on the fork session itself.
+        let (_, detail) = send(&app, get_req(&format!("/api/sessions/{new_id}"))).await;
+        assert_eq!(detail["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(detail["title"], "第一轮问题 (分支)");
+
+        // New fork session can POST /messages to continue running.
+        let before = state.slot(&new_id).events.last_seq();
+        let (st, post_res) = send(
+            &app,
+            post_req(&format!("/api/sessions/{new_id}/messages"), json!({"content": "第三轮在分支继续"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(post_res["accepted"], "started");
+        wait_for_done(&state, &new_id, before).await;
+        let continued = session::load_session(&state.session_dir, &new_id).unwrap();
+        assert_eq!(continued.len(), 4, "2 copied + new user + new assistant");
+        // Original still untouched after fork session ran.
+        assert_eq!(session::load_session(&state.session_dir, orig_id).unwrap(), orig_messages);
+    }
+
+    #[tokio::test]
+    async fn interrupted_flag_and_continue_repairs_dangling_tool_use_and_resumes() {
+        let dir = TempDir::new("interrupted");
+        let provider = Arc::new(ScriptedProvider::new(vec![end_turn_reply("已补全并继续完成")]));
+        let state = state_with(test_config(&dir), provider.clone(), ToolRegistry::new());
+        let app = app_for(&state);
+
+        // Missing transcript → 404 on continue.
+        let (st, _) = send(&app, post_empty("/api/sessions/missing-sess/continue")).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _) = send(&app, post_empty("/api/sessions/bad%20id/continue")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 1) Normal assistant end_turn → interrupted: false.
+        let ok_id = "sess-normal";
+        session::save_session(
+            &state.session_dir,
+            ok_id,
+            &[MessageParam::user("你好"), MessageParam::assistant("你好呀")],
+        )
+        .unwrap();
+        let (_, detail) = send(&app, get_req(&format!("/api/sessions/{ok_id}"))).await;
+        assert_eq!(detail["interrupted"], false, "{detail}");
+        assert!(detail["interrupted_reason"].is_null());
+        assert!(detail["compact_threshold"].is_u64());
+        assert!(detail["context_tokens"].is_u64());
+
+        // 2) Trailing user message → interrupted: true.
+        let user_id = "sess-trailing-user";
+        session::save_session(
+            &state.session_dir,
+            user_id,
+            &[
+                MessageParam::user("第一个问题"),
+                MessageParam::assistant("第一个回答"),
+                MessageParam::user("还没回复的新问题"),
+            ],
+        )
+        .unwrap();
+        let (_, detail) = send(&app, get_req(&format!("/api/sessions/{user_id}"))).await;
+        assert_eq!(detail["interrupted"], true, "{detail}");
+        assert!(detail["interrupted_reason"].is_string());
+
+        // 3) Dangling tool_use → interrupted: true; after continue history repaired + loop runs.
+        let dangling_id = "sess-dangling";
+        let tu: ContentBlockParam = serde_json::from_value(json!({
+            "type": "tool_use", "id": "toolu_dangling_1", "name": "file_read", "input": {"path": "a.txt"}
+        }))
+        .unwrap();
+        session::save_session(
+            &state.session_dir,
+            dangling_id,
+            &[
+                MessageParam::user("读取 a.txt"),
+                MessageParam::assistant(MessageContentParam::Blocks(vec![tu])),
+            ],
+        )
+        .unwrap();
+        let (_, detail) = send(&app, get_req(&format!("/api/sessions/{dangling_id}"))).await;
+        assert_eq!(detail["interrupted"], true, "{detail}");
+
+        let before = state.slot(dangling_id).events.last_seq();
+        let (st, cont_res) = send(&app, post_empty(&format!("/api/sessions/{dangling_id}/continue"))).await;
+        assert_eq!(st, StatusCode::OK, "{cont_res}");
+        assert_eq!(cont_res["ok"], true);
+        assert_eq!(cont_res["session_id"], dangling_id);
+
+        let events = wait_for_done(&state, dangling_id, before).await;
+        assert!(events.iter().any(|e| e["type"] == "done" && e["ok"] == true), "{events:?}");
+
+        // History now has tool_result for toolu_dangling_1 immediately after the assistant tool_use.
+        let history = session::load_session(&state.session_dir, dangling_id).unwrap();
+        assert!(history_tool_result_ids(&history).contains("toolu_dangling_1"), "{history:?}");
+        let assistant_pos = history.iter().position(|m| m.kind() == "assistant" && m.content().is_some_and(|c| serde_json::to_string(&*c).unwrap().contains("tool_use"))).unwrap();
+        assert_eq!(history[assistant_pos + 1].kind(), "user");
+        assert!(session_meta::content_has_tool_result(history[assistant_pos + 1].content().unwrap().as_ref()));
+        let blocks_json = serde_json::to_value(history[assistant_pos + 1].content().unwrap().as_ref()).unwrap();
+        let tr = blocks_json.as_array().unwrap().iter().find(|b| b["type"] == "tool_result").unwrap();
+        assert_eq!(tr["tool_use_id"], "toolu_dangling_1");
+        assert_eq!(tr["is_error"], true);
+        assert_eq!(tr["content"], session_meta::INTERRUPTED_TOOL_RESULT_TEXT);
+
+        // Loop actually sent a request containing tool_result and got a reply.
+        assert!(!provider.seen().is_empty());
+        let seen_json = serde_json::to_string(&provider.seen()[0].messages).unwrap();
+        assert!(seen_json.contains("tool_result") && seen_json.contains("toolu_dangling_1"), "{seen_json}");
+        assert_eq!(history.last().unwrap().kind(), "assistant");
+
+        // After completion session is no longer interrupted; done carries context_tokens.
+        let (_, detail) = send(&app, get_req(&format!("/api/sessions/{dangling_id}"))).await;
+        assert_eq!(detail["interrupted"], false, "{detail}");
+        let done = events.iter().find(|e| e["type"] == "done").unwrap();
+        assert!(done.get("context_tokens").is_some(), "done has context_tokens: {done}");
+        assert!(done["compact_threshold"].is_u64(), "done has compact_threshold: {done}");
+        assert!(detail["context_tokens"].is_u64(), "GET has context_tokens: {detail}");
+        assert_eq!(detail["context_tokens"], done["context_tokens"]);
+    }
+
+    /// Provider wrapper that blocks the first request until released (deterministic busy runs).
+    struct GatedProvider {
+        inner: ScriptedProvider,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        block_on_call: usize,
+    }
+
+    impl GatedProvider {
+        fn new(replies: Vec<ScriptedReply>, block_on_call: usize) -> Self {
+            Self {
+                inner: ScriptedProvider::new(replies),
+                started: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::new(tokio::sync::Notify::new()),
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                block_on_call,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for GatedProvider {
+        async fn stream_turn<'a>(
+            &'a self,
+            req: LlmTurnRequest<'a>,
+            on_text: TextCallback<'a>,
+            on_thinking: ThinkingCallback<'a>,
+        ) -> Result<LlmTurnResponse, LlmError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == self.block_on_call {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.stream_turn(req, on_text, on_thinking).await
+        }
+    }
+
+    fn write_test_image(session_id: &str, id: &str) -> (PathBuf, Vec<u8>) {
+        let dir = session_meta::attachments_root_dir().join(session_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = b"\x89PNG\r\n\x1a\nTEST-IMAGE-BYTES-FOR-WEB".to_vec();
+        std::fs::write(dir.join(id), &bytes).unwrap();
+        std::fs::write(
+            dir.join(format!("{id}.json")),
+            json!({"id": id, "filename": "shot.png", "media_type": "image/png", "kind": "image", "size": bytes.len()}).to_string(),
+        )
+        .unwrap();
+        (dir, bytes)
+    }
+
+    #[tokio::test]
+    async fn attachments_idle_and_queued_deliver_image_blocks_with_client_id_echo() {
+        let dir = TempDir::new("att-msg");
+        let _oxsy_home_lock = crate::mcp::integration_tests::OXSY_HOME_ENV_LOCK.lock().await;
+        let prev_home = std::env::var_os("OXSY_HOME");
+        unsafe { std::env::set_var("OXSY_HOME", dir.path()) };
+        struct HomeRestore(Option<std::ffi::OsString>);
+        impl Drop for HomeRestore {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("OXSY_HOME", v),
+                        None => std::env::remove_var("OXSY_HOME"),
+                    }
+                }
+            }
+        }
+        let _restore_home = HomeRestore(prev_home);
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            end_turn_reply("看到了图片"),
+            end_turn_reply("看到了第二张"),
+            end_turn_reply("第三种"),
+        ]));
+        let state = state_with(test_config(&dir), provider.clone(), ToolRegistry::new());
+        let app = app_for(&state);
+        let id = session::new_session_id();
+        let (att_dir, img_bytes) = write_test_image(&id, "att-img-1");
+
+        // Bad attachment ids → 400; missing file → 400; empty content without attachments → 400.
+        for bad in ["../etc/passwd", "a.b", "a/b", "a\\b"] {
+            let (st, body) = send(
+                &app,
+                post_req(
+                    &format!("/api/sessions/{id}/messages"),
+                    json!({"content": "hi", "attachments": [{"id": bad}]}),
+                ),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {body}");
+            assert_eq!(body["error"], "invalid attachment id");
+        }
+        let (st, body) = send(
+            &app,
+            post_req(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "hi", "attachments": [{"id": "does-not-exist"}]}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "attachment not found: does-not-exist");
+        let (st, _) = send(
+            &app,
+            post_req(&format!("/api/sessions/{id}/messages"), json!({"content": "  "})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Idle + attachment + empty text → allowed, starts immediately, image first, text last.
+        let before = state.slot(&id).events.last_seq();
+        let (st, res) = send(
+            &app,
+            post_req(
+                &format!("/api/sessions/{id}/messages"),
+                json!({
+                    "content": "",
+                    "client_id": "rich-1",
+                    "attachments": [{"id": "att-img-1", "path": "/untrusted/ignore.png"}]
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{res}");
+        assert_eq!(res["accepted"], "started");
+        let events = wait_for_done(&state, &id, before).await;
+        let run_start = events.iter().find(|e| e["type"] == "run_start").unwrap();
+        assert_eq!(run_start["trigger"], "user");
+        assert_eq!(run_start["client_id"], "rich-1");
+
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 1);
+        let msgs = seen[0].messages.as_array().unwrap();
+        let last_msg = &msgs[msgs.len() - 1];
+        assert_eq!(last_msg["role"], "user");
+        let blocks = last_msg["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "image", "image block first: {last_msg}");
+        assert_eq!(
+            blocks[0]["source"]["data"].as_str().unwrap(),
+            crate::traffic::base64_encode(&img_bytes)
+        );
+        assert_eq!(blocks.last().unwrap()["type"], "text");
+        assert_eq!(blocks.last().unwrap()["text"], "请查看附件");
+
+        // Busy + attachment → queued into pending_rich; after current run ends starts a new
+        // run with trigger "user" (queue mode) or "interrupt" (interrupt mode) + client_id.
+        let gated = Arc::new(GatedProvider::new(
+            vec![
+                end_turn_reply("busy first done"),
+                end_turn_reply("second rich done"),
+                end_turn_reply("third rich done"),
+            ],
+            0,
+        ));
+        let gated_llm: Arc<dyn LlmProvider> = gated.clone();
+        let state2 = state_with(test_config(&dir), gated_llm, ToolRegistry::new());
+        let app2 = app_for(&state2);
+        let sid2 = session::new_session_id();
+        let (att_dir2, _) = write_test_image(&sid2, "att-img-2");
+
+        let seq0 = state2.slot(&sid2).events.last_seq();
+        let (st, r1) = send(
+            &app2,
+            post_req(
+                &format!("/api/sessions/{sid2}/messages"),
+                json!({"content": "start busy", "client_id": "plain-1"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(r1["accepted"], "started");
+        tokio::time::timeout(Duration::from_secs(5), gated.started.notified())
+            .await
+            .expect("first call never started");
+
+        // Queue one rich message (mode queue) and one rich message (mode interrupt).
+        let (st, q1) = send(
+            &app2,
+            post_req(
+                &format!("/api/sessions/{sid2}/messages"),
+                json!({"content": "看排队图", "mode": "queue", "client_id": "rq-1", "attachments": [{"id": "att-img-2"}]}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(q1["accepted"], "queued");
+        let (st, q2) = send(
+            &app2,
+            post_req(
+                &format!("/api/sessions/{sid2}/messages"),
+                json!({"content": "看打断图", "mode": "interrupt", "client_id": "ri-2", "attachments": [{"id": "att-img-2"}]}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(q2["accepted"], "queued");
+
+        gated.release.notify_waiters();
+
+        // Wait until 3 runs complete (initial + 2 rich follow-ups) and slot goes idle.
+        let all_done = wait_until(
+            || {
+                let log = state2.slot(&sid2).events.replay_since(seq0);
+                log.iter().filter(|e| e["type"] == "done").count() >= 3
+                    && !state2.slot(&sid2).is_busy()
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+        let log = state2.slot(&sid2).events.replay_since(seq0);
+        assert!(all_done, "expected 3 completed runs: {log:?}");
+
+        let run_starts: Vec<&Value> = log.iter().filter(|e| e["type"] == "run_start").collect();
+        assert_eq!(run_starts.len(), 3, "{run_starts:?}");
+        assert_eq!(run_starts[0]["client_id"], "plain-1");
+        assert_eq!(run_starts[1]["client_id"], "rq-1");
+        assert_eq!(run_starts[1]["trigger"], "user");
+        assert_eq!(run_starts[2]["client_id"], "ri-2");
+        assert_eq!(run_starts[2]["trigger"], "interrupt");
+
+        // Rich messages actually reached provider as image+text user content.
+        let seen2 = gated.inner.seen();
+        let req_texts: Vec<String> = seen2.iter().map(|r| r.messages.to_string()).collect();
+        assert!(req_texts.iter().any(|s| s.contains("看排队图") && s.contains("image")));
+        assert!(req_texts.iter().any(|s| s.contains("看打断图") && s.contains("image")));
+
+        let _ = std::fs::remove_dir_all(&att_dir);
+        let _ = std::fs::remove_dir_all(&att_dir2);
+    }
+
+    #[tokio::test]
+    async fn non_image_attachment_renders_path_note_in_text_block() {
+        let dir = TempDir::new("att-file");
+        let _oxsy_home_lock = crate::mcp::integration_tests::OXSY_HOME_ENV_LOCK.lock().await;
+        let prev_home = std::env::var_os("OXSY_HOME");
+        unsafe { std::env::set_var("OXSY_HOME", dir.path()) };
+        struct HomeRestore(Option<std::ffi::OsString>);
+        impl Drop for HomeRestore {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("OXSY_HOME", v),
+                        None => std::env::remove_var("OXSY_HOME"),
+                    }
+                }
+            }
+        }
+        let _restore_home = HomeRestore(prev_home);
+        let root = session_meta::attachments_root_dir();
+        let sid = format!("att-file-{}", uuid::Uuid::new_v4());
+        let dir = root.join(&sid);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("doc1"), b"%PDF-1.4 fake").unwrap();
+        std::fs::write(
+            dir.join("doc1.json"),
+            json!({"id":"doc1","filename":"报告.pdf","media_type":"application/pdf","kind":"file","size":12}).to_string(),
+        )
+        .unwrap();
+
+        let msg = session_meta::build_user_message_with_attachments(
+            &root,
+            &sid,
+            "分析一下这个文档",
+            &[session_meta::AttachmentInput {
+                id: "doc1".into(),
+                filename: None,
+                media_type: None,
+                kind: None,
+            }],
+        )
+        .unwrap();
+        let val = serde_json::to_value(&msg).unwrap();
+        let text = val["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("分析一下这个文档"));
+        assert!(text.contains("[附件] 报告.pdf"));
+        assert!(text.contains("可用 file_read 工具读取"));
+
+        // Context tokens estimation on non-run messages (no slot ctx needed).
+        let mut ctx = AgentContext::from_config(
+            &test_config(&TempDir::new("ctx-cfg")),
+            Arc::new(ScriptedProvider::new(vec![])),
+            Arc::new(ToolRegistry::new()),
+        );
+        ctx.messages = vec![msg];
+        assert!(crate::context::estimate_tokens(&ctx.messages) > 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

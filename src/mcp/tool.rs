@@ -1,0 +1,525 @@
+//! MCP tool adapter (design doc §6.4): wraps one MCP `tools/list` entry as a [`Tool`].
+//!
+//! * name: `mcp__<server>__<tool>`; description: the MCP tool description (with a fallback
+//!   when missing); input schema: the MCP `inputSchema` passed through (normalized to an
+//!   object schema);
+//! * `call`: `tools/call` → text blocks are concatenated, image blocks are attached to
+//!   [`ToolResult::images`] as base64 [`ToolImage`]s while a short `[image: mime]` placeholder
+//!   stays in the text, other non-text blocks become placeholders, `isError: true` maps to an
+//!   error [`ToolResult`];
+//! * `annotations.readOnlyHint == true` → `is_read_only` and `is_concurrency_safe`;
+//! * deferred by default; `_meta["anthropic/alwaysLoad"] == true` → `always_load() == true`;
+//! * `_meta["anthropic/searchHint"]` is exposed to `tool_search` via [`Tool::search_hint`].
+
+use crate::mcp::client::{McpCallToolResult, McpClient, McpToolDef};
+use crate::tools::contract::{Tool, ToolContext, ToolError, ToolImage, ToolResult};
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// Prefix of every MCP tool name (`mcp__<server>__<tool>`).
+pub const MCP_TOOL_PREFIX: &str = "mcp__";
+/// `_meta` key that opts a tool out of deferred loading.
+pub const ALWAYS_LOAD_META_KEY: &str = "anthropic/alwaysLoad";
+/// `_meta` key with an extra search hint for `tool_search`.
+pub const SEARCH_HINT_META_KEY: &str = "anthropic/searchHint";
+
+/// Build the model-facing name of an MCP tool: `mcp__<server>__<tool>`.
+pub fn mcp_tool_name(server: &str, tool: &str) -> String {
+    format!("{MCP_TOOL_PREFIX}{server}__{tool}")
+}
+
+/// Whether the MCP tool metadata requests eager loading (`_meta["anthropic/alwaysLoad"]`).
+pub fn is_always_load(meta: Option<&Value>) -> bool {
+    meta.and_then(|meta| meta.get(ALWAYS_LOAD_META_KEY)).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Optional `_meta["anthropic/searchHint"]` text with whitespace collapsed.
+pub fn search_hint_from_meta(meta: Option<&Value>) -> Option<String> {
+    let hint = meta.and_then(|meta| meta.get(SEARCH_HINT_META_KEY)).and_then(Value::as_str)?;
+    let collapsed = hint.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+/// Normalize an MCP `inputSchema` into a JSON Schema object: an object schema is passed
+/// through (with `type: "object"` added when absent); anything else falls back to an empty
+/// object schema.
+pub fn normalize_input_schema(schema: Option<&Value>) -> Value {
+    match schema {
+        Some(Value::Object(map)) => {
+            let mut map = map.clone();
+            map.entry("type".to_string()).or_insert_with(|| Value::String("object".to_string()));
+            Value::Object(map)
+        }
+        _ => json!({"type": "object", "properties": {}}),
+    }
+}
+
+/// Flatten an MCP `tools/call` result into the text sent back as the `tool_result` content.
+pub fn format_call_result(result: &McpCallToolResult) -> String {
+    let joined = result
+        .content
+        .iter()
+        .map(format_content_block)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !joined.trim().is_empty() {
+        return joined;
+    }
+    if let Some(structured) = result.structured_content.as_ref().filter(|value| !value.is_null()) {
+        if let Ok(text) = serde_json::to_string_pretty(structured) {
+            return text;
+        }
+    }
+    "(no content)".to_string()
+}
+
+/// Extract MCP `image` content blocks (`{"type":"image","data":"...","mimeType":"..."}`) as
+/// base64 [`ToolImage`]s that are attached to the tool result for the model.
+pub fn extract_images(result: &McpCallToolResult) -> Vec<ToolImage> {
+    let mut images = Vec::new();
+    for block in &result.content {
+        if block.get("type").and_then(Value::as_str) != Some("image") {
+            continue;
+        }
+        let Some(data) = block
+            .get("data")
+            .and_then(Value::as_str)
+            .filter(|data| !data.is_empty())
+        else {
+            continue;
+        };
+        let media_type = block
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .filter(|mime| !mime.is_empty())
+            .unwrap_or("image/png");
+        images.push(ToolImage::new(media_type, data));
+    }
+    images
+}
+
+/// Placeholder for a binary block (`[image]` / `[image: image/png]`).
+fn binary_placeholder(kind: &str, block: &Value) -> String {
+    match block.get("mimeType").and_then(Value::as_str).filter(|mime| !mime.is_empty()) {
+        Some(mime) => format!("[{kind}: {mime}]"),
+        None => format!("[{kind}]"),
+    }
+}
+
+fn format_content_block(block: &Value) -> String {
+    let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "text" => block.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
+        "image" => binary_placeholder("image", block),
+        "audio" => binary_placeholder("audio", block),
+        "resource_link" => {
+            let uri = block.get("uri").and_then(Value::as_str).unwrap_or("unknown");
+            match block.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) {
+                Some(name) => format!("[resource_link: {name} ({uri})]"),
+                None => format!("[resource_link: {uri}]"),
+            }
+        }
+        "resource" => {
+            let resource = block.get("resource").unwrap_or(&Value::Null);
+            let uri = resource.get("uri").and_then(Value::as_str).unwrap_or("unknown");
+            if let Some(text) = resource.get("text").and_then(Value::as_str) {
+                text.to_string()
+            } else if let Some(blob) = resource.get("blob").and_then(Value::as_str) {
+                let mime = resource.get("mimeType").and_then(Value::as_str).unwrap_or("application/octet-stream");
+                format!("[binary resource: {uri} ({mime}, {} base64 chars)]", blob.len())
+            } else {
+                format!("[resource: {uri}]")
+            }
+        }
+        other if !other.is_empty() => format!("[{other}]"),
+        _ => "[unknown content]".to_string(),
+    }
+}
+
+/// One MCP tool exposed as a [`Tool`].
+pub struct McpTool {
+    client: Arc<McpClient>,
+    server: String,
+    tool: McpToolDef,
+    name: String,
+    description: String,
+    schema: Value,
+    always_load: bool,
+    search_hint: Option<String>,
+}
+
+impl McpTool {
+    /// Wrap `tool` (a `tools/list` entry of `server`) as a model-facing tool.
+    pub fn new(client: Arc<McpClient>, server: impl Into<String>, tool: McpToolDef) -> Self {
+        let server = server.into();
+        let name = mcp_tool_name(&server, &tool.name);
+        let description = tool
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|description| !description.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("MCP tool `{}` from server `{}`", tool.name, server));
+        let schema = normalize_input_schema(tool.input_schema.as_ref());
+        let always_load = is_always_load(tool.meta.as_ref());
+        let search_hint = search_hint_from_meta(tool.meta.as_ref());
+        Self { client, server, tool, name, description, schema, always_load, search_hint }
+    }
+
+    /// MCP server name.
+    pub fn server_name(&self) -> &str {
+        &self.server
+    }
+
+    /// Tool name as reported by the MCP server (without the `mcp__<server>__` prefix).
+    pub fn mcp_tool_name(&self) -> &str {
+        &self.tool.name
+    }
+
+    /// The underlying MCP tool definition.
+    pub fn definition(&self) -> &McpToolDef {
+        &self.tool
+    }
+
+    /// The client used to call the tool.
+    pub fn client(&self) -> &Arc<McpClient> {
+        &self.client
+    }
+}
+
+#[async_trait]
+impl Tool for McpTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    fn input_schema(&self) -> Value {
+        self.schema.clone()
+    }
+
+    fn is_read_only(&self, _input: &Value) -> bool {
+        self.tool.annotations.as_ref().and_then(|annotations| annotations.read_only_hint) == Some(true)
+    }
+
+    fn is_concurrency_safe(&self, input: &Value) -> bool {
+        self.is_read_only(input)
+    }
+
+    fn should_defer(&self) -> bool {
+        true
+    }
+
+    fn always_load(&self) -> bool {
+        self.always_load
+    }
+
+    fn search_hint(&self) -> Option<&str> {
+        self.search_hint.as_deref()
+    }
+
+    fn validate_input(&self, input: &Value, _ctx: &ToolContext) -> Result<(), String> {
+        let Value::Object(map) = input else {
+            return Err(format!("{}: input must be a JSON object", self.name));
+        };
+        if let Some(required) = self.schema.get("required").and_then(Value::as_array) {
+            let missing: Vec<&str> = required
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|key| !map.contains_key(*key))
+                .collect();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "{}: missing required input field(s): {}",
+                    self.name,
+                    missing.join(", ")
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+        let arguments = if input.is_null() { json!({}) } else { input };
+        let result = self
+            .client
+            .call_tool(&self.tool.name, arguments)
+            .await
+            .map_err(|err| ToolError::new(format!("{} failed: {err}", self.name)))?;
+        let content = format_call_result(&result);
+        let images = extract_images(&result);
+        let summary = if result.is_error {
+            format!("mcp {}.{} → error", self.server, self.tool.name)
+        } else {
+            format!("mcp {}.{}", self.server, self.tool.name)
+        };
+        let result = if result.is_error {
+            ToolResult::error(content)
+        } else {
+            ToolResult::ok(content)
+        };
+        Ok(result.with_images(images).with_summary(summary))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::client::McpError;
+    use crate::mcp::client::McpTransport;
+    use std::sync::Mutex;
+
+    struct FakeTransport {
+        calls: Mutex<Vec<(String, Option<Value>)>>,
+        call_response: Result<Value, McpError>,
+    }
+
+    #[async_trait]
+    impl McpTransport for FakeTransport {
+        async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
+            self.calls.lock().unwrap().push((method.to_string(), params.clone()));
+            match method {
+                "initialize" => Ok(json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fake", "version": "1"}
+                })),
+                "tools/call" => self.call_response.clone(),
+                other => Err(McpError::Rpc { code: -32601, message: format!("unknown {other}"), data: None }),
+            }
+        }
+
+        async fn notify(&self, _method: &str, _params: Option<Value>) -> Result<(), McpError> {
+            Ok(())
+        }
+    }
+
+    fn ctx() -> ToolContext {
+        ToolContext {
+            caller_id: None,
+            session_id: None,
+            cwd: std::path::PathBuf::from("."),
+            bash_timeout_ms: 1_000,
+            max_result_size_chars: 30_000,
+            tool_output_dir: std::env::temp_dir(),
+            parent_agent: None,
+            parent_tool_use_id: None,
+            subagent_event_tx: None,
+            skills: None,
+            tasks: None,
+            tools: None,
+        }
+    }
+
+    async fn client_with_response(response: Result<Value, McpError>) -> (Arc<McpClient>, Arc<FakeTransport>) {
+        let transport = Arc::new(FakeTransport { calls: Mutex::new(Vec::new()), call_response: response });
+        let client = McpClient::connect(transport.clone(), 1_000).await.unwrap();
+        (Arc::new(client), transport)
+    }
+
+    fn def(value: Value) -> McpToolDef {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[tokio::test]
+    async fn name_description_and_schema_passthrough() {
+        let (client, _) = client_with_response(Ok(json!({"content": []}))).await;
+        let tool = McpTool::new(
+            Arc::clone(&client),
+            "s",
+            def(json!({
+                "name": "t",
+                "description": "  Echo things  ",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"message": {"type": "string"}},
+                    "required": ["message"]
+                }
+            })),
+        );
+        assert_eq!(tool.name(), "mcp__s__t");
+        assert_eq!(tool.description(), "Echo things");
+        let schema = tool.input_schema();
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["properties"]["message"]["type"], "string");
+        assert_eq!(schema["required"], json!(["message"]));
+        assert_eq!(tool.server_name(), "s");
+        assert_eq!(tool.mcp_tool_name(), "t");
+        // No annotations / meta: fail-closed flags, deferred by default, not always loaded.
+        assert!(!tool.is_read_only(&json!({})));
+        assert!(!tool.is_concurrency_safe(&json!({})));
+        assert!(tool.should_defer());
+        assert!(!tool.always_load());
+        assert_eq!(tool.search_hint(), None);
+
+        // Missing description falls back to a generated one.
+        let bare = McpTool::new(Arc::clone(&client), "srv", def(json!({"name": "echo"})));
+        assert_eq!(bare.name(), "mcp__srv__echo");
+        assert!(bare.description().contains("echo") && bare.description().contains("srv"));
+        // Missing inputSchema → empty object schema.
+        assert_eq!(bare.input_schema(), json!({"type": "object", "properties": {}}));
+        // Object schema without `type` gets `type: "object"`.
+        let untyped = McpTool::new(
+            Arc::clone(&client),
+            "srv",
+            def(json!({"name": "x", "inputSchema": {"properties": {"a": {"type": "string"}}}})),
+        );
+        assert_eq!(untyped.input_schema()["type"], "object");
+        assert_eq!(untyped.input_schema()["properties"]["a"]["type"], "string");
+    }
+
+    #[tokio::test]
+    async fn call_concatenates_text_and_placeholders_other_blocks() {
+        let (client, transport) = client_with_response(Ok(json!({
+            "content": [
+                {"type": "text", "text": "line one"},
+                {"type": "image", "mimeType": "image/png", "data": "AAAA"},
+                {"type": "audio"},
+                {"type": "text", "text": "line two"}
+            ]
+        })))
+        .await;
+        let tool = McpTool::new(Arc::clone(&client), "srv", def(json!({"name": "echo"})));
+        let result = tool.call(json!({"message": "hi"}), &ctx()).await.unwrap();
+        assert!(!result.is_error);
+        assert_eq!(result.content, "line one\n[image: image/png]\n[audio]\nline two");
+        assert_eq!(result.summary.as_deref(), Some("mcp srv.echo"));
+        // The image block is attached as base64 + mime type so the model actually sees it.
+        assert_eq!(result.images.len(), 1, "{result:?}");
+        assert_eq!(result.images[0].media_type, "image/png");
+        assert_eq!(result.images[0].data_base64, "AAAA");
+
+        let calls = transport.calls.lock().unwrap().clone();
+        let call = calls.iter().find(|(method, _)| method == "tools/call").unwrap();
+        let params = call.1.as_ref().unwrap();
+        assert_eq!(params["name"], "echo");
+        assert_eq!(params["arguments"], json!({"message": "hi"}));
+    }
+
+    #[tokio::test]
+    async fn image_blocks_become_tool_images_and_missing_mime_defaults() {
+        let (client, _) = client_with_response(Ok(json!({
+            "content": [
+                {"type": "image", "data": "QUJD"},
+                {"type": "image", "mimeType": "image/jpeg", "data": "REVG"},
+                {"type": "image", "mimeType": "image/png", "data": ""}
+            ]
+        })))
+        .await;
+        let tool = McpTool::new(client, "srv", def(json!({"name": "shot"})));
+        let result = tool.call(json!({}), &ctx()).await.unwrap();
+        assert!(!result.is_error);
+        assert_eq!(result.images.len(), 2, "{result:?}");
+        assert_eq!(result.images[0].media_type, "image/png");
+        assert_eq!(result.images[0].data_base64, "QUJD");
+        assert_eq!(result.images[1].media_type, "image/jpeg");
+        assert_eq!(result.images[1].data_base64, "REVG");
+        assert!(result.content.contains("[image: image/jpeg]"), "{}", result.content);
+        assert!(result.content.contains("[image: image/png]"), "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn is_error_result_becomes_error_tool_result() {
+        let (client, _) = client_with_response(Ok(json!({
+            "content": [{"type": "text", "text": "boom"}],
+            "isError": true
+        })))
+        .await;
+        let tool = McpTool::new(client, "srv", def(json!({"name": "echo"})));
+        let result = tool.call(json!({}), &ctx()).await.unwrap();
+        assert!(result.is_error);
+        assert_eq!(result.content, "boom");
+        assert_eq!(result.summary.as_deref(), Some("mcp srv.echo → error"));
+    }
+
+    #[tokio::test]
+    async fn structured_content_is_used_when_no_text_blocks_exist() {
+        let (client, _) = client_with_response(Ok(json!({
+            "content": [],
+            "structuredContent": {"answer": 42}
+        })))
+        .await;
+        let tool = McpTool::new(client, "srv", def(json!({"name": "calc"})));
+        let result = tool.call(json!({}), &ctx()).await.unwrap();
+        assert!(!result.is_error);
+        assert!(result.content.contains("\"answer\": 42"), "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn transport_error_becomes_tool_error() {
+        let (client, _) = client_with_response(Err(McpError::Rpc {
+            code: -32000,
+            message: "server exploded".into(),
+            data: None,
+        }))
+        .await;
+        let tool = McpTool::new(client, "srv", def(json!({"name": "echo"})));
+        let err = tool.call(json!({}), &ctx()).await.unwrap_err();
+        assert!(err.message.contains("mcp__srv__echo failed"), "{}", err.message);
+        assert!(err.message.contains("server exploded"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn annotations_and_meta_drive_flags() {
+        let (client, _) = client_with_response(Ok(json!({"content": []}))).await;
+        let read_only = McpTool::new(
+            Arc::clone(&client),
+            "srv",
+            def(json!({
+                "name": "view",
+                "description": "View a thing",
+                "annotations": {"readOnlyHint": true},
+                "_meta": {"anthropic/alwaysLoad": true, "anthropic/searchHint": "  view   things \n now "}
+            })),
+        );
+        assert!(read_only.is_read_only(&json!({})));
+        assert!(read_only.is_concurrency_safe(&json!({})));
+        assert!(read_only.always_load());
+        assert!(read_only.should_defer(), "should_defer stays true; always_load opts out of deferral");
+        assert_eq!(read_only.search_hint(), Some("view things now"));
+
+        let destructive = McpTool::new(
+            Arc::clone(&client),
+            "srv",
+            def(json!({"name": "rm", "annotations": {"readOnlyHint": false, "destructiveHint": true}})),
+        );
+        assert!(!destructive.is_read_only(&json!({})));
+        assert!(!destructive.is_concurrency_safe(&json!({})));
+        assert!(!destructive.always_load());
+
+        let explicit_false = McpTool::new(
+            client,
+            "srv",
+            def(json!({"name": "x", "_meta": {"anthropic/alwaysLoad": false}})),
+        );
+        assert!(!explicit_false.always_load());
+    }
+
+    #[tokio::test]
+    async fn validate_input_checks_object_shape_and_required_fields() {
+        let (client, _) = client_with_response(Ok(json!({"content": []}))).await;
+        let tool = McpTool::new(
+            client,
+            "srv",
+            def(json!({
+                "name": "echo",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"message": {"type": "string"}, "loud": {"type": "boolean"}},
+                    "required": ["message"]
+                }
+            })),
+        );
+        assert!(tool.validate_input(&json!({"message": "hi"}), &ctx()).is_ok());
+        assert!(tool.validate_input(&json!({"message": "hi", "loud": true}), &ctx()).is_ok());
+        let err = tool.validate_input(&json!({}), &ctx()).unwrap_err();
+        assert!(err.contains("missing required input field(s): message"), "{err}");
+        let err = tool.validate_input(&json!("not an object"), &ctx()).unwrap_err();
+        assert!(err.contains("must be a JSON object"), "{err}");
+    }
+}

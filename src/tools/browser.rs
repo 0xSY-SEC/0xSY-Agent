@@ -1,0 +1,1212 @@
+//! Native `browser` tool (P2 / E2 / E3): drives Chrome via the Python `oxsy_browser` sidecar.
+//!
+//! - Registered in `builtin_tools()`, eagerly loaded (`should_defer = false`), sequential
+//!   (`is_concurrency_safe = false`) and not read-only (`is_read_only = false`).
+//! - Pool lookup (E2): resolves the `BrowserPool` bound to the calling agent (or `tool_output_dir`),
+//!   then picks the pool instance by `ToolContext.session_id` and optional `browser_session`
+//!   input (`<session_id>:<browser_session>`). Instances are lazy — no Chrome until first use.
+//! - Permission subject: `navigate:<url>` for `navigate` / `new_tab` / `download` when a `url` is
+//!   given (so `browser(navigate:https://example.com/*)` glob rules match), otherwise `<action>`.
+//!   `check_permissions` returns `Ask` for `evaluate_js` and `type` with `submit=true`.
+//! - URL policy (`policy::check_url_policy_async`) runs before `navigate` / `new_tab` / `download`
+//!   URLs reach the sidecar; policy rejections return `ToolResult::error("blocked by policy: ...")`.
+//! - `include_screenshot` (default `true` for `screenshot`, `false` otherwise) attaches the PNG as
+//!   a base64 `ToolImage` multimodal block AND keeps the `screenshot_url: ...` text line.
+
+use crate::browser::policy::check_url_policy_async;
+use crate::browser::{
+    BrowserError, BrowserManager, BrowserPolicyConfig, BrowserPool, resolve_pool_for_tool,
+};
+use crate::tools::contract::{Tool, ToolContext, ToolError, ToolImage, ToolResult};
+use crate::traffic::base64_encode;
+use crate::permissions::PermissionDecision;
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub const BROWSER_ACTIONS: &[&str] = &[
+    "navigate",
+    "click",
+    "type",
+    "scroll",
+    "back",
+    "forward",
+    "wait",
+    "get_state",
+    "screenshot",
+    "tabs",
+    "switch_tab",
+    "new_tab",
+    "close_tab",
+    "select_option",
+    "hover",
+    "press_key",
+    "upload_file",
+    "evaluate_js",
+    "extract",
+    "download",
+    "click_xy",
+];
+
+const MAX_STATE_TEXT_CHARS: usize = 20_000;
+const MAX_MESSAGE_CHARS: usize = 2_000;
+const MAX_RESULT_CHARS_CAP: usize = 10_000;
+
+const BROWSER_DESCRIPTION: &str = "Control a web browser (Chrome via browser-use sidecar, isolated per session pool). \
+Core actions: `navigate` (`url`), `click` (`index`), `type` (`index` plus `text` OR `secret` name, optional `submit`), \
+`scroll` (`direction` down/up, `amount`), `back`, `forward`, `wait` (`seconds`), `get_state` (page `state_text` with \
+`[index]` markers), `screenshot` (`full_page`, `include_screenshot` default true -> returns image block + screenshot_url), \
+`tabs`, `switch_tab` (`index`). Extended actions: `new_tab` (`url?`), `close_tab` (`tab_index?`), `select_option` (`index`, \
+`values` or `value`), `hover` (`index` or `x`,`y`), `press_key` (`key` e.g. Escape, Control+a), `upload_file` (`index`, \
+`file_paths`), `evaluate_js` (`script`), `extract` (`selector`, optional `attribute`, `limit`), `download` (`url` or `index`), \
+`click_xy` (`x`, `y`). Optional params on any action: `include_screenshot` (attach PNG image to result), `browser_session` \
+(named browser instance handle to isolate parallel browser contexts within the session), `tab_handle` (explicit shared \
+tab handle — pass the same `tab_handle` across agents only when they should take turns operating the SAME tab; by default \
+each agent gets its own tab while sharing session cookies/login state), `state_version` (optional state version from a prior \
+result for optimistic concurrency check), `secret` (name of an `OXSY_SECRET_<NAME>` / configured secret for `type`, never \
+echoed). Call `get_state` after page-changing actions to refresh `[index]` markers. \
+For plain web search or reading static articles/GitHub/issues, prefer web_search and web_fetch first (faster and cheaper); \
+use browser for JS-heavy pages, login-required flows, and interactive tasks. For discovering hidden API/URL paths inside loaded JavaScript without extra crawling, prefer the site_map tool after browsing a site.";
+
+/// Native `browser` tool.
+pub struct BrowserTool {
+    pool: Option<Arc<BrowserPool>>,
+    /// Explicit single-manager override (used by direct manager unit tests).
+    manager: Option<Arc<BrowserManager>>,
+}
+
+impl Default for BrowserTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BrowserTool {
+    pub fn new() -> Self {
+        Self { pool: None, manager: None }
+    }
+
+    pub fn with_pool(pool: Arc<BrowserPool>) -> Self {
+        Self { pool: Some(pool), manager: None }
+    }
+
+    pub fn with_manager(manager: Arc<BrowserManager>) -> Self {
+        Self { pool: None, manager: Some(manager) }
+    }
+}
+
+#[async_trait]
+impl Tool for BrowserTool {
+    fn name(&self) -> &str {
+        "browser"
+    }
+
+    fn description(&self) -> &str {
+        BROWSER_DESCRIPTION
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": BROWSER_ACTIONS,
+                    "description": "Browser operation to perform."
+                },
+                "url": { "type": "string", "description": "Target URL (`navigate` requires it; `new_tab`/`download` optional)." },
+                "index": { "type": "integer", "minimum": 0, "description": "Element index from state_text or tab index for switch_tab." },
+                "text": { "type": "string", "description": "Text to type (`type` requires `text` or `secret`)." },
+                "secret": { "type": "string", "description": "Secret name (`type` only): value configured via OXSY_SECRET_<NAME> or settings sensitive_data; not echoed." },
+                "submit": { "type": "boolean", "description": "Press Enter/submit after typing (`type` only; default false)." },
+                "direction": { "type": "string", "enum": ["down", "up"], "description": "Scroll direction (`scroll` only; default `down`)." },
+                "amount": { "type": "number", "description": "Scroll amount in pixels (`scroll` only; default 600)." },
+                "seconds": { "type": "number", "description": "Seconds to wait (`wait` only; default 2)." },
+                "full_page": { "type": "boolean", "description": "Capture full scrollable page (`screenshot` or include_screenshot)." },
+                "include_screenshot": { "type": "boolean", "description": "Attach screenshot image to the tool result (default true for screenshot, false otherwise)." },
+                "browser_session": { "type": "string", "description": "Named browser instance handle within the session (isolated Chrome pool entry)." },
+                "values": { "type": "array", "items": {"type": "string"}, "description": "Option values for `select_option` (or use `value`)." },
+                "value": { "type": "string", "description": "Single option value for `select_option`." },
+                "key": { "type": "string", "description": "Key to press for `press_key` (e.g. `Escape`, `Enter`, `Control+a`)." },
+                "file_paths": { "type": "array", "items": {"type": "string"}, "description": "Local file paths to upload for `upload_file`." },
+                "script": { "type": "string", "description": "JavaScript expression to evaluate for `evaluate_js`." },
+                "selector": { "type": "string", "description": "CSS selector for `extract`." },
+                "attribute": { "type": "string", "description": "Optional attribute name to extract instead of text (`extract`)." },
+                "limit": { "type": "integer", "minimum": 0, "description": "Max items to extract (`extract` optional)." },
+                "x": { "type": "number", "description": "Viewport X coordinate (`click_xy`, or `hover` without index)." },
+                "y": { "type": "number", "description": "Viewport Y coordinate (`click_xy`, or `hover` without index)." },
+                "tab_index": { "type": "integer", "minimum": 0, "description": "Tab position to close (`close_tab` optional)." },
+                "tab_handle": { "type": "string", "description": "Explicit shared tab handle: multiple agents passing the same tab_handle share that tab; omit for each agent's own tab (shares cookies)." },
+                "state_version": { "type": "integer", "minimum": 0, "description": "Optional state_version from a previous result; sidecar rejects stale state if it changed." }
+            },
+            "required": ["action"]
+        })
+    }
+
+    fn is_read_only(&self, _input: &Value) -> bool {
+        false
+    }
+
+    fn is_concurrency_safe(&self, _input: &Value) -> bool {
+        false
+    }
+
+    fn should_defer(&self) -> bool {
+        false
+    }
+
+    fn permission_subject(&self, input: &Value) -> Option<String> {
+        let action = input.get("action").and_then(Value::as_str)?;
+        if matches!(action, "navigate" | "new_tab" | "download") {
+            if let Some(url) = input.get("url").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty()) {
+                return Some(format!("navigate:{url}"));
+            }
+        }
+        Some(action.to_string())
+    }
+
+    fn check_permissions(&self, input: &Value, _ctx: &ToolContext) -> PermissionDecision {
+        match input.get("action").and_then(Value::as_str) {
+            Some("evaluate_js") => PermissionDecision::Ask(
+                "browser `evaluate_js` runs JavaScript in the page context".to_string(),
+            ),
+            Some("type")
+                if input.get("submit").and_then(Value::as_bool).unwrap_or(false) =>
+            {
+                PermissionDecision::Ask(
+                    "browser `type` with `submit=true` submits a form (presses Enter)".to_string(),
+                )
+            }
+            _ => PermissionDecision::Allow,
+        }
+    }
+
+    fn validate_input(&self, input: &Value, ctx: &ToolContext) -> Result<(), String> {
+        validate_browser_input_with_ctx(input, Some(ctx))
+    }
+
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+        if let Err(msg) = validate_browser_input_with_ctx(&input, Some(ctx)) {
+            return Ok(ToolResult::error(msg).with_summary("browser: invalid input"));
+        }
+        let action = input.get("action").and_then(Value::as_str).unwrap_or("").to_string();
+
+        // Resolve target manager (pool instance or explicit override) and policy config.
+        let mut active_pool: Option<Arc<BrowserPool>> = None;
+        let (manager, policy): (Arc<BrowserManager>, BrowserPolicyConfig) =
+            if let Some(m) = &self.manager {
+                (Arc::clone(m), m.config().policy.clone())
+            } else {
+                let pool = resolve_pool_for_tool(
+                    self.pool.as_ref(),
+                    ctx.tools.as_ref(),
+                    &ctx.cwd,
+                    &ctx.tool_output_dir,
+                );
+                let session_id = ctx
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let browser_session = input
+                    .get("browser_session")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match pool.get_or_create_checked(session_id, browser_session).await {
+                    Ok(inst) => {
+                        active_pool = Some(pool.clone());
+                        (inst.manager.clone(), pool.policy_config())
+                    }
+                    Err(msg) => {
+                        return Ok(ToolResult::error(msg)
+                            .with_summary(format!("browser {action}: pool limit")));
+                    }
+                }
+            };
+
+        // E3 URL policy pre-check before sidecar execution.
+        let policy_url: Option<&str> = match action.as_str() {
+            "navigate" => input.get("url").and_then(Value::as_str),
+            "new_tab" | "download" => input
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| !u.is_empty()),
+            _ => None,
+        };
+        if let Some(u) = policy_url {
+            if let Err(reason) = check_url_policy_async(u, &policy).await {
+                return Ok(ToolResult::error(format!("blocked by policy: {reason}"))
+                    .with_summary(format!("browser {action}: blocked by policy")));
+            }
+        }
+
+        let owner = ctx
+            .caller_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        let tab_handle = input
+            .get("tab_handle")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let (method, mut params) = build_sidecar_request(&action, &input, &ctx.cwd);
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("owner".to_string(), json!(owner));
+            if let Some(th) = &tab_handle {
+                obj.insert("tab_handle".to_string(), json!(th));
+            }
+            if let Some(sv) = input.get("state_version").and_then(Value::as_u64) {
+                obj.insert("state_version".to_string(), json!(sv));
+            }
+        }
+        let mut res = match manager.request(method, params, None).await {
+            Ok(r) => r,
+            Err(err) => {
+                let content = format_tool_error(&action, &err);
+                return Ok(ToolResult::error(content).with_summary(format!("browser {action}: error")));
+            }
+        };
+
+        let want_shot = input
+            .get("include_screenshot")
+            .and_then(Value::as_bool)
+            .unwrap_or(action == "screenshot");
+        let mut extra_note: Option<String> = None;
+
+        if want_shot
+            && res.get("screenshot_path").and_then(Value::as_str).is_none()
+        {
+            let full_page = input.get("full_page").and_then(Value::as_bool).unwrap_or(false);
+            let mut shot_params = json!({"action": "screenshot", "full_page": full_page, "owner": owner});
+            if let Some(th) = &tab_handle {
+                shot_params["tab_handle"] = json!(th);
+            }
+            match manager
+                .request("act", shot_params, None)
+                .await
+            {
+                Ok(shot_res) => {
+                    if let (Some(obj), Some(path)) = (
+                        res.as_object_mut(),
+                        shot_res.get("screenshot_path").and_then(Value::as_str).map(str::to_string),
+                    ) {
+                        obj.insert("screenshot_path".to_string(), Value::String(path));
+                    } else {
+                        extra_note = Some("note: screenshot call returned no screenshot_path".to_string());
+                    }
+                }
+                Err(e) => {
+                    extra_note = Some(format!("note: failed to capture include_screenshot: {e}"));
+                }
+            }
+        }
+
+        let mut text = format_action_result(&action, &res);
+        if let Some(n) = extra_note {
+            text.push('\n');
+            text.push_str(&n);
+        }
+        if self.manager.is_none() && matches!(action.as_str(), "navigate" | "new_tab")
+            && let Some(pool) = active_pool.as_ref()
+            && let Some(target_url) = sitemap_target_url(&input, &res, &text)
+            && let Some(line) = pool.sitemap_store().nav_summary_line(&target_url)
+        {
+            text.push_str("\n\n");
+            text.push_str(&line);
+        }
+        let summary = summarize_result(&action, &res);
+
+        if want_shot {
+            if let Some(path_str) = res.get("screenshot_path").and_then(Value::as_str) {
+                match tokio::fs::read(path_str).await {
+                    Ok(bytes) => {
+                        let b64 = base64_encode(&bytes);
+                        let media_type = screenshot_media_type(path_str);
+                        return Ok(ToolResult::text_and_images(text, vec![ToolImage::new(media_type, b64)])
+                            .with_summary(summary));
+                    }
+                    Err(e) => {
+                        text.push_str(&format!("\nnote: failed to read screenshot file {path_str}: {e}"));
+                        return Ok(ToolResult::ok(text).with_summary(summary));
+                    }
+                }
+            }
+        }
+
+        Ok(ToolResult::ok(text).with_summary(summary))
+    }
+}
+
+fn sitemap_target_url(input: &Value, res: &Value, text: &str) -> Option<String> {
+    input
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| res.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_string)
+        .or_else(|| first_http_url_in_text(text))
+}
+
+fn first_http_url_in_text(text: &str) -> Option<String> {
+    let a = text.find("https://");
+    let b = text.find("http://");
+    let pos = match (a, b) {
+        (Some(x), Some(y)) => x.min(y),
+        (Some(x), None) => x,
+        (None, Some(y)) => y,
+        (None, None) => return None,
+    };
+    let tail = &text[pos..];
+    let end = tail
+        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | ']'))
+        .unwrap_or(tail.len());
+    let s = tail[..end].trim_end_matches(['.', ',', ';', ')']);
+    if s.len() > 8 { Some(s.to_string()) } else { None }
+}
+
+fn screenshot_media_type(path: &str) -> &'static str {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => "image/png",
+    }
+}
+
+fn has_index(input: &Value) -> bool {
+    input.get("index").and_then(Value::as_u64).is_some()
+}
+
+fn has_xy(input: &Value) -> bool {
+    input.get("x").and_then(Value::as_f64).is_some() && input.get("y").and_then(Value::as_f64).is_some()
+}
+
+fn non_empty_str<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
+    input.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Validate action-specific required fields (friendly error messages for the model).
+pub fn validate_browser_input(input: &Value) -> Result<(), String> {
+    validate_browser_input_with_ctx(input, None)
+}
+
+fn validate_browser_input_with_ctx(input: &Value, ctx: Option<&ToolContext>) -> Result<(), String> {
+    if !input.is_object() {
+        return Err("browser: input must be a JSON object with an `action` field".to_string());
+    }
+    // Optional common params type checks.
+    if let Some(v) = input.get("include_screenshot").filter(|v| !v.is_null()) {
+        if !v.is_boolean() {
+            return Err("browser: `include_screenshot` must be a boolean".to_string());
+        }
+    }
+    if let Some(v) = input.get("browser_session").filter(|v| !v.is_null()) {
+        if !v.is_string() {
+            return Err("browser: `browser_session` must be a string".to_string());
+        }
+    }
+    if let Some(v) = input.get("tab_handle").filter(|v| !v.is_null()) {
+        if !v.is_string() {
+            return Err("browser: `tab_handle` must be a string".to_string());
+        }
+    }
+    if let Some(v) = input.get("state_version").filter(|v| !v.is_null()) {
+        if v.as_u64().is_none() {
+            return Err("browser: `state_version` must be an integer >= 0".to_string());
+        }
+    }
+
+    let action = match input.get("action") {
+        None | Some(Value::Null) => {
+            return Err(format!(
+                "browser: `action` is required and must be one of: {}",
+                BROWSER_ACTIONS.join(", ")
+            ));
+        }
+        Some(Value::String(s)) if BROWSER_ACTIONS.contains(&s.as_str()) => s.as_str(),
+        Some(Value::String(other)) => {
+            return Err(format!(
+                "browser: unknown `action` `{other}` (expected one of: {})",
+                BROWSER_ACTIONS.join(", ")
+            ));
+        }
+        Some(_) => {
+            return Err(format!(
+                "browser: `action` must be a string (one of: {})",
+                BROWSER_ACTIONS.join(", ")
+            ));
+        }
+    };
+
+    match action {
+        "navigate" => {
+            if non_empty_str(input, "url").is_none() {
+                return Err(
+                    "browser: `url` is required and must be a non-empty string for action `navigate`"
+                        .to_string(),
+                );
+            }
+        }
+        "click" | "switch_tab" => {
+            if !has_index(input) {
+                return Err(format!(
+                    "browser: `index` is required and must be an integer >= 0 for action `{action}`"
+                ));
+            }
+        }
+        "type" => {
+            if !has_index(input) {
+                return Err(
+                    "browser: `index` is required and must be an integer >= 0 for action `type`"
+                        .to_string(),
+                );
+            }
+            let has_text = input.get("text").and_then(Value::as_str).is_some();
+            let has_secret = non_empty_str(input, "secret").is_some();
+            if !has_text && !has_secret {
+                return Err(
+                    "browser: `type` requires `text` (string) or `secret` (non-empty secret name)"
+                        .to_string(),
+                );
+            }
+            if let Some(v) = input.get("submit").filter(|v| !v.is_null()) {
+                if !v.is_boolean() {
+                    return Err("browser: `submit` must be a boolean when provided".to_string());
+                }
+            }
+        }
+        "scroll" => {
+            if let Some(dir) = input.get("direction").filter(|v| !v.is_null()) {
+                match dir.as_str() {
+                    Some("down" | "up") => {}
+                    _ => return Err("browser: `direction` must be `\"down\"` or `\"up\"`".to_string()),
+                }
+            }
+            if let Some(amount) = input.get("amount").filter(|v| !v.is_null()) {
+                if !amount.is_number() {
+                    return Err("browser: `amount` must be a number (pixels)".to_string());
+                }
+            }
+        }
+        "wait" => {
+            if let Some(secs) = input.get("seconds").filter(|v| !v.is_null()) {
+                match secs.as_f64() {
+                    Some(n) if n >= 0.0 => {}
+                    _ => return Err("browser: `seconds` must be a non-negative number".to_string()),
+                }
+            }
+        }
+        "screenshot" => {
+            if let Some(fp) = input.get("full_page").filter(|v| !v.is_null()) {
+                if !fp.is_boolean() {
+                    return Err("browser: `full_page` must be a boolean".to_string());
+                }
+            }
+        }
+        "new_tab" => {
+            if let Some(u) = input.get("url").filter(|v| !v.is_null()) {
+                if !u.is_string() {
+                    return Err("browser: `url` must be a string for `new_tab`".to_string());
+                }
+            }
+        }
+        "close_tab" => {
+            if let Some(t) = input.get("tab_index").filter(|v| !v.is_null()) {
+                if t.as_u64().is_none() {
+                    return Err("browser: `tab_index` must be an integer >= 0".to_string());
+                }
+            }
+        }
+        "select_option" => {
+            if !has_index(input) {
+                return Err("browser: `select_option` requires integer `index` >= 0".to_string());
+            }
+            let values_ok = input
+                .get("values")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty() && arr.iter().all(|v| v.is_string()));
+            let value_ok = input.get("value").and_then(Value::as_str).is_some();
+            if !values_ok && !value_ok {
+                return Err(
+                    "browser: `select_option` requires `values` (non-empty list of strings) or `value` (string)"
+                        .to_string(),
+                );
+            }
+        }
+        "hover" => {
+            if !has_index(input) && !has_xy(input) {
+                return Err("browser: `hover` requires `index` or both `x` and `y`".to_string());
+            }
+        }
+        "press_key" => {
+            if non_empty_str(input, "key").is_none() {
+                return Err("browser: `press_key` requires non-empty string `key`".to_string());
+            }
+        }
+        "upload_file" => {
+            if !has_index(input) {
+                return Err("browser: `upload_file` requires integer `index` >= 0".to_string());
+            }
+            let paths = input
+                .get("file_paths")
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty() && arr.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())));
+            let Some(paths) = paths else {
+                return Err("browser: `upload_file` requires non-empty string list `file_paths`".to_string());
+            };
+            // Existence check against cwd-resolved paths (also repeated in build_sidecar_request).
+            for p in paths {
+                let raw = p.as_str().unwrap_or("");
+                let resolved = resolve_upload_path(raw, ctx);
+                if !resolved.is_file() {
+                    return Err(format!(
+                        "browser: `upload_file` file not found: `{}` (resolved to {})",
+                        raw,
+                        resolved.display()
+                    ));
+                }
+            }
+        }
+        "evaluate_js" => {
+            if non_empty_str(input, "script").is_none() {
+                return Err("browser: `evaluate_js` requires non-empty string `script`".to_string());
+            }
+        }
+        "extract" => {
+            if non_empty_str(input, "selector").is_none() {
+                return Err("browser: `extract` requires non-empty string `selector`".to_string());
+            }
+            if let Some(a) = input.get("attribute").filter(|v| !v.is_null()) {
+                if !a.is_string() {
+                    return Err("browser: `attribute` must be a string".to_string());
+                }
+            }
+            if let Some(l) = input.get("limit").filter(|v| !v.is_null()) {
+                if l.as_u64().is_none() {
+                    return Err("browser: `limit` must be an integer >= 0".to_string());
+                }
+            }
+        }
+        "download" => {
+            if non_empty_str(input, "url").is_none() && !has_index(input) {
+                return Err("browser: `download` requires `url` or integer `index`".to_string());
+            }
+        }
+        "click_xy" => {
+            if !has_xy(input) {
+                return Err("browser: `click_xy` requires numeric `x` and `y`".to_string());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn resolve_upload_path(raw: &str, ctx: Option<&ToolContext>) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        let base = ctx.map(|c| c.cwd.as_path()).unwrap_or_else(|| Path::new("."));
+        base.join(p)
+    }
+}
+
+fn build_sidecar_request(action: &str, input: &Value, cwd: &Path) -> (&'static str, Value) {
+    if action == "get_state" {
+        return ("state", json!({}));
+    }
+    let idx = input.get("index").and_then(Value::as_u64);
+    let params = match action {
+        "navigate" => {
+            let url = input.get("url").and_then(Value::as_str).unwrap_or("").trim();
+            json!({"action": "navigate", "url": url})
+        }
+        "click" => json!({"action": "click", "index": idx.unwrap_or(0)}),
+        "type" => {
+            let submit = input.get("submit").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(secret) = non_empty_str(input, "secret") {
+                // Never pass `text` alongside `secret` (sidecar looks up secret internally).
+                json!({"action": "type", "index": idx.unwrap_or(0), "secret": secret, "submit": submit})
+            } else {
+                json!({
+                    "action": "type",
+                    "index": idx.unwrap_or(0),
+                    "text": input.get("text").and_then(Value::as_str).unwrap_or(""),
+                    "submit": submit,
+                })
+            }
+        }
+        "scroll" => json!({
+            "action": "scroll",
+            "direction": input.get("direction").and_then(Value::as_str).unwrap_or("down"),
+            "amount": input.get("amount").and_then(Value::as_f64).unwrap_or(600.0),
+        }),
+        "back" => json!({"action": "back"}),
+        "forward" => json!({"action": "forward"}),
+        "wait" => json!({
+            "action": "wait",
+            "seconds": input.get("seconds").and_then(Value::as_f64).unwrap_or(2.0),
+        }),
+        "screenshot" => json!({
+            "action": "screenshot",
+            "full_page": input.get("full_page").and_then(Value::as_bool).unwrap_or(false),
+        }),
+        "tabs" => json!({"action": "tabs"}),
+        "switch_tab" => json!({"action": "switch_tab", "index": idx.unwrap_or(0)}),
+        "new_tab" => {
+            if let Some(u) = input.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                json!({"action": "new_tab", "url": u})
+            } else {
+                json!({"action": "new_tab"})
+            }
+        }
+        "close_tab" => {
+            if let Some(ti) = input.get("tab_index").and_then(Value::as_u64) {
+                json!({"action": "close_tab", "tab_index": ti})
+            } else {
+                json!({"action": "close_tab"})
+            }
+        }
+        "select_option" => {
+            let values: Vec<Value> = if let Some(arr) = input.get("values").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+                arr.iter().filter_map(|v| v.as_str().map(|s| json!(s))).collect()
+            } else if let Some(v) = input.get("value").and_then(Value::as_str) {
+                vec![json!(v)]
+            } else {
+                Vec::new()
+            };
+            json!({"action": "select_option", "index": idx.unwrap_or(0), "values": values})
+        }
+        "hover" => {
+            if let Some(i) = idx {
+                json!({"action": "hover", "index": i})
+            } else {
+                json!({
+                    "action": "hover",
+                    "x": input.get("x").and_then(Value::as_f64).unwrap_or(0.0),
+                    "y": input.get("y").and_then(Value::as_f64).unwrap_or(0.0),
+                })
+            }
+        }
+        "press_key" => json!({
+            "action": "press_key",
+            "key": input.get("key").and_then(Value::as_str).unwrap_or(""),
+        }),
+        "upload_file" => {
+            let cwd_ref = Path::new(cwd);
+            let files: Vec<String> = input
+                .get("file_paths")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .map(|raw| {
+                            let p = Path::new(raw);
+                            let full = if p.is_absolute() { p.to_path_buf() } else { cwd_ref.join(p) };
+                            full.to_string_lossy().into_owned()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({"action": "upload_file", "index": idx.unwrap_or(0), "file_paths": files})
+        }
+        "evaluate_js" => json!({
+            "action": "evaluate_js",
+            "script": input.get("script").and_then(Value::as_str).unwrap_or(""),
+        }),
+        "extract" => {
+            let mut v = json!({
+                "action": "extract",
+                "selector": input.get("selector").and_then(Value::as_str).unwrap_or(""),
+            });
+            if let Some(attr) = input.get("attribute").and_then(Value::as_str) {
+                v["attribute"] = json!(attr);
+            }
+            if let Some(l) = input.get("limit").and_then(Value::as_u64) {
+                v["limit"] = json!(l);
+            }
+            v
+        }
+        "download" => {
+            let mut v = json!({"action": "download"});
+            if let Some(u) = non_empty_str(input, "url") {
+                v["url"] = json!(u);
+            }
+            if let Some(i) = idx {
+                v["index"] = json!(i);
+            }
+            v
+        }
+        "click_xy" => json!({
+            "action": "click_xy",
+            "x": input.get("x").and_then(Value::as_f64).unwrap_or(0.0),
+            "y": input.get("y").and_then(Value::as_f64).unwrap_or(0.0),
+        }),
+        _ => json!({"action": action}),
+    };
+    ("act", params)
+}
+
+fn char_truncate(text: &str, max_chars: usize) -> (String, bool) {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return (text.to_string(), false);
+    }
+    (text.chars().take(max_chars).collect(), true)
+}
+
+/// Format a sidecar `act` / `state` result into concise model-facing text.
+pub fn format_action_result(action: &str, res: &Value) -> String {
+    let raw_msg = res
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or(if action == "get_state" { "current page state" } else { "ok" });
+    let msg_limit = if matches!(action, "evaluate_js" | "extract") {
+        MAX_RESULT_CHARS_CAP
+    } else {
+        MAX_MESSAGE_CHARS
+    };
+    let (message, _) = char_truncate(&raw_msg.replace(['\r', '\n'], " "), msg_limit);
+    // Keep newlines inside JSON message outputs from evaluate_js / extract readable if multiline? Keep single-line message label.
+    let mut out = format!("Action {action}: {message}\n");
+    if let Some(url) = res.get("url").and_then(Value::as_str) {
+        out.push_str(&format!("url: {url}\n"));
+    }
+    if let Some(title) = res.get("title").and_then(Value::as_str) {
+        out.push_str(&format!("title: {title}\n"));
+    }
+    if let Some(fp) = res.get("file_path").and_then(Value::as_str) {
+        out.push_str(&format!("file_path: {fp}\n"));
+    }
+    if let Some(tid) = res.get("tab_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("tab_id: {tid}\n"));
+    }
+    if let Some(sv) = res.get("state_version").and_then(Value::as_u64) {
+        out.push_str(&format!("state_version: {sv}\n"));
+    }
+
+    if let Some(path) = res.get("screenshot_path").and_then(Value::as_str) {
+        if let Some(filename) = basename_of(path).filter(|f| !f.is_empty()) {
+            out.push_str(&format!(
+                "Screenshot saved.\nscreenshot_url: /api/tool-files/browser/{filename}\n"
+            ));
+        }
+    }
+
+    if let Some(tabs) = res.get("tabs").and_then(Value::as_array).filter(|t| !t.is_empty()) {
+        out.push_str(&format!("tabs ({}):\n", tabs.len()));
+        for (i, tab) in tabs.iter().take(20).enumerate() {
+            let t_url = tab.get("url").and_then(Value::as_str).unwrap_or("");
+            let t_title = tab.get("title").and_then(Value::as_str).unwrap_or("");
+            let active = if tab.get("active").and_then(Value::as_bool).unwrap_or(false) {
+                " (active)"
+            } else {
+                ""
+            };
+            let clean_title = t_title.replace(['\r', '\n'], " ");
+            out.push_str(&format!("  [{i}] {clean_title} — {t_url}{active}\n"));
+        }
+        if tabs.len() > 20 {
+            out.push_str(&format!("  ... ({} more tabs)\n", tabs.len() - 20));
+        }
+    }
+
+    if let Some(state_text) = res.get("state_text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        let (cut, truncated) = char_truncate(state_text, MAX_STATE_TEXT_CHARS);
+        out.push_str("\nstate_text:\n");
+        out.push_str(&cut);
+        if truncated {
+            out.push_str("\n... [state_text truncated at 20000 chars]");
+        }
+        out.push('\n');
+    } else if let Some(elements) = res.get("elements").and_then(Value::as_array).filter(|e| !e.is_empty()) {
+        let serialized = serde_json::to_string(elements).unwrap_or_default();
+        let (cut, truncated) = char_truncate(&serialized, MAX_STATE_TEXT_CHARS);
+        out.push_str("\nelements:\n");
+        out.push_str(&cut);
+        if truncated {
+            out.push_str("...\n");
+        } else {
+            out.push('\n');
+        }
+    }
+
+    out.trim_end().to_string()
+}
+
+fn basename_of(path: &str) -> Option<&str> {
+    path.rsplit(['/', '\\']).next()
+}
+
+fn summarize_result(action: &str, res: &Value) -> String {
+    let detail = res
+        .get("url")
+        .and_then(Value::as_str)
+        .or_else(|| res.get("message").and_then(Value::as_str))
+        .unwrap_or("ok");
+    let (detail, _) = char_truncate(&detail.replace(['\r', '\n'], " "), 80);
+    format!("browser {action} → {detail}")
+}
+
+fn format_tool_error(action: &str, err: &BrowserError) -> String {
+    match err {
+        BrowserError::Timeout { timeout_ms, .. } => format!(
+            "Browser `{action}` timed out after {timeout_ms} ms; the unresponsive sidecar was stopped and will restart automatically on the next browser call."
+        ),
+        BrowserError::Rpc(msg) => format!("Browser `{action}` failed: {msg}"),
+        BrowserError::Unavailable(msg) => msg.clone(),
+        BrowserError::Transport(msg) => format!("Browser `{action}` failed (sidecar error): {msg}"),
+        BrowserError::Protocol(msg) => format!("Browser `{action}` protocol error: {msg}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::fake::FakeSidecar;
+    use crate::tools::util::test_support::TempDir;
+
+    fn test_ctx() -> (TempDir, ToolContext) {
+        let dir = TempDir::new("browser-tool");
+        let ctx = dir.ctx();
+        (dir, ctx)
+    }
+
+    #[test]
+    fn schema_and_tool_flags_and_permissions() {
+        let tool = BrowserTool::new();
+        assert_eq!(tool.name(), "browser");
+        assert!(!tool.is_read_only(&json!({})));
+        assert!(!tool.is_concurrency_safe(&json!({})));
+        assert!(!tool.should_defer());
+        assert!(!tool.always_load());
+        let schema = tool.input_schema();
+        assert_eq!(schema["required"], json!(["action"]));
+        assert_eq!(schema["properties"]["action"]["enum"].as_array().unwrap().len(), 21);
+        for p in [
+            "include_screenshot", "browser_session", "secret", "values", "value", "key",
+            "file_paths", "script", "selector", "attribute", "limit", "x", "y", "tab_index",
+            "full_page", "url", "index", "text", "submit", "direction", "amount", "seconds",
+        ] {
+            assert!(schema["properties"].get(p).is_some(), "schema missing property {p}");
+        }
+
+        // permission_subject rules.
+        assert_eq!(
+            tool.permission_subject(&json!({"action": "navigate", "url": "https://example.com/x"})),
+            Some("navigate:https://example.com/x".into())
+        );
+        assert_eq!(
+            tool.permission_subject(&json!({"action": "new_tab", "url": "https://a.test/"})),
+            Some("navigate:https://a.test/".into())
+        );
+        assert_eq!(tool.permission_subject(&json!({"action": "new_tab"})), Some("new_tab".into()));
+        assert_eq!(tool.permission_subject(&json!({"action": "click", "index": 2})), Some("click".into()));
+
+        // check_permissions Ask on evaluate_js and type(submit=true), Allow otherwise.
+        let (_d, ctx) = test_ctx();
+        assert!(matches!(
+            tool.check_permissions(&json!({"action": "evaluate_js", "script": "1+1"}), &ctx),
+            PermissionDecision::Ask(_)
+        ));
+        assert!(matches!(
+            tool.check_permissions(&json!({"action": "type", "index": 1, "text": "hi", "submit": true}), &ctx),
+            PermissionDecision::Ask(_)
+        ));
+        assert_eq!(
+            tool.check_permissions(&json!({"action": "type", "index": 1, "text": "hi"}), &ctx),
+            PermissionDecision::Allow
+        );
+    }
+
+    #[test]
+    fn validate_input_checks_required_fields_per_action() {
+        let tool = BrowserTool::new();
+        let dir = TempDir::new("browser-validate");
+        let ctx = dir.ctx();
+        let check = |v: Value| tool.validate_input(&v, &ctx);
+
+        assert!(check(json!({})).is_err());
+        assert!(check(json!({"action": "bogus"})).is_err());
+        assert!(check(json!({"action": "navigate"})).is_err());
+        assert!(check(json!({"action": "navigate", "url": "   "})).is_err());
+        assert!(check(json!({"action": "navigate", "url": "https://example.com"})).is_ok());
+
+        assert!(check(json!({"action": "click"})).is_err());
+        assert!(check(json!({"action": "click", "index": -1})).is_err());
+        assert!(check(json!({"action": "click", "index": 1.5})).is_err());
+        assert!(check(json!({"action": "click", "index": 0})).is_ok());
+        assert!(check(json!({"action": "switch_tab", "index": "2"})).is_err());
+        assert!(check(json!({"action": "switch_tab", "index": 2})).is_ok());
+
+        // type requires text OR secret.
+        assert!(check(json!({"action": "type", "index": 1})).is_err());
+        assert!(check(json!({"action": "type", "index": 1, "text": 42})).is_err());
+        assert!(check(json!({"action": "type", "index": 1, "text": "hi"})).is_ok());
+        assert!(check(json!({"action": "type", "index": 1, "secret": "PASSWORD"})).is_ok());
+        assert!(check(json!({"action": "type", "index": 1, "secret": "  "})).is_err());
+        assert!(check(json!({"action": "type", "index": 1, "text": "hi", "submit": "yes"})).is_err());
+
+        assert!(check(json!({"action": "scroll", "direction": "sideways"})).is_err());
+        assert!(check(json!({"action": "scroll"})).is_ok());
+        assert!(check(json!({"action": "back"})).is_ok());
+        assert!(check(json!({"action": "forward"})).is_ok());
+        assert!(check(json!({"action": "wait", "seconds": -1})).is_err());
+        assert!(check(json!({"action": "wait", "seconds": 1.5})).is_ok());
+        assert!(check(json!({"action": "get_state"})).is_ok());
+        assert!(check(json!({"action": "screenshot", "full_page": true})).is_ok());
+        assert!(check(json!({"action": "tabs"})).is_ok());
+
+        // E3 new actions.
+        assert!(check(json!({"action": "new_tab"})).is_ok());
+        assert!(check(json!({"action": "new_tab", "url": "https://a.test"})).is_ok());
+        assert!(check(json!({"action": "close_tab"})).is_ok());
+        assert!(check(json!({"action": "close_tab", "tab_index": 0})).is_ok());
+        assert!(check(json!({"action": "close_tab", "tab_index": -1})).is_err());
+        assert!(check(json!({"action": "select_option", "index": 3, "values": ["a"]})).is_ok());
+        assert!(check(json!({"action": "select_option", "index": 3, "value": "b"})).is_ok());
+        assert!(check(json!({"action": "select_option", "index": 3})).is_err());
+        assert!(check(json!({"action": "select_option", "values": ["a"]})).is_err());
+        assert!(check(json!({"action": "hover", "index": 2})).is_ok());
+        assert!(check(json!({"action": "hover", "x": 10, "y": 20})).is_ok());
+        assert!(check(json!({"action": "hover", "x": 10})).is_err());
+        assert!(check(json!({"action": "press_key", "key": "Escape"})).is_ok());
+        assert!(check(json!({"action": "press_key", "key": ""})).is_err());
+        assert!(check(json!({"action": "upload_file", "index": 2})).is_err());
+        assert!(check(json!({"action": "upload_file", "index": 2, "file_paths": []})).is_err());
+        assert!(check(json!({"action": "upload_file", "index": 2, "file_paths": ["/nonexistent/file.txt"]})).is_err());
+        // Real file exists -> passes existence check.
+        let fpath = dir.path().join("upload.txt");
+        std::fs::write(&fpath, b"hello").unwrap();
+        assert!(check(json!({"action": "upload_file", "index": 2, "file_paths": [fpath.to_string_lossy()]})).is_ok());
+
+        assert!(check(json!({"action": "evaluate_js", "script": "1+1"})).is_ok());
+        assert!(check(json!({"action": "evaluate_js"})).is_err());
+        assert!(check(json!({"action": "extract", "selector": "h1"})).is_ok());
+        assert!(check(json!({"action": "extract"})).is_err());
+        assert!(check(json!({"action": "download", "url": "https://a.test/f.zip"})).is_ok());
+        assert!(check(json!({"action": "download", "index": 3})).is_ok());
+        assert!(check(json!({"action": "download"})).is_err());
+        assert!(check(json!({"action": "click_xy", "x": 10, "y": 20})).is_ok());
+        assert!(check(json!({"action": "click_xy", "x": 10})).is_err());
+    }
+
+    #[test]
+    fn browser_description_and_sitemap_url_extraction() {
+        assert!(BROWSER_DESCRIPTION.contains("site_map"));
+        assert!(BROWSER_DESCRIPTION.contains("discovering hidden API/URL paths"));
+        assert_eq!(
+            sitemap_target_url(&json!({"url": "https://a.test/x"}), &json!({}), "ignored"),
+            Some("https://a.test/x".to_string())
+        );
+        assert_eq!(
+            sitemap_target_url(&json!({}), &json!({}), "Navigated to https://b.test/p?x=1). Done"),
+            Some("https://b.test/p?x=1".to_string())
+        );
+        assert_eq!(first_http_url_in_text("no url here"), None);
+    }
+
+    #[tokio::test]
+    async fn navigate_click_get_state_format_and_traffic_capture() {
+        let fake = FakeSidecar::new("tool-nav");
+        let manager = fake.manager();
+        let tool = BrowserTool::with_manager(manager.clone());
+        let (_dir, ctx) = test_ctx();
+
+        let nav = tool
+            .call(json!({"action": "navigate", "url": "http://127.0.0.1:9999/index.html"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!nav.is_error, "{}", nav.content);
+        assert!(nav.content.contains("Action navigate: Navigated to http://127.0.0.1:9999/index.html"), "{}", nav.content);
+        assert!(nav.content.contains("url: http://127.0.0.1:9999/index.html"), "{}", nav.content);
+        assert!(nav.content.contains("screenshot_url") == false, "include_screenshot defaults false for navigate");
+        assert!(nav.images.is_empty());
+
+        let status = manager.status();
+        assert!(status.running);
+        assert_eq!(status.url.as_deref(), Some("http://127.0.0.1:9999/index.html"));
+
+        let click = tool.call(json!({"action": "click", "index": 0}), &ctx).await.unwrap();
+        assert!(!click.is_error);
+        let gs = tool.call(json!({"action": "get_state"}), &ctx).await.unwrap();
+        assert!(gs.content.contains("Action get_state:") && gs.content.contains("tabs ("));
+
+        let bad_click = tool.call(json!({"action": "click", "index": 9999}), &ctx).await.unwrap();
+        assert!(bad_click.is_error && bad_click.content.contains("9999 not found"));
+
+        let invalid = tool.call(json!({"action": "navigate"}), &ctx).await.unwrap();
+        assert!(invalid.is_error && invalid.content.contains("`url` is required"));
+
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn screenshot_emits_screenshot_url_and_inline_image_by_default() {
+        let fake = FakeSidecar::new("tool-shot");
+        let manager = fake.manager();
+        let shot_dir = manager.screenshot_dir().to_path_buf();
+        let tool = BrowserTool::with_manager(manager.clone());
+        let (_dir, ctx) = test_ctx();
+
+        // screenshot defaults include_screenshot=true -> text line + 1 ToolImage PNG.
+        let res = tool.call(json!({"action": "screenshot"}), &ctx).await.unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        assert!(res.content.contains("screenshot_url: /api/tool-files/browser/shot-1.png"), "{}", res.content);
+        assert_eq!(res.images.len(), 1, "screenshot action attaches image block by default");
+        assert_eq!(res.images[0].media_type, "image/png");
+        assert!(!res.images[0].data_base64.is_empty());
+        let decoded = crate::traffic::base64_decode(&res.images[0].data_base64).unwrap();
+        assert!(decoded.starts_with(b"\x89PNG"), "decoded image is PNG bytes");
+
+        // navigate with include_screenshot=true also attaches image and screenshot_url.
+        let nav = tool.call(json!({"action": "navigate", "url": "http://example.test/", "include_screenshot": true}), &ctx).await.unwrap();
+        assert!(!nav.is_error);
+        assert_eq!(nav.images.len(), 1);
+        assert!(nav.content.contains("screenshot_url: /api/tool-files/browser/"));
+
+        // Explicit include_screenshot=false on screenshot suppresses image but keeps text.
+        let shot_no_img = tool.call(json!({"action": "screenshot", "include_screenshot": false}), &ctx).await.unwrap();
+        assert!(!shot_no_img.is_error);
+        assert!(shot_no_img.images.is_empty());
+        assert!(shot_no_img.content.contains("screenshot_url:"));
+
+        let start_params: Value = serde_json::from_str(
+            &std::fs::read_to_string(shot_dir.join("start_params.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(start_params["capture_traffic"], true);
+        assert_eq!(start_params["headless"], true);
+        assert_eq!(start_params["screenshot_dir"].as_str().unwrap(), shot_dir.to_string_lossy());
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn secret_type_and_new_actions_via_fake_sidecar() {
+        let fake = FakeSidecar::new("tool-e3-actions");
+        let mut cfg = fake.config();
+        cfg.sensitive_data.insert("API_TOKEN".to_string(), "super-secret-value-xyz".to_string());
+        let manager = Arc::new(BrowserManager::new(cfg.clone()));
+        let tool = BrowserTool::with_manager(manager.clone());
+        let (dir, ctx) = test_ctx();
+
+        // secret type: params must contain `secret` and NOT `text` (verified via fake response + start secret keys).
+        let t = tool.call(json!({"action": "type", "index": 1, "secret": "API_TOKEN", "submit": true}), &ctx).await.unwrap();
+        assert!(!t.is_error, "{}", t.content);
+        assert!(t.content.contains("Typed secret [API_TOKEN]"), "{}", t.content);
+        assert!(!t.content.contains("super-secret-value-xyz"), "secret value never echoed");
+
+        // Unknown secret name -> sidecar error -> tool error.
+        let bad = tool.call(json!({"action": "type", "index": 1, "secret": "MISSING"}), &ctx).await.unwrap();
+        assert!(bad.is_error && bad.content.contains("unknown secret name"));
+
+        for (input, needle) in [
+            (json!({"action": "new_tab", "url": "http://example.test/new"}), "Opened new tab"),
+            (json!({"action": "close_tab", "tab_index": 1}), "Closed tab"),
+            (json!({"action": "select_option", "index": 4, "value": "opt1"}), "Selected opt1 in 4"),
+            (json!({"action": "hover", "x": 12, "y": 34}), "Hovered"),
+            (json!({"action": "press_key", "key": "Escape"}), "Pressed key Escape"),
+            (json!({"action": "evaluate_js", "script": "return 6*7"}), "value"),
+            (json!({"action": "extract", "selector": "h1"}), "extracted"),
+            (json!({"action": "download", "url": "http://example.test/f"}), "Downloaded"),
+            (json!({"action": "click_xy", "x": 100, "y": 200}), "Clicked at (100"),
+        ] {
+            let r = tool.call(input, &ctx).await.unwrap();
+            assert!(!r.is_error, "{needle}: {}", r.content);
+            assert!(r.content.contains(needle), "expected `{needle}` in {}", r.content);
+        }
+
+        let upload_file = dir.path().join("up.txt");
+        std::fs::write(&upload_file, b"data").unwrap();
+        let up = tool
+            .call(json!({"action": "upload_file", "index": 3, "file_paths": [upload_file.to_string_lossy()]}), &ctx)
+            .await
+            .unwrap();
+        assert!(!up.is_error, "{}", up.content);
+        assert!(up.content.contains("Uploaded 1 file(s)"));
+
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn url_policy_blocks_ssrf_and_metadata_before_sidecar() {
+        let fake = FakeSidecar::new("tool-ssrf");
+        let mut cfg = fake.config();
+        cfg.policy.block_private = true; // enable SSRF blocking
+        let manager = Arc::new(BrowserManager::new(cfg));
+        let tool = BrowserTool::with_manager(manager.clone());
+        let (_d, ctx) = test_ctx();
+
+        for u in ["http://169.254.169.254/latest/meta-data/", "http://10.1.2.3/", "http://127.0.0.1:8080/", "file:///etc/passwd"] {
+            let r = tool.call(json!({"action": "navigate", "url": u}), &ctx).await.unwrap();
+            assert!(r.is_error, "{u} should be blocked: {}", r.content);
+            assert!(r.content.contains("blocked by policy"), "{u}: {}", r.content);
+        }
+        // Metadata blocked even when block_private=false.
+        let mut cfg2 = fake.config();
+        cfg2.policy.block_private = false;
+        let m2 = Arc::new(BrowserManager::new(cfg2));
+        let t2 = BrowserTool::with_manager(m2.clone());
+        let r2 = t2.call(json!({"action": "navigate", "url": "http://169.254.169.254/"}), &ctx).await.unwrap();
+        assert!(r2.is_error && r2.content.contains("blocked by policy"));
+        m2.shutdown().await;
+
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn missing_python_returns_setup_instructions_and_sidecar_error_maps_to_tool_error() {
+        let mut cfg = crate::browser::BrowserManagerConfig {
+            launch_argv: None,
+            python_bin: Some(std::path::PathBuf::from("/nonexistent/oxsy-python-xyz/bin/python")),
+            ..Default::default()
+        };
+        cfg.screenshot_dir = std::env::temp_dir().join(format!("oxsy-missing-py-{}", uuid::Uuid::new_v4()));
+        let manager = Arc::new(BrowserManager::new(cfg));
+        let tool = BrowserTool::with_manager(manager.clone());
+        let (_dir, ctx) = test_ctx();
+
+        let status = manager.status();
+        assert!(!status.available && !status.running);
+
+        let res = tool.call(json!({"action": "get_state"}), &ctx).await.unwrap();
+        assert!(res.is_error);
+        assert!(res.content.contains("uv sync"), "{}", res.content);
+        assert!(!manager.status().running);
+
+        let fake = FakeSidecar::new("tool-err");
+        let m2 = fake.manager();
+        let t2 = BrowserTool::with_manager(m2.clone());
+        let err = m2.request("unknown_method", json!({}), None).await.unwrap_err();
+        assert_eq!(err, BrowserError::Rpc("unknown method unknown_method".into()));
+        t2.call(json!({"action": "navigate", "url": "http://example.test"}), &ctx).await.unwrap();
+        let err_res = t2.call(json!({"action": "click", "index": 12345}), &ctx).await.unwrap();
+        assert!(err_res.is_error && err_res.content.contains("not found"));
+        m2.shutdown().await;
+    }
+
+    #[test]
+    fn large_state_text_capped_and_screenshot_url_preserved() {
+        let big = "x".repeat(50_000);
+        let res = json!({
+            "ok": true, "message": "ok", "url": "http://example.test", "title": "T",
+            "screenshot_path": "C:\\shots\\my-shot.png", "state_text": big,
+        });
+        let formatted = format_action_result("screenshot", &res);
+        assert!(formatted.contains("screenshot_url: /api/tool-files/browser/my-shot.png"));
+        assert!(formatted.chars().count() < 22_000);
+    }
+}

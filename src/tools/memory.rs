@@ -1,0 +1,980 @@
+//! `memory` tool: cross-session long-term memory (design doc §14.7).
+//!
+//! Actions: `search`, `list`, `read`, `write`, `delete`. Memories live in the user memory
+//! directory (`<OXSY_HOME>/memory/`, default `~/.0xsy/memory/`) or the project memory
+//! directory (`<cwd>/.0xsy/memory/`). `write`/`delete` update the directory's `MEMORY.md`
+//! index; `search`/`list`/`read` never modify files.
+
+use crate::memory::{self, MemoryEntry};
+use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+/// Model-facing tool name.
+pub const MEMORY_TOOL_NAME: &str = "memory";
+
+pub const MEMORY_DESCRIPTION: &str = "Read and write cross-session long-term memory. Memories are Markdown notes \
+kept in the user memory directory (`~/.0xsy/memory/`, shared across sessions) and the project memory directory \
+(`<cwd>/.0xsy/memory/`), each indexed in a `MEMORY.md` file whose entries are shown in your system prompt. Actions: \
+`search` (keywords matched case-insensitively against title, description and body; returns top hits with snippets), \
+`list` (list memories from both scopes, project first), `read` (`filename`: slug or `<slug>.md`; returns the body, \
+preferring the project scope unless `scope` is given), `write` (`name` slug, `title`, `description`, `type`, \
+`content` markdown; `scope` defaults to `user`; creates or updates `<slug>.md` and its `MEMORY.md` line), and \
+`delete` (`filename` plus optional `scope`; removes the file and its index line). Use `write` proactively when you \
+learn durable user preferences, project constraints or non-obvious environment conventions worth remembering in \
+future sessions. Slugs must match [a-z0-9][a-z0-9-]{0,63}.";
+
+const ACTIONS: &[&str] = &["search", "list", "read", "write", "delete"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Search,
+    List,
+    Read,
+    Write,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    User,
+    Project,
+}
+
+impl Scope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Scope::User => memory::USER_SCOPE,
+            Scope::Project => memory::PROJECT_SCOPE,
+        }
+    }
+}
+
+struct ParsedInput {
+    action: Action,
+    query: Option<String>,
+    filename: Option<String>,
+    name: Option<String>,
+    title: Option<String>,
+    description: Option<String>,
+    memory_type: Option<String>,
+    content: Option<String>,
+    scope: Option<Scope>,
+    limit: Option<usize>,
+}
+
+fn optional_string(input: &Value, key: &str) -> Result<Option<String>, String> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("memory: `{key}` must be a string")),
+    }
+}
+
+fn parse_input(input: &Value) -> Result<ParsedInput, String> {
+    let action_raw = match input.get("action") {
+        Some(Value::String(value)) => value.trim().to_ascii_lowercase(),
+        Some(_) => return Err("memory: `action` must be a string".to_string()),
+        None => {
+            return Err(
+                "memory: `action` is required (one of search, list, read, write, delete)".to_string()
+            );
+        }
+    };
+    let action = match action_raw.as_str() {
+        "search" => Action::Search,
+        "list" => Action::List,
+        "read" => Action::Read,
+        "write" => Action::Write,
+        "delete" => Action::Delete,
+        other => {
+            return Err(format!(
+                "memory: invalid action `{other}` (expected one of search, list, read, write, delete)"
+            ));
+        }
+    };
+    let query = optional_string(input, "query")?;
+    let filename = optional_string(input, "filename")?;
+    let name = optional_string(input, "name")?;
+    let title = optional_string(input, "title")?;
+    let description = optional_string(input, "description")?;
+    let memory_type = optional_string(input, "type")?;
+    let content = optional_string(input, "content")?;
+    let scope = match optional_string(input, "scope")? {
+        None => None,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" => None,
+            "user" => Some(Scope::User),
+            "project" => Some(Scope::Project),
+            other => {
+                return Err(format!(
+                    "memory: invalid scope `{other}` (expected `user` or `project`)"
+                ));
+            }
+        },
+    };
+    let limit = match input.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let Some(number) = value.as_u64() else {
+                return Err("memory: `limit` must be a non-negative integer".to_string());
+            };
+            Some(number as usize)
+        }
+    };
+    let parsed = ParsedInput {
+        action,
+        query,
+        filename,
+        name,
+        title,
+        description,
+        memory_type,
+        content,
+        scope,
+        limit,
+    };
+    match parsed.action {
+        Action::Write => {
+            if parsed.name.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                return Err(
+                    "memory: write requires `name` (a slug matching [a-z0-9][a-z0-9-]{0,63})"
+                        .to_string(),
+                );
+            }
+            if parsed.content.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                return Err(
+                    "memory: write requires non-empty `content` (the markdown body)".to_string()
+                );
+            }
+        }
+        Action::Read | Action::Delete => {
+            if raw_target(&parsed).is_none() {
+                let which = if parsed.action == Action::Read { "read" } else { "delete" };
+                return Err(format!(
+                    "memory: {which} requires `filename` (a slug or `<slug>.md`)"
+                ));
+            }
+        }
+        Action::Search | Action::List => {}
+    }
+    Ok(parsed)
+}
+
+fn raw_target(parsed: &ParsedInput) -> Option<&str> {
+    parsed
+        .filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| parsed.name.as_deref().map(str::trim).filter(|value| !value.is_empty()))
+}
+
+fn action_name(input: &Value) -> Option<String> {
+    input
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|value| value.trim().to_ascii_lowercase())
+}
+
+fn slug_error(detail: String) -> ToolResult {
+    ToolResult::error(format!("memory: {detail}"))
+        .with_summary("memory → invalid slug".to_string())
+}
+
+fn format_entry(entry: &MemoryEntry, index: usize) -> String {
+    format!(
+        "{index}. [{}] {} ({}) — {}",
+        entry.scope, entry.title, entry.filename, entry.description
+    )
+}
+
+/// The `memory` tool.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MemoryTool;
+
+impl MemoryTool {
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn write(&self, parsed: ParsedInput, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+        let raw_name = parsed.name.as_deref().unwrap_or("");
+        let slug = match memory::normalize_slug(raw_name) {
+            Ok(slug) => slug,
+            Err(detail) => return Ok(slug_error(detail)),
+        };
+        let memory_type = match parsed
+            .memory_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            None => memory::DEFAULT_MEMORY_TYPE.to_string(),
+            Some(raw) => {
+                let lower = raw.to_ascii_lowercase();
+                if memory::MEMORY_TYPES.contains(&lower.as_str()) {
+                    lower
+                } else {
+                    return Ok(ToolResult::error(format!(
+                        "memory: invalid `type` `{raw}` (expected one of user, feedback, project, reference)"
+                    ))
+                    .with_summary("memory → invalid type".to_string()));
+                }
+            }
+        };
+        let scope = parsed.scope.unwrap_or(Scope::User);
+        let dir = match scope {
+            Scope::User => memory::user_memory_dir(),
+            Scope::Project => memory::project_memory_dir(&ctx.cwd),
+        };
+        let content = parsed.content.as_deref().unwrap_or("");
+        let title = parsed.title.as_deref().unwrap_or("");
+        let description = parsed.description.as_deref().unwrap_or("");
+        match memory::save_memory(&dir, &slug, title, description, &memory_type, content) {
+            Ok(path) => Ok(ToolResult::ok(format!(
+                "Saved memory \"{slug}\" to {} memory ({}) and updated MEMORY.md",
+                scope.as_str(),
+                path.display()
+            ))
+            .with_summary(format!("memory write {slug} → {}", scope.as_str()))),
+            Err(err) => Ok(ToolResult::error(format!(
+                "memory: failed to save memory \"{slug}\": {err}"
+            ))
+            .with_summary(format!("memory write {slug} → failed"))),
+        }
+    }
+
+    fn read(&self, parsed: ParsedInput, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+        let raw = raw_target(&parsed).unwrap_or("");
+        let slug = match memory::normalize_slug(raw) {
+            Ok(slug) => slug,
+            Err(detail) => return Ok(slug_error(detail)),
+        };
+        let user_dir = memory::user_memory_dir();
+        let project_dir = memory::project_memory_dir(&ctx.cwd);
+        let candidates: Vec<(Scope, PathBuf)> = match parsed.scope {
+            Some(Scope::User) => vec![
+                (Scope::User, user_dir),
+                (Scope::Project, project_dir),
+            ],
+            Some(Scope::Project) => vec![
+                (Scope::Project, project_dir),
+                (Scope::User, user_dir),
+            ],
+            None => vec![
+                (Scope::Project, project_dir),
+                (Scope::User, user_dir),
+            ],
+        };
+        let filename = format!("{slug}.md");
+        for (scope, dir) in candidates {
+            let path = dir.join(&filename);
+            if !path.is_file() {
+                continue;
+            }
+            return match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let mut entry = memory::parse_memory_file(&text, &filename);
+                    entry.scope = scope.as_str().to_string();
+                    Ok(ToolResult::ok(entry.body)
+                        .with_summary(format!("memory read {slug} ({})", scope.as_str())))
+                }
+                Err(err) => Ok(ToolResult::error(format!(
+                    "memory: failed to read {}: {err}",
+                    path.display()
+                ))
+                .with_summary(format!("memory read {slug} → failed"))),
+            };
+        }
+        Ok(ToolResult::error(format!(
+            "memory: no memory named \"{slug}\" found in user or project memory"
+        ))
+        .with_summary(format!("memory read {slug} → not found")))
+    }
+
+    fn delete(&self, parsed: ParsedInput, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+        let raw = raw_target(&parsed).unwrap_or("");
+        let slug = match memory::normalize_slug(raw) {
+            Ok(slug) => slug,
+            Err(detail) => return Ok(slug_error(detail)),
+        };
+        let user_dir = memory::user_memory_dir();
+        let project_dir = memory::project_memory_dir(&ctx.cwd);
+        let candidates: Vec<(Scope, PathBuf)> = match parsed.scope {
+            Some(Scope::User) => vec![(Scope::User, user_dir)],
+            Some(Scope::Project) => vec![(Scope::Project, project_dir)],
+            None => vec![
+                (Scope::User, user_dir),
+                (Scope::Project, project_dir),
+            ],
+        };
+        let filename = format!("{slug}.md");
+        for (scope, dir) in candidates {
+            let path = dir.join(&filename);
+            if !path.is_file() {
+                continue;
+            }
+            return match memory::delete_memory(&dir, &slug) {
+                Ok(_) => Ok(ToolResult::ok(format!(
+                    "Deleted memory \"{slug}\" from {} memory ({}) and removed its MEMORY.md entry",
+                    scope.as_str(),
+                    path.display()
+                ))
+                .with_summary(format!("memory delete {slug} ({})", scope.as_str()))),
+                Err(err) => Ok(ToolResult::error(format!(
+                    "memory: failed to delete memory \"{slug}\": {err}"
+                ))
+                .with_summary(format!("memory delete {slug} → failed"))),
+            };
+        }
+        Ok(ToolResult::error(format!(
+            "memory: no memory named \"{slug}\" found to delete"
+        ))
+        .with_summary(format!("memory delete {slug} → not found")))
+    }
+
+    fn list(&self, parsed: ParsedInput, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+        let user_dir = memory::user_memory_dir();
+        let project_dir = memory::project_memory_dir(&ctx.cwd);
+        let all = memory::list_memories(&user_dir, &project_dir);
+        let limit = match parsed.limit {
+            None | Some(0) => memory::DEFAULT_SEARCH_LIMIT,
+            Some(limit) => limit.min(memory::MAX_SEARCH_LIMIT),
+        };
+        let entries: Vec<MemoryEntry> = all.into_iter().take(limit).collect();
+        if entries.is_empty() {
+            return Ok(ToolResult::ok("No memories saved yet.")
+                .with_summary("memory list → 0 memories"));
+        }
+        let mut out = format!("Memory index ({} entries):", entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            out.push('\n');
+            out.push_str(&format_entry(entry, index + 1));
+        }
+        let count = entries.len();
+        Ok(ToolResult::ok(out).with_summary(format!("memory list → {count} memories")))
+    }
+
+    fn search(&self, parsed: ParsedInput, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+        let user_dir = memory::user_memory_dir();
+        let project_dir = memory::project_memory_dir(&ctx.cwd);
+        let query = parsed.query.as_deref().unwrap_or("").trim().to_string();
+        let limit = match parsed.limit {
+            None | Some(0) => memory::DEFAULT_SEARCH_LIMIT,
+            Some(limit) => limit.min(memory::MAX_SEARCH_LIMIT),
+        };
+        let hits = memory::search_memories(&user_dir, &project_dir, &query, limit);
+        if hits.is_empty() {
+            let message = if query.is_empty() {
+                "No memories saved yet.".to_string()
+            } else {
+                format!("No memories matching \"{query}\".")
+            };
+            return Ok(ToolResult::ok(message).with_summary("memory search → 0 hits"));
+        }
+        let mut out = if query.is_empty() {
+            format!("Showing {} memories:", hits.len())
+        } else {
+            format!("Found {} memories for \"{query}\":", hits.len())
+        };
+        for (index, hit) in hits.iter().enumerate() {
+            out.push('\n');
+            out.push_str(&format!(
+                "{}. [{}] {} ({}) — {}",
+                index + 1,
+                hit.scope,
+                hit.title,
+                hit.filename,
+                hit.description
+            ));
+            if !hit.snippet.trim().is_empty() {
+                out.push_str("\n   ");
+                out.push_str(hit.snippet.trim());
+            }
+        }
+        let count = hits.len();
+        Ok(ToolResult::ok(out)
+            .with_summary(format!("memory search {query:?} → {count} hits")))
+    }
+}
+
+#[async_trait]
+impl Tool for MemoryTool {
+    fn name(&self) -> &str {
+        MEMORY_TOOL_NAME
+    }
+
+    fn description(&self) -> &str {
+        MEMORY_DESCRIPTION
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ACTIONS,
+                    "description": "Operation to perform: search, list, read, write, or delete."
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Search query (search only). Whitespace-separated words matched case-insensitively against title, description and body. Empty returns the first entries."
+                },
+                "filename": {
+                    "type": "string",
+                    "description": "Memory slug or `<slug>.md` filename (read/delete)."
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Slug for write (`[a-z0-9][a-z0-9-]{0,63}`; `<slug>.md` is accepted and lowercased)."
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Short human-readable title for write (shown in MEMORY.md; defaults to the description or slug)."
+                },
+                "description": {
+                    "type": "string",
+                    "description": "One-line description for write (shown in MEMORY.md; defaults to the first line of content)."
+                },
+                "type": {
+                    "type": "string",
+                    "enum": memory::MEMORY_TYPES,
+                    "description": "Memory category for write: user, feedback, project, or reference (default `reference`)."
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Markdown body for write (required, non-empty)."
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["user", "project"],
+                    "description": "Target scope: `user` (default for write/delete; global `~/.0xsy/memory`) or `project` (`<cwd>/.0xsy/memory`). Read prefers the project scope unless `scope` is given."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "description": "Maximum results for search/list (default 10, max 50)."
+                }
+            },
+            "required": ["action"]
+        })
+    }
+
+    fn is_read_only(&self, input: &Value) -> bool {
+        matches!(
+            action_name(input).as_deref(),
+            Some("search") | Some("list") | Some("read")
+        )
+    }
+
+    fn is_concurrency_safe(&self, input: &Value) -> bool {
+        self.is_read_only(input)
+    }
+
+    fn validate_input(&self, input: &Value, _ctx: &ToolContext) -> Result<(), String> {
+        let parsed = parse_input(input)?;
+        match parsed.action {
+            Action::Write => {
+                let raw = parsed.name.as_deref().unwrap_or("");
+                memory::normalize_slug(raw).map_err(|detail| format!("memory: {detail}"))?;
+            }
+            Action::Read | Action::Delete => {
+                let raw = raw_target(&parsed).unwrap_or("");
+                memory::normalize_slug(raw).map_err(|detail| format!("memory: {detail}"))?;
+            }
+            Action::Search | Action::List => {}
+        }
+        Ok(())
+    }
+
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+        let parsed = parse_input(&input).map_err(ToolError::new)?;
+        match parsed.action {
+            Action::Write => self.write(parsed, ctx),
+            Action::Read => self.read(parsed, ctx),
+            Action::Delete => self.delete(parsed, ctx),
+            Action::List => self.list(parsed, ctx),
+            Action::Search => self.search(parsed, ctx),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::util::test_support::TempDir;
+    use std::path::Path;
+
+    struct EnvHomeGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvHomeGuard {
+        fn set(home: &Path) -> Self {
+            let previous = std::env::var_os("OXSY_HOME");
+            // SAFETY: callers hold the shared OXSY_HOME_ENV_LOCK.
+            unsafe { std::env::set_var("OXSY_HOME", home) };
+            Self { previous }
+        }
+    }
+
+    impl Drop for EnvHomeGuard {
+        fn drop(&mut self) {
+            // SAFETY: callers hold the shared OXSY_HOME_ENV_LOCK.
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var("OXSY_HOME", value),
+                    None => std::env::remove_var("OXSY_HOME"),
+                }
+            }
+        }
+    }
+
+    fn lock_env() -> impl std::future::Future<Output = tokio::sync::MutexGuard<'static, ()>> {
+        crate::mcp::integration_tests::OXSY_HOME_ENV_LOCK.lock()
+    }
+
+    #[test]
+    fn schema_flags_and_validation() {
+        let tool = MemoryTool::new();
+        assert_eq!(tool.name(), "memory");
+        assert!(!tool.description().is_empty());
+        let schema = tool.input_schema();
+        assert_eq!(schema["required"], json!(["action"]));
+        for key in [
+            "action", "query", "filename", "name", "title", "description", "type", "content",
+            "scope", "limit",
+        ] {
+            assert!(schema["properties"][key].is_object(), "missing schema field {key}: {schema}");
+        }
+        assert_eq!(
+            schema["properties"]["action"]["enum"],
+            json!(["search", "list", "read", "write", "delete"])
+        );
+        assert_eq!(
+            schema["properties"]["scope"]["enum"],
+            json!(["user", "project"])
+        );
+        assert_eq!(
+            schema["properties"]["type"]["enum"],
+            json!(["user", "feedback", "project", "reference"])
+        );
+
+        for action in ["search", "list", "read"] {
+            let input = json!({"action": action});
+            assert!(tool.is_read_only(&input), "{action} should be read-only");
+            assert!(tool.is_concurrency_safe(&input), "{action} should be concurrency-safe");
+        }
+        for action in ["write", "delete", "bogus"] {
+            let input = json!({"action": action});
+            assert!(!tool.is_read_only(&input), "{action} should not be read-only");
+            assert!(!tool.is_concurrency_safe(&input));
+        }
+        assert!(!tool.is_read_only(&json!({})));
+
+        let dir = TempDir::new("memory-schema");
+        let ctx = dir.ctx();
+        assert!(tool.validate_input(&json!({}), &ctx).is_err());
+        assert!(tool.validate_input(&json!({"action": "nope"}), &ctx).is_err());
+        assert!(tool.validate_input(&json!({"action": "search"}), &ctx).is_ok());
+        assert!(tool.validate_input(&json!({"action": "list"}), &ctx).is_ok());
+        assert!(tool.validate_input(&json!({"action": "write", "name": "ok-slug", "content": "body"}), &ctx).is_ok());
+        assert!(tool.validate_input(&json!({"action": "write", "name": "../evil", "content": "body"}), &ctx).is_err());
+        assert!(tool.validate_input(&json!({"action": "write", "name": "ok-slug"}), &ctx).is_err());
+        assert!(tool.validate_input(&json!({"action": "read", "filename": "ok-slug.md"}), &ctx).is_ok());
+        assert!(tool.validate_input(&json!({"action": "read", "filename": "../etc/passwd"}), &ctx).is_err());
+        assert!(tool.validate_input(&json!({"action": "delete", "filename": "ok-slug"}), &ctx).is_ok());
+        assert!(tool.validate_input(&json!({"action": "delete"}), &ctx).is_err());
+    }
+
+    #[tokio::test]
+    async fn full_workflow_user_and_project_scopes() {
+        let _lock = lock_env().await;
+        let root = TempDir::new("memory-workflow");
+        let home = root.path().join("oxsy-home");
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let _guard = EnvHomeGuard::set(&home);
+        let ctx = {
+            let mut ctx = root.ctx();
+            ctx.cwd = project.clone();
+            ctx
+        };
+        let tool = MemoryTool::new();
+
+        // 1. Write a user-scope memory.
+        let body = "The user always uses Neovim and prefers vim keybindings; NEVER switch to Emacs.";
+        let write_user = tool
+            .call(
+                json!({
+                    "action": "write",
+                    "name": "user-editor-pref",
+                    "title": "Preferred editor",
+                    "description": "User prefers Neovim keybindings",
+                    "type": "user",
+                    "content": body
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!write_user.is_error, "{}", write_user.content);
+        assert!(write_user.content.contains("Saved memory \"user-editor-pref\" to user memory"), "{}", write_user.content);
+        assert!(write_user.content.contains("MEMORY.md"), "{}", write_user.content);
+
+        let user_memory_dir = home.join("memory");
+        let user_file = user_memory_dir.join("user-editor-pref.md");
+        assert!(user_file.is_file(), "memory file must exist at {}", user_file.display());
+        let file_text = std::fs::read_to_string(&user_file).unwrap();
+        assert!(file_text.contains("name: user-editor-pref"), "{file_text}");
+        assert!(file_text.contains("description: User prefers Neovim keybindings"), "{file_text}");
+        assert!(file_text.contains("  type: user"), "{file_text}");
+        assert!(file_text.contains(body), "{file_text}");
+        let index_text = std::fs::read_to_string(user_memory_dir.join("MEMORY.md")).unwrap();
+        assert!(
+            index_text.contains("- [Preferred editor](user-editor-pref.md) — User prefers Neovim keybindings"),
+            "{index_text}"
+        );
+
+        // 2. The system-prompt index section sees the new entry.
+        let section = memory::index_prompt_section(&project).expect("memory section");
+        assert!(section.contains("- [Preferred editor](user-editor-pref.md) — User prefers Neovim keybindings"), "{section}");
+
+        // 3. Search matches case-insensitively and includes context in the snippet.
+        let search = tool
+            .call(json!({"action": "search", "query": "NEOVIM"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!search.is_error, "{}", search.content);
+        assert!(search.content.contains("user-editor-pref.md"), "{}", search.content);
+        assert!(search.content.contains("Preferred editor"), "{}", search.content);
+        assert!(search.content.contains("The user always uses Neovim"), "{}", search.content);
+        assert!(search.content.contains("vim keybindings"), "{}", search.content);
+
+        // 4. Read returns the body (with or without the .md suffix).
+        let read = tool
+            .call(json!({"action": "read", "filename": "user-editor-pref.md"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!read.is_error, "{}", read.content);
+        assert_eq!(read.content, body);
+        let read_slug = tool
+            .call(json!({"action": "read", "filename": "user-editor-pref"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(read_slug.content, body);
+
+        // 5. Write a project-scope memory into <cwd>/.0xsy/memory.
+        let project_write = tool
+            .call(
+                json!({
+                    "action": "write",
+                    "name": "build-config",
+                    "title": "Build config",
+                    "description": "Cargo test command",
+                    "type": "project",
+                    "scope": "project",
+                    "content": "Run cargo test with CARGO_BUILD_JOBS=2."
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!project_write.is_error, "{}", project_write.content);
+        assert!(project_write.content.contains("to project memory"), "{}", project_write.content);
+        let project_memory_dir = project.join(".0xsy").join("memory");
+        assert!(project_memory_dir.join("build-config.md").is_file());
+        let project_index = std::fs::read_to_string(project_memory_dir.join("MEMORY.md")).unwrap();
+        assert!(project_index.contains("- [Build config](build-config.md) — Cargo test command"), "{project_index}");
+
+        // 6. List shows both scopes with project entries first.
+        let list = tool.call(json!({"action": "list"}), &ctx).await.unwrap();
+        assert!(!list.is_error, "{}", list.content);
+        assert!(list.content.contains("build-config.md"), "{}", list.content);
+        assert!(list.content.contains("user-editor-pref.md"), "{}", list.content);
+        assert!(list.content.contains("[project]"), "{}", list.content);
+        assert!(list.content.contains("[user]"), "{}", list.content);
+        let project_pos = list.content.find("[project] Build config").expect("project entry");
+        let user_pos = list.content.find("[user] Preferred editor").expect("user entry");
+        assert!(project_pos < user_pos, "project entries must come first: {}", list.content);
+
+        // 7. Overwriting the same slug updates the file and keeps a single index line.
+        let overwrite = tool
+            .call(
+                json!({
+                    "action": "write",
+                    "name": "user-editor-pref",
+                    "title": "Editor preference v2",
+                    "description": "Now uses Helix",
+                    "content": "Now uses Helix instead."
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!overwrite.is_error, "{}", overwrite.content);
+        let index_text = std::fs::read_to_string(user_memory_dir.join("MEMORY.md")).unwrap();
+        assert_eq!(index_text.matches("](user-editor-pref.md)").count(), 1, "{index_text}");
+        assert!(index_text.contains("- [Editor preference v2](user-editor-pref.md) — Now uses Helix"), "{index_text}");
+        assert!(!index_text.contains("Preferred editor"), "{index_text}");
+        let updated_file = std::fs::read_to_string(&user_file).unwrap();
+        assert!(updated_file.contains("Now uses Helix instead."), "{updated_file}");
+        assert!(updated_file.contains("  type: reference"), "defaults missing type to reference: {updated_file}");
+        let read_updated = tool
+            .call(json!({"action": "read", "filename": "user-editor-pref"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(read_updated.content, "Now uses Helix instead.");
+
+        // 8. Delete removes file and index line; project memory remains until deleted too.
+        let delete_user = tool
+            .call(json!({"action": "delete", "filename": "user-editor-pref"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!delete_user.is_error, "{}", delete_user.content);
+        assert!(delete_user.content.contains("Deleted memory \"user-editor-pref\" from user memory"), "{}", delete_user.content);
+        assert!(!user_file.exists());
+        let index_text = std::fs::read_to_string(user_memory_dir.join("MEMORY.md")).unwrap();
+        assert!(!index_text.contains("user-editor-pref"), "{index_text}");
+        let section = memory::index_prompt_section(&project).expect("project memory still present");
+        assert!(section.contains("## Project memory (.0xsy/memory)"), "{section}");
+        assert!(!section.contains("## User memory"), "{section}");
+
+        let delete_project = tool
+            .call(
+                json!({"action": "delete", "filename": "build-config.md", "scope": "project"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!delete_project.is_error, "{}", delete_project.content);
+        assert!(!project_memory_dir.join("build-config.md").exists());
+        let project_index = std::fs::read_to_string(project_memory_dir.join("MEMORY.md")).unwrap();
+        assert!(!project_index.contains("build-config"), "{project_index}");
+        assert_eq!(
+            memory::index_prompt_section(&project),
+            None,
+            "no indexes left -> no prompt section"
+        );
+
+        // Deleting a missing memory is an error result.
+        let missing = tool
+            .call(json!({"action": "delete", "filename": "user-editor-pref"}), &ctx)
+            .await
+            .unwrap();
+        assert!(missing.is_error);
+        assert!(missing.content.contains("no memory named"), "{}", missing.content);
+    }
+
+    #[tokio::test]
+    async fn read_prefers_project_scope_and_honors_explicit_scope() {
+        let _lock = lock_env().await;
+        let root = TempDir::new("memory-read-scope");
+        let home = root.path().join("oxsy-home");
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let _guard = EnvHomeGuard::set(&home);
+        let mut ctx = root.ctx();
+        ctx.cwd = project.clone();
+        let tool = MemoryTool::new();
+
+        for (scope, body) in [("user", "user body"), ("project", "project body")] {
+            let result = tool
+                .call(
+                    json!({
+                        "action": "write",
+                        "name": "shared",
+                        "title": "Shared",
+                        "description": "Shared desc",
+                        "scope": scope,
+                        "content": body
+                    }),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(!result.is_error, "{}", result.content);
+        }
+
+        let default_read = tool
+            .call(json!({"action": "read", "filename": "shared"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(default_read.content, "project body", "project scope wins by default");
+        let user_read = tool
+            .call(json!({"action": "read", "filename": "shared", "scope": "user"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(user_read.content, "user body", "explicit scope is preferred");
+        let project_read = tool
+            .call(json!({"action": "read", "filename": "shared", "scope": "project"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(project_read.content, "project body");
+
+        let list = tool.call(json!({"action": "list"}), &ctx).await.unwrap();
+        assert!(list.content.contains("[project] Shared"), "{}", list.content);
+        assert!(list.content.contains("[user] Shared"), "{}", list.content);
+    }
+
+    #[tokio::test]
+    async fn path_traversal_inputs_are_rejected_without_creating_files() {
+        let _lock = lock_env().await;
+        let root = TempDir::new("memory-traversal");
+        let home = root.path().join("oxsy-home");
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let _guard = EnvHomeGuard::set(&home);
+        let mut ctx = root.ctx();
+        ctx.cwd = project.clone();
+        let tool = MemoryTool::new();
+
+        for bad_name in ["../escape", "../../evil", "sub/dir", "Back\\slash", "..", "Bad.Name"] {
+            let result = tool
+                .call(
+                    json!({
+                        "action": "write",
+                        "name": bad_name,
+                        "content": "payload"
+                    }),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(result.is_error, "{bad_name} must be rejected: {}", result.content);
+            assert!(result.content.contains("invalid slug"), "{bad_name}: {}", result.content);
+            assert!(result.content.contains("[a-z0-9][a-z0-9-]{0,63}"), "slug rule must be shown: {}", result.content);
+        }
+
+        for (action, field) in [("read", "filename"), ("delete", "filename")] {
+            let result = tool
+                .call(json!({"action": action, field: "../etc/passwd"}), &ctx)
+                .await
+                .unwrap();
+            assert!(result.is_error, "{action} traversal must fail: {}", result.content);
+            assert!(result.content.contains("invalid slug"), "{}", result.content);
+            assert!(result.content.contains("[a-z0-9][a-z0-9-]{0,63}"), "{}", result.content);
+        }
+
+        // Nothing was written outside (or inside) the memory dirs.
+        assert!(!home.join("memory").exists(), "rejected write must not create the memory dir");
+        assert!(!project.join(".0xsy").exists(), "rejected write must not create project memory");
+        assert!(!root.path().join("escape.md").exists());
+        assert!(!root.path().join("evil.md").exists());
+        for dir in [root.path(), home.as_path(), project.as_path()] {
+            let entries: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                entries.iter().all(|name| !name.ends_with(".md")),
+                "unexpected markdown file in {}: {entries:?}",
+                dir.display()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn write_defaults_and_delete_falls_back_across_scopes() {
+        let _lock = lock_env().await;
+        let root = TempDir::new("memory-defaults");
+        let home = root.path().join("oxsy-home");
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let _guard = EnvHomeGuard::set(&home);
+        let mut ctx = root.ctx();
+        ctx.cwd = project.clone();
+        let tool = MemoryTool::new();
+
+        // name accepts <slug>.md and is lowercased; description defaults to the first body
+        // line; type defaults to reference; scope defaults to user.
+        let long_first_line = format!("{} trailing words", "Default description ".repeat(5));
+        let write = tool
+            .call(
+                json!({
+                    "action": "write",
+                    "name": "My-Note.md",
+                    "content": format!("{long_first_line}\nsecond line")
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!write.is_error, "{}", write.content);
+        assert!(write.content.contains("Saved memory \"my-note\" to user memory"), "{}", write.content);
+        let file = home.join("memory").join("my-note.md");
+        assert!(file.is_file());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("name: my-note"), "{text}");
+        assert!(text.contains("  type: reference"), "{text}");
+        assert!(text.contains("Default description"), "{text}");
+        let index = std::fs::read_to_string(home.join("memory").join("MEMORY.md")).unwrap();
+        assert!(index.contains("](my-note.md)"), "{index}");
+        let description_line = index.lines().find(|line| line.contains("](my-note.md)")).unwrap();
+        let desc = description_line.rsplit(" — ").next().unwrap();
+        assert!(desc.chars().count() <= 80, "{desc}");
+        assert!(!desc.contains('\n'));
+
+        // Invalid type is rejected with is_error.
+        let bad_type = tool
+            .call(
+                json!({
+                    "action": "write",
+                    "name": "bad-type",
+                    "type": "note",
+                    "content": "body"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(bad_type.is_error);
+        assert!(bad_type.content.contains("invalid `type`"), "{}", bad_type.content);
+
+        // Project-only memory is deleted when no scope is given (user checked first, then project).
+        let project_write = tool
+            .call(
+                json!({
+                    "action": "write",
+                    "name": "project-only",
+                    "scope": "project",
+                    "content": "project scoped body"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!project_write.is_error, "{}", project_write.content);
+        let project_file = project.join(".0xsy").join("memory").join("project-only.md");
+        assert!(project_file.is_file());
+        let delete = tool
+            .call(json!({"action": "delete", "filename": "project-only"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!delete.is_error, "{}", delete.content);
+        assert!(delete.content.contains("from project memory"), "{}", delete.content);
+        assert!(!project_file.exists());
+
+        // Missing required fields are hard errors (Err/ToolError), invalid types are errors.
+        assert!(tool.call(json!({"action": "write", "name": "x"}), &ctx).await.is_err());
+        assert!(tool.call(json!({"action": "write", "name": "x", "content": "   "}), &ctx).await.is_err());
+        assert!(tool.call(json!({"action": "read"}), &ctx).await.is_err());
+        assert!(tool.call(json!({"action": "search"}), &ctx).await.is_ok());
+
+        let read_missing = tool
+            .call(json!({"action": "read", "filename": "does-not-exist"}), &ctx)
+            .await
+            .unwrap();
+        assert!(read_missing.is_error);
+        assert!(read_missing.content.contains("no memory named"), "{}", read_missing.content);
+    }
+}

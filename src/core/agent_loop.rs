@@ -1,0 +1,2776 @@
+//! Agent loop: model → tools → next turn (design doc §5.3, Phase 1 simplified).
+//!
+//! Phase 1 executes tool calls serially and reports progress through an unbounded
+//! `tokio::sync::mpsc` event channel.
+//!
+//! Before every model request the loop runs the context pipeline (design doc §3.1):
+//! microcompact → autocompact → attachments; then it prepends the L2 user context
+//! (CLAUDE.md + current date) as a meta user message that is never stored in history.
+
+use crate::context::attachments::ContextView;
+use crate::context::compact::{AutoCompactOutcome, autocompact, microcompact};
+use crate::core::context::AgentContext;
+use crate::core::events::{AgentEvent, AssistantTurn, ToolUseInfo, TurnDone, UsageTotals};
+use crate::core::structured::{self, STRUCTURED_OUTPUT_TOOL_NAME};
+use crate::providers::LlmTurnRequest;
+use crate::tools::orchestrator::execute_tool_uses;
+use anthropic::types::messages::{
+    ContentBlock, Message, MessageParam, StopReason, ToolResultBlockParam, ToolUseBlock, Usage,
+};
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+pub use crate::core::structured::{MAX_END_TURN_REMINDERS, MAX_STRUCT_RETRIES, extract_json_candidate};
+
+/// Error message returned when a background agent is cancelled (`task_stop`).
+pub const CANCELLED_ERROR_MESSAGE: &str = "agent was cancelled";
+
+/// Error that ends an agent loop run. The same message is also sent as [`AgentEvent::Error`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentLoopError {
+    pub turn: u32,
+    pub message: String,
+}
+
+impl AgentLoopError {
+    pub fn new(turn: u32, message: impl Into<String>) -> Self {
+        Self { turn, message: message.into() }
+    }
+}
+
+impl fmt::Display for AgentLoopError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AgentLoopError {}
+
+/// Spawn the agent loop on the current Tokio runtime and return its event stream.
+///
+/// Errors are reported through [`AgentEvent::Error`] before the channel closes.
+pub fn spawn_agent_loop(mut ctx: AgentContext) -> mpsc::UnboundedReceiver<AgentEvent> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        // The error (if any) was already emitted as `AgentEvent::Error`.
+        let _ = run_agent_loop(&mut ctx, tx).await;
+    });
+    rx
+}
+
+/// Run the agent loop until the model finishes (`end_turn` / `stop_sequence`) or an error
+/// occurs. Every step is reported through `tx`; the returned value is the final summary.
+///
+/// Turn accounting: one loop iteration (one model request) is one turn. `max_turns` bounds
+/// the number of model requests per call.
+pub async fn run_agent_loop(
+    ctx: &mut AgentContext,
+    tx: mpsc::UnboundedSender<AgentEvent>,
+) -> Result<TurnDone, AgentLoopError> {
+    let mut totals = UsageTotals::default();
+    let mut turn: u32 = 0;
+    // Structured output run state: captured results are cleared at the start of every run,
+    // and retry counters are local to this run so they can never loop forever.
+    ctx.structured_output = None;
+    let mut invalid_attempts: u32 = 0;
+    let mut end_turn_reminders: u32 = 0;
+
+    loop {
+        // Cooperative cancellation (task_stop): checked at the start of every round.
+        if is_cancelled(ctx) {
+            return Err(cancel_agent_loop(turn, &tx));
+        }
+        if turn >= ctx.max_turns {
+            let message = format!(
+                "max_turns ({}) reached before the model finished the task",
+                ctx.max_turns
+            );
+            let _ = tx.send(AgentEvent::Error { turn, message: message.clone() });
+            return Err(AgentLoopError::new(turn, message));
+        }
+        turn += 1;
+
+        // SendMessage inbox: queued user messages are delivered at the start of the round.
+        // The main agent also emits an event for each drained message so the session event
+        // stream can mark queued user bubbles as delivered.
+        drain_inbox(ctx, &tx).await;
+
+        // `<task-notification>` messages from finished background tasks enter the main
+        // agent's history as user messages (subagents must not steal the parent's queue).
+        if ctx.agent_depth == 0 {
+            inject_task_notifications(ctx);
+        }
+
+        // Context pipeline for this request: microcompact → autocompact → attachments.
+        prepare_request_context(ctx, turn).await;
+
+        // Persist the main session (full overwrite of `<session_id>.jsonl` + cwd index)
+        // after the pipeline and inbox/notification injections changed the history.
+        persist_main_session(ctx);
+
+        // Recompute the tool list every turn: `tool_search` can activate deferred tools while
+        // the loop runs, and they must appear in the very next request (design doc §5.6).
+        let mut sdk_tools = ctx.tools.to_sdk_tools();
+        // Structured output: append the schema instructions to a per-request clone of the
+        // system prompt (leaving `ctx.system_prompt` untouched) and advertise the virtual
+        // `structured_output` tool. Neither touches normal runs when `output_schema` is None.
+        let schema_system_prompt = ctx.output_schema.as_ref().map(|schema| {
+            let mut sys = ctx.system_prompt.clone();
+            sys.push_dynamic(structured::system_prompt_section(schema));
+            sys
+        });
+        if let Some(schema) = ctx.output_schema.as_ref() {
+            sdk_tools.push(structured::structured_output_tool(schema));
+        }
+        let system_prompt = schema_system_prompt.as_ref().unwrap_or(&ctx.system_prompt);
+
+        // The user context meta message is prepended for the request only; it never enters
+        // `ctx.messages`.
+        let request_messages = ctx.request_messages();
+
+        // Stream text and thinking deltas to the event channel as they arrive.
+        let mut on_text = |delta: &str| {
+            let _ = tx.send(AgentEvent::TextDelta { turn, text: delta.to_string() });
+        };
+        let mut on_thinking = |delta: &str| {
+            let _ = tx.send(AgentEvent::ThinkingDelta { turn, text: delta.to_string() });
+        };
+        let mut on_retry = |notice: &crate::providers::LlmRetryNotice| {
+            let _ = tx.send(AgentEvent::LlmRetry {
+                attempt: notice.attempt,
+                max_attempts: notice.max_attempts,
+                delay_ms: notice.delay_ms,
+                reason: notice.reason.clone(),
+                model: notice.model.clone(),
+                phase: notice.phase.clone(),
+            });
+        };
+        let response = ctx
+            .llm
+            .stream_turn(
+                LlmTurnRequest {
+                    system: system_prompt,
+                    messages: &request_messages,
+                    tools: sdk_tools,
+                    reasoning_effort: ctx.reasoning_effort.as_deref(),
+                    on_retry: Some(&mut on_retry),
+                },
+                &mut on_text,
+                &mut on_thinking,
+            )
+            .await;
+
+        let response = match response {
+            Ok(response) => response,
+            Err(err) => {
+                let message = format!("LLM request failed on turn {turn}: {err}");
+                let _ = tx.send(AgentEvent::Error { turn, message: message.clone() });
+                return Err(AgentLoopError::new(turn, message));
+            }
+        };
+
+        let mut message: Message = response.message;
+        // The API rejects empty text blocks when a message is replayed in history.
+        message.content.retain(
+            |block| !matches!(block, ContentBlock::Text(text) if text.text.trim().is_empty()),
+        );
+
+        let stop_reason = response.stop_reason.or_else(|| message.stop_reason.clone());
+        let stop_label = stop_reason.as_ref().map(|r| r.as_str()).unwrap_or("none").to_string();
+        let turn_usage = usage_from_sdk(&message.usage);
+        totals.add(turn_usage);
+
+        // Remember the context size reported by the API (input + cache read + cache creation
+        // + output tokens) so the next iteration's autocompact check can use it.
+        let context_tokens = turn_usage.input_tokens
+            + turn_usage.cache_read_input_tokens
+            + turn_usage.cache_creation_input_tokens
+            + turn_usage.output_tokens;
+        if context_tokens > 0 {
+            ctx.last_context_tokens = Some(usize::try_from(context_tokens).unwrap_or(0));
+        }
+        tracing::debug!(
+            turn,
+            input_tokens = turn_usage.input_tokens,
+            output_tokens = turn_usage.output_tokens,
+            cache_read_input_tokens = turn_usage.cache_read_input_tokens,
+            cache_creation_input_tokens = turn_usage.cache_creation_input_tokens,
+            context_tokens,
+            "model turn usage"
+        );
+
+        let text = message.text();
+        // Concatenated thinking text of every thinking block in the message.
+        let mut thinking = String::new();
+        for block in &message.content {
+            if let ContentBlock::Thinking(block) = block {
+                thinking.push_str(&block.thinking);
+            }
+        }
+        let tool_uses: Vec<ToolUseBlock> = message.tool_uses().cloned().collect();
+        let tool_infos: Vec<ToolUseInfo> = tool_uses
+            .iter()
+            .map(|block| ToolUseInfo {
+                id: block.id.clone(),
+                name: block.name.clone(),
+                input: block.input.clone(),
+            })
+            .collect();
+
+        let _ = tx.send(AgentEvent::AssistantMessage(AssistantTurn {
+            turn,
+            stop_reason: stop_label.clone(),
+            text,
+            thinking,
+            tool_uses: tool_infos,
+            usage: turn_usage,
+        }));
+
+        // Cooperative cancellation (task_stop): checked right after the model responds,
+        // before any tool calls are executed or the reply is kept in history.
+        if is_cancelled(ctx) {
+            return Err(cancel_agent_loop(turn, &tx));
+        }
+
+        match stop_reason {
+            Some(StopReason::ToolUse) => {
+                if tool_uses.is_empty() {
+                    // Abnormal: stop_reason=tool_use without tool calls. Under structured
+                    // output, still try to capture JSON / send a bounded reminder rather
+                    // than exiting without a structured result.
+                    if ctx.output_schema.is_some() {
+                        let reply_text = message.text();
+                        ctx.messages.push(message.into());
+                        persist_main_session(ctx);
+                        if handle_structured_end_turn(ctx, turn, &reply_text, &mut end_turn_reminders) {
+                            continue;
+                        }
+                    }
+                    return finish(turn, &stop_label, totals, &tx);
+                }
+                // Keep the assistant message as-is in history (tool_use blocks preserved).
+                ctx.messages.push(message.into());
+
+                // Execute the tool calls through the unified pipeline (hooks, permissions,
+                // result budget) and the concurrency orchestrator. Events are emitted and
+                // results collected in the original `tool_use` order. The virtual
+                // `structured_output` tool is handled here (not registered in the tool
+                // registry) and spliced back in original `tool_use` order so every
+                // `tool_use` gets exactly one matching `tool_result`.
+                let env = ctx.execution_env();
+                let mut accepted_structured = false;
+                let results: Vec<ToolResultBlockParam> = if let Some(schema) = ctx
+                    .output_schema
+                    .as_ref()
+                    .filter(|_| tool_uses.iter().any(|b| b.name == STRUCTURED_OUTPUT_TOOL_NAME))
+                    .cloned()
+                {
+                    let other_uses: Vec<ToolUseBlock> = tool_uses
+                        .iter()
+                        .filter(|b| b.name != STRUCTURED_OUTPUT_TOOL_NAME)
+                        .cloned()
+                        .collect();
+                    let mut other_results: VecDeque<ToolResultBlockParam> =
+                        if other_uses.is_empty() {
+                            VecDeque::new()
+                        } else {
+                            execute_tool_uses(&other_uses, &ctx.tools, &env, turn, &tx)
+                                .await
+                                .into()
+                        };
+                    let mut results = Vec::with_capacity(tool_uses.len());
+                    for block in &tool_uses {
+                        if block.name != STRUCTURED_OUTPUT_TOOL_NAME {
+                            let result = other_results.pop_front().unwrap_or_else(|| {
+                                block.error_result("tool execution produced no result")
+                            });
+                            results.push(result);
+                            continue;
+                        }
+
+                        let _ = tx.send(AgentEvent::ToolUseStart {
+                            turn,
+                            id: block.id.clone(),
+                            name: block.name.clone(),
+                            input: block.input.clone(),
+                        });
+                        let (is_error, content, summary, result_block) =
+                            match structured::validate_value(&schema, &block.input) {
+                                Ok(()) => {
+                                    if ctx.structured_output.is_none() {
+                                        ctx.structured_output = Some(block.input.clone());
+                                    }
+                                    accepted_structured = true;
+                                    (
+                                        false,
+                                        "Structured output accepted.".to_string(),
+                                        "structured output accepted".to_string(),
+                                        block.result("Structured output accepted."),
+                                    )
+                                }
+                                Err(errors) => {
+                                    invalid_attempts += 1;
+                                    let content = format!(
+                                        "Schema validation failed:\n- {}",
+                                        errors.join("\n- ")
+                                    );
+                                    let result_block = block.error_result(content.clone());
+                                    (
+                                        true,
+                                        content,
+                                        "structured output schema validation failed".to_string(),
+                                        result_block,
+                                    )
+                                }
+                            };
+                        let _ = tx.send(AgentEvent::ToolResult {
+                            turn,
+                            id: block.id.clone(),
+                            name: block.name.clone(),
+                            summary,
+                            is_error,
+                            duration_ms: 0,
+                            content,
+                        });
+                        results.push(result_block);
+                    }
+                    results
+                } else {
+                    execute_tool_uses(&tool_uses, &ctx.tools, &env, turn, &tx).await
+                };
+
+                // Inline skills with `effort` frontmatter apply their reasoning effort to
+                // this context (persists on `ctx` until the next override).
+                apply_inline_skill_efforts(ctx, &tool_uses, &results);
+
+                ctx.messages.push(MessageParam::user(results));
+                persist_main_session(ctx);
+
+                if accepted_structured
+                    && let Some(value) = ctx.structured_output.as_ref()
+                {
+                    // The structured payload is already complete in the tool arguments:
+                    // append it as a final assistant JSON text message (keeping Anthropic's
+                    // assistant -> user(tool_result) -> assistant alternation valid and
+                    // ensuring CLI / Web / subagent "last assistant text" readers get clean
+                    // JSON) and finish without spending another model turn.
+                    let json_text = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
+                    ctx.messages.push(MessageParam::assistant(json_text.clone()));
+                    let _ = tx.send(AgentEvent::AssistantMessage(AssistantTurn {
+                        turn,
+                        stop_reason: "end_turn".to_string(),
+                        text: json_text,
+                        thinking: String::new(),
+                        tool_uses: Vec::new(),
+                        usage: UsageTotals::default(),
+                    }));
+                    persist_main_session(ctx);
+                    return finish(turn, "end_turn", totals, &tx);
+                }
+
+                if ctx.output_schema.is_some() && invalid_attempts >= MAX_STRUCT_RETRIES {
+                    tracing::warn!(
+                        turn,
+                        invalid_attempts,
+                        "structured output tool validation failed too many times; stopping"
+                    );
+                    return finish(turn, "end_turn", totals, &tx);
+                }
+            }
+            Some(StopReason::EndTurn) | Some(StopReason::StopSequence) => {
+                let reply_text = message.text();
+                ctx.messages.push(message.into());
+                persist_main_session(ctx);
+                // Background tasks: when `wait_background_on_end` is enabled, wait for active
+                // tasks to reach a terminal state before ending the turn (bounded by
+                // `async_task_wait_timeout_ms`), then inject the queued `<task-notification>`
+                // messages and continue so the model can report their results. Web sessions
+                // disable this flag: the session supervisor auto-continues when a task
+                // finishes instead of blocking the run. Only the main agent participates:
+                // subagents share the registry but must not wait on themselves or drain the
+                // parent's queue.
+                if ctx.agent_depth == 0
+                    && ctx.wait_background_on_end
+                    && (ctx.tasks.running_count() > 0 || ctx.tasks.has_pending_notifications())
+                {
+                    wait_for_background_tasks(ctx).await;
+                    if inject_task_notifications(ctx) > 0 {
+                        continue;
+                    }
+                }
+                if handle_structured_end_turn(ctx, turn, &reply_text, &mut end_turn_reminders) {
+                    continue;
+                }
+                return finish(turn, &stop_label, totals, &tx);
+            }
+            Some(StopReason::PauseTurn) => {
+                // Send the paused reply back as-is on the next request so the model continues.
+                ctx.messages.push(message.into());
+                persist_main_session(ctx);
+            }
+            Some(StopReason::MaxTokens) => {
+                // A cut-off reply can contain incomplete tool calls; never run them and do
+                // not keep the partial reply in history.
+                let message = format!(
+                    "model output was cut off: stop_reason=max_tokens on turn {turn} \
+                     (partial reply discarded). Raise OXSY_MAX_TOKENS or split the task."
+                );
+                let _ = tx.send(AgentEvent::Error { turn, message: message.clone() });
+                return Err(AgentLoopError::new(turn, message));
+            }
+            Some(StopReason::Refusal) => {
+                let detail = match &message.stop_details {
+                    Some(details) => format!(" ({details:?})"),
+                    None => String::new(),
+                };
+                let message = format!("model refused the request: stop_reason=refusal on turn {turn}{detail}");
+                let _ = tx.send(AgentEvent::Error { turn, message: message.clone() });
+                return Err(AgentLoopError::new(turn, message));
+            }
+            other => {
+                let label = other.as_ref().map(|r| r.as_str()).unwrap_or("none");
+                let message = format!("model stopped unexpectedly: stop_reason={label} on turn {turn}");
+                let _ = tx.send(AgentEvent::Error { turn, message: message.clone() });
+                return Err(AgentLoopError::new(turn, message));
+            }
+        }
+    }
+}
+
+/// Apply `effort` frontmatter of successfully invoked inline skills to `ctx.reasoning_effort`.
+/// Fork skills apply their effort inside their own child runtime instead.
+fn apply_inline_skill_efforts(
+    ctx: &mut AgentContext,
+    tool_uses: &[ToolUseBlock],
+    results: &[ToolResultBlockParam],
+) {
+    for (block, result) in tool_uses.iter().zip(results.iter()) {
+        if block.name != crate::prompts::TOOL_SKILL || result.is_error.unwrap_or(false) {
+            continue;
+        }
+        let Some(raw_name) = block.input.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let name = raw_name.trim().trim_start_matches('/').trim();
+        if name.is_empty() {
+            continue;
+        }
+        let effort = ctx
+            .skills
+            .get(name)
+            .filter(|skill| skill.context == crate::skills::definition::SkillContext::Inline)
+            .and_then(|skill| skill.effort.clone());
+        if let Some(raw_effort) = effort
+            && let Some(applied) = ctx.apply_skill_effort(Some(&raw_effort))
+        {
+            tracing::debug!(skill = %name, effort = %applied, "applied inline skill reasoning effort");
+        }
+    }
+}
+
+/// At `end_turn` with an unmet `output_schema`, try to capture JSON from the assistant text;
+/// otherwise push a reminder user message (when retry budget and `max_turns` allow).
+///
+/// Returns `true` when the loop should run another model turn; `false` when the loop may
+/// finish (either `ctx.structured_output` was just populated or budgets are exhausted).
+fn handle_structured_end_turn(
+    ctx: &mut AgentContext,
+    turn: u32,
+    reply_text: &str,
+    end_turn_reminders: &mut u32,
+) -> bool {
+    let Some(schema) = ctx.output_schema.as_ref() else { return false };
+    if ctx.structured_output.is_some() {
+        return false;
+    }
+    let mut errors = Vec::new();
+    if let Some(candidate) = structured::extract_json_candidate(reply_text) {
+        match structured::validate_value(schema, &candidate) {
+            Ok(()) => {
+                ctx.structured_output = Some(candidate);
+                return false;
+            }
+            Err(errs) => errors = errs,
+        }
+    }
+    if *end_turn_reminders >= MAX_END_TURN_REMINDERS || turn >= ctx.max_turns {
+        tracing::warn!(
+            turn,
+            reminders = *end_turn_reminders,
+            "structured output not produced at end_turn and reminder budget exhausted"
+        );
+        return false;
+    }
+    *end_turn_reminders += 1;
+    let reminder = structured::end_turn_reminder_message(&errors);
+    ctx.messages.push(MessageParam::user(reminder));
+    persist_main_session(ctx);
+    true
+}
+
+/// Persist the main agent's conversation after its history changed.
+///
+/// Only `agent_depth == 0` contexts write session files (subagents use their own transcript
+/// directory). Writes are full overwrites of `<session_dir>/<session_id>.jsonl`; the cwd ->
+/// session index is refreshed alongside. Every failure is logged and never interrupts the
+/// loop.
+fn persist_main_session(ctx: &AgentContext) {
+    if ctx.agent_depth != 0 || ctx.session_id.trim().is_empty() {
+        return;
+    }
+    if let Err(err) = crate::session::save_session(&ctx.session_dir, &ctx.session_id, &ctx.messages) {
+        tracing::warn!(
+            session_id = %ctx.session_id,
+            dir = %ctx.session_dir.display(),
+            %err,
+            "failed to persist session transcript"
+        );
+    }
+    if let Err(err) = crate::session::update_session_index(&ctx.session_dir, &ctx.cwd, &ctx.session_id) {
+        tracing::warn!(
+            session_id = %ctx.session_id,
+            dir = %ctx.session_dir.display(),
+            %err,
+            "failed to update session index"
+        );
+    }
+}
+
+/// Whether this agent has been asked to stop through its cooperative cancel flag.
+fn is_cancelled(ctx: &AgentContext) -> bool {
+    ctx.cancel_flag
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+/// Emit the cancellation error event and build the loop error returned by the caller.
+fn cancel_agent_loop(turn: u32, tx: &mpsc::UnboundedSender<AgentEvent>) -> AgentLoopError {
+    let message = CANCELLED_ERROR_MESSAGE.to_string();
+    let _ = tx.send(AgentEvent::Error { turn, message: message.clone() });
+    AgentLoopError::new(turn, message)
+}
+
+/// Drain queued `send_message` messages from the shared inbox into history as user messages.
+///
+/// For the main agent (`agent_depth == 0`) each drained message is also reported as
+/// [`AgentEvent::InboxMessage`] so the session event stream can emit `user_message` events.
+async fn drain_inbox(ctx: &mut AgentContext, tx: &mpsc::UnboundedSender<AgentEvent>) {
+    let Some(inbox) = ctx.inbox.clone() else { return };
+    let queued: Vec<String> = {
+        let mut guard = inbox.lock().await;
+        std::mem::take(&mut *guard)
+    };
+    if queued.is_empty() {
+        return;
+    }
+    for message in queued {
+        if ctx.agent_depth == 0 {
+            let _ = tx.send(AgentEvent::InboxMessage { text: message.clone() });
+        }
+        ctx.messages.push(MessageParam::user(message));
+    }
+    if let Some(task_id) = &ctx.task_id {
+        ctx.tasks.clear_pending_messages(task_id);
+    }
+}
+
+/// Drain queued `<task-notification>` strings into history as user messages. Returns how
+/// many messages were injected.
+fn inject_task_notifications(ctx: &mut AgentContext) -> usize {
+    let notifications = ctx.tasks.drain_notifications();
+    let count = notifications.len();
+    for notification in notifications {
+        tracing::debug!(chars = notification.len(), "injecting task notification");
+        ctx.messages.push(MessageParam::user(notification));
+    }
+    count
+}
+
+/// Wait until every active background task reaches a terminal state. The whole wait is
+/// bounded by `ctx.async_task_wait_timeout_ms`; on timeout the wait simply stops (the tasks
+/// keep running in the background).
+async fn wait_for_background_tasks(ctx: &AgentContext) {
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_millis(ctx.async_task_wait_timeout_ms);
+    loop {
+        let active = ctx.tasks.active_ids();
+        if active.is_empty() {
+            return;
+        }
+        for id in active {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                tracing::debug!("timed out waiting for background tasks");
+                return;
+            }
+            match ctx.tasks.wait_for_terminal(&id, remaining).await {
+                Some(state) if state.status.is_terminal() => {}
+                _ => {
+                    tracing::debug!(task_id = %id, "timed out waiting for background task");
+                    return;
+                }
+            }
+        }
+        // Re-check active ids in case new tasks were registered while waiting (still bounded
+        // by the same deadline).
+    }
+}
+
+/// Run the per-request context pipeline (design doc §3.1 step 3, simplified):
+///
+/// 1. **microcompact** — clear the content of old tool results (cheap, no API call);
+/// 2. **autocompact** — when the context approaches the threshold, summarize the
+///    conversation with the same provider (no tools) and replace the history with the
+///    summary; a failure is logged and never interrupts the main loop;
+/// 3. **attachments** — collect volatile context (e.g. a date rollover) and append each as
+///    a meta user message.
+async fn prepare_request_context(ctx: &mut AgentContext, turn: u32) {
+    if ctx.compact.microcompact {
+        let stats = microcompact(&mut ctx.messages, ctx.compact.microcompact_keep_tool_results);
+        if stats.cleared > 0 {
+            tracing::debug!(
+                turn,
+                cleared = stats.cleared,
+                kept = stats.kept,
+                chars_freed = stats.chars_freed,
+                "microcompact cleared old tool results"
+            );
+        }
+    }
+
+    if ctx.compact.auto_compact {
+        let outcome = autocompact(
+            &mut ctx.messages,
+            ctx.llm.as_ref(),
+            &ctx.compact,
+            ctx.last_context_tokens,
+        )
+        .await;
+        match outcome {
+            AutoCompactOutcome::Compacted { tokens_before, tokens_after, ref summary } => {
+                tracing::info!(turn, tokens_before, tokens_after, "autocompact replaced the conversation with a summary");
+                // The history was replaced; the next response will report the new size.
+                ctx.last_context_tokens = None;
+                // SessionMemory (simplified): keep every autocompact summary for the main
+                // session in `<session_id>.memory.md`. Failures only warn.
+                if ctx.agent_depth == 0 && !ctx.session_id.trim().is_empty() {
+                    if let Err(err) = crate::session::append_session_memory(
+                        &ctx.session_dir,
+                        &ctx.session_id,
+                        summary,
+                    ) {
+                        tracing::warn!(%err, "failed to append autocompact summary to session memory");
+                    }
+                }
+            }
+            AutoCompactOutcome::Failed { message } => {
+                tracing::warn!(turn, %message, "autocompact failed; continuing without compaction");
+            }
+            AutoCompactOutcome::Skipped { .. } => {}
+        }
+    }
+
+    let view = ContextView {
+        cwd: &ctx.cwd,
+        model: &ctx.model,
+        turn,
+        message_count: ctx.messages.len(),
+    };
+    let attachments = ctx.attachments.collect(&view);
+    for attachment in attachments {
+        tracing::debug!(turn, source = %attachment.source, "injecting attachment");
+        ctx.messages.push(MessageParam::user(attachment.content));
+    }
+}
+
+fn finish(
+    turn: u32,
+    stop_reason: &str,
+    usage: UsageTotals,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) -> Result<TurnDone, AgentLoopError> {
+    let done = TurnDone { turns: turn, stop_reason: stop_reason.to_string(), usage };
+    let _ = tx.send(AgentEvent::TurnDone(done.clone()));
+    Ok(done)
+}
+
+fn usage_from_sdk(usage: &Usage) -> UsageTotals {
+    UsageTotals {
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_read_input_tokens: usage.cache_read_input_tokens.unwrap_or(0),
+        cache_creation_input_tokens: usage.cache_creation_input_tokens.unwrap_or(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::attachments::{AttachmentCollector, DateChangeProvider};
+    use crate::context::user_context::UserContext;
+    use crate::core::context::AgentContext;
+    use crate::providers::{
+        LlmError, LlmProvider, LlmTurnRequest, LlmTurnResponse, TextCallback, ThinkingCallback,
+    };
+    use crate::tools::contract::ToolImage;
+    use crate::tools::{Tool, ToolContext, ToolError, ToolRegistry, ToolResult};
+    use anthropic::types::messages::{ContentBlockParam, MessageContentParam};
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    // ---------- fakes ----------
+
+    struct EchoTool;
+
+    #[async_trait]
+    impl Tool for EchoTool {
+        fn name(&self) -> &str {
+            "echo"
+        }
+        fn description(&self) -> &str {
+            "echo text"
+        }
+        fn input_schema(&self) -> Value {
+            json!({
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"]
+            })
+        }
+        async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+            let text = input["text"].as_str().unwrap_or("").to_string();
+            Ok(ToolResult::ok(format!("echo:{text}")).with_summary(format!("echo {text} → exit 0, 0.0s")))
+        }
+    }
+
+    #[derive(Clone)]
+    enum ScriptedReply {
+        Message { deltas: Vec<String>, message: Value },
+        MessageWithThinking { thinking: Vec<String>, deltas: Vec<String>, message: Value },
+        Fail(String),
+    }
+
+    #[derive(Debug, Clone)]
+    struct SeenRequest {
+        system: String,
+        messages: Value,
+        tool_count: usize,
+        tool_names: Vec<String>,
+        tools: Vec<Value>,
+        reasoning_effort: Option<String>,
+    }
+
+    #[derive(Clone)]
+    struct ScriptedProvider {
+        replies: Arc<Mutex<VecDeque<ScriptedReply>>>,
+        seen: Arc<Mutex<Vec<SeenRequest>>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(replies: Vec<ScriptedReply>) -> Self {
+            Self {
+                replies: Arc::new(Mutex::new(replies.into())),
+                seen: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+        fn seen(&self) -> Vec<SeenRequest> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for ScriptedProvider {
+        async fn stream_turn<'a>(
+            &'a self,
+            req: LlmTurnRequest<'a>,
+            on_text: crate::providers::TextCallback<'a>,
+            on_thinking: crate::providers::ThinkingCallback<'a>,
+        ) -> Result<LlmTurnResponse, LlmError> {
+            self.seen.lock().unwrap().push(SeenRequest {
+                system: req.system.to_string(),
+                messages: serde_json::to_value(req.messages).unwrap(),
+                tool_count: req.tools.len(),
+                tool_names: req
+                    .tools
+                    .iter()
+                    .filter_map(|tool| {
+                        serde_json::to_value(tool)
+                            .ok()
+                            .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
+                    })
+                    .collect(),
+                tools: req.tools.iter().filter_map(|t| serde_json::to_value(t).ok()).collect(),
+                reasoning_effort: req.reasoning_effort.map(str::to_string),
+            });
+            let reply = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| LlmError::new("scripted replies exhausted"))?;
+            match reply {
+                ScriptedReply::Fail(message) => Err(LlmError::new(message)),
+                ScriptedReply::Message { deltas, message } => {
+                    for delta in &deltas {
+                        on_text(delta);
+                    }
+                    let message: Message = serde_json::from_value(message)
+                        .map_err(|e| LlmError::new(format!("bad scripted message: {e}")))?;
+                    let stop_reason = message.stop_reason.clone();
+                    Ok(LlmTurnResponse { message, stop_reason })
+                }
+                ScriptedReply::MessageWithThinking { thinking, deltas, message } => {
+                    for delta in &thinking {
+                        on_thinking(delta);
+                    }
+                    for delta in &deltas {
+                        on_text(delta);
+                    }
+                    let message: Message = serde_json::from_value(message)
+                        .map_err(|e| LlmError::new(format!("bad scripted message: {e}")))?;
+                    let stop_reason = message.stop_reason.clone();
+                    Ok(LlmTurnResponse { message, stop_reason })
+                }
+            }
+        }
+    }
+
+    fn message_json(content: Value, stop_reason: &str) -> Value {
+        json!({
+            "id": "msg_test",
+            "type": "message",
+            "role": "assistant",
+            "model": "test-model",
+            "content": content,
+            "stop_reason": stop_reason,
+            "stop_sequence": null,
+            "usage": {
+                "input_tokens": 12,
+                "output_tokens": 7,
+                "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0
+            }
+        })
+    }
+
+    fn text_block(text: &str) -> Value {
+        json!({"type": "text", "text": text})
+    }
+
+    fn tool_use_block(id: &str, name: &str, input: Value) -> Value {
+        json!({"type": "tool_use", "id": id, "name": name, "input": input})
+    }
+
+    /// Point session persistence at a unique temp directory so tests never touch
+    /// `~/.0xsy/sessions` and never race on `index.json`.
+    fn isolate_session(ctx: &mut AgentContext) {
+        let dir = std::env::temp_dir()
+            .join("oxsy-agent-loop-test-sessions")
+            .join(format!("{}-{}", std::process::id(), ctx.session_id));
+        ctx.session_dir = dir;
+    }
+
+    fn test_ctx(provider: ScriptedProvider, max_turns: u32) -> AgentContext {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(EchoTool));
+        let cfg = crate::config::Config {
+            model: "test-model".into(),
+            max_turns,
+            cwd: PathBuf::from("."),
+            ..crate::config::Config::default()
+        };
+        let mut ctx = AgentContext::from_config(&cfg, Arc::new(provider), Arc::new(registry));
+        ctx.system_prompt = "test system prompt".into();
+        // Deterministic user context: every request gets a fixed meta message 0.
+        ctx.user_context = UserContext::date_only("2026-01-01");
+        ctx.tool_ctx.tool_output_dir = std::env::temp_dir().join("oxsy-agent-loop-tests");
+        isolate_session(&mut ctx);
+        ctx.push_user_message("hello");
+        ctx
+    }
+
+    /// `request_messages()` prepends the user-context meta message, so history entry `i`
+    /// appears at request index `i + META_OFFSET`.
+    const META_OFFSET: usize = 1;
+
+    /// Concatenated text of a message (plain string or text blocks).
+    fn message_text(message: &MessageParam) -> String {
+        match message.content().as_deref() {
+            Some(MessageContentParam::Text(text)) => text.clone(),
+            Some(MessageContentParam::Blocks(blocks)) => blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlockParam::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(""),
+            _ => String::new(),
+        }
+    }
+
+    fn drain(rx: &mut mpsc::UnboundedReceiver<AgentEvent>) -> Vec<AgentEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    // ---------- tests ----------
+
+    #[tokio::test]
+    async fn llm_retry_notices_become_agent_events() {
+        struct RetryingProvider;
+        #[async_trait]
+        impl LlmProvider for RetryingProvider {
+            async fn stream_turn<'a>(
+                &'a self,
+                mut req: LlmTurnRequest<'a>,
+                _on_text: TextCallback<'a>,
+                _on_thinking: ThinkingCallback<'a>,
+            ) -> Result<LlmTurnResponse, LlmError> {
+                if let Some(callback) = req.on_retry.as_deref_mut() {
+                    callback(&crate::providers::LlmRetryNotice {
+                        attempt: 1,
+                        max_attempts: 4,
+                        delay_ms: 500,
+                        reason: "HTTP 429 overloaded".into(),
+                        model: "retry-model".into(),
+                        phase: "retry".into(),
+                    });
+                }
+                let message: Message = serde_json::from_value(message_json(
+                    json!([text_block("ok")]),
+                    "end_turn",
+                ))
+                .unwrap();
+                let stop_reason = message.stop_reason.clone();
+                Ok(LlmTurnResponse { message, stop_reason })
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(EchoTool));
+        let cfg = crate::config::Config {
+            model: "test-model".into(),
+            max_turns: 10,
+            cwd: PathBuf::from("."),
+            ..crate::config::Config::default()
+        };
+        let mut ctx =
+            AgentContext::from_config(&cfg, Arc::new(RetryingProvider), Arc::new(registry));
+        ctx.system_prompt = "test system prompt".into();
+        ctx.user_context = UserContext::date_only("2026-01-01");
+        ctx.tool_ctx.tool_output_dir = std::env::temp_dir().join("oxsy-agent-loop-tests");
+        isolate_session(&mut ctx);
+        ctx.push_user_message("hello");
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run_agent_loop(&mut ctx, tx).await.unwrap();
+        let events = drain(&mut rx);
+        let retry = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::LlmRetry {
+                    attempt,
+                    max_attempts,
+                    delay_ms,
+                    reason,
+                    model,
+                    phase,
+                } => Some((*attempt, *max_attempts, *delay_ms, reason.clone(), model.clone(), phase.clone())),
+                _ => None,
+            })
+            .expect("LlmRetry event");
+        assert_eq!(
+            retry,
+            (1, 4, 500, "HTTP 429 overloaded".to_string(), "retry-model".to_string(), "retry".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_result_with_images_becomes_text_and_image_blocks() {
+        struct ImageTool;
+        #[async_trait]
+        impl Tool for ImageTool {
+            fn name(&self) -> &str {
+                "screenshot"
+            }
+            fn description(&self) -> &str {
+                "take a screenshot"
+            }
+            fn input_schema(&self) -> Value {
+                json!({"type": "object", "properties": {}})
+            }
+            async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+                Ok(ToolResult::text_and_images(
+                    "captured",
+                    vec![ToolImage::new("image/png", "QUJD")],
+                )
+                .with_summary("screenshot"))
+            }
+        }
+
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: vec![],
+                message: message_json(
+                    json!([tool_use_block("toolu_img", "screenshot", json!({}))]),
+                    "tool_use",
+                ),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["seen".into()],
+                message: message_json(json!([text_block("seen")]), "end_turn"),
+            },
+        ]);
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ImageTool));
+        let cfg = crate::config::Config {
+            model: "test-model".into(),
+            max_turns: 10,
+            cwd: PathBuf::from("."),
+            ..crate::config::Config::default()
+        };
+        let mut ctx = AgentContext::from_config(&cfg, Arc::new(provider.clone()), Arc::new(registry));
+        ctx.system_prompt = "test system prompt".into();
+        ctx.user_context = UserContext::date_only("2026-01-01");
+        ctx.tool_ctx.tool_output_dir = std::env::temp_dir().join("oxsy-agent-loop-tests");
+        isolate_session(&mut ctx);
+        ctx.push_user_message("take a screenshot");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        run_agent_loop(&mut ctx, tx).await.unwrap();
+
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 2);
+        let request = seen[1].messages.as_array().unwrap();
+        let last = request.last().unwrap();
+        assert_eq!(last["role"], "user");
+        let blocks = last["content"].as_array().unwrap();
+        let tool_result = blocks
+            .iter()
+            .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == "toolu_img")
+            .expect("tool_result block in second request");
+        let content = tool_result["content"]
+            .as_array()
+            .expect("image tool_result content must be an array");
+        assert_eq!(content.len(), 2, "{content:?}");
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], "captured");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["type"], "base64");
+        assert_eq!(content[1]["source"]["media_type"], "image/png");
+        assert_eq!(content[1]["source"]["data"], "QUJD");
+
+        // History keeps the image blocks (persisted transcript format unchanged).
+        let history = serde_json::to_value(&ctx.messages).unwrap();
+        assert!(
+            history.to_string().contains("\"type\":\"image\""),
+            "history must keep the image block: {history}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_result_without_images_keeps_plain_string_content() {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: vec![],
+                message: message_json(
+                    json!([tool_use_block("toolu_1", "echo", json!({"text": "hi"}))]),
+                    "tool_use",
+                ),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["done".into()],
+                message: message_json(json!([text_block("done")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        run_agent_loop(&mut ctx, tx).await.unwrap();
+        let seen = provider.seen();
+        let request = seen[1].messages.as_array().unwrap();
+        let last = request.last().unwrap();
+        let blocks = last["content"].as_array().unwrap();
+        let tool_result = blocks
+            .iter()
+            .find(|block| block["type"] == "tool_result")
+            .unwrap();
+        assert_eq!(
+            tool_result["content"], "echo:hi",
+            "text-only tool results keep the string content shape"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_use_then_end_turn_executes_tool_and_keeps_history() {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: vec!["Let me ".into(), "check.".into()],
+                message: message_json(
+                    json!([
+                        text_block("Let me check."),
+                        text_block(""), // empty text block must be dropped before replay
+                        tool_use_block("toolu_1", "echo", json!({"text": "hi"}))
+                    ]),
+                    "tool_use",
+                ),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["Done: hi".into()],
+                message: message_json(json!([text_block("Done: hi")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let done = run_agent_loop(&mut ctx, tx).await.expect("loop should finish");
+        let events = drain(&mut rx);
+
+        assert_eq!(done.turns, 2);
+        assert_eq!(done.stop_reason, "end_turn");
+        assert_eq!(done.usage.input_tokens, 24);
+        assert_eq!(done.usage.output_tokens, 14);
+
+        // Event sequence: deltas, assistant(tool_use), tool start, tool result, deltas,
+        // assistant(end_turn), done.
+        let deltas: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TextDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, vec!["Let me ", "check.", "Done: hi"]);
+
+        let assistants: Vec<&AssistantTurn> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::AssistantMessage(turn) => Some(turn),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistants.len(), 2);
+        assert_eq!(assistants[0].stop_reason, "tool_use");
+        assert_eq!(assistants[0].text, "Let me check.");
+        assert_eq!(assistants[0].tool_uses.len(), 1);
+        assert_eq!(assistants[0].tool_uses[0].id, "toolu_1");
+        assert_eq!(assistants[1].stop_reason, "end_turn");
+        assert_eq!(assistants[1].text, "Done: hi");
+
+        let tool_results: Vec<(&str, bool, &str)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolResult { name, is_error, content, .. } => {
+                    Some((name.as_str(), *is_error, content.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_results, vec![("echo", false, "echo:hi")]);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolUseStart { name, .. } if name == "echo")));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnDone(_))));
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })));
+
+        // History: user, assistant(tool_use), user(tool_result), assistant(end_turn).
+        assert_eq!(ctx.messages.len(), 4);
+        let roles: Vec<&str> = ctx.messages.iter().map(|m| m.kind()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "user", "assistant"]);
+
+        // Second request carried the assistant tool_use message (with the empty text block
+        // removed) and the tool_result user message, after the user-context meta message.
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].system, "test system prompt");
+        assert_eq!(seen[0].tool_count, 1);
+        let first = seen[0].messages.as_array().unwrap();
+        assert_eq!(first.len(), 1 + META_OFFSET, "meta message + user prompt");
+        assert_eq!(first[0]["role"], "user");
+        assert!(first[0]["content"].as_str().unwrap().contains("# currentDate"));
+        assert_eq!(first[META_OFFSET]["content"], "hello");
+        let second = seen[1].messages.as_array().unwrap();
+        assert_eq!(second.len(), 3 + META_OFFSET);
+        let assistant_content = second[1 + META_OFFSET]["content"].as_array().unwrap();
+        assert_eq!(assistant_content.len(), 2, "empty text block should be filtered: {second:?}");
+        assert_eq!(assistant_content[1]["type"], "tool_use");
+        assert_eq!(assistant_content[1]["id"], "toolu_1");
+        let tool_result = &second[2 + META_OFFSET]["content"][0];
+        assert_eq!(tool_result["type"], "tool_result");
+        assert_eq!(tool_result["tool_use_id"], "toolu_1");
+        assert_eq!(tool_result["content"], "echo:hi");
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_becomes_error_tool_result() {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: vec![],
+                message: message_json(
+                    json!([tool_use_block("toolu_x", "missing_tool", json!({}))]),
+                    "tool_use",
+                ),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["sorry".into()],
+                message: message_json(json!([text_block("sorry")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+        let events = drain(&mut rx);
+        let result = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::ToolResult { is_error, content, summary, .. } => {
+                    Some((*is_error, content.clone(), summary.clone()))
+                }
+                _ => None,
+            })
+            .expect("tool result event");
+        assert!(result.0);
+        assert!(result.1.contains("<tool_use_error>Unknown tool: missing_tool</tool_use_error>"), "{}", result.1);
+
+        let seen = provider.seen();
+        let tool_result = &seen[1].messages.as_array().unwrap()[2 + META_OFFSET]["content"][0];
+        assert_eq!(tool_result["is_error"], true);
+        assert!(tool_result["content"].as_str().unwrap().contains("Unknown tool: missing_tool"));
+    }
+
+    #[tokio::test]
+    async fn max_turns_stops_the_loop_with_error_event() {
+        let tool_use_reply = || ScriptedReply::Message {
+            deltas: vec![],
+            message: message_json(
+                json!([tool_use_block("toolu_1", "echo", json!({"text": "again"}))]),
+                "tool_use",
+            ),
+        };
+        let provider = ScriptedProvider::new(vec![tool_use_reply(), tool_use_reply()]);
+        let mut ctx = test_ctx(provider, 2);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let err = run_agent_loop(&mut ctx, tx).await.unwrap_err();
+        assert!(err.message.contains("max_turns (2)"), "{}", err.message);
+        let events = drain(&mut rx);
+        assert_eq!(
+            events.iter().filter(|e| matches!(e, AgentEvent::ToolResult { .. })).count(),
+            2
+        );
+        assert!(matches!(events.last(), Some(AgentEvent::Error { message, .. }) if message.contains("max_turns (2)")));
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::TurnDone(_))));
+    }
+
+    #[tokio::test]
+    async fn max_tokens_stops_without_running_tools_or_keeping_reply() {
+        let provider = ScriptedProvider::new(vec![ScriptedReply::Message {
+            deltas: vec!["partial".into()],
+            message: message_json(
+                json!([text_block("partial"), tool_use_block("toolu_1", "echo", json!({"text": "x"}))]),
+                "max_tokens",
+            ),
+        }]);
+        let mut ctx = test_ctx(provider, 10);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let err = run_agent_loop(&mut ctx, tx).await.unwrap_err();
+        assert!(err.message.contains("max_tokens"), "{}", err.message);
+        let events = drain(&mut rx);
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::ToolUseStart { .. })));
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::ToolResult { .. })));
+        assert!(matches!(events.last(), Some(AgentEvent::Error { .. })));
+        // Only the original user prompt remains in history.
+        assert_eq!(ctx.messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn refusal_is_reported_as_error() {
+        let provider = ScriptedProvider::new(vec![ScriptedReply::Message {
+            deltas: vec![],
+            message: message_json(json!([]), "refusal"),
+        }]);
+        let mut ctx = test_ctx(provider, 10);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let err = run_agent_loop(&mut ctx, tx).await.unwrap_err();
+        assert!(err.message.contains("refusal"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn llm_error_is_emitted_and_returned() {
+        let provider = ScriptedProvider::new(vec![ScriptedReply::Fail("boom from gateway".into())]);
+        let mut ctx = test_ctx(provider, 10);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let err = run_agent_loop(&mut ctx, tx).await.unwrap_err();
+        assert!(err.message.contains("boom from gateway"), "{}", err.message);
+        assert!(err.message.contains("turn 1"), "{}", err.message);
+        let events = drain(&mut rx);
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Error { turn: 1, message }) if message.contains("boom from gateway")
+        ));
+    }
+
+    #[tokio::test]
+    async fn pause_turn_continues_without_tool_results() {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: vec!["part 1 ".into()],
+                message: message_json(json!([text_block("part 1 ")]), "pause_turn"),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["part 2".into()],
+                message: message_json(json!([text_block("part 2")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+        assert_eq!(done.stop_reason, "end_turn");
+        let events = drain(&mut rx);
+        let deltas: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TextDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, vec!["part 1 ", "part 2"]);
+        let seen = provider.seen();
+        assert_eq!(seen[1].messages.as_array().unwrap().len(), 2 + META_OFFSET);
+        assert_eq!(seen[1].messages[META_OFFSET + 1]["role"], "assistant");
+    }
+
+    #[tokio::test]
+    async fn tool_panic_free_error_returns_error_result() {
+        struct FailingTool;
+
+        #[async_trait]
+        impl Tool for FailingTool {
+            fn name(&self) -> &str {
+                "fail"
+            }
+            fn description(&self) -> &str {
+                "always fails"
+            }
+            fn input_schema(&self) -> Value {
+                json!({"type": "object", "properties": {}})
+            }
+            async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+                Err(ToolError::new("tool exploded\nsecond line"))
+            }
+        }
+
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: vec![],
+                message: message_json(json!([tool_use_block("toolu_f", "fail", json!({}))]), "tool_use"),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["recovered".into()],
+                message: message_json(json!([text_block("recovered")]), "end_turn"),
+            },
+        ]);
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(FailingTool));
+        let cfg = crate::config::Config { max_turns: 10, ..crate::config::Config::default() };
+        let mut ctx = AgentContext::from_config(&cfg, Arc::new(provider), Arc::new(registry));
+        isolate_session(&mut ctx);
+        ctx.push_user_message("go");
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+        let events = drain(&mut rx);
+        let (is_error, content, summary) = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::ToolResult { is_error, content, summary, .. } => {
+                    Some((*is_error, content.clone(), summary.clone()))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(is_error);
+        assert!(content.contains("<tool_use_error>tool exploded second line</tool_use_error>"), "{content}");
+        assert_eq!(summary, "error: tool exploded second line");
+    }
+
+    // ---------- thinking / reasoning streaming ----------
+
+    #[tokio::test]
+    async fn thinking_deltas_are_streamed_thinking_is_summarized_and_reasoning_effort_is_forwarded() {
+        let provider = ScriptedProvider::new(vec![ScriptedReply::MessageWithThinking {
+            thinking: vec!["Step 1. ".into(), "Step 2.".into()],
+            deltas: vec!["42".into()],
+            message: message_json(
+                json!([
+                    {"type": "thinking", "thinking": "Step 1. Step 2.", "signature": "sig-1"},
+                    text_block("42")
+                ]),
+                "end_turn",
+            ),
+        }]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        ctx.reasoning_effort = Some("high".into());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 1);
+        let events = drain(&mut rx);
+
+        let thinking_deltas: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ThinkingDelta { turn, text } if *turn == 1 => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking_deltas, vec!["Step 1. ", "Step 2."]);
+        let thinking_pos = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::ThinkingDelta { .. }))
+            .unwrap();
+        let text_pos = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::TextDelta { .. }))
+            .unwrap();
+        assert!(thinking_pos < text_pos, "thinking deltas must precede text deltas");
+
+        // AssistantTurn carries the concatenated thinking and the non-thinking text.
+        let assistant = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::AssistantMessage(turn) => Some(turn),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(assistant.text, "42");
+        assert_eq!(assistant.thinking, "Step 1. Step 2.");
+
+        // The configured reasoning effort reached the provider.
+        assert_eq!(provider.seen()[0].reasoning_effort.as_deref(), Some("high"));
+
+        // History keeps the assembled assistant message including its thinking block.
+        let last = serde_json::to_value(ctx.messages.last().unwrap()).unwrap();
+        assert_eq!(last["content"][0]["type"], "thinking", "{last}");
+        assert_eq!(last["content"][0]["thinking"], "Step 1. Step 2.");
+        assert_eq!(last["content"][0]["signature"], "sig-1");
+        assert_eq!(last["content"][1]["type"], "text");
+        assert_eq!(last["content"][1]["text"], "42");
+    }
+
+    #[tokio::test]
+    async fn default_reasoning_effort_is_none_and_thinking_is_empty_without_blocks() {
+        let provider = ScriptedProvider::new(vec![ScriptedReply::Message {
+            deltas: vec!["plain".into()],
+            message: message_json(json!([text_block("plain")]), "end_turn"),
+        }]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run_agent_loop(&mut ctx, tx).await.unwrap();
+        let events = drain(&mut rx);
+        let assistant = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::AssistantMessage(turn) => Some(turn),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(assistant.thinking, "");
+        assert!(!events.iter().any(|event| matches!(event, AgentEvent::ThinkingDelta { .. })));
+        assert_eq!(provider.seen()[0].reasoning_effort.as_deref(), Some("none"));
+    }
+
+    // ---------- context engineering in the loop ----------
+
+    #[tokio::test]
+    async fn claude_md_is_prepended_as_meta_message_and_not_stored_in_history() {
+        let dir = std::env::temp_dir().join(format!("oxsy-loop-claude-md-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = "Always end your final reply with the word PINEAPPLE.";
+        std::fs::write(dir.join("CLAUDE.md"), marker).unwrap();
+
+        let provider = ScriptedProvider::new(vec![ScriptedReply::Message {
+            deltas: vec!["hi".into()],
+            message: message_json(json!([text_block("hi")]), "end_turn"),
+        }]);
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(EchoTool));
+        let cfg = crate::config::Config {
+            model: "test-model".into(),
+            max_turns: 10,
+            cwd: dir.clone(),
+            ..crate::config::Config::default()
+        };
+        let mut ctx = AgentContext::from_config(&cfg, Arc::new(provider.clone()), Arc::new(registry));
+        ctx.tool_ctx.tool_output_dir = std::env::temp_dir().join("oxsy-agent-loop-tests");
+        isolate_session(&mut ctx);
+        ctx.push_user_message("hello");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 1);
+
+        // Request message 0 is the user-context meta message carrying CLAUDE.md.
+        let seen = provider.seen();
+        let messages = seen[0].messages.as_array().unwrap();
+        assert_eq!(messages.len(), 2, "meta message + user prompt");
+        assert_eq!(messages[0]["role"], "user");
+        let meta = messages[0]["content"].as_str().expect("meta message is plain text");
+        assert!(meta.contains("<system-reminder>"), "{meta}");
+        assert!(meta.contains("# claudeMd"), "{meta}");
+        assert!(meta.contains(marker), "{meta}");
+        assert!(meta.contains("# currentDate"), "{meta}");
+        assert!(meta.contains("Today's date is 20"), "{meta}");
+        assert_eq!(messages[1]["content"], "hello");
+
+        // The meta message is NOT in ctx.messages: history is [hello, assistant].
+        assert_eq!(ctx.messages.len(), 2);
+        assert_eq!(ctx.messages[0].content().as_deref(), Some(&MessageContentParam::Text("hello".into())));
+        for message in &ctx.messages {
+            if let Some(MessageContentParam::Text(text)) = message.content().as_deref() {
+                assert!(!text.contains("PINEAPPLE"), "CLAUDE.md must not be stored in history: {text}");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn date_change_attachment_is_injected_before_the_next_request() {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let clock_ticks = Arc::clone(&ticks);
+        let dates = ["2026-12-21", "2026-12-22", "2026-12-22"];
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: vec![],
+                message: message_json(
+                    json!([tool_use_block("toolu_1", "echo", json!({"text": "hi"}))]),
+                    "tool_use",
+                ),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["done".into()],
+                message: message_json(json!([text_block("done")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        let mut collector = AttachmentCollector::new();
+        collector.register(Box::new(DateChangeProvider::with_clock(move || {
+            dates[clock_ticks.fetch_add(1, Ordering::SeqCst).min(dates.len() - 1)].to_string()
+        })));
+        ctx.attachments = collector;
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+
+        let seen = provider.seen();
+        // Turn 1: the first collect only records the date, so no attachment is sent.
+        let first = seen[0].messages.as_array().unwrap();
+        assert_eq!(first.len(), 2, "meta message + hello");
+        assert!(!first.iter().any(|m| m["content"].as_str().is_some_and(|c| c.contains("date has changed"))));
+
+        // Turn 2: the date rolled over, so the reminder is appended as a user message.
+        let second = seen[1].messages.as_array().unwrap();
+        let last = second.last().unwrap();
+        assert_eq!(last["role"], "user");
+        let text = last["content"].as_str().expect("attachment is a text user message");
+        assert!(text.contains("<system-reminder>"), "{text}");
+        assert!(text.contains("The date has changed. Today's date is now 2026-12-22."), "{text}");
+
+        // Attachments are persisted as meta user messages in history.
+        assert!(ctx.messages.iter().any(|message| {
+            matches!(message.content().as_deref(), Some(MessageContentParam::Text(t)) if t.contains("2026-12-22"))
+        }));
+    }
+
+    #[tokio::test]
+    async fn autocompact_replaces_history_when_over_threshold() {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: vec![],
+                message: message_json(json!([text_block("SUMMARY TEXT")]), "end_turn"),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["continued".into()],
+                message: message_json(json!([text_block("continued")]), "end_turn"),
+            },
+        ]);
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(EchoTool));
+        let cfg = crate::config::Config {
+            model: "test-model".into(),
+            max_turns: 10,
+            cwd: PathBuf::from("."),
+            auto_compact_threshold_tokens: 0, // always over threshold
+            ..crate::config::Config::default()
+        };
+        let mut ctx = AgentContext::from_config(&cfg, Arc::new(provider.clone()), Arc::new(registry));
+        ctx.tool_ctx.tool_output_dir = std::env::temp_dir().join("oxsy-agent-loop-tests");
+        isolate_session(&mut ctx);
+        ctx.push_user_message("hello");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 1, "summarization does not consume an agent turn");
+
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 2, "one summarizer call + one main request");
+
+        // Request 1: the summarizer — dedicated system prompt, no tools, a single user message.
+        assert_eq!(seen[0].tool_count, 0, "summarizer must not receive tools");
+        assert!(seen[0].system.contains("conversation summarizer"), "{}", seen[0].system);
+        let summary_request = seen[0].messages.as_array().unwrap();
+        assert_eq!(summary_request.len(), 1);
+        assert!(summary_request[0]["content"].as_str().unwrap().contains("<conversation>"));
+
+        // Request 2: the main request — user context meta + the summary user message.
+        assert_eq!(seen[1].tool_count, 1);
+        assert!(seen[1].system.contains("0xSY-Agent"), "main request still uses the real system prompt");
+        let main_messages = seen[1].messages.as_array().unwrap();
+        assert_eq!(main_messages.len(), 2);
+        let summary_message = main_messages[1]["content"].as_str().unwrap();
+        assert!(summary_message.contains("<summary>\nSUMMARY TEXT\n</summary>"), "{summary_message}");
+        assert!(summary_message.contains("This session is being continued from a previous conversation"), "{summary_message}");
+
+        // History: old "hello" replaced by the summary user message, followed by the reply.
+        assert_eq!(ctx.messages.len(), 2);
+        assert_eq!(ctx.messages[0].kind(), "user");
+        assert!(
+            matches!(ctx.messages[0].content().as_deref(), Some(MessageContentParam::Text(t)) if t.contains("SUMMARY TEXT"))
+        );
+        assert_eq!(message_text(&ctx.messages[1]), "continued");
+    }
+
+    #[tokio::test]
+    async fn autocompact_failure_does_not_interrupt_the_loop() {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Fail("summarizer unavailable".into()),
+            ScriptedReply::Message {
+                deltas: vec!["still here".into()],
+                message: message_json(json!([text_block("still here")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        ctx.compact.auto_compact_threshold_tokens = 0;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 1);
+        assert_eq!(done.stop_reason, "end_turn");
+
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 2, "failed summarizer call + the normal request");
+        // The failed summarization left history untouched: the original prompt reached the model.
+        let main_messages = seen[1].messages.as_array().unwrap();
+        assert_eq!(main_messages[1], json!({"role": "user", "content": "hello"}));
+        assert_eq!(ctx.messages.len(), 2);
+        assert_eq!(message_text(&ctx.messages[1]), "still here");
+        let events = drain(&mut rx);
+        assert!(matches!(events.last(), Some(AgentEvent::TurnDone(_))));
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })));
+    }
+
+    #[tokio::test]
+    async fn no_autocompact_below_threshold() {
+        let provider = ScriptedProvider::new(vec![ScriptedReply::Message {
+            deltas: vec!["plain reply".into()],
+            message: message_json(json!([text_block("plain reply")]), "end_turn"),
+        }]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 1);
+
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 1, "no summarizer call below the threshold");
+        assert_eq!(seen[0].tool_count, 1, "the only request was the main one");
+        let messages = seen[0].messages.as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1]["content"], "hello");
+        // No summary in history: [hello, reply].
+        assert_eq!(ctx.messages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn microcompact_runs_before_each_request_in_the_loop() {
+        // Four tool-result turns with keep=2: by the last request the first two old
+        // tool_result contents must have been cleared, while the latest two are intact.
+        let tool_turn = |id: &str| ScriptedReply::Message {
+            deltas: vec![],
+            message: message_json(
+                json!([tool_use_block(id, "echo", json!({"text": id}))]),
+                "tool_use",
+            ),
+        };
+        let provider = ScriptedProvider::new(vec![
+            tool_turn("toolu_a"),
+            tool_turn("toolu_b"),
+            tool_turn("toolu_c"),
+            tool_turn("toolu_d"),
+            ScriptedReply::Message {
+                deltas: vec!["final".into()],
+                message: message_json(json!([text_block("final")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 20);
+        ctx.compact.microcompact_keep_tool_results = 2;
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 5);
+
+        let seen = provider.seen();
+        let last_request = seen.last().unwrap().messages.as_array().unwrap();
+        let results: Vec<&str> = last_request
+            .iter()
+            .filter_map(|m| m["content"].as_array())
+            .flatten()
+            .filter(|block| block["type"] == "tool_result")
+            .filter_map(|block| block["content"].as_str())
+            .collect();
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0], crate::context::CLEARED_TOOL_RESULT_PLACEHOLDER);
+        assert_eq!(results[1], crate::context::CLEARED_TOOL_RESULT_PLACEHOLDER);
+        assert_eq!(results[2], "echo:toolu_c");
+        assert_eq!(results[3], "echo:toolu_d");
+        // tool_use_id survives clearing.
+        let cleared = last_request
+            .iter()
+            .filter_map(|m| m["content"].as_array())
+            .flatten()
+            .find(|block| block["type"] == "tool_result" && block["content"] == crate::context::CLEARED_TOOL_RESULT_PLACEHOLDER)
+            .unwrap();
+        assert_eq!(cleared["tool_use_id"], "toolu_a");
+        assert_ne!(cleared["is_error"], true, "a non-error result stays non-error");
+    }
+
+    // ---------- unified execution pipeline in the loop (hooks / permissions) ----------
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_tool_use_hook_blocking_reaches_the_model_as_error_tool_result() {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: vec![],
+                message: message_json(
+                    json!([tool_use_block("toolu_h", "echo", json!({"text": "hi"}))]),
+                    "tool_use",
+                ),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["understood".into()],
+                message: message_json(json!([text_block("understood")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        let hooks = crate::hooks::HookSettings {
+            pre_tool_use: vec![crate::hooks::HookMatcherConfig {
+                matcher: "echo".into(),
+                command: "echo blocked by hook >&2; exit 2".into(),
+                timeout_s: None,
+            }],
+            ..crate::hooks::HookSettings::default()
+        };
+        ctx.hooks = Arc::new(crate::hooks::HookRunner::new(&hooks));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2, "the model continues after seeing the blocked result");
+        assert_eq!(done.stop_reason, "end_turn");
+
+        let events = drain(&mut rx);
+        let (is_error, content, summary) = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::ToolResult { is_error, content, summary, .. } => {
+                    Some((*is_error, content.clone(), summary.clone()))
+                }
+                _ => None,
+            })
+            .expect("tool result event");
+        assert!(is_error);
+        assert_eq!(content, "Execution stopped by PreToolUse hook: blocked by hook");
+        assert!(!content.contains("echo:hi"), "the blocked tool must not have run");
+        assert!(summary.starts_with("blocked by PreToolUse hook:"), "{summary}");
+
+        // The model's next request carried the blocking message as an error tool_result.
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 2);
+        let tool_result = &seen[1].messages.as_array().unwrap()[2 + META_OFFSET]["content"][0];
+        assert_eq!(tool_result["type"], "tool_result");
+        assert_eq!(tool_result["tool_use_id"], "toolu_h");
+        assert_eq!(tool_result["is_error"], true);
+        assert_eq!(tool_result["content"], "Execution stopped by PreToolUse hook: blocked by hook");
+    }
+
+    #[tokio::test]
+    async fn permission_deny_rule_reaches_the_model_as_error_tool_result() {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: vec![],
+                message: message_json(
+                    json!([tool_use_block("toolu_d", "echo", json!({"text": "hi"}))]),
+                    "tool_use",
+                ),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["cannot do that".into()],
+                message: message_json(json!([text_block("cannot do that")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        let perms = crate::permissions::PermissionSettings {
+            allow: vec![],
+            ask: vec![],
+            deny: vec!["echo".into()],
+        };
+        // Even in the default bypassPermissions mode, deny rules always win.
+        ctx.permissions = Arc::new(crate::permissions::PermissionChecker::new(
+            crate::permissions::PermissionMode::BypassPermissions,
+            &perms,
+        ));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+        assert_eq!(done.stop_reason, "end_turn");
+
+        let events = drain(&mut rx);
+        let (is_error, content) = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::ToolResult { is_error, content, .. } => Some((*is_error, content.clone())),
+                _ => None,
+            })
+            .expect("tool result event");
+        assert!(is_error);
+        assert!(content.contains("permission denied by rule `echo`"), "{content}");
+        assert!(!content.contains("echo:hi"), "the denied tool must not have run");
+
+        let seen = provider.seen();
+        let tool_result = &seen[1].messages.as_array().unwrap()[2 + META_OFFSET]["content"][0];
+        assert_eq!(tool_result["tool_use_id"], "toolu_d");
+        assert_eq!(tool_result["is_error"], true);
+        let sent = tool_result["content"].as_str().unwrap();
+        assert!(sent.contains("permission denied by rule `echo`"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn default_permission_mode_denies_ask_and_a_prompter_can_allow_it() {
+        struct AllowAllPrompter;
+
+        impl crate::permissions::PermissionPrompter for AllowAllPrompter {
+            fn decide(
+                &self,
+                _tool_name: &str,
+                decision: crate::permissions::PermissionDecision,
+            ) -> crate::permissions::PermissionDecision {
+                match decision {
+                    crate::permissions::PermissionDecision::Ask(_) => crate::permissions::PermissionDecision::Allow,
+                    other => other,
+                }
+            }
+        }
+
+        let script = || {
+            vec![
+                ScriptedReply::Message {
+                    deltas: vec![],
+                    message: message_json(
+                        json!([tool_use_block("toolu_p", "echo", json!({"text": "hi"}))]),
+                        "tool_use",
+                    ),
+                },
+                ScriptedReply::Message {
+                    deltas: vec!["done".into()],
+                    message: message_json(json!([text_block("done")]), "end_turn"),
+                },
+            ]
+        };
+
+        // Default mode + DenyPrompter: the non-read-only echo tool is denied non-interactively.
+        let provider = ScriptedProvider::new(script());
+        let mut ctx = test_ctx(provider.clone(), 10);
+        ctx.permissions = Arc::new(crate::permissions::PermissionChecker::new(
+            crate::permissions::PermissionMode::Default,
+            &crate::permissions::PermissionSettings::default(),
+        ));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+        let events = drain(&mut rx);
+        let (is_error, content) = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::ToolResult { is_error, content, .. } => Some((*is_error, content.clone())),
+                _ => None,
+            })
+            .unwrap();
+        assert!(is_error);
+        assert_eq!(content, "permission required for echo; denied (non-interactive)");
+        let seen = provider.seen();
+        assert_eq!(seen[1].messages.as_array().unwrap()[2 + META_OFFSET]["content"][0]["is_error"], true);
+
+        // Same mode + an allowing prompter: the prompter is consulted and the tool runs.
+        let provider = ScriptedProvider::new(script());
+        let mut ctx = test_ctx(provider.clone(), 10);
+        ctx.permissions = Arc::new(crate::permissions::PermissionChecker::new(
+            crate::permissions::PermissionMode::Default,
+            &crate::permissions::PermissionSettings::default(),
+        ));
+        ctx.prompter = Arc::new(AllowAllPrompter);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+        let events = drain(&mut rx);
+        let (is_error, content) = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::ToolResult { is_error, content, .. } => Some((*is_error, content.clone())),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!is_error);
+        assert_eq!(content, "echo:hi");
+        let seen = provider.seen();
+        let tool_result = &seen[1].messages.as_array().unwrap()[2 + META_OFFSET]["content"][0];
+        assert_eq!(tool_result["content"], "echo:hi");
+        assert_ne!(tool_result["is_error"], true);
+    }
+
+    // ---------- background tasks: notifications, waiting, inbox, cancellation ----------
+
+    fn register_background_task(ctx: &AgentContext, id: &str, description: &str) -> crate::tasks::TaskState {
+        let mut task = crate::tasks::TaskState::new_agent(
+            id,
+            description,
+            "general-purpose",
+            "test-model",
+            PathBuf::from(format!("/tmp/agents/{id}.jsonl")),
+        );
+        task.status = crate::tasks::TaskStatus::Running;
+        ctx.tasks.register(task.clone());
+        task
+    }
+
+    #[tokio::test]
+    async fn end_turn_waits_for_background_task_then_injects_notification_and_continues() {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: vec!["Launched.".into()],
+                message: message_json(json!([text_block("Launched.")]), "end_turn"),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["The background task finished: bg-ok".into()],
+                message: message_json(json!([text_block("The background task finished: bg-ok")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        register_background_task(&ctx, "abg1", "run in background");
+
+        // Complete the task shortly after the loop starts waiting at the first end_turn.
+        let tasks = Arc::clone(&ctx.tasks);
+        let completer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            tasks.update("abg1", |task| {
+                task.turns = 1;
+                task.input_tokens = 12;
+                task.output_tokens = 7;
+                task.duration_ms = 42;
+            });
+            tasks.complete("abg1", "bg-ok");
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        completer.await.unwrap();
+
+        assert_eq!(done.turns, 2, "the loop continues after the notification is injected");
+        assert_eq!(done.stop_reason, "end_turn");
+
+        // Turn 2's request carries the `<task-notification>` as the last user message.
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 2);
+        let second = seen[1].messages.as_array().unwrap();
+        let last = second.last().unwrap();
+        assert_eq!(last["role"], "user");
+        let notification = last["content"].as_str().expect("notification is plain text");
+        assert!(notification.starts_with("<task-notification>\n"), "{notification}");
+        assert!(notification.contains("<task-id>abg1</task-id>"), "{notification}");
+        assert!(notification.contains("<status>completed</status>"), "{notification}");
+        assert!(notification.contains("<summary>Agent \"run in background\" completed</summary>"), "{notification}");
+        assert!(notification.contains("<result>bg-ok</result>"), "{notification}");
+        assert!(
+            notification.contains("<usage>turns: 1, input_tokens: 12, output_tokens: 7, duration_ms: 42</usage>"),
+            "{notification}"
+        );
+
+        // History keeps the notification; the task is terminal and notified once.
+        assert!(ctx.messages.iter().any(|message| message_text(message).contains("<task-notification>")));
+        let state = ctx.tasks.get("abg1").unwrap();
+        assert_eq!(state.status, crate::tasks::TaskStatus::Completed);
+        assert!(state.notified);
+        assert!(!ctx.tasks.has_pending_notifications());
+        assert_eq!(ctx.tasks.running_count(), 0);
+        let events = drain(&mut rx);
+        assert!(matches!(events.last(), Some(AgentEvent::TurnDone(_))));
+    }
+
+    #[tokio::test]
+    async fn end_turn_wait_times_out_without_looping_when_task_never_finishes() {
+        let provider = ScriptedProvider::new(vec![ScriptedReply::Message {
+            deltas: vec!["still waiting".into()],
+            message: message_json(json!([text_block("still waiting")]), "end_turn"),
+        }]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        ctx.async_task_wait_timeout_ms = 60;
+        register_background_task(&ctx, "abg2", "stuck task");
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let started = std::time::Instant::now();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(done.turns, 1, "no notification was injected, so the loop ends normally");
+        assert!(elapsed >= Duration::from_millis(50), "the loop waited for the task: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "wait is bounded by async_task_wait_timeout_ms");
+        assert_eq!(ctx.tasks.running_count(), 1, "the task keeps running in the background");
+        assert!(!ctx.messages.iter().any(|message| message_text(message).contains("<task-notification>")));
+        let events = drain(&mut rx);
+        assert!(matches!(events.last(), Some(AgentEvent::TurnDone(_))));
+    }
+
+    #[tokio::test]
+    async fn pending_notification_at_end_turn_continues_loop_even_without_running_tasks() {
+        // Queues the task completion (and therefore the notification) while the model
+        // response is in flight, so the notification is waiting when end_turn is handled.
+        #[derive(Clone)]
+        struct NotifyingProvider {
+            inner: ScriptedProvider,
+            tasks: Arc<crate::tasks::TaskRegistry>,
+        }
+
+        #[async_trait]
+        impl LlmProvider for NotifyingProvider {
+            async fn stream_turn<'a>(
+                &'a self,
+                req: crate::providers::LlmTurnRequest<'a>,
+                on_text: crate::providers::TextCallback<'a>,
+                on_thinking: crate::providers::ThinkingCallback<'a>,
+            ) -> Result<crate::providers::LlmTurnResponse, crate::providers::LlmError> {
+                let response = self.inner.stream_turn(req, on_text, on_thinking).await?;
+                if self.tasks.get("abg3").is_none() {
+                    self.tasks.register(crate::tasks::TaskState::new_agent(
+                        "abg3",
+                        "quick task",
+                        "explore",
+                        "test-model",
+                        PathBuf::from("/tmp/agents/abg3.jsonl"),
+                    ));
+                    self.tasks.complete("abg3", "quick result");
+                }
+                Ok(response)
+            }
+        }
+
+        let scripted = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: vec!["first".into()],
+                message: message_json(json!([text_block("first")]), "end_turn"),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["saw it".into()],
+                message: message_json(json!([text_block("saw it")]), "end_turn"),
+            },
+        ]);
+        let tasks = Arc::new(crate::tasks::TaskRegistry::new());
+        let wrapper = NotifyingProvider { inner: scripted.clone(), tasks: Arc::clone(&tasks) };
+        let cfg = crate::config::Config {
+            model: "test-model".into(),
+            max_turns: 10,
+            cwd: PathBuf::from("."),
+            ..crate::config::Config::default()
+        };
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(EchoTool));
+        let mut ctx = AgentContext::from_config(&cfg, Arc::new(wrapper), Arc::new(registry));
+        ctx.tasks = tasks;
+        ctx.system_prompt = "test system prompt".into();
+        ctx.user_context = UserContext::date_only("2026-01-01");
+        ctx.tool_ctx.tool_output_dir = std::env::temp_dir().join("oxsy-agent-loop-tests");
+        isolate_session(&mut ctx);
+        ctx.push_user_message("hello");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2, "a pending notification injected at end_turn continues the loop");
+        let seen = scripted.seen();
+        let second = seen[1].messages.as_array().unwrap();
+        let last = second.last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert!(
+            last["content"].as_str().unwrap().contains("<result>quick result</result>"),
+            "{last}"
+        );
+        assert_eq!(message_text(ctx.messages.last().unwrap()), "saw it");
+        assert_eq!(ctx.tasks.get("abg3").unwrap().status, crate::tasks::TaskStatus::Completed);
+        assert!(!ctx.tasks.has_pending_notifications());
+    }
+
+    #[tokio::test]
+    async fn task_notification_drained_at_start_of_next_iteration_enters_history() {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: vec![],
+                message: message_json(json!([tool_use_block("toolu_1", "echo", json!({"text": "hi"}))]), "tool_use"),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["done".into()],
+                message: message_json(json!([text_block("done")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        ctx.tasks.push_notification("<task-notification>\n<task-id>abg4</task-id>\n</task-notification>".into());
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+        let seen = provider.seen();
+        let first = seen[0].messages.as_array().unwrap();
+        let last = first.last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert!(last["content"].as_str().unwrap().contains("<task-id>abg4</task-id>"), "{last}");
+        assert!(ctx.messages.iter().any(|message| message_text(message).contains("<task-id>abg4</task-id>")));
+    }
+
+    #[tokio::test]
+    async fn inbox_messages_are_injected_at_the_start_of_the_next_iteration() {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: vec![],
+                message: message_json(json!([tool_use_block("toolu_1", "echo", json!({"text": "hi"}))]), "tool_use"),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["ok".into()],
+                message: message_json(json!([text_block("ok")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        let inbox = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let mut task = register_background_task(&ctx, "abg5", "chatty");
+        task.inbox = Some(Arc::clone(&inbox));
+        ctx.tasks.register(task);
+        ctx.task_id = Some("abg5".into());
+        ctx.inbox = Some(Arc::clone(&inbox));
+        ctx.tasks.push_message("abg5", "also check the docs").await.unwrap();
+        // The task is already finished by the time the loop ends, so end_turn does not wait.
+        ctx.tasks.set_status("abg5", crate::tasks::TaskStatus::Completed);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+        let seen = provider.seen();
+        // The queued message was drained at the start of round 1 and sent as the last user
+        // message of the first request.
+        let first = seen[0].messages.as_array().unwrap();
+        let last = first.last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert_eq!(last["content"], "also check the docs");
+        assert!(inbox.lock().await.is_empty(), "inbox was drained");
+        assert!(ctx.tasks.get("abg5").unwrap().pending_messages.is_empty(), "pending list cleared");
+        // The main agent emits an InboxMessage event for every drained message.
+        let events = drain(&mut rx);
+        assert!(
+            events.iter().any(|event| matches!(event, AgentEvent::InboxMessage { text } if text == "also check the docs")),
+            "missing InboxMessage event: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_background_on_end_false_finishes_without_waiting_and_keeps_notifications() {
+        let provider = ScriptedProvider::new(vec![ScriptedReply::Message {
+            deltas: vec!["launched".into()],
+            message: message_json(json!([text_block("launched")]), "end_turn"),
+        }]);
+        let mut ctx = test_ctx(provider, 10);
+        ctx.wait_background_on_end = false;
+        ctx.async_task_wait_timeout_ms = 60_000;
+        register_background_task(&ctx, "nowait", "keeps running");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let started = std::time::Instant::now();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 1, "no wait and no injected notification");
+        assert!(started.elapsed() < Duration::from_secs(2), "must not block end_turn on tasks");
+        assert_eq!(ctx.tasks.running_count(), 1, "background task keeps running");
+        assert!(!ctx.tasks.has_pending_notifications());
+
+        // When the task finishes later, its notification stays queued for the next run.
+        ctx.tasks.complete("nowait", "late result").unwrap();
+        assert!(ctx.tasks.has_pending_notifications());
+        assert!(
+            !ctx.messages.iter().any(|message| message_text(message).contains("<task-notification>")),
+            "the finished run itself does not wait for or inject the late notification"
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_inbox_drain_does_not_emit_inbox_events() {
+        let provider = ScriptedProvider::new(vec![ScriptedReply::Message {
+            deltas: vec!["child ok".into()],
+            message: message_json(json!([text_block("child ok")]), "end_turn"),
+        }]);
+        let mut ctx = test_ctx(provider, 10);
+        ctx.agent_depth = 1;
+        ctx.inbox = Some(Arc::new(tokio::sync::Mutex::new(vec!["child msg".to_string()])));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run_agent_loop(&mut ctx, tx).await.unwrap();
+        let events = drain(&mut rx);
+        assert!(!events.iter().any(|event| matches!(event, AgentEvent::InboxMessage { .. })));
+        assert!(
+            ctx.messages.iter().any(|message| message_text(message) == "child msg"),
+            "inbox message still enters the subagent history"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_flag_at_loop_start_returns_agent_was_cancelled() {
+        let provider = ScriptedProvider::new(vec![ScriptedReply::Message {
+            deltas: vec!["should not run".into()],
+            message: message_json(json!([text_block("should not run")]), "end_turn"),
+        }]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        ctx.cancel_flag = Some(Arc::new(AtomicBool::new(true)));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let err = run_agent_loop(&mut ctx, tx).await.unwrap_err();
+        assert_eq!(err.message, "agent was cancelled");
+        assert!(provider.seen().is_empty(), "cancelled before any model request");
+        let events = drain(&mut rx);
+        assert!(matches!(events.last(), Some(AgentEvent::Error { message, .. }) if message == "agent was cancelled"));
+        assert_eq!(ctx.messages.len(), 1, "history untouched");
+    }
+
+    #[tokio::test]
+    async fn cancel_flag_set_during_model_response_stops_before_tools_and_history_update() {
+        #[derive(Clone)]
+        struct CancellingProvider {
+            inner: ScriptedProvider,
+            flag: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl LlmProvider for CancellingProvider {
+            async fn stream_turn<'a>(
+                &'a self,
+                req: crate::providers::LlmTurnRequest<'a>,
+                on_text: crate::providers::TextCallback<'a>,
+                on_thinking: crate::providers::ThinkingCallback<'a>,
+            ) -> Result<crate::providers::LlmTurnResponse, crate::providers::LlmError> {
+                // The task is stopped while the model request is in flight.
+                self.flag.store(true, Ordering::SeqCst);
+                self.inner.stream_turn(req, on_text, on_thinking).await
+            }
+        }
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let provider = CancellingProvider {
+            inner: ScriptedProvider::new(vec![ScriptedReply::Message {
+                deltas: vec!["partial".into()],
+                message: message_json(
+                    json!([text_block("partial"), tool_use_block("toolu_1", "echo", json!({"text": "x"}))]),
+                    "tool_use",
+                ),
+            }]),
+            flag: Arc::clone(&flag),
+        };
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(EchoTool));
+        let cfg = crate::config::Config {
+            model: "test-model".into(),
+            max_turns: 10,
+            cwd: PathBuf::from("."),
+            ..crate::config::Config::default()
+        };
+        let mut ctx = AgentContext::from_config(&cfg, Arc::new(provider), Arc::new(registry));
+        ctx.system_prompt = "test system prompt".into();
+        ctx.user_context = UserContext::date_only("2026-01-01");
+        ctx.tool_ctx.tool_output_dir = std::env::temp_dir().join("oxsy-agent-loop-tests");
+        isolate_session(&mut ctx);
+        ctx.push_user_message("hello");
+        ctx.cancel_flag = Some(Arc::clone(&flag));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let err = run_agent_loop(&mut ctx, tx).await.unwrap_err();
+        assert_eq!(err.message, "agent was cancelled");
+        let events = drain(&mut rx);
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::ToolUseStart { .. })));
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::ToolResult { .. })));
+        assert!(matches!(events.last(), Some(AgentEvent::Error { message, .. }) if message == "agent was cancelled"));
+        // Only the original prompt remains: the cancelled reply was not kept in history.
+        assert_eq!(ctx.messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn subagent_context_never_drains_or_waits_on_the_shared_task_registry() {
+        let provider = ScriptedProvider::new(vec![ScriptedReply::Message {
+            deltas: vec!["child done".into()],
+            message: message_json(json!([text_block("child done")]), "end_turn"),
+        }]);
+        let mut ctx = test_ctx(provider, 10);
+        // Simulate a subagent: depth 1, sharing the registry.
+        ctx.agent_depth = 1;
+        ctx.tasks.push_notification("<task-notification>\n<task-id>parent-task</task-id>\n</task-notification>".into());
+        ctx.tasks.register(crate::tasks::TaskState::new_agent(
+            "parent-task",
+            "parent task",
+            "general-purpose",
+            "test-model",
+            PathBuf::from("/tmp/agents/parent-task.jsonl"),
+        ));
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 1, "subagents never wait for registry tasks");
+        assert!(ctx.tasks.has_pending_notifications(), "parent notifications are left queued");
+        assert!(!ctx.messages.iter().any(|message| message_text(message).contains("<task-notification>")));
+    }
+
+    // ---------- session persistence / SessionMemory ----------
+
+    #[tokio::test]
+    async fn agent_loop_persists_session_transcript_and_cwd_index() {
+        let dir = std::env::temp_dir().join(format!("oxsy-loop-session-{}", uuid::Uuid::new_v4()));
+        let cwd = dir.join("work");
+        let sessions = dir.join("sessions");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: vec![],
+                message: message_json(
+                    json!([tool_use_block("toolu_s", "echo", json!({"text": "hi"}))]),
+                    "tool_use",
+                ),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["done".into()],
+                message: message_json(json!([text_block("done")]), "end_turn"),
+            },
+        ]);
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(EchoTool));
+        let cfg = crate::config::Config {
+            model: "test-model".into(),
+            max_turns: 10,
+            cwd: cwd.clone(),
+            session_dir: Some(sessions.clone()),
+            ..crate::config::Config::default()
+        };
+        let mut ctx = AgentContext::from_config(&cfg, Arc::new(provider), Arc::new(registry));
+        let session_id = ctx.session_id.clone();
+        ctx.push_user_message("remember ZEBRA-42");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+
+        // `<sessions>/<id>.jsonl` holds the full history after the loop (user, assistant
+        // tool_use, user tool_result, assistant end_turn).
+        let transcript = sessions.join(format!("{session_id}.jsonl"));
+        assert!(transcript.exists(), "{} missing", transcript.display());
+        let text = std::fs::read_to_string(&transcript).unwrap();
+        assert_eq!(text.lines().count(), 4, "{text}");
+        assert!(text.contains("remember ZEBRA-42"), "{text}");
+        assert!(text.contains("echo:hi"), "{text}");
+        assert!(text.contains("done"), "{text}");
+
+        let loaded = crate::session::load_session(&sessions, &session_id).unwrap();
+        assert_eq!(loaded.len(), 4);
+        assert_eq!(
+            loaded[0].content().as_deref(),
+            Some(&MessageContentParam::Text("remember ZEBRA-42".into()))
+        );
+        assert_eq!(message_text(&loaded[3]), "done");
+
+        // index.json maps the absolute cwd to the session id.
+        assert_eq!(
+            crate::session::latest_session_for_cwd(&sessions, &cwd).as_deref(),
+            Some(session_id.as_str())
+        );
+        let index: Value =
+            serde_json::from_str(&std::fs::read_to_string(sessions.join("index.json")).unwrap()).unwrap();
+        let key = crate::session::normalize_cwd(&cwd).to_string_lossy().into_owned();
+        assert_eq!(index[key.as_str()], session_id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn autocompact_appends_each_summary_to_the_session_memory_file() {
+        let dir = std::env::temp_dir().join(format!("oxsy-loop-memory-{}", uuid::Uuid::new_v4()));
+        let sessions = dir.join("sessions");
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: vec![],
+                message: message_json(json!([text_block("SUMMARY ONE")]), "end_turn"),
+            },
+            ScriptedReply::Message {
+                deltas: vec![],
+                message: message_json(
+                    json!([tool_use_block("toolu_m", "echo", json!({"text": "x"}))]),
+                    "tool_use",
+                ),
+            },
+            ScriptedReply::Message {
+                deltas: vec![],
+                message: message_json(json!([text_block("SUMMARY TWO")]), "end_turn"),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["finished".into()],
+                message: message_json(json!([text_block("finished")]), "end_turn"),
+            },
+        ]);
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(EchoTool));
+        let cfg = crate::config::Config {
+            model: "test-model".into(),
+            max_turns: 10,
+            cwd: dir.clone(),
+            auto_compact_threshold_tokens: 0, // always over threshold
+            session_dir: Some(sessions.clone()),
+            ..crate::config::Config::default()
+        };
+        let mut ctx = AgentContext::from_config(&cfg, Arc::new(provider.clone()), Arc::new(registry));
+        ctx.push_user_message("hello");
+        let session_id = ctx.session_id.clone();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2, "two main turns, each preceded by an autocompact call");
+        assert_eq!(provider.seen().len(), 4, "summary + main request per turn");
+
+        let memory = sessions.join(format!("{session_id}.memory.md"));
+        let text = std::fs::read_to_string(&memory).expect("session memory file");
+        assert!(text.starts_with(&format!("# Session memory ({session_id})")), "{text}");
+        assert_eq!(text.matches("## Session summary — ").count(), 2, "{text}");
+        assert!(text.contains("SUMMARY ONE"), "{text}");
+        assert!(text.contains("SUMMARY TWO"), "{text}");
+        assert!(text.find("SUMMARY ONE").unwrap() < text.find("SUMMARY TWO").unwrap());
+        assert!(text.contains("UTC"), "{text}");
+
+        // The persisted transcript reflects the final (compacted) history.
+        let transcript =
+            std::fs::read_to_string(sessions.join(format!("{session_id}.jsonl"))).unwrap();
+        assert!(transcript.contains("SUMMARY TWO"), "{transcript}");
+        assert!(transcript.contains("finished"), "{transcript}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn subagent_depth_never_writes_main_session_files() {
+        let dir = std::env::temp_dir().join(format!("oxsy-loop-subagent-session-{}", uuid::Uuid::new_v4()));
+        let sessions = dir.join("sessions");
+        let provider = ScriptedProvider::new(vec![ScriptedReply::Message {
+            deltas: vec!["child done".into()],
+            message: message_json(json!([text_block("child done")]), "end_turn"),
+        }]);
+        let mut ctx = test_ctx(provider, 10);
+        ctx.agent_depth = 1;
+        ctx.session_dir = sessions.clone();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert!(!sessions.exists(), "subagents never write main-session files");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- structured output loop integration ----------
+
+    fn person_schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "age": {"type": "integer"}
+            },
+            "required": ["name", "age"],
+            "additionalProperties": false
+        })
+    }
+
+    fn end_turn_text(text: &str) -> ScriptedReply {
+        ScriptedReply::Message {
+            deltas: Vec::new(),
+            message: message_json(json!([text_block(text)]), "end_turn"),
+        }
+    }
+
+    fn struct_tool_reply(calls: &[(&str, Value)]) -> ScriptedReply {
+        let blocks: Vec<Value> = calls
+            .iter()
+            .map(|(id, input)| {
+                json!({"type": "tool_use", "id": id, "name": "structured_output", "input": input})
+            })
+            .collect();
+        ScriptedReply::Message { deltas: Vec::new(), message: message_json(json!(blocks), "tool_use") }
+    }
+
+    fn drain_events(rx: &mut mpsc::UnboundedReceiver<AgentEvent>) -> Vec<AgentEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    fn tool_result_blocks(message: &Value) -> Vec<(String, bool, String)> {
+        let mut out = Vec::new();
+        if let Some(blocks) = message.get("content").and_then(Value::as_array) {
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                    out.push((
+                        block["tool_use_id"].as_str().unwrap_or("").to_string(),
+                        block["is_error"].as_bool().unwrap_or(false),
+                        block["content"].as_str().unwrap_or("").to_string(),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn structured_prose_then_valid_tool_call_captures_and_finishes_cleanly() {
+        let schema = person_schema();
+        let expected = json!({"name": "Ada", "age": 36});
+        let provider = ScriptedProvider::new(vec![
+            end_turn_text("not json"),
+            struct_tool_reply(&[("toolu_ok", expected.clone())]),
+            end_turn_text("SHOULD NOT BE REACHED"),
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        ctx.set_output_format(schema.clone());
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+        assert_eq!(done.stop_reason, "end_turn");
+        assert_eq!(ctx.structured_output, Some(expected.clone()));
+
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 2, "loop stops right after valid structured_output tool call");
+
+        // Turn 1 advertised `structured_output` with the schema as input_schema + prompt section.
+        assert!(seen[0].system.contains("# Structured output required"), "{}", seen[0].system);
+        assert!(seen[0].tool_names.contains(&"structured_output".to_string()), "{:?}", seen[0].tool_names);
+        assert!(seen[0].tool_names.contains(&"echo".to_string()), "normal tools still advertised");
+        let virtual_tool = seen[0]
+            .tools
+            .iter()
+            .find(|t| t.get("name").and_then(Value::as_str) == Some("structured_output"))
+            .expect("virtual tool present");
+        assert_eq!(virtual_tool["input_schema"], schema);
+        // Persistent system prompt on the context is not polluted.
+        assert!(!ctx.system_prompt.render().contains("# Structured output required"));
+
+        // Turn 2 saw a reminder user message after the non-JSON assistant reply.
+        let turn2_msgs = seen[1].messages.as_array().unwrap();
+        assert!(turn2_msgs.iter().any(|m| {
+            m["role"] == "user"
+                && serde_json::to_string(&m["content"]).unwrap().contains("did not satisfy the required JSON Schema")
+        }), "reminder must be sent to model: {turn2_msgs:?}");
+
+        // History: ... assistant(tool_use) -> user(tool_result ok) -> assistant(JSON text).
+        let history = serde_json::to_value(&ctx.messages).unwrap();
+        let history = history.as_array().unwrap();
+        let tu_index = history
+            .iter()
+            .rposition(|m| {
+                m.get("content").and_then(Value::as_array).is_some_and(|blocks| {
+                    blocks.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                })
+            })
+            .expect("assistant tool_use message");
+        assert_eq!(history[tu_index]["role"], "assistant");
+        assert_eq!(history[tu_index + 1]["role"], "user");
+        let results = tool_result_blocks(&history[tu_index + 1]);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, "toolu_ok");
+        assert!(!results[0].1, "tool_result must not be an error: {results:?}");
+        assert_eq!(results[0].2, "Structured output accepted.");
+        assert_eq!(history[tu_index + 2]["role"], "assistant");
+        assert_eq!(
+            history[tu_index + 2]["content"],
+            json!(serde_json::to_string(&expected).unwrap())
+        );
+        assert_eq!(history.len(), tu_index + 3, "JSON assistant text is the final message");
+
+        // Only one TurnDone and zero Error events emitted.
+        let events = drain_events(&mut rx);
+        assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::TurnDone(_))).count(), 1);
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })));
+    }
+
+    #[tokio::test]
+    async fn normal_loop_without_output_schema_unchanged() {
+        let provider = ScriptedProvider::new(vec![end_turn_text("plain prose answer")]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 1);
+        assert!(ctx.structured_output.is_none());
+
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].tool_count, 1, "only the registered echo tool is advertised");
+        assert!(!seen[0].tool_names.contains(&"structured_output".to_string()));
+        assert!(!seen[0].system.contains("# Structured output required"));
+        assert_eq!(ctx.messages.len(), 2, "user + assistant only, no reminder");
+        let events = drain_events(&mut rx);
+        assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::TurnDone(_))).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn structured_invalid_tool_call_returns_schema_error_and_retries_to_success() {
+        let expected = json!({"name": "Bob", "age": 5});
+        let provider = ScriptedProvider::new(vec![
+            struct_tool_reply(&[("toolu_bad", json!({"age": "five"}))]),
+            struct_tool_reply(&[("toolu_good", expected.clone())]),
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        ctx.set_output_format(person_schema());
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+        assert_eq!(ctx.structured_output, Some(expected));
+
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 2);
+        let all_results: Vec<_> = seen[1].messages.as_array().unwrap().iter().flat_map(tool_result_blocks).collect();
+        assert_eq!(all_results.len(), 1);
+        assert_eq!(all_results[0].0, "toolu_bad");
+        assert!(all_results[0].1, "invalid structured_output must set is_error: true");
+        assert!(all_results[0].2.contains("Schema validation failed:"), "{}", all_results[0].2);
+        assert!(all_results[0].2.contains("missing required property 'name'"), "{}", all_results[0].2);
+        assert!(all_results[0].2.contains("expected integer"), "{}", all_results[0].2);
+    }
+
+    #[tokio::test]
+    async fn structured_fenced_json_text_end_turn_captured_without_tool() {
+        let expected = json!({"name": "Carol", "age": 7});
+        let provider = ScriptedProvider::new(vec![
+            end_turn_text("thinking out loud, not json yet"),
+            end_turn_text("```json\n{\"name\": \"Carol\", \"age\": 7}\n```"),
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        ctx.set_output_format(person_schema());
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+        assert_eq!(ctx.structured_output, Some(expected));
+        assert_eq!(provider.seen().len(), 2);
+        // Captured from end_turn text directly; history ends with that assistant message.
+        assert_eq!(ctx.messages.last().map(|m| m.kind()), Some("assistant"));
+    }
+
+    #[tokio::test]
+    async fn structured_repeated_invalid_tool_args_stop_within_retry_budget() {
+        let bad = || struct_tool_reply(&[("toolu_bad", json!({"wrong": true}))]);
+        let provider = ScriptedProvider::new(vec![bad(), bad(), bad(), bad(), bad()]);
+        let mut ctx = test_ctx(provider.clone(), 20);
+        ctx.set_output_format(person_schema());
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.expect("must stop cleanly without Err/panic");
+        assert_eq!(done.turns, MAX_STRUCT_RETRIES);
+        assert_eq!(provider.seen().len(), MAX_STRUCT_RETRIES as usize);
+        assert!(ctx.structured_output.is_none());
+        // Last message in history is still a tool_result paired with the last tool_use.
+        assert_eq!(ctx.messages.last().map(|m| m.kind()), Some("user"));
+        let events = drain_events(&mut rx);
+        assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::TurnDone(_))).count(), 1);
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })));
+    }
+
+    #[tokio::test]
+    async fn structured_end_turn_reminders_respect_budget_and_max_turns() {
+        // Prose forever with ample max_turns: 1 initial + MAX_END_TURN_REMINDERS reminders.
+        let provider = ScriptedProvider::new(vec![end_turn_text("prose"); 10]);
+        let mut ctx = test_ctx(provider.clone(), 20);
+        ctx.set_output_format(person_schema());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 1 + MAX_END_TURN_REMINDERS);
+        assert_eq!(provider.seen().len(), (1 + MAX_END_TURN_REMINDERS) as usize);
+        assert!(ctx.structured_output.is_none());
+
+        // Small max_turns=2 caps the loop at 2 turns without returning a max_turns error.
+        let provider2 = ScriptedProvider::new(vec![end_turn_text("prose"); 10]);
+        let mut ctx2 = test_ctx(provider2.clone(), 2);
+        ctx2.set_output_format(person_schema());
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let done2 = run_agent_loop(&mut ctx2, tx2).await.unwrap();
+        assert_eq!(done2.turns, 2);
+        assert_eq!(provider2.seen().len(), 2);
+        assert!(ctx2.structured_output.is_none());
+    }
+
+    #[tokio::test]
+    async fn structured_virtual_tool_mixed_with_regular_tool_preserves_order_and_pairs() {
+        let schema = person_schema();
+        let expected = json!({"name": "Dan", "age": 44});
+        let provider = ScriptedProvider::new(vec![ScriptedReply::Message {
+            deltas: Vec::new(),
+            message: message_json(
+                json!([
+                    {"type": "tool_use", "id": "t_echo", "name": "echo", "input": {"text": "hi"}},
+                    {"type": "tool_use", "id": "t_struct", "name": "structured_output", "input": expected}
+                ]),
+                "tool_use",
+            ),
+        }]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        ctx.set_output_format(schema);
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 1);
+        assert_eq!(ctx.structured_output, Some(expected));
+
+        let history = serde_json::to_value(&ctx.messages).unwrap();
+        let history = history.as_array().unwrap();
+        // Find the user message carrying both tool_results.
+        let result_msg = history
+            .iter()
+            .find(|m| tool_result_blocks(m).len() == 2)
+            .expect("user message with both tool_results");
+        let results = tool_result_blocks(result_msg);
+        assert_eq!(results[0].0, "t_echo");
+        assert!(!results[0].1);
+        assert_eq!(results[0].2, "echo:hi");
+        assert_eq!(results[1].0, "t_struct");
+        assert!(!results[1].1);
+        assert_eq!(results[1].2, "Structured output accepted.");
+    }
+}

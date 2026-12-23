@@ -1,0 +1,451 @@
+"use client";
+
+import { CircleAlert, ListChecks, Loader2, RefreshCw, Search, X } from "lucide-react";
+import * as React from "react";
+import { toast } from "sonner";
+import { PageContainer, PageHeader } from "@/components/page-chrome";
+import { TaskListTable } from "@/components/tasks/task-list-table";
+import { TaskLogSheet } from "@/components/tasks/task-log-sheet";
+import { TaskStatsBar } from "@/components/tasks/task-stats-bar";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { useTicker } from "@/hooks/use-ticker";
+import {
+  fetchTasks,
+  isTaskActive,
+  shortSessionId,
+  stopTaskById,
+  TaskApiError,
+  type TaskItem,
+  type TaskKind,
+  type TaskStatus,
+} from "@/lib/tasks";
+import { cn, errorMessage, isAbortError } from "@/lib/utils";
+
+type KindFilter = "all" | TaskKind;
+type StatusFilter = "all" | TaskStatus;
+
+const POLL_INTERVAL_MS = 2000;
+
+export function TasksPage() {
+  const [tasks, setTasks] = React.useState<TaskItem[]>([]);
+  const [initialLoading, setInitialLoading] = React.useState(true);
+  const [manualRefreshing, setManualRefreshing] = React.useState(false);
+  const [loadError, setLoadError] = React.useState<{ status: number; message: string } | null>(null);
+  const [lastUpdatedAt, setLastUpdatedAt] = React.useState<number | null>(null);
+
+  const [kindFilter, setKindFilter] = React.useState<KindFilter>("all");
+  const [statusFilter, setStatusFilter] = React.useState<StatusFilter>("all");
+  const [sessionFilter, setSessionFilter] = React.useState<string>("all");
+  const [query, setQuery] = React.useState("");
+
+  const [stoppingIds, setStoppingIds] = React.useState<Record<string, boolean>>({});
+  const [logOpen, setLogOpen] = React.useState(false);
+  const [selectedTaskId, setSelectedTaskId] = React.useState<string | null>(null);
+  const [selectedSnapshot, setSelectedSnapshot] = React.useState<TaskItem | null>(null);
+
+  const mountedRef = React.useRef(true);
+  const inFlightRef = React.useRef(false);
+  const unsupportedRef = React.useRef(false);
+  const hasActiveTasksRef = React.useRef(false);
+
+  React.useEffect(() => {
+    hasActiveTasksRef.current = tasks.some((t) => isTaskActive(t.status));
+  }, [tasks]);
+
+  const loadTasks = React.useCallback(async (options?: { manual?: boolean }) => {
+    const manual = Boolean(options?.manual);
+    if (!manual) {
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
+    }
+    try {
+      const list = await fetchTasks();
+      if (!mountedRef.current) return;
+      setTasks(list);
+      setLoadError(null);
+      unsupportedRef.current = false;
+      setLastUpdatedAt(Date.now());
+      setInitialLoading(false);
+    } catch (error) {
+      if (!mountedRef.current || isAbortError(error)) return;
+      const status = error instanceof TaskApiError ? error.status : 0;
+      if (status === 404) unsupportedRef.current = true;
+      setLoadError({ status, message: errorMessage(error) });
+      setInitialLoading(false);
+    } finally {
+      if (!manual) inFlightRef.current = false;
+    }
+  }, []);
+
+  // Optional initial filter from URL (?kind=agent|bash), read client-side to avoid useSearchParams Suspense.
+  React.useEffect(() => {
+    try {
+      const kind = new URLSearchParams(window.location.search).get("kind");
+      if (kind === "agent" || kind === "bash") setKindFilter(kind);
+    } catch {
+      // Invalid URL query — keep default filter.
+    }
+  }, []);
+
+  // Initial load + light polling (every 2s while page visible, or whenever running tasks exist). Stops on unmount.
+  React.useEffect(() => {
+    mountedRef.current = true;
+    void loadTasks();
+
+    const intervalId = window.setInterval(() => {
+      if (unsupportedRef.current) return;
+      if (document.visibilityState === "hidden" && !hasActiveTasksRef.current) return;
+      void loadTasks();
+    }, POLL_INTERVAL_MS);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible" && !unsupportedRef.current) void loadTasks();
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      mountedRef.current = false;
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [loadTasks]);
+
+  const handleManualRefresh = React.useCallback(async () => {
+    setManualRefreshing(true);
+    unsupportedRef.current = false;
+    try {
+      await loadTasks({ manual: true });
+    } finally {
+      if (mountedRef.current) setManualRefreshing(false);
+    }
+  }, [loadTasks]);
+
+  const handleStopTask = React.useCallback(
+    async (task: TaskItem) => {
+      if (!isTaskActive(task.status)) return;
+      setStoppingIds((prev) => ({ ...prev, [task.id]: true }));
+      try {
+        const res = await stopTaskById(task.id);
+        toast.success(res.was_running ? "已发送停止指令" : "任务已不在运行中", {
+          description: task.kind === "bash" ? "正在终止后台进程，列表即将刷新" : "正在终止子 Agent 任务，列表即将刷新",
+        });
+        await loadTasks({ manual: true });
+        window.setTimeout(() => {
+          if (mountedRef.current) void loadTasks();
+        }, 1200);
+      } catch (error) {
+        toast.error("停止任务失败", { description: errorMessage(error) });
+      } finally {
+        if (mountedRef.current) {
+          setStoppingIds((prev) => {
+            const next = { ...prev };
+            delete next[task.id];
+            return next;
+          });
+        }
+      }
+    },
+    [loadTasks],
+  );
+
+  const openLog = React.useCallback((task: TaskItem) => {
+    setSelectedTaskId(task.id);
+    setSelectedSnapshot(task);
+    setLogOpen(true);
+  }, []);
+
+  const hasActiveFilters =
+    kindFilter !== "all" || statusFilter !== "all" || sessionFilter !== "all" || query.trim() !== "";
+
+  const clearFilters = React.useCallback(() => {
+    setKindFilter("all");
+    setStatusFilter("all");
+    setSessionFilter("all");
+    setQuery("");
+  }, []);
+
+  const sessionIds: string[] = [];
+  for (const task of tasks) {
+    if (task.session_id && !sessionIds.includes(task.session_id)) sessionIds.push(task.session_id);
+  }
+
+  const allCount = tasks.length;
+  const agentCount = tasks.reduce((sum, t) => sum + (t.kind === "agent" ? 1 : 0), 0);
+  const bashCount = tasks.length - agentCount;
+
+  const keyword = query.trim().toLowerCase();
+  const filteredTasks = tasks.filter((task) => {
+    if (kindFilter !== "all" && task.kind !== kindFilter) return false;
+    if (statusFilter !== "all" && task.status !== statusFilter) return false;
+    if (sessionFilter !== "all" && task.session_id !== sessionFilter) return false;
+    if (keyword) {
+      const haystack = `${task.description}\n${task.command ?? ""}\n${task.id}\n${task.session_id ?? ""}`.toLowerCase();
+      if (!haystack.includes(keyword)) return false;
+    }
+    return true;
+  });
+
+  const now = useTicker(tasks.some((t) => isTaskActive(t.status)));
+  const activeLogTask = selectedTaskId
+    ? (tasks.find((t) => t.id === selectedTaskId) ?? selectedSnapshot)
+    : selectedSnapshot;
+
+  const isUnsupported = loadError?.status === 404;
+  const isInitialBlockingError = Boolean(loadError && !isUnsupported && tasks.length === 0);
+  const kindOptions: Array<{ value: KindFilter; label: string; count: number }> = [
+    { value: "all", label: "全部", count: allCount },
+    { value: "agent", label: "子 Agent", count: agentCount },
+    { value: "bash", label: "后台命令", count: bashCount },
+  ];
+
+  return (
+    <PageContainer className="max-w-7xl" data-testid="tasks-page">
+      <PageHeader
+        title="任务"
+        description="跨会话的子 Agent 与后台 Bash 进程看板，支持实时日志 tail 与进程停止。"
+        badge={
+          isUnsupported ? (
+            <Badge variant="outline" className="border-amber-500/30 font-normal text-amber-600 dark:text-amber-400">
+              后端接口未就绪
+            </Badge>
+          ) : (
+            <Badge variant="outline" className="gap-1.5 font-normal text-muted-foreground">
+              <span
+                className={cn("size-1.5 rounded-full", loadError ? "bg-amber-500" : "animate-pulse bg-emerald-500")}
+              />
+              {loadError ? "连接异常" : "实时同步中"}
+            </Badge>
+          )
+        }
+        actions={
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void handleManualRefresh()}
+            disabled={manualRefreshing}
+            data-testid="tasks-refresh-btn"
+          >
+            <RefreshCw className={cn(manualRefreshing && "animate-spin")} />
+            刷新
+          </Button>
+        }
+      />
+
+      <TaskStatsBar tasks={tasks} />
+
+      <div className="flex flex-wrap items-center gap-2.5" data-testid="tasks-filter-bar">
+        <fieldset
+          className="m-0 inline-flex min-w-0 items-center rounded-lg border bg-muted/40 p-0.5"
+          aria-label="按类型筛选"
+          data-testid="tasks-kind-segment"
+        >
+          {kindOptions.map((opt) => {
+            const selected = kindFilter === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => setKindFilter(opt.value)}
+                data-testid={`tasks-kind-${opt.value}`}
+                className={cn(
+                  "h-7 rounded-md px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                  selected ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {opt.label}
+                <span className="ml-1.5 tabular-nums text-muted-foreground">{opt.count}</span>
+              </button>
+            );
+          })}
+        </fieldset>
+
+        <Select value={statusFilter} onValueChange={(value) => setStatusFilter(value as StatusFilter)}>
+          <SelectTrigger
+            size="sm"
+            aria-label="按状态筛选"
+            data-testid="tasks-status-select"
+            className="h-8 w-[126px] text-xs"
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">全部状态</SelectItem>
+            <SelectItem value="running">运行中</SelectItem>
+            <SelectItem value="completed">已完成</SelectItem>
+            <SelectItem value="failed">失败</SelectItem>
+            <SelectItem value="killed">已停止</SelectItem>
+            <SelectItem value="pending">排队中</SelectItem>
+          </SelectContent>
+        </Select>
+
+        {sessionIds.length > 0 ? (
+          <Select value={sessionFilter} onValueChange={setSessionFilter}>
+            <SelectTrigger
+              size="sm"
+              aria-label="按会话筛选"
+              data-testid="tasks-session-select"
+              className="h-8 w-[150px] text-xs"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部会话</SelectItem>
+              {sessionIds.map((id) => (
+                <SelectItem key={id} value={id}>
+                  <span className="font-mono text-xs" title={id}>
+                    会话 {shortSessionId(id)}
+                  </span>
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        ) : null}
+
+        <div className="relative min-w-[200px] flex-1 sm:max-w-xs">
+          <Search
+            className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+            aria-hidden="true"
+          />
+          <Input
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="搜索描述、命令或会话 ID…"
+            aria-label="搜索任务"
+            data-testid="tasks-search-input"
+            className="h-8 pr-7 pl-8 text-xs"
+          />
+          {query ? (
+            <button
+              type="button"
+              onClick={() => setQuery("")}
+              aria-label="清空搜索"
+              className="absolute top-1/2 right-2 -translate-y-1/2 rounded-sm text-muted-foreground hover:text-foreground"
+            >
+              <X className="size-3.5" />
+            </button>
+          ) : null}
+        </div>
+
+        {hasActiveFilters ? (
+          <Button type="button" variant="ghost" size="sm" onClick={clearFilters} className="h-8 px-2 text-xs">
+            重置筛选
+          </Button>
+        ) : null}
+      </div>
+
+      {isUnsupported ? (
+        <Card className="border-dashed bg-muted/20 py-0" data-testid="tasks-unsupported-card">
+          <Empty className="p-8 md:p-12">
+            <EmptyHeader className="max-w-md">
+              <EmptyMedia variant="icon">
+                <CircleAlert />
+              </EmptyMedia>
+              <EmptyTitle>当前后端不支持全局任务接口（HTTP 404）</EmptyTitle>
+              <EmptyDescription>
+                GET /api/tasks 返回了 404。请确认 oxy web 后端已升级到包含任务看板接口的版本并重启服务，然后点击重试。
+              </EmptyDescription>
+            </EmptyHeader>
+            <EmptyContent className="items-center">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void handleManualRefresh()}
+                data-testid="tasks-retry-btn"
+              >
+                <RefreshCw />
+                重试
+              </Button>
+            </EmptyContent>
+          </Empty>
+        </Card>
+      ) : initialLoading && tasks.length === 0 ? (
+        <Card className="py-0">
+          <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground" role="status">
+            <Loader2 className="size-4 animate-spin" />
+            正在加载后台任务…
+          </div>
+        </Card>
+      ) : isInitialBlockingError ? (
+        <Card className="py-0" data-testid="tasks-error-card">
+          <Empty className="p-8 md:p-12">
+            <EmptyHeader className="max-w-md">
+              <EmptyMedia variant="icon">
+                <CircleAlert />
+              </EmptyMedia>
+              <EmptyTitle>无法加载后台任务列表</EmptyTitle>
+              <EmptyDescription>{loadError?.message || "无法连接后端服务，请确认 oxy web 已启动。"}</EmptyDescription>
+            </EmptyHeader>
+            <EmptyContent className="items-center">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void handleManualRefresh()}
+                data-testid="tasks-retry-btn"
+              >
+                <RefreshCw />
+                重试
+              </Button>
+            </EmptyContent>
+          </Empty>
+        </Card>
+      ) : (
+        <>
+          {loadError ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/5 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300">
+              <span className="flex items-center gap-2">
+                <CircleAlert className="size-3.5 shrink-0" />
+                任务列表刷新失败：{loadError.message}（当前展示上次获取的数据）
+              </span>
+              <Button type="button" variant="outline" size="xs" onClick={() => void handleManualRefresh()}>
+                重试
+              </Button>
+            </div>
+          ) : null}
+          <Card className="gap-0 overflow-hidden py-0 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5 text-xs text-muted-foreground">
+              <span className="flex items-center gap-1.5">
+                <ListChecks className="size-3.5" aria-hidden="true" />
+                任务列表
+                <span className="text-muted-foreground/50">·</span>
+                <span className="tabular-nums" data-testid="tasks-filter-count">
+                  显示 {filteredTasks.length} / 共 {tasks.length} 个
+                </span>
+              </span>
+              <span className="font-mono text-[11px] text-muted-foreground/80" data-testid="tasks-last-updated">
+                {lastUpdatedAt
+                  ? `更新于 ${new Date(lastUpdatedAt).toLocaleTimeString("zh-CN", { hour12: false })}`
+                  : "尚未同步"}
+              </span>
+            </div>
+            <TaskListTable
+              tasks={filteredTasks}
+              totalCount={tasks.length}
+              now={now}
+              stoppingIds={stoppingIds}
+              hasActiveFilters={hasActiveFilters}
+              onClearFilters={clearFilters}
+              onOpenLog={openLog}
+              onStopTask={(task) => void handleStopTask(task)}
+            />
+          </Card>
+        </>
+      )}
+
+      <TaskLogSheet
+        task={activeLogTask}
+        open={logOpen}
+        onOpenChange={setLogOpen}
+        onRefreshRequest={() => void loadTasks({ manual: true })}
+      />
+    </PageContainer>
+  );
+}

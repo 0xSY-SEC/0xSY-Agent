@@ -1,0 +1,1695 @@
+"use client";
+
+import {
+  AlertTriangle,
+  ArrowDown,
+  CircleAlert,
+  GitBranch,
+  Globe,
+  Loader2,
+  Monitor,
+  Network,
+  Paperclip,
+  RefreshCw,
+  Waypoints,
+} from "lucide-react";
+import { useSearchParams } from "next/navigation";
+import * as React from "react";
+import { toast } from "sonner";
+import { useAppStore } from "@/components/app-store";
+import { BrowserViewSheet } from "@/components/browser-view-sheet";
+import { SitemapPanel } from "@/components/sitemap/sitemap-panel";
+import { SitemapWorkbench } from "@/components/sitemap/sitemap-workbench";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
+import { useSidebar } from "@/components/ui/sidebar";
+import { Textarea } from "@/components/ui/textarea";
+import { useChatTraffic } from "@/hooks/use-chat-traffic";
+import { useSessionEvents } from "@/hooks/use-session-events";
+import {
+  ApiError,
+  abortSession,
+  continueSession,
+  createSession,
+  forkSession,
+  getSession,
+  getSessionTasks,
+  type MessageAttachment,
+  normalizeTaskList,
+  postMessage,
+  stopTask,
+  uploadAttachment,
+} from "@/lib/api";
+import {
+  buildPendingAttachment,
+  fileToDataUrl,
+  isImageFile,
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENTS,
+  MAX_OPTIMISTIC_IMAGE_BYTES,
+  type PendingAttachment,
+  revokePendingAttachmentPreview,
+} from "@/lib/attachments";
+import { type BrowserStatus, getBrowserStatus } from "@/lib/browser";
+import { formatTokens } from "@/lib/format";
+import { historyToTimeline, resolveMessageIndex } from "@/lib/history";
+import {
+  buildSitemapDropMarkdown,
+  parseSitemapDragPayload,
+  SITEMAP_DRAG_MIME,
+  SITEMAP_DROP_PROMPT,
+} from "@/lib/sitemap";
+import { sitemapRefFileName } from "@/lib/sitemap-layout";
+import { registerSitemapChatHandoff, sitemapUiActions, useSitemapUi } from "@/lib/sitemap-store";
+import { initialRunState, type RetryNotice, retryNoticeFromEvent, runReducer, type SendIntent } from "@/lib/stream";
+import { buildSubagentEntries, extractTaskNotifications, isAsyncAgentResult, type SubagentEntry } from "@/lib/subagent";
+import type { AgentTask, SessionSummary, SseEvent, TaskNotification, TimelineItem, UserItem } from "@/lib/types";
+import { cn, errorMessage } from "@/lib/utils";
+import { ChatComposer } from "./chat-composer";
+import { ChatEmpty } from "./chat-empty";
+import { ChatTrafficPanel } from "./chat-traffic-panel";
+import { ChatTranscript } from "./chat-transcript";
+import { ChatModelBadges } from "./model-selector";
+import { SubagentBar } from "./subagent-bar";
+import { SubagentSheet } from "./subagent-sheet";
+
+/** Run events that imply a run is active even if its `run_start` happened before we attached. */
+const RUN_ACTIVITY_EVENT_TYPES = new Set<string>([
+  "text_delta",
+  "thinking_delta",
+  "assistant_message",
+  "tool_use_start",
+  "tool_result",
+  "subagent_event",
+  "turn_done",
+  "user_message",
+]);
+
+/** Run progress events that clear a previous `llm_retry` banner once the model recovers. */
+const RETRY_CLEAR_EVENT_TYPES = new Set<string>([
+  "text_delta",
+  "thinking_delta",
+  "tool_use_start",
+  "tool_result",
+  "assistant_message",
+  "subagent_event",
+  "turn_done",
+  "error",
+]);
+
+function newClientId(): string {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  } catch {
+    // randomUUID unavailable (insecure context) — fall through to a local id.
+  }
+  return `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function tasksToMap(list: AgentTask[]): Record<string, AgentTask> {
+  const next: Record<string, AgentTask> = {};
+  for (const task of list) next[task.id] = task;
+  return next;
+}
+
+function dragHasFiles(event: React.DragEvent): boolean {
+  return Array.from(event.dataTransfer?.types ?? []).includes("Files");
+}
+
+function extractDroppedFiles(dataTransfer: DataTransfer | null): File[] {
+  if (!dataTransfer) return [];
+  const direct = Array.from(dataTransfer.files ?? []);
+  if (direct.length > 0) return direct;
+  const fromItems: File[] = [];
+  for (const item of Array.from(dataTransfer.items ?? [])) {
+    if (item.kind !== "file") continue;
+    const file = item.getAsFile();
+    if (file) fromItems.push(file);
+  }
+  return fromItems;
+}
+
+/** `true` on `lg` (>=1024px) and wider, where the traffic panel docks inline instead of a drawer. */
+function useDesktopSplit(): boolean {
+  const [isDesktop, setIsDesktop] = React.useState(false);
+  React.useEffect(() => {
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const update = () => setIsDesktop(mq.matches);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
+  return isDesktop;
+}
+
+export function ChatPage() {
+  const searchParams = useSearchParams();
+  const paramSession = searchParams.get("session");
+  const {
+    meta,
+    sessions,
+    refreshSessions,
+    updateSessionTitle,
+    setActiveChatSessionId,
+    setRunningSessionId,
+    selectedModel,
+    selectedModelInfo,
+    selectedEffort,
+    pendingChatFiles,
+    clearPendingChatFiles,
+    pendingChatDraft,
+    setPendingChatDraft,
+  } = useAppStore();
+  const { setOpenMobile } = useSidebar();
+
+  const [activeId, setActiveId] = React.useState<string | null>(null);
+  const [detailTitle, setDetailTitle] = React.useState("");
+  const [loadingSession, setLoadingSession] = React.useState<boolean>(() => Boolean(paramSession));
+  const [loadError, setLoadError] = React.useState<string | null>(null);
+
+  const [run, dispatch] = React.useReducer(runReducer, initialRunState);
+  const [running, setRunning] = React.useState(false);
+  const [stopping, setStopping] = React.useState(false);
+  const [posting, setPosting] = React.useState(false);
+  const [input, setInput] = React.useState("");
+  const inputRef = React.useRef(input);
+  inputRef.current = input;
+  const lastPrefilledDraftRef = React.useRef<string | null>(null);
+  const handoffDraftRef = React.useRef<string | null>(null);
+  const pendingComposerFocusRef = React.useRef(false);
+  const [focusNonce, setFocusNonce] = React.useState(0);
+  const [subagentKey, setSubagentKey] = React.useState<string | null>(null);
+  // Background task records keyed by task id (= agentId); driven by `tasks` events + GET /tasks.
+  const [tasksById, setTasksById] = React.useState<Record<string, AgentTask>>({});
+  const [tasksSupported, setTasksSupported] = React.useState(true);
+  // `<task-notification>` blocks parsed from the persisted main transcript (history restore).
+  const [notifications, setNotifications] = React.useState<TaskNotification[]>([]);
+  // Events connection lifecycle: `eventsSince` is 0 for a freshly created session (replay all
+  // buffered events) and null for an existing session (live-only). `eventsGen` forces a reconnect.
+  const [eventsSince, setEventsSince] = React.useState<number | null>(null);
+  const [eventsGen, setEventsGen] = React.useState(0);
+  const [stoppingTaskId, setStoppingTaskId] = React.useState<string | null>(null);
+  const [browserStatus, setBrowserStatus] = React.useState<BrowserStatus | null>(null);
+  const [retryNotice, setRetryNotice] = React.useState<RetryNotice | null>(null);
+  const [browserViewOpen, setBrowserViewOpen] = React.useState(false);
+  const [trafficOpen, setTrafficOpen] = React.useState(false);
+  const [sideTab, setSideTab] = React.useState<"traffic" | "sitemap">("traffic");
+  const sitemapUi = useSitemapUi();
+  const prevSitemapDockNonceRef = React.useRef<number | null>(null);
+  const { entries: trafficEntries, connState: trafficConnState } = useChatTraffic();
+  const isDesktopSplit = useDesktopSplit();
+
+  // Context usage meter + interrupted-run recovery banner.
+  const [contextTokens, setContextTokens] = React.useState<number | null>(null);
+  const [compactThreshold, setCompactThreshold] = React.useState<number | undefined>(undefined);
+  const [interrupted, setInterrupted] = React.useState<{ reason: string | null } | null>(null);
+  const [continuing, setContinuing] = React.useState(false);
+  const continuingRef = React.useRef(false);
+
+  // Pending local attachments (uploaded on send, allowing new-draft paste before a session exists).
+  const [pendingAttachments, setPendingAttachments] = React.useState<PendingAttachment[]>([]);
+  const pendingRef = React.useRef<PendingAttachment[]>([]);
+  const [dragActive, setDragActive] = React.useState(false);
+
+  // Fork / Retry / Edit & Resend.
+  const [branchBusy, setBranchBusy] = React.useState(false);
+  const branchBusyRef = React.useRef(false);
+  const [editTarget, setEditTarget] = React.useState<UserItem | null>(null);
+  const [editText, setEditText] = React.useState("");
+
+  const currentSessionTrafficCount = React.useMemo(
+    () => (activeId ? trafficEntries.filter((e) => e.session_id === activeId).length : 0),
+    [trafficEntries, activeId],
+  );
+
+  // Refs mirror state for use inside async flows and stable callbacks.
+  const activeIdRef = React.useRef<string | null>(null);
+  const loadedIdRef = React.useRef<string | null>(null);
+  const loadingIdRef = React.useRef<string | null>(null);
+  const runningRef = React.useRef(false);
+  const stoppingRef = React.useRef(false);
+  const postingRef = React.useRef(false);
+  const stoppingTaskIdRef = React.useRef<string | null>(null);
+  const currentRunIdRef = React.useRef<string | null>(null);
+  const bufferingRef = React.useRef<{ sessionId: string; events: SseEvent[] } | null>(null);
+  const loadSeqRef = React.useRef(0);
+  const sendSeqRef = React.useRef(0);
+  const previousParamRef = React.useRef<string | null | undefined>(undefined);
+  const tasksReqSeqRef = React.useRef(0);
+
+  const scrollRef = React.useRef<HTMLDivElement>(null);
+  const stickRef = React.useRef(true);
+  const [showScrollDown, setShowScrollDown] = React.useState(false);
+
+  const commitPending = React.useCallback((next: PendingAttachment[]) => {
+    pendingRef.current = next;
+    setPendingAttachments(next);
+  }, []);
+
+  const clearPendingAttachments = React.useCallback(() => {
+    for (const item of pendingRef.current) revokePendingAttachmentPreview(item);
+    commitPending([]);
+  }, [commitPending]);
+
+  const addPendingFiles = React.useCallback(
+    (files: File[]) => {
+      if (!files || files.length === 0) return;
+      const next = [...pendingRef.current];
+      for (const file of files) {
+        if (!file) continue;
+        if (file.size === 0) {
+          toast.error("已跳过空文件", { description: `${file.name || "未命名文件"} 大小为 0 字节` });
+          continue;
+        }
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          toast.error("文件超过 20MB 限制", {
+            description: `${file.name}（${(file.size / (1024 * 1024)).toFixed(1)} MB）`,
+          });
+          continue;
+        }
+        if (next.length >= MAX_ATTACHMENTS) {
+          toast.error("附件数量已达上限", { description: `一次最多添加 ${MAX_ATTACHMENTS} 个附件` });
+          break;
+        }
+        next.push(buildPendingAttachment(file));
+      }
+      commitPending(next);
+    },
+    [commitPending],
+  );
+
+  const removePendingAttachment = React.useCallback(
+    (localId: string) => {
+      const target = pendingRef.current.find((p) => p.localId === localId);
+      if (target) revokePendingAttachmentPreview(target);
+      commitPending(pendingRef.current.filter((p) => p.localId !== localId));
+    },
+    [commitPending],
+  );
+
+  /** Prefill composer without clobbering user-typed text (replaces empty or previous prefill). */
+  const applyDraftPrompt = React.useCallback((draftPrompt: string): boolean => {
+    if (!draftPrompt.trim()) return false;
+    const prev = inputRef.current;
+    const previousPrefill = lastPrefilledDraftRef.current;
+    const isEmptyOrOldPrefill = !prev.trim() || (previousPrefill !== null && prev === previousPrefill);
+    let next = draftPrompt;
+    let appended = false;
+    if (!isEmptyOrOldPrefill) {
+      if (prev.includes(draftPrompt)) {
+        next = prev;
+      } else {
+        next = `${prev.replace(/\s+$/, "")}\n\n${draftPrompt}`;
+        appended = true;
+      }
+    }
+    lastPrefilledDraftRef.current = draftPrompt;
+    inputRef.current = next;
+    setInput(next);
+    return appended;
+  }, []);
+
+  const replaceUrl = React.useCallback((id: string | null) => {
+    try {
+      const url = new URL(window.location.href);
+      if (id) url.searchParams.set("session", id);
+      else url.searchParams.delete("session");
+      const next = `${url.pathname}${url.search}${url.hash}`;
+      const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      if (next !== current) window.history.replaceState(window.history.state, "", next);
+    } catch {
+      // History API unavailable — ignore.
+    }
+  }, []);
+
+  const resetScroll = React.useCallback(() => {
+    stickRef.current = true;
+    setShowScrollDown(false);
+  }, []);
+
+  // Drop local run state when switching sessions / starting a new chat. Disconnecting the events
+  // stream does NOT cancel the server run (background work keeps going).
+  const resetRunState = React.useCallback(() => {
+    sendSeqRef.current += 1;
+    runningRef.current = false;
+    stoppingRef.current = false;
+    postingRef.current = false;
+    currentRunIdRef.current = null;
+    stoppingTaskIdRef.current = null;
+    continuingRef.current = false;
+    branchBusyRef.current = false;
+    setRunning(false);
+    setStopping(false);
+    setPosting(false);
+    setStoppingTaskId(null);
+    setRetryNotice(null);
+    setRunningSessionId(null);
+    setContextTokens(null);
+    setCompactThreshold(undefined);
+    setInterrupted(null);
+    setContinuing(false);
+    setDragActive(false);
+    setBranchBusy(false);
+    setEditTarget(null);
+    clearPendingAttachments();
+  }, [clearPendingAttachments, setRunningSessionId]);
+
+  const refreshTasks = React.useCallback(async (sessionId: string) => {
+    if (!sessionId || activeIdRef.current !== sessionId) return;
+    const seq = ++tasksReqSeqRef.current;
+    try {
+      const list = await getSessionTasks(sessionId);
+      if (seq !== tasksReqSeqRef.current || activeIdRef.current !== sessionId) return;
+      setTasksById(tasksToMap(list));
+      setTasksSupported(true);
+    } catch (error) {
+      if (seq !== tasksReqSeqRef.current || activeIdRef.current !== sessionId) return;
+      if (error instanceof ApiError && error.status === 404) {
+        // Old backend without the tasks endpoint: stop polling quietly for this session.
+        setTasksById({});
+        setTasksSupported(false);
+      }
+      // Network / transient errors are ignored silently; polling keeps retrying while needed.
+    }
+  }, []);
+
+  // Apply one session-stream event: timeline reducer + page-level run/task side effects.
+  const processEvent = React.useCallback(
+    (event: SseEvent) => {
+      const sessionId = activeIdRef.current;
+
+      if (event.type === "tasks") {
+        setTasksById(tasksToMap(normalizeTaskList(event.tasks)));
+        setTasksSupported(true);
+        return;
+      }
+
+      if (event.type === "session_meta") {
+        const sid = typeof event.session_id === "string" && event.session_id ? event.session_id : sessionId;
+        const nextTitle = typeof event.title === "string" ? event.title.trim() : "";
+        if (sid && nextTitle) {
+          updateSessionTitle(sid, nextTitle);
+          if (sessionId && sid === sessionId) setDetailTitle(nextTitle);
+        }
+        return;
+      }
+
+      if (event.type === "llm_retry") {
+        // Transient banner above composer — never an error bubble or run-state change.
+        setRetryNotice(retryNoticeFromEvent(event));
+        return;
+      }
+
+      if (event.type === "run_start") {
+        setRetryNotice(null);
+        setInterrupted(null);
+        currentRunIdRef.current = event.run_id ?? null;
+        runningRef.current = true;
+        setRunning(true);
+        stoppingRef.current = false;
+        setStopping(false);
+        if (sessionId) setRunningSessionId(sessionId);
+        dispatch({ type: "event", event });
+        return;
+      }
+
+      const runId = typeof event.run_id === "string" && event.run_id ? event.run_id : null;
+
+      if (event.type === "done") {
+        const activeRun = currentRunIdRef.current;
+        if (runId && activeRun && runId !== activeRun) return; // done of a superseded run
+        if (typeof event.context_tokens === "number" && Number.isFinite(event.context_tokens)) {
+          setContextTokens(event.context_tokens);
+        }
+        if (
+          typeof event.compact_threshold === "number" &&
+          Number.isFinite(event.compact_threshold) &&
+          event.compact_threshold > 0
+        ) {
+          setCompactThreshold(event.compact_threshold);
+        }
+        setRetryNotice(null);
+        currentRunIdRef.current = null;
+        dispatch({ type: "event", event });
+        if (runningRef.current || stoppingRef.current) {
+          runningRef.current = false;
+          stoppingRef.current = false;
+          setRunning(false);
+          setStopping(false);
+        }
+        setRunningSessionId(null);
+        if (sessionId) void refreshSessions();
+        return;
+      }
+
+      // Ignore late frames from a superseded run (e.g. after an interrupt started a new run).
+      if (runId && currentRunIdRef.current && runId !== currentRunIdRef.current) return;
+      if (runId && !currentRunIdRef.current) currentRunIdRef.current = runId; // attached mid-run
+
+      if (RETRY_CLEAR_EVENT_TYPES.has(event.type)) setRetryNotice(null);
+
+      if (RUN_ACTIVITY_EVENT_TYPES.has(event.type)) {
+        setInterrupted(null);
+        if (!runningRef.current) {
+          runningRef.current = true;
+          setRunning(true);
+          stoppingRef.current = false;
+          setStopping(false);
+          if (sessionId) setRunningSessionId(sessionId);
+        }
+      }
+
+      dispatch({ type: "event", event });
+
+      if (event.type === "tool_result" && isAsyncAgentResult(event.content) && sessionId) {
+        // Background agent launched: pick up its task record right away.
+        void refreshTasks(sessionId);
+      }
+    },
+    [refreshSessions, refreshTasks, setRunningSessionId, updateSessionTitle],
+  );
+
+  // While an existing session's history is loading, live stream events are buffered so they can
+  // be applied right after the history reset (never wiped by it and never out of order).
+  const handleSessionEvent = React.useCallback(
+    (event: SseEvent) => {
+      const buffering = bufferingRef.current;
+      if (buffering && buffering.sessionId === activeIdRef.current) {
+        buffering.events.push(event);
+        return;
+      }
+      processEvent(event);
+    },
+    [processEvent],
+  );
+
+  const handleEventsOpen = React.useCallback(() => {
+    // One GET /tasks snapshot on every (re)connect; live updates then come from `tasks` events.
+    const id = activeIdRef.current;
+    if (id) void refreshTasks(id);
+  }, [refreshTasks]);
+
+  const { state: eventsState } = useSessionEvents({
+    sessionId: activeId,
+    initialSince: eventsSince,
+    generation: eventsGen,
+    onEvent: handleSessionEvent,
+    onOpen: handleEventsOpen,
+  });
+
+  const resetToDraft = React.useCallback(() => {
+    loadSeqRef.current += 1;
+    tasksReqSeqRef.current += 1;
+    loadingIdRef.current = null;
+    activeIdRef.current = null;
+    loadedIdRef.current = null;
+    bufferingRef.current = null;
+    setActiveId(null);
+    setEventsSince(null);
+    setDetailTitle("");
+    setLoadError(null);
+    setLoadingSession(false);
+    setSubagentKey(null);
+    setTasksById({});
+    setTasksSupported(true);
+    setNotifications([]);
+    resetRunState();
+    dispatch({ type: "reset", items: [] });
+    replaceUrl(null);
+    setActiveChatSessionId(null);
+    resetScroll();
+  }, [replaceUrl, resetScroll, resetRunState, setActiveChatSessionId]);
+
+  const openSession = React.useCallback(
+    async (id: string, force = false) => {
+      const alreadyActive = activeIdRef.current === id && (loadedIdRef.current === id || loadingIdRef.current === id);
+      if (alreadyActive && !force) {
+        setActiveChatSessionId(id);
+        replaceUrl(id);
+        return;
+      }
+
+      resetRunState();
+      const seq = ++loadSeqRef.current;
+      tasksReqSeqRef.current += 1;
+      activeIdRef.current = id;
+      loadingIdRef.current = id;
+      loadedIdRef.current = null;
+      bufferingRef.current = { sessionId: id, events: [] };
+      setActiveId(id);
+      // Existing session: history + tasks + live-only events stream (no `since`).
+      setEventsSince(null);
+      setEventsGen((n) => n + 1);
+      setActiveChatSessionId(id);
+      setDetailTitle("");
+      setLoadError(null);
+      setLoadingSession(true);
+      setSubagentKey(null);
+      setTasksById({});
+      setTasksSupported(true);
+      setNotifications([]);
+      replaceUrl(id);
+      dispatch({ type: "reset", items: [] });
+      resetScroll();
+      setOpenMobile(false);
+      void refreshTasks(id);
+
+      try {
+        const detail = await getSession(id);
+        if (seq !== loadSeqRef.current) return;
+        const items: TimelineItem[] = historyToTimeline(detail.messages);
+        dispatch({ type: "reset", items });
+        setNotifications(extractTaskNotifications(detail.messages));
+        setDetailTitle(detail.title);
+        setContextTokens(detail.context_tokens ?? null);
+        setCompactThreshold(
+          typeof detail.compact_threshold === "number" && detail.compact_threshold > 0
+            ? detail.compact_threshold
+            : undefined,
+        );
+        setInterrupted(detail.interrupted ? { reason: detail.interrupted_reason ?? null } : null);
+        loadedIdRef.current = id;
+        loadingIdRef.current = null;
+        // Apply live events that arrived while history was loading (after the history reset above).
+        const buffered = bufferingRef.current;
+        bufferingRef.current = null;
+        if (buffered && buffered.sessionId === id) {
+          for (const event of buffered.events) processEvent(event);
+        }
+        if (runningRef.current) setInterrupted(null);
+      } catch (error) {
+        if (seq !== loadSeqRef.current) return;
+        loadingIdRef.current = null;
+        bufferingRef.current = null;
+        if (error instanceof ApiError && error.status === 404) {
+          // Stale ?session= or deleted elsewhere: fall back to a clean draft.
+          resetToDraft();
+          toast.error("对话不存在或已被删除", { id: `missing-session-${id}` });
+          void refreshSessions();
+        } else {
+          setLoadError(errorMessage(error));
+        }
+      } finally {
+        if (seq === loadSeqRef.current) setLoadingSession(false);
+      }
+    },
+    [
+      processEvent,
+      refreshSessions,
+      refreshTasks,
+      replaceUrl,
+      resetScroll,
+      resetRunState,
+      resetToDraft,
+      setActiveChatSessionId,
+      setOpenMobile,
+    ],
+  );
+
+  const newChat = React.useCallback(
+    (shouldFocus = true) => {
+      resetToDraft();
+      setInput("");
+      if (shouldFocus) setFocusNonce((n) => n + 1);
+    },
+    [resetToDraft],
+  );
+
+  // On unmount (navigating away) disconnect the events stream and clear transient refs; the run
+  // itself keeps going on the server.
+  React.useEffect(() => {
+    return () => {
+      loadSeqRef.current += 1;
+      sendSeqRef.current += 1;
+      tasksReqSeqRef.current += 1;
+      loadingIdRef.current = null;
+      loadedIdRef.current = null;
+      bufferingRef.current = null;
+      runningRef.current = false;
+      stoppingRef.current = false;
+      postingRef.current = false;
+      stoppingTaskIdRef.current = null;
+      for (const item of pendingRef.current) revokePendingAttachmentPreview(item);
+      pendingRef.current = [];
+      setRunningSessionId(null);
+    };
+  }, [setRunningSessionId]);
+
+  // Sync the active session with ?session=<id> in the URL.
+  React.useEffect(() => {
+    const previous = previousParamRef.current;
+    previousParamRef.current = paramSession;
+    if (paramSession) {
+      void openSession(paramSession);
+    } else {
+      // Navigating to /chat from an existing session clears the draft and focuses the composer.
+      newChat(previous != null);
+    }
+  }, [paramSession, openSession, newChat]);
+
+  // Consume files handed off via global store (e.g. "发给 Agent 分析" from the /traffic page).
+  // Declared AFTER the ?session= sync effect so mount-time session/draft resets run first
+  // and never wipe files handed off during navigation.
+  React.useEffect(() => {
+    if (!pendingChatFiles || pendingChatFiles.length === 0) return;
+    const files = pendingChatFiles.slice();
+    clearPendingChatFiles();
+    addPendingFiles(files);
+  }, [pendingChatFiles, clearPendingChatFiles, addPendingFiles]);
+
+  // Consume prompt draft handed off via global store (paired with pendingChatFiles from /traffic/).
+  React.useEffect(() => {
+    if (pendingChatDraft === null || !pendingChatDraft.trim()) return;
+    const draft = pendingChatDraft;
+    setPendingChatDraft(null);
+    handoffDraftRef.current = draft;
+    const appended = applyDraftPrompt(draft);
+    toast.success("已放入输入框，确认后按 Enter 发送", {
+      id: "traffic-agent-handoff",
+      ...(appended ? { description: "输入框原有文字已保留，分析提示词已追加在下方" } : {}),
+    });
+    pendingComposerFocusRef.current = true;
+  }, [pendingChatDraft, setPendingChatDraft, applyDraftPrompt]);
+
+  // Once async session loading settles (openSession / ?session= transitions), make sure a pending
+  // handoff draft was not wiped by a late reset, and focus the composer after it becomes enabled.
+  React.useEffect(() => {
+    if (loadingSession) return;
+    const pending = handoffDraftRef.current;
+    if (pending !== null) {
+      handoffDraftRef.current = null;
+      if (!inputRef.current.trim()) {
+        lastPrefilledDraftRef.current = pending;
+        inputRef.current = pending;
+        setInput(pending);
+      }
+    }
+    if (loadError) {
+      pendingComposerFocusRef.current = false;
+      return;
+    }
+    if (!pendingComposerFocusRef.current) return;
+    pendingComposerFocusRef.current = false;
+    setFocusNonce((n) => n + 1);
+    const focusTimer = window.setTimeout(() => {
+      const textarea = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="消息输入框"]:not([disabled])');
+      textarea?.focus();
+    }, 60);
+    return () => window.clearTimeout(focusTimer);
+  }, [loadingSession, loadError]);
+
+  /** Adopt a freshly created session (POST /api/sessions) as the current active session. */
+  const adoptCreatedSession = React.useCallback(
+    (session: SessionSummary): string => {
+      const id = session.id;
+      activeIdRef.current = id;
+      loadedIdRef.current = id;
+      loadingIdRef.current = null;
+      bufferingRef.current = null;
+      setActiveId(id);
+      // Freshly created session: replay buffered events from seq 0 so racing run events aren't lost.
+      setEventsSince(0);
+      setEventsGen((n) => n + 1);
+      setDetailTitle(session.title);
+      setActiveChatSessionId(id);
+      replaceUrl(id);
+      void refreshSessions();
+      tasksReqSeqRef.current += 1;
+      setTasksById({});
+      setTasksSupported(true);
+      return id;
+    },
+    [refreshSessions, replaceUrl, setActiveChatSessionId],
+  );
+
+  /**
+   * Send a text message (+ optional pending attachments) to the active session or an explicit
+   * `options.sessionId`. Returns `true` when accepted by the backend.
+   */
+  const send = React.useCallback(
+    async (
+      raw: string,
+      requestedInterrupt?: boolean,
+      options?: { sessionId?: string | null; attachments?: PendingAttachment[] },
+    ): Promise<boolean> => {
+      const text = raw.trim();
+      const items = options?.attachments ?? (options?.sessionId ? [] : pendingRef.current);
+      if ((!text && items.length === 0) || postingRef.current) return false;
+
+      const targetOverride = options?.sessionId && options.sessionId !== activeIdRef.current ? options.sessionId : null;
+      const isRunning = targetOverride ? false : runningRef.current;
+      const intent: SendIntent = isRunning ? (requestedInterrupt ? "interrupt" : "queue") : "send";
+      const mode = intent === "queue" ? "queue" : intent === "interrupt" ? "interrupt" : undefined;
+      const clientId = newClientId();
+      const seq = sendSeqRef.current;
+
+      postingRef.current = true;
+      setPosting(true);
+      setLoadError(null);
+      setOpenMobile(false);
+
+      const ensureTargetSessionId = async (): Promise<string | null> => {
+        if (options?.sessionId) return options.sessionId;
+        if (activeIdRef.current) return activeIdRef.current;
+        // First send in a draft: create the session, then attach the events stream with
+        // since=0 so every run event is replayed even if it races ahead of the connection.
+        const session = await createSession();
+        if (sendSeqRef.current !== seq) return null;
+        if (!session.id) throw new ApiError(0, "后端未返回会话 ID");
+        return adoptCreatedSession(session);
+      };
+
+      // Pure text (no attachments): preserve the immediate optimistic-bubble flow.
+      if (items.length === 0) {
+        setInput("");
+        resetScroll();
+        dispatch({ type: "send", text, clientId, intent });
+
+        let sessionId = options?.sessionId ?? activeIdRef.current;
+        try {
+          if (!sessionId) sessionId = await ensureTargetSessionId();
+          if (!sessionId || sendSeqRef.current !== seq) return false;
+          const result = await postMessage(sessionId, {
+            content: text,
+            model: selectedModel || undefined,
+            reasoning_effort: selectedEffort || undefined,
+            mode,
+            client_id: clientId,
+          });
+          if (sendSeqRef.current !== seq) return false;
+          dispatch({ type: "accepted", clientId, accepted: result.accepted });
+          return true;
+        } catch (error) {
+          if (sendSeqRef.current !== seq) return false;
+          const message = errorMessage(error);
+          dispatch({ type: "fail", message, clientId });
+          if (error instanceof ApiError && error.status === 400) {
+            toast.error("请求无效", { description: message });
+          } else {
+            toast.error(sessionId ? "发送失败" : "创建对话失败", { description: message });
+          }
+          return false;
+        } finally {
+          if (sendSeqRef.current === seq) {
+            postingRef.current = false;
+            setPosting(false);
+          }
+        }
+      }
+
+      // Attachments flow: upload raw bytes first (keeping text + cards on failure), then post.
+      let optimisticAdded = false;
+      try {
+        const sessionId = await ensureTargetSessionId();
+        if (!sessionId || sendSeqRef.current !== seq) return false;
+
+        const sentIds = new Set(items.map((it) => it.localId));
+        commitPending(
+          pendingRef.current.map((p) =>
+            sentIds.has(p.localId) && !p.uploaded ? { ...p, status: "uploading" as const, error: undefined } : p,
+          ),
+        );
+
+        const uploadResults = await Promise.all(
+          items.map(async (item) => {
+            if (item.uploaded) return { localId: item.localId, ok: true as const, info: item.uploaded };
+            try {
+              const info = await uploadAttachment(sessionId, item.file, item.file.name, item.file.type || undefined);
+              return { localId: item.localId, ok: true as const, info };
+            } catch (err) {
+              return { localId: item.localId, ok: false as const, error: errorMessage(err) };
+            }
+          }),
+        );
+        if (sendSeqRef.current !== seq) return false;
+
+        // Cache successful uploads on still-present cards so retrying never re-uploads them.
+        const byLocal = new Map(uploadResults.map((r) => [r.localId, r]));
+        commitPending(
+          pendingRef.current.map((p) => {
+            const r = byLocal.get(p.localId);
+            if (!r) return p;
+            if (r.ok) return { ...p, status: "ready" as const, uploaded: r.info, error: undefined };
+            return { ...p, status: "error" as const, error: r.error, uploaded: undefined };
+          }),
+        );
+
+        const failed = uploadResults.filter((r) => !r.ok);
+        if (failed.length > 0) {
+          const firstFailed = failed[0];
+          const detailMsg = firstFailed && !firstFailed.ok ? firstFailed.error : "请移除失败的附件后重试";
+          toast.error("附件上传失败", { description: detailMsg });
+          return false;
+        }
+
+        const messageAttachments: MessageAttachment[] = [];
+        for (const r of uploadResults) {
+          if (!r.ok) continue;
+          messageAttachments.push({
+            id: r.info.id,
+            filename: r.info.filename || undefined,
+            media_type: r.info.media_type || undefined,
+            kind: r.info.kind,
+          });
+        }
+
+        // Data URLs for optimistic bubble images (survive revoking composer object URLs).
+        const imagePromises = items
+          .filter((it) => isImageFile(it.file) && it.file.size <= MAX_OPTIMISTIC_IMAGE_BYTES)
+          .map((it) => fileToDataUrl(it.file).catch(() => it.previewUrl || ""));
+        const resolvedImages = await Promise.all(imagePromises);
+        if (sendSeqRef.current !== seq) return false;
+        const optimisticImages = resolvedImages.filter((src) => Boolean(src));
+
+        // Clear sent cards (revoke their object URLs now that data URLs are ready) + unchanged input.
+        for (const p of pendingRef.current) if (sentIds.has(p.localId)) revokePendingAttachmentPreview(p);
+        commitPending(pendingRef.current.filter((p) => !sentIds.has(p.localId)));
+        setInput((prev) => (prev.trim() === text ? "" : prev));
+        resetScroll();
+        dispatch({
+          type: "send",
+          text,
+          clientId,
+          intent,
+          ...(optimisticImages.length > 0 ? { images: optimisticImages } : {}),
+        });
+        optimisticAdded = true;
+
+        const result = await postMessage(sessionId, {
+          content: text,
+          model: selectedModel || undefined,
+          reasoning_effort: selectedEffort || undefined,
+          mode,
+          client_id: clientId,
+          attachments: messageAttachments,
+        });
+        if (sendSeqRef.current !== seq) return false;
+        dispatch({ type: "accepted", clientId, accepted: result.accepted });
+        return true;
+      } catch (error) {
+        if (sendSeqRef.current !== seq) return false;
+        const message = errorMessage(error);
+        if (optimisticAdded) dispatch({ type: "fail", message, clientId });
+        if (error instanceof ApiError && error.status === 400) {
+          toast.error("请求无效", { description: message });
+        } else {
+          toast.error("发送失败", { description: message });
+        }
+        return false;
+      } finally {
+        if (sendSeqRef.current === seq) {
+          postingRef.current = false;
+          setPosting(false);
+        }
+      }
+    },
+    [adoptCreatedSession, commitPending, resetScroll, setOpenMobile, selectedModel, selectedEffort],
+  );
+
+  const handleContinue = React.useCallback(async () => {
+    const id = activeIdRef.current;
+    if (!id || continuingRef.current) return;
+    continuingRef.current = true;
+    setContinuing(true);
+    try {
+      await continueSession(id);
+      if (activeIdRef.current !== id) return;
+      // `run_start` on the SSE stream will also clear this and mark the session running.
+      setInterrupted(null);
+    } catch (error) {
+      if (activeIdRef.current !== id) return;
+      toast.error("继续运行失败", { description: errorMessage(error) });
+    } finally {
+      if (continuingRef.current) {
+        continuingRef.current = false;
+        setContinuing(false);
+      }
+    }
+  }, []);
+
+  /** Fork a session at a message index (resolving exact raw `messages` index from fresh detail). */
+  const runBranchAction = React.useCallback(
+    async (mode: "fork" | "retry" | "edit", item: TimelineItem, overrideText?: string) => {
+      const sessionId = activeIdRef.current;
+      if (!sessionId || branchBusyRef.current) return;
+      branchBusyRef.current = true;
+      setBranchBusy(true);
+      try {
+        // 1. Fetch authoritative `messages` right now and map the bubble to its exact array index.
+        const detail = await getSession(sessionId);
+        if (activeIdRef.current !== sessionId) return;
+        const messageIndex = resolveMessageIndex(item, detail.messages);
+        const includeMessage = mode === "fork";
+
+        // 2. Create the forked branch on the server.
+        const forked = await forkSession(sessionId, {
+          message_index: messageIndex,
+          include_message: includeMessage,
+        });
+        if (activeIdRef.current !== sessionId) return;
+        const newId = forked.session_id;
+        void refreshSessions();
+
+        // 3. Open the new branch (sets activeIdRef, ?session=<newId>, and activeChatSessionId).
+        await openSession(newId, true);
+        if (activeIdRef.current !== newId) return;
+
+        if (mode === "fork") {
+          toast.success("已创建分支会话", forked.title ? { description: forked.title } : undefined);
+          return;
+        }
+
+        // 4. Retry / Edit & Resend: explicitly pass the new session id (avoids stale closure ids).
+        const textToSend = overrideText !== undefined ? overrideText : item.kind === "user" ? item.text : "";
+        await send(textToSend, false, { sessionId: newId, attachments: [] });
+      } catch (error) {
+        toast.error("创建分支失败", { description: errorMessage(error) });
+      } finally {
+        branchBusyRef.current = false;
+        setBranchBusy(false);
+      }
+    },
+    [openSession, refreshSessions, send],
+  );
+
+  const handleForkMessage = React.useCallback(
+    (item: TimelineItem) => {
+      void runBranchAction("fork", item);
+    },
+    [runBranchAction],
+  );
+
+  const handleRetryMessage = React.useCallback(
+    (item: UserItem) => {
+      if (!item.text.trim()) {
+        toast.info("该消息没有文本内容，请使用「编辑并重发」补充文字");
+        return;
+      }
+      void runBranchAction("retry", item);
+    },
+    [runBranchAction],
+  );
+
+  const handleOpenEditResend = React.useCallback((item: UserItem) => {
+    setEditTarget(item);
+    setEditText(item.text);
+  }, []);
+
+  const handleSubmitEditResend = React.useCallback(async () => {
+    const target = editTarget;
+    const text = editText.trim();
+    if (!target || !text || branchBusyRef.current) return;
+    setEditTarget(null);
+    await runBranchAction("edit", target, text);
+  }, [editTarget, editText, runBranchAction]);
+
+  const handleTrafficSendToAgent = React.useCallback(
+    (files: File[], draftPrompt: string) => {
+      addPendingFiles(files);
+      const appended = applyDraftPrompt(draftPrompt);
+      toast.success("已放入输入框，确认后按 Enter 发送", {
+        id: "traffic-agent-handoff",
+        ...(appended ? { description: "输入框原有文字已保留，分析提示词已追加在下方" } : {}),
+      });
+      handoffDraftRef.current = draftPrompt;
+      pendingComposerFocusRef.current = true;
+      setFocusNonce((n) => n + 1);
+      window.setTimeout(() => {
+        const textarea = document.querySelector<HTMLTextAreaElement>(
+          'textarea[aria-label="消息输入框"]:not([disabled])',
+        );
+        textarea?.focus();
+      }, 60);
+    },
+    [addPendingFiles, applyDraftPrompt],
+  );
+
+  React.useEffect(() => {
+    registerSitemapChatHandoff((files, draftPrompt) => handleTrafficSendToAgent(files, draftPrompt));
+    return () => registerSitemapChatHandoff(null);
+  }, [handleTrafficSendToAgent]);
+
+  React.useEffect(() => {
+    const nonce = sitemapUi.dockRequestNonce;
+    if (prevSitemapDockNonceRef.current === null) {
+      prevSitemapDockNonceRef.current = nonce;
+      return;
+    }
+    if (prevSitemapDockNonceRef.current !== nonce) {
+      prevSitemapDockNonceRef.current = nonce;
+      setTrafficOpen(true);
+      setSideTab("sitemap");
+      sitemapUiActions.setFloatingOpen(false);
+    }
+  }, [sitemapUi.dockRequestNonce]);
+
+  const handleDragEnter = React.useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    if (!dragHasFiles(e)) return;
+    e.preventDefault();
+    setDragActive(true);
+  }, []);
+
+  const handleDragOver = React.useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    if (!dragHasFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    setDragActive(true);
+  }, []);
+
+  const handleDragLeave = React.useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    if (!dragHasFiles(e)) return;
+    const nextTarget = e.relatedTarget as Node | null;
+    // Ignore dragleave moving between children inside the drop zone (prevents flicker).
+    if (nextTarget && e.currentTarget.contains(nextTarget)) return;
+    setDragActive(false);
+  }, []);
+
+  const handleDrop = React.useCallback(
+    (e: React.DragEvent<HTMLDivElement>) => {
+      if (!dragHasFiles(e)) return;
+      e.preventDefault();
+      setDragActive(false);
+      const files = extractDroppedFiles(e.dataTransfer);
+      if (files.length > 0) addPendingFiles(files);
+    },
+    [addPendingFiles],
+  );
+
+  const handleSitemapDragOverCapture = React.useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    if (!Array.from(e.dataTransfer?.types ?? []).includes(SITEMAP_DRAG_MIME)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = "copy";
+  }, []);
+
+  const handleSitemapDropCapture = React.useCallback(
+    (e: React.DragEvent<HTMLDivElement>) => {
+      if (!Array.from(e.dataTransfer?.types ?? []).includes(SITEMAP_DRAG_MIME)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const raw = e.dataTransfer.getData(SITEMAP_DRAG_MIME);
+      if (!raw) return;
+      const { nodeIds, nodes } = parseSitemapDragPayload(raw);
+      if (nodeIds.length === 0 && nodes.length === 0) return;
+      void buildSitemapDropMarkdown(nodeIds, nodes)
+        .then((mdText) => {
+          const count = nodeIds.length > 0 ? nodeIds.length : nodes.length;
+          const file = new File([mdText], sitemapRefFileName(count), { type: "text/markdown" });
+          handleTrafficSendToAgent([file], SITEMAP_DROP_PROMPT);
+        })
+        .catch((err: unknown) => {
+          toast.error("生成路径图引用失败", { description: errorMessage(err) });
+        });
+    },
+    [handleTrafficSendToAgent],
+  );
+
+  const stop = React.useCallback(async () => {
+    const id = activeIdRef.current;
+    if (!id || stoppingRef.current) return;
+    stoppingRef.current = true;
+    setStopping(true);
+    try {
+      const res = await abortSession(id);
+      if (activeIdRef.current !== id) return;
+      if (!res.was_running) {
+        // Nothing to cancel on the server: don't leave the stop button stuck.
+        stoppingRef.current = false;
+        setStopping(false);
+      }
+      // Otherwise keep stop disabled until the `done` (cancelled) event closes the run.
+    } catch (error) {
+      if (activeIdRef.current !== id) return;
+      stoppingRef.current = false;
+      setStopping(false);
+      toast.error("停止失败", { description: errorMessage(error) });
+    }
+  }, []);
+
+  const handleStopTask = React.useCallback(
+    async (entry: SubagentEntry) => {
+      const sessionId = activeIdRef.current;
+      const taskId = entry.task?.id ?? entry.agentId;
+      if (!sessionId || !taskId || stoppingTaskIdRef.current) return;
+      stoppingTaskIdRef.current = taskId;
+      setStoppingTaskId(taskId);
+      try {
+        await stopTask(sessionId, taskId);
+        if (activeIdRef.current === sessionId) void refreshTasks(sessionId);
+      } catch (error) {
+        toast.error("停止子智能体失败", { description: errorMessage(error) });
+      } finally {
+        if (stoppingTaskIdRef.current === taskId) {
+          stoppingTaskIdRef.current = null;
+          setStoppingTaskId(null);
+        }
+      }
+    },
+    [refreshTasks],
+  );
+
+  const scrollToBottom = React.useCallback((behavior: ScrollBehavior = "auto") => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior });
+    stickRef.current = true;
+    setShowScrollDown(false);
+  }, []);
+
+  const handleScroll = React.useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distance < 72;
+    stickRef.current = nearBottom;
+    setShowScrollDown(!nearBottom);
+  }, []);
+
+  // Auto-stick to the bottom as messages stream in, unless the user scrolled up.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: run state is the trigger for pinning to the bottom
+  React.useLayoutEffect(() => {
+    if (!stickRef.current) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [run.items, run.phase, loadingSession, loadError]);
+
+  const activeSession = React.useMemo(
+    () => (activeId ? (sessions.find((session) => session.id === activeId) ?? null) : null),
+    [activeId, sessions],
+  );
+  const title = activeId ? activeSession?.title || detailTitle || "新对话" : "新对话";
+
+  React.useEffect(() => {
+    document.title = activeId ? `${title} · 0xSY Agent` : "对话 · 0xSY Agent";
+  }, [activeId, title]);
+
+  const usage = run.usage;
+  const hasUsage = Boolean(
+    usage && (typeof usage.input_tokens === "number" || typeof usage.output_tokens === "number"),
+  );
+  const usageText = hasUsage
+    ? `输入 ${formatTokens(usage?.input_tokens ?? 0)} · 输出 ${formatTokens(usage?.output_tokens ?? 0)}`
+    : undefined;
+
+  const hasItems = run.items.length > 0;
+  const showTranscript = !loadingSession && !loadError && hasItems;
+
+  const subagents = React.useMemo(
+    () => buildSubagentEntries({ items: run.items, tasks: Object.values(tasksById), notifications }),
+    [run.items, tasksById, notifications],
+  );
+  const activeSubagent = React.useMemo(
+    () => (subagentKey ? (subagents.find((entry) => entry.key === subagentKey) ?? null) : null),
+    [subagentKey, subagents],
+  );
+
+  // Close the drawer if the selected subagent disappears (session switch / reset).
+  React.useEffect(() => {
+    if (subagentKey && !activeSubagent) setSubagentKey(null);
+  }, [subagentKey, activeSubagent]);
+
+  // Poll background tasks ONLY as a fallback while the events stream is not connected.
+  // While connected, `tasks` events drive the snapshot (plus one GET /tasks per (re)connect).
+  const hasActiveAsync = React.useMemo(
+    () => subagents.some((entry) => entry.async && (entry.status === "running" || entry.status === "unknown")),
+    [subagents],
+  );
+  const eventsConnected = eventsState === "connected";
+  React.useEffect(() => {
+    const id = activeId;
+    if (!id || !hasActiveAsync || !tasksSupported || eventsConnected) return;
+    const tick = () => {
+      if (activeIdRef.current === id) void refreshTasks(id);
+    };
+    tick();
+    const timer = window.setInterval(tick, 1200);
+    return () => window.clearInterval(timer);
+  }, [activeId, hasActiveAsync, tasksSupported, eventsConnected, refreshTasks]);
+
+  const showReconnecting = Boolean(activeId) && eventsState === "reconnecting";
+
+  // Low-key browser sidecar indicator: one lightweight fetch on session open, then a slow poll
+  // only if a `browser` tool has actually run in this conversation.
+  const hasBrowserTool = React.useMemo(
+    () => run.items.some((item) => item.kind === "tool" && item.name.toLowerCase() === "browser"),
+    [run.items],
+  );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: activeId intentionally refreshes browser status on session switch
+  React.useEffect(() => {
+    setBrowserStatus(null);
+    const controller = new AbortController();
+    void getBrowserStatus(controller.signal)
+      .then((status) => {
+        if (!controller.signal.aborted) setBrowserStatus(status);
+      })
+      .catch(() => {
+        // Older backend without /api/browser/status (404) — simply never show the chip.
+      });
+    return () => controller.abort();
+  }, [activeId]);
+
+  React.useEffect(() => {
+    if (!hasBrowserTool) return;
+    const controller = new AbortController();
+    const poll = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void getBrowserStatus(controller.signal)
+        .then((status) => {
+          if (!controller.signal.aborted) setBrowserStatus(status);
+        })
+        .catch(() => {
+          // Transient failure — keep showing the last known status.
+        });
+    };
+    const timer = window.setInterval(poll, 15_000);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [hasBrowserTool]);
+
+  const browserChip = React.useMemo(() => {
+    if (!browserStatus?.running) return null;
+    let label = browserStatus.title || "运行中";
+    if (browserStatus.url) {
+      try {
+        label = new URL(browserStatus.url).host || browserStatus.url;
+      } catch {
+        label = browserStatus.url;
+      }
+    }
+    const tooltip = `${[browserStatus.title, browserStatus.url].filter(Boolean).join("\n") || "浏览器正在运行"}\n点击查看 / 接管实时画面`;
+    return (
+      <button
+        type="button"
+        onClick={() => setBrowserViewOpen(true)}
+        title={tooltip}
+        data-testid="browser-status-chip"
+        aria-label={`浏览器: ${label}（打开实时画面）`}
+        className="inline-flex max-w-[14rem] items-center rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+      >
+        <Badge
+          variant="outline"
+          className="h-5 max-w-full gap-1 rounded-md px-2 text-[11px] font-normal text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        >
+          <Globe className="size-3 shrink-0 text-sky-500" aria-hidden="true" />
+          <span className="shrink-0">浏览器:</span>
+          <span className="truncate font-mono">{label}</span>
+        </Badge>
+      </button>
+    );
+  }, [browserStatus]);
+
+  // Refresh the header chip once when the live-view drawer closes (human takeover may have started Chrome).
+  const prevBrowserViewOpenRef = React.useRef(false);
+  React.useEffect(() => {
+    const prev = prevBrowserViewOpenRef.current;
+    prevBrowserViewOpenRef.current = browserViewOpen;
+    if (prev && !browserViewOpen) {
+      void getBrowserStatus()
+        .then((status) => setBrowserStatus(status))
+        .catch(() => {});
+    }
+  }, [browserViewOpen]);
+
+  const chatSideTabsBar = (
+    <div className="flex shrink-0 items-center gap-1 border-b px-2 py-1.5" data-testid="chat-side-tabs">
+      <Button
+        type="button"
+        variant={sideTab === "traffic" ? "secondary" : "ghost"}
+        size="xs"
+        onClick={() => setSideTab("traffic")}
+        aria-pressed={sideTab === "traffic"}
+        data-testid="chat-side-tab-traffic"
+        className="h-6 rounded-md px-2.5 text-[11px]"
+      >
+        流量
+      </Button>
+      <Button
+        type="button"
+        variant={sideTab === "sitemap" ? "secondary" : "ghost"}
+        size="xs"
+        onClick={() => setSideTab("sitemap")}
+        aria-pressed={sideTab === "sitemap"}
+        data-testid="chat-side-tab-sitemap"
+        className="h-6 rounded-md px-2.5 text-[11px]"
+      >
+        路径图
+      </Button>
+    </div>
+  );
+
+  const chatSidePanelContent =
+    sideTab === "traffic" ? (
+      <ChatTrafficPanel
+        sessionId={activeId}
+        entries={trafficEntries}
+        connState={trafficConnState}
+        onClose={() => setTrafficOpen(false)}
+        onSendToAgent={handleTrafficSendToAgent}
+      />
+    ) : (
+      <SitemapPanel
+        sessionId={activeId}
+        embedded
+        onRequestFloat={() => {
+          sitemapUiActions.setFloatingOpen(true);
+        }}
+        onClose={() => {
+          if (sideTab === "sitemap") setSideTab("traffic");
+        }}
+      />
+    );
+
+  return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: full-pane drag-and-drop file drop zone (pointer file drops only)
+    <div
+      className="relative flex h-full min-h-0 flex-1 flex-col"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {dragActive ? (
+        <div
+          className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-background/70 p-4 backdrop-blur-[1px]"
+          data-testid="attachment-drop-overlay"
+          aria-hidden="true"
+        >
+          <div className="flex flex-col items-center gap-2 rounded-2xl border-2 border-dashed border-primary/50 bg-card/95 px-8 py-6 text-sm font-medium text-foreground shadow-sm">
+            <Paperclip className="size-6 text-primary" />
+            <span>松开以上传文件 / 图片</span>
+          </div>
+        </div>
+      ) : null}
+      {meta ? (
+        <div className="flex shrink-0 items-center border-b bg-background/95 px-4 py-1.5 md:px-6">
+          <div className="mx-auto flex w-full max-w-3xl items-center gap-2">
+            <ChatModelBadges />
+            <div className="ml-auto flex shrink-0 items-center gap-1.5">
+              <Button
+                type="button"
+                variant={trafficOpen ? "default" : "outline"}
+                size="xs"
+                onClick={() => setTrafficOpen((v) => !v)}
+                aria-pressed={trafficOpen}
+                aria-label="流量"
+                title="查看当前会话实时流量"
+                data-testid="toggle-chat-traffic-btn"
+                className={cn(
+                  "h-6 gap-1 rounded-md px-2 text-[11px] font-normal",
+                  !trafficOpen && "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <Network className={cn("size-3", trafficOpen ? "" : "text-sky-500")} aria-hidden="true" />
+                <span className="hidden sm:inline">流量</span>
+                {currentSessionTrafficCount > 0 ? (
+                  <span
+                    data-testid="chat-traffic-count-badge"
+                    className={cn(
+                      "inline-flex min-w-4 items-center justify-center rounded-full px-1 font-mono text-[10px] leading-4 tabular-nums",
+                      trafficOpen
+                        ? "bg-primary-foreground/20 text-primary-foreground"
+                        : "bg-sky-500/15 text-sky-700 dark:text-sky-300",
+                    )}
+                  >
+                    {currentSessionTrafficCount > 99 ? "99+" : currentSessionTrafficCount}
+                  </span>
+                ) : null}
+              </Button>
+              <Button
+                type="button"
+                variant={sitemapUi.floatingOpen ? "default" : "outline"}
+                size="xs"
+                onClick={() => sitemapUiActions.toggleFloating()}
+                aria-pressed={sitemapUi.floatingOpen}
+                aria-label="路径图"
+                title="打开 JS URL 路径路线图（可拖动浮窗）"
+                data-testid="sitemap-open-btn"
+                className={cn(
+                  "h-6 gap-1 rounded-md px-2 text-[11px] font-normal",
+                  !sitemapUi.floatingOpen && "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <Waypoints className={cn("size-3", sitemapUi.floatingOpen ? "" : "text-sky-500")} aria-hidden="true" />
+                <span className="hidden sm:inline">路径图</span>
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => setBrowserViewOpen(true)}
+                title="浏览器实时画面（查看 / 人机接管）"
+                aria-label="浏览器画面"
+                data-testid="open-browser-view-btn"
+                className="h-6 gap-1 rounded-md px-2 text-[11px] font-normal text-muted-foreground hover:text-foreground"
+              >
+                <Monitor className="size-3 text-sky-500" aria-hidden="true" />
+                <span className="hidden sm:inline">浏览器画面</span>
+              </Button>
+              {browserChip}
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {showReconnecting ? (
+        <div
+          className="flex shrink-0 items-center justify-center gap-1.5 border-b bg-amber-500/10 px-4 py-1 text-[11px] text-amber-700 dark:text-amber-300"
+          role="status"
+          data-testid="events-reconnecting"
+        >
+          <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+          <span>实时连接已断开，正在重连…</span>
+        </div>
+      ) : null}
+
+      <div className="flex min-h-0 flex-1 flex-row">
+        <div className="flex min-w-0 flex-1 flex-col">
+          <div className="relative min-h-0 flex-1">
+            <div ref={scrollRef} onScroll={handleScroll} className="scrollbar-thin h-full overflow-y-auto">
+              {loadingSession ? (
+                <div
+                  className="flex h-full flex-col items-center justify-center gap-3 text-muted-foreground"
+                  role="status"
+                >
+                  <Loader2 className="size-5 animate-spin" />
+                  <span className="text-xs">正在加载对话…</span>
+                </div>
+              ) : loadError ? (
+                <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
+                  <div className="flex size-11 items-center justify-center rounded-xl border border-destructive/30 bg-destructive/10 text-destructive">
+                    <CircleAlert className="size-5" />
+                  </div>
+                  <div className="space-y-1">
+                    <p className="text-sm font-medium">加载对话失败</p>
+                    <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">{loadError}</p>
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      if (activeId) void openSession(activeId, true);
+                    }}
+                  >
+                    <RefreshCw />
+                    重试
+                  </Button>
+                </div>
+              ) : !hasItems ? (
+                <ChatEmpty onPick={(prompt) => void send(prompt)} disabled={running || posting} />
+              ) : (
+                <ChatTranscript
+                  items={run.items}
+                  phase={run.phase}
+                  running={running}
+                  onOpenSubagent={setSubagentKey}
+                  onFork={handleForkMessage}
+                  onRetry={handleRetryMessage}
+                  onEditResend={handleOpenEditResend}
+                  branchDisabled={branchBusy || loadingSession}
+                />
+              )}
+            </div>
+            {showScrollDown && showTranscript ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="icon-sm"
+                onClick={() => scrollToBottom("smooth")}
+                aria-label="回到底部"
+                title="回到底部"
+                className="absolute right-4 bottom-4 z-10 rounded-full shadow-sm sm:right-6"
+              >
+                <ArrowDown />
+              </Button>
+            ) : null}
+          </div>
+
+          <div className="shrink-0 bg-background px-4 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6 md:pb-4">
+            <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
+              {retryNotice ? (
+                <div
+                  className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+                  role="status"
+                  data-testid="llm-retry-notice"
+                  data-phase={retryNotice.phase}
+                  data-notice-kind={retryNotice.fallback ? "fallback" : "retry"}
+                >
+                  <RefreshCw className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 truncate" title={retryNotice.reason || undefined}>
+                    {retryNotice.fallback
+                      ? `正在切换到备用模型${retryNotice.model ? ` ${retryNotice.model}` : ""}…`
+                      : `模型繁忙，正在重试 ${retryNotice.attempt}${retryNotice.maxAttempts > 0 ? `/${retryNotice.maxAttempts}` : ""}…`}
+                    {retryNotice.reason ? (
+                      <span className="ml-1.5 text-amber-600/85 dark:text-amber-300/80">
+                        （{Array.from(retryNotice.reason).slice(0, 48).join("")}
+                        {Array.from(retryNotice.reason).length > 48 ? "…" : ""}）
+                      </span>
+                    ) : null}
+                  </span>
+                </div>
+              ) : null}
+              <SubagentBar
+                entries={subagents}
+                activeKey={subagentKey}
+                onSelect={setSubagentKey}
+                onStopTask={(entry) => void handleStopTask(entry)}
+                stoppingTaskId={stoppingTaskId}
+              />
+              {interrupted && activeId && !running ? (
+                <div
+                  className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+                  role="alert"
+                  data-testid="interrupted-banner"
+                >
+                  <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 break-words">{interrupted.reason || "上次运行未正常结束"}</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() => void handleContinue()}
+                    disabled={continuing}
+                    data-testid="continue-run-button"
+                    className="h-7 shrink-0 gap-1 border-amber-500/40 bg-background/70 text-amber-800 hover:bg-amber-500/15 dark:text-amber-200 dark:hover:bg-amber-500/20"
+                  >
+                    {continuing ? <Loader2 className="size-3 animate-spin" /> : null}
+                    {continuing ? "正在继续…" : "继续运行"}
+                  </Button>
+                </div>
+              ) : null}
+              <div onDragOverCapture={handleSitemapDragOverCapture} onDropCapture={handleSitemapDropCapture}>
+                <ChatComposer
+                  value={input}
+                  onChange={setInput}
+                  onSend={() => void send(input)}
+                  onInterrupt={() => void send(input, true)}
+                  running={running}
+                  stopping={stopping}
+                  posting={posting}
+                  onStop={() => void stop()}
+                  usageText={usageText}
+                  disabled={loadingSession || Boolean(loadError)}
+                  focusNonce={focusNonce}
+                  contextTokens={contextTokens}
+                  compactThreshold={compactThreshold}
+                  contextWindow={selectedModelInfo?.context_window}
+                  attachments={pendingAttachments}
+                  onAddFiles={addPendingFiles}
+                  onRemoveAttachment={removePendingAttachment}
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {trafficOpen && isDesktopSplit ? (
+          <aside
+            className="flex min-h-0 w-[400px] shrink-0 flex-col border-l bg-background xl:w-[440px] 2xl:w-[460px]"
+            data-testid="chat-traffic-aside"
+          >
+            {chatSideTabsBar}
+            <div className="flex min-h-0 flex-1 flex-col">{chatSidePanelContent}</div>
+          </aside>
+        ) : null}
+      </div>
+
+      {!isDesktopSplit ? (
+        <Sheet open={trafficOpen} onOpenChange={setTrafficOpen}>
+          <SheetContent
+            side="right"
+            showCloseButton={false}
+            className="flex w-[92vw] max-w-none flex-col gap-0 p-0 sm:max-w-none"
+            data-testid="chat-traffic-sheet"
+          >
+            <SheetTitle className="sr-only">会话流量</SheetTitle>
+            <SheetDescription className="sr-only">当前会话实时 HTTP 流量列表与请求详情</SheetDescription>
+            {chatSideTabsBar}
+            <div className="flex min-h-0 flex-1 flex-col">{chatSidePanelContent}</div>
+          </SheetContent>
+        </Sheet>
+      ) : null}
+
+      <SubagentSheet
+        open={Boolean(subagentKey && activeSubagent)}
+        onOpenChange={(next) => {
+          if (!next) setSubagentKey(null);
+        }}
+        entries={subagents}
+        activeKey={subagentKey}
+        onSelect={setSubagentKey}
+        onStopTask={(entry) => void handleStopTask(entry)}
+        stoppingTaskId={stoppingTaskId}
+      />
+
+      <Dialog
+        open={editTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !branchBusy) setEditTarget(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-lg" data-testid="edit-resend-dialog">
+          <DialogHeader>
+            <DialogTitle>编辑并重发</DialogTitle>
+            <DialogDescription>将在新分支会话中发送修改后的内容，原会话历史保持不变。</DialogDescription>
+          </DialogHeader>
+          <Textarea
+            value={editText}
+            onChange={(e) => setEditText(e.target.value)}
+            rows={6}
+            aria-label="编辑消息内容"
+            data-testid="edit-resend-textarea"
+            className="max-h-64 text-sm"
+          />
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setEditTarget(null)} disabled={branchBusy}>
+              取消
+            </Button>
+            <Button
+              type="button"
+              onClick={() => void handleSubmitEditResend()}
+              disabled={!editText.trim() || branchBusy}
+              data-testid="edit-resend-submit"
+            >
+              {branchBusy ? <Loader2 className="animate-spin" /> : <GitBranch />}
+              重发
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <BrowserViewSheet open={browserViewOpen} onOpenChange={setBrowserViewOpen} sessionId={activeId} />
+      <SitemapWorkbench sessionId={activeId} />
+    </div>
+  );
+}

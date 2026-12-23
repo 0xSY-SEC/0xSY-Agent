@@ -1,0 +1,2541 @@
+//! OpenAI-compatible Chat Completions provider (`POST {base}/v1/chat/completions`).
+//!
+//! Implements [`LlmProvider`] on top of `reqwest` (streaming via `Response::chunk()` +
+//! incremental SSE decoding, no `reqwest/stream` feature needed) while producing the same
+//! `anthropic::types::messages::Message` return type and streaming callbacks as
+//! [`super::llm::LlmClient`], so `agent_loop`, compaction and subagents consume it unchanged.
+
+use super::llm::{
+    LlmError, LlmProvider, LlmRetryConfig, LlmRetryNotice, LlmTurnRequest, LlmTurnResponse,
+    MAX_RETRY_AFTER_MS, RETRY_PHASE_FALLBACK, RETRY_PHASE_RETRY, RetrySleepFn, TextCallback,
+    ThinkingCallback,
+};
+use crate::config::Config;
+use crate::prompts::SystemPrompt;
+use anthropic::types::messages::{Message, MessageParam, ToolUnion};
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Model id prefix that routes a model to OpenAI (stripped before calling OpenAI).
+pub const OPENAI_MODEL_PREFIX: &str = "openai/";
+/// Default OpenAI API origin used when neither config nor `OPENAI_BASE_URL` is set.
+pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com";
+/// Maximum response body bytes read for error previews.
+const ERROR_BODY_READ_CAP: usize = 16 * 1024;
+/// Maximum characters of response body included in error messages.
+const ERROR_BODY_DISPLAY_CHARS: usize = 500;
+
+fn default_retry_sleep() -> RetrySleepFn {
+    std::sync::Arc::new(|delay_ms| {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        })
+    })
+}
+
+/// Resolve the OpenAI API key: non-blank `OPENAI_API_KEY` env value first, then `cfg.api_key`.
+/// Returns `None` when neither is present.
+pub fn resolve_openai_api_key(env_key: Option<&str>, cfg_key: Option<&str>) -> Option<String> {
+    env_key
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .or_else(|| cfg_key.map(str::trim).filter(|k| !k.is_empty()))
+        .map(str::to_string)
+}
+
+/// Strip an optional `openai/` routing prefix (and surrounding whitespace) from a model id.
+pub fn strip_openai_prefix(model: &str) -> String {
+    let trimmed = model.trim();
+    trimmed
+        .strip_prefix(OPENAI_MODEL_PREFIX)
+        .unwrap_or(trimmed)
+        .trim()
+        .to_string()
+}
+
+/// Resolve the OpenAI base URL (without trailing `/`) from config and `OPENAI_BASE_URL`.
+///
+/// Non-empty `cfg.base_url` wins; `OPENAI_BASE_URL` fills in when `cfg.base_url` is empty;
+/// otherwise [`DEFAULT_OPENAI_BASE_URL`].
+pub fn resolve_openai_base_url(cfg_base_url: Option<&str>, env_base_url: Option<&str>) -> String {
+    for candidate in [cfg_base_url, env_base_url].into_iter().flatten() {
+        let trimmed = candidate.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    DEFAULT_OPENAI_BASE_URL.to_string()
+}
+
+/// Build the chat completions endpoint URL from a base URL.
+///
+/// * already ends with `/chat/completions` → unchanged;
+/// * ends with `/v1` (trailing `/` tolerated) → `<base>/chat/completions`;
+/// * non-empty custom path (e.g. `http://x/custom`) → `<base>/chat/completions`;
+/// * bare origin (e.g. `http://x`) → `<base>/v1/chat/completions`.
+pub fn chat_completions_url(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return format!("{DEFAULT_OPENAI_BASE_URL}/v1/chat/completions");
+    }
+    if base.ends_with("/chat/completions") {
+        return base.to_string();
+    }
+    if base.ends_with("/v1") {
+        return format!("{base}/chat/completions");
+    }
+    let after_authority = base
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(base);
+    let has_custom_path = after_authority.contains('/');
+    if has_custom_path {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    }
+}
+
+/// Map an agent reasoning effort (`none` / `minimal` / `low` / `medium` / `high` / `xhigh` /
+/// `max` / custom) to OpenAI's `reasoning_effort` value. `None` and `"none"` yield `None`.
+pub fn map_reasoning_effort(effort: Option<&str>) -> Option<String> {
+    let raw = effort?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "none" => None,
+        "minimal" | "low" => Some("low".to_string()),
+        "medium" => Some("medium".to_string()),
+        "high" | "xhigh" | "max" => Some("high".to_string()),
+        other => Some(other.to_string()),
+    }
+}
+
+/// Flatten [`SystemPrompt`] static + dynamic sections into plain text (skips the boundary
+/// sentinel, matching `system_prompt_to_blocks` section order).
+pub fn system_prompt_text(system: &SystemPrompt) -> String {
+    let (static_sections, dynamic_sections) = system.split_at_boundary();
+    let mut parts: Vec<&str> = Vec::with_capacity(static_sections.len() + dynamic_sections.len());
+    for section in static_sections.iter().chain(dynamic_sections.iter()) {
+        if !section.trim().is_empty() {
+            parts.push(section.as_str());
+        }
+    }
+    parts.join("\n\n")
+}
+
+/// Convert an Anthropic image block JSON (`{"type":"image","source":...}`) into an OpenAI
+/// `image_url` content part when it carries a base64 payload or URL.
+fn image_block_to_openai_part(block: &Value) -> Option<Value> {
+    let source = block.get("source")?;
+    let url = match source.get("type").and_then(Value::as_str) {
+        Some("base64") => {
+            let media_type = source
+                .get("media_type")
+                .and_then(Value::as_str)
+                .unwrap_or("image/png");
+            let data = source.get("data").and_then(Value::as_str)?;
+            format!("data:{media_type};base64,{data}")
+        }
+        Some("url") => source.get("url").and_then(Value::as_str)?.to_string(),
+        _ => return None,
+    };
+    Some(json!({"type": "image_url", "image_url": {"url": url}}))
+}
+
+/// Extract text from a string-or-blocks Anthropic `content` JSON value (ignores non-text).
+fn collect_text_from_content(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => {
+            let mut out = String::new();
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) == Some("text") {
+                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                        out.push_str(text);
+                    }
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+struct ToolResultParts {
+    text: String,
+    image_parts: Vec<Value>,
+}
+
+fn tool_result_parts(block: &Value) -> ToolResultParts {
+    let text = collect_text_from_content(block.get("content"));
+    let mut image_parts = Vec::new();
+    if let Some(Value::Array(items)) = block.get("content") {
+        for item in items {
+            if item.get("type").and_then(Value::as_str) == Some("image") {
+                if let Some(part) = image_block_to_openai_part(item) {
+                    image_parts.push(part);
+                }
+            }
+        }
+    }
+    ToolResultParts { text, image_parts }
+}
+
+/// Build a `role:"user"` message from non-tool text/image parts.
+/// Pure text (no images) is merged into a plain string for maximum gateway compatibility.
+fn build_user_content_message(text: &str, image_parts: &[Value]) -> Value {
+    if image_parts.is_empty() {
+        json!({"role": "user", "content": text})
+    } else {
+        let mut parts = Vec::with_capacity(image_parts.len() + 1);
+        if !text.is_empty() {
+            parts.push(json!({"type": "text", "text": text}));
+        }
+        parts.extend(image_parts.iter().cloned());
+        json!({"role": "user", "content": parts})
+    }
+}
+
+fn push_user_message(out: &mut Vec<Value>, blocks: &[Value]) {
+    let mut text = String::new();
+    let mut image_parts = Vec::new();
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                    text.push_str(t);
+                }
+            }
+            Some("image") => {
+                if let Some(part) = image_block_to_openai_part(block) {
+                    image_parts.push(part);
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push(build_user_content_message(&text, &image_parts));
+}
+
+fn convert_user_message(content: Option<&Value>, out: &mut Vec<Value>) {
+    match content {
+        Some(Value::String(text)) => {
+            out.push(json!({"role": "user", "content": text}));
+        }
+        Some(Value::Array(blocks)) => {
+            // OpenAI requires tool messages to immediately follow the assistant tool_calls
+            // turn: emit all `role:"tool"` messages contiguously first, then any tool-result
+            // image follow-up messages, then remaining user text/images.
+            let mut tool_messages: Vec<Value> = Vec::new();
+            let mut tool_image_messages: Vec<Value> = Vec::new();
+            let mut remaining_blocks: Vec<Value> = Vec::new();
+
+            for block in blocks {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("tool_result") => {
+                        let tool_use_id = block
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let parts = tool_result_parts(block);
+                        tool_messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tool_use_id,
+                            "content": parts.text,
+                        }));
+                        if !parts.image_parts.is_empty() {
+                            let mut parts_content = Vec::with_capacity(parts.image_parts.len() + 1);
+                            parts_content.push(json!({
+                                "type": "text",
+                                "text": format!("[Tool result image for {tool_use_id}]"),
+                            }));
+                            parts_content.extend(parts.image_parts);
+                            tool_image_messages.push(json!({
+                                "role": "user",
+                                "content": parts_content,
+                            }));
+                        }
+                    }
+                    _ => remaining_blocks.push(block.clone()),
+                }
+            }
+
+            out.extend(tool_messages);
+            out.extend(tool_image_messages);
+
+            if !remaining_blocks.is_empty() {
+                push_user_message(out, &remaining_blocks);
+            }
+        }
+        _ => {
+            out.push(json!({"role": "user", "content": ""}));
+        }
+    }
+}
+
+fn convert_assistant_message(content: Option<&Value>, out: &mut Vec<Value>) {
+    let mut text = String::new();
+    let mut tool_calls = Vec::new();
+    match content {
+        Some(Value::String(s)) => text.push_str(s),
+        Some(Value::Array(blocks)) => {
+            for block in blocks {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                            text.push_str(t);
+                        }
+                    }
+                    Some("tool_use") => {
+                        let id = block.get("id").and_then(Value::as_str).unwrap_or("");
+                        let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                        let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                        let arguments = if input.is_null() {
+                            "{}".to_string()
+                        } else {
+                            serde_json::to_string(&input).unwrap_or_else(|_| "{}".to_string())
+                        };
+                        tool_calls.push(json!({
+                            "id": id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": arguments,
+                            },
+                        }));
+                    }
+                    // thinking / redacted_thinking blocks are not replayed to OpenAI.
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let content_value = if text.is_empty() && !tool_calls.is_empty() {
+        Value::Null
+    } else {
+        Value::String(text)
+    };
+    let mut message = serde_json::Map::new();
+    message.insert("role".to_string(), Value::String("assistant".to_string()));
+    message.insert("content".to_string(), content_value);
+    if !tool_calls.is_empty() {
+        message.insert("tool_calls".to_string(), Value::Array(tool_calls));
+    }
+    out.push(Value::Object(message));
+}
+
+/// Convert Anthropic `system` + `MessageParam` history into OpenAI chat `messages`.
+pub fn messages_to_openai(system: &SystemPrompt, messages: &[MessageParam]) -> Vec<Value> {
+    let mut out = Vec::new();
+    let system_text = system_prompt_text(system);
+    if !system_text.trim().is_empty() {
+        out.push(json!({"role": "system", "content": system_text}));
+    }
+
+    for message in messages {
+        let value = serde_json::to_value(message).unwrap_or(Value::Null);
+        let role = value.get("role").and_then(Value::as_str).unwrap_or("user");
+        let content = value.get("content");
+        match role {
+            "assistant" => convert_assistant_message(content, &mut out),
+            "system" => {
+                let text = collect_text_from_content(content);
+                out.push(json!({"role": "system", "content": text}));
+            }
+            // `user` and any unknown roles use user/tool conversion.
+            _ => convert_user_message(content, &mut out),
+        }
+    }
+    out
+}
+
+/// Convert Anthropic `ToolUnion` list into OpenAI `tools` entries (custom function tools).
+pub fn tools_to_openai(tools: &[ToolUnion]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for tool in tools {
+        if let ToolUnion::Custom(custom) = tool {
+            let mut function = serde_json::Map::new();
+            function.insert("name".to_string(), Value::String(custom.name.clone()));
+            if let Some(description) = custom.description.as_deref().filter(|d| !d.is_empty()) {
+                function.insert("description".to_string(), Value::String(description.to_string()));
+            }
+            let parameters =
+                serde_json::to_value(&custom.input_schema).unwrap_or_else(|_| json!({"type": "object"}));
+            function.insert("parameters".to_string(), parameters);
+            out.push(json!({"type": "function", "function": Value::Object(function)}));
+        }
+    }
+    out
+}
+
+/// Build the OpenAI Chat Completions JSON request body (always `stream: true` with
+/// `stream_options.include_usage: true`).
+pub fn build_chat_request_body(
+    model: &str,
+    max_tokens: i64,
+    system: &SystemPrompt,
+    messages: &[MessageParam],
+    tools: &[ToolUnion],
+    reasoning_effort: Option<&str>,
+) -> Value {
+    let mut body = serde_json::Map::new();
+    body.insert("model".to_string(), Value::String(strip_openai_prefix(model)));
+    body.insert("max_tokens".to_string(), json!(max_tokens.max(1)));
+    body.insert(
+        "messages".to_string(),
+        Value::Array(messages_to_openai(system, messages)),
+    );
+    body.insert("stream".to_string(), Value::Bool(true));
+    body.insert("stream_options".to_string(), json!({"include_usage": true}));
+
+    let openai_tools = tools_to_openai(tools);
+    if !openai_tools.is_empty() {
+        body.insert("tools".to_string(), Value::Array(openai_tools));
+        body.insert("tool_choice".to_string(), Value::String("auto".to_string()));
+    }
+    if let Some(effort) = map_reasoning_effort(reasoning_effort) {
+        body.insert("reasoning_effort".to_string(), Value::String(effort));
+    }
+    Value::Object(body)
+}
+
+// ---------------------------------------------------------------------------
+// Incremental SSE decoding
+// ---------------------------------------------------------------------------
+
+/// Incremental SSE line/event framer.
+///
+/// Buffers partial lines across byte chunks, strips `\r\n`, ignores comments (`: ...`) and
+/// field lines other than `data:`. Flushes accumulated `data:` fields on a blank line, at
+/// end-of-stream, or before a new `data:` field when the already-accumulated data is already a
+/// complete JSON value / `[DONE]` (tolerates gateways that omit blank lines between events).
+#[derive(Default)]
+pub struct SseDecoder {
+    line_buf: Vec<u8>,
+    data_lines: Vec<String>,
+}
+
+impl SseDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn flush_data(&mut self, out: &mut Vec<String>) {
+        if !self.data_lines.is_empty() {
+            out.push(self.data_lines.join("\n"));
+            self.data_lines.clear();
+        }
+    }
+
+    fn handle_line(&mut self, raw_line: &[u8], out: &mut Vec<String>) {
+        let mut line = String::from_utf8_lossy(raw_line).into_owned();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+        if line.is_empty() {
+            self.flush_data(out);
+            return;
+        }
+        if line.starts_with(':') {
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            let payload = rest.strip_prefix(' ').unwrap_or(rest);
+            if !self.data_lines.is_empty() {
+                let joined = self.data_lines.join("\n");
+                let trimmed = joined.trim();
+                if trimmed == "[DONE]" || serde_json::from_str::<Value>(trimmed).is_ok() {
+                    self.flush_data(out);
+                }
+            }
+            self.data_lines.push(payload.to_string());
+        }
+    }
+
+    /// Feed bytes; returns complete `data:` payloads in arrival order.
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.line_buf.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        let mut consumed = 0usize;
+        while let Some(offset) = self.line_buf[consumed..].iter().position(|b| *b == b'\n') {
+            let end = consumed + offset;
+            let line = self.line_buf[consumed..end].to_vec();
+            consumed = end + 1;
+            self.handle_line(&line, &mut out);
+        }
+        if consumed > 0 {
+            self.line_buf.drain(..consumed);
+        }
+        out
+    }
+
+    /// Flush any trailing unterminated line and remaining `data:` payload at EOF.
+    pub fn finish(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.line_buf.is_empty() {
+            let tail = std::mem::take(&mut self.line_buf);
+            self.handle_line(&tail, &mut out);
+        }
+        self.flush_data(&mut out);
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Accumulating OpenAI chunks into an Anthropic `Message`
+// ---------------------------------------------------------------------------
+
+#[derive(Default, Clone, Copy)]
+struct StreamProgress {
+    emitted_any_delta: bool,
+    saw_tool_use: bool,
+}
+
+#[derive(Default)]
+struct ToolCallAcc {
+    id: Option<String>,
+    name: String,
+    arguments: String,
+}
+
+struct StreamAccumulator {
+    id: Option<String>,
+    model: String,
+    text: String,
+    thinking: String,
+    tool_calls: BTreeMap<u64, ToolCallAcc>,
+    finish_reason: Option<String>,
+    prompt_tokens: i64,
+    cache_read_tokens: i64,
+    output_tokens: i64,
+}
+
+impl StreamAccumulator {
+    fn new(model: &str) -> Self {
+        Self {
+            id: None,
+            model: model.to_string(),
+            text: String::new(),
+            thinking: String::new(),
+            tool_calls: BTreeMap::new(),
+            finish_reason: None,
+            prompt_tokens: 0,
+            cache_read_tokens: 0,
+            output_tokens: 0,
+        }
+    }
+
+    fn apply_usage(&mut self, usage: &Value) {
+        if !usage.is_object() {
+            return;
+        }
+        if let Some(prompt) = usage
+            .get("prompt_tokens")
+            .and_then(Value::as_i64)
+            .or_else(|| usage.get("input_tokens").and_then(Value::as_i64))
+        {
+            self.prompt_tokens = prompt;
+        }
+        if let Some(completion) = usage
+            .get("completion_tokens")
+            .and_then(Value::as_i64)
+            .or_else(|| usage.get("output_tokens").and_then(Value::as_i64))
+        {
+            self.output_tokens = completion;
+        }
+        if let Some(cached) = usage
+            .get("prompt_tokens_details")
+            .and_then(|details| details.get("cached_tokens"))
+            .and_then(Value::as_i64)
+            .or_else(|| usage.get("cached_tokens").and_then(Value::as_i64))
+        {
+            self.cache_read_tokens = cached.max(0);
+        }
+    }
+
+    /// Apply one SSE `data:` payload. Returns `Ok(true)` when `[DONE]` is received.
+    fn apply_data(
+        &mut self,
+        data: &str,
+        on_text: &mut (dyn FnMut(&str) + Send),
+        on_thinking: &mut (dyn FnMut(&str) + Send),
+        progress: &mut StreamProgress,
+    ) -> Result<bool, String> {
+        let trimmed = data.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        if trimmed == "[DONE]" {
+            return Ok(true);
+        }
+        if !trimmed.starts_with('{') {
+            // Ignore non-JSON keep-alive / heartbeat payloads.
+            return Ok(false);
+        }
+        let value: Value = serde_json::from_str(trimmed)
+            .map_err(|err| format!("failed to decode OpenAI SSE chunk JSON: {err}"))?;
+
+        if value.get("choices").is_none() {
+            if let Some(error) = value.get("error") {
+                let msg = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| error.to_string());
+                return Err(format!(
+                    "OpenAI stream returned an error event: {}",
+                    truncate_for_error(&msg)
+                ));
+            }
+        }
+
+        if let Some(meta_id) = value.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            self.id = Some(meta_id.to_string());
+        }
+        if let Some(meta_model) = value.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            self.model = meta_model.to_string();
+        }
+
+        if let Some(choices) = value.get("choices").and_then(Value::as_array) {
+            if let Some(choice) = choices.first() {
+                if let Some(delta) = choice.get("delta") {
+                    let reasoning = delta
+                        .get("reasoning_content")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            delta
+                                .get("reasoning")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                        });
+                    if let Some(reasoning) = reasoning {
+                        on_thinking(reasoning);
+                        self.thinking.push_str(reasoning);
+                        progress.emitted_any_delta = true;
+                    }
+
+                    match delta.get("content") {
+                        Some(Value::String(text)) if !text.is_empty() => {
+                            on_text(text);
+                            self.text.push_str(text);
+                            progress.emitted_any_delta = true;
+                        }
+                        Some(Value::Array(parts)) => {
+                            for part in parts {
+                                if part.get("type").and_then(Value::as_str) == Some("text") {
+                                    if let Some(text) =
+                                        part.get("text").and_then(Value::as_str).filter(|s| !s.is_empty())
+                                    {
+                                        on_text(text);
+                                        self.text.push_str(text);
+                                        progress.emitted_any_delta = true;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                        if !tool_calls.is_empty() {
+                            progress.saw_tool_use = true;
+                        }
+                        for (position, tc) in tool_calls.iter().enumerate() {
+                            let index = tc
+                                .get("index")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(position as u64);
+                            let entry = self.tool_calls.entry(index).or_default();
+                            if let Some(id) = tc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                if entry.id.is_none() {
+                                    entry.id = Some(id.to_string());
+                                }
+                            }
+                            if let Some(function) = tc.get("function") {
+                                if let Some(name) =
+                                    function.get("name").and_then(Value::as_str).filter(|s| !s.is_empty())
+                                {
+                                    entry.name.push_str(name);
+                                }
+                                if let Some(args) = function.get("arguments").and_then(Value::as_str) {
+                                    entry.arguments.push_str(args);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(reason) =
+                    choice.get("finish_reason").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    self.finish_reason = Some(reason.to_string());
+                }
+            }
+        }
+
+        if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
+            self.apply_usage(usage);
+        }
+
+        Ok(false)
+    }
+
+    fn into_turn_response(self) -> Result<LlmTurnResponse, LlmError> {
+        let mut blocks = Vec::new();
+        if !self.thinking.is_empty() {
+            blocks.push(json!({"type": "thinking", "thinking": self.thinking, "signature": ""}));
+        }
+        if !self.text.is_empty() {
+            blocks.push(json!({"type": "text", "text": self.text}));
+        }
+        for (index, call) in &self.tool_calls {
+            let id = call
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("call_{index}"));
+            let raw_args = call.arguments.trim();
+            let input: Value = if raw_args.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(raw_args).map_err(|err| {
+                    LlmError::new(format!(
+                        "OpenAI tool call `{name}` (id `{id}`) returned invalid JSON arguments: {err}",
+                        name = call.name
+                    ))
+                })?
+            };
+            blocks.push(json!({"type": "tool_use", "id": id, "name": call.name, "input": input}));
+        }
+
+        let stop_reason_str = if !self.tool_calls.is_empty() {
+            "tool_use"
+        } else {
+            match self.finish_reason.as_deref() {
+                Some("length") => "max_tokens",
+                Some("tool_calls") => "tool_use",
+                _ => "end_turn",
+            }
+        };
+        let cache_read = self.cache_read_tokens.min(self.prompt_tokens).max(0);
+        let input_tokens = (self.prompt_tokens - cache_read).max(0);
+        let id = self.id.unwrap_or_else(default_message_id);
+
+        let message_json = json!({
+            "id": id,
+            "type": "message",
+            "role": "assistant",
+            "model": self.model,
+            "content": blocks,
+            "stop_reason": stop_reason_str,
+            "stop_sequence": null,
+            "usage": {
+                "input_tokens": input_tokens,
+                "output_tokens": self.output_tokens,
+                "cache_read_input_tokens": cache_read,
+                "cache_creation_input_tokens": 0,
+            },
+        });
+        let message: Message = serde_json::from_value(message_json)
+            .map_err(|err| LlmError::new(format!("failed to build assistant Message: {err}")))?;
+        let stop_reason = message.stop_reason.clone();
+        Ok(LlmTurnResponse { message, stop_reason })
+    }
+}
+
+fn default_message_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("msg_openai_{nanos}_{n}")
+}
+
+fn truncate_for_error(text: &str) -> String {
+    if text.chars().count() <= ERROR_BODY_DISPLAY_CHARS {
+        text.to_string()
+    } else {
+        text.chars().take(ERROR_BODY_DISPLAY_CHARS).collect()
+    }
+}
+
+/// Parse a non-streaming Chat Completions JSON body (fallback when a gateway ignores `stream`).
+fn parse_non_streaming_value(
+    value: &Value,
+    model: &str,
+    on_text: &mut (dyn FnMut(&str) + Send),
+    on_thinking: &mut (dyn FnMut(&str) + Send),
+) -> Result<LlmTurnResponse, String> {
+    let choice = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .ok_or_else(|| {
+            let detail = value
+                .get("error")
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| value.to_string());
+            format!("OpenAI non-streaming response has no choices: {}", truncate_for_error(&detail))
+        })?;
+
+    let msg = choice.get("message").or_else(|| choice.get("delta"));
+    let mut acc = StreamAccumulator::new(model);
+    if let Some(id) = value.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        acc.id = Some(id.to_string());
+    }
+    if let Some(m) = value.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        acc.model = m.to_string();
+    }
+    if let Some(msg) = msg {
+        if let Some(reasoning) = msg
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| msg.get("reasoning").and_then(Value::as_str).filter(|s| !s.is_empty()))
+        {
+            acc.thinking.push_str(reasoning);
+        }
+        acc.text.push_str(&collect_text_from_content(msg.get("content")));
+        if let Some(tool_calls) = msg.get("tool_calls").and_then(Value::as_array) {
+            for (position, tc) in tool_calls.iter().enumerate() {
+                let index = tc.get("index").and_then(Value::as_u64).unwrap_or(position as u64);
+                let entry = acc.tool_calls.entry(index).or_default();
+                if let Some(id) = tc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    entry.id = Some(id.to_string());
+                }
+                if let Some(function) = tc.get("function") {
+                    if let Some(name) = function.get("name").and_then(Value::as_str) {
+                        entry.name.push_str(name);
+                    }
+                    match function.get("arguments") {
+                        Some(Value::String(s)) => entry.arguments.push_str(s),
+                        Some(other) if !other.is_null() => {
+                            entry.arguments = other.to_string();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    acc.finish_reason = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
+        acc.apply_usage(usage);
+    }
+
+    if !acc.thinking.is_empty() {
+        on_thinking(&acc.thinking);
+    }
+    if !acc.text.is_empty() {
+        on_text(&acc.text);
+    }
+    acc.into_turn_response().map_err(|err| err.message)
+}
+
+// ---------------------------------------------------------------------------
+// Retry classification & backoff (aligned with `llm.rs`)
+// ---------------------------------------------------------------------------
+
+struct AttemptFailure {
+    reason: String,
+    retryable: bool,
+    retry_after_ms: Option<u64>,
+    progress: StreamProgress,
+}
+
+fn is_retryable_status(status: u16, body_preview: &str) -> bool {
+    match status {
+        400 | 401 | 403 | 404 | 422 => false,
+        429 | 500 | 502 | 503 | 504 | 529 => true,
+        _ => body_preview.to_ascii_lowercase().contains("overloaded"),
+    }
+}
+
+fn is_retryable_send_error(err: &reqwest::Error) -> bool {
+    err.is_timeout() || err.is_connect() || err.is_request() || err.is_body()
+}
+
+fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    let seconds: u64 = raw.parse().ok()?;
+    Some(seconds.saturating_mul(1_000).min(MAX_RETRY_AFTER_MS))
+}
+
+fn compute_retry_delay_ms(
+    retry: &LlmRetryConfig,
+    retry_index: u32,
+    retry_after_ms: Option<u64>,
+    jitter_fraction: f64,
+) -> u64 {
+    if let Some(server_ms) = retry_after_ms.filter(|ms| *ms > 0) {
+        return server_ms.min(MAX_RETRY_AFTER_MS);
+    }
+    let shift = retry_index.min(31);
+    let exponential = retry
+        .retry_base_ms
+        .saturating_mul(1u64.checked_shl(shift).unwrap_or(u64::MAX));
+    let capped = exponential.min(retry.retry_max_ms);
+    if capped == 0 {
+        return 0;
+    }
+    let jitter = 0.5 + 0.5 * jitter_fraction.clamp(0.0, 1.0);
+    ((capped as f64) * jitter).round().clamp(1.0, capped as f64) as u64
+}
+
+fn pseudo_random_fraction() -> f64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    x ^= x >> 33;
+    (x as f64) / (u64::MAX as f64)
+}
+
+// ---------------------------------------------------------------------------
+// OpenAiClient
+// ---------------------------------------------------------------------------
+
+/// Streaming OpenAI-compatible Chat Completions client bound to one model (with retries and
+/// fallback models). The effective model is sticky across calls once a fallback succeeds,
+/// mirroring [`super::llm::LlmClient`].
+pub struct OpenAiClient {
+    http: reqwest::Client,
+    /// Base URL without trailing `/` (endpoint path is derived per `chat_completions_url`).
+    base_url: String,
+    api_key: Option<String>,
+    model: Mutex<String>,
+    max_tokens: i64,
+    retry: LlmRetryConfig,
+    sleep: RetrySleepFn,
+}
+
+impl OpenAiClient {
+    /// Build a client from configuration (`cfg.model` `openai/` prefix stripped; `OPENAI_API_KEY`
+    /// env preferred over `cfg.api_key`; `cfg.base_url` preferred over `OPENAI_BASE_URL`).
+    pub fn from_config(cfg: &Config) -> Result<Self, LlmError> {
+        Self::from_config_with_sleep(cfg, default_retry_sleep())
+    }
+
+    /// Like [`OpenAiClient::from_config`] with an injectable backoff sleep function (tests).
+    pub fn from_config_with_sleep(cfg: &Config, sleep: RetrySleepFn) -> Result<Self, LlmError> {
+        let base_url = resolve_openai_base_url(
+            cfg.base_url.as_deref(),
+            std::env::var("OPENAI_BASE_URL").ok().as_deref(),
+        );
+        let api_key = resolve_openai_api_key(
+            std::env::var("OPENAI_API_KEY").ok().as_deref(),
+            cfg.api_key.as_deref(),
+        );
+        let http = reqwest::Client::builder().build().map_err(|err| {
+            LlmError::new(format!("failed to initialize OpenAI HTTP client: {err}"))
+        })?;
+        Ok(Self {
+            http,
+            base_url,
+            api_key,
+            model: Mutex::new(strip_openai_prefix(&cfg.model)),
+            max_tokens: cfg.max_tokens,
+            retry: LlmRetryConfig::from_config(cfg),
+            sleep,
+        })
+    }
+
+    /// Build a client from explicit parts (tests / custom transports).
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        model: impl Into<String>,
+        max_tokens: i64,
+        retry: LlmRetryConfig,
+    ) -> Result<Self, LlmError> {
+        let http = reqwest::Client::builder().build().map_err(|err| {
+            LlmError::new(format!("failed to initialize OpenAI HTTP client: {err}"))
+        })?;
+        Ok(Self::new_with_client(
+            http,
+            base_url,
+            api_key,
+            model,
+            max_tokens,
+            retry,
+            default_retry_sleep(),
+        ))
+    }
+
+    /// Build a client from an existing `reqwest::Client` (tests / custom transports).
+    pub fn new_with_client(
+        http: reqwest::Client,
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        model: impl Into<String>,
+        max_tokens: i64,
+        retry: LlmRetryConfig,
+        sleep: RetrySleepFn,
+    ) -> Self {
+        let base_url = base_url.into();
+        Self {
+            http,
+            base_url: base_url.trim().trim_end_matches('/').to_string(),
+            api_key: api_key.filter(|k| !k.trim().is_empty()),
+            model: Mutex::new(strip_openai_prefix(&model.into())),
+            max_tokens,
+            retry,
+            sleep,
+        }
+    }
+
+    /// Replace the retry / fallback configuration (builder style).
+    pub fn with_retry_config(mut self, retry: LlmRetryConfig) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// Replace the backoff sleep function (builder style; tests).
+    pub fn with_sleep(mut self, sleep: RetrySleepFn) -> Self {
+        self.sleep = sleep;
+        self
+    }
+
+    /// Replace the API key explicitly (bypasses `OPENAI_API_KEY` env lookup).
+    pub fn with_api_key(mut self, api_key: Option<String>) -> Self {
+        self.api_key = api_key.filter(|k| !k.trim().is_empty());
+        self
+    }
+
+    pub fn retry_config(&self) -> &LlmRetryConfig {
+        &self.retry
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn endpoint_url(&self) -> String {
+        chat_completions_url(&self.base_url)
+    }
+
+    pub fn current_model(&self) -> String {
+        self.model
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn model(&self) -> String {
+        self.current_model()
+    }
+
+    pub fn last_model(&self) -> String {
+        self.current_model()
+    }
+
+    pub fn set_model(&self, model: impl Into<String>) {
+        *self.model.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            strip_openai_prefix(&model.into());
+    }
+
+    pub fn max_tokens(&self) -> i64 {
+        self.max_tokens
+    }
+
+    /// Stream one model turn with retries, backoff and model fallback.
+    pub async fn stream_turn(
+        &self,
+        req: LlmTurnRequest<'_>,
+        on_text: TextCallback<'_>,
+        on_thinking: ThinkingCallback<'_>,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        let LlmTurnRequest { system, messages, tools, reasoning_effort, mut on_retry } = req;
+        let current = self.current_model();
+        let mut model_chain = vec![current];
+        for candidate in &self.retry.fallback_models {
+            let candidate = strip_openai_prefix(candidate);
+            if !candidate.is_empty() && !model_chain.iter().any(|m| m == &candidate) {
+                model_chain.push(candidate);
+            }
+        }
+        let fallback_count = model_chain.len().saturating_sub(1);
+        let mut last_error = LlmError::new("OpenAI LLM request failed without an attempt");
+
+        for (model_index, model) in model_chain.iter().enumerate() {
+            if model_index > 0 {
+                let notice = LlmRetryNotice {
+                    attempt: model_index as u32,
+                    max_attempts: fallback_count as u32,
+                    delay_ms: 0,
+                    reason: last_error.message.clone(),
+                    model: model.clone(),
+                    phase: RETRY_PHASE_FALLBACK.to_string(),
+                };
+                tracing::warn!(
+                    model = %model,
+                    attempt = notice.attempt,
+                    max_attempts = notice.max_attempts,
+                    reason = %notice.reason,
+                    "OpenAI LLM retries exhausted; switching to fallback model"
+                );
+                if let Some(callback) = on_retry.as_deref_mut() {
+                    callback(&notice);
+                }
+            }
+
+            let mut retries_done: u32 = 0;
+            loop {
+                let outcome = self
+                    .attempt_stream(
+                        model,
+                        system,
+                        messages,
+                        &tools,
+                        reasoning_effort,
+                        &mut *on_text,
+                        &mut *on_thinking,
+                    )
+                    .await;
+                match outcome {
+                    Ok(response) => {
+                        if model_index > 0 {
+                            *self
+                                .model
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) = model.clone();
+                        }
+                        return Ok(response);
+                    }
+                    Err(failure) => {
+                        if !failure.retryable {
+                            return Err(LlmError::new(failure.reason));
+                        }
+                        if failure.progress.emitted_any_delta
+                            && (!self.retry.retry_mid_stream || failure.progress.saw_tool_use)
+                        {
+                            return Err(LlmError::new(failure.reason));
+                        }
+                        if retries_done as usize >= self.retry.max_retries {
+                            last_error = LlmError::new(failure.reason);
+                            break;
+                        }
+                        retries_done += 1;
+                        let delay_ms = compute_retry_delay_ms(
+                            &self.retry,
+                            retries_done - 1,
+                            failure.retry_after_ms,
+                            pseudo_random_fraction(),
+                        );
+                        let notice = LlmRetryNotice {
+                            attempt: retries_done,
+                            max_attempts: self.retry.max_retries as u32,
+                            delay_ms,
+                            reason: failure.reason.clone(),
+                            model: model.clone(),
+                            phase: RETRY_PHASE_RETRY.to_string(),
+                        };
+                        tracing::warn!(
+                            model = %model,
+                            attempt = notice.attempt,
+                            max_attempts = notice.max_attempts,
+                            delay_ms,
+                            reason = %notice.reason,
+                            "OpenAI LLM request failed; retrying"
+                        );
+                        if let Some(callback) = on_retry.as_deref_mut() {
+                            callback(&notice);
+                        }
+                        if delay_ms > 0 {
+                            (self.sleep)(delay_ms).await;
+                        }
+                    }
+                }
+            }
+        }
+        Err(last_error)
+    }
+
+    async fn attempt_stream(
+        &self,
+        model: &str,
+        system: &SystemPrompt,
+        messages: &[MessageParam],
+        tools: &[ToolUnion],
+        reasoning_effort: Option<&str>,
+        on_text: TextCallback<'_>,
+        on_thinking: ThinkingCallback<'_>,
+    ) -> Result<LlmTurnResponse, AttemptFailure> {
+        let url = self.endpoint_url();
+        let body = build_chat_request_body(
+            model,
+            self.max_tokens,
+            system,
+            messages,
+            tools,
+            reasoning_effort,
+        );
+
+        let mut request = self
+            .http
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .json(&body);
+        if let Some(key) = self.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+            request = request.bearer_auth(key);
+        }
+
+        let mut response = request.send().await.map_err(|err| AttemptFailure {
+            reason: format!("OpenAI request could not be sent: {err}"),
+            retryable: is_retryable_send_error(&err),
+            retry_after_ms: None,
+            progress: StreamProgress::default(),
+        })?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let retry_after_ms = parse_retry_after_ms(response.headers());
+            let mut bytes = Vec::new();
+            while bytes.len() < ERROR_BODY_READ_CAP {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let remaining = ERROR_BODY_READ_CAP - bytes.len();
+                        bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                    }
+                    _ => break,
+                }
+            }
+            let mut preview = truncate_for_error(&String::from_utf8_lossy(&bytes));
+            if let Some(key) = self.api_key.as_deref().filter(|k| !k.is_empty()) {
+                if preview.contains(key) {
+                    preview = preview.replace(key, "***");
+                }
+            }
+            let reason = format!("OpenAI API HTTP {status}: {preview}");
+            let retryable = is_retryable_status(status.as_u16(), &preview);
+            return Err(AttemptFailure {
+                reason,
+                retryable,
+                retry_after_ms,
+                progress: StreamProgress::default(),
+            });
+        }
+
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if content_type.contains("application/json") && !content_type.contains("event-stream") {
+            return self
+                .consume_json_response(&mut response, model, on_text, on_thinking)
+                .await;
+        }
+
+        self.consume_sse_response(&mut response, model, on_text, on_thinking).await
+    }
+
+    async fn consume_json_response(
+        &self,
+        response: &mut reqwest::Response,
+        model: &str,
+        on_text: TextCallback<'_>,
+        on_thinking: ThinkingCallback<'_>,
+    ) -> Result<LlmTurnResponse, AttemptFailure> {
+        let mut bytes = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+                Ok(None) => break,
+                Err(err) => {
+                    return Err(AttemptFailure {
+                        reason: format!("failed reading OpenAI JSON response body: {err}"),
+                        retryable: true,
+                        retry_after_ms: None,
+                        progress: StreamProgress::default(),
+                    });
+                }
+            }
+        }
+        let value: Value = serde_json::from_slice(&bytes).map_err(|err| AttemptFailure {
+            reason: format!("failed to decode OpenAI JSON response: {err}"),
+            retryable: true,
+            retry_after_ms: None,
+            progress: StreamProgress::default(),
+        })?;
+        parse_non_streaming_value(&value, model, &mut *on_text, &mut *on_thinking).map_err(|reason| {
+            AttemptFailure {
+                reason,
+                retryable: false,
+                retry_after_ms: None,
+                progress: StreamProgress::default(),
+            }
+        })
+    }
+
+    async fn consume_sse_response(
+        &self,
+        response: &mut reqwest::Response,
+        model: &str,
+        on_text: TextCallback<'_>,
+        on_thinking: ThinkingCallback<'_>,
+    ) -> Result<LlmTurnResponse, AttemptFailure> {
+        let mut decoder = SseDecoder::new();
+        let mut acc = StreamAccumulator::new(model);
+        let mut progress = StreamProgress::default();
+
+        loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => {
+                    for data in decoder.finish() {
+                        match acc.apply_data(&data, &mut *on_text, &mut *on_thinking, &mut progress) {
+                            Ok(true) => return acc.into_turn_response().map_err(|err| AttemptFailure {
+                                reason: err.message,
+                                retryable: false,
+                                retry_after_ms: None,
+                                progress,
+                            }),
+                            Ok(false) => {}
+                            Err(reason) => {
+                                return Err(AttemptFailure {
+                                    reason,
+                                    retryable: true,
+                                    retry_after_ms: None,
+                                    progress,
+                                });
+                            }
+                        }
+                    }
+                    return acc.into_turn_response().map_err(|err| AttemptFailure {
+                        reason: err.message,
+                        retryable: false,
+                        retry_after_ms: None,
+                        progress,
+                    });
+                }
+                Err(err) => {
+                    return Err(AttemptFailure {
+                        reason: format!("OpenAI stream read failed: {err}"),
+                        retryable: true,
+                        retry_after_ms: None,
+                        progress,
+                    });
+                }
+            };
+
+            for data in decoder.push(&chunk) {
+                match acc.apply_data(&data, &mut *on_text, &mut *on_thinking, &mut progress) {
+                    Ok(true) => {
+                        return acc.into_turn_response().map_err(|err| AttemptFailure {
+                            reason: err.message,
+                            retryable: false,
+                            retry_after_ms: None,
+                            progress,
+                        });
+                    }
+                    Ok(false) => {}
+                    Err(reason) => {
+                        return Err(AttemptFailure {
+                            reason,
+                            retryable: true,
+                            retry_after_ms: None,
+                            progress,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for OpenAiClient {
+    async fn stream_turn<'a>(
+        &'a self,
+        req: LlmTurnRequest<'a>,
+        on_text: TextCallback<'a>,
+        on_thinking: ThinkingCallback<'a>,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        OpenAiClient::stream_turn(self, req, on_text, on_thinking).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prompts::SYSTEM_PROMPT_DYNAMIC_BOUNDARY;
+    use anthropic::types::messages::{
+        ContentBlock, MessageParam, StopReason, Tool, ToolInputSchema, ToolUnion,
+    };
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    // -----------------------------------------------------------------------
+    // Pure function tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn chat_completions_url_shapes() {
+        assert_eq!(chat_completions_url("http://x"), "http://x/v1/chat/completions");
+        assert_eq!(chat_completions_url("http://x/"), "http://x/v1/chat/completions");
+        assert_eq!(chat_completions_url("http://x/v1"), "http://x/v1/chat/completions");
+        assert_eq!(chat_completions_url("http://x/v1/"), "http://x/v1/chat/completions");
+        assert_eq!(
+            chat_completions_url("http://x/v1/chat/completions"),
+            "http://x/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("http://x/v1/chat/completions/"),
+            "http://x/v1/chat/completions"
+        );
+        assert_eq!(chat_completions_url("http://x/custom"), "http://x/custom/chat/completions");
+        assert_eq!(
+            chat_completions_url("https://api.deepseek.com"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("https://gateway.example.com/openai/v1"),
+            "https://gateway.example.com/openai/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn base_url_api_key_and_prefix_resolution() {
+        assert_eq!(
+            resolve_openai_base_url(Some("http://cfg/v1/"), Some("http://env")),
+            "http://cfg/v1"
+        );
+        assert_eq!(
+            resolve_openai_base_url(Some("   "), Some("http://env/v1/")),
+            "http://env/v1"
+        );
+        assert_eq!(resolve_openai_base_url(None, Some("  ")), DEFAULT_OPENAI_BASE_URL);
+        assert_eq!(resolve_openai_base_url(None, None), DEFAULT_OPENAI_BASE_URL);
+
+        assert_eq!(
+            resolve_openai_api_key(Some(" sk-env "), Some("sk-cfg")).as_deref(),
+            Some("sk-env")
+        );
+        assert_eq!(
+            resolve_openai_api_key(Some("   "), Some(" sk-cfg ")).as_deref(),
+            Some("sk-cfg")
+        );
+        assert_eq!(resolve_openai_api_key(None, Some("")), None);
+
+        assert_eq!(strip_openai_prefix("openai/gpt-4.1"), "gpt-4.1");
+        assert_eq!(strip_openai_prefix("deepseek-chat"), "deepseek-chat");
+        assert_eq!(strip_openai_prefix(" openai/vendor/model "), "vendor/model");
+    }
+
+    #[test]
+    fn reasoning_effort_mapping_table() {
+        assert_eq!(map_reasoning_effort(None), None);
+        assert_eq!(map_reasoning_effort(Some("none")), None);
+        assert_eq!(map_reasoning_effort(Some("NONE")), None);
+        assert_eq!(map_reasoning_effort(Some("minimal")), Some("low".into()));
+        assert_eq!(map_reasoning_effort(Some("low")), Some("low".into()));
+        assert_eq!(map_reasoning_effort(Some("medium")), Some("medium".into()));
+        assert_eq!(map_reasoning_effort(Some("high")), Some("high".into()));
+        assert_eq!(map_reasoning_effort(Some("xhigh")), Some("high".into()));
+        assert_eq!(map_reasoning_effort(Some("max")), Some("high".into()));
+        assert_eq!(map_reasoning_effort(Some("CustomLevel")), Some("customlevel".into()));
+    }
+
+    #[test]
+    fn messages_system_prompt_and_plain_text_merging() {
+        let mut system = SystemPrompt::new();
+        system.push_static("static part");
+        system.push_dynamic("dynamic part");
+        let messages = vec![
+            MessageParam::user("hello"),
+            MessageParam::from_raw(json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "part A "}, {"type": "text", "text": "part B"}]
+            })),
+        ];
+        let out = messages_to_openai(&system, &messages);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0]["role"], "system");
+        assert_eq!(out[0]["content"], "static part\n\ndynamic part");
+        assert!(!out[0]["content"].as_str().unwrap().contains(SYSTEM_PROMPT_DYNAMIC_BOUNDARY));
+        assert_eq!(out[1], json!({"role": "user", "content": "hello"}));
+        assert_eq!(out[2], json!({"role": "user", "content": "part A part B"}));
+
+        // Empty system prompt omits the system message.
+        let out_empty = messages_to_openai(&SystemPrompt::new(), &messages[..1]);
+        assert_eq!(out_empty.len(), 1);
+        assert_eq!(out_empty[0]["role"], "user");
+    }
+
+    #[test]
+    fn messages_user_images_become_openai_content_parts() {
+        let messages = vec![MessageParam::from_raw(json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What is in this screenshot?"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                {"type": "image", "source": {"type": "url", "url": "https://img.example/x.jpg"}}
+            ]
+        }))];
+        let out = messages_to_openai(&SystemPrompt::new(), &messages);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["role"], "user");
+        let parts = out[0]["content"].as_array().expect("image user content is array");
+        assert_eq!(parts[0], json!({"type": "text", "text": "What is in this screenshot?"}));
+        assert_eq!(
+            parts[1],
+            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}})
+        );
+        assert_eq!(
+            parts[2],
+            json!({"type": "image_url", "image_url": {"url": "https://img.example/x.jpg"}})
+        );
+    }
+
+    #[test]
+    fn messages_assistant_tool_calls_serialize_arguments_and_skip_thinking() {
+        let messages = vec![
+            MessageParam::from_raw(json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "secret chain", "signature": "sig"},
+                    {"type": "text", "text": "Let me check. "},
+                    {"type": "text", "text": "Running bash."},
+                    {"type": "tool_use", "id": "toolu_1", "name": "bash", "input": {"command": "ls -la", "timeout": 30}}
+                ]
+            })),
+            MessageParam::from_raw(json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "toolu_2", "name": "glob", "input": {"pattern": "*.rs"}}
+                ]
+            })),
+        ];
+        let out = messages_to_openai(&SystemPrompt::new(), &messages);
+        assert_eq!(out.len(), 2);
+
+        assert_eq!(out[0]["role"], "assistant");
+        assert_eq!(out[0]["content"], "Let me check. Running bash.");
+        assert!(out[0].get("thinking").is_none());
+        let tc = &out[0]["tool_calls"][0];
+        assert_eq!(tc["id"], "toolu_1");
+        assert_eq!(tc["type"], "function");
+        assert_eq!(tc["function"]["name"], "bash");
+        let args_str = tc["function"]["arguments"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(args_str).unwrap();
+        assert_eq!(parsed, json!({"command": "ls -la", "timeout": 30}));
+        assert_eq!(args_str, serde_json::to_string(&parsed).unwrap());
+
+        assert!(out[1]["content"].is_null(), "assistant content with only tool_calls is null: {}", out[1]);
+        assert_eq!(out[1]["tool_calls"][0]["function"]["name"], "glob");
+    }
+
+    #[test]
+    fn messages_tool_results_expand_and_emit_tool_images_separately() {
+        let messages = vec![
+            MessageParam::from_raw(json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": "bash", "input": {}},
+                    {"type": "tool_use", "id": "t2", "name": "browser", "input": {}}
+                ]
+            })),
+            MessageParam::from_raw(json!({
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "exit 0"},
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t2",
+                        "content": [
+                            {"type": "text", "text": "screenshot captured"},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "JPEGDATA"}}
+                        ]
+                    },
+                    {"type": "text", "text": "Continue please"}
+                ]
+            })),
+        ];
+        let out = messages_to_openai(&SystemPrompt::new(), &messages);
+        // [assistant tool_calls, tool t1, tool t2, user(tool image), user(remaining text)] = 5 messages.
+        assert_eq!(out.len(), 5, "{out:#?}");
+        assert_eq!(out[0]["role"], "assistant");
+        assert_eq!(out[0]["tool_calls"].as_array().unwrap().len(), 2);
+
+        assert_eq!(out[1], json!({"role": "tool", "tool_call_id": "t1", "content": "exit 0"}));
+        assert_eq!(
+            out[2],
+            json!({"role": "tool", "tool_call_id": "t2", "content": "screenshot captured"})
+        );
+        assert_eq!(out[3]["role"], "user");
+        assert_eq!(
+            out[3]["content"],
+            json!([
+                {"type": "text", "text": "[Tool result image for t2]"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,JPEGDATA"}}
+            ])
+        );
+        assert_eq!(out[4], json!({"role": "user", "content": "Continue please"}));
+
+        // Consecutive tool results without other user blocks produce only role:"tool" messages.
+        let only_tools = vec![MessageParam::from_raw(json!({
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "a", "content": "r1"},
+                {"type": "tool_result", "tool_use_id": "b", "content": [{"type": "text", "text": "r2"}]}
+            ]
+        }))];
+        let out2 = messages_to_openai(&SystemPrompt::new(), &only_tools);
+        assert_eq!(
+            out2,
+            vec![
+                json!({"role": "tool", "tool_call_id": "a", "content": "r1"}),
+                json!({"role": "tool", "tool_call_id": "b", "content": "r2"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn sse_decoder_handles_all_split_offsets_crlf_comments_and_batched_data() {
+        let s = "data: {\"n\":1}\r\n\r\n: keep-alive comment\r\n\r\nevent: message\ndata: {\"n\":2}\n\ndata: {\"n\":3}\n\n";
+        let expected: Vec<String> =
+            vec!["{\"n\":1}".into(), "{\"n\":2}".into(), "{\"n\":3}".into()];
+        let bytes = s.as_bytes();
+        for split in 0..=bytes.len() {
+            let mut dec = SseDecoder::new();
+            let mut got = dec.push(&bytes[..split]);
+            got.extend(dec.push(&bytes[split..]));
+            got.extend(dec.finish());
+            assert_eq!(got, expected, "split at byte {split}");
+        }
+        // 1-byte-at-a-time feeding.
+        let mut dec = SseDecoder::new();
+        let mut got = Vec::new();
+        for b in bytes {
+            got.extend(dec.push(&[*b]));
+        }
+        got.extend(dec.finish());
+        assert_eq!(got, expected);
+
+        // Multiple data: lines without blank separator are separated when each is complete JSON.
+        let mut dec2 = SseDecoder::new();
+        let mut got2 = dec2.push(b"data: {\"a\":1}\ndata: {\"b\":2}\n");
+        got2.extend(dec2.finish());
+        assert_eq!(got2, vec!["{\"a\":1}".to_string(), "{\"b\":2}".to_string()]);
+
+        // Multi-line JSON split across two data: fields of one SSE event joins with newline.
+        let mut dec3 = SseDecoder::new();
+        let mut got3 = dec3.push(b"data: {\ndata: \"text\": \"hello\"\ndata: }\n\n");
+        got3.extend(dec3.finish());
+        assert_eq!(got3.len(), 1);
+        let v: Value = serde_json::from_str(&got3[0]).unwrap();
+        assert_eq!(v["text"], "hello");
+    }
+
+    #[test]
+    fn accumulator_orders_tool_calls_synthesizes_ids_and_validates_json() {
+        let mut acc = StreamAccumulator::new("test-model");
+        let mut texts = String::new();
+        let mut thinkings = String::new();
+        let mut progress = StreamProgress::default();
+        let mut on_text = |s: &str| texts.push_str(s);
+        let mut on_thinking = |s: &str| thinkings.push_str(s);
+
+        let events = [
+            json!({"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"b\":"}}]}}]})
+                .to_string(),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_zero","function":{"name":"first","arguments":"{\"a\":1}"}}]}}]})
+                .to_string(),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"second","arguments":"2}"}}]}}]})
+                .to_string(),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":2,"id":"call_empty","function":{"name":"third","arguments":""}}]}}]})
+                .to_string(),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+        ];
+        for e in events {
+            assert!(!acc.apply_data(&e, &mut on_text, &mut on_thinking, &mut progress).unwrap());
+        }
+        assert!(progress.saw_tool_use);
+        assert!(!progress.emitted_any_delta);
+
+        let resp = acc.into_turn_response().unwrap();
+        assert_eq!(resp.stop_reason, Some(StopReason::ToolUse));
+        let tools: Vec<_> = resp.message.tool_uses().collect();
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[0].name, "first");
+        assert_eq!(tools[0].input, json!({"a": 1}));
+        assert_eq!(tools[1].id, "call_1", "missing id synthesized from index");
+        assert_eq!(tools[1].name, "second");
+        assert_eq!(tools[1].input, json!({"b": 2}));
+        assert_eq!(tools[2].name, "third");
+        assert_eq!(tools[2].input, json!({}), "empty arguments default to {{}}");
+
+        // Invalid JSON arguments surface an error.
+        let mut bad = StreamAccumulator::new("m");
+        let mut p2 = StreamProgress::default();
+        bad.apply_data(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"f","arguments":"{bad"}}]}}]}"#,
+            &mut on_text,
+            &mut on_thinking,
+            &mut p2,
+        )
+        .unwrap();
+        assert!(bad.into_turn_response().is_err());
+
+        // `reasoning` alias and `length` stop reason.
+        let mut r = StreamAccumulator::new("m");
+        let mut p3 = StreamProgress::default();
+        r.apply_data(
+            r#"{"choices":[{"delta":{"reasoning":"thinking..."}}]}"#,
+            &mut on_text,
+            &mut on_thinking,
+            &mut p3,
+        )
+        .unwrap();
+        r.apply_data(
+            r#"{"choices":[{"delta":{"content":"answer"},"finish_reason":"length"}]}"#,
+            &mut on_text,
+            &mut on_thinking,
+            &mut p3,
+        )
+        .unwrap();
+        assert!(r.apply_data("[DONE]", &mut on_text, &mut on_thinking, &mut p3).unwrap());
+        assert_eq!(thinkings, "thinking...");
+        assert_eq!(texts, "answer");
+        let r_resp = r.into_turn_response().unwrap();
+        assert_eq!(r_resp.stop_reason, Some(StopReason::MaxTokens));
+        assert!(matches!(r_resp.message.content[0], ContentBlock::Thinking(_)));
+        assert!(matches!(r_resp.message.content[1], ContentBlock::Text(_)));
+    }
+
+    #[test]
+    fn request_body_includes_function_tools_and_reasoning_effort() {
+        let schema = ToolInputSchema::from_raw(json!({
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"]
+        }));
+        let tool: ToolUnion = Tool::new("bash", schema).description("Run a shell command").into();
+        let system = SystemPrompt::from_text("sys");
+        let messages = vec![MessageParam::user("run ls")];
+
+        let body =
+            build_chat_request_body("openai/gpt-4.1", 8192, &system, &messages, &[tool], Some("xhigh"));
+        assert_eq!(body["model"], "gpt-4.1");
+        assert_eq!(body["max_tokens"], 8192);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["function"]["name"], "bash");
+        assert_eq!(body["tools"][0]["function"]["description"], "Run a shell command");
+        assert_eq!(body["tools"][0]["function"]["parameters"]["type"], "object");
+        assert_eq!(
+            body["tools"][0]["function"]["parameters"]["properties"]["command"]["type"],
+            "string"
+        );
+
+        let no_tools = build_chat_request_body("m", 100, &system, &messages, &[], Some("none"));
+        assert!(no_tools.get("tools").is_none());
+        assert!(no_tools.get("tool_choice").is_none());
+        assert!(no_tools.get("reasoning_effort").is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Local TCP mock HTTP server for offline integration tests
+    // -----------------------------------------------------------------------
+
+    #[derive(Clone)]
+    struct RecordedRequest {
+        path: String,
+        headers_lower: String,
+        body: Value,
+    }
+
+    #[derive(Clone)]
+    struct MockResponse {
+        status: u16,
+        content_type: String,
+        extra_headers: Vec<(String, String)>,
+        body: String,
+        splits: Vec<usize>,
+        truncated: bool,
+    }
+
+    impl MockResponse {
+        fn sse(body: String) -> Self {
+            Self {
+                status: 200,
+                content_type: "text/event-stream".into(),
+                extra_headers: Vec::new(),
+                body,
+                splits: Vec::new(),
+                truncated: false,
+            }
+        }
+
+        fn json(status: u16, body: Value) -> Self {
+            Self {
+                status,
+                content_type: "application/json".into(),
+                extra_headers: Vec::new(),
+                body: body.to_string(),
+                splits: Vec::new(),
+                truncated: false,
+            }
+        }
+
+        fn with_retry_after(mut self, seconds: &str) -> Self {
+            self.extra_headers.push(("Retry-After".into(), seconds.to_string()));
+            self
+        }
+
+        fn with_splits(mut self, splits: Vec<usize>) -> Self {
+            self.splits = splits;
+            self
+        }
+
+        fn truncated(mut self) -> Self {
+            self.truncated = true;
+            self
+        }
+    }
+
+    struct MockServer {
+        base_url: String,
+        requests: Arc<std::sync::Mutex<Vec<RecordedRequest>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    type ReplyHandler = dyn Fn(usize, &Value) -> MockResponse + Send + Sync;
+
+    fn find_header_end(buf: &[u8]) -> Option<usize> {
+        buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+    }
+
+    async fn read_http_request(socket: &mut TcpStream) -> Option<(String, String, Value)> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = socket.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(end) = find_header_end(&buf) {
+                break end;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = socket.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let end = (header_end + content_length).min(buf.len());
+        let body = serde_json::from_slice(&buf[header_end..end]).unwrap_or(Value::Null);
+        Some((path, head.to_ascii_lowercase(), body))
+    }
+
+    fn status_reason(status: u16) -> &'static str {
+        match status {
+            200 => "OK",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            429 => "Too Many Requests",
+            500 => "Internal Server Error",
+            502 => "Bad Gateway",
+            503 => "Service Unavailable",
+            504 => "Gateway Timeout",
+            529 => "Overloaded",
+            _ => "Error",
+        }
+    }
+
+    async fn write_mock_response(socket: &mut TcpStream, reply: MockResponse) {
+        let body_bytes = reply.body.as_bytes();
+        let declared =
+            if reply.truncated { body_bytes.len() + 100_000 } else { body_bytes.len() };
+        let mut head = format!(
+            "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {declared}\r\nconnection: close\r\n",
+            reply.status,
+            status_reason(reply.status),
+            reply.content_type
+        );
+        for (k, v) in &reply.extra_headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        if socket.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+
+        let mut offsets: Vec<usize> =
+            reply.splits.into_iter().filter(|s| *s > 0 && *s < body_bytes.len()).collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        let mut start = 0usize;
+        let mut positions = offsets;
+        positions.push(body_bytes.len());
+        for end in positions {
+            if socket.write_all(&body_bytes[start..end]).await.is_err() {
+                return;
+            }
+            start = end;
+            if end != body_bytes.len() {
+                tokio::time::sleep(Duration::from_millis(4)).await;
+            }
+        }
+        let _ = socket.flush().await;
+        let _ = socket.shutdown().await;
+    }
+
+    async fn spawn_mock_server<F>(handler: F) -> MockServer
+    where
+        F: Fn(usize, &Value) -> MockResponse + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests: Arc<std::sync::Mutex<Vec<RecordedRequest>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let handler: Arc<ReplyHandler> = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let handler = Arc::clone(&handler);
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    if let Some((path, headers_lower, body)) = read_http_request(&mut socket).await {
+                        let reply = {
+                            let mut guard = recorded.lock().unwrap();
+                            let index = guard.len();
+                            guard.push(RecordedRequest { path, headers_lower, body: body.clone() });
+                            drop(guard);
+                            handler(index, &body)
+                        };
+                        write_mock_response(&mut socket, reply).await;
+                    }
+                });
+            }
+        });
+        MockServer { base_url: format!("http://{addr}"), requests, task }
+    }
+
+    fn instant_sleep() -> (RetrySleepFn, Arc<std::sync::Mutex<Vec<u64>>>) {
+        let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&delays);
+        let sleep: RetrySleepFn = Arc::new(move |ms| {
+            recorded.lock().unwrap().push(ms);
+            Box::pin(async {})
+        });
+        (sleep, delays)
+    }
+
+    fn sse_data(value: Value) -> String {
+        format!("data: {value}\n\n")
+    }
+
+    fn text_sse_string(parts: &[&str], prompt_tokens: i64, completion_tokens: i64) -> String {
+        let mut s = String::new();
+        for part in parts {
+            s.push_str(&sse_data(json!({
+                "id": "chatcmpl-test",
+                "object": "chat.completion.chunk",
+                "model": "mock-model",
+                "choices": [{"index": 0, "delta": {"content": part}, "finish_reason": null}]
+            })));
+        }
+        s.push_str(&sse_data(json!({
+            "id": "chatcmpl-test",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        })));
+        s.push_str(&sse_data(json!({
+            "id": "chatcmpl-test",
+            "choices": [],
+            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": prompt_tokens + completion_tokens}
+        })));
+        s.push_str("data: [DONE]\n\n");
+        s
+    }
+
+    fn test_openai_client(
+        server: &MockServer,
+        model: &str,
+        key: &str,
+        max_retries: usize,
+        fallback: Vec<&str>,
+        sleep: RetrySleepFn,
+    ) -> OpenAiClient {
+        let retry = LlmRetryConfig {
+            max_retries,
+            retry_base_ms: 50,
+            retry_max_ms: 200,
+            fallback_models: fallback.into_iter().map(str::to_string).collect(),
+            retry_mid_stream: false,
+        };
+        OpenAiClient::new(
+            server.base_url.clone(),
+            Some(key.to_string()),
+            model.to_string(),
+            4096,
+            retry,
+        )
+        .unwrap()
+        .with_sleep(sleep)
+    }
+
+    async fn run_turn(
+        client: &OpenAiClient,
+        messages: &[MessageParam],
+        tools: Vec<ToolUnion>,
+        effort: Option<&str>,
+    ) -> (Result<LlmTurnResponse, LlmError>, String, String, Vec<LlmRetryNotice>) {
+        let system = SystemPrompt::from_text("You are a helpful assistant.");
+        let mut text = String::new();
+        let mut thinking = String::new();
+        let mut notices = Vec::new();
+        let mut on_text = |s: &str| text.push_str(s);
+        let mut on_thinking = |s: &str| thinking.push_str(s);
+        let mut on_retry = |n: &LlmRetryNotice| notices.push(n.clone());
+        let result = {
+            let req = LlmTurnRequest {
+                system: &system,
+                messages,
+                tools,
+                reasoning_effort: effort,
+                on_retry: Some(&mut on_retry),
+            };
+            client.stream_turn(req, &mut on_text, &mut on_thinking).await
+        };
+        (result, text, thinking, notices)
+    }
+
+    // -----------------------------------------------------------------------
+    // HTTP integration tests (all offline)
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn http_basic_text_streaming_auth_usage_and_request_shape() {
+        let raw = text_sse_string(&["Hello", ", ", "world!"], 42, 7);
+        // Also test \r\n line endings, keep-alive comments, and multiple events in one write.
+        let raw_crlf =
+            raw.replace('\n', "\r\n").replace("data: [DONE]", ": ping\r\n\r\ndata: [DONE]");
+        let splits = vec![13, 27, 44, 59, 90, 120, 133, 210, raw_crlf.len() / 2];
+
+        let server = spawn_mock_server(move |_idx, _body| {
+            MockResponse::sse(raw_crlf.clone()).with_splits(splits.clone())
+        })
+        .await;
+
+        let (sleep, delays) = instant_sleep();
+        let client =
+            test_openai_client(&server, "openai/mock-main", "sk-openai-fake-key-123", 2, vec![], sleep);
+        assert_eq!(client.model(), "mock-main", "openai/ prefix stripped from effective model");
+
+        let messages = vec![MessageParam::user("Hi there")];
+        let (result, text, _thinking, notices) =
+            run_turn(&client, &messages, Vec::new(), Some("xhigh")).await;
+        let resp = result.expect("text stream succeeds");
+        assert_eq!(text, "Hello, world!");
+        assert_eq!(resp.message.text(), "Hello, world!");
+        assert_eq!(resp.stop_reason, Some(StopReason::EndTurn));
+        assert_eq!(resp.message.stop_reason, Some(StopReason::EndTurn));
+        assert_eq!(resp.message.usage.input_tokens, 42);
+        assert_eq!(resp.message.usage.output_tokens, 7);
+        assert!(notices.is_empty());
+        assert!(delays.lock().unwrap().is_empty());
+
+        let reqs = server.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].path, "/v1/chat/completions");
+        assert!(
+            reqs[0].headers_lower.contains("authorization: bearer sk-openai-fake-key-123"),
+            "Authorization header sent: {}",
+            reqs[0].headers_lower
+        );
+        assert_eq!(reqs[0].body["stream"], true);
+        assert_eq!(reqs[0].body["stream_options"]["include_usage"], true);
+        assert_eq!(reqs[0].body["model"], "mock-main");
+        assert_eq!(reqs[0].body["reasoning_effort"], "high");
+        assert!(reqs[0].body.get("tools").is_none());
+        assert_eq!(reqs[0].body["messages"][0]["role"], "system");
+        assert_eq!(reqs[0].body["messages"][1]["role"], "user");
+    }
+
+    #[tokio::test]
+    async fn http_tool_calls_two_indices_three_argument_shards() {
+        let mut s = String::new();
+        // index 1 arrives first, then index 0, each arguments in multiple shards.
+        let tc_deltas = vec![
+            json!({"tool_calls":[{"index":1,"id":"call_B","type":"function","function":{"name":"write_file","arguments":"{\"path\":"}}]}),
+            json!({"tool_calls":[{"index":0,"id":"call_A","type":"function","function":{"name":"bash","arguments":"{\"command\":"}}]}),
+            json!({"tool_calls":[{"index":1,"function":{"arguments":"\"/tmp/a.txt\","}}]}),
+            json!({"tool_calls":[{"index":0,"function":{"arguments":"\"echo "}}]}),
+            json!({"tool_calls":[{"index":1,"function":{"arguments":"\"content\":\"hi\"}"}}]}),
+            json!({"tool_calls":[{"index":0,"function":{"arguments":"hi"}}]}),
+            json!({"tool_calls":[{"index":0,"function":{"arguments":"\""}}]}),
+            json!({"tool_calls":[{"index":0,"function":{"arguments":",\"cwd\":\"/tmp\"}"}}]}),
+        ];
+        for d in tc_deltas {
+            s.push_str(&sse_data(json!({"choices":[{"index":0,"delta":d,"finish_reason":null}]})));
+        }
+        s.push_str(&sse_data(json!({
+            "choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],
+            "usage":{"prompt_tokens":20,"completion_tokens":15}
+        })));
+        s.push_str("data: [DONE]\n\n");
+
+        let mut cuts: Vec<usize> = (1..s.len()).step_by(17).collect();
+        cuts.push(s.len() - 1);
+        let server = spawn_mock_server(move |_idx, _body| {
+            MockResponse::sse(s.clone()).with_splits(cuts.clone())
+        })
+        .await;
+
+        let (sleep, _delays) = instant_sleep();
+        let client = test_openai_client(&server, "openai/tool-model", "sk-tools-key", 2, vec![], sleep);
+        let schema = ToolInputSchema::from_raw(
+            json!({"type":"object","properties":{"command":{"type":"string"}}}),
+        );
+        let tools = vec![
+            Tool::new("bash", schema).description("Run bash").into(),
+            Tool::new("write_file", ToolInputSchema::new()).into(),
+        ];
+        let messages = vec![MessageParam::user("use tools")];
+        let (result, text, _thinking, notices) = run_turn(&client, &messages, tools, None).await;
+        let resp = result.expect("tool calls stream succeeds");
+        assert_eq!(text, "");
+        assert!(notices.is_empty());
+        assert_eq!(resp.stop_reason, Some(StopReason::ToolUse));
+
+        let tool_blocks: Vec<_> = resp
+            .message
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolUse(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_blocks.len(), 2, "two tool_use blocks, sorted by index");
+        assert_eq!(resp.message.content.len(), 2);
+        assert_eq!(tool_blocks[0].id, "call_A");
+        assert_eq!(tool_blocks[0].name, "bash");
+        assert_eq!(tool_blocks[0].input, json!({"command": "echo hi", "cwd": "/tmp"}));
+        assert_eq!(tool_blocks[1].id, "call_B");
+        assert_eq!(tool_blocks[1].name, "write_file");
+        assert_eq!(tool_blocks[1].input, json!({"path": "/tmp/a.txt", "content": "hi"}));
+
+        let reqs = server.requests.lock().unwrap();
+        assert_eq!(reqs[0].body["tool_choice"], "auto");
+        assert_eq!(reqs[0].body["tools"][0]["type"], "function");
+        assert_eq!(reqs[0].body["tools"][0]["function"]["name"], "bash");
+        assert_eq!(reqs[0].body["tools"][1]["function"]["name"], "write_file");
+    }
+
+    #[tokio::test]
+    async fn http_429_retry_after_zero_twice_then_200_and_two_retry_notices() {
+        let server = spawn_mock_server(|index, _body| {
+            if index < 2 {
+                MockResponse::json(
+                    429,
+                    json!({"error": {"message": "rate limit exceeded", "type": "rate_limit_error"}}),
+                )
+                .with_retry_after("0")
+            } else {
+                MockResponse::sse(text_sse_string(&["Recovered", " fine"], 5, 3))
+            }
+        })
+        .await;
+
+        let (sleep, delays) = instant_sleep();
+        let client = test_openai_client(&server, "openai/retry-model", "sk-retry-key", 4, vec![], sleep);
+        let messages = vec![MessageParam::user("ping")];
+        let (result, text, _thinking, notices) = run_turn(&client, &messages, Vec::new(), None).await;
+
+        assert_eq!(result.expect("retry recovers").message.text(), "Recovered fine");
+        assert_eq!(text, "Recovered fine");
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert_eq!(notices[0].phase, crate::providers::llm::RETRY_PHASE_RETRY);
+        assert_eq!(notices[0].phase, "retry");
+        assert_eq!(notices[1].phase, "retry");
+        assert_eq!(notices[0].attempt, 1);
+        assert_eq!(notices[1].attempt, 2);
+        assert_eq!(notices[0].max_attempts, 4);
+        assert!(notices[0].reason.contains("429"), "{}", notices[0].reason);
+        assert_eq!(notices[0].model, "retry-model");
+        assert_eq!(server.requests.lock().unwrap().len(), 3, "exactly 3 HTTP requests");
+        assert_eq!(delays.lock().unwrap().len(), 2, "two sleeps via injected sleep fn");
+        assert_eq!(client.model(), "retry-model");
+    }
+
+    #[tokio::test]
+    async fn http_400_not_retried_and_key_never_leaks() {
+        let secret_marker = "sk-test-sensitive-marker-778899";
+        let server = spawn_mock_server(move |_index, _body| {
+            MockResponse::json(
+                400,
+                json!({"error": {"message": "bad request from mock gateway", "detail": secret_marker}}),
+            )
+        })
+        .await;
+
+        let (sleep, delays) = instant_sleep();
+        let client = test_openai_client(&server, "openai/bad-req-model", secret_marker, 5, vec![], sleep);
+        let messages = vec![MessageParam::user("hi")];
+        let (result, text, _thinking, notices) = run_turn(&client, &messages, Vec::new(), None).await;
+
+        let err = match result {
+            Ok(_) => panic!("400 must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(server.requests.lock().unwrap().len(), 1, "400 is never retried");
+        assert!(notices.is_empty());
+        assert!(delays.lock().unwrap().is_empty());
+        assert!(text.is_empty());
+        assert!(err.message.contains("400"), "error includes HTTP status: {}", err.message);
+        assert!(
+            !err.message.contains(secret_marker),
+            "API key redacted from error body: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn http_fallback_switches_model_and_sticks_and_strips_prefix() {
+        let server = spawn_mock_server(|_index, body| {
+            let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+            match model {
+                "bad-model" => {
+                    MockResponse::json(500, json!({"error": {"message": "internal failure"}}))
+                }
+                "good-model" | "plain-backup" => {
+                    MockResponse::sse(text_sse_string(&["MOCK_OK"], 3, 2))
+                }
+                other => MockResponse::json(
+                    404,
+                    json!({"error": {"message": format!("unexpected model {other}")}}),
+                ),
+            }
+        })
+        .await;
+
+        let (sleep, _delays) = instant_sleep();
+        let client = test_openai_client(
+            &server,
+            "openai/bad-model",
+            "sk-fb-key",
+            1, // max_retries = 1 -> 1 initial + 1 retry = 2 bad-model attempts before fallback
+            vec!["openai/good-model"],
+            sleep,
+        );
+
+        let messages = vec![MessageParam::user("turn 1")];
+        let (result, text, _t, notices) = run_turn(&client, &messages, Vec::new(), None).await;
+        assert_eq!(result.expect("fallback succeeds").message.text(), "MOCK_OK");
+        assert_eq!(text, "MOCK_OK");
+        let phases: Vec<&str> = notices.iter().map(|n| n.phase.as_str()).collect();
+        assert_eq!(
+            phases,
+            vec!["retry", crate::providers::llm::RETRY_PHASE_FALLBACK],
+            "{notices:?}"
+        );
+        assert_eq!(notices[0].model, "bad-model");
+        assert_eq!(notices[1].model, "good-model");
+        assert_eq!(client.model(), "good-model", "client effective model sticks to fallback");
+
+        {
+            let reqs = server.requests.lock().unwrap();
+            assert_eq!(reqs.len(), 3, "2 bad-model attempts + 1 good-model");
+            assert_eq!(reqs[0].body["model"], "bad-model");
+            assert_eq!(reqs[1].body["model"], "bad-model");
+            assert_eq!(reqs[2].body["model"], "good-model");
+        }
+
+        // Next request goes directly to good-model without new notices.
+        let messages2 = vec![MessageParam::user("turn 2")];
+        let (result2, text2, _t2, notices2) = run_turn(&client, &messages2, Vec::new(), None).await;
+        assert!(result2.is_ok());
+        assert_eq!(text2, "MOCK_OK");
+        assert!(notices2.is_empty());
+        {
+            let reqs = server.requests.lock().unwrap();
+            assert_eq!(reqs.len(), 4);
+            assert_eq!(reqs[3].body["model"], "good-model");
+        }
+
+        // Unprefixed fallback model id is sent verbatim to the OpenAI endpoint.
+        let (sleep2, _d2) = instant_sleep();
+        let client2 =
+            test_openai_client(&server, "bad-model", "sk-fb-key", 0, vec!["plain-backup"], sleep2);
+        let messages3 = vec![MessageParam::user("turn 3")];
+        let (result3, _t3, _th3, notices3) = run_turn(&client2, &messages3, Vec::new(), None).await;
+        assert!(result3.is_ok());
+        assert_eq!(notices3.len(), 1);
+        assert_eq!(notices3[0].phase, crate::providers::llm::RETRY_PHASE_FALLBACK);
+        let reqs = server.requests.lock().unwrap();
+        let last = reqs.last().unwrap();
+        assert_eq!(last.body["model"], "plain-backup");
+    }
+
+    #[tokio::test]
+    async fn http_reasoning_content_emits_thinking_before_text_and_callbacks() {
+        let mut s = String::new();
+        s.push_str(&sse_data(json!({"choices":[{"delta":{"reasoning_content":"Let me "},"finish_reason":null}]})));
+        s.push_str(&sse_data(json!({"choices":[{"delta":{"reasoning_content":"think."},"finish_reason":null}]})));
+        s.push_str(&sse_data(json!({"choices":[{"delta":{"content":"Final "},"finish_reason":null}]})));
+        s.push_str(&sse_data(json!({"choices":[{"delta":{"content":"answer"},"finish_reason":null}]})));
+        s.push_str(&sse_data(json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":9}})));
+        s.push_str("data: [DONE]\n\n");
+        let body_s = s.clone();
+
+        let server = spawn_mock_server(move |_idx, _body| MockResponse::sse(body_s.clone())).await;
+        let (sleep, _d) = instant_sleep();
+        let client = test_openai_client(&server, "openai/reasoner", "sk-r", 1, vec![], sleep);
+        let messages = vec![MessageParam::user("think please")];
+        let (result, text, thinking, _n) = run_turn(&client, &messages, Vec::new(), Some("medium")).await;
+
+        let resp = result.unwrap();
+        assert_eq!(thinking, "Let me think.");
+        assert_eq!(text, "Final answer");
+        assert_eq!(resp.message.content.len(), 2, "{:?}", resp.message.content);
+        match &resp.message.content[0] {
+            ContentBlock::Thinking(t) => assert_eq!(t.thinking, "Let me think."),
+            other => panic!("expected thinking block first, got {other:?}"),
+        }
+        match &resp.message.content[1] {
+            ContentBlock::Text(t) => assert_eq!(t.text, "Final answer"),
+            other => panic!("expected text block second, got {other:?}"),
+        }
+        assert_eq!(resp.message.text(), "Final answer");
+        assert_eq!(resp.stop_reason, Some(StopReason::EndTurn));
+        assert_eq!(resp.message.usage.input_tokens, 12);
+        assert_eq!(resp.message.usage.output_tokens, 9);
+        assert_eq!(server.requests.lock().unwrap()[0].body["reasoning_effort"], "medium");
+    }
+
+    #[tokio::test]
+    async fn http_non_streaming_json_fallback_text_and_tool_calls() {
+        let server = spawn_mock_server(|_idx, body| {
+            if body.get("messages").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0) > 2 {
+                MockResponse::json(
+                    200,
+                    json!({
+                        "id": "chatcmpl-ns2",
+                        "object": "chat.completion",
+                        "model": "ns-model",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_ns1",
+                                    "type": "function",
+                                    "function": {"name": "bash", "arguments": "{\"command\":\"pwd\"}"}
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {"prompt_tokens": 15, "completion_tokens": 6}
+                    }),
+                )
+            } else {
+                MockResponse::json(
+                    200,
+                    json!({
+                        "id": "chatcmpl-ns1",
+                        "object": "chat.completion",
+                        "model": "ns-model",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "NON_STREAM_OK",
+                                "reasoning_content": "brief thought"
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 11, "completion_tokens": 5}
+                    }),
+                )
+            }
+        })
+        .await;
+
+        let (sleep, _d) = instant_sleep();
+        let client = test_openai_client(&server, "ns-model", "sk-ns", 1, vec![], sleep);
+
+        let m1 = vec![MessageParam::user("hi")];
+        let (r1, text1, think1, _n1) = run_turn(&client, &m1, Vec::new(), None).await;
+        let resp1 = r1.expect("non-streaming text fallback works");
+        assert_eq!(text1, "NON_STREAM_OK");
+        assert_eq!(think1, "brief thought");
+        assert_eq!(resp1.message.text(), "NON_STREAM_OK");
+        assert_eq!(resp1.stop_reason, Some(StopReason::EndTurn));
+        assert_eq!(resp1.message.usage.input_tokens, 11);
+        assert_eq!(resp1.message.usage.output_tokens, 5);
+        assert!(matches!(resp1.message.content[0], ContentBlock::Thinking(_)));
+        assert!(matches!(resp1.message.content[1], ContentBlock::Text(_)));
+
+        let m2 = vec![
+            MessageParam::user("first"),
+            MessageParam::assistant("reply"),
+            MessageParam::user("now call tool"),
+        ];
+        let (r2, _t2, _th2, _n2) = run_turn(&client, &m2, Vec::new(), None).await;
+        let resp2 = r2.expect("non-streaming tool_calls fallback works");
+        assert_eq!(resp2.stop_reason, Some(StopReason::ToolUse));
+        let tools: Vec<_> = resp2.message.tool_uses().collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].id, "call_ns1");
+        assert_eq!(tools[0].name, "bash");
+        assert_eq!(tools[0].input, json!({"command": "pwd"}));
+    }
+
+    #[tokio::test]
+    async fn http_mid_stream_disconnect_respects_retry_mid_stream_and_tool_use_gates() {
+        // Partial SSE (text delta emitted, no finish_reason), with Content-Length larger than body.
+        let partial_text = sse_data(json!({
+            "choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]
+        }));
+
+        // Case A: retry_mid_stream = false -> error after 1 request, text already emitted.
+        let s_a = partial_text.clone();
+        let server_a = spawn_mock_server(move |_idx, _b| MockResponse::sse(s_a.clone()).truncated()).await;
+        let (sleep_a, _da) = instant_sleep();
+        let client_a = test_openai_client(&server_a, "m", "k", 3, vec![], sleep_a);
+        let msgs = vec![MessageParam::user("hi")];
+        let (res_a, text_a, _th, notices_a) = run_turn(&client_a, &msgs, Vec::new(), None).await;
+        assert!(res_a.is_err());
+        assert_eq!(text_a, "partial");
+        assert!(notices_a.is_empty());
+        assert_eq!(server_a.requests.lock().unwrap().len(), 1);
+
+        // Case B: retry_mid_stream = true and NO tool_use -> retries and succeeds.
+        let server_b = spawn_mock_server(move |index, _b| {
+            if index == 0 {
+                MockResponse::sse(partial_text.clone()).truncated()
+            } else {
+                MockResponse::sse(text_sse_string(&["Complete answer"], 4, 3))
+            }
+        })
+        .await;
+        let (sleep_b, _db) = instant_sleep();
+        let mut retry_b = LlmRetryConfig::default();
+        retry_b.max_retries = 2;
+        retry_b.retry_mid_stream = true;
+        let client_b = OpenAiClient::new(
+            server_b.base_url.clone(),
+            Some("k".to_string()),
+            "m".to_string(),
+            1024,
+            retry_b,
+        )
+        .unwrap()
+        .with_sleep(sleep_b);
+        let (res_b, text_b, _thb, notices_b) = run_turn(&client_b, &msgs, Vec::new(), None).await;
+        assert_eq!(
+            res_b.expect("mid-stream retry allowed").message.text(),
+            "Complete answer"
+        );
+        assert_eq!(text_b, "partialComplete answer");
+        assert_eq!(notices_b.len(), 1);
+        assert_eq!(server_b.requests.lock().unwrap().len(), 2);
+
+        // Case C: retry_mid_stream = true BUT text + tool_calls deltas were seen -> never replayed
+        // (matches llm.rs gate `emitted_any_delta && (!retry_mid_stream || saw_tool_use)`).
+        let partial_tool = format!(
+            "{}{}",
+            sse_data(json!({
+                "choices":[{"index":0,"delta":{"content":"Running a tool"},"finish_reason":null}]
+            })),
+            sse_data(json!({
+                "choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_t","function":{"name":"bash","arguments":"{\"cmd\":"}}]},"finish_reason":null}]
+            }))
+        );
+        let server_c =
+            spawn_mock_server(move |_idx, _b| MockResponse::sse(partial_tool.clone()).truncated()).await;
+        let (sleep_c, _dc) = instant_sleep();
+        let mut retry_c = LlmRetryConfig::default();
+        retry_c.max_retries = 3;
+        retry_c.retry_mid_stream = true;
+        let client_c = OpenAiClient::new(
+            server_c.base_url.clone(),
+            Some("k".to_string()),
+            "m".to_string(),
+            1024,
+            retry_c,
+        )
+        .unwrap()
+        .with_sleep(sleep_c);
+        let (res_c, _tc, _thc, notices_c) = run_turn(&client_c, &msgs, Vec::new(), None).await;
+        assert!(res_c.is_err(), "tool_use streams are never replayed on disconnect");
+        assert!(notices_c.is_empty());
+        assert_eq!(server_c.requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn retry_backoff_delay_computation_matches_llm_semantics() {
+        let retry = LlmRetryConfig {
+            max_retries: 3,
+            retry_base_ms: 500,
+            retry_max_ms: 4_000,
+            fallback_models: Vec::new(),
+            retry_mid_stream: false,
+        };
+        assert_eq!(compute_retry_delay_ms(&retry, 0, Some(5_000), 0.0), 5_000);
+        assert_eq!(compute_retry_delay_ms(&retry, 0, Some(120_000), 1.0), 60_000);
+        assert_eq!(compute_retry_delay_ms(&retry, 0, None, 1.0), 500);
+        assert_eq!(compute_retry_delay_ms(&retry, 1, None, 1.0), 1_000);
+        assert_eq!(compute_retry_delay_ms(&retry, 5, None, 1.0), 4_000);
+        assert!((0.0..1.0).contains(&pseudo_random_fraction()));
+    }
+}

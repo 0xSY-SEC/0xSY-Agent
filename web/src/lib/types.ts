@@ -1,0 +1,415 @@
+// Shared types for the 0xSY Agent Web UI. Mirrors the `oxsy web` backend contract.
+
+// ---------------------------------------------------------------------------
+// Backend metadata & sessions
+// ---------------------------------------------------------------------------
+
+export interface ToolInfo {
+  name: string;
+  description: string;
+}
+
+export interface ModelInfo {
+  id: string;
+  display_name: string;
+  reasoning_levels: string[];
+  /** Source channel slug from the gateway model routing prefix (e.g. `deepseek`, `minimax-cn`). */
+  provider?: string;
+  /** Context window size in tokens, when advertised by the backend model catalog. */
+  context_window?: number;
+}
+
+export interface Meta {
+  name: string;
+  version: string;
+  cwd: string;
+  model: string;
+  permission_mode: string;
+  coordinator_mode?: boolean;
+  tools?: ToolInfo[];
+  skills?: ToolInfo[];
+  agents?: ToolInfo[];
+  /** Normalized: always present (defaults to "none" when the backend omits it). */
+  reasoning_effort: string;
+  /** Normalized: always includes the configured `model` when non-empty. */
+  models: ModelInfo[];
+}
+
+export interface SessionSummary {
+  id: string;
+  title: string;
+  /** Unix timestamp in seconds. */
+  updated_at: number;
+  message_count: number;
+  custom_title?: boolean;
+}
+
+/** A raw Anthropic MessageParam content block (we keep it open-ended on purpose). */
+export interface RawContentBlock {
+  type: string;
+  [key: string]: unknown;
+}
+
+export type RawMessageContent = string | RawContentBlock[] | null;
+
+export interface RawMessage {
+  role: string;
+  content: RawMessageContent;
+}
+
+export interface SessionDetail {
+  id: string;
+  title: string;
+  updated_at: number;
+  messages: RawMessage[];
+  context_tokens?: number | null;
+  compact_threshold?: number;
+  interrupted?: boolean;
+  interrupted_reason?: string | null;
+}
+
+export interface Usage {
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+}
+
+// ---------------------------------------------------------------------------
+// Background subagent tasks & persisted agent transcripts
+// (GET /api/sessions/{id}/tasks, GET /api/agents/{agent_id}/transcript)
+// ---------------------------------------------------------------------------
+
+export type AgentTaskStatus = "pending" | "running" | "completed" | "failed" | "killed" | "unknown";
+
+export interface AgentTask {
+  id: string;
+  kind: string;
+  status: AgentTaskStatus;
+  description: string;
+  agent_type: string;
+  model?: string;
+  /** Unix epoch milliseconds. */
+  started_at?: number;
+  /** Unix epoch milliseconds, or null while running. */
+  ended_at?: number | null;
+  duration_ms?: number;
+  turns?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  error?: string | null;
+}
+
+export interface AgentTranscript {
+  id: string;
+  meta: Record<string, unknown> | null;
+  messages: RawMessage[];
+}
+
+/** Parsed `<task-notification>` block injected into the main transcript when a background task ends. */
+export interface TaskNotification {
+  taskId: string;
+  status: string;
+  summary?: string;
+  result?: string;
+  durationMs?: number;
+  turns?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+}
+
+// ---------------------------------------------------------------------------
+// SSE events (`GET /api/sessions/{id}/events` → long-lived text/event-stream)
+// Every event on the session stream carries a monotonic `seq`; run events also
+// carry the server-side `run_id`.
+// ---------------------------------------------------------------------------
+
+export interface ToolUsePayload {
+  id: string;
+  name: string;
+  input?: Record<string, unknown>;
+}
+
+export interface TextDeltaEvent {
+  type: "text_delta";
+  seq?: number;
+  run_id?: string;
+  turn?: number;
+  text?: string;
+}
+
+export interface ThinkingDeltaEvent {
+  type: "thinking_delta";
+  seq?: number;
+  run_id?: string;
+  turn?: number;
+  text?: string;
+}
+
+export interface AssistantMessageEvent {
+  type: "assistant_message";
+  seq?: number;
+  run_id?: string;
+  turn?: number;
+  stop_reason?: string;
+  text?: string;
+  thinking?: string;
+  tool_uses?: ToolUsePayload[];
+  usage?: Usage;
+}
+
+export interface ToolUseStartEvent {
+  type: "tool_use_start";
+  seq?: number;
+  run_id?: string;
+  turn?: number;
+  id?: string;
+  name?: string;
+  input?: Record<string, unknown>;
+}
+
+export interface ToolResultEvent {
+  type: "tool_result";
+  seq?: number;
+  run_id?: string;
+  turn?: number;
+  id?: string;
+  name?: string;
+  summary?: string;
+  is_error?: boolean;
+  duration_ms?: number;
+  content?: string;
+}
+
+export interface TurnDoneEvent {
+  type: "turn_done";
+  seq?: number;
+  run_id?: string;
+  turns?: number;
+  stop_reason?: string;
+  usage?: Usage;
+}
+
+export interface ErrorEvent {
+  type: "error";
+  seq?: number;
+  run_id?: string;
+  turn?: number;
+  message?: string;
+  cancelled?: boolean;
+}
+
+export interface DoneEvent {
+  type: "done";
+  seq?: number;
+  run_id?: string;
+  session_id?: string;
+  ok?: boolean;
+  cancelled?: boolean;
+  context_tokens?: number | null;
+  compact_threshold?: number;
+}
+
+/** Auto-generated session title pushed by the backend after summarization. */
+export interface SessionMetaEvent {
+  type: "session_meta";
+  seq?: number;
+  session_id?: string;
+  title?: string;
+}
+
+export type RunTrigger = "user" | "interrupt" | "continuation" | "auto_continue";
+
+/** A run began (user send, interrupt message, queued-inbox continuation, or auto-continuation). */
+export interface RunStartEvent {
+  type: "run_start";
+  seq?: number;
+  run_id?: string;
+  trigger?: RunTrigger | string;
+  client_id?: string;
+}
+
+/** A queued message was delivered into the conversation (next to the model's following output). */
+export interface UserMessageEvent {
+  type: "user_message";
+  seq?: number;
+  run_id?: string;
+  text?: string;
+  source?: string;
+  client_id?: string;
+}
+
+/** Full snapshot of the session's background tasks; published whenever task state changes. */
+export interface TasksEvent {
+  type: "tasks";
+  seq?: number;
+  tasks?: unknown[];
+}
+
+/** Lightweight non-blocking LLM retry / fallback-model notice (not a timeline error bubble). */
+export interface LlmRetryEvent {
+  type: "llm_retry";
+  seq?: number;
+  run_id?: string;
+  attempt?: number;
+  max_attempts?: number;
+  delay_ms?: number;
+  reason?: string;
+  model?: string;
+  phase?: "retry" | "fallback" | string;
+}
+
+/** Events forwarded from a synchronous subagent run; same shapes as top-level events, own `turn`. */
+export type SubagentInnerEvent =
+  | TextDeltaEvent
+  | ThinkingDeltaEvent
+  | ToolUseStartEvent
+  | ToolResultEvent
+  | AssistantMessageEvent
+  | TurnDoneEvent
+  | ErrorEvent
+  | DoneEvent;
+
+export interface SubagentEvent {
+  type: "subagent_event";
+  seq?: number;
+  run_id?: string;
+  parent_tool_use_id?: string;
+  agent_name?: string;
+  agent_id?: string;
+  event?: SubagentInnerEvent;
+}
+
+export type SseEvent =
+  | TextDeltaEvent
+  | ThinkingDeltaEvent
+  | AssistantMessageEvent
+  | ToolUseStartEvent
+  | ToolResultEvent
+  | TurnDoneEvent
+  | SubagentEvent
+  | ErrorEvent
+  | DoneEvent
+  | RunStartEvent
+  | UserMessageEvent
+  | TasksEvent
+  | LlmRetryEvent
+  | SessionMetaEvent;
+
+// ---------------------------------------------------------------------------
+// UI timeline
+// ---------------------------------------------------------------------------
+
+export type ToolStatus = "running" | "done" | "error";
+
+export type UserItemStatus = "sending" | "queued" | "delivered" | "failed";
+
+export interface UserItem {
+  kind: "user";
+  id: string;
+  text: string;
+  /** Client-generated id sent with POST /messages and echoed by run_start / user_message. */
+  clientId?: string;
+  /** Delivery badge for optimistic (live-sent) bubbles; absent for history items. */
+  status?: UserItemStatus;
+  /** True for the "立即打断并发送" variant (排队中（打断） while pending). */
+  queuedInterrupt?: boolean;
+  /** True when the message was delivered through the inbox queue (badge 已送达). */
+  queuedDelivery?: boolean;
+  /** Safe renderable image URLs/data URIs from user `image` blocks (never base64 text in `text`). */
+  images?: string[];
+  /** Index into `GET /api/sessions/{id}` `messages` that produced this item (history items only). */
+  sourceMessageIndex?: number;
+}
+
+export interface AssistantTextItem {
+  kind: "assistant_text";
+  id: string;
+  text: string;
+  turn?: number;
+  /** Local run generation that produced this item (prevents cross-run merging). */
+  runId?: number;
+  /** Index into `GET /api/sessions/{id}` `messages` that produced this item (history items only). */
+  sourceMessageIndex?: number;
+}
+
+export interface ThinkingItem {
+  kind: "thinking";
+  id: string;
+  text: string;
+  /** True while thinking deltas are actively streaming (drives auto-expand + live indicator). */
+  streaming?: boolean;
+  /** True when produced by the live SSE stream. */
+  live?: boolean;
+  /** Model loop turn (restarts at 1 for every user run). */
+  turn?: number;
+  /** Local run generation — bumped on every `run_start`; scopes live-thinking lookups to the current run. */
+  runId?: number;
+  /** Index into `GET /api/sessions/{id}` `messages` that produced this item (history items only). */
+  sourceMessageIndex?: number;
+}
+
+/** A child thinking block inside a subagent's own chronological timeline. */
+export interface SubagentChildThinking {
+  kind: "thinking";
+  id: string;
+  text: string;
+  turn?: number;
+  streaming?: boolean;
+}
+
+/** A child assistant text block inside a subagent's own chronological timeline. */
+export interface SubagentChildText {
+  kind: "text";
+  id: string;
+  text: string;
+  turn?: number;
+}
+
+/** One ordered entry in a subagent's conversation (tool items reuse {@link ToolItem}). */
+export type SubagentChildItem = SubagentChildThinking | SubagentChildText | ToolItem;
+
+/** Nested subagent activity attached to an `agent` tool call. */
+export interface SubagentChildren {
+  /** Chronological child timeline: thinking / text / tool steps in arrival order. */
+  items: SubagentChildItem[];
+  agentName?: string;
+  agentId?: string;
+  /** Epoch ms when the agent tool started (or the first child event arrived). */
+  startedAt?: number;
+  /** Epoch ms when the agent tool's result arrived (for elapsed-time fallback). */
+  finishedAt?: number;
+}
+
+export interface ToolItem {
+  kind: "tool";
+  id: string;
+  name: string;
+  input: Record<string, unknown>;
+  summary?: string;
+  content?: string;
+  isError?: boolean;
+  durationMs?: number;
+  status: ToolStatus;
+  /** True when produced by the live SSE stream (drives status icon styling). */
+  live?: boolean;
+  turn?: number;
+  /** Nested subagent chain (from `subagent_event`); absent for ordinary tools / history. */
+  children?: SubagentChildren;
+  /** Index into `GET /api/sessions/{id}` `messages` that produced this item (history items only). */
+  sourceMessageIndex?: number;
+}
+
+export interface NoticeItem {
+  kind: "notice";
+  id: string;
+  text: string;
+}
+
+export interface ErrorItem {
+  kind: "error";
+  id: string;
+  text: string;
+}
+
+export type TimelineItem = UserItem | AssistantTextItem | ThinkingItem | ToolItem | NoticeItem | ErrorItem;

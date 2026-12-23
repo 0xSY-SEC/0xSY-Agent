@@ -1,0 +1,13 @@
+/target/
+/ClaudeCode源码/
+/.backup/
+**/.venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+/web/node_modules/
+/web/.next/
+/web/tsconfig.tsbuildinfo
+*.log
+.DS_Store

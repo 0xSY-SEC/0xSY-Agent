@@ -1,0 +1,378 @@
+//! Attachment HTTP endpoints:
+//! - `POST /api/sessions/{id}/attachments?filename=<name>&media_type=<mime>` — raw body upload;
+//! - `GET /api/attachments/{session_id}/{file_id}` — inline download with stored MIME;
+//! - `GET /api/sessions/{id}/attachments` — list a session's attachments.
+
+use crate::attachments::{self, MAX_ATTACHMENT_BYTES};
+use crate::session;
+use crate::web::WebState;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::json;
+use std::sync::Arc;
+
+/// Upper bound enforced by axum's body buffering layer (slightly above the 20 MiB handler cap so
+/// oversized uploads reach our handler and receive a JSON 413).
+const AXUM_BODY_LIMIT: usize = 25 * 1024 * 1024;
+
+/// Attachment routes (`Arc<WebState>` is supplied by the caller / merged into the app router).
+pub fn router() -> Router<Arc<WebState>> {
+    Router::new()
+        .route(
+            "/api/sessions/{id}/attachments",
+            post(upload).get(list_session_attachments),
+        )
+        .route("/api/attachments/{session_id}/{file_id}", get(download))
+        .layer(DefaultBodyLimit::max(AXUM_BODY_LIMIT))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UploadQuery {
+    pub filename: Option<String>,
+    pub media_type: Option<String>,
+}
+
+fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+async fn upload(
+    Path(session_id): Path<String>,
+    Query(q): Query<UploadQuery>,
+    body: Bytes,
+) -> Response {
+    if let Err(e) = session::validate_session_id(&session_id) {
+        return json_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    let Some(raw_name) = q
+        .filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_error(StatusCode::BAD_REQUEST, "filename query parameter is required");
+    };
+    if body.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "empty attachment");
+    }
+    if body.len() > MAX_ATTACHMENT_BYTES {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "attachment too large (max 20MB)",
+        );
+    }
+    match attachments::store_attachment(
+        &attachments::attachments_root(),
+        &session_id,
+        raw_name,
+        q.media_type.as_deref(),
+        &body,
+    ) {
+        Ok((meta, path)) => {
+            (StatusCode::OK, Json(attachments::meta_json(&meta, &path))).into_response()
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn download(Path((session_id, file_id)): Path<(String, String)>) -> Response {
+    if let Err(e) = session::validate_session_id(&session_id) {
+        return json_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    if !attachments::is_valid_file_id(file_id.as_str()) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid file_id");
+    }
+    match attachments::load_attachment(&attachments::attachments_root(), &session_id, &file_id) {
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "attachment not found"),
+        Err(e) => {
+            if e == "invalid file_id" {
+                json_error(StatusCode::BAD_REQUEST, e)
+            } else {
+                json_error(StatusCode::INTERNAL_SERVER_ERROR, e)
+            }
+        }
+        Ok(Some((bytes, media_type, filename))) => {
+            let mut headers = HeaderMap::new();
+            let ct = HeaderValue::from_str(&media_type)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+            let cd = format!(
+                "inline; filename*=UTF-8''{}",
+                attachments::percent_encode_filename(&filename)
+            );
+            let cd_val = HeaderValue::from_str(&cd).unwrap_or_else(|_| HeaderValue::from_static("inline"));
+            headers.insert(header::CONTENT_TYPE, ct);
+            headers.insert(header::CONTENT_DISPOSITION, cd_val);
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=3600"),
+            );
+            (StatusCode::OK, headers, bytes).into_response()
+        }
+    }
+}
+
+async fn list_session_attachments(Path(session_id): Path<String>) -> Response {
+    if let Err(e) = session::validate_session_id(&session_id) {
+        return json_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    match attachments::list_session_attachments(&attachments::attachments_root(), &session_id) {
+        Ok(items) => {
+            let list: Vec<serde_json::Value> = items
+                .iter()
+                .map(|(m, p)| attachments::meta_json(m, p))
+                .collect();
+            (StatusCode::OK, Json(json!({ "attachments": list }))).into_response()
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::testing::{ScriptedProvider, TempDir};
+    use crate::config::Config;
+    use crate::mcp::McpManager;
+    use crate::tools::ToolRegistry;
+    use axum::Router as AxumRouter;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use std::path::PathBuf;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    struct SessionCleanup(PathBuf);
+    impl Drop for SessionCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_app(dir: &TempDir) -> AxumRouter {
+        let cfg = Config {
+            cwd: dir.path().to_path_buf(),
+            session_dir: Some(dir.path().join("sessions")),
+            traffic_persist: false,
+            browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
+            ..Config::default()
+        };
+        let state = Arc::new(WebState::new(
+            cfg,
+            Arc::new(ScriptedProvider::new(vec![])),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        ));
+        router().with_state(state)
+    }
+
+    fn tiny_png() -> Vec<u8> {
+        vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+            0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+            0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+            0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+            0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ]
+    }
+
+    async fn call(
+        app: &AxumRouter,
+        method: &str,
+        uri: &str,
+        body: Vec<u8>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::from(body))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+        (status, headers, bytes)
+    }
+
+    fn body_json(bytes: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(bytes).unwrap_or_else(|e| {
+            panic!("expected JSON, got {e}: {}", String::from_utf8_lossy(bytes))
+        })
+    }
+
+    #[tokio::test]
+    async fn upload_download_list_and_validation_flow() {
+        let tmp = TempDir::new("att-api");
+        let app = make_app(&tmp);
+        let sid = format!("w1bc-att-{}", Uuid::new_v4().simple());
+        let sdir = attachments::session_dir_in(&attachments::attachments_root(), &sid);
+        let _cleanup = SessionCleanup(sdir.clone());
+
+        // Upload a real PNG whose filename attempts path traversal + non-ASCII characters.
+        let png = tiny_png();
+        let raw_name = "../../子目录/evil 图.png";
+        let uri = format!(
+            "/api/sessions/{sid}/attachments?filename={}",
+            attachments::percent_encode_filename(raw_name)
+        );
+        let (st, _, body) = call(&app, "POST", &uri, png.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let up = body_json(&body);
+        assert_eq!(up["kind"], "image");
+        assert_eq!(up["media_type"], "image/png");
+        assert_eq!(up["size"], serde_json::json!(png.len()));
+        assert_eq!(up["filename"], "evil 图.png");
+        let id = up["id"].as_str().unwrap().to_string();
+        assert!(Uuid::parse_str(&id).is_ok());
+        let stored_path = PathBuf::from(up["path"].as_str().unwrap());
+        assert_eq!(stored_path.parent().unwrap(), sdir.canonicalize().unwrap());
+        assert_eq!(
+            stored_path.file_name().unwrap().to_string_lossy().to_string(),
+            id.as_str()
+        );
+
+        // Exact storage contract on disk.
+        assert_eq!(std::fs::read(sdir.join(&id)).unwrap(), png);
+        let meta_val: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(sdir.join(format!("{id}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta_val.as_object().unwrap().len(), 5);
+        assert_eq!(meta_val["id"], id.as_str());
+        assert_eq!(meta_val["kind"], "image");
+        assert_eq!(meta_val["filename"], "evil 图.png");
+
+        // Download returns exact bytes, MIME, inline disposition, cache header.
+        let dl_uri = format!("/api/attachments/{sid}/{id}");
+        let (st, headers, bytes) = call(&app, "GET", &dl_uri, Vec::new()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(bytes, png);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+            "image/png"
+        );
+        let cd = headers
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(cd.starts_with("inline; filename*=UTF-8''"), "{cd}");
+        assert!(cd.contains("%E5%9B%BE"), "{cd}");
+        assert_eq!(
+            headers.get(header::CACHE_CONTROL).unwrap().to_str().unwrap(),
+            "private, max-age=3600"
+        );
+
+        // Second file: text, inferred media_type and kind=file.
+        let uri2 = format!("/api/sessions/{sid}/attachments?filename=notes.txt");
+        let (st, _, body2) = call(&app, "POST", &uri2, b"hello attach".to_vec()).await;
+        assert_eq!(st, StatusCode::OK);
+        let up2 = body_json(&body2);
+        assert_eq!(up2["kind"], "file");
+        assert_eq!(up2["media_type"], "text/plain");
+        let id2 = up2["id"].as_str().unwrap().to_string();
+
+        // List contains both.
+        let (st, _, list_body) =
+            call(&app, "GET", &format!("/api/sessions/{sid}/attachments"), Vec::new()).await;
+        assert_eq!(st, StatusCode::OK);
+        let list_val = body_json(&list_body);
+        let arr = list_val["attachments"].as_array().unwrap();
+        assert_eq!(arr.len(), 2, "{list_val}");
+        let ids: Vec<&str> = arr.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert!(ids.contains(&id.as_str()) && ids.contains(&id2.as_str()));
+        for item in arr {
+            for key in ["id", "filename", "path", "media_type", "kind", "size"] {
+                assert!(item.get(key).is_some(), "missing {key} in {item}");
+            }
+        }
+
+        // Invalid session id / file id -> 400; missing -> 404.
+        for bad_uri in [
+            format!("/api/attachments/{sid}/.."),
+            format!("/api/attachments/{sid}/%2E%2E"),
+            format!("/api/attachments/{sid}/a.b"),
+            "/api/attachments/bad%20id/abc".to_string(),
+        ] {
+            let (st, _, b) = call(&app, "GET", &bad_uri, Vec::new()).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_uri}: {}", String::from_utf8_lossy(&b));
+        }
+        let bad_sess_uri = "/api/attachments/.. /abc".replace(' ', "%20");
+        let (st, _, _) = call(&app, "GET", &bad_sess_uri, Vec::new()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, b) = call(
+            &app,
+            "GET",
+            &format!("/api/attachments/{sid}/nonexistent-attachment-id"),
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(body_json(&b)["error"], "attachment not found");
+
+        let (st, _, b) = call(
+            &app,
+            "POST",
+            &format!("/api/sessions/{sid}/attachments?filename=empty.txt"),
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(&b)["error"], "empty attachment");
+
+        let (st, _, _) = call(
+            &app,
+            "POST",
+            &format!("/api/sessions/{sid}/attachments"),
+            b"data".to_vec(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Invalid session on upload -> 400 (no directory created).
+        let (st, _, _) = call(
+            &app,
+            "POST",
+            "/api/sessions/bad%20sess/attachments?filename=a.txt",
+            b"data".to_vec(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn upload_over_20mb_returns_413_json() {
+        let tmp = TempDir::new("att-api-big");
+        let app = make_app(&tmp);
+        let sid = format!("w1bc-att-big-{}", Uuid::new_v4().simple());
+        let sdir = attachments::session_dir_in(&attachments::attachments_root(), &sid);
+        let _cleanup = SessionCleanup(sdir.clone());
+
+        // Pure size check boundary: MAX_ATTACHMENT_BYTES itself passes validation.
+        assert_eq!(MAX_ATTACHMENT_BYTES, 20 * 1024 * 1024);
+        let oversize = vec![b'x'; MAX_ATTACHMENT_BYTES + 1];
+        let (st, _, body) = call(
+            &app,
+            "POST",
+            &format!("/api/sessions/{sid}/attachments?filename=big.bin"),
+            oversize,
+        )
+        .await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            body_json(&body)["error"],
+            "attachment too large (max 20MB)"
+        );
+        assert!(
+            !sdir.exists() || std::fs::read_dir(&sdir).unwrap().next().is_none(),
+            "oversized upload must not write files"
+        );
+    }
+}

@@ -1,0 +1,290 @@
+"use client";
+
+import { Activity, ArrowDown, ArrowUp, ArrowUpDown, Loader2, MessageSquare, SearchX } from "lucide-react";
+import { AppLink } from "@/components/app-link";
+import { Button } from "@/components/ui/button";
+import {
+  formatBytes,
+  formatClockTime,
+  isWebSocketTraffic,
+  methodBadgeClass,
+  statusColorClass,
+  type TrafficSummary,
+  trafficOwnerDotClass,
+} from "@/lib/traffic";
+import { cn } from "@/lib/utils";
+
+export type TrafficSortKey = "id" | "time" | "method" | "host" | "path" | "status" | "size" | "mime" | "duration_ms";
+export type TrafficSortDir = "asc" | "desc";
+
+export interface TrafficTableProps {
+  entries: TrafficSummary[];
+  totalCount: number;
+  loading: boolean;
+  selectedId: number | null;
+  sortKey: TrafficSortKey;
+  sortDir: TrafficSortDir;
+  onToggleSort: (key: TrafficSortKey) => void;
+  onSelect: (id: number) => void;
+  onResetFilters: () => void;
+}
+
+interface ColumnDef {
+  key: TrafficSortKey;
+  label: string;
+  className?: string;
+  align?: "left" | "right";
+}
+
+const COLUMNS: ColumnDef[] = [
+  { key: "id", label: "#", className: "w-10" },
+  { key: "time", label: "Time", className: "w-[64px]" },
+  { key: "method", label: "Method", className: "w-[62px]" },
+  { key: "host", label: "Host", className: "w-[14%]" },
+  { key: "path", label: "Path" },
+  { key: "status", label: "Status", className: "w-[50px]" },
+  { key: "size", label: "Length", className: "w-[62px]", align: "right" },
+  { key: "mime", label: "Mime", className: "w-[72px]" },
+  { key: "duration_ms", label: "Duration", className: "w-[66px]", align: "right" },
+];
+
+function StatusCell({ entry }: { entry: TrafficSummary }) {
+  const isWs = isWebSocketTraffic(entry);
+  if (entry.state === "failed") {
+    return (
+      <span
+        className="font-mono text-xs font-semibold text-red-600 dark:text-red-400"
+        title={entry.status_text || "请求失败"}
+        data-status-kind="failed"
+      >
+        ERR
+      </span>
+    );
+  }
+  if (isWs) {
+    if (entry.status !== null) {
+      return (
+        <span className={cn("font-mono text-xs font-semibold tabular-nums", statusColorClass(entry.status))}>
+          {entry.status}
+        </span>
+      );
+    }
+    return <span className="text-xs text-muted-foreground">—</span>;
+  }
+  if (entry.state === "pending") {
+    return <Loader2 className="size-3.5 animate-spin text-muted-foreground" aria-label="pending" />;
+  }
+  if (entry.status !== null) {
+    return (
+      <span
+        className={cn("font-mono text-xs font-semibold tabular-nums", statusColorClass(entry.status))}
+        title={entry.status_text || undefined}
+      >
+        {entry.status}
+      </span>
+    );
+  }
+  return <span className="text-muted-foreground">—</span>;
+}
+
+export function TrafficTable({
+  entries,
+  totalCount,
+  loading,
+  selectedId,
+  sortKey,
+  sortDir,
+  onToggleSort,
+  onSelect,
+  onResetFilters,
+}: TrafficTableProps) {
+  return (
+    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-testid="traffic-table-pane">
+      {loading && totalCount === 0 ? (
+        <div
+          className="flex h-full min-h-[200px] flex-col items-center justify-center gap-2 text-muted-foreground"
+          role="status"
+        >
+          <Loader2 className="size-4 animate-spin" />
+          <span className="text-xs">正在加载流量…</span>
+        </div>
+      ) : entries.length === 0 ? (
+        totalCount === 0 ? (
+          <div
+            className="flex h-full min-h-[260px] flex-col items-center justify-center gap-3.5 px-6 text-center"
+            data-testid="traffic-empty"
+          >
+            <div className="flex size-12 items-center justify-center rounded-2xl border bg-muted/40 text-muted-foreground">
+              <Activity className="size-5" aria-hidden="true" />
+            </div>
+            <div className="space-y-1.5">
+              <p className="text-sm font-medium">还没有捕获到浏览器流量</p>
+              <p className="mx-auto max-w-md text-xs leading-relaxed text-muted-foreground">
+                去「对话」让 Agent 使用 browser 工具打开网页后，流量会实时出现在这里
+              </p>
+            </div>
+            <Button asChild size="sm" className="mt-1 gap-1.5">
+              <AppLink href="/chat" data-testid="traffic-empty-go-chat">
+                <MessageSquare className="size-3.5" />
+                去对话
+              </AppLink>
+            </Button>
+          </div>
+        ) : (
+          <div
+            className="flex h-full min-h-[200px] flex-col items-center justify-center gap-3 px-6 text-center"
+            data-testid="traffic-no-match"
+          >
+            <SearchX className="size-5 text-muted-foreground" aria-hidden="true" />
+            <div className="space-y-1">
+              <p className="text-sm font-medium">没有匹配的请求</p>
+              <p className="text-xs text-muted-foreground">当前筛选条件过滤掉了所有已捕获的请求</p>
+            </div>
+            <Button variant="outline" size="sm" onClick={onResetFilters}>
+              重置筛选
+            </Button>
+          </div>
+        )
+      ) : (
+        <div className="scrollbar-thin min-h-0 flex-1 overflow-auto" data-testid="traffic-table-scroll">
+          <table className="w-full min-w-[640px] table-fixed border-separate border-spacing-0 text-xs">
+            <thead>
+              <tr>
+                {COLUMNS.map((col) => {
+                  const active = sortKey === col.key;
+                  const Icon = active ? (sortDir === "asc" ? ArrowUp : ArrowDown) : ArrowUpDown;
+                  return (
+                    <th
+                      key={col.key}
+                      scope="col"
+                      aria-sort={active ? (sortDir === "asc" ? "ascending" : "descending") : "none"}
+                      className={cn(
+                        "sticky top-0 z-10 border-b border-border bg-muted/95 px-2 py-2 text-[11px] font-medium whitespace-nowrap text-muted-foreground shadow-[0_1px_0_var(--border)] backdrop-blur",
+                        col.className,
+                      )}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onToggleSort(col.key)}
+                        className={cn(
+                          "flex w-full items-center gap-1 rounded-sm text-left outline-none transition-colors hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring",
+                          col.align === "right" && "justify-end",
+                          active && "font-semibold text-foreground",
+                        )}
+                        title={`按 ${col.label} 排序`}
+                      >
+                        <span>{col.label}</span>
+                        <Icon
+                          className={cn("size-3 shrink-0", active ? "opacity-100" : "opacity-45")}
+                          aria-hidden="true"
+                        />
+                      </button>
+                    </th>
+                  );
+                })}
+              </tr>
+            </thead>
+            <tbody data-testid="traffic-tbody">
+              {entries.map((entry) => {
+                const selected = entry.id === selectedId;
+                const isWs = isWebSocketTraffic(entry);
+                return (
+                  <tr
+                    key={entry.id}
+                    tabIndex={0}
+                    aria-selected={selected}
+                    data-state={selected ? "selected" : undefined}
+                    data-testid={`traffic-row-${entry.id}`}
+                    data-entry-id={entry.id}
+                    data-owner={entry.owner ?? undefined}
+                    data-tab-id={entry.tab_id ?? undefined}
+                    onClick={() => onSelect(entry.id)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        onSelect(entry.id);
+                      }
+                    }}
+                    className={cn(
+                      "cursor-pointer outline-none transition-colors hover:bg-accent/40 focus-visible:bg-accent/50",
+                      selected && "bg-accent/60 hover:bg-accent/60",
+                    )}
+                  >
+                    <td
+                      className={cn(
+                        "border-b border-border/60 px-2 py-1.5 font-mono text-[11px] text-muted-foreground tabular-nums",
+                        selected && "shadow-[inset_2px_0_0_0_var(--primary)]",
+                      )}
+                    >
+                      {entry.id}
+                    </td>
+                    <td className="border-b border-border/60 px-2 py-1.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+                      {formatClockTime(entry.time)}
+                    </td>
+                    <td className="border-b border-border/60 px-2 py-1.5">
+                      <span
+                        className={cn(
+                          "inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10.5px] leading-none font-semibold",
+                          methodBadgeClass(isWs ? "WS" : entry.method),
+                        )}
+                      >
+                        {isWs ? "WS" : entry.method}
+                      </span>
+                    </td>
+                    <td
+                      className="border-b border-border/60 px-2 py-1.5 font-mono text-[11.5px]"
+                      title={
+                        entry.owner
+                          ? `${entry.host}\n来源 owner: ${entry.owner}${entry.tab_id ? `\ntab_id: ${entry.tab_id}` : ""}`
+                          : entry.host
+                      }
+                    >
+                      <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+                        {entry.owner ? (
+                          <span
+                            className={cn("size-1.5 shrink-0 rounded-full", trafficOwnerDotClass(entry.owner))}
+                            data-testid={`traffic-owner-dot-${entry.id}`}
+                            title={`owner: ${entry.owner}`}
+                          />
+                        ) : null}
+                        <span className="truncate">{entry.host || "—"}</span>
+                      </div>
+                    </td>
+                    <td className="border-b border-border/60 px-2 py-1.5" title={entry.url || entry.path}>
+                      <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+                        {entry.source === "repeater" ? (
+                          <span
+                            className="inline-flex shrink-0 items-center rounded border border-amber-500/30 bg-amber-500/10 px-1 py-0.5 text-[10px] leading-none font-medium text-amber-700 dark:text-amber-300"
+                            data-testid={`traffic-repeater-badge-${entry.id}`}
+                          >
+                            重放
+                          </span>
+                        ) : null}
+                        <span className="truncate font-mono text-[11.5px]">{entry.path || "/"}</span>
+                      </div>
+                    </td>
+                    <td className="border-b border-border/60 px-2 py-1.5">
+                      <StatusCell entry={entry} />
+                    </td>
+                    <td className="border-b border-border/60 px-2 py-1.5 text-right font-mono text-[11px] text-muted-foreground tabular-nums">
+                      {formatBytes(entry.size)}
+                    </td>
+                    <td
+                      className="truncate border-b border-border/60 px-2 py-1.5 font-mono text-[11px] text-muted-foreground"
+                      title={entry.mime || undefined}
+                    >
+                      {entry.mime || "—"}
+                    </td>
+                    <td className="border-b border-border/60 px-2 py-1.5 text-right font-mono text-[11px] text-muted-foreground tabular-nums">
+                      {entry.duration_ms !== null ? `${Math.round(entry.duration_ms)} ms` : "—"}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}

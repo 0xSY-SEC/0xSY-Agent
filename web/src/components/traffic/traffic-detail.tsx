@@ -1,0 +1,671 @@
+"use client";
+
+import { Download, FileJson, Globe, Loader2, MousePointerClick, Repeat, X } from "lucide-react";
+import * as React from "react";
+import { toast } from "sonner";
+import { CopyIconButton } from "@/components/chat/tool-call-card";
+import { SendTrafficToAgentButton } from "@/components/traffic/send-to-agent-button";
+import { TrafficRepeaterPanel } from "@/components/traffic/traffic-repeater";
+import { WsFramesPanel } from "@/components/traffic/traffic-ws-frames";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  fetchTrafficExport,
+  formatBytes,
+  isWebSocketTraffic,
+  methodBadgeClass,
+  statusColorClass,
+  type TrafficDetail,
+  type TrafficMessageBody,
+  trafficHarDownloadUrl,
+} from "@/lib/traffic";
+import { cn, copyText, errorMessage } from "@/lib/utils";
+
+export type TrafficDetailTab = "request" | "response" | "ws" | "repeater";
+
+export interface TrafficDetailPanelProps {
+  detail: TrafficDetail | null;
+  loading: boolean;
+  error: string | null;
+  onClose: () => void;
+  onOpenEntry?: (id: number) => void;
+  onTabChange?: (tab: TrafficDetailTab) => void;
+}
+
+function headersToRows(headers: Record<string, string> | undefined, fallbackHost?: string): [string, string][] {
+  const rows = headers ? Object.entries(headers) : [];
+  if (fallbackHost && !rows.some(([key]) => key.toLowerCase() === "host")) {
+    return [["Host", fallbackHost], ...rows];
+  }
+  return rows;
+}
+
+function formatBodyText(text: string): { display: string; isJson: boolean } {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      return { display: JSON.stringify(JSON.parse(trimmed), null, 2) ?? text, isJson: true };
+    } catch {
+      // Malformed JSON — display raw text below.
+    }
+  }
+  return { display: text, isJson: false };
+}
+
+function looksLikeHtml(body: string, mime: string | null): boolean {
+  if (mime?.toLowerCase().includes("html")) return true;
+  return /<\s*(!doctype|html|head|body)\b/i.test(body);
+}
+
+function base64ByteLength(base64: string): number {
+  const clean = base64.replace(/\s+/g, "");
+  if (!clean) return 0;
+  const padding = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
+}
+
+function extForMime(mime: string | null): string {
+  const m = (mime || "").toLowerCase().split(";")[0].trim();
+  if (m === "image/png") return "png";
+  if (m === "image/jpeg") return "jpg";
+  if (m === "image/gif") return "gif";
+  if (m === "image/webp") return "webp";
+  if (m === "image/svg+xml") return "svg";
+  if (m.includes("pdf")) return "pdf";
+  if (m.includes("zip")) return "zip";
+  return "bin";
+}
+
+function downloadBase64(base64: string, mime: string | null) {
+  try {
+    const clean = base64.replace(/\s+/g, "");
+    const binary = atob(clean);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const blob = new Blob([bytes], { type: mime || "application/octet-stream" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `traffic-body.${extForMime(mime)}`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+  } catch {
+    toast.error("下载失败", { description: "Base64 内容无法解码" });
+  }
+}
+
+function HeadersTable({ rows }: { rows: [string, string][] }) {
+  if (rows.length === 0) {
+    return <p className="text-xs text-muted-foreground">（无 Headers）</p>;
+  }
+  return (
+    <div className="overflow-hidden rounded-lg border">
+      <table className="w-full text-xs">
+        <tbody>
+          {rows.map(([key, value]) => (
+            <tr
+              key={key}
+              className="border-b border-border/60 last:border-b-0 odd:bg-muted/20"
+              data-testid="traffic-header-row"
+            >
+              <td className="w-1/3 max-w-[180px] py-1.5 pr-3 pl-2.5 align-top font-mono text-[11.5px] break-all text-muted-foreground select-text">
+                {key}
+              </td>
+              <td className="py-1.5 pr-2.5 align-top font-mono text-[11.5px] break-all text-foreground select-text">
+                {value}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+export function BodySection({
+  body,
+  mime,
+  emptyHint = "（无 Body）",
+}: {
+  body: TrafficMessageBody | null;
+  mime: string | null;
+  emptyHint?: string;
+}) {
+  const [mode, setMode] = React.useState<"default" | "base64" | "preview">("default");
+
+  if (!body || body.body === null || body.body === undefined) {
+    return <p className="text-xs text-muted-foreground">{emptyHint}</p>;
+  }
+
+  const raw = body.body;
+  if (raw === "") {
+    return (
+      <div className="space-y-2">
+        {body.body_truncated ? <TruncatedBanner /> : null}
+        <p className="text-xs text-muted-foreground">（空 Body，0 B）</p>
+      </div>
+    );
+  }
+
+  if (body.body_encoding === "base64") {
+    const clean = raw.replace(/\s+/g, "");
+    const isImage = Boolean(mime?.toLowerCase().startsWith("image/"));
+    const bytes = base64ByteLength(clean);
+    const dataUri = `data:${mime || "application/octet-stream"};base64,${clean}`;
+    const showImage = isImage && mode !== "base64";
+
+    return (
+      <div className="space-y-2.5" data-testid="traffic-body-base64">
+        {body.body_truncated ? <TruncatedBanner /> : null}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+          <span className="font-mono text-[11px]">
+            {isImage ? mime : "Base64 二进制内容"} · {formatBytes(bytes)}
+            {body.body_truncated ? "（部分）" : ""}
+          </span>
+          <div className="flex items-center gap-1.5">
+            {isImage ? (
+              <div className="flex items-center rounded-md border p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setMode("default")}
+                  aria-pressed={showImage}
+                  className={cn(
+                    "rounded px-2 py-0.5 text-[11px] transition-colors",
+                    showImage ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  预览
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMode("base64")}
+                  aria-pressed={!showImage}
+                  className={cn(
+                    "rounded px-2 py-0.5 text-[11px] transition-colors",
+                    !showImage ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  Base64
+                </button>
+              </div>
+            ) : null}
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={() => downloadBase64(raw, mime)}
+              className="h-6 gap-1 text-[11px]"
+            >
+              <Download className="size-3" />
+              下载
+            </Button>
+            <CopyIconButton text={clean} label="复制 Base64" />
+          </div>
+        </div>
+
+        {showImage ? (
+          <div className="overflow-auto rounded-lg border bg-muted/20 p-2.5">
+            {/* biome-ignore lint/performance/noImgElement: inline base64 data URI preview */}
+            <img
+              src={dataUri}
+              alt="响应图片预览"
+              data-testid="traffic-body-image"
+              className="max-h-80 max-w-full rounded-md object-contain"
+            />
+          </div>
+        ) : (
+          <pre className="scrollbar-thin max-h-72 overflow-auto rounded-lg border bg-muted/30 p-2.5 font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap">
+            {raw}
+          </pre>
+        )}
+      </div>
+    );
+  }
+
+  const { display, isJson } = formatBodyText(raw);
+  const isHtml = !isJson && looksLikeHtml(raw, mime);
+  const textBytes = new TextEncoder().encode(raw).length;
+  const showPreview = isHtml && mode === "preview";
+
+  return (
+    <div className="space-y-2" data-testid="traffic-body-text-wrap">
+      {body.body_truncated ? <TruncatedBanner /> : null}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+          <span className="font-mono tabular-nums">{formatBytes(textBytes)}</span>
+          {isJson ? (
+            <Badge variant="secondary" className="h-4 gap-1 rounded px-1.5 font-mono text-[10px] font-normal">
+              <FileJson className="size-2.5" />
+              JSON
+            </Badge>
+          ) : null}
+        </div>
+        <div className="flex items-center gap-1.5">
+          {isHtml ? (
+            <div className="flex items-center rounded-md border p-0.5" data-testid="traffic-html-mode-switch">
+              <button
+                type="button"
+                onClick={() => setMode("default")}
+                aria-pressed={!showPreview}
+                className={cn(
+                  "rounded px-2 py-0.5 text-[11px] transition-colors",
+                  !showPreview ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                Raw
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode("preview")}
+                aria-pressed={showPreview}
+                className={cn(
+                  "rounded px-2 py-0.5 text-[11px] transition-colors",
+                  showPreview ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                预览
+              </button>
+            </div>
+          ) : null}
+          <CopyIconButton text={display} label="复制 Body" />
+        </div>
+      </div>
+      {showPreview ? (
+        <iframe
+          sandbox=""
+          srcDoc={raw}
+          title="HTML 响应预览"
+          data-testid="traffic-html-preview"
+          className="h-80 w-full rounded-lg border bg-white"
+        />
+      ) : (
+        <pre
+          data-testid="traffic-body-text"
+          className="scrollbar-thin max-h-[460px] overflow-auto rounded-lg border bg-muted/30 p-2.5 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap select-text"
+        >
+          {display}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+function TruncatedBanner() {
+  return (
+    <div
+      className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+      data-testid="body-truncated-banner"
+      role="status"
+    >
+      内容已截断（仅显示前 256KB）
+    </div>
+  );
+}
+
+export function TrafficDetailPanel({
+  detail,
+  loading,
+  error,
+  onClose,
+  onOpenEntry,
+  onTabChange,
+}: TrafficDetailPanelProps) {
+  const [tab, setTab] = React.useState<TrafficDetailTab>("request");
+  const [exportingFormat, setExportingFormat] = React.useState<"curl" | "python" | null>(null);
+  const lastDetailIdRef = React.useRef<number | null>(null);
+  const detailId = detail?.id ?? null;
+  const isWsDetail = Boolean(detail && isWebSocketTraffic(detail));
+
+  React.useEffect(() => {
+    if (detailId === lastDetailIdRef.current) return;
+    lastDetailIdRef.current = detailId;
+    if (detailId === null) return;
+    setTab((prev) => {
+      if (isWsDetail) return prev === "repeater" ? "repeater" : "ws";
+      return prev === "ws" ? "request" : prev;
+    });
+  }, [detailId, isWsDetail]);
+
+  React.useEffect(() => {
+    onTabChange?.(tab);
+  }, [tab, onTabChange]);
+
+  const copyExport = async (format: "curl" | "python") => {
+    if (!detail || exportingFormat !== null) return;
+    setExportingFormat(format);
+    try {
+      const res = await fetchTrafficExport(detail.id, format);
+      const ok = await copyText(res.content);
+      if (!ok) {
+        toast.error("复制失败", { description: "无法访问剪贴板" });
+        return;
+      }
+      toast.success(format === "curl" ? "已复制 cURL 命令" : "已复制 Python 请求脚本");
+    } catch (err) {
+      toast.error("导出失败", { description: errorMessage(err) });
+    } finally {
+      setExportingFormat(null);
+    }
+  };
+
+  if (!detail) {
+    return (
+      <div className="flex h-full min-h-0 flex-col" data-testid="traffic-detail-empty-panel">
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center text-muted-foreground">
+          {loading ? (
+            <>
+              <Loader2 className="size-5 animate-spin" />
+              <p className="text-xs">正在加载详情…</p>
+            </>
+          ) : error ? (
+            <div className="max-w-sm space-y-2" data-testid="traffic-detail-error">
+              <p className="text-sm font-medium text-destructive">加载详情失败</p>
+              <p className="text-xs leading-relaxed text-muted-foreground">{error}</p>
+            </div>
+          ) : (
+            <>
+              <div className="flex size-11 items-center justify-center rounded-xl border bg-muted/30">
+                <MousePointerClick className="size-5 opacity-70" aria-hidden="true" />
+              </div>
+              <p className="text-xs" data-testid="traffic-detail-placeholder">
+                选择一条请求查看详情
+              </p>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const headerRows =
+    tab === "request"
+      ? headersToRows(detail.request?.headers, detail.host)
+      : Object.entries(detail.response?.headers ?? {});
+  const isPending = detail.state === "pending" && !isWsDetail;
+  const isFailed = detail.state === "failed";
+  const showWsTab = isWsDetail || detail.frames.length > 0;
+
+  return (
+    <div className="flex h-full min-h-0 flex-col" data-testid="traffic-detail" data-entry-id={detail.id}>
+      <div className="shrink-0 space-y-2 border-b px-3 py-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+            <span
+              className={cn(
+                "inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[11px] leading-none font-semibold",
+                methodBadgeClass(isWsDetail ? "WS" : detail.method),
+              )}
+            >
+              {isWsDetail ? "WS" : detail.method}
+            </span>
+            {isPending ? (
+              <span className="inline-flex items-center gap-1 text-muted-foreground">
+                <Loader2 className="size-3 animate-spin" />
+                pending
+              </span>
+            ) : isFailed ? (
+              <span className="font-mono font-semibold text-red-600 dark:text-red-400">ERR</span>
+            ) : (
+              <span className={cn("font-mono font-semibold", statusColorClass(detail.status))}>
+                {detail.status !== null
+                  ? `${detail.status} ${detail.status_text ?? ""}`
+                  : isWsDetail
+                    ? "WebSocket"
+                    : "—"}
+              </span>
+            )}
+            <span className="font-mono text-[11px] text-muted-foreground">
+              {detail.duration_ms !== null ? `${Math.round(detail.duration_ms)} ms` : "—"}
+            </span>
+            <span className="font-mono text-[11px] text-muted-foreground">{formatBytes(detail.size)}</span>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            onClick={onClose}
+            aria-label="关闭详情"
+            title="关闭详情"
+            data-testid="traffic-detail-close"
+            className="shrink-0 text-muted-foreground hover:text-foreground"
+          >
+            <X />
+          </Button>
+        </div>
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Globe className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <span
+            className="min-w-0 flex-1 truncate font-mono text-xs"
+            title={detail.url}
+            data-testid="traffic-detail-url"
+          >
+            {detail.url || detail.path}
+          </span>
+          <CopyIconButton text={detail.url || detail.path} label="复制完整 URL" />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            {detail.source === "repeater" ? (
+              <Badge
+                variant="outline"
+                className="h-5 gap-1 rounded-md border-amber-500/30 bg-amber-500/10 px-1.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                data-testid="detail-badge-repeater"
+                title={detail.replayed_from !== null ? `由 #${detail.replayed_from} 重放产生` : "Repeater 重放产生"}
+              >
+                <Repeat className="size-2.5" />
+                重放{detail.replayed_from !== null ? ` #${detail.replayed_from}` : ""}
+              </Badge>
+            ) : null}
+            {isWsDetail ? (
+              <Badge
+                variant="outline"
+                className="h-5 rounded-md border-indigo-500/30 bg-indigo-500/10 px-1.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300"
+                data-testid="detail-badge-ws"
+              >
+                WebSocket
+              </Badge>
+            ) : null}
+            {detail.session_id ? (
+              <span
+                className="max-w-[180px] truncate rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+                title={`session_id: ${detail.session_id}`}
+              >
+                {detail.session_id}
+              </span>
+            ) : null}
+            {detail.owner ? (
+              <Badge
+                variant="outline"
+                className="h-5 gap-1 rounded-md border-sky-500/30 bg-sky-500/10 px-1.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
+                data-testid="detail-badge-owner"
+                title={`owner: ${detail.owner}${detail.tab_id ? `\ntab_id: ${detail.tab_id}` : ""}`}
+              >
+                来源: {detail.owner === "main" ? "主 Agent" : detail.owner}
+              </Badge>
+            ) : null}
+            {detail.tab_id ? (
+              <span
+                className="max-w-[140px] truncate rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+                title={`tab_id: ${detail.tab_id}${detail.owner ? `\nowner: ${detail.owner}` : ""}`}
+                data-testid="detail-tab-id"
+              >
+                tab: {detail.tab_id}
+              </span>
+            ) : null}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1" data-testid="traffic-export-group">
+            <SendTrafficToAgentButton detail={detail} />
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={exportingFormat !== null}
+              onClick={() => void copyExport("curl")}
+              data-testid="traffic-export-curl"
+              className="h-6 px-2 text-[11px]"
+            >
+              {exportingFormat === "curl" ? <Loader2 className="size-3 animate-spin" /> : null}
+              复制 cURL
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={exportingFormat !== null}
+              onClick={() => void copyExport("python")}
+              data-testid="traffic-export-python"
+              className="h-6 px-2 text-[11px]"
+            >
+              {exportingFormat === "python" ? <Loader2 className="size-3 animate-spin" /> : null}
+              复制 Python
+            </Button>
+            <Button asChild variant="outline" size="xs" className="h-6 gap-1 px-2 text-[11px]">
+              <a
+                href={trafficHarDownloadUrl()}
+                download="traffic.har"
+                data-testid="traffic-export-har"
+                title="下载全部流量 HAR 文件"
+              >
+                <Download className="size-3" />
+                导出 HAR
+              </a>
+            </Button>
+          </div>
+        </div>
+      </div>
+
+      <div className="scrollbar-thin flex shrink-0 items-center gap-1 overflow-x-auto border-b bg-muted/20 px-3 py-1.5">
+        {(
+          [
+            { id: "request", label: "Request", testid: "traffic-tab-request" },
+            { id: "response", label: "Response", testid: "traffic-tab-response" },
+            ...(showWsTab
+              ? [{ id: "ws" as const, label: `WS 帧 (${detail.frames.length})`, testid: "traffic-tab-ws" }]
+              : []),
+            { id: "repeater", label: "Repeater", testid: "traffic-tab-repeater" },
+          ] as { id: TrafficDetailTab; label: string; testid: string }[]
+        ).map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setTab(t.id)}
+            aria-pressed={tab === t.id}
+            data-testid={t.testid}
+            className={cn(
+              "shrink-0 rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors",
+              tab === t.id
+                ? "bg-background text-foreground shadow-xs ring-1 ring-border"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      <div className="scrollbar-thin min-h-0 flex-1 space-y-4 overflow-auto p-3">
+        {tab === "request" ? (
+          <>
+            <section className="space-y-1.5">
+              <div className="text-[11px] font-medium text-muted-foreground">请求行</div>
+              <div
+                className="rounded-lg border bg-muted/35 px-2.5 py-2 font-mono text-xs break-all select-text"
+                data-testid="traffic-request-line"
+              >
+                {detail.method} {detail.path || "/"} HTTP/1.1
+              </div>
+            </section>
+            <section className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+                <span>Headers</span>
+                <span className="font-mono font-normal">{headerRows.length}</span>
+              </div>
+              <HeadersTable rows={headerRows} />
+            </section>
+            <section className="space-y-1.5">
+              <div className="text-[11px] font-medium text-muted-foreground">Body</div>
+              <BodySection
+                key={`req-${detail.id}`}
+                body={detail.request}
+                mime={detail.request?.headers["Content-Type"] ?? detail.request?.headers["content-type"] ?? detail.mime}
+                emptyHint="（无请求体）"
+              />
+            </section>
+          </>
+        ) : tab === "response" ? (
+          <>
+            {isFailed ? (
+              <div
+                className="space-y-1 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2.5 text-xs text-destructive"
+                data-testid="traffic-response-error"
+                role="alert"
+              >
+                <p className="font-medium">请求失败</p>
+                <p className="leading-relaxed break-words whitespace-pre-wrap">
+                  {detail.error || detail.status_text || "未知网络错误"}
+                </p>
+              </div>
+            ) : isPending ? (
+              <div
+                className="flex items-center gap-2 rounded-lg border border-dashed bg-muted/20 px-3 py-2.5 text-xs text-muted-foreground"
+                data-testid="traffic-response-pending"
+                role="status"
+              >
+                <Loader2 className="size-3.5 animate-spin" />
+                等待响应…
+              </div>
+            ) : null}
+
+            <section className="space-y-1.5">
+              <div className="text-[11px] font-medium text-muted-foreground">状态行</div>
+              <div
+                className="rounded-lg border bg-muted/35 px-2.5 py-2 font-mono text-xs"
+                data-testid="traffic-status-line"
+              >
+                {detail.status !== null ? (
+                  <>
+                    <span className={cn("font-semibold", statusColorClass(detail.status))}>{detail.status}</span>{" "}
+                    <span>{detail.status_text || ""}</span>
+                  </>
+                ) : (
+                  <span className="text-muted-foreground">{isFailed ? "ERR" : "—"}</span>
+                )}
+              </div>
+            </section>
+
+            {detail.response ? (
+              <>
+                <section className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+                    <span>Headers</span>
+                    <span className="font-mono font-normal">{headerRows.length}</span>
+                  </div>
+                  <HeadersTable rows={headerRows} />
+                </section>
+                <section className="space-y-1.5">
+                  <div className="text-[11px] font-medium text-muted-foreground">Body</div>
+                  <BodySection
+                    key={`res-${detail.id}`}
+                    body={detail.response}
+                    mime={
+                      detail.response.headers["Content-Type"] ?? detail.response.headers["content-type"] ?? detail.mime
+                    }
+                    emptyHint={isPending ? "等待响应…" : isFailed ? "（无响应体）" : "（无响应体）"}
+                  />
+                </section>
+              </>
+            ) : null}
+          </>
+        ) : tab === "ws" ? (
+          <WsFramesPanel frames={detail.frames} />
+        ) : (
+          <TrafficRepeaterPanel key={detail.id} detail={detail} onOpenEntry={onOpenEntry} />
+        )}
+      </div>
+    </div>
+  );
+}

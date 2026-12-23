@@ -1,0 +1,247 @@
+//! HTTP + SSE routes for network traffic (P3 + E5).
+//!
+//! * `GET /api/traffic` — newest-first summaries (`?since&limit&method&status&host&q&session_id`).
+//!   Invalid numeric query values -> `400 {"error":"..."}` (`status` is numeric HTTP status only).
+//!   `limit` defaults to 500, capped at 2000.
+//! * `GET /api/traffic/export.har` — HAR 1.2 download (`?session_id=` filter supported), with
+//!   `Content-Disposition: attachment; filename="traffic.har"`.
+//! * `GET /api/traffic/{id}` — `TrafficDetail` (all Summary fields + `request` + `response` +
+//!   `error` + `frames` + `replayed_from`); non-numeric id -> 400, unknown id -> 404.
+//! * `GET /api/traffic/{id}/export?format=curl|python|har` — `200 {"format":...,"content":"..."}`
+//!   for all three formats (unknown format -> 400).
+//! * `POST /api/traffic/replay` — Repeater (`reqwest` or in-page `browser` fetch); writes a new
+//!   `source:"repeater"` entry and emits SSE `new` on success.
+//! * `DELETE /api/traffic` — clears store + JSONL, emits SSE `clear`, returns `{"ok":true}`.
+//! * `GET /api/traffic/stream` — SSE `KeepAlive::default()`, unnamed `data:` frames.
+
+use super::WebState;
+use crate::traffic::{TrafficFilter, export, replay};
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::json;
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::Arc;
+use tokio::sync::broadcast;
+use tokio_stream::wrappers::ReceiverStream;
+
+const DEFAULT_TRAFFIC_LIMIT: usize = 500;
+const MAX_TRAFFIC_LIMIT: usize = 2_000;
+
+pub(super) fn router() -> Router<Arc<WebState>> {
+    Router::new()
+        .route("/api/traffic", get(list_traffic).delete(clear_traffic))
+        .route("/api/traffic/replay", post(replay_traffic))
+        .route("/api/traffic/export.har", get(export_har))
+        .route("/api/traffic/stream", get(traffic_stream))
+        .route("/api/traffic/{id}", get(get_traffic_detail))
+        .route("/api/traffic/{id}/export", get(export_traffic_entry))
+}
+
+fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+fn parse_query_u64(query: &HashMap<String, String>, key: &str) -> Result<Option<u64>, String> {
+    match query.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("invalid `{key}` `{raw}` (expected a non-negative integer)")),
+    }
+}
+
+fn parse_traffic_filters(
+    query: &HashMap<String, String>,
+    limit: usize,
+) -> Result<TrafficFilter, String> {
+    let since = parse_query_u64(query, "since")?;
+    let status = match query.get("status").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => Some(
+            raw.parse::<u16>()
+                .map_err(|_| format!("invalid `status` `{raw}` (expected an HTTP status code 0..=65535)"))?,
+        ),
+    };
+    let clean_str = |key: &str| {
+        query
+            .get(key)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    Ok(TrafficFilter {
+        since,
+        limit,
+        method: clean_str("method"),
+        status,
+        host: clean_str("host"),
+        q: clean_str("q"),
+        session_id: clean_str("session_id"),
+        owner: clean_str("owner"),
+    })
+}
+
+async fn list_traffic(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let limit = match query.get("limit").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => DEFAULT_TRAFFIC_LIMIT,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) => n.min(MAX_TRAFFIC_LIMIT),
+            Err(_) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid `limit` `{raw}` (expected a non-negative integer)"),
+                );
+            }
+        },
+    };
+    let filter = match parse_traffic_filters(&query, limit) {
+        Ok(f) => f,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    let entries = state.traffic.query(&filter);
+    let next = entries.first().map(|e| e.id).unwrap_or(0);
+    Json(json!({ "entries": entries, "next": next })).into_response()
+}
+
+async fn export_har(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let filter = match parse_traffic_filters(&query, usize::MAX) {
+        Ok(f) => f,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    // HAR entries are chronological (oldest first).
+    let mut details = state.traffic.query_details(&filter);
+    details.reverse();
+    let har_entries: Vec<_> = details.iter().map(export::har_entry).collect();
+    let doc = export::har_document(har_entries);
+    let bytes = match serde_json::to_vec(&doc) {
+        Ok(b) => b,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot serialize HAR: {e}")),
+    };
+    let mut response = (StatusCode::OK, bytes).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"traffic.har\""),
+    );
+    response
+}
+
+async fn export_traffic_entry(
+    State(state): State<Arc<WebState>>,
+    Path(raw_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let id = match raw_id.trim().parse::<u64>() {
+        Ok(id) => id,
+        Err(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid traffic id `{raw_id}` (expected an unsigned integer)"),
+            );
+        }
+    };
+    let fmt = query.get("format").map(String::as_str).unwrap_or("");
+    let Some(detail) = state.traffic.get(id) else {
+        return json_error(StatusCode::NOT_FOUND, "traffic entry not found");
+    };
+    match export::export_content(&detail, fmt) {
+        Some((format_name, content)) => Json(json!({
+            "format": format_name,
+            "content": content,
+        }))
+        .into_response(),
+        None => json_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid `format` `{fmt}` (expected `curl`, `python` or `har`)"),
+        ),
+    }
+}
+
+async fn replay_traffic(State(state): State<Arc<WebState>>, body: Bytes) -> Response {
+    let value: serde_json::Value = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")),
+        }
+    };
+    let input = match replay::parse_replay_input(&value) {
+        Ok(i) => i,
+        Err(e) => {
+            return json_error(
+                StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST),
+                e.message,
+            );
+        }
+    };
+    match replay::execute_replay(&state.browser_pool, &input).await {
+        Ok(success) => Json(success.to_json()).into_response(),
+        Err(e) => json_error(
+            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            e.message,
+        ),
+    }
+}
+
+async fn get_traffic_detail(
+    State(state): State<Arc<WebState>>,
+    Path(raw_id): Path<String>,
+) -> Response {
+    let id = match raw_id.trim().parse::<u64>() {
+        Ok(id) => id,
+        Err(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid traffic id `{raw_id}` (expected an unsigned integer)"),
+            );
+        }
+    };
+    match state.traffic.get(id) {
+        Some(detail) => Json(detail).into_response(),
+        None => json_error(StatusCode::NOT_FOUND, "traffic entry not found"),
+    }
+}
+
+async fn clear_traffic(State(state): State<Arc<WebState>>) -> Response {
+    state.traffic.clear();
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn traffic_stream(State(state): State<Arc<WebState>>) -> Response {
+    let mut rx = state.traffic.subscribe();
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(256);
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let Ok(text) = serde_json::to_string(&ev) else { continue };
+                    if out_tx.send(Ok(Event::default().data(text))).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::debug!(skipped, "traffic stream lagged; continuing from next event");
+                    continue;
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    Sse::new(ReceiverStream::new(out_rx))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}

@@ -1,0 +1,1750 @@
+"""stdio JSON Lines JSON-RPC server for the 0xSY-Agent browser sidecar.
+
+Transport: one JSON object per line on stdin/stdout (UTF-8).
+Requests:  {"id": 1, "method": "start", "params": {...}}
+Responses: {"id": 1, "result": {...}}  or  {"id": 1, "error": {"message": "..."}}
+Notify:    {"method": "traffic"|"traffic_ws"|"screencast", "params": {...}}   (no id)
+
+Methods: ping, start, stop, state, act, takeover, screencast_start, screencast_stop, input, view.
+
+stdout carries ONLY protocol lines: ``main()`` duplicates fd 1 for the protocol
+writer and points fd 1 / sys.stdout at stderr so stray prints from libraries
+cannot corrupt the stream. All logs go to stderr.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import atexit
+import ipaddress
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from . import __version__, browser_use_version
+from .chrome import (
+    ChromiumNotFoundError,
+    ChromeInstance,
+    find_chromium,
+    http_get_json,
+    launch_chromium,
+    prepare_user_data_dir,
+    terminate_process,
+)
+from .control import CdpControl, ControlError
+from .engine import BrowserEngine, EngineError
+from .security import DomainPolicy, redact_obj, redact_text, secret_values
+from .tabscope import TabScopeError
+from .traffic import TrafficCapture
+
+logger = logging.getLogger("oxsy_browser")
+
+DEFAULT_SCREENSHOT_DIR = os.path.join(tempfile.gettempdir(), "oxsy-browser-shots")
+DEFAULT_DOWNLOAD_DIR = os.path.join(tempfile.gettempdir(), "oxsy-browser-downloads")
+
+
+class RpcError(Exception):
+    """Error returned to the caller as ``{"error": {"message": ...}}``."""
+
+
+def _remove_profile_dir(path: str) -> None:
+    """Remove a temporary Chrome profile directory.
+
+    On Windows, Chrome child processes can release file locks slightly after process
+    exit and create read-only cache files; retry briefly and clear read-only flags.
+    """
+    if sys.platform != "win32":
+        shutil.rmtree(path, ignore_errors=True)
+        return
+
+    def _on_error(func, target, _exc_info):
+        try:
+            os.chmod(target, stat.S_IWRITE)
+            func(target)
+        except Exception:
+            pass
+
+    deadline = time.monotonic() + 5.0
+    while True:
+        shutil.rmtree(path, ignore_errors=False, onerror=_on_error)
+        if not os.path.exists(path):
+            return
+        if time.monotonic() >= deadline:
+            shutil.rmtree(path, ignore_errors=True)
+            return
+        time.sleep(0.2)
+
+
+def _require_int(params: dict, name: str, action: str) -> int:
+    if name not in params or params[name] is None:
+        raise RpcError(f"{action} requires integer '{name}'")
+    value = params[name]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RpcError(f"{action} '{name}' must be an integer, got {value!r}")
+    if isinstance(value, float) and not value.is_integer():
+        raise RpcError(f"{action} '{name}' must be an integer, got {value!r}")
+    return int(value)
+
+
+def _coerce_int(
+    value: Any, name: str, *, default: int | None = None, lo: int | None = None, hi: int | None = None
+) -> int:
+    if value is None:
+        value = default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RpcError(f"'{name}' must be a number, got {value!r}")
+    if isinstance(value, float) and not value.is_integer():
+        raise RpcError(f"'{name}' must be an integer, got {value!r}")
+    result = int(value)
+    if lo is not None and result < lo:
+        raise RpcError(f"'{name}' must be >= {lo}")
+    if hi is not None and result > hi:
+        result = hi
+    return result
+
+
+def _string_list(value: Any, name: str) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)) or not all(isinstance(item, str) for item in value):
+        raise RpcError(f"'{name}' must be a list of strings")
+    return [item for item in value if item.strip()]
+
+
+_VIEW_ACTIONS = frozenset(
+    {"state", "navigate", "back", "forward", "reload", "new_tab", "activate_tab", "close_tab"}
+)
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+
+
+def _normalize_view_url(raw: str) -> str:
+    """Normalize a human-typed address-bar URL to http/https/about:blank (no policy check)."""
+    if not isinstance(raw, str):
+        raise RpcError("'url' must be a string")
+    text = raw.strip()
+    if not text:
+        raise RpcError("url must not be empty")
+    low = text.lower()
+    if low == "about:blank":
+        return "about:blank"
+    if low.startswith("http://") or low.startswith("https://"):
+        return text
+    # Bare host:port local inputs (localhost:8080/x) are hosts, not a URL scheme.
+    parts = re.split(r"[/\s]", text, maxsplit=1)
+    host_part = parts[0] if parts else ""
+    host_only = host_part.split(":", 1)[0]
+    is_ipv4 = False
+    try:
+        ipaddress.IPv4Address(host_only)
+        is_ipv4 = True
+    except ValueError:
+        is_ipv4 = False
+    if host_part.lower().startswith("localhost") or host_part.startswith("[") or is_ipv4:
+        return f"http://{text}"
+    if _URL_SCHEME_RE.match(text):
+        raise RpcError("unsupported url scheme: only http/https/about:blank allowed")
+    return f"https://{text}"
+
+
+class Sidecar:
+    """Implements the JSON-RPC methods on top of Chromium + browser-use + CDP capture/control."""
+
+    def __init__(self, write_line: Callable[[dict], None]):
+        self._write_line = write_line
+        self._engine: BrowserEngine | None = None
+        self._traffic: TrafficCapture | None = None
+        self._control: CdpControl | None = None
+        self._policy: DomainPolicy | None = None
+        self._secrets: dict[str, str] = {}
+        self._control_mode: str = "agent"
+        self._chrome_proc: subprocess.Popen | None = None
+        self._chrome_pid: int | None = None
+        self._cdp_url: str | None = None
+        self._external = False
+        self._temp_user_data_dir: str | None = None
+        self._user_data_dir: str | None = None
+        self._started_at: float | None = None
+        self._screencast_pinned = False
+        self._screencast_prev_target: str | None = None
+
+    # ------------------------------------------------------------------ plumbing
+
+    def notify(self, method: str, params: dict) -> None:
+        self._write_line({"method": method, "params": params})
+
+    def redact(self, value: Any) -> Any:
+        values = secret_values(self._secrets)
+        return redact_obj(value, values) if values else value
+
+    def redact_text_value(self, text: str) -> str:
+        return redact_text(text, secret_values(self._secrets))
+
+    async def handle(self, method: str, params: dict) -> dict:
+        try:
+            return await self._dispatch(method, params)
+        except RpcError as exc:
+            message = self.redact_text_value(str(exc))
+            if message != str(exc):
+                raise RpcError(message) from None
+            raise
+
+    async def _dispatch(self, method: str, params: dict) -> dict:
+        if method == "ping":
+            return self._ping(params)
+        if method == "start":
+            return await self._start(params)
+        if method == "stop":
+            return await self._stop(params)
+        if method == "state":
+            return await self._state(params)
+        if method == "act":
+            return await self._act(params)
+        if method == "takeover":
+            return await self._takeover(params)
+        if method == "screencast_start":
+            return await self._screencast_start(params)
+        if method == "screencast_stop":
+            return await self._screencast_stop(params)
+        if method == "input":
+            return await self._input(params)
+        if method == "view":
+            return await self._view(params)
+        if method == "bindings":
+            return await self._bindings(params)
+        raise RpcError(f"unknown method: {method}")
+
+    def _require_engine(self) -> BrowserEngine:
+        if self._engine is None or not self._engine.started:
+            raise RpcError("browser not started (call start first)")
+        return self._engine
+
+    def _require_control(self) -> CdpControl:
+        if self._control is None:
+            raise RpcError("CDP control channel is not available")
+        return self._control
+
+    # ------------------------------------------------------------------ ping
+
+    def _ping(self, params: dict) -> dict:
+        return {"pong": True, "browser_use": browser_use_version()}
+
+    # ------------------------------------------------------------------ start / stop
+
+    @staticmethod
+    def _resolve_external_cdp(cdp_url: str) -> tuple[str, str | None]:
+        """Validate an external cdp_url and return ``(cdp_url_for_browser_use, browser_ws_url)``."""
+        url = cdp_url.strip()
+        if url.startswith("ws://") or url.startswith("wss://"):
+            return url, url
+        if not (url.startswith("http://") or url.startswith("https://")):
+            raise RpcError(f"invalid cdp_url {cdp_url!r} (expected http://host:port or ws://...)")
+        base = url.rstrip("/")
+        try:
+            version = http_get_json(base + "/json/version", timeout=5.0)
+        except Exception as exc:
+            raise RpcError(f"cannot reach external CDP endpoint {base}/json/version: {exc}") from exc
+        ws_url = version.get("webSocketDebuggerUrl")
+        return base, (ws_url if isinstance(ws_url, str) and ws_url else None)
+
+    @staticmethod
+    def _collect_secrets(params_value: Any) -> dict[str, str]:
+        """Secrets from start params plus OXSY_SECRET_<NAME> env vars (env takes precedence)."""
+        secrets: dict[str, str] = {}
+        if params_value is not None:
+            if not isinstance(params_value, dict):
+                raise RpcError("'sensitive_data' must be an object mapping NAME to value")
+            for name, value in params_value.items():
+                if not isinstance(name, str):
+                    continue
+                if isinstance(value, str) and value:
+                    secrets[name] = value
+        for env_name, value in os.environ.items():
+            if env_name.startswith("OXSY_SECRET_") and isinstance(value, str) and value:
+                name = env_name[len("OXSY_SECRET_") :]
+                if name:
+                    secrets[name] = value
+        return secrets
+
+    async def _start(self, params: dict) -> dict:
+        if self._engine is not None and self._engine.started:
+            return {
+                "cdp_url": self._cdp_url,
+                "pid": None if self._external else self._chrome_pid,
+                "already_running": True,
+            }
+        # clean up anything left over from a failed/partial start
+        await self._teardown()
+
+        headless = params.get("headless", True)
+        if headless is None:
+            headless = True
+        headless = bool(headless)
+        cdp_url_param = params.get("cdp_url") or None
+        user_data_dir = params.get("user_data_dir") or None
+        screenshot_dir = params.get("screenshot_dir") or DEFAULT_SCREENSHOT_DIR
+        capture_traffic = params.get("capture_traffic", True)
+        if capture_traffic is None:
+            capture_traffic = True
+        capture_traffic = bool(capture_traffic)
+        window_size = params.get("window_size") or [1280, 800]
+        try:
+            width, height = int(window_size[0]), int(window_size[1])
+        except Exception as exc:
+            raise RpcError(f"invalid window_size {window_size!r} (expected [width, height])") from exc
+        if width <= 0 or height <= 0:
+            raise RpcError(f"invalid window_size {window_size!r} (width/height must be positive)")
+
+        allow_domains = _string_list(params.get("allow_domains"), "allow_domains")
+        block_domains = _string_list(params.get("block_domains"), "block_domains")
+        block_private = bool(params.get("block_private", False))
+        max_tabs = _coerce_int(params.get("max_tabs"), "max_tabs", default=16, lo=1, hi=1000)
+        policy = DomainPolicy(allow_domains=allow_domains, block_domains=block_domains, block_private=block_private)
+        secrets = self._collect_secrets(params.get("sensitive_data"))
+
+        try:
+            screenshot_path = Path(str(screenshot_dir)).expanduser().resolve()
+            screenshot_path.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            raise RpcError(f"cannot create screenshot_dir {screenshot_dir!r}: {exc}") from exc
+
+        chrome_proc: subprocess.Popen | None = None
+        temp_udd: str | None = None
+        external = False
+        pid: int | None = None
+        browser_ws_url: str | None = None
+        stored_udd: str | None = None
+
+        if cdp_url_param:
+            external = True
+            emitted_cdp_url, browser_ws_url = self._resolve_external_cdp(str(cdp_url_param))
+            if user_data_dir:
+                udd_path = Path(str(user_data_dir)).expanduser().resolve()
+                try:
+                    udd_path.mkdir(parents=True, exist_ok=True)
+                except Exception as exc:
+                    raise RpcError(f"cannot create user_data_dir {udd_path}: {exc}") from exc
+                stored_udd = str(udd_path)
+            download_dir = Path(stored_udd) / "downloads" if stored_udd else Path(DEFAULT_DOWNLOAD_DIR)
+        else:
+            try:
+                executable, source = find_chromium()
+            except ChromiumNotFoundError as exc:
+                raise RpcError(str(exc)) from exc
+            logger.info("using Chromium executable %s (%s)", executable, source)
+            if user_data_dir:
+                udd_path = Path(str(user_data_dir)).expanduser().resolve()
+                try:
+                    udd_path.mkdir(parents=True, exist_ok=True)
+                except Exception as exc:
+                    raise RpcError(f"cannot create user_data_dir {udd_path}: {exc}") from exc
+                udd = str(udd_path)
+                # Kill orphan Chrome processes for this profile and drop stale Singleton* locks.
+                try:
+                    await asyncio.to_thread(prepare_user_data_dir, udd)
+                except Exception as exc:
+                    logger.warning("prepare_user_data_dir(%s) failed: %s", udd, exc)
+                stored_udd = udd
+            else:
+                udd = tempfile.mkdtemp(prefix="oxsy-chrome-profile-")
+                temp_udd = udd
+                stored_udd = udd
+            try:
+                instance: ChromeInstance = launch_chromium(
+                    executable, udd, headless=headless, window_size=(width, height)
+                )
+            except Exception as exc:
+                if temp_udd:
+                    _remove_profile_dir(temp_udd)
+                raise RpcError(str(exc)) from exc
+            chrome_proc = instance.proc
+            pid = instance.proc.pid
+            emitted_cdp_url = instance.cdp_url
+            ws = instance.version.get("webSocketDebuggerUrl") if isinstance(instance.version, dict) else None
+            browser_ws_url = ws if isinstance(ws, str) and ws else None
+            download_dir = Path(udd) / "downloads"
+
+        try:
+            download_dir.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            if chrome_proc is not None:
+                terminate_process(chrome_proc)
+            if temp_udd:
+                _remove_profile_dir(temp_udd)
+            raise RpcError(f"cannot create download dir {download_dir}: {exc}") from exc
+
+        control: CdpControl | None = None
+        engine: BrowserEngine | None = None
+        traffic: TrafficCapture | None = None
+        try:
+            if browser_ws_url:
+                control = CdpControl(browser_ws_url, notify=self.notify)
+                await control.start()
+                await control.wait_connected(timeout=10.0)
+            download_backend: str | Path = download_dir if (not external or stored_udd) else Path(DEFAULT_DOWNLOAD_DIR)
+            engine = BrowserEngine(screenshot_path, download_backend)
+            await engine.attach(
+                emitted_cdp_url,
+                headless=headless,
+                window_size=(width, height),
+                control=control,
+                policy=policy,
+                max_tabs=max_tabs,
+            )
+            if capture_traffic:
+                if browser_ws_url:
+                    traffic = TrafficCapture(
+                        browser_ws_url,
+                        emit=lambda p: self.notify("traffic", p),
+                        emit_ws=lambda p: self.notify("traffic_ws", p),
+                        owner_lookup=self.owner_for_target,
+                        script_max_body_bytes=params.get("script_max_body_bytes"),
+                    )
+                    await traffic.start()
+                    await traffic.wait_ready(timeout=10.0)
+                    if engine.scope is not None:
+                        # New owner tabs wait for Network.enable before their first navigation.
+                        engine.scope.network_ready = traffic.wait_target_ready
+                else:
+                    logger.warning(
+                        "traffic capture requested but no browser websocket URL is available for %s",
+                        emitted_cdp_url,
+                    )
+        except Exception as exc:
+            if traffic is not None:
+                try:
+                    await traffic.stop()
+                except Exception:
+                    pass
+            if control is not None:
+                try:
+                    await control.stop()
+                except Exception:
+                    pass
+            if engine is not None:
+                try:
+                    await engine.detach()
+                except Exception:
+                    pass
+            if chrome_proc is not None:
+                terminate_process(chrome_proc)
+            if temp_udd:
+                _remove_profile_dir(temp_udd)
+            message = str(exc) or f"failed to start browser: {type(exc).__name__}"
+            raise RpcError(message) from exc
+
+        self._engine = engine
+        self._traffic = traffic
+        self._control = control
+        self._policy = policy
+        self._secrets = secrets
+        self._control_mode = "agent"
+        self._screencast_pinned = False
+        self._screencast_prev_target = None
+        self._chrome_proc = chrome_proc
+        self._chrome_pid = pid
+        self._cdp_url = emitted_cdp_url
+        self._external = external
+        self._temp_user_data_dir = temp_udd
+        self._user_data_dir = stored_udd
+        self._started_at = time.monotonic()
+        logger.info(
+            "started: cdp_url=%s pid=%s external=%s traffic=%s control=%s policy=%s secrets=%d",
+            emitted_cdp_url,
+            pid,
+            external,
+            bool(traffic),
+            bool(control),
+            "active" if policy.active else "off",
+            len(secrets),
+        )
+        return {"cdp_url": emitted_cdp_url, "pid": pid, "already_running": False}
+
+    async def _stop(self, params: dict) -> dict:
+        await self._teardown()
+        return {"ok": True}
+
+    async def _teardown(self) -> None:
+        traffic, self._traffic = self._traffic, None
+        if traffic is not None:
+            try:
+                await traffic.stop()
+            except Exception as exc:
+                logger.warning("traffic capture stop failed: %s", exc)
+        control, self._control = self._control, None
+        if control is not None:
+            try:
+                await control.stop()
+            except Exception as exc:
+                logger.warning("control channel stop failed: %s", exc)
+        engine, self._engine = self._engine, None
+        if engine is not None:
+            try:
+                await engine.detach()
+            except Exception as exc:
+                logger.warning("browser-use detach failed: %s", exc)
+        proc, self._chrome_proc = self._chrome_proc, None
+        if proc is not None:
+            try:
+                terminate_process(proc)
+            except Exception as exc:
+                logger.warning("Chromium terminate failed: %s", exc)
+        temp_udd, self._temp_user_data_dir = self._temp_user_data_dir, None
+        if temp_udd:
+            _remove_profile_dir(temp_udd)
+        self._chrome_pid = None
+        self._cdp_url = None
+        self._external = False
+        self._started_at = None
+        self._policy = None
+        self._secrets = {}
+        self._control_mode = "agent"
+        self._screencast_pinned = False
+        self._screencast_prev_target = None
+        self._user_data_dir = None
+
+    def force_cleanup_sync(self) -> None:
+        """Last-resort synchronous cleanup (atexit / unhandled exit): kill a self-launched Chrome."""
+        proc, self._chrome_proc = self._chrome_proc, None
+        if proc is not None:
+            try:
+                terminate_process(proc, timeout=2.0)
+            except Exception:
+                pass
+        temp_udd, self._temp_user_data_dir = self._temp_user_data_dir, None
+        if temp_udd:
+            _remove_profile_dir(temp_udd)
+        self._chrome_pid = None
+
+    # ------------------------------------------------------------------ state
+
+    def owner_for_target(self, target_id: str | None) -> str | None:
+        """Traffic attribution callback: owner (or handle-binding key) bound to a target."""
+        if not target_id:
+            return None
+        engine = self._engine
+        scope = getattr(engine, "scope", None) if engine is not None else None
+        if scope is None:
+            return None
+        try:
+            return scope.owner_for_target(target_id)
+        except Exception:
+            return None
+
+    async def _bindings(self, params: dict) -> dict:
+        engine = self._engine
+        if engine is None or not engine.started:
+            return {"bindings": []}
+        try:
+            return {"bindings": await engine.bindings()}
+        except EngineError as exc:
+            raise RpcError(str(exc)) from exc
+
+    @staticmethod
+    def _owner_params(params: dict) -> tuple[str | None, str | None]:
+        """Extract the optional (owner, tab_handle) affinity params."""
+        owner = params.get("owner")
+        if owner is None or owner == "":
+            return None, None
+        if not isinstance(owner, str):
+            raise RpcError("'owner' must be a string")
+        tab_handle = params.get("tab_handle")
+        if tab_handle is None or tab_handle == "":
+            tab_handle = None
+        elif not isinstance(tab_handle, str):
+            raise RpcError("'tab_handle' must be a string")
+        return owner, tab_handle
+
+    async def _state(self, params: dict) -> dict:
+        engine = self._require_engine()
+        owner, tab_handle = self._owner_params(params)
+        if owner is not None:
+            try:
+                state = await engine.owner_state(owner, tab_handle)
+                state["bindings"] = await engine.bindings()
+            except EngineError as exc:
+                raise RpcError(str(exc)) from exc
+            return self.redact(state)
+        try:
+            state = await engine.get_state(include_text=True, include_elements=True)
+            await engine.verify_url_policy(state["url"])
+        except EngineError as exc:
+            raise RpcError(str(exc)) from exc
+        return self.redact(state)
+
+    # ------------------------------------------------------------------ act
+
+    async def _act_result(
+        self,
+        engine: BrowserEngine,
+        message: str,
+        with_state: bool,
+        *,
+        sensitive: bool = False,
+        extra: dict[str, Any] | None = None,
+    ) -> dict:
+        result: dict[str, Any] = {"ok": True, "message": message}
+        if with_state:
+            state = await engine.get_state(include_text=True, include_elements=True)
+            await engine.verify_url_policy(state["url"])
+            result["url"] = state["url"]
+            result["title"] = state["title"]
+            result["tabs"] = state["tabs"]
+            result["state_text"] = state["state_text"]
+            result["elements"] = state["elements"]
+        else:
+            loc = await engine.get_location()
+            result["url"] = loc["url"]
+            result["title"] = loc["title"]
+            result["tabs"] = loc["tabs"]
+        if sensitive:
+            result["sensitive"] = True
+        if extra:
+            result.update(extra)
+        return self.redact(result)
+
+    async def _sync_screencast(self) -> None:
+        """Keep an active screencast attached to the right tab."""
+        control = self._control
+        if control is None or not control.screencast_active:
+            return
+        if self._engine is None or not self._engine.started:
+            return
+        if self._screencast_pinned:
+            # Owner/tab_id-pinned screencast: stay on that tab; stop if the tab disappeared.
+            target = control.screencast_target
+            if target and not await self._engine.target_alive(target):
+                await self._screencast_stop({})
+            return
+        target_id = self._engine.focus_target_id()
+        if not target_id or target_id == control.screencast_target:
+            return
+        try:
+            await control.screencast_retarget(target_id)
+        except Exception as exc:
+            logger.warning("screencast retarget failed: %s", exc)
+
+    async def _owner_act(self, engine: BrowserEngine, owner: str, params: dict) -> dict:
+        action = params.get("action")
+        if not isinstance(action, str) or not action:
+            raise RpcError("act requires an 'action' string")
+        if self._control_mode == "human" and action != "get_state":
+            raise RpcError("browser is under user control (human takeover)")
+        secret_name: str | None = None
+        secret_value: str | None = None
+        if action == "type":
+            secret = params.get("secret")
+            if secret is not None:
+                if not isinstance(secret, str) or not secret:
+                    raise RpcError("type 'secret' must be a non-empty secret name")
+                if secret not in self._secrets:
+                    raise RpcError(f"unknown secret name: {secret}")
+                secret_name = secret
+                secret_value = self._secrets[secret]
+        try:
+            result = await engine.owner_act(
+                owner, params, secret_name=secret_name, secret_value=secret_value
+            )
+        except EngineError as exc:
+            raise RpcError(str(exc)) from exc
+        await self._sync_screencast()
+        return self.redact(result)
+
+    async def _act(self, params: dict) -> dict:
+        engine = self._require_engine()
+        action = params.get("action")
+        if not isinstance(action, str) or not action:
+            raise RpcError("act requires an 'action' string")
+        owner, _tab_handle = self._owner_params(params)
+        if owner is not None:
+            return await self._owner_act(engine, owner, params)
+        if self._control_mode == "human" and action != "get_state":
+            raise RpcError("browser is under user control (human takeover)")
+
+        try:
+            if action == "navigate":
+                url = params.get("url")
+                if not isinstance(url, str) or not url.strip():
+                    raise RpcError("navigate requires a non-empty 'url'")
+                message = await engine.navigate(url)
+                return await self._act_result(engine, message, with_state=True)
+
+            if action == "click":
+                index = _require_int(params, "index", "click")
+                message = await engine.click(index)
+                await self._sync_screencast()
+                return await self._act_result(engine, message, with_state=True)
+
+            if action == "type":
+                index = _require_int(params, "index", "type")
+                submit = bool(params.get("submit", False))
+                secret_name = params.get("secret")
+                if secret_name is not None:
+                    if not isinstance(secret_name, str) or not secret_name:
+                        raise RpcError("type 'secret' must be a non-empty secret name")
+                    if secret_name not in self._secrets:
+                        raise RpcError(f"unknown secret name: {secret_name}")
+                    message = await engine.type_text(
+                        index,
+                        submit=submit,
+                        secret_name=secret_name,
+                        secret_value=self._secrets[secret_name],
+                    )
+                    return await self._act_result(engine, message, with_state=True)
+                text = params.get("text")
+                if text is None:
+                    text = ""
+                if not isinstance(text, str):
+                    raise RpcError("type 'text' must be a string")
+                message = await engine.type_text(index, text, submit=submit)
+                return await self._act_result(engine, message, with_state=True)
+
+            if action == "scroll":
+                direction = params.get("direction", "down")
+                amount = params.get("amount", 600)
+                message = await engine.scroll(direction, amount)
+                return await self._act_result(engine, message, with_state=False)
+
+            if action == "back":
+                message = await engine.go_back()
+                return await self._act_result(engine, message, with_state=True)
+
+            if action == "forward":
+                message = await engine.go_forward()
+                return await self._act_result(engine, message, with_state=True)
+
+            if action == "wait":
+                seconds = params.get("seconds", 1.0)
+                if isinstance(seconds, bool):
+                    raise RpcError("wait 'seconds' must be a number")
+                try:
+                    seconds = float(seconds)
+                except (TypeError, ValueError) as exc:
+                    raise RpcError(f"wait 'seconds' must be a number, got {seconds!r}") from exc
+                if seconds < 0:
+                    raise RpcError("wait 'seconds' must be >= 0")
+                seconds = min(seconds, 300.0)
+                await asyncio.sleep(seconds)
+                return await self._act_result(engine, f"Waited {seconds:g}s", with_state=False)
+
+            if action == "get_state":
+                return await self._act_result(engine, "Got page state", with_state=True)
+
+            if action == "screenshot":
+                full_page = bool(params.get("full_page", False))
+                path = await engine.screenshot(full_page=full_page)
+                result = await self._act_result(engine, f"Screenshot saved to {path}", with_state=False)
+                result = self.redact(result)
+                result["screenshot_path"] = path
+                return result
+
+            if action == "tabs":
+                loc = await engine.get_location()
+                tabs = loc["tabs"]
+                return self.redact(
+                    {
+                        "ok": True,
+                        "message": f"{len(tabs)} tab(s) open",
+                        "url": loc["url"],
+                        "title": loc["title"],
+                        "tabs": tabs,
+                        "bindings": await engine.bindings(),
+                    }
+                )
+
+            if action == "switch_tab":
+                index = _require_int(params, "index", "switch_tab")
+                message = await engine.switch_tab(index)
+                await self._sync_screencast()
+                return await self._act_result(engine, message, with_state=True)
+
+            # ---------------- E3: extended actions ----------------
+
+            if action == "new_tab":
+                url = params.get("url")
+                if url is not None and not isinstance(url, str):
+                    raise RpcError("new_tab 'url' must be a string")
+                message = await engine.new_tab(url)
+                await self._sync_screencast()
+                return await self._act_result(engine, message, with_state=True)
+
+            if action == "close_tab":
+                tab_index = params.get("tab_index")
+                if tab_index is not None:
+                    tab_index = _require_int(params, "tab_index", "close_tab")
+                message = await engine.close_tab(tab_index)
+                await self._sync_screencast()
+                return await self._act_result(engine, message, with_state=True)
+
+            if action == "select_option":
+                index = _require_int(params, "index", "select_option")
+                values = params.get("values")
+                if values is None and "value" in params:
+                    values = params.get("value")
+                if isinstance(values, str):
+                    values = [values]
+                if not isinstance(values, list) or not values or not all(isinstance(v, str) for v in values):
+                    raise RpcError("select_option requires 'values' (list of strings) or 'value' (string)")
+                message = await engine.select_option(index, values)
+                return await self._act_result(engine, message, with_state=True)
+
+            if action == "hover":
+                index = params.get("index")
+                if index is not None:
+                    index = _require_int(params, "index", "hover")
+                    message = await engine.hover(index=index)
+                else:
+                    if params.get("x") is None or params.get("y") is None:
+                        raise RpcError("hover requires 'index' or both 'x' and 'y'")
+                    message = await engine.hover(x=params.get("x"), y=params.get("y"))
+                return await self._act_result(engine, message, with_state=False)
+
+            if action == "press_key":
+                key = params.get("key")
+                if not isinstance(key, str) or not key.strip():
+                    raise RpcError("press_key requires a non-empty 'key'")
+                message = await engine.press_key(key)
+                return await self._act_result(engine, message, with_state=True)
+
+            if action == "upload_file":
+                index = _require_int(params, "index", "upload_file")
+                file_paths = params.get("file_paths")
+                if file_paths is None and isinstance(params.get("file_path"), str):
+                    file_paths = [params["file_path"]]
+                message = await engine.upload_file(index, file_paths)
+                return await self._act_result(engine, message, with_state=True)
+
+            if action == "evaluate_js":
+                script = params.get("script")
+                if not isinstance(script, str) or not script.strip():
+                    raise RpcError("evaluate_js requires a non-empty 'script'")
+                message = await engine.evaluate_js(script)
+                return await self._act_result(engine, message, with_state=True, sensitive=True)
+
+            if action == "extract":
+                selector = params.get("selector")
+                if not isinstance(selector, str) or not selector.strip():
+                    raise RpcError("extract requires a non-empty CSS 'selector'")
+                attribute = params.get("attribute")
+                if attribute is not None and not isinstance(attribute, str):
+                    raise RpcError("extract 'attribute' must be a string")
+                message = await engine.extract(selector, attribute, params.get("limit", 50))
+                return await self._act_result(engine, message, with_state=False)
+
+            if action == "download":
+                url = params.get("url")
+                index = params.get("index")
+                if url is not None and not isinstance(url, str):
+                    raise RpcError("download 'url' must be a string")
+                if index is not None:
+                    index = _require_int(params, "index", "download")
+                if url is None and index is None:
+                    raise RpcError("download requires either 'url' or 'index'")
+                path, message = await engine.download(url=url, index=index)
+                return await self._act_result(engine, message, with_state=True, extra={"file_path": path})
+
+            if action == "click_xy":
+                if "x" not in params or "y" not in params or params.get("x") is None or params.get("y") is None:
+                    raise RpcError("click_xy requires 'x' and 'y'")
+                message = await engine.click_xy(params.get("x"), params.get("y"))
+                return await self._act_result(engine, message, with_state=True)
+
+            raise RpcError(f"unknown action: {action}")
+        except EngineError as exc:
+            raise RpcError(str(exc)) from exc
+
+    # ------------------------------------------------------------------ E4: takeover / screencast / input
+
+    async def _takeover(self, params: dict) -> dict:
+        mode = params.get("mode")
+        if mode not in ("human", "agent"):
+            raise RpcError(f"invalid takeover mode {mode!r} (expected 'human' or 'agent')")
+        engine = self._require_engine()
+        self._control_mode = mode
+        result: dict[str, Any] = {"ok": True, "mode": mode, "control_mode": mode}
+        if mode == "agent":
+            try:
+                state = await engine.get_state(include_text=True, include_elements=True)
+                await engine.verify_url_policy(state["url"])
+            except EngineError as exc:
+                raise RpcError(str(exc)) from exc
+            result["state"] = self.redact(state)
+        logger.info("control mode -> %s", mode)
+        return result
+
+    async def _screencast_start(self, params: dict) -> dict:
+        engine = self._require_engine()
+        control = self._require_control()
+        quality = _coerce_int(params.get("quality"), "quality", default=70, lo=1, hi=100)
+        max_width = _coerce_int(params.get("max_width"), "max_width", default=1280, lo=16, hi=8192)
+        max_height = _coerce_int(params.get("max_height"), "max_height", default=800, lo=16, hi=8192)
+        owner, _tab_handle = self._owner_params(params)
+        tab_id = params.get("tab_id")
+        if tab_id == "":
+            tab_id = None
+        if tab_id is not None and not isinstance(tab_id, str):
+            raise RpcError("'tab_id' must be a string")
+        pinned = owner is not None or tab_id is not None
+        if pinned:
+            try:
+                target_id, pinned = await engine.scope.resolve_screencast_target(params)
+            except (EngineError, TabScopeError) as exc:
+                raise RpcError(str(exc)) from exc
+            if target_id is None:
+                raise RpcError("could not resolve screencast target")
+            if not self._screencast_pinned:
+                self._screencast_prev_target = engine.focus_target_id()
+            self._screencast_pinned = True
+            # Headless Chrome only produces screencast frames for the active tab, so bring the
+            # requested owner/tab_id tab to the front. browser-use's focus/selector state is untouched.
+            try:
+                await engine.activate_target(target_id)
+            except Exception as exc:
+                logger.debug("activateTarget for pinned screencast failed: %s", exc)
+        else:
+            target_id = engine.focus_target_id()
+            if not target_id:
+                raise RpcError("no active page target for screencast")
+            self._screencast_pinned = False
+            self._screencast_prev_target = None
+        try:
+            await control.screencast_start(
+                target_id, quality=quality, max_width=max_width, max_height=max_height
+            )
+        except ControlError as exc:
+            raise RpcError(str(exc)) from exc
+        return {"ok": True}
+
+    async def _screencast_stop(self, params: dict) -> dict:
+        control = self._control
+        if control is not None:
+            try:
+                await control.screencast_stop()
+            except Exception as exc:
+                logger.warning("screencast_stop failed: %s", exc)
+        if self._screencast_pinned:
+            prev = self._screencast_prev_target
+            self._screencast_pinned = False
+            self._screencast_prev_target = None
+            if prev and self._engine is not None and self._engine.started:
+                try:
+                    if await self._engine.target_alive(prev):
+                        await self._engine.activate_target(prev)
+                except Exception as exc:
+                    logger.debug("restoring previous active tab after screencast failed: %s", exc)
+        return {"ok": True}
+
+    async def _input(self, params: dict) -> dict:
+        control = self._require_control()
+        # Route input to the page the user actually sees: explicit tab_id/owner first,
+        # then the active screencast target, falling back to the focused target.
+        target_id = await self._resolve_view_target(params)
+        try:
+            await control.dispatch_input(params, target_id)
+        except ControlError as exc:
+            raise RpcError(str(exc)) from exc
+        return {"ok": True}
+
+    async def _resolve_view_target(self, params: dict) -> str:
+        """Resolve target_id using the exact same priority as ``input``:
+        explicit ``tab_id`` -> owner binding -> active screencast target -> engine focus target.
+        """
+        engine = self._require_engine()
+        control = self._require_control()
+        target_id: str | None = None
+        tab_id = params.get("tab_id")
+        if isinstance(tab_id, str) and tab_id.strip():
+            target_id = tab_id.strip()
+        else:
+            owner, tab_handle = self._owner_params(params)
+            if owner is not None:
+                try:
+                    binding, _created = await engine.scope.ensure_binding(owner, tab_handle)
+                    target_id = binding.target_id
+                except (EngineError, TabScopeError) as exc:
+                    raise RpcError(str(exc)) from exc
+        if target_id is None and control.screencast_active and control.screencast_target:
+            target_id = control.screencast_target
+        if not target_id:
+            target_id = engine.focus_target_id()
+        if not target_id:
+            raise RpcError("no active page target")
+        return target_id
+
+    # ------------------------------------------------------------------ E4: view (live HITL page state + navigation)
+
+    async def _view(self, params: dict) -> dict:
+        if not isinstance(params, dict):
+            raise RpcError("'params' must be a JSON object")
+        engine = self._require_engine()
+        control = self._require_control()
+
+        action = params.get("action", "state")
+        if not isinstance(action, str) or action not in _VIEW_ACTIONS:
+            raise RpcError(
+                f"invalid view action {action!r} (expected one of {', '.join(sorted(_VIEW_ACTIONS))})"
+            )
+
+        url_param = params.get("url")
+        if url_param is not None and not isinstance(url_param, str):
+            raise RpcError("'url' must be a string")
+        tab_id_param = params.get("tab_id")
+        if tab_id_param is not None and (
+            not isinstance(tab_id_param, str) or not tab_id_param.strip()
+        ):
+            raise RpcError("'tab_id' must be a non-empty string")
+        ignore_cache_param = params.get("ignore_cache")
+        if ignore_cache_param is not None and not isinstance(ignore_cache_param, bool):
+            raise RpcError("'ignore_cache' must be a boolean")
+
+        norm_url: str | None = None
+        if action == "navigate":
+            if url_param is None or not url_param.strip():
+                raise RpcError("navigate requires a non-empty 'url'")
+            norm_url = _normalize_view_url(url_param)
+        elif action == "new_tab":
+            if isinstance(url_param, str) and url_param.strip():
+                norm_url = _normalize_view_url(url_param)
+            else:
+                norm_url = "about:blank"
+        elif action == "activate_tab":
+            if not isinstance(tab_id_param, str) or not tab_id_param.strip():
+                raise RpcError("activate_tab requires a non-empty 'tab_id'")
+
+        if action in ("navigate", "new_tab") and norm_url and norm_url != "about:blank":
+            try:
+                checked = await engine.validate_target_url(norm_url)
+                if isinstance(checked, str) and checked:
+                    norm_url = checked
+            except EngineError as exc:
+                raise RpcError(str(exc)) from exc
+            except Exception as exc:
+                raise RpcError(str(exc)) from exc
+
+        if action == "state":
+            preferred: str | None = None
+            try:
+                preferred = await self._resolve_view_target(params)
+            except RpcError:
+                preferred = None
+            return await self._view_state(engine, control, preferred_target=preferred)
+
+        if action == "activate_tab":
+            tab_id = tab_id_param.strip()
+            fresh = await self._view_page_targets(engine)
+            if fresh is not None and tab_id not in [t["target_id"] for t in fresh]:
+                raise RpcError(f"tab target not found: {tab_id}")
+            await self._focus_view_target(engine, tab_id, "view_activate_tab")
+            if control.screencast_active:
+                try:
+                    await control.screencast_retarget(tab_id)
+                except ControlError as exc:
+                    raise RpcError(str(exc)) from exc
+            return await self._view_state(engine, control, selected_override=tab_id)
+
+        if action == "new_tab":
+            new_target_id = await self._view_new_tab(engine, control, norm_url or "about:blank")
+            return await self._view_state(engine, control, selected_override=new_target_id)
+
+        # Remaining actions act on a single resolved page target.
+        fresh = await self._view_page_targets(engine)
+        target_id = await self._view_resolve_action_target(params, fresh)
+
+        if action == "navigate":
+            try:
+                res = await asyncio.wait_for(
+                    control.page_navigate(target_id, norm_url or ""), timeout=15.0
+                )
+            except (ControlError, EngineError) as exc:
+                raise RpcError(str(exc)) from exc
+            except asyncio.TimeoutError as exc:
+                raise RpcError("navigate timed out") from exc
+            await asyncio.sleep(0.6)
+            await self._ensure_view_on_screen(engine, control, target_id)
+            extra: dict[str, Any] = {}
+            if isinstance(res, dict) and isinstance(res.get("errorText"), str) and res["errorText"]:
+                extra["warning"] = res["errorText"]
+            return await self._view_state(
+                engine, control, preferred_target=target_id, extra=extra
+            )
+
+        if action in ("back", "forward"):
+            try:
+                hist = await asyncio.wait_for(
+                    control._send_on_target(target_id, "Page.getNavigationHistory", {}),
+                    timeout=8.0,
+                )
+                entries = hist.get("entries") or []
+                cur_idx = hist.get("currentIndex", 0)
+                dest = None
+                if isinstance(cur_idx, int) and isinstance(entries, list):
+                    if action == "back" and 0 < cur_idx < len(entries):
+                        dest = entries[cur_idx - 1]
+                    elif action == "forward" and 0 <= cur_idx + 1 < len(entries):
+                        dest = entries[cur_idx + 1]
+                if isinstance(dest, dict) and dest.get("id") is not None:
+                    await asyncio.wait_for(
+                        control._send_on_target(
+                            target_id,
+                            "Page.navigateToHistoryEntry",
+                            {"entryId": dest["id"]},
+                        ),
+                        timeout=15.0,
+                    )
+            except (ControlError, EngineError) as exc:
+                raise RpcError(str(exc)) from exc
+            except asyncio.TimeoutError as exc:
+                raise RpcError(f"{action} timed out") from exc
+            await asyncio.sleep(0.4)
+            await self._ensure_view_on_screen(engine, control, target_id)
+            return await self._view_state(engine, control, preferred_target=target_id)
+
+        if action == "reload":
+            ignore_cache = bool(ignore_cache_param) if ignore_cache_param is not None else False
+            try:
+                await asyncio.wait_for(
+                    control._send_on_target(
+                        target_id, "Page.reload", {"ignoreCache": ignore_cache}
+                    ),
+                    timeout=15.0,
+                )
+            except (ControlError, EngineError) as exc:
+                raise RpcError(str(exc)) from exc
+            except asyncio.TimeoutError as exc:
+                raise RpcError("reload timed out") from exc
+            await asyncio.sleep(0.4)
+            await self._ensure_view_on_screen(engine, control, target_id)
+            return await self._view_state(engine, control, preferred_target=target_id)
+
+        # action == "close_tab"
+        was_casting = bool(control.screencast_active)
+        await self._view_close_tab(engine, control, target_id, was_casting=was_casting)
+        return await self._view_state(engine, control)
+
+    async def _view_page_targets(self, engine: BrowserEngine) -> list[dict] | None:
+        """Fresh page targets from ``Target.getTargets`` (filtered); ``None`` if unavailable."""
+        raw_infos: list | None = None
+        session = getattr(engine, "_session", None)
+        if session is not None:
+            try:
+                res = await asyncio.wait_for(
+                    session.cdp_client.send.Target.getTargets(), timeout=5.0
+                )
+                if isinstance(res, dict) and isinstance(res.get("targetInfos"), list):
+                    raw_infos = res["targetInfos"]
+            except Exception as exc:
+                logger.debug("view session Target.getTargets failed: %s", exc)
+        if raw_infos is None and self._control is not None:
+            try:
+                res = await asyncio.wait_for(
+                    self._control._send("Target.getTargets", {}), timeout=5.0
+                )
+                if isinstance(res, dict) and isinstance(res.get("targetInfos"), list):
+                    raw_infos = res["targetInfos"]
+            except Exception as exc:
+                logger.debug("view control Target.getTargets failed: %s", exc)
+        if raw_infos is None:
+            return None
+        out: list[dict] = []
+        for info in raw_infos:
+            if not isinstance(info, dict) or info.get("type") != "page":
+                continue
+            tid = info.get("targetId")
+            if not isinstance(tid, str) or not tid:
+                continue
+            url = info.get("url") if isinstance(info.get("url"), str) else ""
+            if url.startswith("devtools://") or url.startswith("chrome-extension://"):
+                continue
+            title = info.get("title") if isinstance(info.get("title"), str) else ""
+            out.append({"target_id": tid, "url": url, "title": title})
+        return out
+
+    async def _view_resolve_action_target(
+        self, params: dict, fresh: list[dict] | None
+    ) -> str:
+        tab_id_param = params.get("tab_id")
+        has_explicit = isinstance(tab_id_param, str) and bool(tab_id_param.strip())
+        target_id = await self._resolve_view_target(params)
+        if fresh is not None:
+            ids = [t["target_id"] for t in fresh]
+            if has_explicit and target_id not in ids:
+                raise RpcError(f"tab target not found: {target_id}")
+            if not ids:
+                raise RpcError("no open page target")
+            if target_id not in ids:
+                target_id = ids[0]
+        return target_id
+
+    async def _focus_view_target(
+        self, engine: BrowserEngine, target_id: str, label: str
+    ) -> None:
+        """Bring a tab to front both for browser-use (focus target) and Chrome (active target)."""
+        focus_fn = getattr(engine, "_focus_target", None)
+        if callable(focus_fn):
+            try:
+                await asyncio.wait_for(focus_fn(target_id, label), timeout=10.0)
+            except Exception as exc:
+                logger.debug("%s: _focus_target failed: %s", label, exc)
+        try:
+            await asyncio.wait_for(engine.activate_target(target_id), timeout=10.0)
+        except Exception as exc:
+            logger.debug("%s: activate_target failed: %s", label, exc)
+
+    async def _ensure_view_on_screen(
+        self, engine: BrowserEngine, control: CdpControl, target_id: str
+    ) -> None:
+        if control.screencast_active and target_id and control.screencast_target != target_id:
+            await self._focus_view_target(engine, target_id, "view_target")
+            try:
+                await control.screencast_retarget(target_id)
+            except Exception as exc:
+                logger.debug("view screencast_retarget failed: %s", exc)
+
+    async def _resume_screencast_on_target(
+        self, control: CdpControl, target_id: str, *, force: bool = False
+    ) -> None:
+        """Move screencast to ``target_id``; restart it if Chrome detached it when a tab closed."""
+        if not target_id:
+            return
+        if not control.screencast_active and not force:
+            return
+        try:
+            if control.screencast_active:
+                if control.screencast_target != target_id:
+                    await control.screencast_retarget(target_id)
+            else:
+                params = dict(getattr(control, "_cast_params", None) or {})
+                await control.screencast_start(
+                    target_id,
+                    quality=int(params.get("quality", 70)),
+                    max_width=int(params.get("maxWidth", 1280)),
+                    max_height=int(params.get("maxHeight", 800)),
+                )
+        except Exception as exc:
+            logger.debug("view screencast resume/retarget failed: %s", exc)
+
+    async def _view_state(
+        self,
+        engine: BrowserEngine,
+        control: CdpControl,
+        *,
+        preferred_target: str | None = None,
+        selected_override: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> dict:
+        fresh = await self._view_page_targets(engine)
+        items = fresh or []
+        try:
+            focus_tid = engine.focus_target_id()
+        except Exception:
+            focus_tid = None
+        screencast_target = control.screencast_target or None
+
+        if selected_override is not None:
+            active_target_id = selected_override
+        else:
+            active_target_id = (
+                screencast_target or preferred_target or focus_tid or None
+            )
+
+        url = ""
+        title = ""
+        sel_info = next(
+            (t for t in items if t["target_id"] == active_target_id), None
+        )
+        if sel_info is not None:
+            url = sel_info["url"] or ""
+            title = sel_info["title"] or ""
+        elif active_target_id is not None or items:
+            try:
+                loc = await asyncio.wait_for(engine.get_location(), timeout=5.0)
+                if isinstance(loc, dict):
+                    url = loc.get("url") or ""
+                    title = loc.get("title") or ""
+            except Exception as exc:
+                logger.debug("view get_location failed: %s", exc)
+
+        tabs: list[dict[str, Any]] = []
+        for t in items:
+            tid = t["target_id"]
+            is_active = (
+                (tid == screencast_target)
+                if screencast_target
+                else (tid == active_target_id)
+            )
+            tabs.append(
+                {
+                    "target_id": tid,
+                    "id": tid,
+                    "url": t["url"] or "",
+                    "title": t["title"] or "",
+                    "type": "page",
+                    "active": bool(is_active),
+                }
+            )
+
+        can_go_back = False
+        can_go_forward = False
+        item_ids = [t["target_id"] for t in items]
+        hist_target = active_target_id if active_target_id in item_ids else (item_ids[0] if item_ids else None)
+        if hist_target:
+            try:
+                hist = await asyncio.wait_for(
+                    control._send_on_target(hist_target, "Page.getNavigationHistory", {}),
+                    timeout=5.0,
+                )
+                entries = hist.get("entries") or []
+                cur_idx = hist.get("currentIndex", 0)
+                if isinstance(entries, list) and isinstance(cur_idx, int):
+                    can_go_back = cur_idx > 0
+                    can_go_forward = cur_idx + 1 < len(entries)
+            except Exception as exc:
+                logger.debug("view getNavigationHistory failed: %s", exc)
+
+        result: dict[str, Any] = {
+            "ok": True,
+            "running": True,
+            "url": url,
+            "title": title,
+            "active_target_id": active_target_id,
+            "screencast_target": screencast_target,
+            "can_go_back": bool(can_go_back),
+            "can_go_forward": bool(can_go_forward),
+            "tabs": tabs,
+        }
+        if extra:
+            result.update(extra)
+        return self.redact(result)
+
+    async def _view_new_tab(
+        self, engine: BrowserEngine, control: CdpControl, norm_url: str
+    ) -> str:
+        session = getattr(engine, "_session", None)
+        new_target_id: str | None = None
+        if session is not None and hasattr(session, "_cdp_create_new_page"):
+            try:
+                new_target_id = await asyncio.wait_for(
+                    session._cdp_create_new_page("about:blank"), timeout=15.0
+                )
+            except Exception as exc:
+                raise RpcError(f"new_tab failed to create page: {exc}") from exc
+        if not new_target_id:
+            try:
+                created = await asyncio.wait_for(
+                    control._send("Target.createTarget", {"url": "about:blank"}),
+                    timeout=10.0,
+                )
+                new_target_id = created.get("targetId")
+            except Exception as exc:
+                raise RpcError(f"new_tab failed to create page: {exc}") from exc
+        if not isinstance(new_target_id, str) or not new_target_id:
+            raise RpcError("new_tab failed to create page")
+
+        TabCreatedEvent = self._view_tab_event_class("TabCreatedEvent")
+        if session is not None and TabCreatedEvent is not None:
+            try:
+                event_url = "about:blank" if norm_url == "about:blank" else norm_url
+                await asyncio.wait_for(
+                    session.event_bus.dispatch(
+                        TabCreatedEvent(target_id=new_target_id, url=event_url)
+                    ),
+                    timeout=15.0,
+                )
+            except Exception as exc:
+                logger.debug("new_tab TabCreatedEvent dispatch failed: %s", exc)
+
+        await self._focus_view_target(engine, new_target_id, "view_new_tab")
+
+        if norm_url != "about:blank":
+            try:
+                await asyncio.wait_for(
+                    control.page_navigate(new_target_id, norm_url), timeout=15.0
+                )
+            except (ControlError, EngineError) as exc:
+                raise RpcError(str(exc)) from exc
+            except asyncio.TimeoutError as exc:
+                raise RpcError("new_tab navigation timed out") from exc
+            await asyncio.sleep(0.5)
+
+        if control.screencast_active:
+            try:
+                await control.screencast_retarget(new_target_id)
+            except Exception as exc:
+                logger.debug("new_tab screencast_retarget failed: %s", exc)
+        return new_target_id
+
+    @staticmethod
+    def _view_tab_event_class(name: str):
+        try:
+            from browser_use.browser import events as bu_events
+
+            return getattr(bu_events, name, None)
+        except Exception:
+            return None
+
+    async def _view_close_tab(
+        self,
+        engine: BrowserEngine,
+        control: CdpControl,
+        target_id: str,
+        *,
+        was_casting: bool = False,
+    ) -> None:
+        closed_via_engine = False
+        if hasattr(engine, "_tabs_internal") and hasattr(engine, "close_tab"):
+            try:
+                internal_tabs = await asyncio.wait_for(engine._tabs_internal(), timeout=8.0)
+            except Exception:
+                internal_tabs = []
+            idx = next(
+                (
+                    i
+                    for i, t in enumerate(internal_tabs or [])
+                    if isinstance(t, dict) and t.get("_target_id") == target_id
+                ),
+                None,
+            )
+            if idx is not None:
+                try:
+                    await asyncio.wait_for(engine.close_tab(idx), timeout=20.0)
+                    closed_via_engine = True
+                except Exception as exc:
+                    logger.debug("view close_tab via engine failed, using CDP: %s", exc)
+
+        if not closed_via_engine:
+            before = await self._view_page_targets(engine)
+            remaining = (
+                [t["target_id"] for t in before if t["target_id"] != target_id]
+                if before is not None
+                else None
+            )
+            if remaining is not None and len(remaining) == 0:
+                replacement = await self._view_create_blank_page(engine, control)
+                if replacement:
+                    await self._focus_view_target(engine, replacement, "view_close_tab_new")
+            session = getattr(engine, "_session", None)
+            closed = False
+            if session is not None:
+                try:
+                    await asyncio.wait_for(
+                        session.cdp_client.send.Target.closeTarget(
+                            params={"targetId": target_id}
+                        ),
+                        timeout=10.0,
+                    )
+                    closed = True
+                except Exception as exc:
+                    logger.debug("view session closeTarget failed: %s", exc)
+            if not closed:
+                try:
+                    await asyncio.wait_for(
+                        control._send("Target.closeTarget", {"targetId": target_id}),
+                        timeout=10.0,
+                    )
+                except ControlError as exc:
+                    raise RpcError(str(exc)) from exc
+
+        await asyncio.sleep(0.3)
+        after = await self._view_page_targets(engine)
+        after_ids = [t["target_id"] for t in after] if after is not None else []
+        try:
+            focus_after = engine.focus_target_id()
+        except Exception:
+            focus_after = None
+
+        if control.screencast_active or was_casting:
+            sc_tid = control.screencast_target
+            cast_target_alive = (
+                control.screencast_active
+                and bool(sc_tid)
+                and (after is None or sc_tid in after_ids)
+            )
+            if not cast_target_alive:
+                next_tid = None
+                if focus_after and (after is None or focus_after in after_ids) and focus_after != target_id:
+                    next_tid = focus_after
+                elif after_ids:
+                    next_tid = next(
+                        (x for x in after_ids if x != target_id), after_ids[0]
+                    )
+                if next_tid:
+                    await self._focus_view_target(engine, next_tid, "view_close_tab_next")
+                    await self._resume_screencast_on_target(
+                        control, next_tid, force=was_casting
+                    )
+        if not control.screencast_active and not was_casting and (
+            after is not None
+            and after_ids
+            and (not focus_after or focus_after not in after_ids)
+        ):
+            await self._focus_view_target(engine, after_ids[0], "view_close_tab_focus")
+
+    async def _view_create_blank_page(
+        self, engine: BrowserEngine, control: CdpControl
+    ) -> str | None:
+        session = getattr(engine, "_session", None)
+        new_target_id: str | None = None
+        if session is not None and hasattr(session, "_cdp_create_new_page"):
+            try:
+                new_target_id = await asyncio.wait_for(
+                    session._cdp_create_new_page("about:blank"), timeout=15.0
+                )
+            except Exception as exc:
+                raise RpcError(f"close_tab failed to open replacement tab: {exc}") from exc
+        if not new_target_id:
+            try:
+                created = await asyncio.wait_for(
+                    control._send("Target.createTarget", {"url": "about:blank"}),
+                    timeout=10.0,
+                )
+                new_target_id = created.get("targetId")
+            except Exception as exc:
+                raise RpcError(f"close_tab failed to open replacement tab: {exc}") from exc
+        if not isinstance(new_target_id, str) or not new_target_id:
+            return None
+        TabCreatedEvent = self._view_tab_event_class("TabCreatedEvent")
+        if session is not None and TabCreatedEvent is not None:
+            try:
+                await asyncio.wait_for(
+                    session.event_bus.dispatch(
+                        TabCreatedEvent(target_id=new_target_id, url="about:blank")
+                    ),
+                    timeout=10.0,
+                )
+            except Exception as exc:
+                logger.debug("close_tab replacement TabCreatedEvent failed: %s", exc)
+        return new_target_id
+
+
+async def _serve(out) -> None:
+    loop = asyncio.get_running_loop()
+    shutdown = asyncio.Event()
+    closed = {"flag": False}
+
+    def write_line(obj: dict) -> None:
+        if closed["flag"]:
+            return
+        try:
+            out.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+            out.flush()
+        except Exception as exc:
+            logger.info("protocol stdout closed: %s", exc)
+            closed["flag"] = True
+            shutdown.set()
+
+    sidecar = Sidecar(write_line)
+    _active_sidecars.append(sidecar)
+
+    stdin = sys.stdin
+    try:
+        stdin = open(sys.stdin.fileno(), "r", encoding="utf-8", errors="replace", closefd=False)
+    except Exception:
+        stdin = sys.stdin
+
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    def _stdin_reader() -> None:
+        try:
+            for line in stdin:
+                try:
+                    loop.call_soon_threadsafe(queue.put_nowait, line)
+                except RuntimeError:
+                    break
+        except Exception as exc:
+            logger.debug("stdin read error: %s", exc)
+        finally:
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, None)
+            except Exception:
+                pass
+
+    threading.Thread(target=_stdin_reader, daemon=True, name="oxsy-stdin").start()
+
+    current: dict[str, asyncio.Task | None] = {"task": None}
+
+    def _on_signal(signum: int) -> None:
+        logger.info("received signal %s; shutting down", signum)
+        shutdown.set()
+        task = current["task"]
+        if task is not None and not task.done():
+            task.cancel()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _on_signal, sig)
+        except (NotImplementedError, RuntimeError):
+            if sys.platform == "win32":
+                # Windows ProactorEventLoop has no add_signal_handler; use signal.signal and
+                # marshal the shutdown onto the event loop thread.
+                def _handler(signum: int, _frame: Any, _sig: int = sig) -> None:
+                    try:
+                        loop.call_soon_threadsafe(_on_signal, _sig)
+                    except RuntimeError:
+                        pass
+
+                try:
+                    signal.signal(sig, _handler)
+                except (OSError, ValueError, RuntimeError):
+                    pass
+
+    if sys.platform == "win32" and hasattr(signal, "SIGBREAK"):
+        try:
+            signal.signal(signal.SIGBREAK, lambda _s, _f: loop.call_soon_threadsafe(_on_signal, signal.SIGBREAK))
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+    async def handle_line(line: str) -> None:
+        line = line.strip()
+        if not line:
+            return
+        try:
+            msg = json.loads(line)
+        except Exception as exc:
+            write_line({"id": None, "error": {"message": f"invalid JSON: {exc}"}})
+            return
+        if not isinstance(msg, dict):
+            write_line({"id": None, "error": {"message": "request must be a JSON object"}})
+            return
+        req_id = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params")
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            write_line({"id": req_id, "error": {"message": "'params' must be a JSON object"}})
+            return
+        if not isinstance(method, str) or not method:
+            write_line({"id": req_id, "error": {"message": "missing 'method'"}})
+            return
+        try:
+            result = await sidecar.handle(method, params)
+            write_line({"id": req_id, "result": result})
+        except RpcError as exc:
+            write_line({"id": req_id, "error": {"message": str(exc)}})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("unhandled error while handling %s", method)
+            message = sidecar.redact_text_value(f"{type(exc).__name__}: {exc}")
+            write_line({"id": req_id, "error": {"message": message}})
+
+    while not shutdown.is_set():
+        get_task = asyncio.create_task(queue.get())
+        shut_task = asyncio.create_task(shutdown.wait())
+        done, pending = await asyncio.wait({get_task, shut_task}, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        if shut_task in done and shut_task.result():
+            break
+        if get_task not in done or get_task.cancelled():
+            if shutdown.is_set():
+                break
+            continue
+        line = get_task.result()
+        if line is None:
+            break  # EOF on stdin
+        if shutdown.is_set():
+            break
+        task = asyncio.create_task(handle_line(line))
+        current["task"] = task
+        try:
+            await task
+        except asyncio.CancelledError:
+            if shutdown.is_set():
+                break
+            raise
+        finally:
+            current["task"] = None
+
+    # Graceful teardown: stop capture/control, disconnect browser-use, kill self-launched Chromium.
+    try:
+        await asyncio.wait_for(sidecar.handle("stop", {}), timeout=20.0)
+    except Exception as exc:
+        logger.warning("teardown during shutdown failed: %s", exc)
+    try:
+        _active_sidecars.remove(sidecar)
+    except ValueError:
+        pass
+
+
+_active_sidecars: list[Sidecar] = []
+
+
+def _force_cleanup_all() -> None:
+    for sidecar in list(_active_sidecars):
+        try:
+            sidecar.force_cleanup_sync()
+        except Exception:
+            pass
+
+
+atexit.register(_force_cleanup_all)
+
+
+def main() -> None:
+    # Isolate the protocol channel before anything else can print:
+    # keep the real stdout on a private fd, then point fd 1 (and sys.stdout) at stderr.
+    try:
+        protocol_fd = os.dup(1)
+        os.dup2(2, 1)
+    except OSError:
+        protocol_fd = 1
+    sys.stdout = sys.stderr
+    try:
+        out = os.fdopen(protocol_fd, "w", encoding="utf-8", buffering=1, newline="\n")
+    except Exception:
+        out = sys.stdout
+
+    # Environment defaults must be in place before browser_use is imported (it happens lazily on `start`).
+    os.environ.setdefault("ANONYMIZED_TELEMETRY", "false")
+    os.environ.setdefault("BROWSER_USE_CLOUD_SYNC", "false")
+    os.environ.setdefault("BROWSER_USE_LOGGING_LEVEL", "warning")
+
+    level_name = os.environ.get("OXSY_BROWSER_LOG_LEVEL", "info").upper()
+    level = getattr(logging, level_name, logging.INFO)
+    logging.basicConfig(
+        stream=sys.stderr,
+        level=level,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+    logging.getLogger("browser_use").setLevel(logging.WARNING)
+
+    logger.info("oxsy_browser %s starting (browser-use %s, pid %d)", __version__, browser_use_version(), os.getpid())
+
+    # Importing browser-use takes several seconds; warm it up in the background so the
+    # first `start` request does not pay the full import cost. engine.prewarm_browser_use()
+    # shares a lock with engine.attach so the two never import browser-use concurrently.
+    def _prewarm() -> None:
+        try:
+            from .engine import prewarm_browser_use
+
+            prewarm_browser_use()
+            logger.debug("browser-use import prewarmed")
+        except Exception as exc:
+            logger.debug("browser-use prewarm failed: %s", exc)
+
+    threading.Thread(target=_prewarm, daemon=True, name="oxsy-prewarm").start()
+
+    try:
+        asyncio.run(_serve(out))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        _force_cleanup_all()
+        _active_sidecars.clear()
+        try:
+            out.flush()
+            out.close()
+        except Exception:
+            pass
+        logger.info("oxsy_browser exited")

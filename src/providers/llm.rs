@@ -1,0 +1,1322 @@
+//! LLM provider: thin wrapper over the official `anthropic` Rust SDK.
+//!
+//! Phase 1 uses streaming for every turn (`create_stream(...).accumulate()`):
+//! text deltas are forwarded in real time while the SDK assembles the final message
+//! (content blocks, stop reason, usage) that the agent loop puts into history.
+//!
+//! The optional `thinking` + `output_config.effort` parameters are only sent when a
+//! reasoning effort other than `none` is requested (`LlmTurnRequest::reasoning_effort`).
+
+use crate::config::{normalize_reasoning_effort, Config};
+use crate::prompts::SystemPrompt;
+use anthropic::types::messages::{
+    CacheControl, ContentBlockDelta, EffortLevel, Message, MessageCreateParams,
+    MessageCreateSystem, MessageParam, MessageStreamEvent, OutputConfig, StopReason,
+    TextBlockParam, ThinkingConfigParam, ToolUnion,
+};
+use anthropic::{CallError, Client, ClientBuilder, StreamError};
+use async_trait::async_trait;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Retry phase: retrying the same model.
+pub const RETRY_PHASE_RETRY: &str = "retry";
+/// Retry phase: switching to the next fallback model.
+pub const RETRY_PHASE_FALLBACK: &str = "fallback";
+/// Hard ceiling for a server-supplied `retry-after` delay (60 seconds).
+pub const MAX_RETRY_AFTER_MS: u64 = 60_000;
+
+/// One request to the model: the full conversation so far plus system prompt and tools.
+pub struct LlmTurnRequest<'a> {
+    pub system: &'a SystemPrompt,
+    pub messages: &'a [MessageParam],
+    pub tools: Vec<ToolUnion>,
+    /// Requested reasoning effort (`none` / `low` / `medium` / `high` / `xhigh` / `max`).
+    /// `None` or `"none"` sends no thinking parameters at all.
+    pub reasoning_effort: Option<&'a str>,
+    /// Optional callback invoked before each retry / model fallback (design doc §13.7).
+    pub on_retry: Option<RetryCallback<'a>>,
+}
+
+/// What one model turn produced.
+pub struct LlmTurnResponse {
+    /// Final assembled message (content blocks, stop reason, usage).
+    pub message: Message,
+    /// Convenience copy of `message.stop_reason`.
+    pub stop_reason: Option<StopReason>,
+}
+
+/// Error raised while talking to the model. The message is already formatted for humans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmError {
+    pub message: String,
+}
+
+impl LlmError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self { message: message.into() }
+    }
+}
+
+impl fmt::Display for LlmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LlmError {}
+
+/// Callback invoked for every streamed non-empty text delta.
+pub type TextCallback<'a> = &'a mut (dyn for<'s> FnMut(&'s str) + Send);
+/// Callback invoked for every streamed non-empty thinking delta.
+pub type ThinkingCallback<'a> = &'a mut (dyn for<'s> FnMut(&'s str) + Send);
+
+/// Notice passed to [`RetryCallback`] before a retry or model switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmRetryNotice {
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub delay_ms: u64,
+    pub reason: String,
+    pub model: String,
+    pub phase: String,
+}
+
+/// Callback invoked when the LLM client decides to retry or switch models.
+pub type RetryCallback<'a> = &'a mut (dyn for<'s> FnMut(&'s LlmRetryNotice) + Send);
+
+/// Retry / fallback settings (from [`Config`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmRetryConfig {
+    /// Retries after the first failed attempt on a model (`0` disables retries).
+    pub max_retries: usize,
+    /// Base exponential backoff delay in ms.
+    pub retry_base_ms: u64,
+    /// Maximum exponential backoff delay in ms (before jitter).
+    pub retry_max_ms: u64,
+    /// Fallback model chain tried after the current model's retries are exhausted.
+    pub fallback_models: Vec<String>,
+    /// Whether a stream that already emitted text/thinking deltas may be retried.
+    pub retry_mid_stream: bool,
+}
+
+impl Default for LlmRetryConfig {
+    fn default() -> Self {
+        Self {
+            max_retries: crate::config::DEFAULT_LLM_MAX_RETRIES,
+            retry_base_ms: crate::config::DEFAULT_LLM_RETRY_BASE_MS,
+            retry_max_ms: crate::config::DEFAULT_LLM_RETRY_MAX_MS,
+            fallback_models: Vec::new(),
+            retry_mid_stream: crate::config::DEFAULT_LLM_RETRY_MID_STREAM,
+        }
+    }
+}
+
+impl LlmRetryConfig {
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            max_retries: cfg.llm_max_retries,
+            retry_base_ms: cfg.llm_retry_base_ms,
+            retry_max_ms: cfg.llm_retry_max_ms,
+            fallback_models: cfg.llm_fallback_models.clone(),
+            retry_mid_stream: cfg.llm_retry_mid_stream,
+        }
+    }
+}
+
+/// Injectable backoff sleep function (milliseconds) for tests: replace real sleeps with an
+/// immediate or recorded future.
+pub type RetrySleepFn =
+    Arc<dyn Fn(u64) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+fn default_retry_sleep() -> RetrySleepFn {
+    Arc::new(|delay_ms| {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        })
+    })
+}
+
+/// Minimum `budget_tokens` sent with `thinking: {"type": "enabled"}`. Anthropic's API expects
+/// ≥1024; the gateway accepts ≥512, so 1024 is used unless `max_tokens` leaves less room.
+pub const MIN_THINKING_BUDGET_TOKENS: i64 = 1024;
+
+/// Abstraction over "stream one model turn". Implemented by [`LlmClient`] on top of the
+/// Anthropic SDK; tests substitute a scripted provider.
+#[async_trait]
+pub trait LlmProvider: Send + Sync {
+    async fn stream_turn<'a>(
+        &'a self,
+        req: LlmTurnRequest<'a>,
+        on_text: TextCallback<'a>,
+        on_thinking: ThinkingCallback<'a>,
+    ) -> Result<LlmTurnResponse, LlmError>;
+}
+
+/// Builds an [`LlmProvider`] bound to a different model id (used when a subagent overrides
+/// the parent's model). `None` on manually constructed contexts means model overrides are
+/// ignored and the parent provider is reused.
+pub type LlmFactory =
+    Arc<dyn Fn(&str) -> Result<Arc<dyn LlmProvider>, LlmError> + Send + Sync>;
+
+/// Streaming Anthropic Messages API client bound to one model (with retry + model fallback).
+pub struct LlmClient {
+    client: Client,
+    /// Effective model: starts as the configured model and follows the last successful
+    /// fallback for this client's lifetime.
+    model: Mutex<String>,
+    max_tokens: i64,
+    retry: LlmRetryConfig,
+    sleep: RetrySleepFn,
+}
+
+impl LlmClient {
+    /// Build a client from configuration.
+    ///
+    /// Credentials and endpoint resolution: `oxsy` reads `ANTHROPIC_API_KEY`,
+    /// `ANTHROPIC_BASE_URL` / `OXSY_BASE_URL` from the environment (see [`Config`]) and
+    /// passes them explicitly; `ClientBuilder::from_env()` also honors the standard SDK
+    /// environment variables when nothing was configured.
+    ///
+    /// The SDK's own retry loop is disabled (`max_retries(0)`): retries, backoff and model
+    /// fallback are handled here so they are observable (events / logs) and configurable.
+    pub fn from_config(cfg: &Config) -> Result<Self, LlmError> {
+        Self::from_config_with_sleep(cfg, default_retry_sleep())
+    }
+
+    /// Like [`LlmClient::from_config`] with an injectable backoff sleep function (tests).
+    pub fn from_config_with_sleep(cfg: &Config, sleep: RetrySleepFn) -> Result<Self, LlmError> {
+        let mut builder = ClientBuilder::from_env();
+        if let Some(base_url) = &cfg.base_url {
+            builder = builder.base_url(base_url.clone());
+        }
+        if let Some(api_key) = &cfg.api_key {
+            builder = builder.api_key(api_key.clone());
+        }
+        let client = builder.max_retries(0).build().map_err(|e| {
+            LlmError::new(format!(
+                "failed to initialize LLM client: {e}. \
+                 Set ANTHROPIC_API_KEY and (for a gateway) ANTHROPIC_BASE_URL or OXSY_BASE_URL."
+            ))
+        })?;
+        Ok(Self {
+            client,
+            model: Mutex::new(cfg.model.clone()),
+            max_tokens: cfg.max_tokens,
+            retry: LlmRetryConfig::from_config(cfg),
+            sleep,
+        })
+    }
+
+    /// Build a client from an already constructed SDK client (tests / custom transports).
+    pub fn new_with_client(
+        client: Client,
+        model: impl Into<String>,
+        max_tokens: i64,
+        retry: LlmRetryConfig,
+        sleep: RetrySleepFn,
+    ) -> Self {
+        Self {
+            client,
+            model: Mutex::new(model.into()),
+            max_tokens,
+            retry,
+            sleep,
+        }
+    }
+
+    /// Replace the retry / fallback configuration (builder style).
+    pub fn with_retry_config(mut self, retry: LlmRetryConfig) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// Replace the backoff sleep function (builder style; tests).
+    pub fn with_sleep(mut self, sleep: RetrySleepFn) -> Self {
+        self.sleep = sleep;
+        self
+    }
+
+    pub fn retry_config(&self) -> &LlmRetryConfig {
+        &self.retry
+    }
+
+    /// Current effective model (may have switched to a fallback earlier).
+    pub fn model(&self) -> String {
+        self.current_model()
+    }
+
+    /// Alias for [`LlmClient::model`] showing the last effective model.
+    pub fn last_model(&self) -> String {
+        self.current_model()
+    }
+
+    pub fn current_model(&self) -> String {
+        self.model
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Pin the effective model (e.g. session model override).
+    pub fn set_model(&self, model: impl Into<String>) {
+        *self.model.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = model.into();
+    }
+
+    pub fn max_tokens(&self) -> i64 {
+        self.max_tokens
+    }
+
+    /// Stream one model turn with retries, exponential backoff + jitter and model fallback.
+    /// `on_text` / `on_thinking` are called synchronously for every non-empty text / thinking
+    /// delta as it arrives, so callers can print in real time.
+    pub async fn stream_turn(
+        &self,
+        req: LlmTurnRequest<'_>,
+        on_text: TextCallback<'_>,
+        on_thinking: ThinkingCallback<'_>,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        let LlmTurnRequest { system, messages, tools, reasoning_effort, mut on_retry } = req;
+        let current = self.current_model();
+        let mut model_chain = vec![current];
+        for candidate in &self.retry.fallback_models {
+            let candidate = candidate.trim();
+            if !candidate.is_empty() && !model_chain.iter().any(|model| model == candidate) {
+                model_chain.push(candidate.to_string());
+            }
+        }
+        let fallback_count = model_chain.len().saturating_sub(1);
+        let mut last_error = LlmError::new("LLM request failed without an attempt");
+
+        for (model_index, model) in model_chain.iter().enumerate() {
+            if model_index > 0 {
+                let notice = LlmRetryNotice {
+                    attempt: model_index as u32,
+                    max_attempts: fallback_count as u32,
+                    delay_ms: 0,
+                    reason: last_error.message.clone(),
+                    model: model.clone(),
+                    phase: RETRY_PHASE_FALLBACK.to_string(),
+                };
+                tracing::warn!(
+                    model = %model,
+                    attempt = notice.attempt,
+                    max_attempts = notice.max_attempts,
+                    reason = %notice.reason,
+                    "LLM retries exhausted; switching to fallback model"
+                );
+                if let Some(callback) = on_retry.as_deref_mut() {
+                    callback(&notice);
+                }
+            }
+
+            let mut retries_done: u32 = 0;
+            loop {
+                let outcome = self
+                    .attempt_stream(
+                        model,
+                        system,
+                        messages,
+                        &tools,
+                        reasoning_effort,
+                        &mut *on_text,
+                        &mut *on_thinking,
+                    )
+                    .await;
+                match outcome {
+                    Ok(response) => {
+                        if model_index > 0 {
+                            *self
+                                .model
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) = model.clone();
+                        }
+                        return Ok(response);
+                    }
+                    Err(failure) => {
+                        // Non-retryable errors (400/401/403/404/422, ...) fail immediately.
+                        if !failure.retryable {
+                            return Err(LlmError::new(failure.reason));
+                        }
+                        // A stream that already emitted text/thinking must not be replayed
+                        // unless explicitly allowed (and never after tool_use started).
+                        if failure.emitted_any_delta
+                            && (!self.retry.retry_mid_stream || failure.saw_tool_use)
+                        {
+                            return Err(LlmError::new(failure.reason));
+                        }
+                        if retries_done as usize >= self.retry.max_retries {
+                            last_error = LlmError::new(failure.reason);
+                            break;
+                        }
+                        retries_done += 1;
+                        let delay_ms = compute_retry_delay_ms(
+                            &self.retry,
+                            retries_done - 1,
+                            failure.retry_after_ms,
+                            pseudo_random_fraction(),
+                        );
+                        let notice = LlmRetryNotice {
+                            attempt: retries_done,
+                            max_attempts: self.retry.max_retries as u32,
+                            delay_ms,
+                            reason: failure.reason.clone(),
+                            model: model.clone(),
+                            phase: RETRY_PHASE_RETRY.to_string(),
+                        };
+                        tracing::warn!(
+                            model = %model,
+                            attempt = notice.attempt,
+                            max_attempts = notice.max_attempts,
+                            delay_ms,
+                            reason = %notice.reason,
+                            "LLM request failed; retrying"
+                        );
+                        if let Some(callback) = on_retry.as_deref_mut() {
+                            callback(&notice);
+                        }
+                        if delay_ms > 0 {
+                            (self.sleep)(delay_ms).await;
+                        }
+                    }
+                }
+            }
+        }
+        Err(last_error)
+    }
+
+    /// Perform one streaming attempt against `model`, tracking whether any delta or tool-use
+    /// content was produced before a failure (needed for safe mid-stream retry decisions).
+    async fn attempt_stream(
+        &self,
+        model: &str,
+        system: &SystemPrompt,
+        messages: &[MessageParam],
+        tools: &[ToolUnion],
+        reasoning_effort: Option<&str>,
+        on_text: TextCallback<'_>,
+        on_thinking: ThinkingCallback<'_>,
+    ) -> Result<LlmTurnResponse, AttemptFailure> {
+        let params = build_message_params(
+            model,
+            self.max_tokens,
+            system,
+            messages,
+            tools.to_vec(),
+            reasoning_effort,
+        );
+
+        let mut stream = match self.client.messages().create_stream(params).accumulate().await {
+            Ok(stream) => stream,
+            Err(err) => return Err(classify_call_error(&err)),
+        };
+
+        let mut emitted_any_delta = false;
+        let mut saw_tool_use = false;
+        loop {
+            let next = match stream.try_next().await {
+                Ok(next) => next,
+                Err(err) => {
+                    return Err(classify_stream_error(&err, emitted_any_delta, saw_tool_use));
+                }
+            };
+            let Some(event) = next else { break };
+            match &event {
+                MessageStreamEvent::ContentBlockStart(start) => {
+                    if start.content_block.kind() == "tool_use" {
+                        saw_tool_use = true;
+                    }
+                }
+                MessageStreamEvent::ContentBlockDelta(block) => match &block.delta {
+                    ContentBlockDelta::Text(delta) if !delta.text.is_empty() => {
+                        emitted_any_delta = true;
+                        on_text(&delta.text);
+                    }
+                    ContentBlockDelta::Thinking(delta) if !delta.thinking.is_empty() => {
+                        emitted_any_delta = true;
+                        on_thinking(&delta.thinking);
+                    }
+                    ContentBlockDelta::InputJson(_) => {
+                        saw_tool_use = true;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        match stream.final_message().await {
+            Ok(message) => {
+                let stop_reason = message.stop_reason.clone();
+                Ok(LlmTurnResponse { message, stop_reason })
+            }
+            Err(err) => Err(classify_stream_error(&err, emitted_any_delta, saw_tool_use)),
+        }
+    }
+}
+
+/// One failed attempt with retry classification and streaming progress flags.
+struct AttemptFailure {
+    reason: String,
+    retryable: bool,
+    retry_after_ms: Option<u64>,
+    emitted_any_delta: bool,
+    saw_tool_use: bool,
+}
+
+fn classify_call_error(err: &CallError) -> AttemptFailure {
+    let reason = format_call_error(err);
+    let retryable = is_retryable_call_error(err, &reason);
+    let retry_after_ms = match err {
+        CallError::Api(api) => api
+            .retry_after()
+            .map(|delay| u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
+        _ => None,
+    };
+    AttemptFailure {
+        reason,
+        retryable,
+        retry_after_ms,
+        emitted_any_delta: false,
+        saw_tool_use: false,
+    }
+}
+
+fn is_retryable_call_error(err: &CallError, reason: &str) -> bool {
+    match err {
+        CallError::Api(api) => {
+            let status = api.status().as_u16();
+            if matches!(status, 400 | 401 | 403 | 404 | 422) {
+                return false;
+            }
+            if matches!(status, 429 | 500 | 502 | 503 | 504 | 529) {
+                return true;
+            }
+            let haystack = format!(
+                "{} {} {}",
+                reason,
+                api.message().unwrap_or(""),
+                api.raw_body()
+            )
+            .to_ascii_lowercase();
+            haystack.contains("overloaded")
+        }
+        CallError::Timeout(_) | CallError::Connection(_) | CallError::Decode(_) => true,
+        CallError::Request(_) => false,
+        other => other.to_string().to_ascii_lowercase().contains("overloaded"),
+    }
+}
+
+fn classify_stream_error(
+    err: &StreamError,
+    emitted_any_delta: bool,
+    saw_tool_use: bool,
+) -> AttemptFailure {
+    let reason = format_stream_error(err);
+    let retry_after_ms = match err {
+        StreamError::Event(event) => event
+            .retry_after()
+            .map(|delay| u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
+        _ => None,
+    };
+    let retryable = match err {
+        StreamError::Event(event) => {
+            event.is_retryable() || reason.to_ascii_lowercase().contains("overloaded")
+        }
+        StreamError::Timeout(_) | StreamError::Connection(_) | StreamError::Decode(_) => true,
+        other => {
+            let lower = format!("{reason} {other}").to_ascii_lowercase();
+            lower.contains("overloaded") || lower.contains("connection lost")
+        }
+    };
+    AttemptFailure {
+        reason,
+        retryable,
+        retry_after_ms,
+        emitted_any_delta,
+        saw_tool_use,
+    }
+}
+
+/// Compute the delay before retry number `retry_index + 1`:
+/// server `retry-after` (capped at 60s) wins; otherwise `min(max_ms, base * 2^retry_index)`
+/// with full jitter (`0.5..=1.0`).
+fn compute_retry_delay_ms(
+    retry: &LlmRetryConfig,
+    retry_index: u32,
+    retry_after_ms: Option<u64>,
+    jitter_fraction: f64,
+) -> u64 {
+    if let Some(server_ms) = retry_after_ms.filter(|ms| *ms > 0) {
+        return server_ms.min(MAX_RETRY_AFTER_MS);
+    }
+    let shift = retry_index.min(31);
+    let exponential = retry
+        .retry_base_ms
+        .saturating_mul(1u64.checked_shl(shift).unwrap_or(u64::MAX));
+    let capped = exponential.min(retry.retry_max_ms);
+    if capped == 0 {
+        return 0;
+    }
+    let jitter = 0.5 + 0.5 * jitter_fraction.clamp(0.0, 1.0);
+    ((capped as f64) * jitter)
+        .round()
+        .clamp(1.0, capped as f64) as u64
+}
+
+/// Cheap pseudo-random fraction in `[0, 1)` without a rand dependency.
+fn pseudo_random_fraction() -> f64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    x ^= x >> 33;
+    (x as f64) / (u64::MAX as f64)
+}
+
+#[async_trait]
+impl LlmProvider for LlmClient {
+    async fn stream_turn<'a>(
+        &'a self,
+        req: LlmTurnRequest<'a>,
+        on_text: TextCallback<'a>,
+        on_thinking: ThinkingCallback<'a>,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        LlmClient::stream_turn(self, req, on_text, on_thinking).await
+    }
+}
+
+/// Budget (in thinking tokens) requested for a reasoning level. Higher effort levels get a
+/// larger cap; the value is always clamped below `max_tokens` (thinking tokens count toward
+/// the `max_tokens` limit).
+pub fn thinking_budget_for(effort: &str, max_tokens: i64) -> i64 {
+    let desired = match effort {
+        "low" => 1_024,
+        "medium" => 2_048,
+        "high" => 4_096,
+        "xhigh" => 8_192,
+        "max" => 12_000,
+        _ => MIN_THINKING_BUDGET_TOKENS,
+    };
+    let cap = max_tokens.saturating_sub(1).max(1);
+    let floor = MIN_THINKING_BUDGET_TOKENS.min(cap);
+    desired.min(cap).max(floor)
+}
+
+/// Map a normalized reasoning level to the `output_config.effort` enum value (`none` and
+/// unknown values yield `None`).
+fn effort_level_for(effort: &str) -> Option<EffortLevel> {
+    Some(match effort {
+        "low" => EffortLevel::Low,
+        "medium" => EffortLevel::Medium,
+        "high" => EffortLevel::High,
+        "xhigh" => EffortLevel::XHigh,
+        "max" => EffortLevel::Max,
+        _ => return None,
+    })
+}
+
+/// Build the Messages API request parameters for one turn.
+///
+/// When `reasoning_effort` is `none` (or absent/unrecognized) no `thinking` / `output_config`
+/// fields are sent. Otherwise `thinking: {"type":"enabled","budget_tokens":N}` and
+/// `output_config: {"effort":"<level>"}` are attached.
+pub fn build_message_params(
+    model: &str,
+    max_tokens: i64,
+    system: &SystemPrompt,
+    messages: &[MessageParam],
+    tools: Vec<ToolUnion>,
+    reasoning_effort: Option<&str>,
+) -> MessageCreateParams {
+    let mut params = MessageCreateParams::new(
+        model.to_string(),
+        messages.iter().cloned(),
+        max_tokens,
+    )
+    .system(MessageCreateSystem::Blocks(system_prompt_to_blocks(system)));
+    if !tools.is_empty() {
+        params = params.tools(tools);
+    }
+    let level = reasoning_effort
+        .and_then(normalize_reasoning_effort)
+        .filter(|level| *level != "none");
+    if let Some(level) = level
+        && let Some(effort) = effort_level_for(level)
+    {
+        params = params
+            .thinking(ThinkingConfigParam::enabled(thinking_budget_for(level, max_tokens)))
+            .output_config(OutputConfig::new().effort(effort));
+    }
+    params
+}
+
+fn format_call_error(err: &CallError) -> String {
+    match err {
+        CallError::Api(e) => format!("API error: {e}"),
+        CallError::Timeout(e) => format!("request timed out: {e}"),
+        CallError::Connection(e) => format!("connection error: {e}"),
+        CallError::Request(e) => format!("request could not be sent: {e}"),
+        CallError::Decode(e) => format!("failed to decode API response: {e}"),
+        other => format!("LLM call failed: {other}"),
+    }
+}
+
+fn format_stream_error(err: &StreamError) -> String {
+    match err {
+        StreamError::Event(e) => format!("API error event in stream: {e}"),
+        StreamError::Timeout(e) => format!("stream read timed out: {e}"),
+        StreamError::Connection(e) => format!("connection lost while streaming: {e}"),
+        StreamError::Decode(e) => format!("failed to decode stream event: {e}"),
+        other => format!("stream failed: {other}"),
+    }
+}
+
+/// Convert a segmented [`SystemPrompt`] into Anthropic `system` text blocks.
+///
+/// The static sections (before the dynamic boundary) form the cacheable prefix: the **last**
+/// static block carries `cache_control: {type: "ephemeral"}`, which creates a cache
+/// breakpoint covering every block before it (tools + the whole static prefix). Only that
+/// one breakpoint is used — the Messages API accepts at most 4 `cache_control` markers per
+/// request, so marking every static section would exceed the limit. Dynamic sections follow
+/// without a cache marker so per-session content never invalidates the cached prefix.
+/// The boundary sentinel itself is not sent to the model.
+pub fn system_prompt_to_blocks(prompt: &SystemPrompt) -> Vec<TextBlockParam> {
+    let (static_sections, dynamic_sections) = prompt.split_at_boundary();
+    let mut blocks = Vec::with_capacity(static_sections.len() + dynamic_sections.len());
+
+    let last_static = static_sections.len().saturating_sub(1);
+    for (index, section) in static_sections.iter().enumerate() {
+        let mut block = TextBlockParam::new(section.clone());
+        if index == last_static {
+            block = block.cache_control(CacheControl::ephemeral());
+        }
+        blocks.push(block);
+    }
+    for section in dynamic_sections {
+        blocks.push(TextBlockParam::new(section.clone()));
+    }
+    blocks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    // ---------- mock gateway (raw HTTP over a local TCP listener) ----------
+
+    #[derive(Clone)]
+    enum MockReply {
+        Json {
+            status: u16,
+            body: Value,
+            retry_after: Option<&'static str>,
+        },
+        Sse {
+            events: Vec<Value>,
+            /// Advertise a bigger body and close early to simulate a mid-stream disconnect.
+            truncated: bool,
+        },
+    }
+
+    struct MockGateway {
+        base_url: String,
+        requests: Arc<Mutex<Vec<Value>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockGateway {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn find_header_end(buf: &[u8]) -> Option<usize> {
+        buf.windows(4).position(|window| window == b"\r\n\r\n").map(|pos| pos + 4)
+    }
+
+    async fn read_request_body(socket: &mut TcpStream) -> Option<Value> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let read = socket.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+            if let Some(position) = find_header_end(&buf) {
+                break position;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let read = socket.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+        }
+        let end = (header_end + content_length).min(buf.len());
+        serde_json::from_slice(&buf[header_end..end]).ok()
+    }
+
+    fn status_reason(status: u16) -> &'static str {
+        match status {
+            200 => "OK",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            429 => "Too Many Requests",
+            500 => "Internal Server Error",
+            502 => "Bad Gateway",
+            503 => "Service Unavailable",
+            504 => "Gateway Timeout",
+            529 => "Overloaded",
+            _ => "Error",
+        }
+    }
+
+    async fn write_reply(socket: &mut TcpStream, reply: MockReply) {
+        match reply {
+            MockReply::Json { status, body, retry_after } => {
+                let text = body.to_string();
+                let mut head = format!(
+                    "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
+                    status_reason(status),
+                    text.len()
+                );
+                if let Some(retry_after) = retry_after {
+                    head.push_str(&format!("retry-after: {retry_after}\r\n"));
+                }
+                head.push_str("\r\n");
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(text.as_bytes()).await;
+            }
+            MockReply::Sse { events, truncated } => {
+                let mut body = String::new();
+                for event in &events {
+                    if let Some(kind) = event.get("type").and_then(Value::as_str) {
+                        body.push_str(&format!("event: {kind}\n"));
+                    }
+                    body.push_str(&format!("data: {event}\n\n"));
+                }
+                let declared = if truncated { body.len() + 50_000 } else { body.len() };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {declared}\r\nconnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(body.as_bytes()).await;
+            }
+        }
+    }
+
+    async fn spawn_mock_gateway(replies: Vec<MockReply>) -> MockGateway {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let task = tokio::spawn(async move {
+            let mut index = 0usize;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                if let Some(body) = read_request_body(&mut socket).await {
+                    recorded.lock().unwrap().push(body);
+                }
+                let reply = replies
+                    .get(index)
+                    .or_else(|| replies.last())
+                    .cloned()
+                    .unwrap_or(MockReply::Json {
+                        status: 500,
+                        body: json!({"type": "error", "error": {"type": "api_error", "message": "mock exhausted"}}),
+                        retry_after: None,
+                    });
+                index += 1;
+                write_reply(&mut socket, reply).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        MockGateway { base_url: format!("http://{addr}"), requests, task }
+    }
+
+    fn sse_text_reply(parts: &[&str]) -> Vec<Value> {
+        let mut events = vec![
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_mock",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "mock-model",
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0
+                    }
+                }
+            }),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ];
+        for part in parts {
+            events.push(json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": part}
+            }));
+        }
+        events.push(json!({"type": "content_block_stop", "index": 0}));
+        events.push(json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+            "usage": {"output_tokens": 7}
+        }));
+        events.push(json!({"type": "message_stop"}));
+        events
+    }
+
+    fn error_body(kind: &str, message: &str) -> Value {
+        json!({"type": "error", "error": {"type": kind, "message": message}})
+    }
+
+    fn retry_test_config(base_url: &str) -> Config {
+        Config {
+            model: "primary-model".into(),
+            base_url: Some(base_url.to_string()),
+            api_key: Some("sk-test-key".into()),
+            llm_max_retries: 4,
+            llm_retry_base_ms: 100,
+            llm_retry_max_ms: 1_000,
+            llm_fallback_models: Vec::new(),
+            llm_retry_mid_stream: false,
+            ..Config::default()
+        }
+    }
+
+    fn instant_sleep() -> (RetrySleepFn, Arc<Mutex<Vec<u64>>>) {
+        let delays = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&delays);
+        let sleep: RetrySleepFn = Arc::new(move |ms| {
+            recorded.lock().unwrap().push(ms);
+            Box::pin(async {})
+        });
+        (sleep, delays)
+    }
+
+    /// Run one `stream_turn` call and collect emitted text + retry notices.
+    async fn collect_stream(
+        client: &LlmClient,
+        prompt: &str,
+    ) -> (Result<LlmTurnResponse, LlmError>, String, Vec<LlmRetryNotice>) {
+        let system = SystemPrompt::from_text("test system prompt");
+        let messages = vec![MessageParam::user(prompt.to_string())];
+        let mut text = String::new();
+        let mut thinking = String::new();
+        let mut notices = Vec::new();
+        let mut on_text = |delta: &str| text.push_str(delta);
+        let mut on_thinking = |delta: &str| thinking.push_str(delta);
+        let mut on_retry = |notice: &LlmRetryNotice| notices.push(notice.clone());
+        let result = {
+            let req = LlmTurnRequest {
+                system: &system,
+                messages: &messages,
+                tools: Vec::new(),
+                reasoning_effort: None,
+                on_retry: Some(&mut on_retry),
+            };
+            client.stream_turn(req, &mut on_text, &mut on_thinking).await
+        };
+        let _ = thinking;
+        (result, text, notices)
+    }
+
+    #[tokio::test]
+    async fn retries_429_with_retry_after_and_backoff_then_succeeds() {
+        let server = spawn_mock_gateway(vec![
+            MockReply::Json {
+                status: 429,
+                body: error_body("rate_limit_error", "rate limit exceeded"),
+                retry_after: Some("1"),
+            },
+            MockReply::Json {
+                status: 429,
+                body: error_body("overloaded_error", "Overloaded"),
+                retry_after: None,
+            },
+            MockReply::Sse { events: sse_text_reply(&["Hello", " world"]), truncated: false },
+        ])
+        .await;
+        let cfg = retry_test_config(&server.base_url);
+        let (sleep, delays) = instant_sleep();
+        let client = LlmClient::from_config_with_sleep(&cfg, sleep).unwrap();
+
+        let (result, text, notices) = collect_stream(&client, "hi").await;
+        let response = result.expect("retry should recover");
+        assert_eq!(text, "Hello world");
+        assert_eq!(response.message.text(), "Hello world");
+        assert_eq!(response.stop_reason, Some(StopReason::EndTurn));
+
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert_eq!(notices[0].phase, "retry");
+        assert_eq!(notices[0].attempt, 1);
+        assert_eq!(notices[0].max_attempts, 4);
+        assert_eq!(notices[0].delay_ms, 1_000, "Retry-After seconds wins over backoff");
+        assert_eq!(notices[0].model, "primary-model");
+        assert_eq!(notices[1].attempt, 2);
+        assert!(
+            (100..=200).contains(&notices[1].delay_ms),
+            "second retry uses base*2 with 0.5..1.0 jitter: {}",
+            notices[1].delay_ms
+        );
+        assert_eq!(notices[1].model, "primary-model");
+
+        let recorded_delays = delays.lock().unwrap().clone();
+        assert_eq!(recorded_delays, vec![1_000, notices[1].delay_ms]);
+        let requests = server.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0]["model"], "primary-model");
+        assert_eq!(requests[1]["model"], "primary-model");
+        assert_eq!(requests[2]["model"], "primary-model");
+        assert_eq!(client.model(), "primary-model");
+    }
+
+    #[tokio::test]
+    async fn non_retryable_401_and_400_fail_after_a_single_request() {
+        for (status, kind, message) in [
+            (401, "authentication_error", "invalid api key"),
+            (400, "invalid_request_error", "bad request"),
+        ] {
+            let server = spawn_mock_gateway(vec![MockReply::Json {
+                status,
+                body: error_body(kind, message),
+                retry_after: None,
+            }])
+            .await;
+            let cfg = retry_test_config(&server.base_url);
+            let (sleep, delays) = instant_sleep();
+            let client = LlmClient::from_config_with_sleep(&cfg, sleep).unwrap();
+            let (result, text, notices) = collect_stream(&client, "hi").await;
+            assert!(result.is_err(), "status {status} must fail");
+            assert!(text.is_empty());
+            assert!(notices.is_empty(), "no retry event for {status}: {notices:?}");
+            assert!(delays.lock().unwrap().is_empty());
+            assert_eq!(
+                server.requests.lock().unwrap().len(),
+                1,
+                "status {status} must not be retried"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_retries_switch_to_fallback_model_and_stick_for_later_requests() {
+        let server = spawn_mock_gateway(vec![
+            MockReply::Json {
+                status: 500,
+                body: error_body("api_error", "internal error"),
+                retry_after: None,
+            },
+            MockReply::Json {
+                status: 502,
+                body: error_body("api_error", "bad gateway"),
+                retry_after: None,
+            },
+            MockReply::Json {
+                status: 503,
+                body: error_body("overloaded_error", "service overloaded"),
+                retry_after: None,
+            },
+            MockReply::Sse { events: sse_text_reply(&["from backup"]), truncated: false },
+            MockReply::Sse { events: sse_text_reply(&["second call"]), truncated: false },
+        ])
+        .await;
+        let mut cfg = retry_test_config(&server.base_url);
+        cfg.llm_max_retries = 2;
+        cfg.llm_retry_base_ms = 10;
+        cfg.llm_retry_max_ms = 100;
+        cfg.llm_fallback_models = vec!["backup-a".into(), "backup-b".into()];
+        let (sleep, _delays) = instant_sleep();
+        let client = LlmClient::from_config_with_sleep(&cfg, sleep).unwrap();
+
+        let (result, text, notices) = collect_stream(&client, "hi").await;
+        let response = result.expect("backup model should succeed");
+        assert_eq!(text, "from backup");
+        assert_eq!(response.message.text(), "from backup");
+        assert_eq!(client.model(), "backup-a");
+        assert_eq!(client.last_model(), "backup-a");
+
+        let phases: Vec<&str> = notices.iter().map(|notice| notice.phase.as_str()).collect();
+        assert_eq!(phases, vec!["retry", "retry", "fallback"], "{notices:?}");
+        assert_eq!(notices[0].attempt, 1);
+        assert_eq!(notices[0].max_attempts, 2);
+        assert_eq!(notices[1].attempt, 2);
+        assert_eq!(notices[1].max_attempts, 2);
+        let fallback = notices.last().unwrap();
+        assert_eq!(fallback.model, "backup-a");
+        assert_eq!(fallback.attempt, 1);
+        assert_eq!(fallback.max_attempts, 2, "one of two fallback models");
+        assert_eq!(fallback.delay_ms, 0);
+        assert!(
+            fallback.reason.to_ascii_lowercase().contains("overloaded")
+                || fallback.reason.contains("503"),
+            "{}",
+            fallback.reason
+        );
+
+        let requests = server.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 4, "3 primary attempts + 1 fallback attempt");
+        assert_eq!(requests[0]["model"], "primary-model");
+        assert_eq!(requests[1]["model"], "primary-model");
+        assert_eq!(requests[2]["model"], "primary-model");
+        assert_eq!(requests[3]["model"], "backup-a");
+
+        // Once fallback succeeded, the next request starts on the fallback model.
+        let (result2, text2, notices2) = collect_stream(&client, "again").await;
+        assert!(result2.is_ok());
+        assert_eq!(text2, "second call");
+        assert!(notices2.is_empty(), "{notices2:?}");
+        let requests = server.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[4]["model"], "backup-a");
+    }
+
+    #[tokio::test]
+    async fn zero_max_retries_fails_after_one_attempt() {
+        let server = spawn_mock_gateway(vec![MockReply::Json {
+            status: 500,
+            body: error_body("api_error", "boom"),
+            retry_after: None,
+        }])
+        .await;
+        let mut cfg = retry_test_config(&server.base_url);
+        cfg.llm_max_retries = 0;
+        let (sleep, delays) = instant_sleep();
+        let client = LlmClient::from_config_with_sleep(&cfg, sleep).unwrap();
+        let (result, _text, notices) = collect_stream(&client, "hi").await;
+        assert!(result.is_err());
+        assert!(notices.is_empty());
+        assert!(delays.lock().unwrap().is_empty());
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        assert_eq!(client.model(), "primary-model");
+    }
+
+    #[tokio::test]
+    async fn mid_stream_disconnect_after_text_is_not_retried_by_default() {
+        let mut partial = sse_text_reply(&["partial"]);
+        // Drop the stop/done events after the text delta to simulate a broken stream.
+        partial.truncate(3); // message_start, content_block_start, one text_delta
+        let server = spawn_mock_gateway(vec![
+            MockReply::Sse { events: partial, truncated: true },
+            MockReply::Sse { events: sse_text_reply(&["should not appear"]), truncated: false },
+        ])
+        .await;
+        let cfg = retry_test_config(&server.base_url);
+        let (sleep, _delays) = instant_sleep();
+        let client = LlmClient::from_config_with_sleep(&cfg, sleep).unwrap();
+
+        let (result, text, notices) = collect_stream(&client, "hi").await;
+        assert!(result.is_err(), "mid-stream failure must surface an error by default");
+        assert_eq!(text, "partial", "emitted text must not be duplicated");
+        assert!(notices.is_empty(), "no retry notice by default: {notices:?}");
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mid_stream_retry_opt_in_retries_when_no_tool_use_was_emitted() {
+        let mut partial = sse_text_reply(&["partial"]);
+        partial.truncate(3);
+        let server = spawn_mock_gateway(vec![
+            MockReply::Sse { events: partial, truncated: true },
+            MockReply::Sse { events: sse_text_reply(&["complete"]), truncated: false },
+        ])
+        .await;
+        let mut cfg = retry_test_config(&server.base_url);
+        cfg.llm_retry_mid_stream = true;
+        let (sleep, _delays) = instant_sleep();
+        let client = LlmClient::from_config_with_sleep(&cfg, sleep).unwrap();
+        let (result, text, notices) = collect_stream(&client, "hi").await;
+        let response = result.expect("opt-in mid-stream retry should succeed");
+        assert_eq!(response.message.text(), "complete");
+        assert_eq!(text, "partialcomplete");
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].phase, "retry");
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn retry_delay_uses_retry_after_cap_backoff_and_jitter() {
+        let retry = LlmRetryConfig {
+            max_retries: 4,
+            retry_base_ms: 500,
+            retry_max_ms: 15_000,
+            fallback_models: Vec::new(),
+            retry_mid_stream: false,
+        };
+        assert_eq!(compute_retry_delay_ms(&retry, 0, None, 1.0), 500);
+        assert_eq!(compute_retry_delay_ms(&retry, 0, None, 0.0), 250);
+        assert_eq!(compute_retry_delay_ms(&retry, 1, None, 1.0), 1_000);
+        assert_eq!(compute_retry_delay_ms(&retry, 10, None, 1.0), 15_000);
+        assert_eq!(compute_retry_delay_ms(&retry, 0, Some(2_000), 0.0), 2_000);
+        assert_eq!(compute_retry_delay_ms(&retry, 0, Some(120_000), 1.0), 60_000);
+        assert_eq!(compute_retry_delay_ms(&retry, 0, Some(0), 1.0), 500);
+
+        let zero = LlmRetryConfig { retry_base_ms: 0, retry_max_ms: 0, ..retry };
+        assert_eq!(compute_retry_delay_ms(&zero, 0, None, 0.5), 0);
+        assert!((0.0..1.0).contains(&pseudo_random_fraction()));
+    }
+
+    #[test]
+    fn static_sections_get_a_cache_breakpoint_and_dynamic_ones_do_not() {
+        let mut prompt = SystemPrompt::new();
+        prompt.push_static("static one");
+        prompt.push_static("static two");
+        prompt.push_dynamic("dynamic one");
+        prompt.push_dynamic("dynamic two");
+
+        let blocks = system_prompt_to_blocks(&prompt);
+        assert_eq!(blocks.len(), 4, "boundary sentinel is not sent as a block");
+        let json: Vec<serde_json::Value> =
+            blocks.iter().map(|block| serde_json::to_value(block).unwrap()).collect();
+
+        // Static blocks: text preserved, only the last static block carries the breakpoint.
+        assert_eq!(json[0]["type"], "text");
+        assert_eq!(json[0]["text"], "static one");
+        assert!(json[0].get("cache_control").is_none(), "only one breakpoint: {}", json[0]);
+        assert_eq!(json[1]["text"], "static two");
+        assert_eq!(json[1]["cache_control"]["type"], "ephemeral");
+
+        // Dynamic blocks: no cache marker.
+        assert_eq!(json[2]["text"], "dynamic one");
+        assert!(json[2].get("cache_control").is_none(), "{}", json[2]);
+        assert_eq!(json[3]["text"], "dynamic two");
+        assert!(json[3].get("cache_control").is_none(), "{}", json[3]);
+
+        // The boundary sentinel is never sent to the model.
+        assert!(json.iter().all(|b| b["text"] != crate::prompts::SYSTEM_PROMPT_DYNAMIC_BOUNDARY));
+    }
+
+    #[test]
+    fn single_section_prompt_becomes_one_cached_block() {
+        let prompt = SystemPrompt::from_text("test system prompt");
+        let blocks = system_prompt_to_blocks(&prompt);
+        assert_eq!(blocks.len(), 1);
+        let json = serde_json::to_value(&blocks[0]).unwrap();
+        assert_eq!(json["text"], "test system prompt");
+        assert_eq!(json["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn prompt_without_static_sections_has_no_cache_marker() {
+        let mut prompt = SystemPrompt::new();
+        prompt.push_dynamic("only dynamic");
+        let blocks = system_prompt_to_blocks(&prompt);
+        assert_eq!(blocks.len(), 1);
+        let json = serde_json::to_value(&blocks[0]).unwrap();
+        assert_eq!(json["text"], "only dynamic");
+        assert!(json.get("cache_control").is_none());
+    }
+
+    #[test]
+    fn full_system_prompt_marks_the_last_static_section() {
+        let mut input = crate::prompts::SystemPromptInput::new("/work/project", "2026-12-21");
+        input.tool_names = vec!["bash".into()];
+        let prompt = crate::prompts::build_system_prompt(&input);
+        let blocks = system_prompt_to_blocks(&prompt);
+        assert_eq!(blocks.len(), prompt.static_sections().len() + prompt.dynamic_sections().len());
+        let json: Vec<serde_json::Value> =
+            blocks.iter().map(|block| serde_json::to_value(block).unwrap()).collect();
+        let last_static = prompt.static_sections().len() - 1;
+        for (index, block) in json.iter().enumerate() {
+            if index == last_static {
+                assert_eq!(block["cache_control"]["type"], "ephemeral");
+            } else {
+                assert!(block.get("cache_control").is_none(), "block {index}: {block}");
+            }
+        }
+    }
+
+    fn params_json(reasoning_effort: Option<&str>, max_tokens: i64) -> serde_json::Value {
+        let prompt = SystemPrompt::from_text("test system prompt");
+        let messages = vec![MessageParam::user("hello")];
+        let params = build_message_params(
+            "test-model",
+            max_tokens,
+            &prompt,
+            &messages,
+            Vec::new(),
+            reasoning_effort,
+        );
+        serde_json::to_value(&params).unwrap()
+    }
+
+    #[test]
+    fn reasoning_effort_none_or_absent_sends_no_thinking_params() {
+        for effort in [None, Some("none"), Some("NONE"), Some("unknown-level")] {
+            let json = params_json(effort, 16_000);
+            assert!(json.get("thinking").is_none(), "effort {effort:?}: {json}");
+            assert!(json.get("output_config").is_none(), "effort {effort:?}: {json}");
+            assert_eq!(json["model"], "test-model");
+            assert_eq!(json["max_tokens"], 16_000);
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_levels_send_enabled_thinking_and_output_effort() {
+        for (effort, expected_budget) in [
+            ("low", 1_024),
+            ("medium", 2_048),
+            ("high", 4_096),
+            ("xhigh", 8_192),
+            ("max", 12_000),
+        ] {
+            let json = params_json(Some(effort), 16_000);
+            assert_eq!(json["thinking"]["type"], "enabled", "effort {effort}: {json}");
+            assert_eq!(json["thinking"]["budget_tokens"], expected_budget, "effort {effort}: {json}");
+            assert_eq!(json["output_config"]["effort"], effort, "effort {effort}: {json}");
+        }
+    }
+
+    #[test]
+    fn thinking_budget_is_clamped_below_max_tokens() {
+        assert_eq!(thinking_budget_for("low", 16_000), 1_024);
+        assert_eq!(thinking_budget_for("max", 16_000), 12_000);
+        // Budget must stay below max_tokens (thinking tokens count toward the limit).
+        assert_eq!(thinking_budget_for("max", 8_000), 7_999);
+        assert_eq!(thinking_budget_for("high", 2_000), 1_999);
+        // Degenerate tiny max_tokens: clamp to max_tokens - 1 rather than exceeding it.
+        assert_eq!(thinking_budget_for("low", 400), 399);
+
+        let json = params_json(Some("max"), 8_000);
+        assert_eq!(json["thinking"]["budget_tokens"], 7_999);
+        assert_eq!(json["output_config"]["effort"], "max");
+    }
+}

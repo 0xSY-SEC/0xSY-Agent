@@ -1,0 +1,888 @@
+//! Agent context: everything one agent run needs (conversation state + configuration).
+
+use crate::agents::registry::AgentRegistry;
+use crate::agents::runtime::ParentAgentState;
+use crate::config::{Config, tool_output_dir};
+use crate::context::attachments::AttachmentCollector;
+use crate::context::compact::CompactSettings;
+use crate::context::system_context::collect_system_context;
+use crate::context::user_context::UserContext;
+use crate::hooks::HookRunner;
+use crate::permissions::{DenyPrompter, PermissionChecker, PermissionPrompter};
+use crate::prompts::{self, SystemPrompt, SystemPromptInput};
+use crate::providers::{LlmFactory, LlmProvider};
+use crate::skills::SkillRegistry;
+use crate::tasks::TaskRegistry;
+use crate::tools::{ToolContext, ToolExecutionEnv, ToolRegistry};
+use anthropic::types::messages::MessageParam;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+/// Conversation state and runtime configuration for one agent.
+///
+/// `messages` holds the full Anthropic-format history, including assistant messages with
+/// their `tool_use` blocks and the user messages carrying `tool_result` blocks, so the
+/// conversation can continue over multiple user prompts (REPL) or internal turns.
+///
+/// Things that are *not* part of `messages`:
+/// * [`AgentContext::system_prompt`] — the segmented system prompt (static + dynamic).
+/// * [`AgentContext::user_context`] — CLAUDE.md + current date, prepended to every request
+///   as a meta user message by [`AgentContext::request_messages`].
+pub struct AgentContext {
+    pub model: String,
+    /// Reasoning effort level sent with every model turn (`none` disables thinking; inherited
+    /// from [`Config::reasoning_effort`] and by derived subagent contexts).
+    pub reasoning_effort: Option<String>,
+    pub system_prompt: SystemPrompt,
+    pub messages: Vec<MessageParam>,
+    pub tools: Arc<ToolRegistry>,
+    pub llm: Arc<dyn LlmProvider>,
+    /// Builds a provider for a different model id (subagent model overrides). Captured by
+    /// [`AgentContext::from_config`] from the configuration; `None` on manually constructed
+    /// contexts (overrides then fall back to the parent provider).
+    pub llm_factory: Option<LlmFactory>,
+    pub cwd: PathBuf,
+    pub max_turns: u32,
+    pub tool_ctx: ToolContext,
+    /// L2 user context (CLAUDE.md + current date), snapshotted at session start.
+    pub user_context: UserContext,
+    /// L6 attachment providers, collected before every model request.
+    pub attachments: AttachmentCollector,
+    /// Context-window management settings (microcompact / autocompact).
+    pub compact: CompactSettings,
+    /// Context size reported by the most recent model response (input + cache read +
+    /// cache creation + output tokens). Used by the autocompact threshold check.
+    pub last_context_tokens: Option<usize>,
+    /// Permission rules + mode, consulted for every tool call by the execution pipeline.
+    pub permissions: Arc<PermissionChecker>,
+    /// Resolves `Ask` permission decisions (default: non-interactive denial).
+    pub prompter: Arc<dyn PermissionPrompter>,
+    /// PreToolUse / PostToolUse / PostToolUseFailure hook runner.
+    pub hooks: Arc<HookRunner>,
+    /// Subagent definitions available to the `agent` tool (built-in + user + project).
+    pub agents: Arc<AgentRegistry>,
+    /// Skills available to the `skill` tool (built-in + user + project). Shared with
+    /// derived subagent contexts.
+    pub skills: Arc<SkillRegistry>,
+    /// Character budget for the available-skills listing in the system prompt.
+    pub skill_listing_char_budget: usize,
+    /// Nesting depth: 0 for the main agent, parent + 1 for a subagent. The `agent` tool
+    /// rejects calls at depth >= 1 (no nested subagents).
+    pub agent_depth: u32,
+    /// Background task registry (shared with subagent contexts and exposed to tools).
+    pub tasks: Arc<TaskRegistry>,
+    /// Task id of this agent when it runs as a background task (`None` for the main agent and
+    /// synchronous subagents). Used to keep `TaskState::pending_messages` in sync.
+    pub task_id: Option<String>,
+    /// Cooperative cancel flag; checked at the start of every loop iteration and after every
+    /// model response. `task_stop` sets it for background agents.
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    /// Inbox drained at the start of every loop iteration and appended to `messages` as user
+    /// messages (messages queued by `send_message` while the agent is running).
+    pub inbox: Option<Arc<tokio::sync::Mutex<Vec<String>>>>,
+    /// Maximum time (ms) the main loop waits for running background tasks at `end_turn`.
+    pub async_task_wait_timeout_ms: u64,
+    /// Whether the `agent` tool launches subagents in the background by default when the
+    /// call omits `run_in_background` (from [`Config::agent_background_default`]).
+    pub agent_background_default: bool,
+    /// Whether the main loop waits for background tasks at `end_turn` and injects their
+    /// notifications before finishing the run (from [`Config::wait_background_on_end`]).
+    /// Web sessions force this to `false`; the session supervisor auto-continues instead.
+    pub wait_background_on_end: bool,
+    /// Session identifier. The main agent persists its history to
+    /// `<session_dir>/<session_id>.jsonl` and autocompact summaries to
+    /// `<session_dir>/<session_id>.memory.md`.
+    pub session_id: String,
+    /// Caller identity for per-agent tab ownership (`"main"` for the main agent; subagent id
+    /// for derived subagents). Threaded into tool calls as `ToolContext::caller_id`.
+    pub caller_id: String,
+    /// Directory holding session files (default `~/.0xsy/sessions`, overridable through
+    /// `session_dir` in settings or `OXSY_SESSION_DIR` / `OXSY_HOME`).
+    pub session_dir: PathBuf,
+    /// Coordinator mode: the root agent only plans/delegates to background workers (its
+    /// system prompt is the coordinator prompt, its tools are filtered by `main` and the
+    /// `agent` tool always launches asynchronously). Subagent contexts inherit this flag;
+    /// it has no effect for them because nested `agent` calls are rejected at depth >= 1.
+    pub coordinator_mode: bool,
+    /// Optional JSON Schema constraining this agent's final structured result (set via
+    /// [`AgentContext::set_output_format`]). `None` disables structured output completely.
+    /// When `Some`, the agent loop advertises a virtual `structured_output` tool, validates
+    /// candidate results with [`crate::core::structured::validate_value`] and only finishes
+    /// once a conforming result is captured (within bounded retry budgets).
+    pub output_schema: Option<serde_json::Value>,
+    /// The structured result captured during the current/most recent agent loop run
+    /// (validated against [`AgentContext::output_schema`]). Cleared when a loop run starts
+    /// and when the output format is set or cleared.
+    pub structured_output: Option<serde_json::Value>,
+}
+
+impl AgentContext {
+    /// Build a context from the merged configuration, an LLM provider and a tool registry.
+    ///
+    /// Also snapshots everything the system prompt and user context need for the session:
+    /// the CLAUDE.md hierarchy, git status, tool names and today's date.
+    pub fn from_config(cfg: &Config, llm: Arc<dyn LlmProvider>, tools: Arc<ToolRegistry>) -> Self {
+        let date = prompts::today_utc();
+        let user_context = UserContext::load(&cfg.cwd, date.clone());
+        let system_context = collect_system_context(&cfg.cwd);
+
+        let tool_names: Vec<String> = tools.names().into_iter().map(|s| s.to_string()).collect();
+        let skills = Arc::new(SkillRegistry::new(&cfg.cwd));
+        let system_prompt = if cfg.coordinator_mode {
+            // Coordinator mode: replace the default static prompt with the coordinator
+            // methodology and append only the dynamic environment section (no memory,
+            // skills or deferred-tool sections).
+            let mut prompt = SystemPrompt::new();
+            prompt.push_static(prompts::coordinator_system_prompt(&tool_names));
+            prompt.push_dynamic(prompts::env_info(&prompts::EnvInfo {
+                cwd: &cfg.cwd,
+                model: Some(&cfg.model),
+                is_git_repo: system_context.is_git_repo,
+                date: &date,
+                platform: &prompts::current_platform(),
+                shell: &prompts::current_shell(),
+                os_version: &prompts::current_os_version(),
+            }));
+            prompt
+        } else {
+            let mut input = SystemPromptInput::new(&cfg.cwd, date);
+            input.model = Some(cfg.model.clone());
+            input.tool_names = tool_names;
+            input.has_claude_md = user_context.has_claude_md();
+            input.is_git_repo = system_context.is_git_repo;
+            input.git_status = system_context.git_status;
+            let mut prompt = prompts::build_system_prompt(&input);
+            if let Some(section) = crate::memory::index_prompt_section(&cfg.cwd) {
+                prompt.push_dynamic(section);
+            }
+            // Advertise model-invocable skills (omitted entirely when there are none).
+            if let Some(section) = prompts::available_skills(&skills, cfg.skill_listing_char_budget) {
+                prompt.push_dynamic(section);
+            }
+            // Deferred tools (MCP tools by default): list their names so the model knows what
+            // `tool_search` can load. Only relevant when `tool_search` is registered.
+            if tools.get(crate::tools::TOOL_SEARCH_NAME).is_some() {
+                let deferred: Vec<String> = tools
+                    .deferred_tools()
+                    .iter()
+                    .map(|tool| tool.name().to_string())
+                    .collect();
+                if let Some(section) = prompts::deferred_tools(&deferred) {
+                    prompt.push_dynamic(section);
+                }
+            }
+            prompt
+        };
+
+        let permissions = Arc::new(PermissionChecker::new(cfg.permission_mode, &cfg.permissions));
+        let prompter: Arc<dyn PermissionPrompter> = Arc::new(DenyPrompter);
+        let hooks = Arc::new(if cfg.hooks_enabled {
+            HookRunner::new(&cfg.hooks)
+        } else {
+            HookRunner::disabled()
+        });
+
+        // A factory that builds a provider for an overridden subagent model from the same
+        // configuration (endpoint, credentials, max_tokens). It only runs when a subagent
+        // actually requests a different model.
+        let llm_factory: LlmFactory = crate::providers::build_llm_factory_for_config(cfg);
+
+        let tasks = Arc::new(TaskRegistry::new());
+        let initial_session_id = crate::session::new_session_id();
+        let tool_ctx = ToolContext {
+            caller_id: Some("main".to_string()),
+            session_id: Some(initial_session_id.clone()),
+            cwd: cfg.cwd.clone(),
+            bash_timeout_ms: cfg.bash_timeout_ms,
+            max_result_size_chars: cfg.max_result_size_chars,
+            tool_output_dir: tool_output_dir(),
+            parent_agent: None,
+            parent_tool_use_id: None,
+            subagent_event_tx: None,
+            skills: Some(Arc::clone(&skills)),
+            tasks: Some(Arc::clone(&tasks)),
+            tools: Some(Arc::clone(&tools)),
+        };
+
+        Self {
+            model: cfg.model.clone(),
+            reasoning_effort: cfg.reasoning_effort.clone(),
+            system_prompt,
+            messages: Vec::new(),
+            tools,
+            llm,
+            llm_factory: Some(llm_factory),
+            cwd: cfg.cwd.clone(),
+            max_turns: cfg.max_turns,
+            tool_ctx,
+            user_context,
+            attachments: AttachmentCollector::with_defaults(),
+            compact: CompactSettings::from_config(cfg),
+            last_context_tokens: None,
+            permissions,
+            prompter,
+            hooks,
+            agents: Arc::new(AgentRegistry::new(&cfg.cwd)),
+            skills,
+            skill_listing_char_budget: cfg.skill_listing_char_budget,
+            agent_depth: 0,
+            tasks,
+            task_id: None,
+            cancel_flag: None,
+            inbox: None,
+            async_task_wait_timeout_ms: cfg.async_task_wait_timeout_ms,
+            agent_background_default: cfg.agent_background_default,
+            wait_background_on_end: cfg.wait_background_on_end,
+            session_id: initial_session_id,
+            caller_id: "main".to_string(),
+            session_dir: cfg
+                .session_dir
+                .clone()
+                .unwrap_or_else(crate::session::default_session_dir),
+            coordinator_mode: cfg.coordinator_mode,
+            output_schema: None,
+            structured_output: None,
+        }
+    }
+
+    /// Pin this context to an existing session id (for example when resuming a persisted
+    /// session) so further turns keep writing to the same transcript.
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = session_id.into();
+        self.tool_ctx.session_id = Some(self.session_id.clone());
+        self
+    }
+
+    /// Bundle the per-call execution state (current tool context + permission and hook
+    /// policy). Cheap to clone and safe to move into concurrent tool tasks.
+    ///
+    /// The returned tool context carries a [`ParentAgentState`] snapshot of this context so
+    /// the `agent` tool can derive subagent contexts at call time.
+    pub fn execution_env(&self) -> ToolExecutionEnv {
+        let mut tool_ctx = self.tool_ctx.clone();
+        if tool_ctx.session_id.is_none() {
+            tool_ctx.session_id = Some(self.session_id.clone());
+        }
+        tool_ctx.caller_id = Some(self.caller_id.clone());
+        tool_ctx.skills = Some(Arc::clone(&self.skills));
+        tool_ctx.tasks = Some(Arc::clone(&self.tasks));
+        tool_ctx.tools = Some(Arc::clone(&self.tools));
+        tool_ctx.parent_agent = Some(Arc::new(ParentAgentState::from_context(self)));
+        ToolExecutionEnv {
+            tool_ctx,
+            permissions: Arc::clone(&self.permissions),
+            prompter: Arc::clone(&self.prompter),
+            hooks: Arc::clone(&self.hooks),
+        }
+    }
+
+    /// Append a user text message to the history.
+    ///
+    /// When `text` is a skill expansion produced by `expand_slash_command` (or the inline
+    /// `skill` tool, starting with `# Skill: <name>`) and that skill declares a valid
+    /// `effort` frontmatter value, `reasoning_effort` is updated accordingly (persisting on
+    /// this context until the next override).
+    pub fn push_user_message(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.apply_slash_skill_effort(&text);
+        self.messages.push(MessageParam::user(text));
+    }
+
+    /// Apply an effort override string to `reasoning_effort` when it is a valid level
+    /// (`none`, `low`, `medium`, `high`, `xhigh`, `max`, case-insensitive). Returns the
+    /// normalized level that was applied, or `None` when `effort` was `None`/invalid
+    /// (leaving `reasoning_effort` unchanged).
+    pub fn apply_skill_effort(&mut self, effort: Option<&str>) -> Option<String> {
+        let level = effort.and_then(crate::skills::expansion::parse_effort)?;
+        self.reasoning_effort = Some(level.clone());
+        Some(level)
+    }
+
+    /// Detect `# Skill: <name>\n...` slash-command expansions and apply the skill's
+    /// `effort` frontmatter (if any and valid) to `reasoning_effort`.
+    pub(crate) fn apply_slash_skill_effort(&mut self, text: &str) {
+        let Some(first_line) = text.lines().next() else { return };
+        let Some(name) = first_line.strip_prefix("# Skill: ").map(str::trim) else {
+            return;
+        };
+        if name.is_empty() {
+            return;
+        }
+        let effort = self
+            .skills
+            .get(name)
+            .filter(|skill| skill.context == crate::skills::definition::SkillContext::Inline)
+            .and_then(|skill| skill.effort.clone());
+        if let Some(raw) = effort {
+            if self.apply_skill_effort(Some(&raw)).is_none() {
+                tracing::warn!(skill = %name, effort = %raw, "ignoring invalid skill effort value");
+            }
+        }
+    }
+
+    /// Require the final result of the next agent loop run to conform to `schema`.
+    ///
+    /// `schema` must be a JSON object or a JSON boolean (`true` / `false` schema); any other
+    /// value is ignored (with a warning logged) and leaves the context unchanged. Setting a
+    /// valid schema clears any previously captured `structured_output`.
+    pub fn set_output_format(&mut self, schema: serde_json::Value) {
+        if let Err(err) = self.try_set_output_format(schema) {
+            tracing::warn!(%err, "ignoring invalid output format schema");
+        }
+    }
+
+    /// [`AgentContext::set_output_format`] with an explicit error result for callers that
+    /// want to surface validation feedback instead of logging a warning.
+    pub fn try_set_output_format(&mut self, schema: serde_json::Value) -> Result<(), String> {
+        if !schema.is_object() && !schema.is_boolean() {
+            return Err(format!(
+                "output schema must be a JSON object or boolean schema, got {}",
+                schema
+            ));
+        }
+        self.output_schema = Some(schema);
+        self.structured_output = None;
+        Ok(())
+    }
+
+    /// Disable structured output and clear any captured `structured_output`.
+    pub fn clear_output_format(&mut self) {
+        self.output_schema = None;
+        self.structured_output = None;
+    }
+
+    /// Take ownership of the captured structured result, leaving `None` in its place.
+    pub fn take_structured_output(&mut self) -> Option<serde_json::Value> {
+        self.structured_output.take()
+    }
+
+    /// Borrow the captured structured result without consuming it.
+    pub fn structured_output(&self) -> Option<&serde_json::Value> {
+        self.structured_output.as_ref()
+    }
+
+    /// Remove trailing user-role messages.
+    ///
+    /// Used by the REPL before a new prompt: if the previous round failed mid-way (for
+    /// example after appending a `tool_result` user message), the history would otherwise
+    /// end with two user messages in a row, which the Messages API rejects.
+    pub fn trim_trailing_user_messages(&mut self) {
+        while matches!(self.messages.last().map(|m| m.kind()), Some("user")) {
+            self.messages.pop();
+        }
+    }
+
+    /// The messages sent with the next model request: the user-context meta message first,
+    /// then the conversation history. `self.messages` itself is left untouched, so the meta
+    /// message is never persisted or replayed twice.
+    pub fn request_messages(&self) -> Vec<MessageParam> {
+        let mut messages = Vec::with_capacity(self.messages.len() + 1);
+        messages.push(self.user_context.meta_message());
+        messages.extend(self.messages.iter().cloned());
+        messages
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::system_context::init_test_repo;
+    use crate::providers::{LlmError, LlmProvider, LlmTurnRequest, LlmTurnResponse, TextCallback, ThinkingCallback};
+    use anthropic::types::messages::MessageContentParam;
+    use async_trait::async_trait;
+    use std::path::Path;
+
+    struct NoopProvider;
+
+    #[async_trait]
+    impl LlmProvider for NoopProvider {
+        async fn stream_turn<'a>(
+            &'a self,
+            _req: LlmTurnRequest<'a>,
+            _on_text: TextCallback<'a>,
+            _on_thinking: ThinkingCallback<'a>,
+        ) -> Result<LlmTurnResponse, LlmError> {
+            Err(LlmError::new("noop"))
+        }
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("oxsy-agentctx-{label}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir.canonicalize().unwrap())
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn cfg_for(cwd: &Path) -> Config {
+        Config { model: "test-model".into(), cwd: cwd.to_path_buf(), ..Config::default() }
+    }
+
+    #[test]
+    fn from_config_builds_user_context_and_system_prompt() {
+        let dir = TempDir::new("claude-md");
+        std::fs::write(dir.path().join("CLAUDE.md"), "Always end your final reply with the word PINEAPPLE.").unwrap();
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(crate::tools::BashTool::new()));
+        let ctx = AgentContext::from_config(&cfg_for(dir.path()), Arc::new(NoopProvider), Arc::new(registry));
+
+        // CLAUDE.md was loaded into the user context (request message 0), not into history.
+        assert!(ctx.user_context.has_claude_md());
+        assert!(ctx.messages.is_empty());
+        let meta = ctx.user_context.render_meta_message();
+        assert!(meta.contains("# claudeMd"));
+        assert!(meta.contains("PINEAPPLE"));
+        assert!(meta.contains("# currentDate"));
+
+        // The system prompt gained the memory section and the env section.
+        let rendered = ctx.system_prompt.render();
+        assert!(rendered.contains("# Memory"));
+        assert!(rendered.contains("CLAUDE.md"));
+        assert!(rendered.contains("Today's date: 20"));
+        assert!(rendered.contains(&dir.path().display().to_string()));
+        assert!(rendered.contains("`bash`"));
+        // Tools are interpolated from the registry: only `bash` is registered.
+        assert!(!rendered.contains("`glob`"));
+    }
+
+    #[test]
+    fn from_config_collects_git_status_snapshot() {
+        let dir = TempDir::new("git-repo");
+        if init_test_repo(dir.path()).is_none() {
+            eprintln!("skipping git status test: git is not available");
+            return;
+        }
+
+        let cfg = Config {
+            model: "test-model".into(),
+            cwd: dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        let ctx = AgentContext::from_config(&cfg, Arc::new(NoopProvider), Arc::new(ToolRegistry::new()));
+        let rendered = ctx.system_prompt.render();
+        assert!(rendered.contains("# gitStatus"), "{rendered}");
+        assert!(rendered.contains("Current branch: "), "{rendered}");
+        assert!(rendered.contains("initial commit"), "{rendered}");
+        assert!(rendered.contains("Is a git repository: Yes"), "{rendered}");
+        // gitStatus is a dynamic section (after the boundary).
+        let dynamic = ctx.system_prompt.dynamic_sections();
+        assert!(dynamic.iter().any(|s| s.starts_with("# gitStatus")), "{dynamic:?}");
+        // The available-skills section is appended after gitStatus when skills exist.
+        assert!(dynamic.last().unwrap().starts_with("# Available skills"));
+    }
+
+    #[test]
+    fn request_messages_prepends_user_context_without_storing_it() {
+        let ctx_dir = TempDir::new("request-messages-cwd");
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(crate::tools::BashTool::new()));
+        let mut ctx = AgentContext::from_config(&cfg_for(ctx_dir.path()), Arc::new(NoopProvider), Arc::new(registry));
+        ctx.user_context = UserContext::date_only("2026-12-21");
+        ctx.push_user_message("hello");
+
+        let request = ctx.request_messages();
+        assert_eq!(request.len(), 2);
+        assert_eq!(request[0].kind(), "user");
+        let meta = request[0].content().unwrap();
+        let MessageContentParam::Text(meta_text) = meta.as_ref() else {
+            panic!("meta message must be text");
+        };
+        assert!(meta_text.contains("<system-reminder>"));
+        assert!(meta_text.contains("Today's date is 2026-12-21."));
+        assert_eq!(request[1].content().unwrap().as_ref(), &MessageContentParam::Text("hello".into()));
+
+        // History itself is unchanged: no meta message stored.
+        assert_eq!(ctx.messages.len(), 1);
+        assert_eq!(ctx.messages[0].content().unwrap().as_ref(), &MessageContentParam::Text("hello".into()));
+    }
+
+    #[test]
+    fn from_config_loads_agents_and_execution_env_attaches_parent_snapshot() {
+        let dir = TempDir::new("agents");
+        std::fs::create_dir_all(dir.path().join(".0xsy").join("agents")).unwrap();
+        std::fs::write(
+            dir.path().join(".0xsy").join("agents").join("project-agent.md"),
+            "---\nname: project-agent\ndescription: project agent\ntools: read\n---\nDo it.\n",
+        )
+        .unwrap();
+
+        let ctx = AgentContext::from_config(
+            &cfg_for(dir.path()),
+            Arc::new(NoopProvider),
+            Arc::new(ToolRegistry::new()),
+        );
+        assert_eq!(ctx.agent_depth, 0);
+        assert!(ctx.llm_factory.is_some());
+        assert_eq!(ctx.reasoning_effort.as_deref(), Some("none"), "initialized from Config default");
+        assert!(ctx.agents.get("project-agent").is_some(), "project .0xsy/agents loaded");
+        assert!(ctx.agents.get("general-purpose").is_some());
+        assert!(ctx.agents.get("explore").is_some());
+
+        let env = ctx.execution_env();
+        let parent = env.tool_ctx.parent_agent.as_ref().expect("parent snapshot attached");
+        assert_eq!(parent.agent_depth, 0);
+        assert_eq!(parent.model, "test-model");
+        assert!(Arc::ptr_eq(&parent.tools, &ctx.tools));
+        assert!(Arc::ptr_eq(&parent.agents, &ctx.agents));
+        assert!(Arc::ptr_eq(&parent.skills, &ctx.skills));
+        assert!(ctx.tool_ctx.parent_agent.is_none(), "base tool_ctx stays free of a parent handle");
+    }
+
+    #[test]
+    fn from_config_loads_project_skills_into_prompt_and_tool_context() {
+        let dir = TempDir::new("skills");
+        let skill_dir = dir.path().join(".0xsy").join("skills").join("greet");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: greet\ndescription: Greet the user in pirate style\n---\nSay arrr: $ARGUMENTS\n",
+        )
+        .unwrap();
+
+        let ctx = AgentContext::from_config(
+            &cfg_for(dir.path()),
+            Arc::new(NoopProvider),
+            Arc::new(ToolRegistry::new()),
+        );
+
+        let greet = ctx.skills.get("greet").expect("project skill loaded");
+        assert_eq!(greet.description, "Greet the user in pirate style");
+        assert!(ctx.skills.get(crate::skills::COMMIT_SKILL_NAME).is_some(), "builtin skill present");
+        assert!(Arc::ptr_eq(
+            ctx.tool_ctx.skills.as_ref().expect("tool_ctx carries skills"),
+            &ctx.skills
+        ));
+
+        let rendered = ctx.system_prompt.render();
+        assert!(rendered.contains("# Available skills"), "{rendered}");
+        assert!(rendered.contains("- greet: Greet the user in pirate style"), "{rendered}");
+        assert!(rendered.contains("Use the `skill` tool to invoke a skill by name"), "{rendered}");
+        assert!(
+            ctx.system_prompt.dynamic_sections().last().unwrap().starts_with("# Available skills"),
+            "skills section is dynamic (after the cache boundary)"
+        );
+
+        // The listing obeys the configured budget.
+        let tiny = Config {
+            skill_listing_char_budget: 40,
+            ..cfg_for(dir.path())
+        };
+        let tiny_ctx = AgentContext::from_config(
+            &tiny,
+            Arc::new(NoopProvider),
+            Arc::new(ToolRegistry::new()),
+        );
+        let section = tiny_ctx
+            .system_prompt
+            .dynamic_sections()
+            .iter()
+            .find(|s| s.starts_with("# Available skills"))
+            .expect("skills section with tiny budget");
+        assert!(section.contains("truncated"), "{section}");
+        assert!(!section.contains("- greet: Greet the user in pirate style"), "{section}");
+    }
+
+    #[test]
+    fn from_config_injects_tool_registry_and_lists_deferred_tools() {
+        use crate::tools::contract::{Tool, ToolError, ToolResult};
+        use crate::tools::{ToolRegistry as Registry, ToolSearchTool};
+
+        struct Deferred;
+
+        #[async_trait]
+        impl Tool for Deferred {
+            fn name(&self) -> &str {
+                "mcp__fake__echo"
+            }
+            fn description(&self) -> &str {
+                "Echo a message"
+            }
+            fn input_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            async fn call(
+                &self,
+                _input: serde_json::Value,
+                _ctx: &ToolContext,
+            ) -> Result<ToolResult, ToolError> {
+                Ok(ToolResult::ok("ok"))
+            }
+            fn should_defer(&self) -> bool {
+                true
+            }
+        }
+
+        let dir = TempDir::new("deferred");
+
+        // A deferred tool without `tool_search` is not advertised in the prompt.
+        let mut plain = Registry::new();
+        plain.register(Arc::new(crate::tools::BashTool::new()));
+        plain.register(Arc::new(Deferred));
+        let ctx = AgentContext::from_config(&cfg_for(dir.path()), Arc::new(NoopProvider), Arc::new(plain));
+        assert!(!ctx.system_prompt.render().contains("# Deferred tools"));
+
+        // With `tool_search` registered, the deferred names appear in a dynamic section and
+        // the tool context carries the registry.
+        let mut full = Registry::new();
+        full.register(Arc::new(crate::tools::BashTool::new()));
+        full.register(Arc::new(Deferred));
+        full.register(Arc::new(ToolSearchTool::new()));
+        let ctx = AgentContext::from_config(&cfg_for(dir.path()), Arc::new(NoopProvider), Arc::new(full));
+        let rendered = ctx.system_prompt.render();
+        assert!(rendered.contains("# Deferred tools"), "{rendered}");
+        assert!(rendered.contains("- mcp__fake__echo"), "{rendered}");
+        assert!(rendered.contains("Use the `tool_search` tool to load their schemas"), "{rendered}");
+        let deferred_section = ctx
+            .system_prompt
+            .dynamic_sections()
+            .iter()
+            .find(|section| section.starts_with("# Deferred tools"))
+            .expect("deferred tools section is dynamic");
+        assert!(deferred_section.contains("mcp__fake__echo"), "{deferred_section}");
+
+        // Deferred tool omitted from the SDK list; tool_search and normal tools are present.
+        let sdk_names: Vec<String> = ctx
+            .tools
+            .to_sdk_tools()
+            .iter()
+            .filter_map(|tool| {
+                let value = serde_json::to_value(tool).ok()?;
+                value.get("name").and_then(|name| name.as_str()).map(str::to_string)
+            })
+            .collect();
+        assert!(sdk_names.contains(&"tool_search".to_string()), "{sdk_names:?}");
+        assert!(sdk_names.contains(&"bash".to_string()), "{sdk_names:?}");
+        assert!(!sdk_names.contains(&"mcp__fake__echo".to_string()), "{sdk_names:?}");
+
+        // ToolContext (base and per-call execution env) exposes the agent's registry.
+        assert!(Arc::ptr_eq(ctx.tool_ctx.tools.as_ref().expect("tool_ctx carries tools"), &ctx.tools));
+        let env = ctx.execution_env();
+        assert!(Arc::ptr_eq(env.tool_ctx.tools.as_ref().expect("execution_env carries tools"), &ctx.tools));
+        let parent = env.tool_ctx.parent_agent.as_ref().expect("parent snapshot");
+        assert!(Arc::ptr_eq(&parent.tools, &ctx.tools));
+    }
+
+    #[test]
+    fn from_config_generates_unique_session_ids_and_honors_configured_session_dir() {
+        let dir = TempDir::new("session-fields");
+        let session_dir = dir.path().join("custom-sessions");
+        let cfg = Config {
+            session_dir: Some(session_dir.clone()),
+            ..cfg_for(dir.path())
+        };
+        let one = AgentContext::from_config(&cfg, Arc::new(NoopProvider), Arc::new(ToolRegistry::new()));
+        let two = AgentContext::from_config(&cfg, Arc::new(NoopProvider), Arc::new(ToolRegistry::new()));
+        assert!(!one.session_id.is_empty());
+        assert_ne!(one.session_id, two.session_id, "each new context gets a fresh session id");
+        assert_eq!(one.session_dir, session_dir, "configured session_dir is used");
+
+        // Without a configured dir the default `~/.0xsy/sessions` (or OXSY_HOME override) applies.
+        let default_ctx = AgentContext::from_config(
+            &cfg_for(dir.path()),
+            Arc::new(NoopProvider),
+            Arc::new(ToolRegistry::new()),
+        );
+        assert_eq!(default_ctx.session_dir, crate::session::default_session_dir());
+
+        // `with_session_id` pins an existing id (resume).
+        let resumed = one.with_session_id("existing-session");
+        assert_eq!(resumed.session_id, "existing-session");
+        assert_eq!(resumed.session_dir, session_dir);
+    }
+
+    #[test]
+    fn skills_section_is_absent_without_any_skills() {
+        let empty = Arc::new(SkillRegistry::from_skills(Vec::new()));
+        assert!(prompts::available_skills(&empty, 8_000).is_none());
+
+        // Building the prompt without pushing the section leaves no skills heading.
+        let input = SystemPromptInput::new("/work/project", "2026-12-21");
+        let prompt = prompts::build_system_prompt(&input);
+        assert!(!prompt.render().contains("# Available skills"));
+    }
+
+    #[test]
+    fn background_defaults_flow_from_config_into_context_and_parent_snapshot() {
+        let dir = TempDir::new("bg-config");
+        let defaults = AgentContext::from_config(
+            &cfg_for(dir.path()),
+            Arc::new(NoopProvider),
+            Arc::new(ToolRegistry::new()),
+        );
+        assert!(defaults.agent_background_default, "background-by-default is on by default");
+        assert!(defaults.wait_background_on_end, "wait at end_turn is on by default");
+
+        let cfg = Config {
+            agent_background_default: false,
+            wait_background_on_end: false,
+            ..cfg_for(dir.path())
+        };
+        let ctx = AgentContext::from_config(
+            &cfg,
+            Arc::new(NoopProvider),
+            Arc::new(ToolRegistry::new()),
+        );
+        assert!(!ctx.agent_background_default);
+        assert!(!ctx.wait_background_on_end);
+        let env = ctx.execution_env();
+        let parent = env.tool_ctx.parent_agent.as_ref().expect("parent snapshot attached");
+        assert!(!parent.agent_background_default);
+        assert!(!parent.wait_background_on_end);
+    }
+
+    #[test]
+    fn coordinator_mode_uses_coordinator_prompt_and_env_only() {
+        let dir = TempDir::new("coordinator-prompt");
+        std::fs::write(dir.path().join("CLAUDE.md"), "SECRET CLAUDE MD RULE").unwrap();
+        let cfg = Config {
+            coordinator_mode: true,
+            ..cfg_for(dir.path())
+        };
+        let mut registry = ToolRegistry::new();
+        for tool in crate::tools::builtin_tools() {
+            registry.register(tool);
+        }
+        let registry = registry.filter_to_names(crate::prompts::COORDINATOR_TOOL_NAMES);
+        let ctx = AgentContext::from_config(&cfg, Arc::new(NoopProvider), Arc::new(registry));
+
+        assert!(ctx.coordinator_mode);
+        let rendered = ctx.system_prompt.render();
+        // Coordinator methodology replaces the default static sections.
+        assert!(rendered.contains("coordinator"), "{rendered}");
+        assert!(rendered.contains("<task-notification>"), "{rendered}");
+        assert!(rendered.contains("based on your findings"), "{rendered}");
+        assert!(
+            !rendered.contains("You are 0xSY-Agent, an interactive CLI agent"),
+            "default intro must not be present"
+        );
+        assert!(!rendered.contains("# Doing tasks"), "default static sections omitted");
+        // Only one static section (the coordinator prompt) plus the dynamic env section.
+        assert_eq!(ctx.system_prompt.static_sections().len(), 1);
+        assert_eq!(ctx.system_prompt.dynamic_sections().len(), 1);
+        let env = &ctx.system_prompt.dynamic_sections()[0];
+        assert!(env.starts_with("# Environment"), "{env}");
+        assert!(env.contains(&format!("Working directory: {}", dir.path().display())), "{env}");
+        assert!(env.contains("Today's date: 20"), "{env}");
+        assert!(env.contains("Platform: "), "{env}");
+        // No memory/skills sections are added in coordinator mode.
+        assert!(!rendered.contains("# Memory"), "{rendered}");
+        assert!(!rendered.contains("SECRET CLAUDE MD RULE"), "{rendered}");
+        assert!(!rendered.contains("# Available skills"), "{rendered}");
+        // The prompt lists only the tools that are actually registered.
+        let tools_section = rendered.split("# Available tools").nth(1).expect("available tools");
+        for tool in ["agent", "send_message", "task_stop", "task_output"] {
+            assert!(tools_section.contains(&format!("`{tool}`")), "{tools_section}");
+        }
+        assert!(!tools_section.contains("`bash`"), "{tools_section}");
+
+        // Default (non-coordinator) config keeps the normal prompt and flag false.
+        let normal = AgentContext::from_config(
+            &cfg_for(dir.path()),
+            Arc::new(NoopProvider),
+            Arc::new(ToolRegistry::new()),
+        );
+        assert!(!normal.coordinator_mode);
+        assert!(normal.system_prompt.render().contains("You are 0xSY-Agent, an interactive CLI agent"));
+    }
+
+    #[test]
+    fn output_format_setters_and_getters_manage_state() {
+        let dir = TempDir::new("output-format");
+        let mut ctx = AgentContext::from_config(
+            &cfg_for(dir.path()),
+            Arc::new(NoopProvider),
+            Arc::new(ToolRegistry::new()),
+        );
+        assert!(ctx.output_schema.is_none());
+        assert!(ctx.structured_output.is_none());
+
+        let schema = serde_json::json!({"type": "object", "required": ["ok"]});
+        ctx.set_output_format(schema.clone());
+        assert_eq!(ctx.output_schema.as_ref(), Some(&schema));
+        assert!(ctx.structured_output.is_none());
+
+        ctx.structured_output = Some(serde_json::json!({"ok": true}));
+        assert_eq!(ctx.structured_output(), Some(&serde_json::json!({"ok": true})));
+        // Non-consuming getter leaves the value in place.
+        assert_eq!(ctx.structured_output().and_then(|v| v.get("ok")).and_then(|v| v.as_bool()), Some(true));
+
+        let taken = ctx.take_structured_output();
+        assert_eq!(taken, Some(serde_json::json!({"ok": true})));
+        assert!(ctx.structured_output.is_none());
+        assert!(ctx.take_structured_output().is_none());
+
+        // Setting a new format clears any prior captured result.
+        ctx.structured_output = Some(serde_json::json!(1));
+        ctx.set_output_format(serde_json::json!(true));
+        assert_eq!(ctx.output_schema, Some(serde_json::json!(true)));
+        assert!(ctx.structured_output.is_none());
+
+        // Invalid (non-object, non-boolean) schemas are rejected without clobbering state.
+        ctx.set_output_format(serde_json::json!(42));
+        assert_eq!(ctx.output_schema, Some(serde_json::json!(true)));
+        assert!(ctx.try_set_output_format(serde_json::json!("bad")).is_err());
+
+        ctx.clear_output_format();
+        assert!(ctx.output_schema.is_none());
+        assert!(ctx.structured_output.is_none());
+    }
+
+    #[test]
+    fn apply_skill_effort_and_slash_user_message_set_reasoning_effort() {
+        let dir = TempDir::new("skill-effort");
+        let mut ctx = AgentContext::from_config(
+            &cfg_for(dir.path()),
+            Arc::new(NoopProvider),
+            Arc::new(ToolRegistry::new()),
+        );
+        ctx.reasoning_effort = Some("high".to_string());
+        assert_eq!(ctx.apply_skill_effort(Some(" LOW ")), Some("low".to_string()));
+        assert_eq!(ctx.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(ctx.apply_skill_effort(Some("bogus")), None);
+        assert_eq!(ctx.reasoning_effort.as_deref(), Some("low"), "invalid effort leaves prior level");
+        assert_eq!(ctx.apply_skill_effort(None), None);
+        assert_eq!(ctx.reasoning_effort.as_deref(), Some("low"));
+
+        // Slash expansion text `# Skill: <name>\n\n<body>` applies that skill's effort.
+        let mut skill = crate::skills::definition::SkillDefinition {
+            name: "fast".into(),
+            description: "fast".into(),
+            when_to_use: None,
+            body: "Do it quickly".into(),
+            allowed_tools: Vec::new(),
+            argument_hint: None,
+            arguments: Vec::new(),
+            model: None,
+            effort: Some("medium".into()),
+            disable_model_invocation: false,
+            user_invocable: true,
+            context: crate::skills::definition::SkillContext::Inline,
+            agent: None,
+            paths: Vec::new(),
+            base_dir: None,
+            source: crate::skills::definition::SkillSource::Project,
+        };
+        ctx.skills = Arc::new(SkillRegistry::from_skills(vec![skill.clone()]));
+        ctx.push_user_message("# Skill: fast\n\nDo it quickly");
+        assert_eq!(ctx.reasoning_effort.as_deref(), Some("medium"));
+
+        // A plain user message mentioning the text does not re-trigger unless it starts with the header.
+        skill.effort = Some("low".into());
+        ctx.skills = Arc::new(SkillRegistry::from_skills(vec![skill]));
+        ctx.push_user_message("Please mention # Skill: fast inline");
+        assert_eq!(ctx.reasoning_effort.as_deref(), Some("medium"));
+    }
+}

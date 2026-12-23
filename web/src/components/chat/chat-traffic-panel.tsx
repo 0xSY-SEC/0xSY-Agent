@@ -1,0 +1,638 @@
+"use client";
+
+import { ExternalLink, Loader2, Repeat, Search, X } from "lucide-react";
+import * as React from "react";
+import { toast } from "sonner";
+import { AppLink } from "@/components/app-link";
+import { CopyIconButton } from "@/components/chat/tool-call-card";
+import { SendTrafficToAgentButton } from "@/components/traffic/send-to-agent-button";
+import { BodySection } from "@/components/traffic/traffic-detail";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import type { ChatTrafficConnState } from "@/hooks/use-chat-traffic";
+import { ApiError } from "@/lib/api";
+import {
+  fetchTrafficDetail,
+  formatBytes,
+  formatTrafficOwnerLabel,
+  isWebSocketTraffic,
+  methodBadgeClass,
+  replayTraffic,
+  shortTrafficOwner,
+  statusColorClass,
+  type TrafficDetail,
+  type TrafficSummary,
+  trafficOwnerDotClass,
+} from "@/lib/traffic";
+import { cn, errorMessage } from "@/lib/utils";
+
+export interface ChatTrafficPanelProps {
+  sessionId: string | null;
+  entries: TrafficSummary[];
+  connState: ChatTrafficConnState;
+  onClose: () => void;
+  /** Add traffic packet report (+ safe full image) files and prefill composer draft; never auto-sends. */
+  onSendToAgent?: (files: File[], draftPrompt: string) => void;
+}
+
+function StatusInline({ entry }: { entry: TrafficSummary }) {
+  if (entry.state === "failed") {
+    return <span className="font-mono text-[11px] font-semibold text-red-600 dark:text-red-400">ERR</span>;
+  }
+  if (isWebSocketTraffic(entry) && entry.status !== null) {
+    return (
+      <span className={cn("font-mono text-[11px] font-semibold tabular-nums", statusColorClass(entry.status))}>
+        {entry.status}
+      </span>
+    );
+  }
+  if (entry.state === "pending") {
+    return <Loader2 className="size-3 animate-spin text-muted-foreground" aria-label="pending" />;
+  }
+  if (entry.status !== null) {
+    return (
+      <span className={cn("font-mono text-[11px] font-semibold tabular-nums", statusColorClass(entry.status))}>
+        {entry.status}
+      </span>
+    );
+  }
+  return <span className="font-mono text-[11px] text-muted-foreground">—</span>;
+}
+
+function CompactHeaders({ headers }: { headers: Record<string, string> | undefined }) {
+  const rows = Object.entries(headers ?? {});
+  return (
+    <details open className="overflow-hidden rounded-lg border text-xs" data-testid="chat-traffic-headers">
+      <summary className="cursor-pointer bg-muted/30 px-2 py-1 text-[11px] font-medium text-muted-foreground select-none">
+        Headers（{rows.length}）
+      </summary>
+      <div className="border-t px-2 py-1.5">
+        {rows.length === 0 ? (
+          <p className="text-[11px] text-muted-foreground">（无）</p>
+        ) : (
+          rows.map(([k, v]) => (
+            <div
+              key={k}
+              className="flex gap-1.5 py-0.5 font-mono text-[11px] leading-relaxed"
+              data-testid="chat-traffic-header-row"
+            >
+              <span className="shrink-0 text-muted-foreground">{k}:</span>
+              <span className="min-w-0 break-all">{v}</span>
+            </div>
+          ))
+        )}
+      </div>
+    </details>
+  );
+}
+
+export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSendToAgent }: ChatTrafficPanelProps) {
+  const [scope, setScope] = React.useState<"session" | "all">("session");
+  const [ownerFilter, setOwnerFilter] = React.useState("all");
+  const [query, setQuery] = React.useState("");
+
+  const [selectedId, setSelectedId] = React.useState<number | null>(null);
+  const [detail, setDetail] = React.useState<TrafficDetail | null>(null);
+  const [detailLoading, setDetailLoading] = React.useState(false);
+  const [detailError, setDetailError] = React.useState<string | null>(null);
+  const [tab, setTab] = React.useState<"request" | "response">("request");
+  const [replaying, setReplaying] = React.useState(false);
+  const [replayInfo, setReplayInfo] = React.useState<{ ok: boolean; text: string; entryId?: number } | null>(null);
+
+  const detailAbortRef = React.useRef<AbortController | null>(null);
+  const detailSeqRef = React.useRef(0);
+  const detailCacheRef = React.useRef<Map<number, TrafficDetail>>(new Map());
+
+  const loadDetail = React.useCallback(async (id: number, silent: boolean) => {
+    detailAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
+    const seq = ++detailSeqRef.current;
+    if (!silent) {
+      setDetailLoading(true);
+      setDetailError(null);
+    }
+    try {
+      const data = await fetchTrafficDetail(id, controller.signal);
+      if (seq !== detailSeqRef.current || controller.signal.aborted) return;
+      detailCacheRef.current.delete(id);
+      detailCacheRef.current.set(id, data);
+      setDetail(data);
+      setDetailError(null);
+    } catch (error) {
+      if (controller.signal.aborted || seq !== detailSeqRef.current) return;
+      if (!silent) {
+        setDetail(null);
+        setDetailError(errorMessage(error));
+      }
+    } finally {
+      if (seq === detailSeqRef.current && !controller.signal.aborted) setDetailLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    return () => detailAbortRef.current?.abort();
+  }, []);
+
+  // If selected row disappears from entries (e.g. SSE clear), clear selection.
+  React.useEffect(() => {
+    if (selectedId !== null && !entries.some((e) => e.id === selectedId)) {
+      setSelectedId(null);
+      setDetail(null);
+    }
+  }, [entries, selectedId]);
+
+  const selectedSummary = React.useMemo(
+    () => (selectedId !== null ? (entries.find((e) => e.id === selectedId) ?? null) : null),
+    [entries, selectedId],
+  );
+  const prevSelectedKeyRef = React.useRef<string | null>(null);
+  const selectedSignal = selectedSummary
+    ? `${selectedSummary.id}:${selectedSummary.status}:${selectedSummary.size}:${selectedSummary.duration_ms}:${selectedSummary.state}`
+    : null;
+  React.useEffect(() => {
+    if (selectedId === null || !selectedSignal) {
+      prevSelectedKeyRef.current = null;
+      return;
+    }
+    const prev = prevSelectedKeyRef.current;
+    prevSelectedKeyRef.current = selectedSignal;
+    // Silent refresh when summary updates while already viewing (avoid duplicate on initial select).
+    if (prev !== null && prev !== selectedSignal && prev.split(":")[0] === String(selectedId)) {
+      void loadDetail(selectedId, true);
+    }
+  }, [selectedId, selectedSignal, loadDetail]);
+
+  const handleSelectRow = (id: number) => {
+    setSelectedId(id);
+    setReplayInfo(null);
+    setTab("request");
+    const cached = detailCacheRef.current.get(id);
+    if (cached) setDetail(cached);
+    else setDetail(null);
+    void loadDetail(id, Boolean(cached));
+  };
+
+  const handleReplay = async () => {
+    if (!detail || replaying) return;
+    setReplaying(true);
+    setReplayInfo(null);
+    try {
+      const res = await replayTraffic({ id: detail.id, via: "reqwest" });
+      const ms = res.response.duration_ms !== null ? `${Math.round(res.response.duration_ms)} ms` : "—";
+      const text = `重放 ${res.response.status} ${res.response.status_text || ""} · ${ms}`.trim();
+      setReplayInfo({ ok: true, text, entryId: res.entry_id });
+      toast.success("重放完成", { description: `状态码 ${res.response.status}，耗时 ${ms}，已加入流量列表` });
+    } catch (error) {
+      const status = error instanceof ApiError ? error.status : 0;
+      const text =
+        status > 0 ? `重放失败（HTTP ${status}）：${errorMessage(error)}` : `重放失败：${errorMessage(error)}`;
+      setReplayInfo({ ok: false, text });
+      toast.error("重放失败", { description: errorMessage(error) });
+    } finally {
+      setReplaying(false);
+    }
+  };
+
+  const scopedEntries = React.useMemo(() => {
+    if (scope === "all") return entries;
+    if (!sessionId) return [];
+    return entries.filter((e) => e.session_id === sessionId);
+  }, [entries, scope, sessionId]);
+
+  const ownerOptions = React.useMemo(() => {
+    const set = new Set<string>();
+    for (const e of scopedEntries) {
+      if (e.owner?.trim()) set.add(e.owner);
+    }
+    if (ownerFilter !== "all") set.add(ownerFilter);
+    return Array.from(set).sort((a, b) => {
+      if (a === "main") return -1;
+      if (b === "main") return 1;
+      return a.localeCompare(b);
+    });
+  }, [scopedEntries, ownerFilter]);
+
+  const filteredEntries = React.useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list = scopedEntries.filter((e) => {
+      if (ownerFilter !== "all" && e.owner !== ownerFilter) return false;
+      if (q) {
+        const hay = `${e.url}\n${e.path}\n${e.method}\n${e.host}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    return list.sort((a, b) => b.id - a.id);
+  }, [scopedEntries, ownerFilter, query]);
+
+  const fullPageHref =
+    scope === "session" && sessionId ? `/traffic/?session_id=${encodeURIComponent(sessionId)}` : "/traffic/";
+
+  const filtersActive = Boolean(query.trim()) || ownerFilter !== "all";
+
+  return (
+    <div className="flex h-full min-h-0 w-full flex-1 flex-col bg-background" data-testid="chat-traffic-panel">
+      <div className="shrink-0 space-y-2 border-b px-3 py-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold">流量</h2>
+            <Badge
+              variant="secondary"
+              className="h-5 rounded-md px-1.5 font-mono text-[11px] tabular-nums"
+              data-testid="chat-traffic-count"
+            >
+              {filteredEntries.length === scopedEntries.length
+                ? filteredEntries.length
+                : `${filteredEntries.length}/${scopedEntries.length}`}
+            </Badge>
+            <span
+              className="inline-flex items-center"
+              title={connState === "connected" ? "实时流已连接" : "实时流连接中/重连中"}
+            >
+              <span
+                className={cn(
+                  "size-1.5 rounded-full",
+                  connState === "connected" ? "bg-emerald-500" : "animate-pulse bg-amber-500",
+                )}
+              />
+            </span>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            onClick={onClose}
+            aria-label="关闭流量面板"
+            title="关闭流量面板"
+            data-testid="chat-traffic-close"
+            className="text-muted-foreground hover:text-foreground"
+          >
+            <X />
+          </Button>
+        </div>
+
+        <div className="flex items-center rounded-md border bg-muted/30 p-0.5">
+          <button
+            type="button"
+            onClick={() => setScope("session")}
+            aria-pressed={scope === "session"}
+            data-testid="chat-traffic-scope-session"
+            className={cn(
+              "flex-1 rounded px-2 py-1 text-xs transition-colors",
+              scope === "session"
+                ? "bg-background font-medium text-foreground shadow-xs"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            当前会话
+          </button>
+          <button
+            type="button"
+            onClick={() => setScope("all")}
+            aria-pressed={scope === "all"}
+            data-testid="chat-traffic-scope-all"
+            className={cn(
+              "flex-1 rounded px-2 py-1 text-xs transition-colors",
+              scope === "all"
+                ? "bg-background font-medium text-foreground shadow-xs"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            全部会话
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <Select value={ownerFilter} onValueChange={setOwnerFilter}>
+            <SelectTrigger
+              size="sm"
+              aria-label="来源筛选"
+              title="按流量来源 owner 筛选（主 Agent / 子 Agent）"
+              data-testid="chat-traffic-owner-filter"
+              className="h-8 w-[116px] shrink-0 text-xs"
+            >
+              <SelectValue placeholder="全部来源" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部来源</SelectItem>
+              {ownerOptions.map((owner) => (
+                <SelectItem key={owner} value={owner} title={owner}>
+                  {formatTrafficOwnerLabel(owner)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <div className="relative min-w-0 flex-1">
+            <Search className="pointer-events-none absolute top-1/2 left-2 size-3 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜索 URL / Method"
+              aria-label="搜索面板流量"
+              data-testid="chat-traffic-search"
+              className="h-8 pl-7 text-xs"
+            />
+          </div>
+        </div>
+      </div>
+
+      <div
+        className={cn(
+          "scrollbar-thin overflow-y-auto",
+          selectedId !== null ? "h-[38%] shrink-0 border-b" : "min-h-0 flex-1",
+        )}
+        data-testid="chat-traffic-list"
+      >
+        {filteredEntries.length === 0 ? (
+          <div className="flex h-full min-h-[150px] flex-col items-center justify-center gap-3 px-5 py-6 text-center">
+            {scope === "session" && !sessionId ? (
+              <>
+                <p className="text-xs leading-relaxed text-muted-foreground" data-testid="chat-traffic-empty-draft">
+                  发送消息或产生浏览器流量后，这里会实时显示当前会话的请求
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onClick={() => setScope("all")}
+                  data-testid="chat-traffic-switch-all"
+                >
+                  查看全部会话流量
+                </Button>
+              </>
+            ) : filtersActive && scopedEntries.length > 0 ? (
+              <>
+                <p className="text-xs text-muted-foreground">没有匹配的流量请求</p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onClick={() => {
+                    setQuery("");
+                    setOwnerFilter("all");
+                  }}
+                >
+                  重置筛选
+                </Button>
+              </>
+            ) : (
+              <p className="text-xs leading-relaxed text-muted-foreground" data-testid="chat-traffic-empty">
+                让 Agent 用 browser 打开网页后，流量会实时出现在这里（不影响你继续对话）
+              </p>
+            )}
+          </div>
+        ) : (
+          filteredEntries.map((entry) => {
+            const selected = entry.id === selectedId;
+            const isWs = isWebSocketTraffic(entry);
+            return (
+              <button
+                key={entry.id}
+                type="button"
+                onClick={() => handleSelectRow(entry.id)}
+                aria-pressed={selected}
+                data-testid={`chat-traffic-row-${entry.id}`}
+                data-owner={entry.owner ?? undefined}
+                className={cn(
+                  "flex w-full flex-col gap-0.5 border-b border-border/50 px-2.5 py-1.5 text-left outline-none transition-colors hover:bg-accent/40 focus-visible:bg-accent/50",
+                  selected && "bg-accent/60 hover:bg-accent/60",
+                )}
+              >
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span
+                    className={cn(
+                      "inline-flex shrink-0 items-center rounded border px-1 py-0.5 font-mono text-[10px] leading-none font-semibold",
+                      methodBadgeClass(isWs ? "WS" : entry.method),
+                    )}
+                  >
+                    {isWs ? "WS" : entry.method}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate font-mono text-xs" title={entry.host || entry.url}>
+                    {entry.host || entry.url}
+                  </span>
+                  <StatusInline entry={entry} />
+                </div>
+                <div className="flex min-w-0 items-center gap-1.5 text-[11px]">
+                  <span
+                    className="min-w-0 flex-1 truncate font-mono text-muted-foreground"
+                    title={entry.url || entry.path}
+                  >
+                    {entry.path || entry.url}
+                  </span>
+                  {entry.source === "repeater" ? (
+                    <span className="shrink-0 rounded bg-amber-500/15 px-1 text-[10px] text-amber-700 dark:text-amber-300">
+                      重放
+                    </span>
+                  ) : null}
+                  {entry.owner ? (
+                    <span
+                      className="inline-flex max-w-[96px] shrink-0 items-center gap-1 truncate font-mono text-[10px] text-muted-foreground"
+                      title={`owner: ${entry.owner}`}
+                    >
+                      <span className={cn("size-1.5 shrink-0 rounded-full", trafficOwnerDotClass(entry.owner))} />
+                      <span className="truncate">{shortTrafficOwner(entry.owner, 8)}</span>
+                    </span>
+                  ) : null}
+                  <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground/80">
+                    {formatBytes(entry.size)}
+                    {entry.duration_ms !== null ? ` · ${Math.round(entry.duration_ms)}ms` : ""}
+                  </span>
+                </div>
+              </button>
+            );
+          })
+        )}
+      </div>
+
+      {selectedId !== null ? (
+        <div className="flex min-h-0 flex-1 flex-col bg-background" data-testid="chat-traffic-detail">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b px-2.5 py-1.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="font-mono font-semibold">#{selectedId}</span>
+              {detail?.owner ? (
+                <span
+                  className="max-w-[120px] truncate rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-700 dark:text-sky-300"
+                  title={`owner: ${detail.owner}${detail.tab_id ? `\ntab_id: ${detail.tab_id}` : ""}`}
+                  data-testid="chat-traffic-detail-owner"
+                >
+                  {formatTrafficOwnerLabel(detail.owner)}
+                </span>
+              ) : null}
+              {detail?.tab_id ? (
+                <span
+                  className="max-w-[90px] truncate font-mono text-[10px] text-muted-foreground"
+                  title={`tab_id: ${detail.tab_id}`}
+                >
+                  tab:{detail.tab_id}
+                </span>
+              ) : null}
+            </div>
+            <div className="flex items-center gap-1">
+              <SendTrafficToAgentButton detail={detail} onLocalSend={onSendToAgent} />
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={replaying || !detail}
+                onClick={() => void handleReplay()}
+                data-testid="chat-traffic-replay-btn"
+                className="h-6 gap-1 px-2 text-[11px]"
+              >
+                {replaying ? <Loader2 className="size-3 animate-spin" /> : <Repeat className="size-3" />}
+                重放
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                onClick={() => {
+                  setSelectedId(null);
+                  setDetail(null);
+                  detailSeqRef.current += 1;
+                }}
+                aria-label="收起请求详情"
+                title="收起详情"
+                data-testid="chat-traffic-detail-close"
+                className="text-muted-foreground hover:text-foreground"
+              >
+                <X />
+              </Button>
+            </div>
+          </div>
+
+          {detailLoading && !detail ? (
+            <div className="flex items-center gap-2 p-4 text-xs text-muted-foreground" role="status">
+              <Loader2 className="size-3.5 animate-spin" />
+              正在加载详情…
+            </div>
+          ) : detailError && !detail ? (
+            <p className="p-3 text-xs text-destructive">{detailError}</p>
+          ) : detail ? (
+            <>
+              <div className="flex shrink-0 items-center gap-1 border-b bg-muted/15 px-2.5 py-1">
+                <button
+                  type="button"
+                  onClick={() => setTab("request")}
+                  aria-pressed={tab === "request"}
+                  data-testid="chat-traffic-tab-request"
+                  className={cn(
+                    "rounded px-2 py-0.5 text-xs transition-colors",
+                    tab === "request"
+                      ? "bg-background font-medium shadow-xs ring-1 ring-border"
+                      : "text-muted-foreground",
+                  )}
+                >
+                  Request
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab("response")}
+                  aria-pressed={tab === "response"}
+                  data-testid="chat-traffic-tab-response"
+                  className={cn(
+                    "rounded px-2 py-0.5 text-xs transition-colors",
+                    tab === "response"
+                      ? "bg-background font-medium shadow-xs ring-1 ring-border"
+                      : "text-muted-foreground",
+                  )}
+                >
+                  Response
+                </button>
+                <CopyIconButton text={detail.url || detail.path} label="复制请求 URL" />
+              </div>
+
+              <div className="scrollbar-thin min-h-0 flex-1 space-y-2.5 overflow-y-auto p-2.5">
+                {replayInfo ? (
+                  <div
+                    className={cn(
+                      "rounded-lg border px-2.5 py-1.5 text-xs break-all",
+                      replayInfo.ok
+                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                        : "border-destructive/30 bg-destructive/5 text-destructive",
+                    )}
+                    data-testid="chat-traffic-replay-result"
+                    data-ok={replayInfo.ok ? "true" : "false"}
+                    role="status"
+                  >
+                    {replayInfo.text}
+                  </div>
+                ) : null}
+
+                {tab === "request" ? (
+                  <>
+                    <div
+                      className="rounded-lg border bg-muted/35 px-2 py-1.5 font-mono text-[11px] break-all"
+                      data-testid="chat-traffic-start-line"
+                    >
+                      {detail.method} {detail.path || "/"} HTTP/1.1
+                    </div>
+                    <CompactHeaders headers={detail.request?.headers} />
+                    <BodySection
+                      body={detail.request}
+                      mime={
+                        detail.request?.headers["Content-Type"] ??
+                        detail.request?.headers["content-type"] ??
+                        detail.mime
+                      }
+                      emptyHint="（无请求体）"
+                    />
+                  </>
+                ) : (
+                  <>
+                    <div
+                      className="rounded-lg border bg-muted/35 px-2 py-1.5 font-mono text-xs"
+                      data-testid="chat-traffic-status-line"
+                    >
+                      {detail.status !== null ? (
+                        <>
+                          <span className={cn("font-semibold", statusColorClass(detail.status))}>{detail.status}</span>{" "}
+                          <span>{detail.status_text || ""}</span>
+                        </>
+                      ) : (
+                        <span className="text-muted-foreground">{detail.state === "failed" ? "ERR" : "—"}</span>
+                      )}
+                    </div>
+                    {detail.state === "failed" ? (
+                      <p className="rounded-lg border border-destructive/30 bg-destructive/5 p-2 text-xs text-destructive">
+                        {detail.error || "请求失败"}
+                      </p>
+                    ) : detail.state === "pending" ? (
+                      <p className="text-xs text-muted-foreground">等待响应…</p>
+                    ) : null}
+                    <CompactHeaders headers={detail.response?.headers} />
+                    <BodySection
+                      body={detail.response}
+                      mime={
+                        detail.response?.headers["Content-Type"] ??
+                        detail.response?.headers["content-type"] ??
+                        detail.mime
+                      }
+                      emptyHint="（无响应体）"
+                    />
+                  </>
+                )}
+              </div>
+            </>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div className="flex shrink-0 items-center justify-between gap-2 border-t bg-background px-3 py-2 text-xs">
+        <span className="truncate text-[11px] text-muted-foreground" title={sessionId || undefined}>
+          {scope === "session" ? (sessionId ? `会话 ${sessionId}` : "尚未创建会话") : "全部会话流量"}
+        </span>
+        <AppLink
+          href={fullPageHref}
+          data-testid="chat-traffic-open-full"
+          className="inline-flex shrink-0 items-center gap-1 font-medium text-sky-600 hover:underline dark:text-sky-400"
+        >
+          <ExternalLink className="size-3" />
+          打开完整流量页
+        </AppLink>
+      </div>
+    </div>
+  );
+}

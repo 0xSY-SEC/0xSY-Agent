@@ -1,0 +1,601 @@
+"use client";
+
+import { ArrowDown, Bot, FileText, Loader2, Square, X } from "lucide-react";
+import * as React from "react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
+import { Skeleton } from "@/components/ui/skeleton";
+import { useTicker } from "@/hooks/use-ticker";
+import { ApiError, getAgentTranscript } from "@/lib/api";
+import { formatDuration } from "@/lib/format";
+import { historyToTimeline } from "@/lib/history";
+import {
+  getStoppableTaskId,
+  getSubagentChildToolCount,
+  getSubagentElapsedText,
+  hasChildText,
+  parseAgentResult,
+  type SubagentEntry,
+  subagentStatusLabel,
+} from "@/lib/subagent";
+import type { RawMessage, SubagentChildItem, SubagentChildren, TimelineItem, ToolItem } from "@/lib/types";
+import { cn, errorMessage, isAbortError } from "@/lib/utils";
+import { Markdown } from "./markdown";
+import { SubagentChip, SubagentStatusIcon } from "./subagent-bar";
+import { ThinkingPanel } from "./thinking-panel";
+import { CopyIconButton, ToolChain } from "./tool-call-card";
+
+const EMPTY_CHILD_ITEMS: SubagentChildItem[] = [];
+
+type ChildBlock =
+  | { kind: "single"; item: Exclude<SubagentChildItem, ToolItem>; index: number }
+  | { kind: "chain"; tools: ToolItem[]; index: number };
+
+/** Group consecutive child tool calls into one numbered chain; keep thinking/text in order. */
+function buildChildBlocks(items: SubagentChildItem[]): ChildBlock[] {
+  const blocks: ChildBlock[] = [];
+  let i = 0;
+  while (i < items.length) {
+    const item = items[i];
+    if (item.kind === "tool") {
+      const start = i;
+      const tools: ToolItem[] = [];
+      while (i < items.length && items[i].kind === "tool") {
+        tools.push(items[i] as ToolItem);
+        i += 1;
+      }
+      blocks.push({ kind: "chain", tools, index: start });
+      continue;
+    }
+    blocks.push({ kind: "single", item, index: i });
+    i += 1;
+  }
+  return blocks;
+}
+
+function ChildConversation({ subagentChildren, running }: { subagentChildren: SubagentChildren; running: boolean }) {
+  const items = subagentChildren.items;
+  const blocks = React.useMemo(() => buildChildBlocks(items), [items]);
+
+  return (
+    <div className="flex min-w-0 flex-col gap-3.5" data-testid="subagent-conversation">
+      {blocks.map((block) => {
+        if (block.kind === "chain") {
+          return (
+            <ToolChain key={`child-chain-${block.index}-${block.tools[0]?.id ?? "tools"}`} tools={block.tools} nested />
+          );
+        }
+        const item = block.item;
+        if (item.kind === "thinking") {
+          return (
+            <ThinkingPanel
+              key={item.id}
+              text={item.text}
+              streaming={Boolean(item.streaming)}
+              compact
+              className="rounded-md"
+            />
+          );
+        }
+        if (item.kind === "text") {
+          const streaming = running && block.index === items.length - 1;
+          return (
+            <div key={item.id} className="flex gap-2.5" data-testid="subagent-child-text">
+              <div className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md border bg-card text-foreground shadow-xs">
+                <Bot className="size-3" />
+              </div>
+              <div className="min-w-0 flex-1 pt-0.5">
+                <Markdown text={item.text} streaming={streaming} />
+              </div>
+            </div>
+          );
+        }
+        return null;
+      })}
+    </div>
+  );
+}
+
+type TranscriptBlock =
+  | { kind: "single"; item: Exclude<TimelineItem, ToolItem>; index: number }
+  | { kind: "chain"; tools: ToolItem[]; index: number };
+
+/** Group consecutive tool calls so the persisted transcript renders like the main chat. */
+function buildTranscriptBlocks(items: TimelineItem[]): TranscriptBlock[] {
+  const blocks: TranscriptBlock[] = [];
+  let i = 0;
+  while (i < items.length) {
+    const item = items[i];
+    if (item.kind === "tool") {
+      const start = i;
+      const tools: ToolItem[] = [];
+      while (i < items.length && items[i].kind === "tool") {
+        tools.push(items[i] as ToolItem);
+        i += 1;
+      }
+      blocks.push({ kind: "chain", tools, index: start });
+      continue;
+    }
+    blocks.push({ kind: "single", item, index: i });
+    i += 1;
+  }
+  return blocks;
+}
+
+/** Full persisted subagent conversation: user prompt, thinking, markdown text and tool chains. */
+function TranscriptConversation({ timeline }: { timeline: TimelineItem[] }) {
+  const blocks = React.useMemo(() => buildTranscriptBlocks(timeline), [timeline]);
+
+  return (
+    <div className="flex min-w-0 flex-col gap-3.5" data-testid="subagent-transcript">
+      {blocks.map((block) => {
+        if (block.kind === "chain") {
+          return (
+            <ToolChain
+              key={`transcript-chain-${block.index}-${block.tools[0]?.id ?? "tools"}`}
+              tools={block.tools}
+              nested
+            />
+          );
+        }
+        const item = block.item;
+        switch (item.kind) {
+          case "user":
+            return (
+              <div key={item.id} className="flex justify-end">
+                <div
+                  className="max-w-[88%] rounded-2xl rounded-br-md bg-primary px-3.5 py-2 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-primary-foreground shadow-xs"
+                  data-testid="subagent-transcript-user"
+                >
+                  {item.text}
+                </div>
+              </div>
+            );
+          case "thinking":
+            return <ThinkingPanel key={item.id} text={item.text} streaming={false} compact className="rounded-md" />;
+          case "assistant_text":
+            return (
+              <div key={item.id} className="flex gap-2.5" data-testid="subagent-transcript-text">
+                <div className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md border bg-card text-foreground shadow-xs">
+                  <Bot className="size-3" />
+                </div>
+                <div className="min-w-0 flex-1 pt-0.5">
+                  <Markdown text={item.text} />
+                </div>
+              </div>
+            );
+          case "error":
+            return (
+              <div
+                key={item.id}
+                className="rounded-xl border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs leading-relaxed break-words whitespace-pre-wrap text-destructive"
+              >
+                {item.text}
+              </div>
+            );
+          case "notice":
+            return (
+              <div key={item.id} className="flex justify-center">
+                <span className="inline-flex items-center rounded-full border bg-muted/50 px-2.5 py-0.5 text-[11px] text-muted-foreground">
+                  {item.text}
+                </span>
+              </div>
+            );
+          default:
+            return null;
+        }
+      })}
+    </div>
+  );
+}
+
+function TranscriptSkeleton() {
+  return (
+    <div className="flex flex-col gap-4" data-testid="subagent-transcript-loading" role="status">
+      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+        <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+        正在加载完整对话…
+      </div>
+      <div className="flex flex-col gap-2">
+        <Skeleton className="ml-auto h-9 w-3/4" />
+        <Skeleton className="h-4 w-full" />
+        <Skeleton className="h-4 w-11/12" />
+        <Skeleton className="h-4 w-2/3" />
+      </div>
+      <div className="flex flex-col gap-2">
+        <Skeleton className="h-14 w-full rounded-lg" />
+        <Skeleton className="h-10 w-full rounded-lg" />
+      </div>
+      <Skeleton className="h-4 w-4/5" />
+    </div>
+  );
+}
+
+function ResultSection({ content, isError, note }: { content: string; isError: boolean; note?: string }) {
+  const parsed = React.useMemo(() => parseAgentResult(content), [content]);
+  const body = parsed.body || content;
+  const metaParts: string[] = [];
+  if (parsed.turns !== undefined) metaParts.push(`${parsed.turns} 轮`);
+  if (parsed.durationMs !== undefined) metaParts.push(formatDuration(parsed.durationMs));
+
+  return (
+    <section className="space-y-2" data-testid="subagent-result">
+      <div className="flex items-center justify-between gap-2">
+        <span className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+          <FileText className="size-3.5" aria-hidden="true" />
+          结果
+          {isError ? (
+            <Badge variant="destructive" className="h-4 rounded-sm px-1.5 text-[10px]">
+              错误
+            </Badge>
+          ) : null}
+        </span>
+        <CopyIconButton text={content} label="复制结果" />
+      </div>
+      {note ? (
+        <p className="rounded-lg border border-dashed bg-muted/25 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+          {note}
+        </p>
+      ) : null}
+      {isError ? (
+        <pre className="scrollbar-thin max-h-80 overflow-auto rounded-xl border border-destructive/30 bg-destructive/5 p-3 font-mono text-[11.5px] leading-relaxed break-words whitespace-pre-wrap text-destructive">
+          {content}
+        </pre>
+      ) : (
+        <div className="min-w-0 rounded-xl border bg-card px-3.5 py-3 shadow-xs">
+          <Markdown text={body} />
+        </div>
+      )}
+      {metaParts.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-x-2.5 text-[10px] text-muted-foreground/70">
+          {metaParts.map((part) => (
+            <span key={part}>{part}</span>
+          ))}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+type TranscriptState =
+  | { agentId: string; status: "loading" }
+  | { agentId: string; status: "ready"; messages: RawMessage[] }
+  | { agentId: string; status: "error"; notFound: boolean; message: string };
+
+export interface SubagentSheetProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  /** Every subagent in the current conversation (drives the in-sheet switcher). */
+  entries: SubagentEntry[];
+  activeKey: string | null;
+  onSelect: (key: string) => void;
+  /** Stop a running background subagent task (POST /sessions/{id}/tasks/{task_id}/stop). */
+  onStopTask?: (entry: SubagentEntry) => void;
+  stoppingTaskId?: string | null;
+}
+
+/**
+ * Right-side drawer showing one subagent's conversation:
+ * live forwarded child timeline when available, otherwise the persisted transcript
+ * (`/api/agents/{id}/transcript`), falling back to the agent tool result on old backends.
+ */
+export function SubagentSheet({
+  open,
+  onOpenChange,
+  entries,
+  activeKey,
+  onSelect,
+  onStopTask,
+  stoppingTaskId = null,
+}: SubagentSheetProps) {
+  const activeEntry = activeKey ? (entries.find((entry) => entry.key === activeKey) ?? null) : null;
+  const running = activeEntry?.status === "running";
+  const anyRunning = entries.some((entry) => entry.status === "running");
+  const now = useTicker(Boolean(open && anyRunning));
+  const stopTaskId = activeEntry ? getStoppableTaskId(activeEntry) : undefined;
+  const stoppingThisTask = Boolean(stopTaskId && stoppingTaskId === stopTaskId);
+
+  const agentId = activeEntry?.agentId ?? activeEntry?.task?.id ?? undefined;
+  const activeChildren = activeEntry?.children;
+  const childItems = activeChildren?.items ?? EMPTY_CHILD_ITEMS;
+  const hasLiveTimeline = childItems.length > 0;
+  const activeStatus = activeEntry?.status;
+  const activeResult = activeEntry?.result;
+  const hasResult = typeof activeResult === "string" && activeResult.length > 0;
+  const isError = activeEntry ? activeEntry.status === "failed" || activeEntry.isError : false;
+  const childCount = activeEntry ? getSubagentChildToolCount(activeChildren) : 0;
+
+  const [transcript, setTranscript] = React.useState<TranscriptState | null>(null);
+
+  // Fetch the persisted transcript when there are no live forwarded child events to show.
+  // Refetch when the sheet switches subagent or a running task transitions to a terminal state.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: activeStatus is a deliberate refetch trigger
+  React.useEffect(() => {
+    if (!open || !activeKey || !agentId || hasLiveTimeline) {
+      setTranscript(null);
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+    setTranscript({ agentId, status: "loading" });
+    void getAgentTranscript(agentId, controller.signal)
+      .then((data) => {
+        if (cancelled || controller.signal.aborted) return;
+        setTranscript({ agentId, status: "ready", messages: data.messages });
+      })
+      .catch((error) => {
+        if (cancelled || controller.signal.aborted || isAbortError(error)) return;
+        const notFound = error instanceof ApiError && error.status === 404;
+        setTranscript({ agentId, status: "error", notFound, message: errorMessage(error) });
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [open, activeKey, agentId, hasLiveTimeline, activeStatus]);
+
+  const transcriptForActive = transcript && transcript.agentId === agentId ? transcript : null;
+  const transcriptMessages = transcriptForActive?.status === "ready" ? transcriptForActive.messages : null;
+  const transcriptTimeline = React.useMemo(
+    () => (transcriptMessages ? historyToTimeline(transcriptMessages) : []),
+    [transcriptMessages],
+  );
+  const transcriptToolCount = React.useMemo(
+    () => transcriptTimeline.filter((item) => item.kind === "tool").length,
+    [transcriptTimeline],
+  );
+
+  const scrollRef = React.useRef<HTMLDivElement>(null);
+  const stickRef = React.useRef(true);
+  const prevActiveRef = React.useRef<string | null>(null);
+  const [showJump, setShowJump] = React.useState(false);
+
+  // Auto-scroll to the bottom while the subagent updates, unless the user scrolled up.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: these fields are triggers for pinning to the bottom
+  React.useLayoutEffect(() => {
+    if (prevActiveRef.current !== activeKey) {
+      prevActiveRef.current = activeKey;
+      stickRef.current = true;
+      setShowJump(false);
+    }
+    if (!open || !stickRef.current) return;
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [open, activeKey, activeStatus, activeResult, childItems, transcriptForActive]);
+
+  const handleScroll = React.useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distance < 72;
+    stickRef.current = nearBottom;
+    setShowJump(!nearBottom);
+  }, []);
+
+  const scrollToBottom = React.useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    stickRef.current = true;
+    setShowJump(false);
+  }, []);
+
+  const showLive = Boolean(activeEntry && hasLiveTimeline && activeChildren);
+  const showLiveResult = Boolean(
+    showLive &&
+      activeEntry &&
+      hasResult &&
+      (isError || (!activeEntry.async && activeChildren && !hasChildText(activeChildren))),
+  );
+  const transcriptLoading = Boolean(
+    !showLive && activeEntry && agentId && (!transcriptForActive || transcriptForActive.status === "loading"),
+  );
+  const transcriptReady = Boolean(
+    !showLive && activeEntry && transcriptForActive?.status === "ready" && transcriptTimeline.length > 0,
+  );
+  const transcriptUnavailable = Boolean(!showLive && activeEntry && !transcriptLoading && !transcriptReady);
+  const transcriptError = transcriptForActive?.status === "error" ? transcriptForActive : null;
+  const taskError = activeEntry?.status === "failed" && activeEntry.task?.error ? activeEntry.task.error : undefined;
+
+  const fallbackNote = (() => {
+    if (transcriptError) {
+      if (!hasResult) {
+        return transcriptError.notFound
+          ? "该子智能体的完整对话尚未持久化或不可用。"
+          : `加载完整对话失败（${transcriptError.message}）。`;
+      }
+      return transcriptError.notFound
+        ? "该子智能体的完整对话尚未持久化或不可用，仅显示最终结果。"
+        : `加载完整对话失败（${transcriptError.message}），仅显示最终结果。`;
+    }
+    if (transcriptForActive?.status === "ready") {
+      return hasResult ? "完整对话为空，仅显示最终结果。" : "完整对话为空。";
+    }
+    if (activeEntry?.isHistory) {
+      return hasResult ? "这是历史记录：只保存了子 Agent 的最终结果，内部思考与工具调用步骤未持久化。" : undefined;
+    }
+    return hasResult ? "未收到子 Agent 的内部事件，仅显示最终结果。" : undefined;
+  })();
+
+  const elapsedText = activeEntry ? getSubagentElapsedText(activeEntry, now) : "";
+  const toolCount = Math.max(childCount, transcriptToolCount);
+
+  return (
+    <Sheet open={open && Boolean(activeEntry)} onOpenChange={onOpenChange}>
+      <SheetContent
+        side="right"
+        showCloseButton={false}
+        className="flex w-full flex-col gap-0 p-0 sm:max-w-[540px]"
+        data-testid="subagent-sheet"
+      >
+        {activeEntry ? (
+          <>
+            <div className="flex shrink-0 items-start gap-3 border-b px-4 py-3.5 md:px-5">
+              <div
+                className={cn(
+                  "mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl border bg-muted/40",
+                  activeEntry.status === "failed"
+                    ? "border-destructive/30 text-destructive"
+                    : activeEntry.status === "running"
+                      ? "border-amber-500/30 text-amber-600 dark:text-amber-400"
+                      : "text-foreground",
+                )}
+              >
+                <Bot className="size-4" aria-hidden="true" />
+              </div>
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <SheetTitle className="truncate text-sm leading-5 font-semibold">{activeEntry.agentType}</SheetTitle>
+                  <Badge
+                    variant={activeEntry.status === "failed" ? "destructive" : "outline"}
+                    className={cn(
+                      "h-5 gap-1 rounded-full px-2 text-[10px] font-normal",
+                      activeEntry.status === "running" && "border-amber-500/40 text-foreground",
+                      (activeEntry.status === "killed" || activeEntry.status === "unknown") && "text-muted-foreground",
+                    )}
+                    data-testid="subagent-sheet-status"
+                  >
+                    <SubagentStatusIcon status={activeEntry.status} className="size-2.5" />
+                    {subagentStatusLabel(activeEntry.status)}
+                  </Badge>
+                  <span
+                    className="font-mono text-[11px] tabular-nums text-muted-foreground"
+                    data-testid="subagent-sheet-elapsed"
+                  >
+                    {elapsedText}
+                  </span>
+                </div>
+                <SheetDescription className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+                  {activeEntry.description || "子 Agent 对话"}
+                </SheetDescription>
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] text-muted-foreground/70">
+                  {agentId ? (
+                    <span className="max-w-full truncate font-mono" title={agentId}>
+                      ID: {agentId}
+                    </span>
+                  ) : null}
+                  {toolCount > 0 ? <span>{toolCount} 个子调用</span> : null}
+                  {activeEntry.async ? <span>后台运行</span> : null}
+                </div>
+              </div>
+              {stopTaskId && onStopTask ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={stoppingThisTask}
+                  onClick={() => onStopTask(activeEntry)}
+                  aria-label={`停止子智能体：${activeEntry.agentType}`}
+                  title="停止该后台子智能体"
+                  data-testid="subagent-sheet-stop"
+                  className="mr-1 h-7 shrink-0 gap-1 px-2 text-xs text-muted-foreground hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
+                >
+                  {stoppingThisTask ? (
+                    <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Square className="size-3 fill-current" aria-hidden="true" />
+                  )}
+                  停止
+                </Button>
+              ) : null}
+              <SheetClose asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="关闭子 Agent 对话"
+                  title="关闭"
+                  className="-mt-1 -mr-1 shrink-0 text-muted-foreground hover:text-foreground"
+                >
+                  <X className="size-4" />
+                </Button>
+              </SheetClose>
+            </div>
+
+            {entries.length > 1 ? (
+              <div
+                className="scrollbar-thin flex shrink-0 items-center gap-1.5 overflow-x-auto border-b bg-muted/20 px-4 py-2 md:px-5"
+                data-testid="subagent-sheet-switcher"
+              >
+                <span className="shrink-0 text-[10px] font-medium text-muted-foreground">切换</span>
+                {entries.map((entry) => (
+                  <SubagentChip
+                    key={entry.key}
+                    entry={entry}
+                    now={now}
+                    active={entry.key === activeEntry.key}
+                    onSelect={() => onSelect(entry.key)}
+                  />
+                ))}
+              </div>
+            ) : null}
+
+            <div className="relative min-h-0 flex-1">
+              <div
+                ref={scrollRef}
+                onScroll={handleScroll}
+                className="scrollbar-thin h-full overflow-y-auto px-4 py-4 md:px-5"
+                data-testid="subagent-sheet-body"
+              >
+                <div className="flex min-w-0 flex-col gap-4">
+                  {showLive && activeChildren ? (
+                    <ChildConversation subagentChildren={activeChildren} running={Boolean(running)} />
+                  ) : null}
+
+                  {showLiveResult && hasResult && typeof activeResult === "string" ? (
+                    <ResultSection content={activeResult} isError={isError} />
+                  ) : null}
+
+                  {transcriptLoading ? <TranscriptSkeleton /> : null}
+
+                  {transcriptReady ? <TranscriptConversation timeline={transcriptTimeline} /> : null}
+
+                  {transcriptUnavailable ? (
+                    <>
+                      {taskError ? (
+                        <div
+                          className="rounded-xl border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs leading-relaxed break-words whitespace-pre-wrap text-destructive"
+                          data-testid="subagent-task-error"
+                        >
+                          {taskError}
+                        </div>
+                      ) : null}
+                      {running ? (
+                        <div
+                          className="flex flex-col items-center justify-center gap-2 py-10 text-xs text-muted-foreground"
+                          role="status"
+                        >
+                          <Loader2 className="size-4 animate-spin" aria-hidden="true" />子 Agent 正在运行，等待输出…
+                        </div>
+                      ) : hasResult && typeof activeResult === "string" ? (
+                        <ResultSection content={activeResult} isError={isError} note={fallbackNote} />
+                      ) : (
+                        <div className="flex items-center justify-center px-4 py-10 text-center text-xs leading-relaxed text-muted-foreground">
+                          {fallbackNote ? <p>{fallbackNote}</p> : "（无输出）"}
+                        </div>
+                      )}
+                    </>
+                  ) : null}
+                </div>
+              </div>
+              {showJump ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon-sm"
+                  onClick={scrollToBottom}
+                  aria-label="回到底部"
+                  title="回到底部"
+                  className="absolute right-4 bottom-4 z-10 rounded-full shadow-sm"
+                >
+                  <ArrowDown />
+                </Button>
+              ) : null}
+            </div>
+          </>
+        ) : null}
+      </SheetContent>
+    </Sheet>
+  );
+}

@@ -1,0 +1,589 @@
+//! Repeater replay engine (`POST /api/traffic/replay` and `traffic_replay` tool share this).
+//!
+//! Supports two transports:
+//! * `"reqwest"` (default): direct HTTP request from Rust with timeout (default 15000 ms),
+//!   optional `follow_redirects` (default false), optional `insecure_tls` (default false).
+//! * `"browser"`: executes an in-page `fetch(url, {method, headers, body, credentials:"include"})`
+//!   on the target pool instance's page via sidecar `act` `evaluate_js` (inherits browser cookies).
+//!
+//! Every successful upstream response (any HTTP status code, including 4xx/5xx) returns HTTP 200
+//! to callers and stores a new `source: "repeater"` entry in `TrafficStore` (emitting SSE `new`).
+//! Errors: SSRF / policy rejection -> 403, invalid params -> 400, missing `id` -> 404, upstream
+//! connection failure / in-page fetch rejection / unparseable result -> 502.
+
+use super::{
+    BodyEncoding, TrafficBody, TrafficStore, base64_decode, base64_encode, build_body_for_limit,
+};
+use crate::browser::policy::{check_url_policy_async, parse_url_parts};
+use crate::browser::pool::BrowserPool;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_REPLAY_TIMEOUT_MS: u64 = 15_000;
+/// Upper bound on response bytes buffered in memory before the store's own cap is applied.
+const MAX_REPLAY_READ_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayError {
+    pub status: u16,
+    pub message: String,
+}
+
+impl ReplayError {
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self { status: 400, message: msg.into() }
+    }
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self { status: 403, message: msg.into() }
+    }
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self { status: 404, message: msg.into() }
+    }
+    pub fn bad_gateway(msg: impl Into<String>) -> Self {
+        Self { status: 502, message: msg.into() }
+    }
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self { status: 500, message: msg.into() }
+    }
+}
+
+impl std::fmt::Display for ReplayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReplayInput {
+    pub id: Option<u64>,
+    pub method: Option<String>,
+    pub url: Option<String>,
+    pub headers: Option<BTreeMap<String, String>>,
+    /// `None` = field omitted (use original request body when `id` given); `Some(None)` = explicit null.
+    pub body: Option<Option<String>>,
+    pub follow_redirects: bool,
+    pub timeout_ms: u64,
+    pub insecure_tls: bool,
+    pub session_id: Option<String>,
+    pub browser_session: Option<String>,
+    pub via: String,
+}
+
+/// Parse a JSON body into `ReplayInput`, returning 400 `ReplayError` on invalid types/values.
+pub fn parse_replay_input(value: &Value) -> Result<ReplayInput, ReplayError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| ReplayError::bad_request("replay body must be a JSON object"))?;
+
+    let id = match obj.get("id").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| ReplayError::bad_request("`id` must be a non-negative integer"))?,
+        ),
+    };
+    let method = match obj.get("method").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err(ReplayError::bad_request("`method` must be a string")),
+    };
+    let url = match obj.get("url").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err(ReplayError::bad_request("`url` must be a string")),
+    };
+    let headers = match obj.get("headers").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::Object(map)) => {
+            let mut h = BTreeMap::new();
+            for (k, val) in map {
+                let v = match val {
+                    Value::String(s) => s.clone(),
+                    Value::Bool(b) => b.to_string(),
+                    Value::Number(n) => n.to_string(),
+                    _ => return Err(ReplayError::bad_request(format!("header `{k}` value must be a string"))),
+                };
+                h.insert(k.clone(), v);
+            }
+            Some(h)
+        }
+        Some(_) => return Err(ReplayError::bad_request("`headers` must be an object of string values")),
+    };
+    let body = match obj.get("body") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(s)) => Some(Some(s.clone())),
+        Some(_) => return Err(ReplayError::bad_request("`body` must be a string or null")),
+    };
+    let bool_field = |name: &str, default: bool| -> Result<bool, ReplayError> {
+        match obj.get(name).filter(|v| !v.is_null()) {
+            None => Ok(default),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(ReplayError::bad_request(format!("`{name}` must be a boolean"))),
+        }
+    };
+    let follow_redirects = bool_field("follow_redirects", false)?;
+    let insecure_tls = bool_field("insecure_tls", false)?;
+    let timeout_ms = match obj.get("timeout_ms").filter(|v| !v.is_null()) {
+        None => DEFAULT_REPLAY_TIMEOUT_MS,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| ReplayError::bad_request("`timeout_ms` must be a positive integer"))?;
+            if n == 0 {
+                return Err(ReplayError::bad_request("`timeout_ms` must be >= 1"));
+            }
+            n.clamp(50, 120_000)
+        }
+    };
+    let session_id = match obj.get("session_id").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(Value::String(_)) => None,
+        Some(_) => return Err(ReplayError::bad_request("`session_id` must be a string")),
+    };
+    let browser_session = match obj.get("browser_session").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(Value::String(_)) => None,
+        Some(_) => return Err(ReplayError::bad_request("`browser_session` must be a string")),
+    };
+    let via = match obj.get("via").filter(|v| !v.is_null()) {
+        None => "reqwest".to_string(),
+        Some(Value::String(s)) if s == "reqwest" || s == "browser" => s.clone(),
+        Some(Value::String(other)) => {
+            return Err(ReplayError::bad_request(format!(
+                "invalid `via` `{other}` (expected \"reqwest\" or \"browser\")"
+            )));
+        }
+        Some(_) => return Err(ReplayError::bad_request("`via` must be a string")),
+    };
+
+    Ok(ReplayInput {
+        id,
+        method,
+        url,
+        headers,
+        body,
+        follow_redirects,
+        timeout_ms,
+        insecure_tls,
+        session_id,
+        browser_session,
+        via,
+    })
+}
+
+pub struct ReplaySuccess {
+    pub entry_id: u64,
+    pub replayed_from: Option<u64>,
+    pub response_json: Value,
+}
+
+impl ReplaySuccess {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "entry_id": self.entry_id,
+            "replayed_from": self.replayed_from,
+            "response": self.response_json,
+        })
+    }
+}
+
+struct ResolvedReplay {
+    method: String,
+    url: String,
+    headers: BTreeMap<String, String>,
+    body: Option<String>,
+    follow_redirects: bool,
+    timeout_ms: u64,
+    insecure_tls: bool,
+    session_id: Option<String>,
+    browser_session: Option<String>,
+    via: String,
+    replayed_from: Option<u64>,
+}
+
+fn resolve_input(
+    input: &ReplayInput,
+    store: &TrafficStore,
+) -> Result<ResolvedReplay, ReplayError> {
+    let orig = match input.id {
+        Some(id) => Some(
+            store
+                .get(id)
+                .ok_or_else(|| ReplayError::not_found("traffic entry not found"))?,
+        ),
+        None => None,
+    };
+
+    let url = match input.url.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(u) => u.to_string(),
+        None => match orig.as_ref().map(|d| d.summary.url.clone()).filter(|u| !u.is_empty()) {
+            Some(u) => u,
+            None => return Err(ReplayError::bad_request("`url` is required when `id` is omitted")),
+        },
+    };
+    parse_url_parts(&url).map_err(|e| ReplayError::bad_request(format!("invalid `url`: {e}")))?;
+
+    let raw_method = match input.method.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) => m.to_string(),
+        None => match orig.as_ref() {
+            Some(d) if !d.summary.method.is_empty() && d.summary.method != "WS" => d.summary.method.clone(),
+            _ => "GET".to_string(),
+        },
+    };
+    reqwest::Method::from_bytes(raw_method.as_bytes())
+        .map_err(|_| ReplayError::bad_request(format!("invalid HTTP `method` `{raw_method}`")))?;
+    let method = raw_method.to_ascii_uppercase();
+
+    let headers = match &input.headers {
+        Some(h) => h.clone(),
+        None => orig
+            .as_ref()
+            .and_then(|d| d.request.as_ref())
+            .map(|r| r.headers.clone())
+            .unwrap_or_default(),
+    };
+    // Validate header names and values up front -> 400 on bad header syntax.
+    for (k, v) in &headers {
+        reqwest::header::HeaderName::from_bytes(k.as_bytes())
+            .map_err(|_| ReplayError::bad_request(format!("invalid header name `{k}`")))?;
+        reqwest::header::HeaderValue::from_str(v)
+            .map_err(|_| ReplayError::bad_request(format!("invalid value for header `{k}`")))?;
+    }
+
+    let body = match &input.body {
+        Some(b) => b.clone(),
+        None => orig
+            .as_ref()
+            .and_then(|d| d.request.as_ref())
+            .and_then(|r| r.body.clone()),
+    };
+    let session_id = input
+        .session_id
+        .clone()
+        .or_else(|| orig.as_ref().and_then(|d| d.summary.session_id.clone()));
+
+    Ok(ResolvedReplay {
+        method,
+        url,
+        headers,
+        body,
+        follow_redirects: input.follow_redirects,
+        timeout_ms: input.timeout_ms,
+        insecure_tls: input.insecure_tls,
+        session_id,
+        browser_session: input.browser_session.clone(),
+        via: input.via.clone(),
+        replayed_from: orig.as_ref().map(|d| d.summary.id),
+    })
+}
+
+fn is_textual_mime(mime: Option<&str>) -> bool {
+    let Some(m) = mime.map(|s| s.to_ascii_lowercase()) else { return false };
+    m.contains("text/")
+        || m.contains("json")
+        || m.contains("xml")
+        || m.contains("javascript")
+        || m.contains("ecmascript")
+        || m.contains("x-www-form-urlencoded")
+        || m.contains("svg")
+        || m.contains("graphql")
+        || m.contains("html")
+}
+
+fn bytes_to_text_or_base64(bytes: &[u8], mime: Option<&str>) -> (String, BodyEncoding) {
+    if is_textual_mime(mime) || std::str::from_utf8(bytes).is_ok() {
+        (String::from_utf8_lossy(bytes).into_owned(), BodyEncoding::Text)
+    } else {
+        (base64_encode(bytes), BodyEncoding::Base64)
+    }
+}
+
+fn make_response_json(
+    status: u16,
+    status_text: &str,
+    headers: &BTreeMap<String, String>,
+    body: &TrafficBody,
+    duration_ms: f64,
+) -> Value {
+    json!({
+        "status": status,
+        "status_text": status_text,
+        "headers": headers,
+        "body": body.body.clone(),
+        "body_encoding": body.body_encoding.as_str(),
+        "body_truncated": body.body_truncated,
+        "duration_ms": duration_ms,
+    })
+}
+
+/// Execute a replay via `pool` (uses `pool.traffic_store()`, `pool.policy_config()` and browser
+/// instances for `via:"browser"`).
+pub async fn execute_replay(
+    pool: &Arc<BrowserPool>,
+    input: &ReplayInput,
+) -> Result<ReplaySuccess, ReplayError> {
+    let store = pool.traffic_store();
+    let resolved = resolve_input(input, &store)?;
+
+    // SSRF / domain policy check before any outbound request (403 on rejection).
+    check_url_policy_async(&resolved.url, &pool.policy_config())
+        .await
+        .map_err(|reason| ReplayError::forbidden(format!("blocked by policy: {reason}")))?;
+
+    match resolved.via.as_str() {
+        "reqwest" => execute_reqwest(pool, resolved).await,
+        "browser" => execute_in_browser(pool, resolved).await,
+        other => Err(ReplayError::bad_request(format!("unsupported `via` `{other}`"))),
+    }
+}
+
+async fn execute_reqwest(
+    pool: &Arc<BrowserPool>,
+    resolved: ResolvedReplay,
+) -> Result<ReplaySuccess, ReplayError> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(if resolved.follow_redirects {
+            reqwest::redirect::Policy::limited(10)
+        } else {
+            reqwest::redirect::Policy::none()
+        })
+        .timeout(Duration::from_millis(resolved.timeout_ms))
+        .no_proxy();
+    if resolved.insecure_tls {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    let client = builder
+        .build()
+        .map_err(|e| ReplayError::internal(format!("failed to build HTTP client: {e}")))?;
+
+    let method = reqwest::Method::from_bytes(resolved.method.as_bytes())
+        .map_err(|_| ReplayError::bad_request("invalid HTTP method"))?;
+    let mut req_builder = client.request(method, &resolved.url);
+    for (k, v) in &resolved.headers {
+        let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
+            .map_err(|_| ReplayError::bad_request(format!("invalid header name `{k}`")))?;
+        let val = reqwest::header::HeaderValue::from_str(v)
+            .map_err(|_| ReplayError::bad_request(format!("invalid header value for `{k}`")))?;
+        req_builder = req_builder.header(name, val);
+    }
+    if let Some(b) = &resolved.body {
+        req_builder = req_builder.body(b.clone().into_bytes());
+    }
+
+    let start = Instant::now();
+    let resp = req_builder
+        .send()
+        .await
+        .map_err(|e| ReplayError::bad_gateway(format!("upstream request failed: {e}")))?;
+
+    let status = resp.status().as_u16();
+    let status_text = resp
+        .status()
+        .canonical_reason()
+        .unwrap_or("")
+        .to_string();
+    let mut resp_headers = BTreeMap::new();
+    for (k, v) in resp.headers().iter() {
+        let key = k.as_str().to_string();
+        let val = String::from_utf8_lossy(v.as_bytes()).into_owned();
+        resp_headers
+            .entry(key)
+            .and_modify(|existing: &mut String| {
+                existing.push_str(", ");
+                existing.push_str(&val);
+            })
+            .or_insert(val);
+    }
+    let content_type = resp_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.clone());
+    let mime_summary = content_type
+        .as_deref()
+        .map(|ct| ct.split(';').next().unwrap_or(ct).trim().to_string());
+
+    // Read body bytes with bounded memory (up to MAX_REPLAY_READ_BYTES).
+    let mut resp = resp;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut overflowed = false;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining_cap = MAX_REPLAY_READ_BYTES.saturating_sub(bytes.len());
+                if chunk.len() > remaining_cap {
+                    bytes.extend_from_slice(&chunk[..remaining_cap]);
+                    overflowed = true;
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                return Err(ReplayError::bad_gateway(format!("failed to read upstream response body: {e}")));
+            }
+        }
+    }
+    let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+    let (body_text, enc) = bytes_to_text_or_base64(&bytes, content_type.as_deref());
+    let max_body = pool.traffic_store().config().max_body_bytes;
+    let resp_body = build_body_for_limit(resp_headers.clone(), Some(body_text), enc, overflowed, max_body);
+
+    let req_body = build_body_for_limit(
+        resolved.headers.clone(),
+        resolved.body.clone(),
+        BodyEncoding::Text,
+        false,
+        max_body,
+    );
+    let store: &TrafficStore = &pool.traffic_store();
+    let summary = store.record_replay(
+        &resolved.method,
+        &resolved.url,
+        req_body,
+        resp_body.clone(),
+        status,
+        status_text.clone(),
+        mime_summary,
+        duration_ms,
+        resolved.replayed_from,
+        resolved.session_id.clone(),
+        None,
+    );
+
+    Ok(ReplaySuccess {
+        entry_id: summary.id,
+        replayed_from: resolved.replayed_from,
+        response_json: make_response_json(status, &status_text, &resp_headers, &resp_body, duration_ms),
+    })
+}
+
+async fn execute_in_browser(
+    pool: &Arc<BrowserPool>,
+    resolved: ResolvedReplay,
+) -> Result<ReplaySuccess, ReplayError> {
+    let inst = pool
+        .select_instance_for_replay(
+            resolved.session_id.as_deref(),
+            resolved.browser_session.as_deref(),
+        )
+        .await
+        .map_err(|msg| ReplayError { status: 409, message: msg })?;
+    inst.manager.touch_last_used();
+
+    let url_lit = serde_json::to_string(&resolved.url).unwrap_or_default();
+    let method_lit = serde_json::to_string(&resolved.method).unwrap_or_default();
+    let headers_lit = serde_json::to_string(&resolved.headers).unwrap_or_else(|_| "{}".into());
+    let body_lit = match &resolved.body {
+        Some(b) => serde_json::to_string(b).unwrap_or_else(|_| "null".into()),
+        None => "null".to_string(),
+    };
+    let script = format!(
+        "(async () => {{ try {{ const __b = {body_lit}; const __init = {{ method: {method_lit}, headers: {headers_lit}, credentials: \"include\" }}; if (__b !== null) __init.body = __b; const r = await fetch({url_lit}, __init); const buf = await r.arrayBuffer(); const u8 = new Uint8Array(buf); let bin = \"\"; for (let i = 0; i < u8.length; i += 32768) {{ bin += String.fromCharCode.apply(null, u8.subarray(i, i + 32768)); }} const hs = {{}}; r.headers.forEach((v, k) => {{ hs[k] = hs[k] ? (hs[k] + \", \" + v) : v; }}); return JSON.stringify({{ ok: true, status: r.status, status_text: r.statusText || \"\", headers: hs, body_base64: btoa(bin) }}); }} catch (e) {{ return JSON.stringify({{ ok: false, error: String((e && e.message) ? e.message : e) }}); }} }})()"
+    );
+
+    let start = Instant::now();
+    let res = inst
+        .manager
+        .request(
+            "act",
+            json!({"action": "evaluate_js", "script": script}),
+            Some(Duration::from_millis(resolved.timeout_ms.saturating_add(15_000))),
+        )
+        .await
+        .map_err(|e| ReplayError::bad_gateway(format!("browser in-page fetch failed: {e}")))?;
+    let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+    let raw_msg = res
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| res.get("message").filter(|v| v.is_object()).map(|v| v.to_string()))
+        .unwrap_or_default();
+    let parsed_outer: Value = serde_json::from_str(&raw_msg).map_err(|e| {
+        ReplayError::bad_gateway(format!("could not parse browser fetch result JSON: {e}"))
+    })?;
+    let obj: Value = match parsed_outer.as_str() {
+        Some(inner_str) => serde_json::from_str(inner_str).map_err(|e| {
+            ReplayError::bad_gateway(format!("could not parse browser fetch result payload: {e}"))
+        })?,
+        None => parsed_outer,
+    };
+
+    if obj.get("ok").and_then(Value::as_bool) == Some(false) {
+        let msg = obj
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("in-page fetch rejected");
+        return Err(ReplayError::bad_gateway(format!("in-page fetch failed: {msg}")));
+    }
+
+    let status_u64 = obj.get("status").and_then(Value::as_u64).ok_or_else(|| {
+        ReplayError::bad_gateway("browser fetch result JSON missing numeric `status`")
+    })?;
+    let status = u16::try_from(status_u64)
+        .map_err(|_| ReplayError::bad_gateway("browser fetch result `status` out of range"))?;
+    let status_text = obj
+        .get("status_text")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| reqwest::StatusCode::from_u16(status).ok().and_then(|s| s.canonical_reason()).map(str::to_string))
+        .unwrap_or_default();
+
+    let mut resp_headers = BTreeMap::new();
+    if let Some(h) = obj.get("headers").and_then(Value::as_object) {
+        for (k, v) in h {
+            if let Some(s) = v.as_str() {
+                resp_headers.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    let content_type = resp_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.clone());
+    let mime_summary = content_type
+        .as_deref()
+        .map(|ct| ct.split(';').next().unwrap_or(ct).trim().to_string());
+
+    let b64 = obj.get("body_base64").and_then(Value::as_str).unwrap_or("");
+    let bytes = base64_decode(b64)
+        .map_err(|e| ReplayError::bad_gateway(format!("invalid base64 body from browser fetch: {e}")))?;
+    let (body_text, enc) = bytes_to_text_or_base64(&bytes, content_type.as_deref());
+    let max_body = pool.traffic_store().config().max_body_bytes;
+    let resp_body = build_body_for_limit(resp_headers.clone(), Some(body_text), enc, false, max_body);
+    let req_body = build_body_for_limit(
+        resolved.headers.clone(),
+        resolved.body.clone(),
+        BodyEncoding::Text,
+        false,
+        max_body,
+    );
+
+    let store: &TrafficStore = &pool.traffic_store();
+    let summary = store.record_replay(
+        &resolved.method,
+        &resolved.url,
+        req_body,
+        resp_body.clone(),
+        status,
+        status_text.clone(),
+        mime_summary,
+        duration_ms,
+        resolved.replayed_from,
+        resolved.session_id.clone().or_else(|| inst.session_id.clone()),
+        Some(inst.key.clone()),
+    );
+
+    Ok(ReplaySuccess {
+        entry_id: summary.id,
+        replayed_from: resolved.replayed_from,
+        response_json: make_response_json(status, &status_text, &resp_headers, &resp_body, duration_ms),
+    })
+}

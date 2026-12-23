@@ -1,0 +1,1644 @@
+//! In-memory + JSONL-persisted HTTP/WebSocket traffic store for the traffic panel (P3 / E5).
+//!
+//! * Sidecar `traffic` notifications (`request` / `response` / `failed` phases keyed by `key`)
+//!   merge into one entry per request. Sidecar `traffic_ws` notifications (`socket_key` keyed)
+//!   merge into one WebSocket connection entry per `socket_key` (`key` = `ws:<socket_key>`).
+//! * Replays (`record_replay`) and WebSocket updates create/update entries in the same store
+//!   and publish live SSE events (`new` / `update` / `clear`) on a bounded `broadcast` channel.
+//! * Entries carry `session_id`, `instance_key` (pool instance tags) and `source`
+//!   (`"browser"` or `"repeater"`); `TrafficDetail` also carries `frames` and `replayed_from`.
+//! * Optional JSONL snapshot append (`persist_path`): each mutation appends the full
+//!   `TrafficDetail` JSON on one line; on open, lines are deduplicated by `key` (last wins),
+//!   sorted by `id`, last `max_entries` restored with `next_id = max_id + 1`, and the file is
+//!   compacted. `clear()` empties both memory and the JSONL file.
+
+pub mod export;
+pub mod replay;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex as StdMutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::broadcast;
+
+/// Broadcast channel capacity for live traffic events.
+pub const TRAFFIC_EVENT_CHANNEL_CAP: usize = 256;
+/// Maximum WebSocket frames retained per connection entry (`size` keeps cumulative bytes).
+pub const MAX_WS_FRAMES_PER_ENTRY: usize = 500;
+
+fn default_traffic_source() -> String {
+    "browser".to_string()
+}
+
+/// Body encoding label used on the wire (`"text"` or `"base64"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BodyEncoding {
+    #[default]
+    Text,
+    Base64,
+}
+
+impl BodyEncoding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BodyEncoding::Text => "text",
+            BodyEncoding::Base64 => "base64",
+        }
+    }
+
+    fn parse(value: Option<&Value>) -> Self {
+        match value.and_then(Value::as_str) {
+            Some(s) if s.eq_ignore_ascii_case("base64") => BodyEncoding::Base64,
+            _ => BodyEncoding::Text,
+        }
+    }
+}
+
+/// Lifecycle state of one captured request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrafficState {
+    Pending,
+    Complete,
+    Failed,
+}
+
+impl TrafficState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TrafficState::Pending => "pending",
+            TrafficState::Complete => "complete",
+            TrafficState::Failed => "failed",
+        }
+    }
+}
+
+/// Summary row returned by `GET /api/traffic` and inside SSE `entry` payloads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrafficSummary {
+    pub id: u64,
+    pub key: String,
+    /// Epoch milliseconds (request `timestamp_ms` when known, otherwise arrival time).
+    pub time: u64,
+    pub method: String,
+    pub url: String,
+    pub host: String,
+    /// Path + query from the URL (at least `"/"`).
+    pub path: String,
+    pub status: Option<u16>,
+    pub status_text: Option<String>,
+    pub mime: Option<String>,
+    pub size: u64,
+    pub duration_ms: Option<f64>,
+    pub ttfb_ms: Option<f64>,
+    pub resource_type: Option<String>,
+    pub state: TrafficState,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub instance_key: Option<String>,
+    #[serde(default = "default_traffic_source")]
+    pub source: String,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub tab_id: Option<String>,
+}
+
+/// Request or response headers + body block inside [`TrafficDetail`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrafficBody {
+    pub headers: BTreeMap<String, String>,
+    pub body: Option<String>,
+    pub body_encoding: BodyEncoding,
+    pub body_truncated: bool,
+}
+
+/// One captured WebSocket frame (`frames` element in `TrafficDetail`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WsFrame {
+    pub time: u64,
+    pub direction: String,
+    pub opcode: u16,
+    pub data: String,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Full detail returned by `GET /api/traffic/{id}` (Summary fields flattened at top level).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrafficDetail {
+    #[serde(flatten)]
+    pub summary: TrafficSummary,
+    pub request: Option<TrafficBody>,
+    pub response: Option<TrafficBody>,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub frames: Vec<WsFrame>,
+    #[serde(default)]
+    pub replayed_from: Option<u64>,
+}
+
+impl std::ops::Deref for TrafficDetail {
+    type Target = TrafficSummary;
+    fn deref(&self) -> &Self::Target {
+        &self.summary
+    }
+}
+
+/// SSE payload: `{"type":"traffic","action":"new"|"update"|"clear","entry"?: ...}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrafficStreamEvent {
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry: Option<TrafficSummary>,
+}
+
+/// Ring buffer / capture settings for [`TrafficStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrafficConfig {
+    pub enabled: bool,
+    pub max_entries: usize,
+    pub max_body_bytes: usize,
+    pub script_max_body_bytes: usize,
+}
+
+impl Default for TrafficConfig {
+    fn default() -> Self {
+        Self {
+            enabled: crate::config::DEFAULT_TRAFFIC_ENABLED,
+            max_entries: crate::config::DEFAULT_TRAFFIC_MAX_ENTRIES,
+            max_body_bytes: crate::config::DEFAULT_TRAFFIC_MAX_BODY_BYTES,
+            script_max_body_bytes: crate::config::DEFAULT_TRAFFIC_SCRIPT_MAX_BODY_BYTES,
+        }
+    }
+}
+
+impl TrafficConfig {
+    pub fn from_config(cfg: &crate::config::Config) -> Self {
+        Self {
+            enabled: cfg.traffic_enabled,
+            max_entries: cfg.traffic_max_entries,
+            max_body_bytes: cfg.traffic_max_body_bytes,
+            script_max_body_bytes: cfg.traffic_script_max_body_bytes,
+        }
+    }
+}
+
+/// Query filters for `TrafficStore::query` (all applied conjunctively).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrafficFilter {
+    pub since: Option<u64>,
+    pub limit: usize,
+    pub method: Option<String>,
+    pub status: Option<u16>,
+    pub host: Option<String>,
+    pub q: Option<String>,
+    pub session_id: Option<String>,
+    pub owner: Option<String>,
+}
+
+impl Default for TrafficFilter {
+    fn default() -> Self {
+        Self {
+            since: None,
+            limit: 500,
+            method: None,
+            status: None,
+            host: None,
+            q: None,
+            session_id: None,
+            owner: None,
+        }
+    }
+}
+
+struct StoredEntry {
+    summary: TrafficSummary,
+    request: Option<TrafficBody>,
+    response: Option<TrafficBody>,
+    encoded_data_length: Option<u64>,
+    error: Option<String>,
+    frames: Vec<WsFrame>,
+    replayed_from: Option<u64>,
+    ws_total_bytes: u64,
+}
+
+impl StoredEntry {
+    fn to_detail(&self) -> TrafficDetail {
+        TrafficDetail {
+            summary: self.summary.clone(),
+            request: self.request.clone(),
+            response: self.response.clone(),
+            error: self.error.clone(),
+            frames: self.frames.clone(),
+            replayed_from: self.replayed_from,
+        }
+    }
+
+    fn from_detail(d: TrafficDetail) -> Self {
+        let ws_total_bytes = d.summary.size;
+        let encoded_data_length = if d.response.is_some() { Some(d.summary.size) } else { None };
+        Self {
+            summary: d.summary,
+            request: d.request,
+            response: d.response,
+            encoded_data_length,
+            error: d.error,
+            frames: d.frames,
+            replayed_from: d.replayed_from,
+            ws_total_bytes,
+        }
+    }
+
+    fn refresh_size(&mut self) {
+        let encoded = self.encoded_data_length.filter(|n| *n > 0);
+        let body_bytes = self
+            .response
+            .as_ref()
+            .and_then(|r| r.body.as_ref())
+            .map(|b| b.len())
+            .or_else(|| {
+                self.request
+                    .as_ref()
+                    .and_then(|r| r.body.as_ref())
+                    .map(|b| b.len())
+            });
+        self.summary.size = encoded.or_else(|| body_bytes.map(|n| n as u64)).unwrap_or(0);
+    }
+}
+
+#[derive(Default)]
+struct StoreInner {
+    next_id: u64,
+    entries: VecDeque<(u64, StoredEntry)>,
+    by_key: HashMap<String, u64>,
+    file: Option<std::fs::File>,
+}
+
+/// Thread-safe traffic store (ring buffer keyed by request/socket `key` + optional JSONL).
+pub struct TrafficStore {
+    config: TrafficConfig,
+    persist_path: Option<PathBuf>,
+    inner: StdMutex<StoreInner>,
+    events: broadcast::Sender<TrafficStreamEvent>,
+}
+
+impl std::fmt::Debug for TrafficStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrafficStore")
+            .field("config", &self.config)
+            .field("persist_path", &self.persist_path)
+            .finish()
+    }
+}
+
+/// Default JSONL path (`<oxsy_home>/traffic/traffic.jsonl`).
+pub fn default_traffic_persist_path() -> PathBuf {
+    match crate::config::oxsy_home_dir() {
+        Some(home) => home.join("traffic").join("traffic.jsonl"),
+        None => std::env::temp_dir().join("oxsy-traffic").join("traffic.jsonl"),
+    }
+}
+
+impl TrafficStore {
+    pub fn new(config: TrafficConfig) -> Self {
+        Self {
+            config,
+            persist_path: None,
+            inner: StdMutex::new(StoreInner { next_id: 1, ..StoreInner::default() }),
+            events: broadcast::channel(TRAFFIC_EVENT_CHANNEL_CAP).0,
+        }
+    }
+
+    pub fn from_config(cfg: &crate::config::Config) -> Self {
+        Self::new(TrafficConfig::from_config(cfg))
+    }
+
+    /// Attach a JSONL persistence path and load existing entries from it (dedup by `key`,
+    /// newest `max_entries` by `id`, `next_id = max_id + 1`, then compact the file).
+    pub fn with_persist_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.persist_path = Some(path.into());
+        self.load_persisted();
+        self
+    }
+
+    pub fn persist_path(&self) -> Option<&Path> {
+        self.persist_path.as_deref()
+    }
+
+    fn load_persisted(&mut self) {
+        let Some(path) = &self.persist_path else { return };
+        let Ok(file) = std::fs::File::open(path) else { return };
+        let reader = std::io::BufReader::new(file);
+        let mut by_key: HashMap<String, TrafficDetail> = HashMap::new();
+        for line in reader.lines() {
+            let Ok(line) = line else { continue };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(detail) = serde_json::from_str::<TrafficDetail>(trimmed) {
+                if is_inline_data_url(&detail.summary.url) {
+                    continue;
+                }
+                by_key.insert(detail.summary.key.clone(), detail);
+            }
+        }
+        let mut all: Vec<TrafficDetail> = by_key.into_values().collect();
+        all.sort_by_key(|d| d.summary.id);
+        let max_id = all.iter().map(|d| d.summary.id).max().unwrap_or(0);
+        let keep_from = all.len().saturating_sub(self.config.max_entries);
+        let kept = &all[keep_from..];
+
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.entries.clear();
+        guard.by_key.clear();
+        for d in kept {
+            let id = d.summary.id;
+            guard.by_key.insert(d.summary.key.clone(), id);
+            guard.entries.push_back((id, StoredEntry::from_detail(d.clone())));
+        }
+        guard.next_id = max_id.saturating_add(1);
+
+        // Compact on disk so snapshot lines do not accumulate across restarts.
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::File::create(path) {
+            for (_, entry) in &guard.entries {
+                if let Ok(json) = serde_json::to_string(&entry.to_detail()) {
+                    let _ = f.write_all(json.as_bytes());
+                    let _ = f.write_all(b"\n");
+                }
+            }
+            let _ = f.flush();
+        }
+        guard.file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
+    }
+
+    fn persist_snapshot(file_slot: &mut Option<std::fs::File>, path: &Option<PathBuf>, entry: &StoredEntry) {
+        let Some(path) = path else { return };
+        if file_slot.is_none() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                Ok(f) => *file_slot = Some(f),
+                Err(err) => {
+                    tracing::debug!(path = %path.display(), %err, "cannot open traffic JSONL for append");
+                    return;
+                }
+            }
+        }
+        if let (Some(file), Ok(json)) = (file_slot.as_mut(), serde_json::to_string(&entry.to_detail())) {
+            if let Err(err) = writeln!(file, "{json}") {
+                tracing::debug!(%err, "failed to write traffic JSONL line");
+            }
+        }
+    }
+
+    pub fn config(&self) -> TrafficConfig {
+        self.config
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<TrafficStreamEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Ingest a sidecar `traffic` HTTP notification `params` object (untagged legacy entry).
+    pub fn handle_notification(&self, params: &Value) -> bool {
+        self.handle_notification_tagged(params, None, None)
+    }
+
+    /// Ingest an HTTP `traffic` notification tagged with the pool instance's `session_id`
+    /// and `instance_key` (pool key).
+    pub fn handle_notification_tagged(
+        &self,
+        params: &Value,
+        session_id: Option<&str>,
+        instance_key: Option<&str>,
+    ) -> bool {
+        if !self.config.enabled {
+            return false;
+        }
+        let Some(key) = params.get("key").and_then(Value::as_str).filter(|k| !k.is_empty()) else {
+            return false;
+        };
+        let Some(phase) = params.get("phase").and_then(Value::as_str) else {
+            return false;
+        };
+        if !matches!(phase, "request" | "response" | "failed") {
+            return false;
+        }
+        if let Some(url) = params
+            .get("request")
+            .and_then(|r| r.get("url"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                params
+                    .get("response")
+                    .and_then(|r| r.get("url"))
+                    .and_then(Value::as_str)
+            })
+            && is_inline_data_url(url)
+        {
+            return false;
+        }
+        let tcfg = self.config;
+        let max_entries = self.config.max_entries;
+        if max_entries == 0 {
+            return false;
+        }
+        let (p_owner, p_tab_id) = owner_tab_from_params(params);
+
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let existing_id = guard.by_key.get(key).copied();
+        if let Some(eid) = existing_id
+            && guard
+                .entries
+                .iter()
+                .find(|(entry_id, _)| *entry_id == eid)
+                .is_some_and(|(_, entry)| is_inline_data_url(&entry.summary.url))
+        {
+            return false;
+        }
+
+        let (id, is_new) = match existing_id {
+            Some(id) => (id, false),
+            None => {
+                let id = guard.next_id;
+                guard.next_id = guard.next_id.saturating_add(1);
+                let mut evicted: Vec<(String, u64)> = Vec::new();
+                while guard.entries.len() >= max_entries {
+                    match guard.entries.pop_front() {
+                        Some((old_id, old_entry)) => evicted.push((old_entry.summary.key, old_id)),
+                        None => break,
+                    }
+                }
+                for (old_key, old_id) in evicted {
+                    if guard.by_key.get(&old_key) == Some(&old_id) {
+                        guard.by_key.remove(&old_key);
+                    }
+                }
+                guard.by_key.insert(key.to_string(), id);
+                (id, true)
+            }
+        };
+
+        let idx = match guard.entries.iter().position(|(entry_id, _)| *entry_id == id) {
+            Some(idx) => {
+                let (_, entry) = &mut guard.entries[idx];
+                apply_phase(entry, phase, params, &tcfg);
+                apply_tags(entry, session_id, instance_key);
+                apply_owner_tab_tags(entry, p_owner.as_deref(), p_tab_id.as_deref());
+                idx
+            }
+            None => {
+                let mut entry = StoredEntry {
+                    summary: TrafficSummary {
+                        id,
+                        key: key.to_string(),
+                        time: now_unix_ms(),
+                        method: "GET".to_string(),
+                        url: String::new(),
+                        host: String::new(),
+                        path: "/".to_string(),
+                        status: None,
+                        status_text: None,
+                        mime: None,
+                        size: 0,
+                        duration_ms: None,
+                        ttfb_ms: None,
+                        resource_type: None,
+                        state: TrafficState::Pending,
+                        session_id: session_id.map(str::to_string),
+                        instance_key: instance_key.map(str::to_string),
+                        source: "browser".to_string(),
+                        owner: p_owner.clone(),
+                        tab_id: p_tab_id.clone(),
+                    },
+                    request: None,
+                    response: None,
+                    encoded_data_length: None,
+                    error: None,
+                    frames: Vec::new(),
+                    replayed_from: None,
+                    ws_total_bytes: 0,
+                };
+                apply_phase(&mut entry, phase, params, &tcfg);
+                apply_tags(&mut entry, session_id, instance_key);
+                guard.entries.push_back((id, entry));
+                guard.entries.len() - 1
+            }
+        };
+
+        let summary = guard.entries[idx].1.summary.clone();
+        let inner = &mut *guard;
+        Self::persist_snapshot(&mut inner.file, &self.persist_path, &inner.entries[idx].1);
+        drop(guard);
+        let _ = self.events.send(TrafficStreamEvent {
+            event_type: "traffic".to_string(),
+            action: if is_new { "new" } else { "update" }.to_string(),
+            entry: Some(summary),
+        });
+        true
+    }
+
+    /// Ingest a sidecar `traffic_ws` notification, merging by `socket_key` into one connection
+    /// entry (`key` = `ws:<socket_key>`, `method` = `"WS"`, `resource_type` = `"WebSocket"`).
+    pub fn handle_ws_notification(
+        &self,
+        params: &Value,
+        session_id: Option<&str>,
+        instance_key: Option<&str>,
+    ) -> bool {
+        if !self.config.enabled || self.config.max_entries == 0 {
+            return false;
+        }
+        let Some(socket_key) = params
+            .get("socket_key")
+            .and_then(Value::as_str)
+            .filter(|k| !k.is_empty())
+        else {
+            return false;
+        };
+        let key = format!("ws:{socket_key}");
+        let ts = params
+            .get("timestamp_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(now_unix_ms);
+        let direction = params
+            .get("direction")
+            .and_then(Value::as_str)
+            .unwrap_or("received")
+            .to_string();
+        let opcode = params.get("opcode").and_then(Value::as_u64).unwrap_or(1) as u16;
+        let data = params.get("data").and_then(Value::as_str).unwrap_or("").to_string();
+        let truncated = params.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+        let data_len = data.len() as u64;
+        let url_param = params.get("url").and_then(Value::as_str).filter(|u| !u.is_empty());
+        let (p_owner, p_tab_id) = owner_tab_from_params(params);
+        let max_entries = self.config.max_entries;
+
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let existing_id = guard.by_key.get(&key).copied();
+
+        let (id, is_new) = match existing_id {
+            Some(id) => (id, false),
+            None => {
+                let id = guard.next_id;
+                guard.next_id = guard.next_id.saturating_add(1);
+                let mut evicted = Vec::new();
+                while guard.entries.len() >= max_entries {
+                    match guard.entries.pop_front() {
+                        Some((old_id, old_entry)) => evicted.push((old_entry.summary.key, old_id)),
+                        None => break,
+                    }
+                }
+                for (old_key, old_id) in evicted {
+                    if guard.by_key.get(&old_key) == Some(&old_id) {
+                        guard.by_key.remove(&old_key);
+                    }
+                }
+                guard.by_key.insert(key.clone(), id);
+                (id, true)
+            }
+        };
+
+        let pos = guard.entries.iter().position(|(eid, _)| *eid == id);
+        let idx = match pos {
+            Some(idx) => {
+                let (_, entry) = &mut guard.entries[idx];
+                entry.frames.push(WsFrame {
+                    time: ts,
+                    direction,
+                    opcode,
+                    data,
+                    truncated,
+                });
+                if entry.frames.len() > MAX_WS_FRAMES_PER_ENTRY {
+                    let excess = entry.frames.len() - MAX_WS_FRAMES_PER_ENTRY;
+                    entry.frames.drain(0..excess);
+                }
+                entry.ws_total_bytes = entry.ws_total_bytes.saturating_add(data_len);
+                entry.summary.size = entry.ws_total_bytes;
+                entry.summary.state = TrafficState::Complete;
+                entry.summary.resource_type = Some("WebSocket".to_string());
+                entry.summary.method = "WS".to_string();
+                if let Some(u) = url_param {
+                    if entry.summary.url.is_empty() {
+                        let (h, p) = split_host_path(u);
+                        entry.summary.url = u.to_string();
+                        entry.summary.host = h;
+                        entry.summary.path = p;
+                    }
+                }
+                apply_tags(entry, session_id, instance_key);
+                apply_owner_tab_tags(entry, p_owner.as_deref(), p_tab_id.as_deref());
+                idx
+            }
+            None => {
+                let (url, host, path) = match url_param {
+                    Some(u) => {
+                        let (h, p) = split_host_path(u);
+                        (u.to_string(), h, p)
+                    }
+                    None => (String::new(), String::new(), "/".to_string()),
+                };
+                let entry = StoredEntry {
+                    summary: TrafficSummary {
+                        id,
+                        key: key.clone(),
+                        time: ts,
+                        method: "WS".to_string(),
+                        url,
+                        host,
+                        path,
+                        status: Some(101),
+                        status_text: Some("Switching Protocols".to_string()),
+                        mime: None,
+                        size: data_len,
+                        duration_ms: None,
+                        ttfb_ms: None,
+                        resource_type: Some("WebSocket".to_string()),
+                        state: TrafficState::Complete,
+                        session_id: session_id.map(str::to_string),
+                        instance_key: instance_key.map(str::to_string),
+                        source: "browser".to_string(),
+                        owner: p_owner.clone(),
+                        tab_id: p_tab_id.clone(),
+                    },
+                    request: None,
+                    response: None,
+                    encoded_data_length: None,
+                    error: None,
+                    frames: vec![WsFrame { time: ts, direction, opcode, data, truncated }],
+                    replayed_from: None,
+                    ws_total_bytes: data_len,
+                };
+                guard.entries.push_back((id, entry));
+                guard.entries.len() - 1
+            }
+        };
+
+        let summary = guard.entries[idx].1.summary.clone();
+        let inner = &mut *guard;
+        Self::persist_snapshot(&mut inner.file, &self.persist_path, &inner.entries[idx].1);
+        drop(guard);
+        let _ = self.events.send(TrafficStreamEvent {
+            event_type: "traffic".to_string(),
+            action: if is_new { "new" } else { "update" }.to_string(),
+            entry: Some(summary),
+        });
+        true
+    }
+
+    /// Insert a completed Repeater replay entry (`source: "repeater"`, `replayed_from`), emit
+    /// SSE `new` and return its summary (with the newly assigned `id`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_replay(
+        &self,
+        method: &str,
+        url: &str,
+        request_body: TrafficBody,
+        response_body: TrafficBody,
+        status: u16,
+        status_text: String,
+        mime: Option<String>,
+        duration_ms: f64,
+        replayed_from: Option<u64>,
+        session_id: Option<String>,
+        instance_key: Option<String>,
+    ) -> TrafficSummary {
+        let max_entries = self.config.max_entries;
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let id = guard.next_id;
+        guard.next_id = guard.next_id.saturating_add(1);
+
+        if max_entries > 0 {
+            let mut evicted = Vec::new();
+            while guard.entries.len() >= max_entries {
+                match guard.entries.pop_front() {
+                    Some((old_id, old_entry)) => evicted.push((old_entry.summary.key, old_id)),
+                    None => break,
+                }
+            }
+            for (old_key, old_id) in evicted {
+                if guard.by_key.get(&old_key) == Some(&old_id) {
+                    guard.by_key.remove(&old_key);
+                }
+            }
+        }
+
+        let (host, path) = split_host_path(url);
+        let mut entry = StoredEntry {
+            summary: TrafficSummary {
+                id,
+                key: format!("replay-{id}"),
+                time: now_unix_ms(),
+                method: method.to_string(),
+                url: url.to_string(),
+                host,
+                path,
+                status: Some(status),
+                status_text: Some(status_text),
+                mime,
+                size: 0,
+                duration_ms: Some(duration_ms),
+                ttfb_ms: None,
+                resource_type: Some("Other".to_string()),
+                state: TrafficState::Complete,
+                session_id,
+                instance_key,
+                source: "repeater".to_string(),
+                owner: None,
+                tab_id: None,
+            },
+            request: Some(request_body),
+            response: Some(response_body),
+            encoded_data_length: None,
+            error: None,
+            frames: Vec::new(),
+            replayed_from,
+            ws_total_bytes: 0,
+        };
+        entry.refresh_size();
+        // Bodies were already capped by the caller (`build_body_for_limit`).
+        let summary = entry.summary.clone();
+        if max_entries > 0 {
+            Self::persist_snapshot(&mut guard.file, &self.persist_path, &entry);
+            guard.by_key.insert(entry.summary.key.clone(), id);
+            guard.entries.push_back((id, entry));
+        }
+        drop(guard);
+        let _ = self.events.send(TrafficStreamEvent {
+            event_type: "traffic".to_string(),
+            action: "new".to_string(),
+            entry: Some(summary.clone()),
+        });
+        summary
+    }
+
+    /// Remove all entries and publish a `clear` event (`next_id` stays monotonic in memory;
+    /// on disk the JSONL file is reset so cleared entries do not return after restart).
+    pub fn clear(&self) {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.entries.clear();
+            guard.by_key.clear();
+            guard.file = None;
+            if let Some(path) = &self.persist_path {
+                match std::fs::File::create(path) {
+                    Ok(_) => {}
+                    Err(err) => tracing::debug!(path = %path.display(), %err, "failed to truncate traffic JSONL"),
+                }
+            }
+        }
+        let _ = self.events.send(TrafficStreamEvent {
+            event_type: "traffic".to_string(),
+            action: "clear".to_string(),
+            entry: None,
+        });
+    }
+
+    /// Query matching summaries sorted by `id` descending (newest first), capped at
+    /// `filter.limit` (HTTP handler enforces its own 2000 limit cap).
+    pub fn query(&self, filter: &TrafficFilter) -> Vec<TrafficSummary> {
+        self.query_details(filter).into_iter().map(|d| d.summary).collect()
+    }
+
+    /// Most recent `limit` summaries in ascending `id` order (oldest of the window first).
+    /// Used by sitemap backfill so page origins are learned in chronological order.
+    pub fn summaries(&self, limit: usize) -> Vec<TrafficSummary> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let skip = guard.entries.len().saturating_sub(limit);
+        guard
+            .entries
+            .iter()
+            .skip(skip)
+            .filter(|(_, e)| !is_inline_data_url(&e.summary.url))
+            .map(|(_, e)| e.summary.clone())
+            .collect()
+    }
+
+    /// Same filtering as `query` but returning full `TrafficDetail` rows (used by HAR export).
+    pub fn query_details(&self, filter: &TrafficFilter) -> Vec<TrafficDetail> {
+        if filter.limit == 0 {
+            return Vec::new();
+        }
+        let limit = filter.limit;
+        let method = filter.method.as_deref().filter(|m| !m.is_empty());
+        let host = filter.host.as_deref().filter(|h| !h.is_empty()).map(str::to_lowercase);
+        let q = filter.q.as_deref().filter(|q| !q.is_empty()).map(str::to_lowercase);
+        let sid = filter.session_id.as_deref().filter(|s| !s.is_empty());
+        let owner = filter.owner.as_deref().filter(|o| !o.is_empty());
+
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out: Vec<TrafficDetail> = Vec::new();
+        for (_, entry) in guard.entries.iter().rev() {
+            let s = &entry.summary;
+            if is_inline_data_url(&s.url) {
+                continue;
+            }
+            if let Some(since) = filter.since
+                && s.id <= since
+            {
+                continue;
+            }
+            if let Some(m) = method
+                && !s.method.eq_ignore_ascii_case(m)
+            {
+                continue;
+            }
+            if let Some(st) = filter.status
+                && s.status != Some(st)
+            {
+                continue;
+            }
+            if let Some(h) = &host
+                && !s.host.to_lowercase().contains(h.as_str())
+            {
+                continue;
+            }
+            if let Some(q) = &q
+                && !s.url.to_lowercase().contains(q.as_str())
+                    && !s.path.to_lowercase().contains(q.as_str())
+            {
+                continue;
+            }
+            if let Some(sid) = sid
+                && s.session_id.as_deref() != Some(sid)
+            {
+                continue;
+            }
+            if let Some(o) = owner
+                && s.owner.as_deref() != Some(o)
+            {
+                continue;
+            }
+            out.push(entry.to_detail());
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Look up full detail by numeric `id`.
+    pub fn get(&self, id: u64) -> Option<TrafficDetail> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .entries
+            .iter()
+            .find(|(entry_id, _)| *entry_id == id)
+            .map(|(_, entry)| entry.to_detail())
+    }
+}
+
+/// True for `data:` / `blob:` inline resource URLs — browser-internal pseudo requests that
+/// are not real network traffic and must stay out of the traffic panel/store.
+pub fn is_inline_data_url(url: &str) -> bool {
+    let t = url.trim_start();
+    let prefix: String = t.chars().take(5).collect::<String>().to_ascii_lowercase();
+    prefix == "data:" || prefix == "blob:"
+}
+
+fn owner_tab_from_params(params: &Value) -> (Option<String>, Option<String>) {
+    let tab_id = params
+        .get("tab_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let owner = params
+        .get("owner")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (owner, tab_id)
+}
+
+fn apply_owner_tab_tags(entry: &mut StoredEntry, owner: Option<&str>, tab_id: Option<&str>) {
+    if let Some(o) = owner {
+        entry.summary.owner = Some(o.to_string());
+    }
+    if let Some(t) = tab_id {
+        entry.summary.tab_id = Some(t.to_string());
+    }
+}
+
+fn apply_tags(entry: &mut StoredEntry, session_id: Option<&str>, instance_key: Option<&str>) {
+    if let Some(s) = session_id {
+        entry.summary.session_id = Some(s.to_string());
+    }
+    if let Some(k) = instance_key {
+        entry.summary.instance_key = Some(k.to_string());
+    }
+}
+
+fn apply_phase(entry: &mut StoredEntry, phase: &str, params: &Value, cfg: &TrafficConfig) {
+    let max_body = cfg.max_body_bytes;
+    match phase {
+        "request" => {
+            if let Some(req) = params.get("request").and_then(Value::as_object) {
+                let method = req
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or("GET");
+                let url = req.get("url").and_then(Value::as_str).unwrap_or("");
+                let (host, path) = split_host_path(url);
+                entry.summary.method = method.to_string();
+                entry.summary.url = url.to_string();
+                entry.summary.host = host;
+                entry.summary.path = path;
+                if let Some(ts) = json_u64(req.get("timestamp_ms")) {
+                    entry.summary.time = ts;
+                }
+                entry.request = Some(build_body(
+                    req.get("headers"),
+                    req.get("body"),
+                    req.get("body_encoding"),
+                    req.get("body_truncated").and_then(Value::as_bool).unwrap_or(false),
+                    max_body,
+                ));
+            }
+            entry.summary.state = TrafficState::Pending;
+            entry.response = None;
+            entry.error = None;
+            entry.encoded_data_length = None;
+            entry.summary.status = None;
+            entry.summary.status_text = None;
+            entry.summary.duration_ms = None;
+            entry.summary.ttfb_ms = None;
+            entry.refresh_size();
+        }
+        "response" => {
+            if let Some(res) = params.get("response").and_then(Value::as_object) {
+                entry.summary.status = res
+                    .get("status")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok());
+                entry.summary.status_text =
+                    res.get("status_text").and_then(Value::as_str).map(str::to_string);
+                entry.summary.mime = res.get("mime").and_then(Value::as_str).map(str::to_string);
+                entry.summary.resource_type =
+                    res.get("resource_type").and_then(Value::as_str).map(str::to_string);
+                entry.encoded_data_length = json_u64(res.get("encoded_data_length"));
+                if let Some(timing) = res.get("timing").and_then(Value::as_object) {
+                    entry.summary.duration_ms =
+                        timing.get("duration_ms").and_then(Value::as_f64);
+                    entry.summary.ttfb_ms = timing.get("ttfb_ms").and_then(Value::as_f64);
+                    if entry.summary.time == 0
+                        && let Some(started) = json_u64(timing.get("started_at_ms"))
+                    {
+                        entry.summary.time = started;
+                    }
+                }
+                let resp_limit = if is_script_resource(
+                    entry.summary.resource_type.as_deref(),
+                    entry.summary.mime.as_deref(),
+                ) {
+                    cfg.script_max_body_bytes
+                } else {
+                    cfg.max_body_bytes
+                };
+                entry.response = Some(build_body(
+                    res.get("headers"),
+                    res.get("body"),
+                    res.get("body_encoding"),
+                    res.get("body_truncated").and_then(Value::as_bool).unwrap_or(false),
+                    resp_limit,
+                ));
+                entry.error = None;
+            }
+            entry.summary.state = TrafficState::Complete;
+            entry.refresh_size();
+        }
+        "failed" => {
+            entry.summary.state = TrafficState::Failed;
+            entry.error = Some(
+                params
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("request failed")
+                    .to_string(),
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Build a `TrafficBody` applying `max_body` truncation (public for replay engine reuse).
+pub fn build_body_for_limit(
+    headers: BTreeMap<String, String>,
+    body: Option<String>,
+    encoding: BodyEncoding,
+    incoming_truncated: bool,
+    max_body: usize,
+) -> TrafficBody {
+    let (body_str, cut) = match body {
+        Some(text) => {
+            let (s, cut) = truncate_body(&text, max_body, encoding);
+            (Some(s), cut)
+        }
+        None => (None, false),
+    };
+    TrafficBody {
+        headers,
+        body: body_str,
+        body_encoding: encoding,
+        body_truncated: incoming_truncated || cut,
+    }
+}
+
+fn build_body(
+    headers: Option<&Value>,
+    body: Option<&Value>,
+    encoding: Option<&Value>,
+    incoming_truncated: bool,
+    max_body: usize,
+) -> TrafficBody {
+    let mut header_map = BTreeMap::new();
+    if let Some(obj) = headers.and_then(Value::as_object) {
+        for (k, v) in obj {
+            let val = match v {
+                Value::String(s) => s.clone(),
+                Value::Null => continue,
+                other => other.to_string(),
+            };
+            header_map.insert(k.clone(), val);
+        }
+    }
+    let enc = BodyEncoding::parse(encoding);
+    let raw_body = body.and_then(Value::as_str);
+    build_body_for_limit(header_map, raw_body.map(str::to_string), enc, incoming_truncated, max_body)
+}
+
+/// Truncate `text` to at most `max_bytes` bytes, respecting UTF-8 boundaries for text and
+/// 4-character base64 quanta for base64. Returns `(slice, was_truncated)`.
+pub fn truncate_body(text: &str, max_bytes: usize, encoding: BodyEncoding) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if encoding == BodyEncoding::Base64 {
+        end -= end % 4;
+    }
+    (text[..end].to_string(), true)
+}
+
+fn json_u64(value: Option<&Value>) -> Option<u64> {
+    let v = value?;
+    v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+}
+
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Manually split `scheme://host[:port]/path?query` into `(host[:port], /path?query)` without
+/// extra dependencies.
+/// Whether `mime` looks like JavaScript (`javascript` or `ecmascript`, case-insensitive).
+pub fn is_script_mime(mime: Option<&str>) -> bool {
+    mime.map(|m| {
+        let l = m.to_ascii_lowercase();
+        l.contains("javascript") || l.contains("ecmascript")
+    })
+    .unwrap_or(false)
+}
+
+/// Whether a response is a Script resource by CDP `resource_type` or MIME.
+pub fn is_script_resource(resource_type: Option<&str>, mime: Option<&str>) -> bool {
+    resource_type.is_some_and(|r| r.eq_ignore_ascii_case("Script")) || is_script_mime(mime)
+}
+
+pub fn split_host_path(url: &str) -> (String, String) {
+    let rest = match url.find("://") {
+        Some(idx) => &url[idx + 3..],
+        None => url.strip_prefix("//").unwrap_or(url),
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host = match authority.rfind('@') {
+        Some(at) => authority[at + 1..].to_string(),
+        None => authority.to_string(),
+    };
+    let tail = &rest[authority_end..];
+    let tail_no_frag = tail.split('#').next().unwrap_or("");
+    let path = if tail_no_frag.is_empty() {
+        "/".to_string()
+    } else if let Some(stripped) = tail_no_frag.strip_prefix('?') {
+        format!("/?{stripped}")
+    } else if tail_no_frag.starts_with('/') {
+        tail_no_frag.to_string()
+    } else {
+        format!("/{tail_no_frag}")
+    };
+    (host, path)
+}
+
+// ---------------------------------------------------------------------------
+// Minimal base64 (RFC 4648 standard alphabet with `=` padding) — avoids a new crate dep.
+// ---------------------------------------------------------------------------
+
+const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64_TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() >= 2 {
+            out.push(B64_TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() == 3 {
+            out.push(B64_TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn b64_val(b: u8) -> Option<u32> {
+    match b {
+        b'A'..=b'Z' => Some((b - b'A') as u32),
+        b'a'..=b'z' => Some((b - b'a') as u32 + 26),
+        b'0'..=b'9' => Some((b - b'0') as u32 + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+pub fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = text
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.len() % 4 != 0 {
+        return Err("invalid base64 length".to_string());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for (idx, chunk) in clean.chunks(4).enumerate() {
+        let last_chunk = idx + 1 == clean.len() / 4;
+        let c0 = b64_val(chunk[0]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let c1 = b64_val(chunk[1]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        if pad2 && !pad3 {
+            return Err("invalid base64 padding".to_string());
+        }
+        if (pad2 || pad3) && !last_chunk {
+            return Err("base64 padding only allowed in last group".to_string());
+        }
+        let c2 = if pad2 { 0 } else { b64_val(chunk[2]).ok_or_else(|| "invalid base64 character".to_string())? };
+        let c3 = if pad3 { 0 } else { b64_val(chunk[3]).ok_or_else(|| "invalid base64 character".to_string())? };
+        let n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+        out.push(((n >> 16) & 0xff) as u8);
+        if !pad2 {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if !pad3 {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn req(key: &str, method: &str, url: &str, ts: u64) -> Value {
+        json!({
+            "key": key,
+            "phase": "request",
+            "request": {
+                "method": method,
+                "url": url,
+                "headers": {"Host": "example.com", "Content-Length": 3},
+                "body": null,
+                "body_encoding": "text",
+                "timestamp_ms": ts
+            }
+        })
+    }
+
+    fn res(key: &str, status: u16, body: &str) -> Value {
+        json!({
+            "key": key,
+            "phase": "response",
+            "response": {
+                "status": status,
+                "status_text": if status == 200 { "OK" } else { "Not Found" },
+                "headers": {"Content-Type": "text/html"},
+                "mime": "text/html",
+                "body": body,
+                "body_encoding": "text",
+                "body_truncated": false,
+                "encoded_data_length": 1234,
+                "resource_type": "Document",
+                "timing": {"ttfb_ms": 12.3, "duration_ms": 45.6, "started_at_ms": 1797000000000u64}
+            }
+        })
+    }
+
+    #[test]
+    fn inline_data_and_blob_requests_are_ignored() {
+        assert!(is_inline_data_url("data:image/png;base64,AAAA"));
+        assert!(is_inline_data_url("  DATA:text/plain,hi"));
+        assert!(is_inline_data_url("blob:https://x.test/abc"));
+        assert!(!is_inline_data_url("https://x.test/data:foo"));
+        assert!(!is_inline_data_url("http://example.com/"));
+
+        let store = TrafficStore::new(TrafficConfig::default());
+        assert!(!store.handle_notification(&req("d1", "GET", "data:image/png;base64,iVBORw0KGgo=", 1)));
+        assert!(!store.handle_notification(&req("b1", "GET", "blob:https://i.gdcmxy.edu.cn/uuid", 2)));
+        assert_eq!(store.len(), 0);
+        assert!(store.query(&TrafficFilter::default()).is_empty());
+        assert!(store.summaries(100).is_empty());
+
+        // Normal requests still stored.
+        assert!(store.handle_notification(&req("n1", "GET", "https://i.gdcmxy.edu.cn/app.js", 3)));
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn merges_phases_and_assigns_monotonic_ids() {
+        let store = TrafficStore::new(TrafficConfig::default());
+        let mut rx = store.subscribe();
+        assert!(store.handle_notification(&req("k1", "GET", "http://example.com/a?x=1#frag", 1_797_000_000_000)));
+        assert!(store.handle_notification(&req("k2", "POST", "https://sub.test:8443/login", 1_797_000_000_010)));
+        assert_eq!(store.len(), 2);
+
+        let list = store.query(&TrafficFilter::default());
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, 2);
+        assert_eq!(list[1].id, 1);
+        assert_eq!(list[1].state, TrafficState::Pending);
+        assert_eq!(list[1].host, "example.com");
+        assert_eq!(list[1].path, "/a?x=1");
+        assert_eq!(list[1].time, 1_797_000_000_000);
+        assert_eq!(list[0].host, "sub.test:8443");
+        assert_eq!(list[0].path, "/login");
+        assert_eq!(list[1].source, "browser");
+        assert_eq!(list[1].session_id, None);
+        assert_eq!(list[1].instance_key, None);
+
+        assert!(store.handle_notification(&res("k1", 200, "<html>hi</html>")));
+        assert_eq!(store.len(), 2);
+        let d = store.get(1).unwrap();
+        assert_eq!(d.summary.id, 1);
+        assert_eq!(d.summary.state, TrafficState::Complete);
+        assert_eq!(d.summary.status, Some(200));
+        assert_eq!(d.summary.status_text.as_deref(), Some("OK"));
+        assert_eq!(d.summary.size, 1234);
+        assert_eq!(d.summary.duration_ms, Some(45.6));
+        assert_eq!(d.summary.ttfb_ms, Some(12.3));
+        assert_eq!(d.summary.mime.as_deref(), Some("text/html"));
+        assert_eq!(d.summary.resource_type.as_deref(), Some("Document"));
+        assert_eq!(d.request.as_ref().unwrap().headers.get("Content-Length").map(String::as_str), Some("3"));
+        assert_eq!(d.response.as_ref().unwrap().body.as_deref(), Some("<html>hi</html>"));
+        assert!(d.error.is_none());
+        assert!(d.frames.is_empty());
+        assert_eq!(d.replayed_from, None);
+        let j = serde_json::to_value(&d).unwrap();
+        assert_eq!(j["id"], 1);
+        assert_eq!(j["state"], "complete");
+        assert_eq!(j["request"]["body_encoding"], "text");
+        assert_eq!(j["response"]["body_truncated"], false);
+        assert_eq!(j["error"], Value::Null);
+        assert_eq!(j["source"], "browser");
+        assert_eq!(j["session_id"], Value::Null);
+        assert_eq!(j["instance_key"], Value::Null);
+        assert_eq!(j["frames"], json!([]));
+        assert_eq!(j["replayed_from"], Value::Null);
+
+        assert!(store.handle_notification(&json!({"key":"k2","phase":"failed","error":"net::ERR_CONNECTION_REFUSED"})));
+        let d2 = store.get(2).unwrap();
+        assert_eq!(d2.summary.state, TrafficState::Failed);
+        assert_eq!(d2.error.as_deref(), Some("net::ERR_CONNECTION_REFUSED"));
+        assert_eq!(d2.summary.status, None);
+
+        let e1 = rx.try_recv().unwrap();
+        assert_eq!(e1.action, "new");
+        assert_eq!(e1.event_type, "traffic");
+        assert_eq!(rx.try_recv().unwrap().action, "new");
+        assert_eq!(rx.try_recv().unwrap().action, "update");
+        assert_eq!(rx.try_recv().unwrap().action, "update");
+    }
+
+    #[test]
+    fn ring_eviction_and_clear() {
+        let store = TrafficStore::new(TrafficConfig { enabled: true, max_entries: 3, max_body_bytes: 1024, ..TrafficConfig::default() });
+        for i in 0..5u32 {
+            store.handle_notification(&req(&format!("k{i}"), "GET", &format!("http://h/{i}"), 100 + i as u64));
+        }
+        assert_eq!(store.len(), 3);
+        let ids: Vec<u64> = store.query(&TrafficFilter::default()).into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![5, 4, 3]);
+        assert!(store.get(1).is_none() && store.get(2).is_none());
+        store.handle_notification(&res("k0", 200, "x"));
+        assert_eq!(store.len(), 3);
+        assert!(store.query(&TrafficFilter::default()).iter().any(|s| s.id == 6 && s.key == "k0"));
+
+        store.clear();
+        assert_eq!(store.len(), 0);
+        assert!(store.query(&TrafficFilter::default()).is_empty());
+        store.handle_notification(&req("after", "GET", "http://h/after", 999));
+        assert_eq!(store.query(&TrafficFilter::default())[0].id, 7);
+    }
+
+    #[test]
+    fn body_truncation_respects_utf8_and_base64_and_sidecar_flag() {
+        let store = TrafficStore::new(TrafficConfig { enabled: true, max_entries: 10, max_body_bytes: 10, ..TrafficConfig::default() });
+        let long_text = "你好世界啊";
+        store.handle_notification(&json!({
+            "key": "u1", "phase": "response",
+            "response": {"status": 200, "body": long_text, "body_encoding": "text", "body_truncated": false, "encoded_data_length": 15}
+        }));
+        let d = store.get(1).unwrap();
+        let r = d.response.unwrap();
+        assert_eq!(r.body.as_deref(), Some("你好世"));
+        assert!(r.body_truncated);
+        assert_eq!(d.summary.size, 15);
+
+        let b64 = "QUJDREVGR0hJSktMTU5P";
+        let (s, cut) = truncate_body(b64, 10, BodyEncoding::Base64);
+        assert!(cut);
+        assert_eq!(s, "QUJDREVG");
+        assert_eq!(s.len(), 8);
+        assert_eq!(s.len() % 4, 0);
+
+        store.handle_notification(&json!({
+            "key": "u2", "phase": "response",
+            "response": {"status": 200, "body": "short", "body_encoding": "text", "body_truncated": true}
+        }));
+        assert!(store.get(2).unwrap().response.unwrap().body_truncated);
+    }
+
+    #[test]
+    fn filters_since_limit_method_status_host_q_session_and_sort() {
+        let store = TrafficStore::new(TrafficConfig::default());
+        let urls = [
+            ("GET", "http://alpha.example.com/a", 200, Some("s1")),
+            ("POST", "http://beta.example.com/api/Items", 201, Some("s2")),
+            ("get", "https://alpha.example.com/b?q=Needle", 404, Some("s1")),
+            ("PUT", "http://gamma.test/needle", 500, None),
+        ];
+        for (i, (m, u, st, sid)) in urls.iter().enumerate() {
+            store.handle_notification_tagged(&req(&format!("k{i}"), m, u, 1000 + i as u64), *sid, Some(&format!("inst-{i}")));
+            store.handle_notification(&res(&format!("k{i}"), *st, "ok"));
+        }
+
+        let all = store.query(&TrafficFilter::default());
+        assert_eq!(all.iter().map(|e| e.id).collect::<Vec<_>>(), vec![4, 3, 2, 1]);
+
+        let since = store.query(&TrafficFilter { since: Some(2), ..TrafficFilter::default() });
+        assert_eq!(since.iter().map(|e| e.id).collect::<Vec<_>>(), vec![4, 3]);
+
+        let lim = store.query(&TrafficFilter { limit: 2, ..TrafficFilter::default() });
+        assert_eq!(lim.iter().map(|e| e.id).collect::<Vec<_>>(), vec![4, 3]);
+
+        let m = store.query(&TrafficFilter { method: Some("GET".into()), ..TrafficFilter::default() });
+        assert_eq!(m.iter().map(|e| e.id).collect::<Vec<_>>(), vec![3, 1]);
+
+        let st = store.query(&TrafficFilter { status: Some(404), ..TrafficFilter::default() });
+        assert_eq!(st.len(), 1);
+        assert_eq!(st[0].id, 3);
+
+        let h = store.query(&TrafficFilter { host: Some("ALPHA.".into()), ..TrafficFilter::default() });
+        assert_eq!(h.iter().map(|e| e.id).collect::<Vec<_>>(), vec![3, 1]);
+
+        let q = store.query(&TrafficFilter { q: Some("needle".into()), ..TrafficFilter::default() });
+        assert_eq!(q.iter().map(|e| e.id).collect::<Vec<_>>(), vec![4, 3]);
+
+        let combo = store.query(&TrafficFilter {
+            method: Some("get".into()),
+            host: Some("alpha".into()),
+            status: Some(404),
+            ..TrafficFilter::default()
+        });
+        assert_eq!(combo.len(), 1);
+        assert_eq!(combo[0].id, 3);
+
+        // session_id filter exact match; tagged session survives untagged response updates.
+        let s1 = store.query(&TrafficFilter { session_id: Some("s1".into()), ..TrafficFilter::default() });
+        assert_eq!(s1.iter().map(|e| e.id).collect::<Vec<_>>(), vec![3, 1]);
+        assert!(s1.iter().all(|e| e.session_id.as_deref() == Some("s1") && e.instance_key.is_some()));
+        let s2 = store.query(&TrafficFilter { session_id: Some("S1".into()), ..TrafficFilter::default() });
+        assert!(s2.is_empty(), "session_id exact match is case-sensitive");
+    }
+
+    #[test]
+    fn disabled_store_ignores_notifications_and_url_helpers() {
+        let store = TrafficStore::new(TrafficConfig { enabled: false, max_entries: 10, max_body_bytes: 100, ..TrafficConfig::default() });
+        assert!(!store.handle_notification(&req("x", "GET", "http://h/", 1)));
+        assert!(store.is_empty());
+
+        assert_eq!(split_host_path("http://user:pw@example.com:8080"), ("example.com:8080".into(), "/".into()));
+        assert_eq!(split_host_path("https://example.com?q=1"), ("example.com".into(), "/?q=1".into()));
+        assert_eq!(split_host_path("https://example.com/a/b?c=d#top"), ("example.com".into(), "/a/b?c=d".into()));
+        assert_eq!(split_host_path("wss://ws.test/socket"), ("ws.test".into(), "/socket".into()));
+    }
+
+    #[test]
+    fn websocket_frames_merge_cap_and_emit_new_update() {
+        let store = TrafficStore::new(TrafficConfig::default());
+        let mut rx = store.subscribe();
+        assert!(store.handle_ws_notification(
+            &json!({"socket_key":"sock1","url":"wss://example.com/ws?a=1","direction":"sent","opcode":1,"data":"hello","timestamp_ms":1000}),
+            Some("sess-1"),
+            Some("sess-1"),
+        ));
+        assert!(store.handle_ws_notification(
+            &json!({"socket_key":"sock1","url":"wss://example.com/ws?a=1","direction":"received","opcode":1,"data":"world!!","timestamp_ms":1005}),
+            Some("sess-1"),
+            Some("sess-1"),
+        ));
+        assert_eq!(store.len(), 1);
+        assert_eq!(rx.try_recv().unwrap().action, "new");
+        assert_eq!(rx.try_recv().unwrap().action, "update");
+
+        let d = store.get(1).unwrap();
+        assert_eq!(d.summary.key, "ws:sock1");
+        assert_eq!(d.summary.method, "WS");
+        assert_eq!(d.summary.resource_type.as_deref(), Some("WebSocket"));
+        assert_eq!(d.summary.state, TrafficState::Complete);
+        assert!(d.summary.status == Some(101) || d.summary.status.is_none());
+        assert_eq!(d.summary.size, 12, "cumulative bytes of frames (5 + 7)");
+        assert_eq!(d.summary.host, "example.com");
+        assert_eq!(d.summary.path, "/ws?a=1");
+        assert_eq!(d.frames.len(), 2);
+        assert_eq!(d.frames[0].direction, "sent");
+        assert_eq!(d.frames[1].direction, "received");
+        assert_eq!(d.frames[0].opcode, 1);
+
+        // Frame cap: at most 500 frames kept, size keeps accumulating.
+        for i in 0..600 {
+            store.handle_ws_notification(
+                &json!({"socket_key":"sock1","url":"wss://example.com/ws?a=1","direction":"received","opcode":2,"data":"abcd","timestamp_ms":2000 + i}),
+                Some("sess-1"),
+                Some("sess-1"),
+            );
+        }
+        let d2 = store.get(1).unwrap();
+        assert_eq!(d2.frames.len(), MAX_WS_FRAMES_PER_ENTRY);
+        assert_eq!(d2.summary.size, 12 + 600 * 4);
+    }
+
+    #[test]
+    fn jsonl_persistence_roundtrip_dedup_eviction_and_clear() {
+        let dir = std::env::temp_dir().join(format!("oxsy-traffic-persist-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("traffic.jsonl");
+
+        {
+            let store = TrafficStore::new(TrafficConfig { enabled: true, max_entries: 10, max_body_bytes: 100_000, ..TrafficConfig::default() })
+                .with_persist_path(&path);
+            store.handle_notification_tagged(&req("k1", "GET", "http://a.test/1", 100), Some("s1"), Some("s1"));
+            store.handle_notification(&res("k1", 200, "body-one"));
+            store.handle_notification_tagged(&req("k2", "GET", "http://a.test/2", 101), Some("s2"), Some("s2"));
+            store.handle_notification_tagged(&req("k3", "GET", "http://a.test/3", 102), Some("s3"), Some("s3"));
+            store.handle_notification_tagged(&req("k4", "GET", "http://a.test/4", 103), Some("s4"), Some("s4"));
+            assert_eq!(store.len(), 4);
+            // WS frames persisted too
+            store.handle_ws_notification(
+                &json!({"socket_key":"wsX","url":"wss://ws.test/x","direction":"received","opcode":1,"data":"ping","timestamp_ms":105}),
+                Some("s4"), Some("s4"),
+            );
+        }
+
+        // Reopen from disk: k1 evicted (max_entries=3); k2, k3, k4 + ws:wsX -> last 3 by id!
+        {
+            let reopened = TrafficStore::new(TrafficConfig { enabled: true, max_entries: 10, max_body_bytes: 100_000, ..TrafficConfig::default() })
+                .with_persist_path(&path);
+            let all = reopened.query(&TrafficFilter { limit: 100, ..TrafficFilter::default() });
+            // k1 deduped to its final response snapshot + k2 + k3 + k4 + ws:wsX = 5 entries.
+            assert_eq!(all.len(), 5, "{all:?}");
+            assert!(all.iter().any(|e| e.key == "k2" && e.session_id.as_deref() == Some("s2")));
+            let k1 = all.iter().find(|e| e.key == "k1").expect("k1 restored");
+            assert_eq!(k1.state, TrafficState::Complete);
+            reopened.clear();
+        }
+
+        // After clear + reopen -> empty store, next_id starts at 1.
+        {
+            let reopened2 = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
+            assert_eq!(reopened2.len(), 0);
+            reopened2.handle_notification(&req("fresh", "GET", "http://x/", 1));
+            assert_eq!(reopened2.query(&TrafficFilter::default())[0].id, 1);
+        }
+
+        // Capacity truncation on load: reopen with max_entries=2 keeps newest 2 by id.
+        let path2 = dir.join("cap.jsonl");
+        {
+            let s = TrafficStore::new(TrafficConfig { enabled: true, max_entries: 10, max_body_bytes: 100, ..TrafficConfig::default() })
+                .with_persist_path(&path2);
+            for i in 1..=5u64 {
+                s.handle_notification(&req(&format!("kk{i}"), "GET", "http://c/", i));
+            }
+        }
+        {
+            let s2 = TrafficStore::new(TrafficConfig { enabled: true, max_entries: 2, max_body_bytes: 100, ..TrafficConfig::default() })
+                .with_persist_path(&path2);
+            assert_eq!(s2.len(), 2);
+            s2.handle_notification(&req("next", "GET", "http://c/next", 99));
+            let ids: Vec<u64> = s2.query(&TrafficFilter::default()).into_iter().map(|s| s.id).collect();
+            assert_eq!(ids, vec![6, 5], "next_id restored as max_id + 1 = 6");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base64_roundtrip_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        for v in [vec![0u8], vec![255, 254, 253, 0, 128], (0..=255u8).collect::<Vec<u8>>()] {
+            let enc = base64_encode(&v);
+            assert_eq!(base64_decode(&enc).unwrap(), v);
+        }
+        assert!(base64_decode("abc").is_err());
+        assert!(base64_decode("@@@@").is_err());
+    }
+
+    #[test]
+    fn script_responses_use_script_cap_while_documents_use_default_cap() {
+        let store = TrafficStore::new(TrafficConfig::default());
+        assert_eq!(store.config().script_max_body_bytes, 5 * 1024 * 1024);
+        let body_600k = "a".repeat(600 * 1024);
+
+        store.handle_notification(&json!({
+            "key": "js1", "phase": "request",
+            "request": {"method": "POST", "url": "http://h.test/app.js", "body": body_600k, "body_encoding": "text"}
+        }));
+        store.handle_notification(&json!({
+            "key": "js1", "phase": "response",
+            "response": {
+                "status": 200, "mime": "application/javascript", "resource_type": "Script",
+                "body": body_600k, "body_encoding": "text", "body_truncated": false
+            }
+        }));
+        let d1 = store.get(1).unwrap();
+        let r1 = d1.response.unwrap();
+        assert_eq!(r1.body.as_deref().map(str::len), Some(600 * 1024));
+        assert!(!r1.body_truncated);
+        assert_eq!(d1.request.unwrap().body.map(|b| b.len()), Some(262_144));
+
+        store.handle_notification(&json!({
+            "key": "js2", "phase": "response",
+            "response": {
+                "status": 200, "mime": "text/ecmascript", "resource_type": "Other",
+                "body": body_600k, "body_encoding": "text"
+            }
+        }));
+        let d2 = store.get(2).unwrap();
+        assert_eq!(d2.response.unwrap().body.unwrap().len(), 600 * 1024);
+
+        store.handle_notification(&json!({
+            "key": "doc1", "phase": "response",
+            "response": {
+                "status": 200, "mime": "text/html", "resource_type": "Document",
+                "body": body_600k, "body_encoding": "text"
+            }
+        }));
+        let d3 = store.get(3).unwrap();
+        let r3 = d3.response.unwrap();
+        assert_eq!(r3.body.as_deref().map(str::len), Some(262_144));
+        assert!(r3.body_truncated);
+    }
+}

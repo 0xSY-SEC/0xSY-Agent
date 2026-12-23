@@ -1,0 +1,879 @@
+// Pure reducer translating SSE events into the chat timeline + streaming phase.
+
+import { summarizeInput } from "./format";
+import { toolResultText } from "./history";
+import { parseAgentResult } from "./subagent";
+import type {
+  AssistantTextItem,
+  LlmRetryEvent,
+  SseEvent,
+  SubagentChildItem,
+  SubagentChildren,
+  SubagentChildText,
+  SubagentChildThinking,
+  SubagentInnerEvent,
+  ThinkingItem,
+  TimelineItem,
+  ToolItem,
+  ToolStatus,
+  Usage,
+  UserItem,
+} from "./types";
+import { isRecord, mergeText, nextId } from "./utils";
+
+/** "thinking" = waiting for the first token (or after a tool result); "streaming" = text deltas arriving. */
+export type Phase = "idle" | "thinking" | "streaming";
+
+/** Page-level non-blocking LLM retry banner derived from a session `llm_retry` event. */
+export interface RetryNotice {
+  attempt: number;
+  maxAttempts: number;
+  reason: string;
+  model?: string;
+  delayMs?: number;
+  phase: string;
+  fallback: boolean;
+}
+
+/** Build the banner model from an `llm_retry` event (`phase: "retry"` vs `"fallback"` or other non-retry phases). */
+export function retryNoticeFromEvent(event: LlmRetryEvent): RetryNotice {
+  const phase = typeof event.phase === "string" && event.phase.trim() ? event.phase.trim() : "retry";
+  const maxAttempts =
+    typeof event.max_attempts === "number" && Number.isFinite(event.max_attempts) ? event.max_attempts : 0;
+  const attempt = typeof event.attempt === "number" && Number.isFinite(event.attempt) ? event.attempt : 1;
+  return {
+    attempt,
+    maxAttempts,
+    reason: typeof event.reason === "string" ? event.reason : "",
+    model: typeof event.model === "string" && event.model.trim() ? event.model.trim() : undefined,
+    delayMs: typeof event.delay_ms === "number" && Number.isFinite(event.delay_ms) ? event.delay_ms : undefined,
+    phase,
+    fallback: phase.toLowerCase() !== "retry",
+  };
+}
+
+export interface RunState {
+  items: TimelineItem[];
+  phase: Phase;
+  /** Token usage of the most recent model call (input/output shown under the composer). */
+  usage: Usage | null;
+  /** Turn numbers for which at least one text_delta was received (avoids duplicating full text). */
+  deltaTurns: number[];
+  /** Turn numbers for which at least one thinking_delta was received (avoids duplicating full thinking). */
+  thinkingTurns: number[];
+  /** Whether the "已停止生成" notice was already appended for the current run. */
+  cancelledNoted: boolean;
+  /** Generation counter incremented on every `run_start`; scopes live items to this run. */
+  runId: number;
+}
+
+export const initialRunState: RunState = {
+  items: [],
+  phase: "idle",
+  usage: null,
+  deltaTurns: [],
+  thinkingTurns: [],
+  cancelledNoted: false,
+  runId: 0,
+};
+
+/** How a locally sent message should be presented while awaiting server confirmation. */
+export type SendIntent = "send" | "queue" | "interrupt";
+
+export type RunAction =
+  | { type: "reset"; items: TimelineItem[] }
+  | { type: "send"; text: string; clientId?: string; intent?: SendIntent; images?: string[] }
+  | { type: "accepted"; clientId: string; accepted: "started" | "queued" }
+  | { type: "event"; event: SseEvent }
+  | { type: "fail"; message: string; clientId?: string }
+  | { type: "idle" };
+
+const CANCEL_RE = /cancel/i;
+
+function turnKey(turn: unknown): number {
+  return typeof turn === "number" && Number.isFinite(turn) ? turn : 0;
+}
+
+function normalizeUsage(raw: unknown): Usage | null {
+  if (!isRecord(raw)) return null;
+  const num = (key: string): number | undefined => {
+    const value = raw[key];
+    return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+  };
+  const usage: Usage = {
+    input_tokens: num("input_tokens"),
+    output_tokens: num("output_tokens"),
+    cache_read_input_tokens: num("cache_read_input_tokens"),
+    cache_creation_input_tokens: num("cache_creation_input_tokens"),
+  };
+  return Object.values(usage).some((v) => typeof v === "number") ? usage : null;
+}
+
+function appendAssistantText(
+  items: TimelineItem[],
+  text: string,
+  merge: boolean,
+  turn = 0,
+  runId?: number,
+): TimelineItem[] {
+  const last = items[items.length - 1];
+  // Never merge across run generations: an auto-continue run has no user bubble separating it.
+  if (last && last.kind === "assistant_text" && last.runId === runId) {
+    const updated: AssistantTextItem = {
+      ...last,
+      text: merge ? mergeText(last.text, text) : last.text + text,
+      turn: last.turn ?? turn,
+    };
+    return [...items.slice(0, -1), updated];
+  }
+  return [
+    ...items,
+    { kind: "assistant_text", id: nextId("text"), text, turn, ...(runId !== undefined ? { runId } : {}) },
+  ];
+}
+
+function findToolIndex(items: TimelineItem[], id: string): number {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (item.kind === "tool" && item.id === id) return i;
+  }
+  return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Settling / finalizing
+// ---------------------------------------------------------------------------
+
+function settleChildItems(items: SubagentChildItem[]): SubagentChildItem[] {
+  let changed = false;
+  const next = items.map((item) => {
+    if (item.kind === "thinking") {
+      if (!item.streaming) return item;
+      changed = true;
+      return { ...item, streaming: false };
+    }
+    if (item.kind === "tool") {
+      if (!item.live) return item;
+      changed = true;
+      return { ...item, live: false };
+    }
+    return item;
+  });
+  return changed ? next : items;
+}
+
+function settleChildren(children: SubagentChildren): SubagentChildren {
+  const items = settleChildItems(children.items);
+  return items === children.items ? children : { ...children, items };
+}
+
+/**
+ * Demote everything from previous runs to non-live / non-streaming. Called on `run_start` so new-run
+ * thinking_delta / tool events can never merge into an older run's items (each run restarts the
+ * agent loop's turn counter at 1).
+ */
+function settleItems(items: TimelineItem[]): TimelineItem[] {
+  let changed = false;
+  const next = items.map((item) => {
+    if (item.kind === "thinking") {
+      if (!item.live && !item.streaming) return item;
+      changed = true;
+      return { ...item, live: false, streaming: false };
+    }
+    if (item.kind === "tool") {
+      const children = item.children ? settleChildren(item.children) : undefined;
+      if (!item.live && children === item.children) return item;
+      changed = true;
+      return { ...item, live: false, children: children ?? item.children };
+    }
+    return item;
+  });
+  return changed ? next : items;
+}
+
+function finalizeChildItems(items: SubagentChildItem[], parentStatus?: ToolStatus): SubagentChildItem[] {
+  let changed = false;
+  const next = items.map((item) => {
+    if (item.kind === "thinking") {
+      if (!item.streaming) return item;
+      changed = true;
+      return { ...item, streaming: false };
+    }
+    if (item.kind === "tool" && item.status === "running" && parentStatus !== undefined) {
+      changed = true;
+      const status: ToolStatus = parentStatus === "error" ? "error" : "done";
+      return { ...item, status };
+    }
+    return item;
+  });
+  return changed ? next : items;
+}
+
+function finalizeChildren(children: SubagentChildren, parentStatus?: ToolStatus): SubagentChildren {
+  const items = finalizeChildItems(children.items, parentStatus);
+  return items === children.items ? children : { ...children, items };
+}
+
+/** End all in-flight streaming markers (thinking panels, nested child thinking) when a run settles. */
+function finalizeStreaming(items: TimelineItem[]): TimelineItem[] {
+  let changed = false;
+  const next = items.map((item) => {
+    if (item.kind === "thinking" && item.streaming) {
+      changed = true;
+      return { ...item, streaming: false };
+    }
+    if (item.kind === "tool" && item.children) {
+      const children = finalizeChildren(item.children);
+      if (children !== item.children) {
+        changed = true;
+        return { ...item, children };
+      }
+    }
+    return item;
+  });
+  return changed ? next : items;
+}
+
+// ---------------------------------------------------------------------------
+// Top-level thinking helpers (scoped to the current run generation + turn)
+// ---------------------------------------------------------------------------
+
+/** End streaming on top-level thinking items of the current run (optionally scoped to one turn). */
+function stopTurnThinking(items: TimelineItem[], turn: number, runId: number): TimelineItem[] {
+  let changed = false;
+  const next = items.map((item) => {
+    if (item.kind !== "thinking" || !item.streaming) return item;
+    if (item.runId !== runId) return item;
+    if (turn !== 0 && item.turn !== undefined && item.turn !== turn) return item;
+    changed = true;
+    return { ...item, streaming: false };
+  });
+  return changed ? next : items;
+}
+
+/** Place a new thinking item before any trailing assistant text of the same run + turn. */
+function insertThinkingAtTurnStart(
+  items: TimelineItem[],
+  item: ThinkingItem,
+  turn: number,
+  runId?: number,
+): TimelineItem[] {
+  let index = items.length;
+  while (index > 0) {
+    const prev = items[index - 1];
+    if (prev.kind === "assistant_text" && prev.turn === turn && prev.runId === runId) index -= 1;
+    else break;
+  }
+  return [...items.slice(0, index), item, ...items.slice(index)];
+}
+
+function applyThinkingDelta(items: TimelineItem[], text: string, turn: number, runId: number): TimelineItem[] {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (item.kind === "thinking" && item.live && item.runId === runId && item.turn === turn) {
+      const updated: ThinkingItem = { ...item, text: item.text + text, streaming: true };
+      return [...items.slice(0, i), updated, ...items.slice(i + 1)];
+    }
+  }
+  const item: ThinkingItem = {
+    kind: "thinking",
+    id: nextId("thinking"),
+    text,
+    streaming: true,
+    live: true,
+    turn,
+    runId,
+  };
+  return insertThinkingAtTurnStart(items, item, turn, runId);
+}
+
+function findLiveThinkingIndex(items: TimelineItem[], turn: number, runId: number): number {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (item.kind === "thinking" && item.live && item.runId === runId && item.turn === turn) return i;
+  }
+  return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Subagent child timeline helpers
+// ---------------------------------------------------------------------------
+
+function emptyChildren(agentName?: string, agentId?: string, startedAt?: number): SubagentChildren {
+  return {
+    items: [],
+    ...(agentName ? { agentName } : {}),
+    ...(agentId ? { agentId } : {}),
+    ...(startedAt !== undefined ? { startedAt } : {}),
+  };
+}
+
+const CHILD_EVENT_TYPES = new Set(["text_delta", "thinking_delta", "tool_use_start", "tool_result"]);
+
+function stopChildThinkingStreaming(items: SubagentChildItem[]): SubagentChildItem[] {
+  let changed = false;
+  const next = items.map((item) => {
+    if (item.kind !== "thinking" || !item.streaming) return item;
+    changed = true;
+    return { ...item, streaming: false };
+  });
+  return changed ? next : items;
+}
+
+function findChildToolIndex(items: SubagentChildItem[], id: string): number {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (item.kind === "tool" && item.id === id) return i;
+  }
+  return -1;
+}
+
+/** Place a new child thinking item before any trailing child text of the same turn. */
+function insertChildThinking(
+  items: SubagentChildItem[],
+  thinking: SubagentChildThinking,
+  turn: number,
+): SubagentChildItem[] {
+  let index = items.length;
+  while (index > 0) {
+    const prev = items[index - 1];
+    if (prev.kind === "text" && prev.turn === turn) index -= 1;
+    else break;
+  }
+  return [...items.slice(0, index), thinking, ...items.slice(index)];
+}
+
+function applyChildEvent(children: SubagentChildren, inner: SubagentInnerEvent): SubagentChildren {
+  switch (inner.type) {
+    case "text_delta": {
+      const text = typeof inner.text === "string" ? inner.text : "";
+      if (!text) return children;
+      const turn = turnKey(inner.turn);
+      const items = [...stopChildThinkingStreaming(children.items)];
+      const last = items[items.length - 1];
+      if (last && last.kind === "text" && last.turn === turn) {
+        const updated: SubagentChildText = { ...last, text: last.text + text };
+        items[items.length - 1] = updated;
+      } else {
+        items.push({ kind: "text", id: nextId("ctext"), text, turn });
+      }
+      return { ...children, items };
+    }
+
+    case "thinking_delta": {
+      const text = typeof inner.text === "string" ? inner.text : "";
+      if (!text) return children;
+      const turn = turnKey(inner.turn);
+      let matched = -1;
+      for (let i = children.items.length - 1; i >= 0; i -= 1) {
+        const item = children.items[i];
+        if (item.kind === "tool") break;
+        if (item.kind === "thinking" && item.turn === turn) {
+          matched = i;
+          break;
+        }
+      }
+      if (matched >= 0) {
+        const items = children.items.map((item, index) => {
+          if (index === matched && item.kind === "thinking") {
+            return { ...item, text: item.text + text, streaming: true };
+          }
+          if (item.kind === "thinking" && item.streaming) {
+            return { ...item, streaming: false };
+          }
+          return item;
+        });
+        return { ...children, items };
+      }
+      const items = stopChildThinkingStreaming(children.items);
+      const thinking: SubagentChildThinking = {
+        kind: "thinking",
+        id: nextId("cthinking"),
+        text,
+        turn,
+        streaming: true,
+      };
+      return { ...children, items: insertChildThinking(items, thinking, turn) };
+    }
+
+    case "tool_use_start": {
+      const id = typeof inner.id === "string" && inner.id ? inner.id : nextId("ctool");
+      const rawName = typeof inner.name === "string" ? inner.name : "";
+      const input = isRecord(inner.input) ? inner.input : {};
+      const derived = summarizeInput(rawName || "tool", input) || undefined;
+      const turn = turnKey(inner.turn);
+      const items = [...stopChildThinkingStreaming(children.items)];
+      const index = findChildToolIndex(items, id);
+      if (index >= 0) {
+        const prev = items[index] as ToolItem;
+        items[index] = {
+          ...prev,
+          name: rawName || prev.name,
+          input,
+          summary: derived ?? prev.summary,
+          status: "running",
+          live: true,
+          turn: prev.turn ?? turn,
+        };
+      } else {
+        items.push({
+          kind: "tool",
+          id,
+          name: rawName || "tool",
+          input,
+          summary: derived,
+          status: "running",
+          live: true,
+          turn,
+        });
+      }
+      return { ...children, items };
+    }
+
+    case "tool_result": {
+      const id = typeof inner.id === "string" ? inner.id : "";
+      const rawName = typeof inner.name === "string" ? inner.name : "";
+      const isError = Boolean(inner.is_error);
+      const status: ToolStatus = isError ? "error" : "done";
+      const summaryText = typeof inner.summary === "string" ? inner.summary.trim() : "";
+      const summary = summaryText || undefined;
+      const content = inner.content == null ? undefined : toolResultText(inner.content);
+      const durationMs =
+        typeof inner.duration_ms === "number" && Number.isFinite(inner.duration_ms) ? inner.duration_ms : undefined;
+      const turn = turnKey(inner.turn);
+      const items = [...stopChildThinkingStreaming(children.items)];
+      const index = id ? findChildToolIndex(items, id) : -1;
+      if (index >= 0) {
+        const prev = items[index] as ToolItem;
+        const keepPrevName = prev.name && prev.name !== "tool";
+        items[index] = {
+          ...prev,
+          name: keepPrevName ? prev.name : rawName || prev.name,
+          summary: summary ?? prev.summary,
+          content: content ?? prev.content,
+          isError,
+          durationMs: durationMs ?? prev.durationMs,
+          status,
+          live: true,
+        };
+      } else {
+        items.push({
+          kind: "tool",
+          id: id || nextId("ctool"),
+          name: rawName || "tool",
+          input: {},
+          summary,
+          content,
+          isError,
+          durationMs,
+          status,
+          live: true,
+          turn,
+        });
+      }
+      return { ...children, items };
+    }
+
+    default:
+      return children;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// User bubble delivery helpers (optimistic bubbles ↔ server events)
+// ---------------------------------------------------------------------------
+
+interface DeliverUserOptions {
+  clientId?: string;
+  text?: string;
+  /** True when the message was delivered through the inbox queue (badge 已送达). */
+  viaQueue: boolean;
+  /** Append a delivered bubble when no local optimistic bubble matches (user_message only). */
+  appendIfMissing: boolean;
+}
+
+function deliverUserBubble(items: TimelineItem[], opts: DeliverUserOptions): TimelineItem[] {
+  const { clientId, text, viaQueue, appendIfMissing } = opts;
+  const markDelivered = (index: number): TimelineItem[] => {
+    const current = items[index] as UserItem;
+    const queuedDelivery = viaQueue || Boolean(current.queuedDelivery);
+    if (current.status === "delivered" && Boolean(current.queuedDelivery) === queuedDelivery) return items;
+    const updated: UserItem = { ...current, status: "delivered", queuedDelivery };
+    return [...items.slice(0, index), updated, ...items.slice(index + 1)];
+  };
+
+  // 1. Exact match by client_id (pending or already delivered → idempotent).
+  if (clientId) {
+    const index = items.findIndex((item) => item.kind === "user" && item.clientId === clientId);
+    if (index >= 0) return markDelivered(index);
+  }
+  if (text !== undefined) {
+    // 2. Fallback: oldest pending optimistic bubble with the same text (FIFO).
+    const pending = items.findIndex(
+      (item) => item.kind === "user" && item.status !== undefined && item.status !== "delivered" && item.text === text,
+    );
+    if (pending >= 0) return markDelivered(pending);
+    // 3. Already-delivered optimistic bubble with the same text → duplicate event, no-op.
+    const delivered = items.findIndex(
+      (item) => item.kind === "user" && item.status === "delivered" && item.text === text,
+    );
+    if (delivered >= 0) return items;
+  }
+  if (!appendIfMissing || !text?.trim()) return items;
+  // 4. No local bubble (e.g. sent from another tab): append a delivered user bubble.
+  return [
+    ...items,
+    {
+      kind: "user",
+      id: nextId("user"),
+      text,
+      status: "delivered",
+      queuedDelivery: viaQueue,
+      ...(clientId ? { clientId } : {}),
+    },
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// Event reducer
+// ---------------------------------------------------------------------------
+
+function applyEvent(state: RunState, event: SseEvent): RunState {
+  switch (event.type) {
+    case "run_start": {
+      // A new run generation begins (user send, interrupt, queued continuation, auto-continue).
+      // Keep the existing timeline; only demote previous runs' live markers and reset per-run state.
+      const clientId = typeof event.client_id === "string" && event.client_id ? event.client_id : undefined;
+      const viaQueue = event.trigger === "continuation" || event.trigger === "auto_continue";
+      const delivered = clientId
+        ? deliverUserBubble(state.items, { clientId, viaQueue, appendIfMissing: false })
+        : state.items;
+      return {
+        ...state,
+        runId: state.runId + 1,
+        items: settleItems(delivered),
+        phase: "thinking",
+        deltaTurns: [],
+        thinkingTurns: [],
+        cancelledNoted: false,
+      };
+    }
+
+    case "user_message": {
+      const text = typeof event.text === "string" ? event.text : "";
+      const clientId = typeof event.client_id === "string" && event.client_id ? event.client_id : undefined;
+      const items = deliverUserBubble(state.items, { clientId, text, viaQueue: true, appendIfMissing: true });
+      return items === state.items ? state : { ...state, items };
+    }
+
+    case "tasks":
+      // Task snapshots are handled by the chat page (subagent entries map), not the timeline reducer.
+      return state;
+
+    case "session_meta":
+      // Session title metadata is handled by ChatPage / AppStore, not the timeline reducer.
+      return state;
+
+    case "thinking_delta": {
+      const text = typeof event.text === "string" ? event.text : "";
+      if (!text) return state;
+      const turn = turnKey(event.turn);
+      const thinkingTurns = state.thinkingTurns.includes(turn) ? state.thinkingTurns : [...state.thinkingTurns, turn];
+      const items = applyThinkingDelta(state.items, text, turn, state.runId);
+      return { ...state, items, thinkingTurns, phase: "thinking" };
+    }
+
+    case "text_delta": {
+      const text = typeof event.text === "string" ? event.text : "";
+      if (!text) return state;
+      const turn = turnKey(event.turn);
+      const deltaTurns = state.deltaTurns.includes(turn) ? state.deltaTurns : [...state.deltaTurns, turn];
+      const items = appendAssistantText(
+        stopTurnThinking(state.items, turn, state.runId),
+        text,
+        false,
+        turn,
+        state.runId,
+      );
+      return { ...state, items, phase: "streaming", deltaTurns };
+    }
+
+    case "assistant_message": {
+      const turn = turnKey(event.turn);
+      const hadDelta = state.deltaTurns.includes(turn);
+      const text = typeof event.text === "string" ? event.text : "";
+      const thinking = typeof event.thinking === "string" ? event.thinking : "";
+      const hasTools = Array.isArray(event.tool_uses) && event.tool_uses.length > 0;
+      let items = state.items;
+      let thinkingTurns = state.thinkingTurns;
+      if (thinking.trim() && !thinkingTurns.includes(turn) && findLiveThinkingIndex(items, turn, state.runId) < 0) {
+        // Non-streaming gateway: full thinking arrives only on assistant_message — add it once.
+        const item: ThinkingItem = {
+          kind: "thinking",
+          id: nextId("thinking"),
+          text: thinking,
+          streaming: false,
+          live: true,
+          turn,
+          runId: state.runId,
+        };
+        items = insertThinkingAtTurnStart(items, item, turn, state.runId);
+        thinkingTurns = thinkingTurns.includes(turn) ? thinkingTurns : [...thinkingTurns, turn];
+      }
+      items = stopTurnThinking(items, turn, state.runId);
+      if (!hadDelta && text) items = appendAssistantText(items, text, true, turn, state.runId);
+      const usage = normalizeUsage(event.usage) ?? state.usage;
+      let phase: Phase = state.phase;
+      if (hasTools) phase = "thinking";
+      else if (!hadDelta && text) phase = "streaming";
+      return { ...state, items, thinkingTurns, usage, phase };
+    }
+
+    case "tool_use_start": {
+      const id = typeof event.id === "string" && event.id ? event.id : nextId("tool");
+      const rawName = typeof event.name === "string" ? event.name : "";
+      const input = isRecord(event.input) ? event.input : {};
+      const derived = summarizeInput(rawName || "tool", input);
+      const turn = turnKey(event.turn);
+      const items = [...stopTurnThinking(state.items, turn, state.runId)];
+      const index = findToolIndex(items, id);
+      if (index >= 0) {
+        const prev = items[index] as ToolItem;
+        const name = rawName || prev.name;
+        const isAgent = name.toLowerCase() === "agent";
+        const children = isAgent && !prev.children ? emptyChildren(undefined, undefined, Date.now()) : prev.children;
+        items[index] = {
+          ...prev,
+          name,
+          input,
+          summary: derived || prev.summary,
+          status: "running",
+          live: true,
+          turn: prev.turn ?? turn,
+          children,
+        };
+      } else {
+        const isAgent = rawName.toLowerCase() === "agent";
+        items.push({
+          kind: "tool",
+          id,
+          name: rawName || "tool",
+          input,
+          summary: derived || undefined,
+          status: "running",
+          live: true,
+          turn,
+          ...(isAgent ? { children: emptyChildren(undefined, undefined, Date.now()) } : {}),
+        });
+      }
+      return { ...state, items, phase: "thinking" };
+    }
+
+    case "tool_result": {
+      const now = Date.now();
+      const id = typeof event.id === "string" ? event.id : "";
+      const rawName = typeof event.name === "string" ? event.name : "";
+      const isError = Boolean(event.is_error);
+      const status: ToolStatus = isError ? "error" : "done";
+      const summaryText = typeof event.summary === "string" ? event.summary.trim() : "";
+      const summary = summaryText || undefined;
+      const content = event.content == null ? undefined : toolResultText(event.content);
+      const durationMs =
+        typeof event.duration_ms === "number" && Number.isFinite(event.duration_ms) ? event.duration_ms : undefined;
+      const items = [...(state.items as TimelineItem[])];
+      const index = id ? findToolIndex(items, id) : -1;
+      if (index >= 0) {
+        const prev = items[index] as ToolItem;
+        const keepPrevName = prev.name && prev.name !== "tool";
+        const name = keepPrevName ? prev.name : rawName || prev.name;
+        const isAgent = name.toLowerCase() === "agent" || Boolean(prev.children);
+        const parsed = isAgent ? parseAgentResult(content ?? prev.content) : null;
+        let children = prev.children;
+        if (children) {
+          const finalized = finalizeChildren(children, status);
+          children = {
+            ...finalized,
+            agentId: finalized.agentId ?? parsed?.agentId,
+            finishedAt: finalized.finishedAt ?? now,
+          };
+        } else if (isAgent) {
+          children = emptyChildren(undefined, parsed?.agentId, undefined);
+          children.finishedAt = now;
+        }
+        items[index] = {
+          ...prev,
+          name,
+          summary: summary ?? prev.summary,
+          content: content ?? prev.content,
+          isError,
+          durationMs: durationMs ?? parsed?.durationMs ?? prev.durationMs,
+          status,
+          live: true,
+          children,
+        };
+      } else {
+        const isAgent = rawName.toLowerCase() === "agent";
+        const parsed = isAgent ? parseAgentResult(content) : null;
+        items.push({
+          kind: "tool",
+          id: id || nextId("tool"),
+          name: rawName || "tool",
+          input: {},
+          summary,
+          content,
+          isError,
+          durationMs: durationMs ?? parsed?.durationMs,
+          status,
+          live: true,
+          turn: turnKey(event.turn),
+          ...(isAgent
+            ? {
+                children: {
+                  ...emptyChildren(undefined, parsed?.agentId, undefined),
+                  finishedAt: now,
+                },
+              }
+            : {}),
+        });
+      }
+      return { ...state, items, phase: "thinking" };
+    }
+
+    case "subagent_event": {
+      const parentId =
+        typeof event.parent_tool_use_id === "string" && event.parent_tool_use_id ? event.parent_tool_use_id : "";
+      const inner = isRecord(event.event) ? (event.event as unknown as SubagentInnerEvent) : null;
+      if (!parentId || !inner || typeof inner.type !== "string" || !CHILD_EVENT_TYPES.has(inner.type)) {
+        return state;
+      }
+      const now = Date.now();
+      const agentName = typeof event.agent_name === "string" && event.agent_name ? event.agent_name : undefined;
+      const agentId = typeof event.agent_id === "string" && event.agent_id ? event.agent_id : undefined;
+      const items = [...state.items];
+      const index = findToolIndex(items, parentId);
+      if (index >= 0) {
+        const prev = items[index] as ToolItem;
+        const base = prev.children ?? emptyChildren(undefined, undefined, now);
+        const withMeta: SubagentChildren = {
+          ...base,
+          agentName: agentName ?? base.agentName,
+          agentId: agentId ?? base.agentId,
+          startedAt: base.startedAt ?? now,
+        };
+        items[index] = { ...prev, children: applyChildEvent(withMeta, inner) };
+      } else {
+        // Child events can race ahead of the parent's tool_use_start — create the node by id now.
+        const base = emptyChildren(agentName, agentId, now);
+        items.push({
+          kind: "tool",
+          id: parentId,
+          name: "agent",
+          input: {},
+          status: "running",
+          live: true,
+          children: applyChildEvent(base, inner),
+        });
+      }
+      return { ...state, items };
+    }
+
+    case "turn_done": {
+      const usage = normalizeUsage(event.usage) ?? state.usage;
+      return { ...state, items: finalizeStreaming(state.items), usage, phase: "thinking" };
+    }
+
+    case "error": {
+      const raw = typeof event.message === "string" && event.message.trim() ? event.message.trim() : "发生未知错误";
+      const cancelled = Boolean(event.cancelled) || CANCEL_RE.test(raw);
+      const items = finalizeStreaming(state.items);
+      if (cancelled) {
+        if (state.cancelledNoted) return { ...state, items, phase: "idle" };
+        return {
+          ...state,
+          items: [...items, { kind: "notice", id: nextId("notice"), text: "已停止生成" }],
+          phase: "idle",
+          cancelledNoted: true,
+        };
+      }
+      return {
+        ...state,
+        items: [...items, { kind: "error", id: nextId("error"), text: raw }],
+        phase: "idle",
+      };
+    }
+
+    case "done": {
+      let items = finalizeStreaming(state.items);
+      let cancelledNoted = state.cancelledNoted;
+      if (event.cancelled && !cancelledNoted) {
+        items = [...items, { kind: "notice", id: nextId("notice"), text: "已停止生成" }];
+        cancelledNoted = true;
+      }
+      return { ...state, items, cancelledNoted, phase: "idle" };
+    }
+
+    case "llm_retry":
+      // Handled by ChatPage as a transient banner — never appended to the timeline.
+      return state;
+
+    default:
+      // Unknown / future event types are ignored for forward compatibility.
+      return state;
+  }
+}
+
+export function runReducer(state: RunState, action: RunAction): RunState {
+  switch (action.type) {
+    case "reset":
+      return { ...initialRunState, items: action.items };
+    case "send": {
+      // Optimistic bubble only: run generation / phase are driven by the server's `run_start`.
+      const intent = action.intent ?? "send";
+      const images = Array.isArray(action.images) && action.images.length > 0 ? action.images : undefined;
+      const item: UserItem = {
+        kind: "user",
+        id: nextId("user"),
+        text: action.text,
+        ...(action.clientId ? { clientId: action.clientId } : {}),
+        status: intent === "send" ? "sending" : "queued",
+        ...(intent === "interrupt" ? { queuedInterrupt: true } : {}),
+        ...(images ? { images } : {}),
+      };
+      return { ...state, items: [...state.items, item] };
+    }
+    case "accepted": {
+      if (action.accepted !== "queued") return state;
+      const index = state.items.findIndex((item) => item.kind === "user" && item.clientId === action.clientId);
+      if (index < 0) return state;
+      const current = state.items[index] as UserItem;
+      if (current.status !== "sending") return state;
+      const updated: UserItem = { ...current, status: "queued" };
+      return { ...state, items: [...state.items.slice(0, index), updated, ...state.items.slice(index + 1)] };
+    }
+    case "fail": {
+      let items = state.items;
+      if (action.clientId) {
+        const index = items.findIndex((item) => item.kind === "user" && item.clientId === action.clientId);
+        if (index >= 0) {
+          const current = items[index] as UserItem;
+          if (current.status !== undefined && current.status !== "delivered" && current.status !== "failed") {
+            items = [...items.slice(0, index), { ...current, status: "failed" }, ...items.slice(index + 1)];
+          }
+        }
+      }
+      // A failed POST (e.g. a queued message rejected) must not disturb an active run's phase.
+      return {
+        ...state,
+        items: [...items, { kind: "error", id: nextId("error"), text: action.message }],
+      };
+    }
+    case "idle": {
+      const items = finalizeStreaming(state.items);
+      return state.phase === "idle" && items === state.items ? state : { ...state, items, phase: "idle" };
+    }
+    case "event":
+      return applyEvent(state, action.event);
+    default:
+      return state;
+  }
+}

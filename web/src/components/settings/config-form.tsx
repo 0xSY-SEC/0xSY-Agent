@@ -1,0 +1,412 @@
+"use client";
+
+import { Brain, ListRestart, Loader2, RotateCcw, Save, ShieldCheck, Terminal } from "lucide-react";
+import * as React from "react";
+import { toast } from "sonner";
+import {
+  buildConfigPatch,
+  type ConfigDraft,
+  draftFromConfig,
+  isDraftDirty,
+  validateDraft,
+} from "@/components/settings/draft";
+import { NumberInputField, SwitchField } from "@/components/settings/fields";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { type AppConfig, type ConfigPatch, updateConfig } from "@/lib/config-api";
+import { REASONING_LABELS, REASONING_LEVELS } from "@/lib/models";
+import { errorMessage } from "@/lib/utils";
+
+const PERMISSION_OPTIONS = [
+  { value: "bypassPermissions", label: "bypassPermissions（默认放行）" },
+  { value: "default", label: "default（标准模式）" },
+  { value: "acceptEdits", label: "acceptEdits（自动接受编辑）" },
+  { value: "plan", label: "plan（计划模式）" },
+  { value: "dontAsk", label: "dontAsk（不询问）" },
+] as const;
+
+export interface ConfigFormProps {
+  initialConfig: AppConfig;
+  modelOptions: string[];
+  onSaved?: (config: AppConfig) => void;
+}
+
+export function ConfigForm({ initialConfig, modelOptions, onSaved }: ConfigFormProps) {
+  const [snapshot, setSnapshot] = React.useState<AppConfig>(initialConfig);
+  const [draft, setDraft] = React.useState<ConfigDraft>(() => draftFromConfig(initialConfig));
+  const [saving, setSaving] = React.useState(false);
+  const [saveError, setSaveError] = React.useState<string | null>(null);
+
+  const dirty = isDraftDirty(draft, snapshot);
+  const errors = validateDraft(draft);
+  const errorMessages = Object.values(errors);
+  const valid = errorMessages.length === 0;
+
+  const modelChoices = React.useMemo(() => {
+    const set = new Set<string>();
+    if (draft.model.trim()) set.add(draft.model.trim());
+    for (const item of modelOptions) {
+      if (item?.trim()) set.add(item.trim());
+    }
+    return Array.from(set);
+  }, [draft.model, modelOptions]);
+
+  const patchDraft = <K extends keyof ConfigDraft>(key: K, value: ConfigDraft[K]) => {
+    setDraft((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const handleDiscard = () => {
+    setDraft(draftFromConfig(snapshot));
+    setSaveError(null);
+  };
+
+  const handleSave = async () => {
+    if (!dirty || !valid || saving) return;
+    const patch: ConfigPatch = buildConfigPatch(draft, snapshot);
+    if (Object.keys(patch).length === 0) {
+      setDraft(draftFromConfig(snapshot));
+      return;
+    }
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const serverConfig = await updateConfig(patch);
+      const nextSnapshot: AppConfig = { ...snapshot, ...serverConfig };
+      setSnapshot(nextSnapshot);
+      setDraft(draftFromConfig(nextSnapshot));
+      toast.success("配置已保存", { description: "部分配置项将在新会话或下次请求时生效" });
+      onSaved?.(nextSnapshot);
+    } catch (error) {
+      const message = errorMessage(error);
+      setSaveError(message);
+      toast.error("保存配置失败", { description: message });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const permissionValues: string[] = [
+    ...PERMISSION_OPTIONS.map((option) => option.value),
+    ...(PERMISSION_OPTIONS.some((option) => option.value === draft.permission_mode) ? [] : [draft.permission_mode]),
+  ];
+
+  return (
+    <div className="space-y-5">
+      <datalist id="model-options">
+        {modelChoices.map((id) => (
+          <option key={id} value={id}>
+            {id}
+          </option>
+        ))}
+      </datalist>
+
+      {/* 1. 模型与推理 */}
+      <Card className="gap-0 py-0">
+        <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Brain className="size-4 text-muted-foreground" />
+            模型与推理
+          </CardTitle>
+          <CardDescription>默认对话模型、推理强度、轮次与输出上限</CardDescription>
+        </CardHeader>
+        <CardContent className="grid grid-cols-1 gap-x-6 gap-y-5 px-5 py-5 md:grid-cols-2">
+          <div className="space-y-2 md:col-span-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label htmlFor="cfg-model">模型</Label>
+              <span className="font-mono text-[11px] text-muted-foreground/80">model</span>
+            </div>
+            <Input
+              id="cfg-model"
+              list="model-options"
+              type="text"
+              placeholder="输入模型 ID 或从下拉建议中选择"
+              value={draft.model}
+              aria-invalid={Boolean(errors.model)}
+              autoComplete="off"
+              className="font-mono text-xs md:text-sm"
+              onChange={(event) => patchDraft("model", event.target.value)}
+            />
+            {errors.model ? (
+              <p className="text-xs text-destructive">{errors.model}</p>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                支持从 /api/meta 模型目录下拉建议中选择，也可以自由输入模型 ID。
+              </p>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label htmlFor="cfg-reasoning-effort">推理强度</Label>
+              <span className="font-mono text-[11px] text-muted-foreground/80">reasoning_effort</span>
+            </div>
+            <Select value={draft.reasoning_effort} onValueChange={(value) => patchDraft("reasoning_effort", value)}>
+              <SelectTrigger id="cfg-reasoning-effort" className="w-full">
+                <SelectValue placeholder="选择推理强度" />
+              </SelectTrigger>
+              <SelectContent>
+                {REASONING_LEVELS.map((level) => (
+                  <SelectItem key={level} value={level}>
+                    {REASONING_LABELS[level]}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <p className="text-xs text-muted-foreground">
+              可选：无 / 低 / 中 / 高 / 超高 / 最高（具体可用档位取决于模型）。
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <NumberInputField
+              id="cfg-max-turns"
+              label="最大轮数"
+              monoFieldName="max_turns"
+              min={1}
+              value={draft.max_turns}
+              error={errors.max_turns}
+              hint="单次任务允许的最大工具调用轮数。"
+              onChange={(value) => patchDraft("max_turns", value)}
+            />
+            <NumberInputField
+              id="cfg-max-tokens"
+              label="最大输出 Tokens"
+              monoFieldName="max_tokens"
+              min={1}
+              value={draft.max_tokens}
+              error={errors.max_tokens}
+              hint="单次模型回复的最大输出 token 数。"
+              onChange={(value) => patchDraft("max_tokens", value)}
+            />
+          </div>
+
+          <div className="space-y-2 md:col-span-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label htmlFor="cfg-models">备用模型链</Label>
+              <span className="font-mono text-[11px] text-muted-foreground/80">逗号分隔</span>
+            </div>
+            <Input
+              id="cfg-models"
+              type="text"
+              placeholder="model-1, model-2"
+              value={draft.llm_models_text}
+              autoComplete="off"
+              className="font-mono text-xs md:text-sm"
+              onChange={(event) => patchDraft("llm_models_text", event.target.value)}
+            />
+            <p className="text-xs text-muted-foreground">
+              主模型失败时按顺序尝试的备用模型 ID 列表；多个模型用英文逗号分隔，留空表示不使用备用模型。
+            </p>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* 2. 权限与工作目录 */}
+      <Card className="gap-0 py-0">
+        <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <ShieldCheck className="size-4 text-muted-foreground" />
+            权限与工作目录
+          </CardTitle>
+          <CardDescription>工具执行审批策略与会话工作目录</CardDescription>
+        </CardHeader>
+        <CardContent className="grid grid-cols-1 gap-x-6 gap-y-5 px-5 py-5 md:grid-cols-2">
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label htmlFor="cfg-permission-mode">权限模式</Label>
+              <span className="font-mono text-[11px] text-muted-foreground/80">permission_mode</span>
+            </div>
+            <Select value={draft.permission_mode} onValueChange={(value) => patchDraft("permission_mode", value)}>
+              <SelectTrigger id="cfg-permission-mode" className="w-full">
+                <SelectValue placeholder="选择权限模式" />
+              </SelectTrigger>
+              <SelectContent>
+                {permissionValues.map((value) => (
+                  <SelectItem key={value} value={value}>
+                    {PERMISSION_OPTIONS.find((option) => option.value === value)?.label ?? value}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              注意：在 default 模式下 Web 端没有审批弹窗，需要询问（ask）的操作会被直接拒绝。
+            </p>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label htmlFor="cfg-cwd">工作目录</Label>
+              <span className="font-mono text-[11px] text-muted-foreground/80">cwd（只读）</span>
+            </div>
+            <Input id="cfg-cwd" type="text" value={snapshot.cwd} disabled readOnly className="font-mono text-xs" />
+            <p className="text-xs text-muted-foreground">工作目录在 Agent 服务启动时指定，此处仅展示、不可修改。</p>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* 3. 上下文与压缩 */}
+      <Card className="gap-0 py-0">
+        <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
+          <CardTitle className="text-base">上下文与压缩</CardTitle>
+          <CardDescription>长对话历史自动精简与压缩阈值</CardDescription>
+        </CardHeader>
+        <CardContent className="grid grid-cols-1 gap-4 px-5 py-5 md:grid-cols-2">
+          <SwitchField
+            id="cfg-auto-compact"
+            label="自动压缩（auto_compact）"
+            description="上下文接近阈值时自动总结压缩历史消息。"
+            checked={draft.auto_compact}
+            onCheckedChange={(checked) => patchDraft("auto_compact", checked)}
+          />
+          <SwitchField
+            id="cfg-microcompact"
+            label="微压缩（microcompact）"
+            description="自动清理较早的工具输出内容以节省上下文空间。"
+            checked={draft.microcompact}
+            onCheckedChange={(checked) => patchDraft("microcompact", checked)}
+          />
+          <div className="md:col-span-2 md:max-w-sm">
+            <NumberInputField
+              id="cfg-auto-compact-threshold"
+              label="自动压缩阈值 Tokens"
+              monoFieldName="auto_compact_threshold_tokens"
+              min={1}
+              value={draft.auto_compact_threshold_tokens}
+              error={errors.auto_compact_threshold_tokens}
+              hint="上下文 token 占用达到该正整数阈值时触发自动压缩。"
+              onChange={(value) => patchDraft("auto_compact_threshold_tokens", value)}
+            />
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* 4. Shell 与浏览器 */}
+      <Card className="gap-0 py-0">
+        <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Terminal className="size-4 text-muted-foreground" />
+            Shell 与浏览器
+          </CardTitle>
+          <CardDescription>命令执行超时与内置浏览器安全策略</CardDescription>
+        </CardHeader>
+        <CardContent className="grid grid-cols-1 gap-4 px-5 py-5 md:grid-cols-2">
+          <NumberInputField
+            id="cfg-bash-timeout"
+            label="Shell 命令超时（ms）"
+            monoFieldName="bash_timeout_ms"
+            min={1}
+            value={draft.bash_timeout_ms}
+            error={errors.bash_timeout_ms}
+            hint="单次 Bash 命令允许执行的最长时间（毫秒），正整数。"
+            onChange={(value) => patchDraft("bash_timeout_ms", value)}
+          />
+          <NumberInputField
+            id="cfg-browser-idle-timeout"
+            label="浏览器空闲回收超时（ms）"
+            monoFieldName="browser_idle_timeout_ms"
+            min={0}
+            value={draft.browser_idle_timeout_ms}
+            error={errors.browser_idle_timeout_ms}
+            hint="浏览器空闲多久后自动回收关闭（毫秒），0 表示禁用空闲回收。"
+            onChange={(value) => patchDraft("browser_idle_timeout_ms", value)}
+          />
+          <SwitchField
+            id="cfg-browser-headless"
+            label="无头浏览器（browser_headless）"
+            description="以无界面模式运行浏览器；对已启动的浏览器实例，将在下次重启实例时生效。"
+            checked={draft.browser_headless}
+            onCheckedChange={(checked) => patchDraft("browser_headless", checked)}
+          />
+          <SwitchField
+            id="cfg-browser-block-private"
+            label="拦截内网地址（browser_block_private）"
+            description="拦截内网与回环段地址访问；云元数据地址始终拦截。"
+            checked={draft.browser_block_private}
+            onCheckedChange={(checked) => patchDraft("browser_block_private", checked)}
+          />
+        </CardContent>
+      </Card>
+
+      {/* 5. 模型请求重试 */}
+      <Card className="gap-0 py-0">
+        <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <ListRestart className="size-4 text-muted-foreground" />
+            模型请求重试
+          </CardTitle>
+          <CardDescription>LLM 请求失败时的自动重试次数与退避间隔</CardDescription>
+        </CardHeader>
+        <CardContent className="grid grid-cols-1 gap-4 px-5 py-5 md:grid-cols-3">
+          <NumberInputField
+            id="cfg-llm-max-retries"
+            label="最大重试次数"
+            monoFieldName="llm_max_retries"
+            min={0}
+            value={draft.llm_max_retries}
+            error={errors.llm_max_retries}
+            hint="0 表示关闭自动重试。"
+            onChange={(value) => patchDraft("llm_max_retries", value)}
+          />
+          <NumberInputField
+            id="cfg-llm-retry-base"
+            label="重试基础间隔（ms）"
+            monoFieldName="llm_retry_base_ms"
+            min={0}
+            value={draft.llm_retry_base_ms}
+            error={errors.llm_retry_base_ms}
+            hint="首次重试前的基础等待毫秒数。"
+            onChange={(value) => patchDraft("llm_retry_base_ms", value)}
+          />
+          <NumberInputField
+            id="cfg-llm-retry-max"
+            label="重试最大间隔（ms）"
+            monoFieldName="llm_retry_max_ms"
+            min={0}
+            value={draft.llm_retry_max_ms}
+            error={errors.llm_retry_max_ms}
+            hint="指数退避后的单次重试最大等待毫秒数。"
+            onChange={(value) => patchDraft("llm_retry_max_ms", value)}
+          />
+        </CardContent>
+      </Card>
+
+      {saveError ? (
+        <div
+          role="alert"
+          className="rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-3 text-xs text-destructive"
+        >
+          保存失败：{saveError}（已保留当前编辑内容，可修改后重试或放弃更改）
+        </div>
+      ) : null}
+
+      {/* Sticky action bar */}
+      <div className="sticky bottom-3 z-20 flex flex-col gap-3 rounded-xl border bg-card/95 px-4 py-3 shadow-md backdrop-blur sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+          {dirty ? (
+            <span className="inline-flex items-center gap-1.5 text-sm font-medium text-amber-600 dark:text-amber-400">
+              <span className="size-2 rounded-full bg-amber-500" />
+              有未保存更改
+            </span>
+          ) : (
+            <span className="text-xs text-muted-foreground">当前配置已同步，无未保存更改</span>
+          )}
+          {!valid && errorMessages[0] ? <span className="text-xs text-destructive">{errorMessages[0]}</span> : null}
+        </div>
+
+        <div className="flex shrink-0 items-center justify-end gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={handleDiscard} disabled={!dirty || saving}>
+            <RotateCcw />
+            放弃更改
+          </Button>
+          <Button type="button" size="sm" onClick={() => void handleSave()} disabled={!dirty || saving || !valid}>
+            {saving ? <Loader2 className="animate-spin" /> : <Save />}
+            {saving ? "保存中" : "保存更改"}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}

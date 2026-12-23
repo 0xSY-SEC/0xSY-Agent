@@ -14,6 +14,8 @@ export interface AppConfig {
   auto_compact: boolean;
   microcompact: boolean;
   auto_compact_threshold_tokens: number;
+  memory_auto_extract: boolean;
+  memory_auto_consolidate: boolean;
   bash_timeout_ms: number;
   browser_headless: boolean;
   browser_idle_timeout_ms: number;
@@ -33,6 +35,8 @@ export const CONFIG_PATCH_KEYS = [
   "auto_compact",
   "microcompact",
   "auto_compact_threshold_tokens",
+  "memory_auto_extract",
+  "memory_auto_consolidate",
   "bash_timeout_ms",
   "browser_headless",
   "browser_idle_timeout_ms",
@@ -80,6 +84,8 @@ export function normalizeAppConfig(raw: unknown): AppConfig {
     auto_compact: bool(data.auto_compact, true),
     microcompact: bool(data.microcompact, true),
     auto_compact_threshold_tokens: num(data.auto_compact_threshold_tokens, 150000),
+    memory_auto_extract: bool(data.memory_auto_extract, true),
+    memory_auto_consolidate: bool(data.memory_auto_consolidate, true),
     bash_timeout_ms: num(data.bash_timeout_ms, 120000),
     browser_headless: bool(data.browser_headless, true),
     browser_idle_timeout_ms: num(data.browser_idle_timeout_ms, 600000),

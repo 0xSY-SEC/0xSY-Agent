@@ -67,6 +67,11 @@ pub struct AgentContext {
     pub skills: Arc<SkillRegistry>,
     /// Character budget for the available-skills listing in the system prompt.
     pub skill_listing_char_budget: usize,
+    /// Schedule background project-memory extraction after successful root-agent turns.
+    pub memory_auto_extract: bool,
+    /// Schedule background project-memory consolidation when the memory grows and the
+    /// interval elapsed.
+    pub memory_auto_consolidate: bool,
     /// Nesting depth: 0 for the main agent, parent + 1 for a subagent. The `agent` tool
     /// rejects calls at depth >= 1 (no nested subagents).
     pub agent_depth: u32,
@@ -226,6 +231,8 @@ impl AgentContext {
             agents: Arc::new(AgentRegistry::new(&cfg.cwd)),
             skills,
             skill_listing_char_budget: cfg.skill_listing_char_budget,
+            memory_auto_extract: cfg.memory_auto_extract,
+            memory_auto_consolidate: cfg.memory_auto_consolidate,
             agent_depth: 0,
             tasks,
             task_id: None,

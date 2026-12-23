@@ -11,6 +11,8 @@ export interface ConfigDraft {
   auto_compact: boolean;
   microcompact: boolean;
   auto_compact_threshold_tokens: string;
+  memory_auto_extract: boolean;
+  memory_auto_consolidate: boolean;
   bash_timeout_ms: string;
   browser_headless: boolean;
   browser_idle_timeout_ms: string;
@@ -60,6 +62,8 @@ export function draftFromConfig(config: AppConfig): ConfigDraft {
     auto_compact: config.auto_compact,
     microcompact: config.microcompact,
     auto_compact_threshold_tokens: String(config.auto_compact_threshold_tokens),
+    memory_auto_extract: config.memory_auto_extract,
+    memory_auto_consolidate: config.memory_auto_consolidate,
     bash_timeout_ms: String(config.bash_timeout_ms),
     browser_headless: config.browser_headless,
     browser_idle_timeout_ms: String(config.browser_idle_timeout_ms),
@@ -107,6 +111,8 @@ export function isDraftDirty(draft: ConfigDraft, snapshot: AppConfig): boolean {
   }
   if (draft.auto_compact !== snapshot.auto_compact) return true;
   if (draft.microcompact !== snapshot.microcompact) return true;
+  if (draft.memory_auto_extract !== snapshot.memory_auto_extract) return true;
+  if (draft.memory_auto_consolidate !== snapshot.memory_auto_consolidate) return true;
   if (draft.browser_headless !== snapshot.browser_headless) return true;
   if (draft.browser_block_private !== snapshot.browser_block_private) return true;
   if (JSON.stringify(parseModelsText(draft.llm_models_text)) !== JSON.stringify(snapshot.llm_fallback_models)) {
@@ -151,6 +157,12 @@ export function buildConfigPatch(draft: ConfigDraft, snapshot: AppConfig): Confi
 
   if (draft.auto_compact !== snapshot.auto_compact) patch.auto_compact = draft.auto_compact;
   if (draft.microcompact !== snapshot.microcompact) patch.microcompact = draft.microcompact;
+  if (draft.memory_auto_extract !== snapshot.memory_auto_extract) {
+    patch.memory_auto_extract = draft.memory_auto_extract;
+  }
+  if (draft.memory_auto_consolidate !== snapshot.memory_auto_consolidate) {
+    patch.memory_auto_consolidate = draft.memory_auto_consolidate;
+  }
   if (draft.browser_headless !== snapshot.browser_headless) patch.browser_headless = draft.browser_headless;
   if (draft.browser_block_private !== snapshot.browser_block_private) {
     patch.browser_block_private = draft.browser_block_private;

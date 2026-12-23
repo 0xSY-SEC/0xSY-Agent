@@ -23,7 +23,7 @@ const EXTRA_MODELS_KEY: &str = "llm_fallback_models";
 
 /// Whitelist of settings keys accepted by `PUT /api/config` and written to `settings.json`
 /// (every key matches its `FileSettings` field name). `cwd` is read-only and intentionally absent.
-pub const WHITELIST_KEYS: [&str; 16] = [
+pub const WHITELIST_KEYS: [&str; 18] = [
     "model",
     "permission_mode",
     "reasoning_effort",
@@ -32,6 +32,8 @@ pub const WHITELIST_KEYS: [&str; 16] = [
     "auto_compact",
     "microcompact",
     "auto_compact_threshold_tokens",
+    "memory_auto_extract",
+    "memory_auto_consolidate",
     "bash_timeout_ms",
     "browser_headless",
     "browser_idle_timeout_ms",
@@ -54,6 +56,8 @@ pub struct ConfigJson {
     pub auto_compact: bool,
     pub microcompact: bool,
     pub auto_compact_threshold_tokens: usize,
+    pub memory_auto_extract: bool,
+    pub memory_auto_consolidate: bool,
     pub bash_timeout_ms: u64,
     pub browser_headless: bool,
     pub browser_idle_timeout_ms: u64,
@@ -79,6 +83,8 @@ impl ConfigJson {
             auto_compact: cfg.auto_compact,
             microcompact: cfg.microcompact,
             auto_compact_threshold_tokens: cfg.auto_compact_threshold_tokens,
+            memory_auto_extract: cfg.memory_auto_extract,
+            memory_auto_consolidate: cfg.memory_auto_consolidate,
             bash_timeout_ms: cfg.bash_timeout_ms,
             browser_headless: cfg.browser_headless,
             browser_idle_timeout_ms: cfg.browser_idle_timeout_ms,
@@ -149,7 +155,12 @@ fn validate_value(key: &str, value: &Value) -> Result<Value, String> {
             Some(v) => Ok(json!(v)),
             None => Err("max_tokens must be an integer >= 256".to_string()),
         },
-        "auto_compact" | "microcompact" | "browser_headless" | "browser_block_private" => value
+        "auto_compact"
+        | "microcompact"
+        | "memory_auto_extract"
+        | "memory_auto_consolidate"
+        | "browser_headless"
+        | "browser_block_private" => value
             .as_bool()
             .map(|b| json!(b))
             .ok_or_else(|| format!("{key} must be a boolean")),
@@ -256,6 +267,16 @@ pub fn apply_settings_map_to_config(base: &mut Config, map: &Map<String, Value>)
             "auto_compact_threshold_tokens" => {
                 if let Some(n) = value.as_u64().and_then(|n| usize::try_from(n).ok()) {
                     base.auto_compact_threshold_tokens = n;
+                }
+            }
+            "memory_auto_extract" => {
+                if let Some(b) = value.as_bool() {
+                    base.memory_auto_extract = b;
+                }
+            }
+            "memory_auto_consolidate" => {
+                if let Some(b) = value.as_bool() {
+                    base.memory_auto_consolidate = b;
                 }
             }
             "bash_timeout_ms" => {
@@ -503,6 +524,8 @@ mod tests {
             "auto_compact",
             "microcompact",
             "auto_compact_threshold_tokens",
+            "memory_auto_extract",
+            "memory_auto_consolidate",
             "bash_timeout_ms",
             "browser_headless",
             "browser_idle_timeout_ms",
@@ -546,6 +569,8 @@ mod tests {
             "auto_compact": false,
             "microcompact": true,
             "auto_compact_threshold_tokens": 100_000,
+            "memory_auto_extract": false,
+            "memory_auto_consolidate": false,
             "bash_timeout_ms": 60_000,
             "browser_headless": false,
             "browser_idle_timeout_ms": 0,
@@ -590,6 +615,8 @@ mod tests {
         assert_eq!(effective.permission_mode, PermissionMode::Plan);
         assert_eq!(effective.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(effective.max_turns, 9);
+        assert!(!effective.memory_auto_extract);
+        assert!(!effective.memory_auto_consolidate);
         assert_eq!(effective.browser_idle_timeout_ms, 0);
         assert_eq!(effective.llm_max_retries, 2);
         assert_eq!(effective.llm_fallback_models, vec!["backup-1", "backup-2"]);
@@ -620,6 +647,8 @@ mod tests {
             json!({"llm_max_retries": -1}),
             json!({"reasoning_effort": "ultra"}),
             json!({"auto_compact": "yes"}),
+            json!({"memory_auto_extract": "yes"}),
+            json!({"memory_auto_consolidate": 1}),
             json!({"model": ""}),
             json!({"llm_fallback_models": "not-a-list"}),
             json!({"llm_fallback_models": [123]}),

@@ -31,6 +31,7 @@ pub mod fetch;
 pub mod hooks;
 pub mod mcp;
 pub mod memory;
+pub mod memory_auto;
 pub mod permissions;
 pub mod prompts;
 pub mod providers;

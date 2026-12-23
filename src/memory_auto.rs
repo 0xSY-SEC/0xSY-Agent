@@ -1,0 +1,1107 @@
+//! Automated long-term memory maintenance (ZCode-inspired memory automation).
+//!
+//! After a successful root-agent turn, 0xSY-Agent schedules a *background* model call that
+//! reviews the latest turn and updates the project's memory directory
+//! (`<cwd>/.0xsy/memory/`):
+//!
+//! * **Extraction** — saves durable user preferences, feedback, project constraints and
+//!   reference pointers as small Markdown files (`memory::save_memory_with_origin`) and
+//!   updates `MEMORY.md`. Existing project memories are included in the prompt so the model
+//!   can update them in place instead of creating duplicates. Direct `memory` tool writes in
+//!   the same turn skip extraction.
+//! * **Consolidation (dream)** — once the project memory grows past
+//!   [`DEFAULT_CONSOLIDATE_MIN_FILES`] and at least
+//!   [`DEFAULT_CONSOLIDATE_INTERVAL_MS`] has elapsed since the last consolidation, a
+//!   restricted background pass merges duplicate/obsolete facts and prunes the index. The
+//!   timestamp lives in `<project memory>/.last-consolidated`.
+//!
+//! Scheduling is best-effort and never blocks or fails a user turn: one running job plus one
+//! latest-pending job per session, process-local project locks around memory mutation,
+//! bounded prompt sizes and a fixed request timeout. Headless one-shot runs (`oxsy -p`) do
+//! not schedule automation (matching ZCode's headless extraction gate).
+
+use crate::memory;
+use crate::prompts::SystemPrompt;
+use crate::providers::{LlmError, LlmProvider, LlmTurnRequest};
+use anthropic::types::messages::{
+    ContentBlockParam, MessageContentParam, MessageParam,
+};
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Default for `memory_auto_extract` in loaded settings.
+pub const DEFAULT_MEMORY_AUTO_EXTRACT: bool = true;
+/// Default for `memory_auto_consolidate` in loaded settings.
+pub const DEFAULT_MEMORY_AUTO_CONSOLIDATE: bool = true;
+/// Minimum number of project memory files before automatic consolidation runs.
+pub const DEFAULT_CONSOLIDATE_MIN_FILES: usize = 12;
+/// Minimum interval between automatic consolidations (24 hours).
+pub const DEFAULT_CONSOLIDATE_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
+/// Hidden timestamp file written after a successful consolidation.
+pub const CONSOLIDATE_STAMP_FILE: &str = ".last-consolidated";
+
+const MAX_SAVES_EXTRACT: usize = 8;
+const MAX_DELETES_EXTRACT: usize = 4;
+const MAX_SAVES_CONSOLIDATE: usize = 16;
+const MAX_DELETES_CONSOLIDATE: usize = 16;
+const MAX_MEMORY_CONTENT_CHARS: usize = 4_000;
+const MAX_MEMORY_TITLE_CHARS: usize = 120;
+const MAX_MEMORY_DESCRIPTION_CHARS: usize = 200;
+const MAX_TURN_TRANSCRIPT_CHARS: usize = 16_000;
+const MAX_EXISTING_MEMORY_CHARS: usize = 20_000;
+const MODEL_TIMEOUT: Duration = Duration::from_secs(60);
+
+const EXTRACTION_SYSTEM_PROMPT: &str = "\
+You maintain the project's long-term memory for 0xSY-Agent, a coding and security-testing agent. \
+Analyze the latest user/assistant turn and decide which durable facts are worth remembering in future sessions.
+
+Memory types:
+- user: stable user role, expertise, goals, or preferences.
+- feedback: user corrections or confirmed collaboration preferences. The body must include `Why:` and `How to apply:`.
+- project: project-specific constraints, decisions, or context that cannot be derived from the code. The body must include `Why:` and `How to apply:`.
+- reference: pointers to external resources (URLs, dashboards, docs) to consult later.
+
+Rules:
+- Save only reusable, long-lived facts. Never save secrets, credentials, API keys, tokens, transient task state, one-off command output, or facts already captured by an existing memory unless you are correcting or updating it.
+- Existing project memories are listed below by slug. Reuse an existing slug to update that memory instead of creating a duplicate. Delete a slug only when the latest turn clearly makes it obsolete or wrong.
+- Keep one fact per file; titles are short, descriptions are one line for recall, bodies are concise Markdown.
+- Return STRICT JSON only, with no Markdown fences and no commentary:
+{\"memories\":[{\"name\":\"kebab-slug\",\"title\":\"short title\",\"description\":\"one-line recall description\",\"type\":\"user|feedback|project|reference\",\"content\":\"markdown body\"}],\"delete\":[\"existing-slug\"]}
+- Use empty arrays when nothing should change. Save at most 8 memories and delete at most 4. Slugs must match [a-z0-9][a-z0-9-]{0,63}.";
+
+const CONSOLIDATION_SYSTEM_PROMPT: &str = "\
+You consolidate the project's long-term memory for 0xSY-Agent, a coding and security-testing agent. \
+Review the existing project memories and produce a cleaner, smaller, non-redundant set.
+
+Rules:
+- Merge duplicate or overlapping facts into the clearest existing slug (or a concise new slug).
+- Tighten titles, one-line descriptions and bodies; convert relative dates to absolute dates when known.
+- Resolve contradictions using the latest facts, preserving `Why:` and `How to apply:` for feedback/project memories.
+- Delete only clearly obsolete, contradicted, or duplicate entries. Never invent facts that are not present.
+- Never store secrets, credentials, tokens, or transient task logs.
+- Return STRICT JSON only, with no Markdown fences and no commentary:
+{\"memories\":[{\"name\":\"kebab-slug\",\"title\":\"short title\",\"description\":\"one-line recall description\",\"type\":\"user|feedback|project|reference\",\"content\":\"markdown body\"}],\"delete\":[\"old-slug\"]}
+- Include only files that should be written or updated, plus old slugs that should be removed. Use empty arrays when nothing needs changing. Save at most 16 memories and delete at most 16.";
+
+/// One validated memory save operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedMemory {
+    pub slug: String,
+    pub title: String,
+    pub description: String,
+    pub memory_type: String,
+    pub content: String,
+}
+
+/// Validated operations produced by a memory model call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemoryPlan {
+    pub saves: Vec<PlannedMemory>,
+    pub deletes: Vec<String>,
+}
+
+/// Result of applying one plan to the project memory directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApplySummary {
+    pub saved: usize,
+    pub deleted: usize,
+    pub skipped: usize,
+}
+
+#[derive(Debug, Clone)]
+struct TurnContext {
+    transcript: String,
+    signature: u64,
+    direct_write: bool,
+}
+
+struct ExtractionJob {
+    session_id: String,
+    cwd: PathBuf,
+    llm: Arc<dyn LlmProvider>,
+    transcript: String,
+    extract: bool,
+    consolidate: bool,
+}
+
+#[derive(Default)]
+struct SessionQueue {
+    running: bool,
+    pending: Option<ExtractionJob>,
+    last_signature: Option<u64>,
+}
+
+static SESSION_QUEUES: OnceLock<Mutex<HashMap<String, SessionQueue>>> = OnceLock::new();
+static PROJECT_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn session_queues() -> &'static Mutex<HashMap<String, SessionQueue>> {
+    SESSION_QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn project_lock(dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = PROJECT_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        map.entry(dir.to_path_buf())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+fn take_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+fn truncate_middle(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let head_budget = max_chars / 4;
+    let tail_budget = max_chars.saturating_sub(head_budget + 80);
+    let head: String = text.chars().take(head_budget).collect();
+    let tail: String = text
+        .chars()
+        .skip(total.saturating_sub(tail_budget))
+        .collect();
+    format!("{head}\n... [middle omitted to fit memory context] ...\n{tail}")
+}
+
+fn plain_user_text(message: &MessageParam) -> Option<String> {
+    if message.kind() != "user" {
+        return None;
+    }
+    let content = message.content()?;
+    let text = match &*content {
+        MessageContentParam::Text(text) => text.clone(),
+        MessageContentParam::Blocks(blocks) => {
+            let mut parts = Vec::new();
+            for block in blocks {
+                if let ContentBlockParam::Text(text) = block {
+                    if !text.text.trim().is_empty() {
+                        parts.push(text.text.as_str());
+                    }
+                }
+            }
+            if parts.is_empty() {
+                return None;
+            }
+            parts.join("\n")
+        }
+        _ => return None,
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("<task-notification>")
+        || trimmed.starts_with("<subagent-message>")
+        || trimmed == crate::session_meta::CONTINUE_PROMPT
+    {
+        return None;
+    }
+    Some(text)
+}
+
+fn is_substantive_prompt(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.chars().count() < 4 {
+        return false;
+    }
+    let words = trimmed.split_whitespace().count();
+    let cjk = trimmed
+        .chars()
+        .filter(|ch| ('\u{4e00}'..='\u{9fff}').contains(ch))
+        .count();
+    words >= 3 || cjk >= 4
+}
+
+fn has_direct_memory_write(messages: &[MessageParam]) -> bool {
+    for message in messages {
+        if message.kind() != "assistant" {
+            continue;
+        }
+        let Some(content) = message.content() else { continue };
+        let MessageContentParam::Blocks(blocks) = &*content else {
+            continue;
+        };
+        for block in blocks {
+            let ContentBlockParam::ToolUse(tool_use) = block else {
+                continue;
+            };
+            if tool_use.name != crate::tools::memory::MEMORY_TOOL_NAME {
+                continue;
+            }
+            let action = tool_use
+                .input
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(action.as_str(), "write" | "delete") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn assistant_text(message: &MessageParam) -> String {
+    let Some(content) = message.content() else {
+        return String::new();
+    };
+    match &*content {
+        MessageContentParam::Text(text) => text.clone(),
+        MessageContentParam::Blocks(blocks) => blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlockParam::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Inspect `messages[from_index..]` and return the latest real user turn, if any. Synthetic
+/// notifications, tool results, `Continue` prompts and trivial inputs are ignored.
+fn analyze_turn(messages: &[MessageParam], from_index: usize) -> Option<TurnContext> {
+    let start = from_index.min(messages.len());
+    let slice = &messages[start..];
+    let (relative_user, user_text) = slice
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, message)| {
+            let text = plain_user_text(message)?;
+            is_substantive_prompt(&text).then_some((index, text))
+        })?;
+    let turn = &slice[relative_user..];
+    let direct_write = has_direct_memory_write(turn);
+    let raw = crate::context::compact::render_transcript(turn);
+    let transcript = truncate_middle(&raw, MAX_TURN_TRANSCRIPT_CHARS);
+    let final_text = turn
+        .iter()
+        .rev()
+        .find(|message| message.kind() == "assistant")
+        .map(assistant_text)
+        .unwrap_or_default();
+    let mut hasher = DefaultHasher::new();
+    user_text.hash(&mut hasher);
+    final_text.hash(&mut hasher);
+    Some(TurnContext {
+        transcript,
+        signature: hasher.finish(),
+        direct_write,
+    })
+}
+
+fn format_project_memories(dir: &Path) -> String {
+    let entries = memory::list_project_memories(dir);
+    if entries.is_empty() {
+        return "(none yet)".to_string();
+    }
+    let mut out = String::new();
+    let mut remaining = MAX_EXISTING_MEMORY_CHARS;
+    let total = entries.len();
+    for entry in entries {
+        let slug = entry
+            .filename
+            .strip_suffix(".md")
+            .unwrap_or(&entry.filename)
+            .to_string();
+        let body = if entry.body.trim().is_empty() {
+            "(empty)"
+        } else {
+            entry.body.trim()
+        };
+        let piece = format!(
+            "### {slug}\n- title: {}\n- description: {}\n- type: {}\n\n{}\n\n",
+            entry.title.trim(),
+            entry.description.trim(),
+            entry.memory_type.trim(),
+            body
+        );
+        if piece.chars().count() > remaining {
+            if remaining > 80 {
+                out.push_str(&take_chars(&piece, remaining.saturating_sub(1)));
+                out.push_str("…\n");
+            }
+            out.push_str("(more memories omitted for brevity)\n");
+            break;
+        }
+        remaining -= piece.chars().count();
+        out.push_str(&piece);
+    }
+    if out.is_empty() && total > 0 {
+        "(memory snapshot could not fit)".to_string()
+    } else {
+        out
+    }
+}
+
+fn slugify_title(title: &str) -> Option<String> {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in title.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            slug.push(ch);
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 64 {
+            break;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    memory::validate_slug(&slug).ok().map(|()| slug)
+}
+
+fn normalize_memory_type(raw: Option<&str>) -> String {
+    match raw.map(|value| value.trim().to_ascii_lowercase()) {
+        Some(value) if memory::MEMORY_TYPES.contains(&value.as_str()) => value,
+        _ => memory::DEFAULT_MEMORY_TYPE.to_string(),
+    }
+}
+
+/// Parse strict JSON from a memory model reply. Tolerates Markdown fences / surrounding
+/// prose by extracting the outermost `{...}` object; returns `None` for malformed output.
+pub fn parse_memory_plan(raw: &str, max_saves: usize, max_deletes: usize) -> Option<MemoryPlan> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("Nothing to save.")
+        || trimmed.eq_ignore_ascii_case("Nothing to save")
+    {
+        return Some(MemoryPlan::default());
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end < start {
+        return None;
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(&trimmed[start..=end]).ok()?;
+    let mut plan = MemoryPlan::default();
+    let mut seen_saves: HashMap<String, usize> = HashMap::new();
+
+    if let Some(items) = value.get("memories").and_then(serde_json::Value::as_array) {
+        for item in items {
+            if plan.saves.len() >= max_saves {
+                break;
+            }
+            let Some(object) = item.as_object() else {
+                continue;
+            };
+            let Some(content) = object
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            let content = take_chars(content, MAX_MEMORY_CONTENT_CHARS);
+            let title = object
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let raw_name = object
+                .get("name")
+                .or_else(|| object.get("slug"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let slug = if raw_name.is_empty() {
+                let Some(slug) = slugify_title(title) else {
+                    continue;
+                };
+                slug
+            } else {
+                match memory::normalize_slug(raw_name) {
+                    Ok(slug) => slug,
+                    Err(_) => {
+                        let Some(slug) = slugify_title(title).or_else(|| slugify_title(raw_name))
+                        else {
+                            continue;
+                        };
+                        slug
+                    }
+                }
+            };
+            let description = object
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .map(|value| take_chars(value, MAX_MEMORY_DESCRIPTION_CHARS))
+                .unwrap_or_default();
+            let title = take_chars(title, MAX_MEMORY_TITLE_CHARS);
+            let memory_type = normalize_memory_type(
+                object.get("type").and_then(serde_json::Value::as_str),
+            );
+            let planned = PlannedMemory {
+                slug: slug.clone(),
+                title,
+                description,
+                memory_type,
+                content,
+            };
+            if let Some(index) = seen_saves.get(&slug) {
+                plan.saves[*index] = planned;
+            } else {
+                seen_saves.insert(slug, plan.saves.len());
+                plan.saves.push(planned);
+            }
+        }
+    }
+
+    if let Some(items) = value
+        .get("delete")
+        .or_else(|| value.get("deletes"))
+        .and_then(serde_json::Value::as_array)
+    {
+        let mut seen_deletes = HashSet::new();
+        for item in items {
+            if plan.deletes.len() >= max_deletes {
+                break;
+            }
+            let Some(raw) = item.as_str() else { continue };
+            let Ok(slug) = memory::normalize_slug(raw) else {
+                continue;
+            };
+            if seen_deletes.insert(slug.clone()) {
+                plan.deletes.push(slug);
+            }
+        }
+    }
+    Some(plan)
+}
+
+fn existing_project_map(dir: &Path) -> HashMap<String, memory::MemoryEntry> {
+    memory::list_project_memories(dir)
+        .into_iter()
+        .map(|entry| {
+            let slug = entry
+                .filename
+                .strip_suffix(".md")
+                .unwrap_or(&entry.filename)
+                .to_string();
+            (slug, entry)
+        })
+        .collect()
+}
+
+/// Apply a validated plan to `<project memory>/`. Existing values are compared before saving
+/// so repeated extraction does not rewrite unchanged files.
+fn apply_plan(dir: &Path, plan: &MemoryPlan, origin_session_id: &str) -> ApplySummary {
+    let existing = existing_project_map(dir);
+    let mut summary = ApplySummary::default();
+    let mut saved_slugs = HashSet::new();
+    for save in &plan.saves {
+        if let Some(current) = existing.get(&save.slug) {
+            let same = current.body.trim() == save.content.trim()
+                && current.description.trim() == save.description.trim()
+                && current.memory_type.trim().eq_ignore_ascii_case(&save.memory_type)
+                && (save.title.trim().is_empty()
+                    || current.title.trim() == save.title.trim());
+            if same {
+                summary.skipped += 1;
+                saved_slugs.insert(save.slug.clone());
+                continue;
+            }
+        }
+        match memory::save_memory_with_origin(
+            dir,
+            &save.slug,
+            &save.title,
+            &save.description,
+            &save.memory_type,
+            &save.content,
+            Some(origin_session_id),
+        ) {
+            Ok(_) => {
+                summary.saved += 1;
+                saved_slugs.insert(save.slug.clone());
+            }
+            Err(err) => {
+                summary.skipped += 1;
+                tracing::debug!(slug = %save.slug, %err, "memory automation could not save memory");
+            }
+        }
+    }
+    for slug in &plan.deletes {
+        if saved_slugs.contains(slug) || !existing.contains_key(slug) {
+            summary.skipped += 1;
+            continue;
+        }
+        match memory::delete_memory(dir, slug) {
+            Ok(true) => summary.deleted += 1,
+            Ok(false) => summary.skipped += 1,
+            Err(err) => {
+                summary.skipped += 1;
+                tracing::debug!(%slug, %err, "memory automation could not delete memory");
+            }
+        }
+    }
+    summary
+}
+
+async fn call_memory_model(
+    llm: &Arc<dyn LlmProvider>,
+    system_text: &str,
+    prompt: String,
+) -> Result<String, String> {
+    let system = SystemPrompt::from_text(system_text.to_string());
+    let messages = vec![MessageParam::user(prompt)];
+    let mut collected = String::new();
+    let call = async {
+        let mut on_text = |delta: &str| {
+            collected.push_str(delta);
+        };
+        let mut on_thinking = |_delta: &str| {};
+        llm.stream_turn(
+            LlmTurnRequest {
+                system: &system,
+                messages: &messages,
+                tools: Vec::new(),
+                reasoning_effort: Some("none"),
+                on_retry: None,
+            },
+            &mut on_text,
+            &mut on_thinking,
+        )
+        .await
+    };
+    let response: Result<Result<crate::providers::LlmTurnResponse, LlmError>, _> =
+        tokio::time::timeout(MODEL_TIMEOUT, call).await;
+    match response {
+        Ok(Ok(response)) => {
+            if collected.trim().is_empty() {
+                Ok(response.message.text())
+            } else {
+                Ok(collected)
+            }
+        }
+        Ok(Err(err)) => Err(err.message),
+        Err(_) => Err("memory automation model request timed out".to_string()),
+    }
+}
+
+fn extraction_user_prompt(existing: &str, transcript: &str) -> String {
+    format!(
+        "## Existing project memories\n{existing}\n\n## Latest conversation turn\n{transcript}"
+    )
+}
+
+fn consolidation_user_prompt(existing: &str, transcript: Option<&str>) -> String {
+    let mut prompt = format!("## Existing project memories\n{existing}\n");
+    if let Some(transcript) = transcript.filter(|text| !text.trim().is_empty()) {
+        prompt.push_str("\n## Recent turn context (for resolving contradictions)\n");
+        prompt.push_str(transcript);
+    }
+    prompt
+}
+
+async fn extract_locked(
+    llm: &Arc<dyn LlmProvider>,
+    cwd: &Path,
+    session_id: &str,
+    transcript: &str,
+) -> Result<ApplySummary, String> {
+    let dir = memory::project_memory_dir(cwd);
+    let existing = format_project_memories(&dir);
+    let prompt = extraction_user_prompt(&existing, transcript);
+    let raw = call_memory_model(llm, EXTRACTION_SYSTEM_PROMPT, prompt).await?;
+    let plan = parse_memory_plan(&raw, MAX_SAVES_EXTRACT, MAX_DELETES_EXTRACT)
+        .ok_or_else(|| "memory extraction returned invalid JSON".to_string())?;
+    Ok(apply_plan(&dir, &plan, session_id))
+}
+
+fn consolidation_stamp_path(dir: &Path) -> PathBuf {
+    dir.join(CONSOLIDATE_STAMP_FILE)
+}
+
+fn last_consolidated_ms(dir: &Path) -> u64 {
+    std::fs::read_to_string(consolidation_stamp_path(dir))
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Whether automatic consolidation should run now (enough memories and the interval elapsed).
+pub fn consolidation_due(cwd: &Path) -> bool {
+    let dir = memory::project_memory_dir(cwd);
+    if memory::project_memory_count(&dir) < DEFAULT_CONSOLIDATE_MIN_FILES {
+        return false;
+    }
+    now_ms().saturating_sub(last_consolidated_ms(&dir)) >= DEFAULT_CONSOLIDATE_INTERVAL_MS
+}
+
+async fn consolidate_locked(
+    llm: &Arc<dyn LlmProvider>,
+    cwd: &Path,
+    session_id: &str,
+    transcript: Option<&str>,
+) -> Result<ApplySummary, String> {
+    let dir = memory::project_memory_dir(cwd);
+    let existing_count = memory::project_memory_count(&dir);
+    if existing_count == 0 {
+        return Ok(ApplySummary::default());
+    }
+    let existing = format_project_memories(&dir);
+    let prompt = consolidation_user_prompt(&existing, transcript);
+    let raw = call_memory_model(llm, CONSOLIDATION_SYSTEM_PROMPT, prompt).await?;
+    let plan = parse_memory_plan(&raw, MAX_SAVES_CONSOLIDATE, MAX_DELETES_CONSOLIDATE)
+        .ok_or_else(|| "memory consolidation returned invalid JSON".to_string())?;
+    // Safety: never let a malformed/over-eager consolidation wipe every existing memory.
+    if plan.saves.is_empty() && !plan.deletes.is_empty() && plan.deletes.len() >= existing_count {
+        return Err(
+            "memory consolidation attempted to delete every memory without saving a replacement; skipped"
+                .to_string(),
+        );
+    }
+    let summary = apply_plan(&dir, &plan, session_id);
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| format!("cannot create memory dir: {err}"))?;
+    memory::atomic_write(&consolidation_stamp_path(&dir), &format!("{}\n", now_ms()))
+        .map_err(|err| format!("cannot write consolidation stamp: {err}"))?;
+    Ok(summary)
+}
+
+async fn run_job(job: ExtractionJob) {
+    let dir = memory::project_memory_dir(&job.cwd);
+    let lock = project_lock(&dir);
+    let _guard = lock.lock().await;
+    if job.extract {
+        match extract_locked(&job.llm, &job.cwd, &job.session_id, &job.transcript).await {
+            Ok(summary) if summary.saved > 0 || summary.deleted > 0 => {
+                tracing::info!(
+                    session_id = %job.session_id,
+                    saved = summary.saved,
+                    deleted = summary.deleted,
+                    "memory auto-extraction updated project memory"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!(
+                    session_id = %job.session_id,
+                    %err,
+                    "memory auto-extraction skipped/failed"
+                );
+            }
+        }
+    }
+    if job.consolidate && consolidation_due(&job.cwd) {
+        match consolidate_locked(
+            &job.llm,
+            &job.cwd,
+            &job.session_id,
+            Some(&job.transcript),
+        )
+        .await
+        {
+            Ok(summary) if summary.saved > 0 || summary.deleted > 0 => {
+                tracing::info!(
+                    session_id = %job.session_id,
+                    saved = summary.saved,
+                    deleted = summary.deleted,
+                    "memory auto-consolidation refreshed project memory"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!(
+                    session_id = %job.session_id,
+                    %err,
+                    "memory auto-consolidation skipped/failed"
+                );
+            }
+        }
+    }
+}
+
+async fn worker_loop(session_id: String) {
+    loop {
+        let job = {
+            let mut map = session_queues()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(queue) = map.get_mut(&session_id) else {
+                return;
+            };
+            match queue.pending.take() {
+                Some(job) => {
+                    queue.running = true;
+                    job
+                }
+                None => {
+                    queue.running = false;
+                    map.remove(&session_id);
+                    return;
+                }
+            }
+        };
+        run_job(job).await;
+    }
+}
+
+fn enqueue(job: ExtractionJob) -> bool {
+    let session_id = job.session_id.clone();
+    let mut map = session_queues()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let queue = map.entry(session_id.clone()).or_default();
+    if queue.running {
+        queue.pending = Some(job);
+        return true;
+    }
+    queue.running = true;
+    queue.pending = Some(job);
+    drop(map);
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        if let Some(queue) = session_queues()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_mut(&session_id)
+        {
+            queue.running = false;
+            queue.pending = None;
+        }
+        return false;
+    };
+    handle.spawn(worker_loop(session_id));
+    true
+}
+
+/// Schedule background memory automation for a successful main-agent turn.
+///
+/// `from_index` is the first message belonging to this turn (for example the user prompt
+/// appended before the run, or the history length captured before the run). Returns `true`
+/// when a job was queued.
+pub fn schedule_from_context(
+    ctx: &crate::core::AgentContext,
+    from_index: usize,
+) -> bool {
+    if ctx.agent_depth != 0 {
+        return false;
+    }
+    let auto_extract = ctx.memory_auto_extract;
+    let auto_consolidate = ctx.memory_auto_consolidate;
+    if !auto_extract && !auto_consolidate {
+        return false;
+    }
+    let Some(turn) = analyze_turn(&ctx.messages, from_index) else {
+        return false;
+    };
+    let want_extract = auto_extract && !turn.direct_write;
+    let want_consolidate = auto_consolidate && consolidation_due(&ctx.cwd);
+    if !want_extract && !want_consolidate {
+        return false;
+    }
+    {
+        let mut map = session_queues()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let queue = map.entry(ctx.session_id.clone()).or_default();
+        if queue.last_signature == Some(turn.signature)
+            && queue.pending.is_none()
+            && !queue.running
+        {
+            return false;
+        }
+        queue.last_signature = Some(turn.signature);
+    }
+    enqueue(ExtractionJob {
+        session_id: ctx.session_id.clone(),
+        cwd: ctx.cwd.clone(),
+        llm: Arc::clone(&ctx.llm),
+        transcript: turn.transcript,
+        extract: want_extract,
+        consolidate: auto_consolidate,
+    })
+}
+
+/// Wait until no background memory automation is running or pending for `session_id` (tests
+/// and graceful shutdown helpers).
+pub async fn wait_for_session(session_id: &str) {
+    for _ in 0..400 {
+        let busy = {
+            let map = session_queues()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.get(session_id).is_some_and(|queue| queue.running || queue.pending.is_some())
+        };
+        if !busy {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::testing::{ScriptedProvider, TempDir, end_turn_reply};
+    use serde_json::json;
+
+    fn user(text: &str) -> MessageParam {
+        MessageParam::user(text.to_string())
+    }
+
+    fn assistant(text: &str) -> MessageParam {
+        MessageParam::assistant(text.to_string())
+    }
+
+    fn write_memory_via_tool(action: &str) -> MessageParam {
+        let message = json!({
+            "role": "assistant",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_mem",
+                "name": "memory",
+                "input": {"action": action, "name": "pref", "content": "x"}
+            }]
+        });
+        serde_json::from_value(message).unwrap()
+    }
+
+    #[test]
+    fn config_resolve_enables_memory_automation_by_default_and_honors_layers_and_env() {
+        use crate::config::{Config, FileSettings};
+        let env_none = |_: &str| None;
+        let cfg = Config::resolve(Path::new("/tmp/mem-cfg"), None, None, env_none).unwrap();
+        assert!(cfg.memory_auto_extract);
+        assert!(cfg.memory_auto_consolidate);
+        // Bare Config::default() keeps programmatic/test contexts quiet.
+        assert!(!Config::default().memory_auto_extract);
+
+        let file: FileSettings = serde_json::from_str(
+            r#"{"memory_auto_extract": false, "memory_auto_consolidate": false}"#,
+        )
+        .unwrap();
+        let cfg = Config::resolve(Path::new("/tmp/mem-cfg"), Some(&file), None, env_none).unwrap();
+        assert!(!cfg.memory_auto_extract);
+        assert!(!cfg.memory_auto_consolidate);
+
+        let env = |name: &str| match name {
+            "OXSY_MEMORY_AUTO_EXTRACT" => Some("1".to_string()),
+            "OXSY_MEMORY_AUTO_CONSOLIDATE" => Some("off".to_string()),
+            _ => None,
+        };
+        let cfg = Config::resolve(Path::new("/tmp/mem-cfg"), None, None, env).unwrap();
+        assert!(cfg.memory_auto_extract);
+        assert!(!cfg.memory_auto_consolidate);
+    }
+
+    #[test]
+    fn analyze_turn_requires_substantive_real_user_text_and_detects_direct_writes() {
+        let messages = vec![
+            user("short"),
+            assistant("ok"),
+            user("Please remember that I prefer concise Chinese reports."),
+            assistant("Noted."),
+        ];
+        let turn = analyze_turn(&messages, 0).unwrap();
+        assert!(turn.transcript.contains("prefer concise Chinese reports"));
+        assert!(!turn.direct_write);
+
+        // Notification-only turn (auto-continue) has no real user prose.
+        let synthetic = vec![
+            assistant("earlier"),
+            user("<task-notification>\n<task-id>a1</task-id>\n</task-notification>"),
+            assistant("background handled"),
+        ];
+        assert!(analyze_turn(&synthetic, 1).is_none());
+
+        // Trivial short prompts are skipped.
+        assert!(analyze_turn(&[user("hi"), assistant("hello")], 0).is_none());
+
+        // Direct `memory` write/delete in the turn skips extraction.
+        let direct = vec![
+            user("Please remember my preferred report format is Chinese."),
+            write_memory_via_tool("write"),
+            assistant("Saved."),
+        ];
+        assert!(analyze_turn(&direct, 0).unwrap().direct_write);
+        let direct_read = vec![
+            user("Please remember my preferred report format is Chinese."),
+            write_memory_via_tool("read"),
+            assistant("Done."),
+        ];
+        assert!(!analyze_turn(&direct_read, 0).unwrap().direct_write);
+    }
+
+    #[test]
+    fn parse_plan_handles_fences_nothing_to_save_and_invalid_entries() {
+        assert_eq!(
+            parse_memory_plan("Nothing to save.", 8, 4),
+            Some(MemoryPlan::default())
+        );
+        let raw = "```json\n{\"memories\":[{\"name\":\"Report Style\",\"title\":\"Report style\",\"description\":\"Use concise Chinese\",\"type\":\"user\",\"content\":\"Prefer concise Chinese reports.\"},{\"name\":\"bad slug!\",\"title\":\"Tabs\",\"description\":\"Use tabs\",\"type\":\"feedback\",\"content\":\"Why: user asked.\\nHow to apply: use tabs.\"},{\"name\":\"no-content\"}],\"delete\":[\"old-fact.md\", \"bad slug!\"]}\n```";
+        let plan = parse_memory_plan(raw, 8, 4).unwrap();
+        assert_eq!(plan.saves.len(), 2);
+        assert_eq!(plan.saves[0].slug, "report-style");
+        assert_eq!(plan.saves[1].slug, "tabs");
+        assert_eq!(plan.deletes, vec!["old-fact".to_string()]);
+        assert!(parse_memory_plan("not json", 8, 4).is_none());
+    }
+
+    #[test]
+    fn apply_plan_saves_updates_deletes_and_records_origin() {
+        let dir = TempDir::new("mem-auto-apply");
+        let cwd = dir.path();
+        let memory_dir = memory::project_memory_dir(cwd);
+        memory::save_memory(&memory_dir, "old-fact", "Old fact", "obsolete", "project", "Old body")
+            .unwrap();
+        memory::save_memory(&memory_dir, "report-style", "Report", "old desc", "user", "Old style")
+            .unwrap();
+        let plan = MemoryPlan {
+            saves: vec![
+                PlannedMemory {
+                    slug: "report-style".into(),
+                    title: "Report style".into(),
+                    description: "Concise Chinese reports".into(),
+                    memory_type: "user".into(),
+                    content: "Prefer concise Chinese reports.".into(),
+                },
+                PlannedMemory {
+                    slug: "new-fact".into(),
+                    title: "New fact".into(),
+                    description: "A new durable fact".into(),
+                    memory_type: "project".into(),
+                    content: "Why: test.\nHow to apply: keep it.".into(),
+                },
+            ],
+            deletes: vec!["old-fact".into()],
+        };
+        let summary = apply_plan(&memory_dir, &plan, "sess-auto-1");
+        assert_eq!(summary.saved, 2);
+        assert_eq!(summary.deleted, 1);
+        let entries = memory::list_project_memories(&memory_dir);
+        let slugs: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry.filename.as_str())
+            .collect();
+        assert_eq!(slugs, vec!["new-fact.md", "report-style.md"]);
+        let saved = std::fs::read_to_string(memory_dir.join("report-style.md")).unwrap();
+        assert!(saved.contains("content") || saved.contains("Prefer concise Chinese reports."));
+        assert!(saved.contains("originSessionId: sess-auto-1"), "{saved}");
+        assert!(memory_dir.join("report-style.md").is_file());
+        let index = std::fs::read_to_string(memory_dir.join("MEMORY.md")).unwrap();
+        assert!(index.contains("new-fact.md"));
+        assert!(!index.contains("old-fact.md"));
+        // Applying the same plan again is a no-op for unchanged contents.
+        let again = apply_plan(&memory_dir, &plan, "sess-auto-2");
+        assert_eq!(again.saved, 0);
+        assert_eq!(again.deleted, 0);
+        assert!(again.skipped >= 3);
+    }
+
+    #[tokio::test]
+    async fn extraction_model_reply_writes_project_memory_and_skips_duplicates() {
+        let dir = TempDir::new("mem-auto-llm");
+        let llm = Arc::new(ScriptedProvider::new(vec![end_turn_reply(
+            r#"{"memories":[{"name":"report-style","title":"Report style","description":"Concise Chinese reports","type":"user","content":"Prefer concise Chinese reports."}],"delete":[]}"#,
+        )]));
+        let llm_dyn: Arc<dyn LlmProvider> = llm.clone();
+        let summary = extract_locked(
+            &llm_dyn,
+            dir.path(),
+            "sess-llm",
+            "user: Please remember I prefer concise Chinese reports.\nassistant: Noted.",
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.saved, 1);
+        let memory_dir = memory::project_memory_dir(dir.path());
+        let text = std::fs::read_to_string(memory_dir.join("report-style.md")).unwrap();
+        assert!(text.contains("Prefer concise Chinese reports."));
+        assert!(text.contains("originSessionId: sess-llm"));
+        let seen = llm.seen();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].system.contains("strict JSON") || seen[0].system.contains("STRICT JSON"));
+    }
+
+    #[tokio::test]
+    async fn consolidation_runs_when_due_merges_and_stamps() {
+        let dir = TempDir::new("mem-auto-dream");
+        let memory_dir = memory::project_memory_dir(dir.path());
+        for index in 0..DEFAULT_CONSOLIDATE_MIN_FILES {
+            memory::save_memory(
+                &memory_dir,
+                &format!("fact-{index}"),
+                &format!("Fact {index}"),
+                "dup",
+                "reference",
+                &format!("Duplicate fact {index}"),
+            )
+            .unwrap();
+        }
+        assert!(consolidation_due(dir.path()));
+        let reply = r#"{"memories":[{"name":"facts-merged","title":"Merged facts","description":"All facts","type":"reference","content":"One concise merged fact."}],"delete":["fact-0","fact-1","fact-2","fact-3","fact-4","fact-5","fact-6","fact-7","fact-8","fact-9","fact-10","fact-11"]}"#;
+        let llm = Arc::new(ScriptedProvider::new(vec![end_turn_reply(reply)]));
+        let llm_dyn: Arc<dyn LlmProvider> = llm.clone();
+        let summary = consolidate_locked(
+            &llm_dyn,
+            dir.path(),
+            "sess-dream",
+            Some("user: cleanup\nassistant: ok"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.saved, 1);
+        assert_eq!(summary.deleted, 12);
+        assert_eq!(memory::project_memory_count(&memory_dir), 1);
+        assert!(!consolidation_due(dir.path()), "stamp prevents immediate rerun");
+        assert!(memory_dir.join(CONSOLIDATE_STAMP_FILE).is_file());
+
+        // A wipe plan is rejected instead of deleting everything.
+        std::fs::write(consolidation_stamp_path(&memory_dir), "0\n").unwrap();
+        make_more_for_wipe(&memory_dir);
+        let wipe_llm = Arc::new(ScriptedProvider::new(vec![end_turn_reply(
+            r#"{"memories":[],"delete":["facts-merged","wipe-1"]}"#,
+        )]));
+        let wipe_dyn: Arc<dyn LlmProvider> = wipe_llm.clone();
+        let err = consolidate_locked(
+            &wipe_dyn,
+            dir.path(),
+            "sess-dream",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("delete every memory"), "{err}");
+        assert_eq!(memory::project_memory_count(&memory_dir), 2);
+    }
+
+    fn make_more_for_wipe(memory_dir: &Path) {
+        memory::save_memory(
+            memory_dir,
+            "wipe-1",
+            "Wipe 1",
+            "desc",
+            "reference",
+            "second fact",
+        )
+        .unwrap();
+    }
+}

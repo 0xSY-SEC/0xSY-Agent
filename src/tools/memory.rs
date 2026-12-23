@@ -411,57 +411,7 @@ impl Tool for MemoryTool {
     }
 
     fn input_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ACTIONS,
-                    "description": "Operation to perform: search, list, read, write, or delete."
-                },
-                "query": {
-                    "type": "string",
-                    "description": "Search query (search only). Whitespace-separated words matched case-insensitively against title, description and body. Empty returns the first entries."
-                },
-                "filename": {
-                    "type": "string",
-                    "description": "Memory slug or `<slug>.md` filename (read/delete)."
-                },
-                "name": {
-                    "type": "string",
-                    "description": "Slug for write (`[a-z0-9][a-z0-9-]{0,63}`; `<slug>.md` is accepted and lowercased)."
-                },
-                "title": {
-                    "type": "string",
-                    "description": "Short human-readable title for write (shown in MEMORY.md; defaults to the description or slug)."
-                },
-                "description": {
-                    "type": "string",
-                    "description": "One-line description for write (shown in MEMORY.md; defaults to the first line of content)."
-                },
-                "type": {
-                    "type": "string",
-                    "enum": memory::MEMORY_TYPES,
-                    "description": "Memory category for write: user, feedback, project, or reference (default `reference`)."
-                },
-                "content": {
-                    "type": "string",
-                    "description": "Markdown body for write (required, non-empty)."
-                },
-                "scope": {
-                    "type": "string",
-                    "enum": ["user", "project"],
-                    "description": "Target scope: `user` (default for write/delete; global `~/.0xsy/memory`) or `project` (`<cwd>/.0xsy/memory`). Read prefers the project scope unless `scope` is given."
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 50,
-                    "description": "Maximum results for search/list (default 10, max 50)."
-                }
-            },
-            "required": ["action"]
-        })
+        memory_input_schema()
     }
 
     fn is_read_only(&self, input: &Value) -> bool {
@@ -499,6 +449,296 @@ impl Tool for MemoryTool {
             Action::Delete => self.delete(parsed, ctx),
             Action::List => self.list(parsed, ctx),
             Action::Search => self.search(parsed, ctx),
+        }
+    }
+}
+
+fn memory_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ACTIONS,
+                "description": "Operation to perform: search, list, read, write, or delete."
+            },
+            "query": {
+                "type": "string",
+                "description": "Search query (search only). Whitespace-separated words matched case-insensitively against title, description and body. Empty returns the first entries."
+            },
+            "filename": {
+                "type": "string",
+                "description": "Memory slug or `<slug>.md` filename (read/delete)."
+            },
+            "name": {
+                "type": "string",
+                "description": "Slug for write (`[a-z0-9][a-z0-9-]{0,63}`; `<slug>.md` is accepted and lowercased)."
+            },
+            "title": {
+                "type": "string",
+                "description": "Short human-readable title for write (shown in MEMORY.md; defaults to the description or slug)."
+            },
+            "description": {
+                "type": "string",
+                "description": "One-line description for write (shown in MEMORY.md; defaults to the first line of content)."
+            },
+            "type": {
+                "type": "string",
+                "enum": memory::MEMORY_TYPES,
+                "description": "Memory category for write: user, feedback, project, or reference (default `reference`)."
+            },
+            "content": {
+                "type": "string",
+                "description": "Markdown body for write (required, non-empty)."
+            },
+            "scope": {
+                "type": "string",
+                "enum": ["user", "project"],
+                "description": "Target scope: `user` (default for write/delete; global `~/.0xsy/memory`) or `project` (`<cwd>/.0xsy/memory`). Read prefers the project scope unless `scope` is given."
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 50,
+                "description": "Maximum results for search/list (default 10, max 50)."
+            }
+        },
+        "required": ["action"]
+    })
+}
+
+/// Description for a custom agent's scoped persistent-memory tool (same `memory` name and
+/// action schema, but every operation is restricted to the agent's own directory).
+pub const AGENT_MEMORY_DESCRIPTION: &str = "Read and write this agent's dedicated cross-session long-term memory. All actions operate only on this agent profile's isolated memory directory named in the system prompt (`search`, `list`, `read`, `write`, `delete`), updating its own `MEMORY.md` index. `write` takes `name`, `title`, `description`, `type` and `content`; slugs must match [a-z0-9][a-z0-9-]{0,63}.";
+
+/// Custom-agent persistent memory tool: same model-facing name `memory`, bound to one fixed
+/// directory so an agent with `memory: user|project|local` cannot read or alter the main
+/// agent's user/project memories.
+#[derive(Debug, Clone)]
+pub struct AgentMemoryTool {
+    root: PathBuf,
+}
+
+impl AgentMemoryTool {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    fn write(&self, parsed: ParsedInput, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+        let raw_name = parsed.name.as_deref().unwrap_or("");
+        let slug = match memory::normalize_slug(raw_name) {
+            Ok(slug) => slug,
+            Err(detail) => return Ok(slug_error(detail)),
+        };
+        let memory_type = match parsed
+            .memory_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            None => memory::DEFAULT_MEMORY_TYPE.to_string(),
+            Some(raw) => {
+                let lower = raw.to_ascii_lowercase();
+                if memory::MEMORY_TYPES.contains(&lower.as_str()) {
+                    lower
+                } else {
+                    return Ok(ToolResult::error(format!(
+                        "memory: invalid `type` `{raw}` (expected one of user, feedback, project, reference)"
+                    ))
+                    .with_summary("memory → invalid type".to_string()));
+                }
+            }
+        };
+        let content = parsed.content.as_deref().unwrap_or("");
+        let title = parsed.title.as_deref().unwrap_or("");
+        let description = parsed.description.as_deref().unwrap_or("");
+        match memory::save_memory_with_origin(
+            &self.root,
+            &slug,
+            title,
+            description,
+            &memory_type,
+            content,
+            ctx.session_id.as_deref(),
+        ) {
+            Ok(path) => Ok(ToolResult::ok(format!(
+                "Saved agent memory \"{slug}\" ({}) and updated its MEMORY.md",
+                path.display()
+            ))
+            .with_summary(format!("memory write {slug} → agent"))),
+            Err(err) => Ok(ToolResult::error(format!(
+                "memory: failed to save agent memory \"{slug}\": {err}"
+            ))
+            .with_summary(format!("memory write {slug} → failed"))),
+        }
+    }
+
+    fn read(&self, parsed: ParsedInput) -> Result<ToolResult, ToolError> {
+        let raw = raw_target(&parsed).unwrap_or("");
+        let slug = match memory::normalize_slug(raw) {
+            Ok(slug) => slug,
+            Err(detail) => return Ok(slug_error(detail)),
+        };
+        let path = self.root.join(format!("{slug}.md"));
+        if !path.is_file() {
+            return Ok(ToolResult::error(format!(
+                "memory: no agent memory named \"{slug}\" found"
+            ))
+            .with_summary(format!("memory read {slug} → not found")));
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let entry = memory::parse_memory_file(&text, &format!("{slug}.md"));
+                Ok(ToolResult::ok(entry.body)
+                    .with_summary(format!("memory read {slug} (agent)")))
+            }
+            Err(err) => Ok(ToolResult::error(format!(
+                "memory: failed to read {}: {err}",
+                path.display()
+            ))
+            .with_summary(format!("memory read {slug} → failed"))),
+        }
+    }
+
+    fn delete(&self, parsed: ParsedInput) -> Result<ToolResult, ToolError> {
+        let raw = raw_target(&parsed).unwrap_or("");
+        let slug = match memory::normalize_slug(raw) {
+            Ok(slug) => slug,
+            Err(detail) => return Ok(slug_error(detail)),
+        };
+        match memory::delete_memory(&self.root, &slug) {
+            Ok(true) => Ok(ToolResult::ok(format!(
+                "Deleted agent memory \"{slug}\" and removed its MEMORY.md entry"
+            ))
+            .with_summary(format!("memory delete {slug} (agent)"))),
+            Ok(false) => Ok(ToolResult::error(format!(
+                "memory: no agent memory named \"{slug}\" found to delete"
+            ))
+            .with_summary(format!("memory delete {slug} → not found"))),
+            Err(err) => Ok(ToolResult::error(format!(
+                "memory: failed to delete agent memory \"{slug}\": {err}"
+            ))
+            .with_summary(format!("memory delete {slug} → failed"))),
+        }
+    }
+
+    fn list(&self, parsed: ParsedInput) -> Result<ToolResult, ToolError> {
+        let mut entries = memory::list_project_memories(&self.root);
+        for entry in &mut entries {
+            entry.scope = "agent".to_string();
+        }
+        let limit = match parsed.limit {
+            None | Some(0) => memory::DEFAULT_SEARCH_LIMIT,
+            Some(limit) => limit.min(memory::MAX_SEARCH_LIMIT),
+        };
+        entries.truncate(limit);
+        if entries.is_empty() {
+            return Ok(ToolResult::ok("No agent memories saved yet.")
+                .with_summary("memory list → 0 memories"));
+        }
+        let mut out = format!("Agent memory index ({} entries):", entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            out.push('\n');
+            out.push_str(&format_entry(entry, index + 1));
+        }
+        let count = entries.len();
+        Ok(ToolResult::ok(out).with_summary(format!("memory list → {count} agent memories")))
+    }
+
+    fn search(&self, parsed: ParsedInput) -> Result<ToolResult, ToolError> {
+        let query = parsed.query.as_deref().unwrap_or("").trim().to_string();
+        let limit = match parsed.limit {
+            None | Some(0) => memory::DEFAULT_SEARCH_LIMIT,
+            Some(limit) => limit.min(memory::MAX_SEARCH_LIMIT),
+        };
+        // Pass a guaranteed-missing sibling user directory so only `self.root` is scanned.
+        let empty = self.root.join("__oxsy_agent_memory_user_scope_empty__");
+        let mut hits = memory::search_memories(&empty, &self.root, &query, limit);
+        for hit in &mut hits {
+            hit.scope = "agent".to_string();
+        }
+        if hits.is_empty() {
+            let message = if query.is_empty() {
+                "No agent memories saved yet.".to_string()
+            } else {
+                format!("No agent memories matching \"{query}\".")
+            };
+            return Ok(ToolResult::ok(message).with_summary("memory search → 0 hits"));
+        }
+        let mut out = if query.is_empty() {
+            format!("Showing {} agent memories:", hits.len())
+        } else {
+            format!("Found {} agent memories for \"{query}\":", hits.len())
+        };
+        for (index, hit) in hits.iter().enumerate() {
+            out.push('\n');
+            out.push_str(&format!(
+                "{}. [{}] {} ({}) — {}",
+                index + 1,
+                hit.scope,
+                hit.title,
+                hit.filename,
+                hit.description
+            ));
+            if !hit.snippet.trim().is_empty() {
+                out.push_str("\n   ");
+                out.push_str(hit.snippet.trim());
+            }
+        }
+        let count = hits.len();
+        Ok(ToolResult::ok(out).with_summary(format!("memory search {query:?} → {count} hits")))
+    }
+}
+
+#[async_trait]
+impl Tool for AgentMemoryTool {
+    fn name(&self) -> &str {
+        MEMORY_TOOL_NAME
+    }
+
+    fn description(&self) -> &str {
+        AGENT_MEMORY_DESCRIPTION
+    }
+
+    fn input_schema(&self) -> Value {
+        memory_input_schema()
+    }
+
+    fn is_read_only(&self, input: &Value) -> bool {
+        matches!(
+            action_name(input).as_deref(),
+            Some("search") | Some("list") | Some("read")
+        )
+    }
+
+    fn is_concurrency_safe(&self, input: &Value) -> bool {
+        self.is_read_only(input)
+    }
+
+    fn validate_input(&self, input: &Value, _ctx: &ToolContext) -> Result<(), String> {
+        let parsed = parse_input(input)?;
+        match parsed.action {
+            Action::Write => {
+                memory::normalize_slug(parsed.name.as_deref().unwrap_or(""))
+                    .map_err(|detail| format!("memory: {detail}"))?;
+            }
+            Action::Read | Action::Delete => {
+                memory::normalize_slug(raw_target(&parsed).unwrap_or(""))
+                    .map_err(|detail| format!("memory: {detail}"))?;
+            }
+            Action::Search | Action::List => {}
+        }
+        Ok(())
+    }
+
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+        let parsed = parse_input(&input).map_err(ToolError::new)?;
+        match parsed.action {
+            Action::Write => self.write(parsed, ctx),
+            Action::Read => self.read(parsed),
+            Action::Delete => self.delete(parsed),
+            Action::List => self.list(parsed),
+            Action::Search => self.search(parsed),
         }
     }
 }
@@ -976,5 +1216,62 @@ mod tests {
             .unwrap();
         assert!(read_missing.is_error);
         assert!(read_missing.content.contains("no memory named"), "{}", read_missing.content);
+    }
+
+    #[tokio::test]
+    async fn agent_memory_tool_is_scoped_to_its_own_directory() {
+        let root = TempDir::new("agent-memory-tool");
+        let agent_dir = root.path().join("agent-memory-root");
+        let mut ctx = root.ctx();
+        ctx.session_id = Some("sess-agent-memory".to_string());
+        let tool = AgentMemoryTool::new(agent_dir.clone());
+        assert_eq!(tool.name(), "memory");
+        assert!(tool.description().contains("dedicated"));
+        assert!(tool.is_read_only(&json!({"action": "list"})));
+        assert!(tool.is_read_only(&json!({"action": "read"})));
+        assert!(!tool.is_read_only(&json!({"action": "write"})));
+        assert_eq!(tool.input_schema()["required"], json!(["action"]));
+
+        let write = tool
+            .call(
+                json!({
+                    "action": "write",
+                    "name": "report-style",
+                    "title": "Report style",
+                    "description": "Use concise Chinese reports",
+                    "type": "user",
+                    "content": "Prefer concise Chinese reports."
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!write.is_error, "{}", write.content);
+        let file = agent_dir.join("report-style.md");
+        assert!(file.is_file());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("originSessionId: sess-agent-memory"), "{text}");
+        assert!(agent_dir.join("MEMORY.md").is_file());
+        // The main/project memory roots are untouched.
+        assert!(!crate::memory::project_memory_dir(root.path()).exists());
+
+        let list = tool.call(json!({"action": "list"}), &ctx).await.unwrap();
+        assert!(list.content.contains("[agent] Report style"), "{}", list.content);
+        let read = tool
+            .call(json!({"action": "read", "filename": "report-style"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(read.content, "Prefer concise Chinese reports.");
+        let search = tool
+            .call(json!({"action": "search", "query": "concise"}), &ctx)
+            .await
+            .unwrap();
+        assert!(search.content.contains("[agent] Report style"), "{}", search.content);
+        let deleted = tool
+            .call(json!({"action": "delete", "filename": "report-style"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!deleted.is_error, "{}", deleted.content);
+        assert!(!file.exists());
     }
 }

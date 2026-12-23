@@ -137,6 +137,7 @@
 - **系统提示词分层**：静态段与动态段分离，内置工具注册顺序固定以保持稳定 prompt cache 前缀；加载 CLAUDE.md 层级、环境信息、可用技能清单与延迟工具清单（`tool_search` 按需加载 MCP 工具）。
 - **上下文压缩**：自动 `compact`（阈值触发摘要压缩）+ `microcompact`（无模型成本清理过期工具结果文本与图片块；仅当有效上下文超过自动压缩阈值的 3/4 才触发，轻量会话保留全部工具结果）+ 超大工具输出落盘按需读取。
 - **跨会话长期记忆 `memory` 工具**：支持 `search` / `list` / `read` / `write` / `delete`，双层存储——用户全局级 `~/.0xsy/memory/`（尊重 `OXSY_HOME`）与项目级 `<cwd>/.0xsy/memory/`，各自维护 `MEMORY.md` 索引并自动注入系统提示词（索引超 6000 字符截断保护）。
+- **长期记忆自动化（参照 ZCode v4.0.0）**：成功主轮（Web supervisor / 交互 REPL）后后台自动提取项目记忆——同轮 `memory` 工具直接写入或 synthetic auto-continue 跳过，只提取可复用用户偏好、反馈、项目约束与参考指针，按同名 slug 更新去重并写入 `metadata.originSessionId`；每 session 单运行 + 最新待处理、每项目串行写入。项目记忆 ≥12 条且距上次整理 ≥24h 自动 Dream 整理（合并重复、清理过时、维护 `MEMORY.md`，记录 `.last-consolidated`）；拒绝“无替换却删除全部”的危险计划。自定义 Agent frontmatter 可声明 `memory: user|project|local`，获得独立记忆目录、替换为作用域限定的 `memory` 工具及 `# Persistent Agent Memory` 提示；Settings 页面可开关 `memory_auto_extract` / `memory_auto_consolidate`（`Config::load` 默认开启，环境变量 `OXSY_MEMORY_AUTO_EXTRACT` / `OXSY_MEMORY_AUTO_CONSOLIDATE` 可覆盖；headless `oxsy -p` 不调度）。
 
 ### 10. 多 Provider、推理参数与结构化输出
 - **双协议 Provider**：
@@ -363,6 +364,8 @@ cd ..
 | `OXSY_SITEMAP_ENABLED` | `true` | 是否启用路径路线图自动采集与 `site_map` 工具 |
 | `OXSY_SITEMAP_PERSIST` | `true` | 是否把路线图结构化索引（不含 JS 源码）持久化到 `<OXSY_HOME>/sitemap/` |
 | `OXSY_HOME` | `~/.0xsy` | 会话、缓存、流量落盘、长期记忆等数据根目录 |
+| `OXSY_MEMORY_AUTO_EXTRACT` | `1`（同 settings `memory_auto_extract`） | 成功主轮后后台提取项目长期记忆 |
+| `OXSY_MEMORY_AUTO_CONSOLIDATE` | `1`（同 settings `memory_auto_consolidate`） | 项目记忆增长后自动 Dream 整理 |
 | `TAVILY_API_KEY` / `BRAVE_API_KEY` / `BRAVE_SEARCH_API_KEY` | 无 | 配置后对应 Keyed 搜索源自动排入候选链前列（`EXA_API_KEY` / `PARALLEL_API_KEY` / `ANYSEARCH_API_KEY` 同理） |
 | `SEARXNG_URL` / `SEARXNG_TOKEN` | 无 | 自建 SearXNG 地址与可选 Token（加入 Keyed 候选源） |
 | `OXSY_SEARCH_MODE` | `failover` | 搜索路由模式：`failover`（单源成功即返回）或 `merge`（多源并发 RRF 合并） |
@@ -462,7 +465,7 @@ cd ..
 ## 测试与验收
 
 ```bash
-# 1. Rust 全量单元与集成测试（当前主干 789 lib + 3 bin = 792 测试全绿，全部离线 mock 不依赖外网）
+# 1. Rust 全量单元与集成测试（当前主干 799 lib + 3 bin = 802 测试全绿，全部离线 mock 不依赖外网）
 cargo test
 
 # 2. Sidecar Python 冒烟测试（Linux/WSL，需先 uv sync）

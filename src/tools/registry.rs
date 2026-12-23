@@ -60,6 +60,22 @@ impl ToolRegistry {
         tools.push(tool);
     }
 
+    /// Remove one registered tool by name (used when replacing the global `memory` tool
+    /// with a custom agent's scoped persistent-memory tool). Preserves the order of others.
+    pub fn remove(&mut self, name: &str) -> Option<Arc<dyn Tool>> {
+        let removed = {
+            let mut index = self.index.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+            index.remove(name)
+        };
+        if removed.is_some() {
+            let mut tools = self.tools.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+            tools.retain(|tool| tool.name() != name);
+            let mut activated = self.activated.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            activated.remove(name);
+        }
+        removed
+    }
+
     /// Look up a tool by its model-facing name.
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         let index = self.index.read().unwrap_or_else(|poisoned| poisoned.into_inner());

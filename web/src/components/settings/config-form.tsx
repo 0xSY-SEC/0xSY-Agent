@@ -268,6 +268,20 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved }: ConfigFormP
             checked={draft.microcompact}
             onCheckedChange={(checked) => patchDraft("microcompact", checked)}
           />
+          <SwitchField
+            id="cfg-memory-auto-extract"
+            label="长期记忆自动提取（memory_auto_extract）"
+            description="成功的主对话轮次结束后，后台调用同模型提取可复用事实并写入项目 .0xsy/memory（成功会话的新请求生效）。"
+            checked={draft.memory_auto_extract}
+            onCheckedChange={(checked) => patchDraft("memory_auto_extract", checked)}
+          />
+          <SwitchField
+            id="cfg-memory-auto-consolidate"
+            label="长期记忆自动整理（memory_auto_consolidate）"
+            description="项目记忆达到数量门槛且距上次整理满 24 小时后，后台合并重复、清理过期事实并维护 MEMORY.md 索引。"
+            checked={draft.memory_auto_consolidate}
+            onCheckedChange={(checked) => patchDraft("memory_auto_consolidate", checked)}
+          />
           <div className="md:col-span-2 md:max-w-sm">
             <NumberInputField
               id="cfg-auto-compact-threshold"

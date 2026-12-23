@@ -55,6 +55,12 @@ pub const DEFAULT_MICROCOMPACT_KEEP_TOOL_RESULTS: usize = 3;
 /// Character budget for the available-skills listing injected into the system prompt
 /// (overridable through settings or `OXSY_SKILL_LISTING_BUDGET`).
 pub const DEFAULT_SKILL_LISTING_CHAR_BUDGET: usize = 8000;
+/// Automatically extract durable facts into project memory after successful main turns
+/// (settings default true; environment `OXSY_MEMORY_AUTO_EXTRACT`).
+pub const DEFAULT_MEMORY_AUTO_EXTRACT: bool = true;
+/// Automatically consolidate project memory when it grows and the interval elapsed
+/// (settings default true; environment `OXSY_MEMORY_AUTO_CONSOLIDATE`).
+pub const DEFAULT_MEMORY_AUTO_CONSOLIDATE: bool = true;
 /// Maximum time the main agent loop waits for running background tasks before it ends its
 /// turn (overridable through settings or `OXSY_ASYNC_TASK_WAIT_TIMEOUT_MS`).
 pub const DEFAULT_ASYNC_TASK_WAIT_TIMEOUT_MS: u64 = 600_000;
@@ -162,6 +168,10 @@ pub struct FileSettings {
     pub microcompact_keep_tool_results: Option<usize>,
     /// Character budget for the available-skills listing (default 8000).
     pub skill_listing_char_budget: Option<usize>,
+    /// Automatically extract durable project memories after successful main turns.
+    pub memory_auto_extract: Option<bool>,
+    /// Automatically consolidate project memories when they grow and the interval elapsed.
+    pub memory_auto_consolidate: Option<bool>,
     /// Maximum time (ms) the main loop waits for background tasks before ending a turn.
     pub async_task_wait_timeout_ms: Option<u64>,
     /// Launch subagents in the background by default when `run_in_background` is omitted
@@ -320,6 +330,10 @@ pub struct Config {
     pub microcompact_keep_tool_results: usize,
     /// Character budget for the available-skills listing in the system prompt.
     pub skill_listing_char_budget: usize,
+    /// Automatically extract durable project memories after successful main turns.
+    pub memory_auto_extract: bool,
+    /// Automatically consolidate project memories when they grow and the interval elapsed.
+    pub memory_auto_consolidate: bool,
     /// Maximum time (ms) the main loop waits for running background tasks at `end_turn`
     /// before it stops waiting (default 600_000).
     pub async_task_wait_timeout_ms: u64,
@@ -455,6 +469,10 @@ impl Default for Config {
             auto_compact_threshold_tokens: DEFAULT_AUTO_COMPACT_THRESHOLD_TOKENS,
             microcompact_keep_tool_results: DEFAULT_MICROCOMPACT_KEEP_TOOL_RESULTS,
             skill_listing_char_budget: DEFAULT_SKILL_LISTING_CHAR_BUDGET,
+            // Programmatic `Config::default()` keeps background model calls opt-in; the
+            // settings loader (`Config::resolve`) enables them by default.
+            memory_auto_extract: false,
+            memory_auto_consolidate: false,
             async_task_wait_timeout_ms: DEFAULT_ASYNC_TASK_WAIT_TIMEOUT_MS,
             agent_background_default: DEFAULT_AGENT_BACKGROUND_DEFAULT,
             wait_background_on_end: DEFAULT_WAIT_BACKGROUND_ON_END,
@@ -637,7 +655,12 @@ impl Config {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let mut cfg = Config { cwd: cwd.to_path_buf(), ..Config::default() };
+        let mut cfg = Config {
+            cwd: cwd.to_path_buf(),
+            memory_auto_extract: DEFAULT_MEMORY_AUTO_EXTRACT,
+            memory_auto_consolidate: DEFAULT_MEMORY_AUTO_CONSOLIDATE,
+            ..Config::default()
+        };
 
         for layer in [user, project].into_iter().flatten() {
             if let Some(nested) = &layer.search {
@@ -707,6 +730,12 @@ impl Config {
             }
             if let Some(v) = &layer.search_priority {
                 cfg.search_priority = v.clone();
+            }
+            if let Some(v) = layer.memory_auto_extract {
+                cfg.memory_auto_extract = v;
+            }
+            if let Some(v) = layer.memory_auto_consolidate {
+                cfg.memory_auto_consolidate = v;
             }
             if let Some(v) = &layer.search_disabled {
                 cfg.search_disabled = v.clone();
@@ -1113,6 +1142,12 @@ impl Config {
         if let Some(value) = parse_env_bool(&env, "OXSY_HOOKS")? {
             cfg.hooks_enabled = value;
         }
+        if let Some(value) = parse_env_bool(&env, "OXSY_MEMORY_AUTO_EXTRACT")? {
+            cfg.memory_auto_extract = value;
+        }
+        if let Some(value) = parse_env_bool(&env, "OXSY_MEMORY_AUTO_CONSOLIDATE")? {
+            cfg.memory_auto_consolidate = value;
+        }
         if let Some(value) = parse_env::<u64, _>(
             &env,
             "OXSY_MCP_TIMEOUT_MS",
@@ -1472,6 +1507,8 @@ mod tests {
         assert_eq!(cfg.auto_compact_threshold_tokens, 150_000);
         assert_eq!(cfg.microcompact_keep_tool_results, 3);
         assert_eq!(cfg.skill_listing_char_budget, 8_000);
+        assert!(cfg.memory_auto_extract);
+        assert!(cfg.memory_auto_consolidate);
         assert_eq!(cfg.async_task_wait_timeout_ms, 600_000);
         assert!(cfg.agent_background_default);
         assert!(cfg.wait_background_on_end);

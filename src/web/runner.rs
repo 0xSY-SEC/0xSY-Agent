@@ -433,6 +433,10 @@ async fn run_supervisor(
                 crate::web::PendingOutputFormat::Clear => ctx.clear_output_format(),
             }
         }
+        // First message of this turn: for user/rich/interrupt runs the prompt is already the
+        // last message in ctx; continuation drains its inbox inside the loop. Including the
+        // previous message is harmless — analyze_turn searches for the latest real user text.
+        let memory_turn_start = ctx.messages.len().saturating_sub(1);
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
         let mut loop_handle = tokio::spawn(async move {
             let result = run_agent_loop(&mut ctx, ev_tx).await;
@@ -512,6 +516,11 @@ async fn run_supervisor(
             "context_tokens": ctx.last_context_tokens,
             "compact_threshold": ctx.compact.auto_compact_threshold_tokens,
         }));
+        // Background memory automation is best-effort and must never affect the run result;
+        // auto-continue turns without real user prose are skipped inside the scheduler.
+        if ok && !cancelled {
+            crate::memory_auto::schedule_from_context(&ctx, memory_turn_start);
+        }
         // Background-task-only (`auto_continue`) runs inject no real user text, so they
         // must never refresh the auto title.
         if ok && !cancelled && spec.trigger != "auto_continue" {

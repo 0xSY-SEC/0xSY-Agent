@@ -2904,3 +2904,72 @@ async fn message_mode_and_validation_errors_are_400_json() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "GET events {raw}");
     }
 }
+
+/// Routes memory-automation (strict JSON) requests to a separate scripted provider so a
+/// test can assert the background extraction without racing other auxiliary model calls.
+#[derive(Clone)]
+struct MemoryAwareProvider {
+    main: ScriptedProvider,
+    extraction: ScriptedProvider,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for MemoryAwareProvider {
+    async fn stream_turn<'a>(
+        &'a self,
+        req: LlmTurnRequest<'a>,
+        on_text: TextCallback<'a>,
+        on_thinking: ThinkingCallback<'a>,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        if req.system.to_string().contains("STRICT JSON") {
+            self.extraction.stream_turn(req, on_text, on_thinking).await
+        } else {
+            self.main.stream_turn(req, on_text, on_thinking).await
+        }
+    }
+}
+
+#[tokio::test]
+async fn memory_auto_extraction_runs_after_successful_main_turn() {
+    let dir = TempDir::new("web-memory-auto");
+    let provider = Arc::new(MemoryAwareProvider {
+        main: ScriptedProvider::new(vec![end_turn_reply("Noted. I will use concise Chinese reports.")]),
+        extraction: ScriptedProvider::new(vec![end_turn_reply(
+            r#"{"memories":[{"name":"report-style","title":"Report style","description":"Concise Chinese reports","type":"user","content":"Prefer concise Chinese reports."}],"delete":[]}"#,
+        )]),
+    });
+    let mut cfg = test_config(&dir);
+    cfg.memory_auto_extract = true;
+    cfg.memory_auto_consolidate = false;
+    let state = state_with(&dir, cfg, provider.clone(), builtin_registry());
+    let app = router(state);
+    let id = create_session(&app).await;
+    let (status, _, body) = send(
+        app.clone(),
+        post_json_request(
+            &format!("/api/sessions/{id}/messages"),
+            json!({"content": "Please remember that I prefer concise Chinese reports for security findings."}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let memory_dir = crate::memory::project_memory_dir(dir.path());
+    let path = memory_dir.join("report-style.md");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !path.is_file() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "background memory extraction did not write {path:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("Prefer concise Chinese reports."), "{text}");
+    assert!(text.contains(&format!("originSessionId: {id}")), "{text}");
+    let index = std::fs::read_to_string(memory_dir.join("MEMORY.md")).unwrap();
+    assert!(index.contains("report-style.md"), "{index}");
+    let requests = provider.extraction.seen();
+    assert_eq!(requests.len(), 1, "one background extraction request expected");
+    assert!(requests[0].tool_names.is_empty(), "memory extraction uses no tools");
+}

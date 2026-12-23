@@ -28,8 +28,10 @@
 //! background), `omit_claude_md` / `omitClaudeMd`, `context` (`fresh` (default) or `fork`:
 //! inherit the parent conversation / system prompt / exact tool array, design doc §2.8) and
 //! `isolation` (`worktree`: run in an isolated git worktree of the parent repository, design
-//! doc §2.9). The markdown body becomes the agent's system prompt. Unknown keys are ignored
-//! for forward compatibility.
+//! doc §2.9), `memory` (`user` / `project` / `local`: give this agent its own persistent
+//! cross-session memory directory and scoped `memory` tool) and `memory_scope` alias. The
+//! markdown body becomes the agent's system prompt. Unknown keys are ignored for forward
+//! compatibility.
 
 use std::path::Path;
 use std::str::FromStr;
@@ -63,6 +65,42 @@ impl FromStr for SubagentContextMode {
             "fresh" => Ok(Self::Fresh),
             "fork" => Ok(Self::Fork),
             other => Err(format!("invalid `context` value `{other}` (expected `fresh` or `fork`)")),
+        }
+    }
+}
+
+/// Persistent memory scope for a custom agent (`memory` frontmatter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentMemoryScope {
+    /// Shared across sessions under `<OXSY_HOME>/agent-memory/<agent-key>/`.
+    User,
+    /// Shared per project under `<cwd>/.0xsy/agent-memory/<agent-key>/`.
+    Project,
+    /// Local-only memory under `<cwd>/.0xsy/agent-memory-local/<agent-key>/`.
+    Local,
+}
+
+impl AgentMemoryScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Project => "project",
+            Self::Local => "local",
+        }
+    }
+}
+
+impl FromStr for AgentMemoryScope {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "user" => Ok(Self::User),
+            "project" => Ok(Self::Project),
+            "local" => Ok(Self::Local),
+            other => Err(format!(
+                "invalid `memory` value `{other}` (expected `user`, `project` or `local`)"
+            )),
         }
     }
 }
@@ -118,6 +156,8 @@ pub struct AgentDefinition {
     pub context: SubagentContextMode,
     /// Optional isolation mode (`Some("worktree")`; frontmatter `isolation: worktree`).
     pub isolation: Option<String>,
+    /// Optional persistent memory scope for this agent profile (`memory: user|project|local`).
+    pub memory: Option<AgentMemoryScope>,
 }
 
 impl AgentDefinition {
@@ -152,6 +192,7 @@ pub fn parse_agent_markdown(content: &str) -> Result<AgentDefinition, String> {
     let mut omit_claude_md = false;
     let mut context = SubagentContextMode::Fresh;
     let mut isolation: Option<String> = None;
+    let mut memory: Option<AgentMemoryScope> = None;
 
     for (key, value) in &entries {
         match key.as_str() {
@@ -229,6 +270,15 @@ pub fn parse_agent_markdown(content: &str) -> Result<AgentDefinition, String> {
                     ));
                 };
             }
+            "memory" | "memory_scope" | "memoryScope" => {
+                let raw = scalar(value, "memory")?;
+                let trimmed = raw.trim();
+                memory = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.parse::<AgentMemoryScope>()?)
+                };
+            }
             // Unknown keys are ignored so newer definition files keep loading.
             _ => {}
         }
@@ -251,6 +301,7 @@ pub fn parse_agent_markdown(content: &str) -> Result<AgentDefinition, String> {
         omit_claude_md,
         context,
         isolation,
+        memory,
     })
 }
 
@@ -615,10 +666,29 @@ Body text\n";
             omit_claude_md: false,
             context: SubagentContextMode::Fresh,
             isolation: None,
+            memory: None,
         };
         assert!(def.allows_tool("read"));
         assert!(!def.allows_tool("bash"));
         assert!(!def.allows_tool("write"));
+    }
+
+    #[test]
+    fn memory_frontmatter_parses_supported_scopes_and_rejects_invalid() {
+        for (raw, expected) in [
+            ("user", AgentMemoryScope::User),
+            ("project", AgentMemoryScope::Project),
+            ("local", AgentMemoryScope::Local),
+            (" Project ", AgentMemoryScope::Project),
+        ] {
+            let def = parse_agent_markdown(&format!("---\nname: mem-agent\nmemory: {raw}\n---\nbody"))
+                .unwrap();
+            assert_eq!(def.memory, Some(expected), "raw={raw:?}");
+        }
+        let unset = parse_agent_markdown("---\nname: mem-agent\n---\nbody").unwrap();
+        assert_eq!(unset.memory, None);
+        let err = parse_agent_markdown("---\nname: mem-agent\nmemory: global\n---\nbody").unwrap_err();
+        assert!(err.contains("memory") && err.contains("global"), "{err}");
     }
 
     #[test]

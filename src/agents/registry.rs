@@ -85,6 +85,7 @@ otherwise flood your context."
             omit_claude_md: false,
             context: SubagentContextMode::Fresh,
             isolation: None,
+            memory: None,
         },
         AgentDefinition {
             name: EXPLORE_AGENT.to_string(),
@@ -102,6 +103,7 @@ short excerpts. It has no write or shell access."
             omit_claude_md: true,
             context: SubagentContextMode::Fresh,
             isolation: None,
+            memory: None,
         },
         AgentDefinition {
             name: RESEARCH_AGENT.to_string(),
@@ -132,6 +134,7 @@ short excerpts. It has no write or shell access."
             omit_claude_md: true,
             context: SubagentContextMode::Fresh,
             isolation: None,
+            memory: None,
         },
     ]
 }

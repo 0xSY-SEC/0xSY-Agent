@@ -502,6 +502,17 @@ fn derive_fresh_child_context(
     // a coordinator message without ending its task. Fork children intentionally keep the
     // parent's exact tool array for prompt-cache identity.
     let mut child_registry = filter_tools_for_agent_with_allowlist(&parent.tools, def, allowed_tools);
+    let agent_memory_root = def
+        .memory
+        .filter(|_| !def.disallowed_tools.iter().any(|name| name == crate::tools::memory::MEMORY_TOOL_NAME))
+        .map(|scope| crate::memory::agent_memory_dir(scope.as_str(), &parent.cwd, &def.name));
+    if let Some(root) = &agent_memory_root {
+        // Custom-agent persistent memory is isolated to this profile's directory; replace
+        // the global user/project `memory` tool with the scoped variant (added even when the
+        // profile's tool allowlist omitted `memory`, matching ZCode's memory tool augmentation).
+        child_registry.remove(crate::tools::memory::MEMORY_TOOL_NAME);
+        child_registry.register(Arc::new(crate::tools::memory::AgentMemoryTool::new(root.clone())));
+    }
     child_registry.register(Arc::new(crate::tools::RespondToParentTool::new()));
     let tools = Arc::new(child_registry);
 
@@ -515,6 +526,9 @@ fn derive_fresh_child_context(
     let mut system_prompt = build_child_system_prompt(parent, def, &model, &cwd, &tools);
     if let Some(worktree) = worktree {
         system_prompt.push_dynamic(worktree_notice(worktree));
+    }
+    if let Some(root) = &agent_memory_root {
+        system_prompt.push_dynamic(crate::memory::agent_memory_prompt(root));
     }
     // A child whose filtered pool has `tool_search` (e.g. general-purpose) also learns which
     // deferred tools it can load.
@@ -565,6 +579,8 @@ fn derive_fresh_child_context(
         agents: Arc::clone(&parent.agents),
         skills: Arc::clone(&parent.skills),
         skill_listing_char_budget: parent.skill_listing_char_budget,
+        memory_auto_extract: false,
+        memory_auto_consolidate: false,
         agent_depth: parent.agent_depth.saturating_add(1),
         tasks: Arc::clone(&parent.tasks),
         task_id: None,
@@ -643,6 +659,8 @@ fn derive_fork_child_context(
         agents: Arc::clone(&parent.agents),
         skills: Arc::clone(&parent.skills),
         skill_listing_char_budget: parent.skill_listing_char_budget,
+        memory_auto_extract: false,
+        memory_auto_consolidate: false,
         agent_depth: parent.agent_depth.saturating_add(1),
         tasks: Arc::clone(&parent.tasks),
         task_id: None,
@@ -1525,6 +1543,7 @@ mod tests {
             omit_claude_md: false,
             context: SubagentContextMode::Fresh,
             isolation: None,
+            memory: None,
         };
         let custom_child = derive_child_context(&snap, &custom, "task", "a3");
         assert_eq!(tool_names(&custom_child), vec!["read", "mcp__fake__echo", "respond_to_parent"]);
@@ -1557,6 +1576,7 @@ mod tests {
             omit_claude_md: false,
             context: SubagentContextMode::Fresh,
             isolation: None,
+            memory: None,
         };
 
         // Without a factory the model override is ignored and the parent provider reused.
@@ -2064,5 +2084,43 @@ mod tests {
         assert_eq!(seen[2].reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(seen[3].reasoning_effort.as_deref(), Some("none"));
         assert_eq!(parent.reasoning_effort.as_deref(), Some("medium"), "parent ctx effort unchanged");
+    }
+
+    #[test]
+    fn custom_agent_memory_replaces_memory_tool_and_injects_prompt() {
+        use crate::agents::definition::{AgentMemoryScope, parse_agent_markdown};
+        let dir = TempDir::new("agent-memory-child");
+        let scripted = Arc::new(ScriptedProvider::new(Vec::new()));
+        let parent = parent_context(
+            scripted.clone() as Arc<dyn LlmProvider>,
+            fake_tool_registry(),
+            dir.path(),
+            AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        let snap = snapshot(&parent);
+        let def = parse_agent_markdown(
+            "---\nname: memo-worker\nmemory: project\ntools: read\n---\nRemember project facts.\n",
+        )
+        .unwrap();
+        assert_eq!(def.memory, Some(AgentMemoryScope::Project));
+        let child = derive_child_context(&snap, &def, "work", "a-mem");
+        let names = tool_names(&child);
+        assert_eq!(names, vec!["read", "memory", "respond_to_parent"], "{names:?}");
+        let expected_root = crate::memory::agent_memory_dir("project", dir.path(), "memo-worker");
+        assert_eq!(child.tool_ctx.cwd, dir.path());
+        let rendered = child.system_prompt.render();
+        assert!(rendered.contains("# Persistent Agent Memory"), "{rendered}");
+        assert!(rendered.contains(&expected_root.display().to_string()), "{rendered}");
+        assert!(rendered.contains("Use the `memory` tool"), "{rendered}");
+        assert!(rendered.contains("Remember project facts."), "{rendered}");
+
+        // Explicitly disallowing `memory` suppresses both the scoped tool and its prompt.
+        let denied = parse_agent_markdown(
+            "---\nname: memo-worker\nmemory: project\ndisallowed_tools: memory\n---\nBody.\n",
+        )
+        .unwrap();
+        let child_denied = derive_child_context(&snap, &denied, "work", "a-mem2");
+        assert!(!tool_names(&child_denied).contains(&"memory".to_string()));
+        assert!(!child_denied.system_prompt.render().contains("# Persistent Agent Memory"));
     }
 }

@@ -101,6 +101,81 @@ pub fn project_memory_dir(cwd: &Path) -> PathBuf {
     cwd.join(".0xsy").join(MEMORY_DIR_NAME)
 }
 
+/// Directory name for custom-agent persistent memory (project scope and user scope).
+pub const AGENT_MEMORY_DIR_NAME: &str = "agent-memory";
+/// Directory name for custom-agent local-only persistent memory.
+pub const AGENT_MEMORY_LOCAL_DIR_NAME: &str = "agent-memory-local";
+
+/// Sanitize an agent name into a stable directory key (`[A-Za-z0-9_-]`, non-matching UTF-16
+/// code units replaced with `-`; empty names fall back to `unknown`).
+pub fn agent_memory_key(agent_name: &str) -> String {
+    let key: String = agent_name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if key.is_empty() { "unknown".to_string() } else { key }
+}
+
+/// Resolve a custom agent's persistent memory directory:
+/// * `user`    → `<OXSY_HOME>/agent-memory/<agent-key>/`
+/// * `project` → `<cwd>/.0xsy/agent-memory/<agent-key>/`
+/// * `local`   → `<cwd>/.0xsy/agent-memory-local/<agent-key>/`
+pub fn agent_memory_dir(scope: &str, cwd: &Path, agent_name: &str) -> PathBuf {
+    let key = agent_memory_key(agent_name);
+    match scope.trim().to_ascii_lowercase().as_str() {
+        "user" => crate::config::oxsy_home_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("oxsy-agent-memory"))
+            .join(AGENT_MEMORY_DIR_NAME)
+            .join(key),
+        "local" => cwd
+            .join(".0xsy")
+            .join(AGENT_MEMORY_LOCAL_DIR_NAME)
+            .join(key),
+        _ => cwd.join(".0xsy").join(AGENT_MEMORY_DIR_NAME).join(key),
+    }
+}
+
+/// Build the system-prompt section for a custom agent with persistent memory. Includes the
+/// dedicated directory, usage guidance and (when present) the bounded `MEMORY.md` index.
+pub fn agent_memory_prompt(dir: &Path) -> String {
+    let mut out = format!(
+        "# Persistent Agent Memory\n\
+Your dedicated persistent memory directory is `{root}`. It persists across sessions for this agent profile. \
+Use the `memory` tool to `search`, `list`, `read`, `write`, or `delete` durable facts in this directory; all operations are scoped to it. \
+Save stable user preferences, confirmed feedback, project constraints, and useful external references; never save secrets, credentials, tokens, transient task state, or large logs. Existing entries are indexed in `MEMORY.md` — update an existing memory instead of duplicating it.",
+        root = dir.display()
+    );
+    if let Some(index) = read_index_text(dir) {
+        let trimmed = index.trim();
+        if !trimmed.is_empty() {
+            out.push_str("\n\n## Current memory index\n");
+            let budget = MAX_INDEX_PROMPT_CHARS.min(6000);
+            let mut used = 0usize;
+            let mut truncated = false;
+            for line in trimmed.lines() {
+                let len = line.chars().count() + 1;
+                if used + len > budget {
+                    truncated = true;
+                    break;
+                }
+                used += len;
+                out.push('\n');
+                out.push_str(line);
+            }
+            if truncated {
+                out.push_str("\n... (index truncated)");
+            }
+        }
+    }
+    out
+}
+
 /// Validate a memory slug: `[a-z0-9][a-z0-9-]{0,63}`. Rejects path separators, `.`, `..`,
 /// uppercase letters, spaces and anything longer than 64 characters (prevents path escape).
 pub fn validate_slug(slug: &str) -> Result<(), String> {
@@ -282,18 +357,37 @@ pub fn parse_memory_file(text: &str, filename: &str) -> MemoryEntry {
 /// Render the on-disk format for a memory file. `description` is collapsed onto one line and
 /// `memory_type` falls back to `reference` when unknown.
 pub fn render_memory_file(slug: &str, description: &str, memory_type: &str, content: &str) -> String {
+    render_memory_file_with_origin(slug, description, memory_type, content, None)
+}
+
+/// Render a memory file, optionally recording the session that created or last refreshed it
+/// under `metadata.originSessionId` (used by automatic extraction).
+pub fn render_memory_file_with_origin(
+    slug: &str,
+    description: &str,
+    memory_type: &str,
+    content: &str,
+    origin_session_id: Option<&str>,
+) -> String {
     let description = if description.trim().is_empty() {
         description_from_body(content)
     } else {
         one_line(description)
     };
     let memory_type = normalize_memory_type(memory_type);
+    let origin = origin_session_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!("\n  originSessionId: {}", one_line(value)))
+        .unwrap_or_default();
     let body = content.trim();
     if body.is_empty() {
-        format!("---\nname: {slug}\ndescription: {description}\nmetadata:\n  type: {memory_type}\n---\n")
+        format!(
+            "---\nname: {slug}\ndescription: {description}\nmetadata:\n  type: {memory_type}{origin}\n---\n"
+        )
     } else {
         format!(
-            "---\nname: {slug}\ndescription: {description}\nmetadata:\n  type: {memory_type}\n---\n\n{body}\n"
+            "---\nname: {slug}\ndescription: {description}\nmetadata:\n  type: {memory_type}{origin}\n---\n\n{body}\n"
         )
     }
 }
@@ -524,6 +618,17 @@ pub fn list_memories(user_dir: &Path, project_dir: &Path) -> Vec<MemoryEntry> {
     entries
 }
 
+/// List only the memories stored in one project memory directory
+/// (`<cwd>/.0xsy/memory/`), sorted by filename.
+pub fn list_project_memories(project_dir: &Path) -> Vec<MemoryEntry> {
+    scan_memory_dir(project_dir, PROJECT_SCOPE)
+}
+
+/// Number of project memory entries (excluding `MEMORY.md` and hidden state files).
+pub fn project_memory_count(project_dir: &Path) -> usize {
+    scan_memory_dir(project_dir, PROJECT_SCOPE).len()
+}
+
 /// Build the dynamic system-prompt section from the two `MEMORY.md` indexes.
 ///
 /// Returns `None` when both directories have no index entries (zero prompt pollution). The
@@ -725,6 +830,20 @@ pub fn save_memory(
     memory_type: &str,
     content: &str,
 ) -> io::Result<PathBuf> {
+    save_memory_with_origin(dir, slug, title, description, memory_type, content, None)
+}
+
+/// Like [`save_memory`], optionally recording the originating session in frontmatter
+/// (`metadata.originSessionId`). Existing callers keep the original format unchanged.
+pub fn save_memory_with_origin(
+    dir: &Path,
+    slug: &str,
+    title: &str,
+    description: &str,
+    memory_type: &str,
+    content: &str,
+    origin_session_id: Option<&str>,
+) -> io::Result<PathBuf> {
     validate_slug(slug).map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
     let description = if description.trim().is_empty() {
         description_from_body(content)
@@ -741,7 +860,13 @@ pub fn save_memory(
         title.trim().to_string()
     };
     std::fs::create_dir_all(dir)?;
-    let text = render_memory_file(slug, &description, memory_type, content);
+    let text = render_memory_file_with_origin(
+        slug,
+        &description,
+        memory_type,
+        content,
+        origin_session_id,
+    );
     let path = dir.join(format!("{slug}.md"));
     atomic_write(&path, &text)?;
     upsert_index_entry(dir, &title, slug, &description)?;

@@ -54,6 +54,7 @@ pub async fn run_repl(mut ctx: AgentContext) -> ExitCode {
         // A failed previous round can leave the history ending on a user message (e.g. the
         // tool_result message); drop trailing user messages so roles stay valid.
         ctx.trim_trailing_user_messages();
+        let memory_turn_start = ctx.messages.len();
         ctx.push_user_message(message);
 
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -73,10 +74,14 @@ pub async fn run_repl(mut ctx: AgentContext) -> ExitCode {
             finished && !failed
         });
 
-        // The loop reports errors through `AgentEvent::Error`; the return value is only used
-        // as a fallback signal if the consumer task failed.
-        let _ = run_agent_loop(&mut ctx, tx).await;
+        // The loop reports errors through `AgentEvent::Error`; schedule background memory
+        // automation only after a successful interactive turn.
+        let result = run_agent_loop(&mut ctx, tx).await;
+        let ok = result.is_ok();
         let _ = consumer.await;
+        if ok {
+            crate::memory_auto::schedule_from_context(&ctx, memory_turn_start);
+        }
     }
 
     ExitCode::SUCCESS

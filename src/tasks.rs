@@ -478,6 +478,9 @@ struct Inner {
     tasks: HashMap<String, TaskState>,
     order: Vec<String>,
     notifications: Vec<String>,
+    /// Mid-run `<subagent-message>` updates sent by children via `respond_to_parent`; drained
+    /// into the main agent's history alongside `<task-notification>` injections.
+    parent_messages: Vec<String>,
     version: u64,
 }
 
@@ -499,6 +502,7 @@ impl fmt::Debug for TaskRegistry {
         f.debug_struct("TaskRegistry")
             .field("tasks", &inner.tasks.len())
             .field("notifications", &inner.notifications.len())
+            .field("parent_messages", &inner.parent_messages.len())
             .field("version", &inner.version)
             .finish()
     }
@@ -737,9 +741,35 @@ impl TaskRegistry {
         std::mem::take(&mut inner.notifications)
     }
 
+    /// Queue a `<subagent-message>` update from a child (`respond_to_parent`) for delivery to
+    /// the main agent at its next model step / auto-continue wake.
+    pub fn push_parent_message(&self, text: String) {
+        let mut inner = self.lock();
+        inner.parent_messages.push(text);
+        self.bump(&mut inner);
+    }
+
+    /// Take every queued `<subagent-message>` update, in order.
+    pub fn drain_parent_messages(&self) -> Vec<String> {
+        let mut inner = self.lock();
+        std::mem::take(&mut inner.parent_messages)
+    }
+
     /// Whether any notification is waiting to be drained.
     pub fn has_pending_notifications(&self) -> bool {
         !self.lock().notifications.is_empty()
+    }
+
+    /// Whether any `<subagent-message>` update is waiting to be drained.
+    pub fn has_pending_parent_messages(&self) -> bool {
+        !self.lock().parent_messages.is_empty()
+    }
+
+    /// Whether the main agent has any model-only message (task notification or subagent
+    /// message) waiting to be injected.
+    pub fn has_pending_model_messages(&self) -> bool {
+        let inner = self.lock();
+        !inner.notifications.is_empty() || !inner.parent_messages.is_empty()
     }
 
     /// Number of tasks that are still active (`Pending` or `Running`).
@@ -947,6 +977,33 @@ mod tests {
         assert!(registry.complete("a1", "again").is_none());
         assert!(registry.drain_notifications().is_empty());
         assert!(!registry.mark_notified("a1"), "already notified");
+    }
+
+    #[test]
+    fn parent_messages_are_queued_drained_and_count_as_model_messages() {
+        let registry = TaskRegistry::new();
+        assert!(!registry.has_pending_parent_messages());
+        assert!(!registry.has_pending_model_messages());
+        let before = *registry.version_tx.borrow();
+        registry.push_parent_message("<subagent-message>A</subagent-message>".into());
+        registry.push_parent_message("<subagent-message>B</subagent-message>".into());
+        assert!(*registry.version_tx.borrow() > before, "pushing wakes watchers");
+        assert!(registry.has_pending_parent_messages());
+        assert!(registry.has_pending_model_messages());
+        assert!(!registry.has_pending_notifications());
+
+        let drained = registry.drain_parent_messages();
+        assert_eq!(drained.len(), 2);
+        assert!(drained[0].contains(">A<"));
+        assert!(drained[1].contains(">B<"));
+        assert!(!registry.has_pending_parent_messages());
+        assert!(!registry.has_pending_model_messages());
+
+        // Notifications also count as model messages.
+        registry.push_notification("<task-notification>x</task-notification>".into());
+        assert!(registry.has_pending_model_messages());
+        let _ = registry.drain_notifications();
+        assert!(!registry.has_pending_model_messages());
     }
 
     #[test]

@@ -497,7 +497,13 @@ fn derive_fresh_child_context(
     worktree: Option<&WorktreeIsolation>,
 ) -> AgentContext {
     let (model, llm) = resolve_child_model(parent, model_override.or(def.model.as_deref()));
-    let tools = Arc::new(filter_tools_for_agent_with_allowlist(&parent.tools, def, allowed_tools));
+    // Child-only mid-run channel to the parent (ZCode `RespondToCoordinator` equivalent):
+    // appended after the allowlist filter so every fresh child can send an update or answer
+    // a coordinator message without ending its task. Fork children intentionally keep the
+    // parent's exact tool array for prompt-cache identity.
+    let mut child_registry = filter_tools_for_agent_with_allowlist(&parent.tools, def, allowed_tools);
+    child_registry.register(Arc::new(crate::tools::RespondToParentTool::new()));
+    let tools = Arc::new(child_registry);
 
     let date = prompts::today_utc();
     let user_context = if def.omit_claude_md {
@@ -700,6 +706,7 @@ fn subagent_notes(agent_type: &str) -> String {
 - You are the `{agent_type}` subagent, running autonomously on a task delegated by a parent agent. Do not ask the user questions; if something is ambiguous, make the most reasonable assumption and note it in your report.\n\
 - Your working directory is reset between shell calls, so use absolute paths in commands and when referring to files.\n\
 - When you complete the task, respond with a concise report covering what was done and any key findings — the caller relays it to the user, so it only needs the essentials. Reference files by absolute path with line numbers where useful; include code snippets only when they are load-bearing.\n\
+- If the main agent sends you a message while you work (shown as \"Message from the main agent\"), treat it as coordinator input: answer with `respond_to_parent` when a reply is needed before finishing, then continue your task unless the main agent explicitly changed or ended it. Your normal final message is still the task report.\n\
 - Do not use emojis. Do not use a colon before tool calls."
     )
 }
@@ -1355,7 +1362,7 @@ mod tests {
         let def = parent.agents.get(EXPLORE_AGENT).unwrap().clone();
         let child = derive_child_context(&snap, &def, "find the widget", "a123");
 
-        assert_eq!(tool_names(&child), vec!["read", "glob", "grep"]);
+        assert_eq!(tool_names(&child), vec!["read", "glob", "grep", "respond_to_parent"]);
         assert!(!tool_names(&child).contains(&"agent".to_string()));
         assert_eq!(child.agent_depth, 1);
         assert_eq!(child.max_turns, DEFAULT_SUBAGENT_MAX_TURNS);
@@ -1399,7 +1406,7 @@ mod tests {
         let def = parent.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
         let child = derive_child_context(&snap, &def, "do the task", "a456");
 
-        assert_eq!(tool_names(&child), vec!["bash", "read", "write", "edit", "glob", "grep", "skill"]);
+        assert_eq!(tool_names(&child), vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "respond_to_parent"]);
         assert!(!tool_names(&child).contains(&"agent".to_string()));
         assert!(child.user_context.has_claude_md(), "general-purpose inherits CLAUDE.md");
         assert_eq!(child.user_context.claude_md.as_deref(), Some("PARENT RULES"));
@@ -1481,6 +1488,7 @@ mod tests {
         let names = tool_names(&gp_child);
         assert!(names.contains(&"mcp__fake__echo".to_string()), "{names:?}");
         assert!(names.contains(&"tool_search".to_string()), "{names:?}");
+        assert!(names.contains(&"respond_to_parent".to_string()), "fresh child gets parent channel: {names:?}");
         assert!(gp_child.tools.has_deferred_tools(), "deferred state survives the filter");
         let sdk = sdk_names(&gp_child.tools);
         assert!(!sdk.contains(&"mcp__fake__echo".to_string()), "still deferred: {sdk:?}");
@@ -1499,6 +1507,7 @@ mod tests {
         let names = tool_names(&explore_child);
         assert!(!names.contains(&"mcp__fake__echo".to_string()), "{names:?}");
         assert!(!names.contains(&"tool_search".to_string()), "{names:?}");
+        assert!(names.contains(&"respond_to_parent".to_string()), "explore child gets parent channel: {names:?}");
         assert!(!explore_child.system_prompt.render().contains("# Deferred tools"));
 
         // An allowlist that names a deferred tool explicitly activates it (the child has no
@@ -1518,7 +1527,7 @@ mod tests {
             isolation: None,
         };
         let custom_child = derive_child_context(&snap, &custom, "task", "a3");
-        assert_eq!(tool_names(&custom_child), vec!["read", "mcp__fake__echo"]);
+        assert_eq!(tool_names(&custom_child), vec!["read", "mcp__fake__echo", "respond_to_parent"]);
         assert!(
             sdk_names(&custom_child.tools).contains(&"mcp__fake__echo".to_string()),
             "explicitly allowlisted deferred tool is active"
@@ -1557,7 +1566,7 @@ mod tests {
         assert_eq!(child.model, "test-model");
         assert!(Arc::ptr_eq(&child.llm, &snap.llm));
         assert_eq!(child.max_turns, 7);
-        assert_eq!(tool_names(&child), vec!["read", "edit", "glob", "grep", "skill"]);
+        assert_eq!(tool_names(&child), vec!["read", "edit", "glob", "grep", "skill", "respond_to_parent"]);
         assert!(child.system_prompt.render().contains("CUSTOM PROMPT"));
 
         // With a factory, a different model builds a new provider through the factory.
@@ -1634,7 +1643,7 @@ mod tests {
 
         let seen = scripted.seen();
         assert_eq!(seen.len(), 1, "only the child request reached the provider");
-        assert_eq!(seen[0].tool_names, vec!["read", "glob", "grep"]);
+        assert_eq!(seen[0].tool_names, vec!["read", "glob", "grep", "respond_to_parent"]);
         assert!(seen[0].system.contains("READ-ONLY"), "{}", seen[0].system);
         let request = seen[0].messages.as_array().unwrap();
         assert_eq!(request.len(), 2, "meta message + prompt only");

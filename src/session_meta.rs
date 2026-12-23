@@ -210,7 +210,8 @@ pub fn title_from_text(text: &str) -> String {
 }
 
 fn looks_like_task_notification(text: &str) -> bool {
-    text.trim_start().starts_with("<task-notification>")
+    let trimmed = text.trim_start();
+    trimmed.starts_with("<task-notification>") || trimmed.starts_with("<subagent-message>")
 }
 
 /// Extract the first real user text from `MessageParam`s as a one-line title of at most 80
@@ -948,6 +949,7 @@ mod tests {
         .unwrap();
         let messages = vec![
             MessageParam::user("<task-notification>task finished</task-notification>"),
+            MessageParam::user("<subagent-message>child update</subagent-message>"),
             MessageParam::user(MessageContentParam::Blocks(vec![tool_result])),
             MessageParam::assistant(MessageContentParam::Blocks(vec![tool_use])),
             MessageParam::user(MessageContentParam::Blocks(vec![
@@ -972,6 +974,7 @@ mod tests {
             MessageParam::user("第一问"),
             MessageParam::assistant("回答"),
             MessageParam::user("<task-notification>task finished</task-notification>"),
+            MessageParam::user("<subagent-message>child update</subagent-message>"),
             MessageParam::user(MessageContentParam::Blocks(vec![tool_result])),
             MessageParam::user(MessageContentParam::Blocks(vec![
                 serde_json::from_value(json!({
@@ -1034,12 +1037,14 @@ mod tests {
         // Short conversations are returned whole; notifications and continue prompts skipped.
         let short = vec![
             MessageParam::user("<task-notification>x</task-notification>"),
+            MessageParam::user("<subagent-message>child update</subagent-message>"),
             MessageParam::user(CONTINUE_PROMPT),
             MessageParam::user("短问题"),
             MessageParam::assistant("短回答"),
         ];
         let short_excerpt = conversation_excerpt(&short, 1500);
         assert!(!short_excerpt.contains("task-notification"));
+        assert!(!short_excerpt.contains("subagent-message"));
         assert!(!short_excerpt.contains("请继续完成"));
         assert!(short_excerpt.contains("用户：短问题"));
         assert!(short_excerpt.contains("助手：短回答"));

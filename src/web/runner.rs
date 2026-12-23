@@ -281,7 +281,7 @@ pub(crate) fn wake_if_idle(slot: &Arc<SessionSlot>, session_id: &str) {
         let has_work = !coord.interrupts.is_empty()
             || !slot.inbox.lock().await.is_empty()
             || has_pending_rich(&slot)
-            || slot.tasks.has_pending_notifications();
+            || slot.tasks.has_pending_model_messages();
         if !has_work {
             return;
         }
@@ -345,7 +345,7 @@ async fn run_supervisor(
                         NextAction::Interrupt(message)
                     } else if !slot.inbox.lock().await.is_empty() {
                         NextAction::Continuation
-                    } else if slot.tasks.has_pending_notifications() {
+                    } else if slot.tasks.has_pending_model_messages() {
                         NextAction::AutoContinue
                     } else {
                         // Idle: store the context back while still holding `coord` so a

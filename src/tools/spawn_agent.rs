@@ -31,10 +31,11 @@ use std::path::PathBuf;
 pub const AGENT_DESCRIPTION: &str = "Launch a subagent to work on a self-contained task and return its final report. \
 Subagents run in the background by default: the call returns immediately with an `agentId` and `output_file`, you \
 continue working, and the user can keep chatting with you while the subagent runs. When it finishes, a \
-`<task-notification>` with the result is delivered to your conversation. Use `task_output` to wait for a background \
-agent and read its output when you need the result now, `task_stop` to stop a background agent, and `send_message` to \
-continue an existing agent. Pass `run_in_background: false` only for short tasks where you need the result \
-immediately in this same turn: the call then blocks until the subagent finishes and returns its report directly. \
+`<task-notification>` with the result is delivered to your conversation. After launching background agents, end your \
+turn with a short status update and let `<task-notification>` auto-continue; do NOT hold the session run open with a \
+long blocking `task_output` wait (`block=true`). Use `task_output` with `block=false` for a quick status check, \
+`task_stop` to stop a background agent, and `send_message` to continue an existing agent. Pass `run_in_background: false` only for short tasks where you need the result \
+immediately in this same turn: the call then blocks until the subagent finishes and returns its report directly (auto-continue web sessions ignore `run_in_background: false` and always launch in the background). \
 The subagent starts with a fresh conversation by default: it cannot see your history, so the `prompt` must contain \
 everything it needs (goal, relevant file paths, what you already ruled out, and what to report back). Use subagents \
 to parallelize independent work, to search broadly, or to keep large intermediate tool output out of your context. \
@@ -191,16 +192,22 @@ fn parse_input(input: &Value) -> Result<ParsedAgentInput, String> {
 
 /// Whether an agent call runs in the background.
 ///
-/// An explicit `run_in_background` in the tool input wins; otherwise the call is async when
-/// the definition sets `background: true` or the session config defaults to background
-/// (`agent_background_default`, true by default). Coordinator mode always forces async.
+/// An explicit `run_in_background` in the tool input wins in normal CLI sessions; otherwise
+/// the call is async when the definition sets `background: true` or the session config
+/// defaults to background (`agent_background_default`, true by default). Coordinator mode
+/// and auto-continue sessions (web, `wait_background_on_end == false`) always force async,
+/// matching ZCode v4's hard always-background Agent tool so the main session never blocks on
+/// a synchronous worker.
 fn should_run_async(
     run_in_background: Option<bool>,
     def_background: bool,
     default_background: bool,
     coordinator_mode: bool,
+    wait_background_on_end: bool,
 ) -> bool {
-    coordinator_mode || run_in_background.unwrap_or(def_background || default_background)
+    coordinator_mode
+        || !wait_background_on_end
+        || run_in_background.unwrap_or(def_background || default_background)
 }
 
 #[async_trait]
@@ -281,6 +288,7 @@ impl Tool for SpawnAgentTool {
             def.background,
             parent.agent_background_default,
             parent.coordinator_mode,
+            parent.wait_background_on_end,
         );
         if should_run_async {
             let launch = launch_async_subagent(parent, &def, &parsed.prompt, options)
@@ -549,7 +557,7 @@ mod tests {
         assert!(child.system.contains("Today's date: 20"), "{}", child.system);
         assert!(child.system.contains("Model: test-model"), "{}", child.system);
         assert!(!child.system.contains("parent system prompt"));
-        assert_eq!(child.tool_names, vec!["read", "glob", "grep"], "explore tool pool");
+        assert_eq!(child.tool_names, vec!["read", "glob", "grep", "respond_to_parent"], "explore tool pool");
         assert!(!child.tool_names.iter().any(|name| name == "agent"));
         let child_messages = child.messages.as_array().unwrap();
         assert_eq!(child_messages.len(), 2, "child meta message + its own prompt only");
@@ -653,7 +661,7 @@ mod tests {
         let child_t1 = &seen[1];
         assert_eq!(
             child_t1.tool_names,
-            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate"],
+            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "respond_to_parent"],
             "general-purpose keeps all tools except agent"
         );
         assert!(child_t1.system.contains("general-purpose subagent"), "{}", child_t1.system);
@@ -1440,7 +1448,7 @@ mod tests {
         // Subagents still get only their allowed tools: no agent tool, no task tools.
         let seen = child_provider.seen();
         assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].tool_names, vec!["read", "glob", "grep"]);
+        assert_eq!(seen[0].tool_names, vec!["read", "glob", "grep", "respond_to_parent"]);
         assert!(seen[0].system.contains("Background worker prompt."), "{}", seen[0].system);
     }
 
@@ -1636,7 +1644,10 @@ mod tests {
         let second = seen[1].messages.as_array().unwrap();
         let last = second.last().unwrap();
         assert_eq!(last["role"], "user");
-        assert_eq!(last["content"], "please also check the docs");
+        assert_eq!(
+            last["content"],
+            "Message from the main agent:\nplease also check the docs\n\nIf this asks for a reply before you finish, respond with `respond_to_parent`; otherwise continue your task unless the main agent explicitly changed or ended it."
+        );
 
         let notifications = ctx.tasks.drain_notifications();
         assert_eq!(notifications.len(), 1);
@@ -1717,7 +1728,7 @@ mod tests {
         assert!(resumed_request.len() >= 4, "meta + user + assistant + follow-up user: {}", resumed_request.len());
         // Same agent type / system prompt / tool pool as the original run.
         assert!(seen[1].system.contains("READ-ONLY"), "{}", seen[1].system);
-        assert_eq!(seen[1].tool_names, vec!["read", "glob", "grep"]);
+        assert_eq!(seen[1].tool_names, vec!["read", "glob", "grep", "respond_to_parent"]);
 
         // Transcript + metadata were updated in place (same id, same directory).
         let transcript = std::fs::read_to_string(&jsonl_path).unwrap();
@@ -2074,17 +2085,21 @@ mod tests {
     #[test]
     fn should_run_async_is_forced_by_coordinator_mode() {
         // Explicit input wins over definition and config defaults.
-        assert!(!should_run_async(Some(false), false, true, false));
-        assert!(!should_run_async(Some(false), true, true, false), "explicit false runs synchronously");
-        assert!(should_run_async(Some(true), false, false, false));
+        assert!(!should_run_async(Some(false), false, true, false, true));
+        assert!(!should_run_async(Some(false), true, true, false, true), "explicit false runs synchronously");
+        assert!(should_run_async(Some(true), false, false, false, true));
         // Omitted flag falls back to definition `background` or the session default.
-        assert!(should_run_async(None, false, true, false));
-        assert!(should_run_async(None, true, false, false));
-        assert!(!should_run_async(None, false, false, false));
+        assert!(should_run_async(None, false, true, false, true));
+        assert!(should_run_async(None, true, false, false, true));
+        assert!(!should_run_async(None, false, false, false, true));
         // Coordinator mode always forces async.
-        assert!(should_run_async(None, false, false, true), "coordinator mode forces async");
-        assert!(should_run_async(Some(false), false, false, true), "coordinator mode forces async");
-        assert!(should_run_async(Some(true), false, false, true));
+        assert!(should_run_async(None, false, false, true, true), "coordinator mode forces async");
+        assert!(should_run_async(Some(false), false, false, true, true), "coordinator mode forces async");
+        assert!(should_run_async(Some(true), false, false, true, true));
+        // Auto-continue sessions (web: wait_background_on_end=false) always force async,
+        // even when the model explicitly asks for a synchronous call.
+        assert!(should_run_async(Some(false), false, false, false, false), "auto-continue forces async");
+        assert!(should_run_async(None, false, false, false, false));
     }
 
     #[tokio::test]
@@ -2213,7 +2228,7 @@ mod tests {
         assert!(seen[0].system.contains("general-purpose subagent"), "{}", seen[0].system);
         assert_eq!(
             seen[0].tool_names,
-            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate"]
+            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "respond_to_parent"]
         );
         assert!(!seen[0].tool_names.contains(&"agent".to_string()));
     }
@@ -2441,5 +2456,73 @@ mod tests {
         assert!(tool.validate_input(&bad, &tool_ctx).is_err());
         let r_err = tool.call(bad, &tool_ctx).await.unwrap_err();
         assert!(r_err.to_string().contains("effort"), "{r_err}");
+    }
+
+    #[tokio::test]
+    async fn auto_continue_session_forces_async_launch_and_blocks_blocking_task_output() {
+        let dir = TempDir::new("auto-continue-async");
+        let transcripts = dir.path().join("transcripts");
+        let child_provider = Arc::new(ScriptedProvider::new(vec![end_turn_reply("background done")]));
+        let mut ctx = parent_with_agent_tool(
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            &dir,
+            &transcripts,
+        );
+        ctx.wait_background_on_end = false;
+        ctx.agent_background_default = false;
+        ctx.llm_factory = Some(child_model_factory(child_provider.clone()));
+        let tool = SpawnAgentTool::with_transcript_dir(&transcripts);
+        let tool_ctx = tool_ctx_for(&ctx);
+
+        // Explicit run_in_background=false is ignored in auto-continue (web) sessions.
+        let result = tool
+            .call(
+                json!({
+                    "description": "forced background",
+                    "prompt": "do work",
+                    "subagent_type": "general-purpose",
+                    "model": "child-model",
+                    "run_in_background": false
+                }),
+                &tool_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        assert!(
+            result.content.starts_with("Async agent launched successfully.\n"),
+            "auto-continue forces background: {}",
+            result.content
+        );
+        let id = agent_id_from_result(&result.content);
+        let state = ctx.tasks.wait_for_terminal(&id, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(state.status, TaskStatus::Completed);
+        assert_eq!(state.result.as_deref(), Some("background done"));
+
+        // A blocking task_output wait on a running agent is rejected in auto-continue
+        // sessions; non-blocking status peeks still work.
+        let mut running = crate::tasks::TaskState::new_agent(
+            "slow-auto",
+            "long worker",
+            "general-purpose",
+            "test-model",
+            transcripts.join("slow-auto.jsonl"),
+        );
+        running.status = TaskStatus::Running;
+        ctx.tasks.register(running);
+        let tctx = tool_ctx_for(&ctx);
+        let blocked = TaskOutputTool::new()
+            .call(json!({"task_id": "slow-auto", "block": true, "timeout_ms": 5_000}), &tctx)
+            .await
+            .unwrap();
+        assert!(blocked.is_error, "{}", blocked.content);
+        assert!(blocked.content.contains("blocking waits on background agents are disabled"), "{}", blocked.content);
+        assert!(blocked.content.contains("block=false"), "{}", blocked.content);
+        let peek = TaskOutputTool::new()
+            .call(json!({"task_id": "slow-auto", "block": false}), &tctx)
+            .await
+            .unwrap();
+        assert!(!peek.is_error, "{}", peek.content);
+        assert!(peek.content.contains("Status: running"), "{}", peek.content);
     }
 }

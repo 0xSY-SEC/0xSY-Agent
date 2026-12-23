@@ -142,6 +142,8 @@ export function collectSubagentTools(items: TimelineItem[]): ToolItem[] {
 // ---------------------------------------------------------------------------
 
 const TASK_NOTIFICATION_BLOCK_RE = /<task-notification>[\s\S]*?<\/task-notification>/gi;
+/** Mid-run child → parent updates injected via `respond_to_parent` (model-only, never a user bubble). */
+const SUBAGENT_MESSAGE_BLOCK_RE = /<subagent-message>[\s\S]*?<\/subagent-message>/gi;
 
 function extractXmlTag(inner: string, tag: string): string | undefined {
   const match = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, "i").exec(inner);
@@ -206,10 +208,10 @@ export function extractTaskNotifications(messages: RawMessage[]): TaskNotificati
   return notifications;
 }
 
-/** Remove `<task-notification>` blocks from user-visible text; other text is left untouched. */
+/** Remove `<task-notification>` / `<subagent-message>` model-only blocks from user-visible text. */
 export function stripTaskNotifications(text: string): string {
-  if (typeof text !== "string" || !/<task-notification>/i.test(text)) return text;
-  const stripped = text.replace(TASK_NOTIFICATION_BLOCK_RE, "").trim();
+  if (typeof text !== "string" || !/<(?:task-notification|subagent-message)>/i.test(text)) return text;
+  const stripped = text.replace(TASK_NOTIFICATION_BLOCK_RE, "").replace(SUBAGENT_MESSAGE_BLOCK_RE, "").trim();
   return stripped.replace(/\n{3,}/g, "\n\n");
 }
 

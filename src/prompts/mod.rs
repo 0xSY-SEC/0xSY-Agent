@@ -75,6 +75,10 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> SystemPrompt {
 
     // Static, cacheable prefix — order is fixed (design doc §3.2 table, rows 1–7).
     prompt.push_static(static_sections::intro());
+    // Root agents that can delegate get the main-agent "dispatch and advise only" role.
+    if let Some(role) = static_sections::main_agent_role(&input.tool_names) {
+        prompt.push_static(role);
+    }
     prompt.push_static(static_sections::system());
     prompt.push_static(static_sections::doing_tasks());
     prompt.push_static(static_sections::actions());
@@ -244,6 +248,38 @@ mod tests {
         assert!(rendered.contains("`bash`"));
         assert!(!rendered.contains("`glob`"));
         assert!(!rendered.contains("`skill`"));
+    }
+
+    #[test]
+    fn main_agent_role_section_only_appears_with_agent_tool() {
+        let without = build_system_prompt(&test_input()).render();
+        assert!(!without.contains("# Main agent role"), "{without}");
+
+        let mut input = test_input();
+        input.tool_names = vec![
+            "bash".into(),
+            "read".into(),
+            "grep".into(),
+            "browser".into(),
+            "traffic_query".into(),
+            "agent".into(),
+            "send_message".into(),
+            "task_output".into(),
+            "task_stop".into(),
+        ];
+        let prompt = build_system_prompt(&input);
+        let rendered = prompt.render();
+        assert!(rendered.contains("# Main agent role: dispatch and advise only"), "{rendered}");
+        assert!(rendered.contains("do NOT execute tasks yourself"), "{rendered}");
+        assert!(rendered.contains("Only tools you call yourself") || rendered.contains("The only tools you call yourself"), "{rendered}");
+        for tool in ["agent", "task_output", "task_stop", "send_message"] {
+            assert!(rendered.contains(&format!("`{tool}`")), "missing `{tool}`");
+        }
+        // The role section is the first static section after intro and is cache-stable.
+        assert_eq!(prompt.static_sections().len(), 8, "eight static sections for a main agent with `agent`");
+        assert!(prompt.static_sections()[0].contains("0xSY-Agent"));
+        assert!(prompt.static_sections()[1].starts_with("# Main agent role"));
+        assert!(prompt.static_sections()[2].starts_with("# System"));
     }
 
     #[test]

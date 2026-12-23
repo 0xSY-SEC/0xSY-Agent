@@ -12,6 +12,7 @@ pub mod mcp_resources;
 pub mod memory;
 pub mod orchestrator;
 pub mod registry;
+pub mod respond_to_parent;
 pub mod send_message;
 pub mod skill;
 pub mod spawn_agent;
@@ -41,6 +42,7 @@ pub use orchestrator::{
     MAX_CONCURRENT_TOOL_CALLS, ToolBatch, execute_tool_uses, partition_tool_calls,
 };
 pub use registry::ToolRegistry;
+pub use respond_to_parent::RespondToParentTool;
 pub use send_message::SendMessageTool;
 pub use skill::SkillTool;
 pub use spawn_agent::SpawnAgentTool;

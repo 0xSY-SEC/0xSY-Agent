@@ -394,7 +394,7 @@ pub async fn run_agent_loop(
                 // parent's queue.
                 if ctx.agent_depth == 0
                     && ctx.wait_background_on_end
-                    && (ctx.tasks.running_count() > 0 || ctx.tasks.has_pending_notifications())
+                    && (ctx.tasks.running_count() > 0 || ctx.tasks.has_pending_model_messages())
                 {
                     wait_for_background_tasks(ctx).await;
                     if inject_task_notifications(ctx) > 0 {
@@ -569,23 +569,39 @@ async fn drain_inbox(ctx: &mut AgentContext, tx: &mpsc::UnboundedSender<AgentEve
     for message in queued {
         if ctx.agent_depth == 0 {
             let _ = tx.send(AgentEvent::InboxMessage { text: message.clone() });
+            ctx.messages.push(MessageParam::user(message));
+        } else {
+            // Child inbox: messages come from the main agent's `send_message`. Mark the
+            // channel clearly (ZCode's "Message from coordinator") so the subagent treats it
+            // as coordinator input and can answer mid-task with `respond_to_parent`.
+            let wrapped = format!(
+                "Message from the main agent:\n{message}\n\nIf this asks for a reply before you finish, respond with `respond_to_parent`; otherwise continue your task unless the main agent explicitly changed or ended it."
+            );
+            ctx.messages.push(MessageParam::user(wrapped));
         }
-        ctx.messages.push(MessageParam::user(message));
     }
     if let Some(task_id) = &ctx.task_id {
         ctx.tasks.clear_pending_messages(task_id);
     }
 }
 
-/// Drain queued `<task-notification>` strings into history as user messages. Returns how
-/// many messages were injected.
+/// Drain queued model-only messages (finished-task `<task-notification>` blocks plus
+/// mid-run `<subagent-message>` updates from `respond_to_parent`) into the main agent's
+/// history as a single batched user message. Batching keeps one model step for a burst of
+/// workers finishing together (ZCode's notification batch) and preserves order:
+/// task notifications first, then subagent messages. Returns how many messages were
+/// folded into the injected message.
 fn inject_task_notifications(ctx: &mut AgentContext) -> usize {
-    let notifications = ctx.tasks.drain_notifications();
-    let count = notifications.len();
-    for notification in notifications {
-        tracing::debug!(chars = notification.len(), "injecting task notification");
-        ctx.messages.push(MessageParam::user(notification));
+    let mut notifications = ctx.tasks.drain_notifications();
+    let parent_messages = ctx.tasks.drain_parent_messages();
+    let count = notifications.len() + parent_messages.len();
+    if count == 0 {
+        return 0;
     }
+    notifications.extend(parent_messages);
+    let batched = notifications.join("\n\n");
+    tracing::debug!(count, chars = batched.len(), "injecting batched task/subagent notifications");
+    ctx.messages.push(MessageParam::user(batched));
     count
 }
 
@@ -2258,6 +2274,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn child_inbox_message_is_wrapped_as_main_agent_input() {
+        let provider = ScriptedProvider::new(vec![]);
+        let mut ctx = test_ctx(provider, 3);
+        ctx.agent_depth = 1;
+        let inbox = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        inbox.lock().await.push("please also check the docs".to_string());
+        ctx.inbox = Some(Arc::clone(&inbox));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        drain_inbox(&mut ctx, &tx).await;
+        assert!(inbox.lock().await.is_empty());
+        let last = ctx.messages.last().expect("inbox message injected");
+        let text = message_text(last);
+        assert!(text.starts_with("Message from the main agent:\n"), "{text}");
+        assert!(text.contains("please also check the docs"), "{text}");
+        assert!(text.contains("respond_to_parent"), "{text}");
+        // Only the main agent emits InboxMessage UI events.
+        assert!(!drain(&mut rx).iter().any(|event| matches!(event, AgentEvent::InboxMessage { .. })));
+    }
+
+    #[test]
+    fn batched_task_and_subagent_messages_are_injected_as_one_user_message() {
+        let provider = ScriptedProvider::new(vec![]);
+        let mut ctx = test_ctx(provider, 3);
+        let before = ctx.messages.len();
+        ctx.tasks.push_notification(
+            "<task-notification>\n<task-id>t1</task-id>\n</task-notification>".into(),
+        );
+        ctx.tasks.push_notification(
+            "<task-notification>\n<task-id>t2</task-id>\n</task-notification>".into(),
+        );
+        ctx.tasks.push_parent_message(
+            "<subagent-message>\n<message>progress</message>\n</subagent-message>".into(),
+        );
+        let count = inject_task_notifications(&mut ctx);
+        assert_eq!(count, 3);
+        assert_eq!(ctx.messages.len(), before + 1, "one batched user message");
+        let text = message_text(ctx.messages.last().unwrap());
+        let t1 = text.find("<task-id>t1</task-id>").expect("t1 present");
+        let t2 = text.find("<task-id>t2</task-id>").expect("t2 present");
+        let msg = text.find("<subagent-message>").expect("subagent message present");
+        assert!(text.starts_with("<task-notification>\n"), "{text}");
+        assert!(t1 < t2 && t2 < msg, "notifications first, then subagent messages: {text}");
+        assert_eq!(inject_task_notifications(&mut ctx), 0, "queues drained");
+    }
+
+    #[tokio::test]
     async fn wait_background_on_end_false_finishes_without_waiting_and_keeps_notifications() {
         let provider = ScriptedProvider::new(vec![ScriptedReply::Message {
             deltas: vec!["launched".into()],
@@ -2300,8 +2362,11 @@ mod tests {
         let events = drain(&mut rx);
         assert!(!events.iter().any(|event| matches!(event, AgentEvent::InboxMessage { .. })));
         assert!(
-            ctx.messages.iter().any(|message| message_text(message) == "child msg"),
-            "inbox message still enters the subagent history"
+            ctx.messages.iter().any(|message| {
+                let text = message_text(message);
+                text.contains("Message from the main agent:") && text.contains("child msg")
+            }),
+            "wrapped inbox message still enters the subagent history"
         );
     }
 

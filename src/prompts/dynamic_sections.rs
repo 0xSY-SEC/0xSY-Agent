@@ -22,7 +22,7 @@ pub fn session_guidance(tool_names: &[String]) -> Option<String> {
     }
     if has_tool(tool_names, TOOL_AGENT) {
         items.push(
-            "When you use the `agent` tool, the subagent's results are not shown to the user directly — relay what matters in your own text. Subagents run in the background by default and report back via `<task-notification>`; the user can keep chatting while they run. Use `task_output` when you need the result now, `task_stop` to stop a background agent, `send_message` to continue one, and pass `run_in_background: false` for short tasks whose result you need immediately. If you delegate research to a subagent, do not also perform the same searches yourself."
+            "When you use the `agent` tool, the subagent's results are not shown to the user directly — relay what matters in your own text. Subagents run in the background by default and report back via `<task-notification>`; the user can keep chatting while they run. After launching background workers, end your turn with a brief status update and let `<task-notification>` auto-continue — do NOT hold the session open with a long blocking `task_output` wait (`block: true`). Use `task_output` with `block: false` for a quick status check, `task_stop` to stop a background agent, `send_message` to continue one, and pass `run_in_background: false` only for short tasks whose result you need immediately in the same turn. If you delegate research to a subagent, do not also perform the same searches yourself."
                 .to_string(),
         );
     }
@@ -149,6 +149,8 @@ mod tests {
         let guidance = session_guidance(&all).unwrap();
         assert!(guidance.contains("`agent`"));
         assert!(guidance.contains("`skill`"));
+        assert!(guidance.contains("do NOT hold the session open"), "{guidance}");
+        assert!(guidance.contains("block: false"), "{guidance}");
     }
 
     #[test]

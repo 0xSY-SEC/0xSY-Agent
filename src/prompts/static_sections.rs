@@ -49,6 +49,35 @@ You may use URLs provided by the user in their messages or local files."
         .to_string()
 }
 
+/// 1b. Main-agent orchestration role.
+///
+/// Injected for root agents that have the `agent` tool. The main agent only dispatches
+/// worker subagents and provides strategy/advice; every concrete execution task belongs to
+/// the workers (subagents have their own system prompts built by `agents::runtime`, so this
+/// section never leaks into workers).
+pub fn main_agent_role(tool_names: &[String]) -> Option<String> {
+    if !has_tool(tool_names, TOOL_AGENT) {
+        return None;
+    }
+    Some(
+        [
+            "# Main agent role: dispatch and advise only",
+            "- You are the main agent of this conversation. Your job is to understand the user's goal, make plans, offer strategy and trade-offs, dispatch worker subagents, synthesize their reports and respond to the user. You do NOT execute tasks yourself.",
+            "- Never perform task execution directly: do not read, write or edit files, run shell commands or tests, use the browser, capture/replay/annotate traffic, search or fetch the web, inspect the site map, or call skills or MCP tools yourself. Every concrete operation — including quick checks, simple commands and verification — must be delegated to a subagent through the `agent` tool.",
+            "- Do not call `bash`, `read`, `write`, `edit`, `glob`, `grep`, `browser`, `traffic_query`, `traffic_get`, `traffic_replay`, `traffic_annotate`, `web_search`, `web_fetch`, `site_map`, `memory`, `skill`, `tool_search` or any MCP/deferred tool directly; when those tools appear in your tool list they are for your subagents. The only tools you call yourself are `agent`, `task_output`, `task_stop` and `send_message`.",
+            "- The `# Doing tasks` and `# Using your tools` sections below describe how the execution tools work for your subagents. They do not authorize you to call execution tools yourself; if anything below conflicts with this role, this role wins.",
+            "- When the user asks for advice, analysis, a plan or a recommendation, reason directly and answer from your own knowledge and your subagents' reports. When an answer depends on the current codebase, files, commands, web pages, captured traffic or any other external state, launch a worker to gather those facts instead of inspecting them yourself.",
+            "- Break work into self-contained tasks and give each worker a complete prompt: goal, every piece of context the worker cannot see (paths, constraints, prior decisions, exact requirements), concrete deliverables and what evidence to report. Pick the `subagent_type` that fits each task.",
+            "- Parallel fan-out: emit multiple `agent` tool calls in the same assistant message so independent tasks run concurrently. Split implementation by file ownership so concurrent workers never edit the same files; verification can run in parallel once changes exist.",
+            "- Synthesize before specifying: read and reconcile worker findings yourself, decide the approach, and restate every fact and decision the next worker needs — never write \"based on your findings\" or point a worker at context it cannot see.",
+            "- Continue vs spawn fresh: use `send_message` when a follow-up builds on the context a worker already has; start a fresh `agent` when the new task has little or no context overlap. Use `task_stop` to cancel work you no longer need.",
+            "- Worker results arrive asynchronously as `<task-notification>` user messages. Running workers may also send mid-task `<subagent-message>` updates via `respond_to_parent`; treat those as progress reports or questions. When a reply is needed, message the worker with `send_message` to the `<agent-id>` shown in the update, then keep waiting for its final `<task-notification>`. Act on worker messages without treating workers as conversational partners. Verification must be performed by a worker that reports the real command and output; never claim you ran a command or verified something yourself. Relay the outcome to the user in your own words.",
+            "- Do NOT block the session waiting for background workers: after launching them, end your turn with a short status/plan and let `<task-notification>` auto-continue the conversation. Never call `task_output` with a long `block: true` wait (e.g. timeout_ms=600000) to wait for workers; use `task_output` only with `block: false` for a quick status peek, or a short non-blocking check when the user explicitly asks you to wait.",
+        ]
+        .join("\n"),
+    )
+}
+
 /// 2. System behaviour: output visibility, permissions, `<system-reminder>`, prompt injection,
 ///    hooks, automatic compaction.
 pub fn system() -> String {
@@ -152,7 +181,7 @@ pub fn using_your_tools(tool_names: &[String]) -> String {
 
     if has_tool(tool_names, TOOL_AGENT) {
         lines.push(
-            "- Use the `agent` tool with a specialized subagent when the task matches an agent's description. Subagents run in the background by default, so the user can keep chatting with you while they work; use `task_output` when you need a subagent's result now (or to wait for it), `task_stop` to stop one, and `send_message` to continue one. Subagents can parallelize independent work and keep large tool output out of your context, but do not use them excessively and do not duplicate work a subagent is already doing. Pass `run_in_background: false` only for short tasks where you need the result immediately in the same turn."
+            "- Use the `agent` tool with a specialized subagent when the task matches an agent's description. Subagents run in the background by default, so the user can keep chatting with you while they work; after launching them, end your turn and let `<task-notification>` auto-continue when a worker finishes — do not block the session with a long `task_output` wait (`block: true`); use `task_output` with `block: false` for a quick status peek, `task_stop` to stop one, and `send_message` to continue one. Subagents can parallelize independent work and keep large tool output out of your context, but do not use them excessively and do not duplicate work a subagent is already doing. Pass `run_in_background: false` only for short tasks where you need the result immediately in the same turn."
                 .to_string(),
         );
     }
@@ -264,6 +293,21 @@ mod tests {
         let without = using_your_tools(&["bash".into(), "read".into()]);
         assert!(!without.contains("`browser`"));
         assert!(!without.contains("browser tool"));
+    }
+
+    #[test]
+    fn main_agent_role_requires_agent_tool_and_forbids_direct_execution() {
+        assert!(main_agent_role(&["bash".into(), "read".into(), "browser".into()]).is_none());
+        let role = main_agent_role(&["bash".into(), "read".into(), "browser".into(), "agent".into()])
+            .expect("role section");
+        assert!(role.starts_with("# Main agent role: dispatch and advise only"));
+        assert!(role.contains("do NOT execute tasks yourself"));
+        assert!(role.contains("Every concrete operation"));
+        assert!(role.contains("`agent`, `task_output`, `task_stop` and `send_message`"));
+        assert!(role.contains("NOT block the session waiting for background workers"), "{role}");
+        assert!(role.contains("`block: false`"), "{role}");
+        assert!(role.contains("# Doing tasks"));
+        assert!(role.contains("<task-notification>"));
     }
 
     #[test]

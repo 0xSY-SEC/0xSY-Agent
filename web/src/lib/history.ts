@@ -188,7 +188,7 @@ export function historyToTimeline(messages: RawMessage[]): TimelineItem[] {
 
     if (role === "user") {
       if (typeof content === "string") {
-        // `<task-notification>` blocks are backend bookkeeping, never user-visible bubbles.
+        // `<task-notification>` / `<subagent-message>` blocks are backend bookkeeping, never user-visible bubbles.
         appendUserItem(stripTaskNotifications(content), [], i);
         continue;
       }

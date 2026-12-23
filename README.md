@@ -60,6 +60,8 @@
 - **一个循环，多个实例**：子 Agent 与主 Agent 共用同一套 `agent_loop` 与工具编排器，各自拥有独立的系统提示词、消息历史、工具池与权限上下文。内置 `general-purpose`、`explore` 与联网调研专用的 `research` 三种子 Agent 类型（`research` 内置 `web_search`/`web_fetch`/`browser`/流量工具白名单、无 shell 与写文件权限，默认后台运行，输出带引用的中文报告）。
 - **后台并行与前台同步**：`agent` 工具支持 `run_in_background`（立即返回任务句柄继续干活）与同步等待；支持 `general-purpose`、只读 `explore` 与项目/用户自定义 `.0xsy/agents/*.md`、`~/.0xsy/agents/*.md` 智能体定义（`model`、`effort`、`max_turns`、`tools` 白名单、`context: fresh|fork`、`isolation: worktree`）。
 - **事件转发与自动续跑**：子 Agent 的事件流通过 `subagent_event` 实时转发到父会话 SSE；后台任务完成生成 `<task-notification>` 驱动 supervisor 自动续跑汇报，用户可在子 Agent 运行期间继续插话（排队 `queue` / 打断 `interrupt`）。
+- **主/子 Agent 调度通信（参照 ZCode v4.0.0）**：Web 自动续跑会话中 `agent` 一律后台派发并拦截 `task_output(block=true)` 长阻塞；子 Agent 新增 `respond_to_parent` 在运行中回传 `<subagent-message>`，主 Agent 将完成通知与子消息按顺序合并为单条合成消息注入；子 Agent 收到的 `send_message` 标注为来自主 Agent 的协调输入；Web supervisor 监听子消息唤醒空闲会话，历史/标题/摘要自动隐藏模型专用消息块（详见开发设计文档 §16.18）。
+- **主 Agent 默认只调度与出谋划策**：根 Agent 注册了 `agent` 工具时，系统提示词在身份段之后注入 `# Main agent role: dispatch and advise only`：明确要求主 Agent 不执行具体任务（不直接读/写文件、跑 shell/测试、用浏览器、抓包/重放流量、联网搜索、查路径图或调 skill/MCP），只允许直接调用 `agent` / `send_message` / `task_stop` / `task_output`；所有执行都拆成自包含任务交给子 Agent，主 Agent 负责规划、并行派发、综合子 Agent 报告、要求证据验证并用中文向用户汇报与出谋划策。该段仅注入根 Agent（子 Agent 走独立的 `agents::runtime` 提示词构建，不受影响）。派发后台子 Agent 后主 Agent 必须结束本轮并等待 `<task-notification>` 自动续跑，禁止用 `task_output(block=true)` 长阻塞拖住会话（`agent` / `task_output` 工具描述与 session guidance 同步提示）。
 - **Coordinator 模式**：`--coordinator` 启动纯调度根 Agent（仅保留 `agent` / `send_message` / `task_stop` / `task_output` 工具）。
 
 ### 2. 多 Agent 浏览器隔离（多 Agent 控浏览器不打架）
@@ -460,7 +462,7 @@ cd ..
 ## 测试与验收
 
 ```bash
-# 1. Rust 全量单元与集成测试（当前主干 779 lib + 3 bin = 782 测试全绿，全部离线 mock 不依赖外网）
+# 1. Rust 全量单元与集成测试（当前主干 789 lib + 3 bin = 792 测试全绿，全部离线 mock 不依赖外网）
 cargo test
 
 # 2. Sidecar Python 冒烟测试（Linux/WSL，需先 uv sync）

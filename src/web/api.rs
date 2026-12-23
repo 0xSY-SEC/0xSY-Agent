@@ -191,7 +191,8 @@ pub(crate) fn extract_title(messages: &[Value]) -> String {
             _ => None,
         };
         if let Some(text) = text {
-            if text.trim_start().starts_with("<task-notification>") {
+            let trimmed = text.trim_start();
+            if trimmed.starts_with("<task-notification>") || trimmed.starts_with("<subagent-message>") {
                 continue;
             }
             let title = normalize_title(text);

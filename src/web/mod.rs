@@ -393,7 +393,7 @@ impl SessionSlot {
                     Ok(()) => {
                         let Some(slot) = weak.upgrade() else { break };
                         runner::publish_tasks_snapshot(&slot);
-                        if slot.tasks.has_pending_notifications() {
+                        if slot.tasks.has_pending_model_messages() {
                             runner::wake_if_idle(&slot, &session_id);
                         }
                     }

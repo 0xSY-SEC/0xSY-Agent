@@ -36,7 +36,12 @@ launched with the `agent` tool and `run_in_background=true`, or a background com
 reads incremental log output from byte `offset` (default 0, use `next_offset` from the previous read to \
 continue without re-reading bytes), up to `limit_bytes` (default 32768, clamped to 1024..=131072); with \
 `block=true` waits up to 5s (or `timeout_ms` if smaller) for new output or completion. Set `block=false` to \
-return the current status and any new output immediately.";
+return the current status and any new output immediately. IMPORTANT: a long `block=true` wait keeps the whole \
+session run busy. After dispatching background agents, do NOT use a long blocking `task_output` to wait for them: \
+end your turn with a brief status update and let `<task-notification>` auto-continue when a worker finishes. Use \
+`block=false` for a quick status peek; reserve `block=true` for when the user explicitly asks you to wait. In \
+auto-continue sessions (web), blocking waits on background agents are disabled: use `block=false` and end your \
+turn so the session can wake on `<task-notification>`.";
 
 /// Input schema for the `task_output` tool.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -301,14 +306,11 @@ impl Tool for TaskOutputTool {
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
         let parsed = parse_input(&input).map_err(ToolError::new)?;
         let registry = registry(ctx)?;
-        if registry.get(&parsed.task_id).is_none() {
-            return Err(ToolError::new(format!(
-                "task_output: unknown task id `{}`",
-                parsed.task_id
-            )));
-        }
+        let initial = registry.get(&parsed.task_id).ok_or_else(|| {
+            ToolError::new(format!("task_output: unknown task id `{}`", parsed.task_id))
+        })?;
 
-        if let Some(initial) = registry.get(&parsed.task_id).filter(|t| t.kind == TaskKind::Bash) {
+        if initial.kind == TaskKind::Bash {
             let slice = read_bash_log(
                 registry,
                 &initial,
@@ -338,6 +340,18 @@ impl Tool for TaskOutputTool {
                 slice.next_offset
             );
             return Ok(ToolResult::ok(content).with_summary(summary));
+        }
+
+        // Auto-continue sessions (web: wait_background_on_end=false) must never let the
+        // main model block its run on a long task_output wait. The completion arrives as
+        // a <task-notification> that auto-continues the idle session; only non-blocking
+        // status peeks are allowed here (a hard guard matching the prompt guidance).
+        let auto_continue_session =
+            ctx.parent_agent.as_ref().is_some_and(|parent| !parent.wait_background_on_end);
+        if parsed.block && auto_continue_session && !initial.status.is_terminal() {
+            return Ok(ToolResult::error(
+                "task_output: blocking waits on background agents are disabled in this auto-continue session; call task_output with block=false for a status check, or end your turn and wait for the <task-notification>.",
+            ));
         }
 
         let state = if parsed.block {

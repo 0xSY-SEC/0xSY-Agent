@@ -641,6 +641,14 @@ fn title_extraction_handles_string_block_tool_result_and_truncation() {
     ];
     assert_eq!(super::api::extract_title(&messages), "Fix the parser");
 
+    // Injected model-only notifications / subagent messages are skipped for the title.
+    let messages = vec![
+        json!({"role": "user", "content": "<task-notification>done</task-notification>"}),
+        json!({"role": "user", "content": "<subagent-message>progress</subagent-message>"}),
+        json!({"role": "user", "content": "Real title"}),
+    ];
+    assert_eq!(super::api::extract_title(&messages), "Real title");
+
     // Block-form title with newlines collapses to one line.
     let messages = vec![json!({"role": "user", "content": [{"type": "text", "text": "  Block\nTitle  "}]})];
     assert_eq!(super::api::extract_title(&messages), "Block Title");

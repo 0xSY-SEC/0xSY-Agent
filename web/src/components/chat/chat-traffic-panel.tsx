@@ -7,11 +7,14 @@ import { AppLink } from "@/components/app-link";
 import { CopyIconButton } from "@/components/chat/tool-call-card";
 import { SendTrafficToAgentButton } from "@/components/traffic/send-to-agent-button";
 import { BodySection, REQUEST_BODY_UNCAPTURED_LABEL } from "@/components/traffic/traffic-detail";
+import { TrafficVulnSection } from "@/components/traffic/traffic-vuln-section";
+import { VulnChips } from "@/components/traffic/vuln-chips";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import type { ChatTrafficConnState } from "@/hooks/use-chat-traffic";
+import { useTrafficVulns } from "@/hooks/use-vulns";
 import { ApiError } from "@/lib/api";
 import {
   fetchTrafficDetail,
@@ -30,6 +33,7 @@ import {
   trafficWireBytes,
 } from "@/lib/traffic";
 import { cn, errorMessage } from "@/lib/utils";
+import { groupVulnsByTraffic } from "@/lib/vulns";
 
 export interface ChatTrafficPanelProps {
   sessionId: string | null;
@@ -108,6 +112,10 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
   const detailSeqRef = React.useRef(0);
   const detailCacheRef = React.useRef<Map<number, TrafficDetail>>(new Map());
 
+  const { items: vulnItems } = useTrafficVulns();
+  const vulnsByTraffic = React.useMemo(() => groupVulnsByTraffic(vulnItems), [vulnItems]);
+  const selectedVulns = selectedId !== null ? vulnsByTraffic.get(selectedId) : undefined;
+
   const loadDetail = React.useCallback(async (id: number, silent: boolean) => {
     detailAbortRef.current?.abort();
     const controller = new AbortController();
@@ -139,9 +147,9 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
     return () => detailAbortRef.current?.abort();
   }, []);
 
-  // If selected row disappears from entries (e.g. SSE clear), clear selection.
+  // If the traffic list is cleared (e.g. SSE clear), clear the selection.
   React.useEffect(() => {
-    if (selectedId !== null && !entries.some((e) => e.id === selectedId)) {
+    if (selectedId !== null && entries.length === 0) {
       setSelectedId(null);
       setDetail(null);
     }
@@ -427,6 +435,12 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
                   >
                     {entry.path || entry.url}
                   </span>
+                  <VulnChips
+                    entryId={entry.id}
+                    vulns={vulnsByTraffic.get(entry.id)}
+                    max={2}
+                    testIdPrefix="chat-traffic-vuln-chip"
+                  />
                   {entry.source === "repeater" ? (
                     <span className="shrink-0 rounded bg-amber-500/15 px-1 text-[10px] text-amber-700 dark:text-amber-300">
                       重放
@@ -556,6 +570,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
               </div>
 
               <div className="scrollbar-thin min-h-0 flex-1 space-y-2.5 overflow-y-auto p-2.5">
+                <TrafficVulnSection vulns={selectedVulns} currentTrafficId={selectedId} onOpenEntry={handleSelectRow} />
                 {replayInfo ? (
                   <div
                     className={cn(

@@ -18,6 +18,7 @@
 //! - [`web`]: web chat UI backend — static files + HTTP/SSE API over the agent loop
 //! - [`browser`]: native browser sidecar client/manager (P2, JSON Lines stdio to `oxsy_browser`)
 //! - [`traffic`]: in-memory HTTP traffic ring buffer + broadcast stream for the traffic panel (P3)
+//! - [`vulns`]: persistent vulnerability/finding annotations over captured traffic + live stream
 
 pub mod agents;
 pub mod attachments;
@@ -41,4 +42,5 @@ pub mod skills;
 pub mod tasks;
 pub mod tools;
 pub mod traffic;
+pub mod vulns;
 pub mod web;

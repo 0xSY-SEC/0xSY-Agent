@@ -1430,10 +1430,11 @@ fn site_map_tool_schema_and_strict_input_validation() {
         assert!(schema["properties"].get(key).is_some(), "schema missing {key}");
     }
 
-    // Registered in builtin_tools as 19th and research allowlist includes it.
+    // Registered in builtin_tools as 19th; research allowlist includes it.
     let builtins = crate::tools::builtin_tools();
-    assert_eq!(builtins.len(), 19);
-    assert_eq!(builtins.last().unwrap().name(), "site_map");
+    assert_eq!(builtins.len(), 20);
+    assert_eq!(builtins[18].name(), "site_map");
+    assert_eq!(builtins.last().unwrap().name(), "traffic_annotate");
     let agents = crate::agents::registry::AgentRegistry::with_user_dir(Path::new("/tmp/sitemap-no-agents-dir"), None);
     let research = agents.get("research").expect("research builtin agent");
     assert!(research.tools.allows("site_map"));

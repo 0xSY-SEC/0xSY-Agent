@@ -173,6 +173,12 @@ pub fn using_your_tools(tool_names: &[String]) -> String {
                 .to_string(),
         );
     }
+    if has_tool(tool_names, "traffic_annotate") {
+        lines.push(
+            "- After testing/replaying captured traffic for a vulnerability, call `traffic_annotate` (or `traffic_replay` with `annotate`) using `category`, `verdict`, `param`, `payload` and an evidence `note`; only use `verdict: \"confirmed\"` when response evidence proves it. Annotations upsert per traffic entry + category and appear in the vulnerability library; `traffic_get`/`traffic_query` return existing annotations so check them before retesting."
+                .to_string(),
+        );
+    }
 
     lines.push(
         "- You can call multiple tools in a single response. If there are no dependencies between calls, make all independent calls in parallel; if some calls depend on earlier results, call them sequentially instead."
@@ -258,5 +264,20 @@ mod tests {
         let without = using_your_tools(&["bash".into(), "read".into()]);
         assert!(!without.contains("`browser`"));
         assert!(!without.contains("browser tool"));
+    }
+
+    #[test]
+    fn traffic_annotate_guidance_only_appears_when_enabled() {
+        let with = using_your_tools(&[
+            "traffic_query".into(),
+            "traffic_get".into(),
+            "traffic_replay".into(),
+            "traffic_annotate".into(),
+        ]);
+        assert!(with.contains("`traffic_annotate`"));
+        assert!(with.contains("verdict: \"confirmed\""));
+        assert!(with.contains("evidence `note`"));
+        let without = using_your_tools(&["traffic_query".into(), "traffic_get".into()]);
+        assert!(!without.contains("`traffic_annotate`"));
     }
 }

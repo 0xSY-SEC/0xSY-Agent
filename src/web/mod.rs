@@ -37,6 +37,7 @@ pub mod session_api;
 mod tests;
 pub(crate) mod traffic_api;
 pub(crate) mod tasks_api;
+pub(crate) mod vuln_api;
 #[cfg(test)]
 mod traffic_tests;
 #[cfg(test)]

@@ -9,8 +9,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { formatTrafficOwnerLabel, TRAFFIC_RECENT_LIMIT, trafficHarDownloadUrl } from "@/lib/traffic";
 import { cn } from "@/lib/utils";
+import { VULN_CATEGORIES } from "@/lib/vulns";
 
 export type TrafficStatusFilter = "all" | "2xx" | "3xx" | "4xx" | "5xx" | "failed";
+export type TrafficVulnFilter = "all" | "confirmed" | "suspected" | "not_vulnerable" | "untested";
 export type TrafficConnectionState = "connecting" | "connected" | "reconnecting";
 
 const METHOD_OPTIONS = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"] as const;
@@ -27,6 +29,8 @@ export interface TrafficToolbarProps {
   sessionOptions: string[];
   ownerFilter: string;
   ownerOptions: string[];
+  vulnFilter: TrafficVulnFilter;
+  vulnCategoryFilter: string;
   query: string;
   hideStatic: boolean;
   clearing: boolean;
@@ -34,6 +38,8 @@ export interface TrafficToolbarProps {
   onStatusChange: (value: TrafficStatusFilter) => void;
   onSessionChange: (value: string) => void;
   onOwnerChange: (value: string) => void;
+  onVulnFilterChange: (value: TrafficVulnFilter) => void;
+  onVulnCategoryFilterChange: (value: string) => void;
   onQueryChange: (value: string) => void;
   onHideStaticChange: (value: boolean) => void;
   onTogglePause: () => void;
@@ -52,6 +58,8 @@ export function TrafficToolbar({
   sessionOptions,
   ownerFilter,
   ownerOptions,
+  vulnFilter,
+  vulnCategoryFilter,
   query,
   hideStatic,
   clearing,
@@ -59,6 +67,8 @@ export function TrafficToolbar({
   onStatusChange,
   onSessionChange,
   onOwnerChange,
+  onVulnFilterChange,
+  onVulnCategoryFilterChange,
   onQueryChange,
   onHideStaticChange,
   onTogglePause,
@@ -318,6 +328,45 @@ export function TrafficToolbar({
             {ownerOptions.map((owner) => (
               <SelectItem key={owner} value={owner} title={owner}>
                 {formatTrafficOwnerLabel(owner)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+
+        <Select value={vulnFilter} onValueChange={(value) => onVulnFilterChange(value as TrafficVulnFilter)}>
+          <SelectTrigger
+            size="sm"
+            aria-label="漏洞结论筛选"
+            title="按 AI 漏洞标注结论筛选（未测试 = 没有关联漏洞记录）"
+            data-testid="traffic-vuln-filter"
+            className="h-8 w-[124px] text-xs"
+          >
+            <SelectValue placeholder="全部" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">全部结论</SelectItem>
+            <SelectItem value="confirmed">已确认</SelectItem>
+            <SelectItem value="suspected">可疑</SelectItem>
+            <SelectItem value="not_vulnerable">未发现</SelectItem>
+            <SelectItem value="untested">未测试</SelectItem>
+          </SelectContent>
+        </Select>
+
+        <Select value={vulnCategoryFilter} onValueChange={onVulnCategoryFilterChange}>
+          <SelectTrigger
+            size="sm"
+            aria-label="漏洞类型筛选"
+            title="按 AI 漏洞标注类型筛选"
+            data-testid="traffic-vuln-category-filter"
+            className="h-8 w-[136px] text-xs"
+          >
+            <SelectValue placeholder="全部类型" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">全部类型</SelectItem>
+            {VULN_CATEGORIES.map((category) => (
+              <SelectItem key={category.value} value={category.value}>
+                {category.label}
               </SelectItem>
             ))}
           </SelectContent>

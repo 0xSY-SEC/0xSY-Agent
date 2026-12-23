@@ -1,10 +1,12 @@
-//! Native traffic tools exposed to the agent (`traffic_query`, `traffic_get`, `traffic_replay`).
+//! Native traffic tools exposed to the agent (`traffic_query`, `traffic_get`, `traffic_replay`,
+//! `traffic_annotate`).
 //!
 //! Bound to the same `BrowserPool` / `TrafficStore` as `WebState` through the pool binding table
 //! (keyed by `ToolContext.tools` / `ToolContext.tool_output_dir`), so queries and replays from
 //! agent turns operate on the exact store shown in the web traffic panel. `traffic_replay` uses
 //! the shared [`crate::traffic::replay::execute_replay`] engine (same SSRF policy, storage and
-//! SSE notifications as `POST /api/traffic/replay`).
+//! SSE notifications as `POST /api/traffic/replay`). `traffic_annotate` records vulnerability
+//! findings into the pool's persistent [`crate::vulns::VulnStore`].
 
 use crate::browser::{BrowserPool, resolve_pool_for_tool};
 use crate::traffic::replay::{execute_replay, parse_replay_input};
@@ -13,8 +15,12 @@ use crate::traffic::{
     is_textual_mime,
 };
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
+use crate::vulns::{
+    VULN_CATEGORY_KEYS, VULN_CONFIDENCES, VULN_VERDICT_KEYS, NewVuln, TrafficSnapshot, VulnFilter,
+    VulnRecord, validate_category, validate_confidence, validate_verdict,
+};
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 /// Resolve pool for tool call, honoring an explicit `pool` override when set.
@@ -126,6 +132,18 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
         }
         entries.truncate(limit);
 
+        // One snapshot of all annotations, then per-entry lookup (primary or related traffic id).
+        let vulns: Vec<VulnRecord> = if entries.is_empty() {
+            Vec::new()
+        } else {
+            pool.vuln_store()
+                .list(&VulnFilter {
+                    limit: usize::MAX,
+                    ..Default::default()
+                })
+                .0
+        };
+
         let mut out = format!("Found {} matching traffic entries (newest first):", entries.len());
         for e in &entries {
             let mut compact = json!({
@@ -146,6 +164,20 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
             }
             if let Some(t) = e.tab_id.as_ref().filter(|t| !t.is_empty()) {
                 compact["tab_id"] = json!(t);
+            }
+            let annotations: Vec<Value> = vulns
+                .iter()
+                .filter(|v| v.traffic_id == e.id || v.related_traffic_ids.contains(&e.id))
+                .map(|v| {
+                    json!({
+                        "id": v.id,
+                        "category": v.category,
+                        "verdict": v.verdict,
+                    })
+                })
+                .collect();
+            if !annotations.is_empty() {
+                compact["annotations"] = json!(annotations);
             }
             out.push('\n');
             out.push_str(&compact.to_string());
@@ -257,7 +289,8 @@ when non-null) and `body_hint`. Frame lists are still truncated for context size
             return Ok(ToolResult::error(format!("traffic entry {id} not found"))
                 .with_summary(format!("traffic_get → {id} not found")));
         };
-        let text = format_detail_for_model(&detail, body_offset, body_limit, which);
+        let annotations = pool.vuln_store().list_for_traffic(id);
+        let text = format_detail_for_model(&detail, body_offset, body_limit, which, &annotations);
         Ok(ToolResult::ok(text).with_summary(format!("traffic_get → #{id}")))
     }
 }
@@ -417,7 +450,13 @@ fn format_body_block(
     fields
 }
 
-fn format_detail_for_model(d: &TrafficDetail, body_offset: usize, body_limit: usize, which: &str) -> String {
+fn format_detail_for_model(
+    d: &TrafficDetail,
+    body_offset: usize,
+    body_limit: usize,
+    which: &str,
+    annotations: &[VulnRecord],
+) -> String {
     let include_request = which != "response";
     let include_response = which != "request";
     let mut req_v = Value::Null;
@@ -487,6 +526,7 @@ fn format_detail_for_model(d: &TrafficDetail, body_offset: usize, body_limit: us
         "response": res_v,
         "frames_total": d.frames.len(),
         "frames": frames_v,
+        "annotations": annotations,
     });
     serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
 }
@@ -494,6 +534,97 @@ fn format_detail_for_model(d: &TrafficDetail, body_offset: usize, body_limit: us
 // ---------------------------------------------------------------------------
 // traffic_replay
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+struct AnnotateFields {
+    category: String,
+    verdict: String,
+    confidence: Option<String>,
+    param: Option<String>,
+    payload: Option<String>,
+    note: Option<String>,
+    related_traffic_ids: Vec<u64>,
+}
+
+fn opt_annotate_string(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(s.clone()))
+            }
+        }
+        Some(_) => Err(format!("`{key}` must be a string")),
+    }
+}
+
+fn parse_annotate_related(obj: &Map<String, Value>) -> Result<Vec<u64>, String> {
+    match obj.get("related_traffic_ids") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut ids = Vec::with_capacity(items.len());
+            for item in items {
+                let id = item.as_u64().ok_or_else(|| {
+                    "`related_traffic_ids` must be an array of non-negative integers".to_string()
+                })?;
+                ids.push(id);
+            }
+            Ok(ids)
+        }
+        Some(_) => Err("`related_traffic_ids` must be an array of non-negative integers".to_string()),
+    }
+}
+
+/// Parse and validate the annotation fields shared by `traffic_annotate` and
+/// `traffic_replay.annotate`.
+fn parse_annotate_fields(obj: &Map<String, Value>, prefix: &str) -> Result<AnnotateFields, String> {
+    let category = match obj.get("category") {
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            validate_category(s).map_err(|e| format!("{prefix}: {e}"))?
+        }
+        Some(Value::String(_)) | None => {
+            return Err(format!(
+                "{prefix}: `category` is required and must be a non-empty string"
+            ));
+        }
+        Some(_) => return Err(format!("{prefix}: `category` must be a string")),
+    };
+    let verdict = match obj.get("verdict") {
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            validate_verdict(s).map_err(|e| format!("{prefix}: {e}"))?
+        }
+        Some(Value::String(_)) | None => {
+            return Err(format!(
+                "{prefix}: `verdict` is required and must be a non-empty string"
+            ));
+        }
+        Some(_) => return Err(format!("{prefix}: `verdict` must be a string")),
+    };
+    let confidence = match obj.get("confidence") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => {
+            Some(validate_confidence(s).map_err(|e| format!("{prefix}: {e}"))?)
+        }
+        Some(_) => return Err(format!("{prefix}: `confidence` must be a string")),
+    };
+    let param = opt_annotate_string(obj, "param").map_err(|e| format!("{prefix}: {e}"))?;
+    let payload = opt_annotate_string(obj, "payload").map_err(|e| format!("{prefix}: {e}"))?;
+    let note = opt_annotate_string(obj, "note").map_err(|e| format!("{prefix}: {e}"))?;
+    let related_traffic_ids =
+        parse_annotate_related(obj).map_err(|e| format!("{prefix}: {e}"))?;
+    Ok(AnnotateFields {
+        category,
+        verdict,
+        confidence,
+        param,
+        payload,
+        note,
+        related_traffic_ids,
+    })
+}
 
 #[derive(Default)]
 pub struct TrafficReplayTool {
@@ -509,6 +640,32 @@ impl TrafficReplayTool {
     }
 }
 
+/// Parse optional `annotate` + `annotate_target` from a `traffic_replay` input.
+fn parse_replay_annotate(input: &Value) -> Result<Option<(AnnotateFields, String)>, String> {
+    let target = match input.get("annotate_target").filter(|v| !v.is_null()) {
+        None => "both".to_string(),
+        Some(Value::String(s)) if matches!(s.as_str(), "original" | "replay" | "both") => s.clone(),
+        Some(Value::String(other)) => {
+            return Err(format!(
+                "traffic_replay: invalid `annotate_target` `{other}` (expected original, replay or both)"
+            ));
+        }
+        Some(_) => {
+            return Err(
+                "traffic_replay: `annotate_target` must be a string (original|replay|both)".into(),
+            );
+        }
+    };
+    match input.get("annotate").filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(Value::Object(obj)) => {
+            let fields = parse_annotate_fields(obj, "traffic_replay annotate")?;
+            Ok(Some((fields, target)))
+        }
+        Some(_) => Err("traffic_replay: `annotate` must be an object".into()),
+    }
+}
+
 #[async_trait]
 impl Tool for TrafficReplayTool {
     fn name(&self) -> &str {
@@ -521,7 +678,10 @@ Provide `id` of an existing traffic entry (its method/url/headers/body/session_i
 by any explicit fields) OR `url` directly. Optional: `method`, `headers` (object), `body` (string|null), \
 `follow_redirects` (default false), `timeout_ms` (default 15000), `insecure_tls` (default false), \
 `via` (reqwest|browser — browser runs fetch inside the page to reuse browser cookies). SSRF policy \
-applies (private/metadata IPs blocked unless allowed). Result is recorded as a new repeater entry."
+applies (private/metadata IPs blocked unless allowed). Result is recorded as a new repeater entry. \
+Optional `annotate` (category + verdict + confidence/param/payload/note/related_traffic_ids) records a \
+vulnerability annotation after a successful replay; `annotate_target` chooses original, replay or both \
+(default both links the original and replay entries)."
     }
 
     fn input_schema(&self) -> Value {
@@ -536,7 +696,27 @@ applies (private/metadata IPs blocked unless allowed). Result is recorded as a n
                 "follow_redirects": { "type": "boolean", "description": "Follow 3xx redirects (default false)." },
                 "timeout_ms": { "type": "integer", "description": "Request timeout ms (default 15000)." },
                 "insecure_tls": { "type": "boolean", "description": "Skip TLS certificate verification (default false)." },
-                "via": { "type": "string", "enum": ["reqwest", "browser"], "description": "Replay transport (default reqwest)." }
+                "via": { "type": "string", "enum": ["reqwest", "browser"], "description": "Replay transport (default reqwest)." },
+                "annotate": {
+                    "type": "object",
+                    "description": "Optional vulnerability annotation to record after a successful replay.",
+                    "properties": {
+                        "category": { "type": "string", "enum": VULN_CATEGORY_KEYS, "description": "Vulnerability category." },
+                        "verdict": { "type": "string", "enum": VULN_VERDICT_KEYS, "description": "Finding verdict." },
+                        "confidence": { "type": "string", "enum": VULN_CONFIDENCES, "description": "Confidence level." },
+                        "param": { "type": "string", "description": "Vulnerable parameter name." },
+                        "payload": { "type": "string", "description": "Payload used." },
+                        "note": { "type": "string", "description": "Evidence note." },
+                        "related_traffic_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": "Extra related traffic ids." }
+                    },
+                    "required": ["category", "verdict"]
+                },
+                "annotate_target": {
+                    "type": "string",
+                    "enum": ["original", "replay", "both"],
+                    "default": "both",
+                    "description": "Which traffic entry the annotation attaches to (default both links original and replay)."
+                }
             }
         })
     }
@@ -562,7 +742,8 @@ applies (private/metadata IPs blocked unless allowed). Result is recorded as a n
         if !has_id && !has_url {
             return Err("traffic_replay: provide `id` of an existing traffic entry or a non-empty `url`".into());
         }
-        parse_replay_input(input).map(|_| ()).map_err(|e| format!("traffic_replay: {}", e.message))
+        parse_replay_input(input).map(|_| ()).map_err(|e| format!("traffic_replay: {}", e.message))?;
+        parse_replay_annotate(input).map(|_| ())
     }
 
     fn permission_subject(&self, input: &Value) -> Option<String> {
@@ -581,6 +762,10 @@ applies (private/metadata IPs blocked unless allowed). Result is recorded as a n
             Ok(p) => p,
             Err(e) => return Ok(ToolResult::error(format!("traffic_replay: {}", e.message))),
         };
+        let annotation = match parse_replay_annotate(&input) {
+            Ok(a) => a,
+            Err(e) => return Ok(ToolResult::error(e)),
+        };
         let pool = pool_for(&self.pool, ctx);
         match execute_replay(&pool, &parsed).await {
             Ok(res) => {
@@ -591,12 +776,213 @@ applies (private/metadata IPs blocked unless allowed). Result is recorded as a n
                     res.replayed_from.map(|v| v.to_string()).unwrap_or_else(|| "null".into())
                 );
                 text = format!("{header}{text}");
-                Ok(ToolResult::ok(text).with_summary(format!("traffic_replay → entry #{}", res.entry_id)))
+                let mut summary = format!("traffic_replay → entry #{}", res.entry_id);
+                if let Some((fields, target)) = annotation {
+                    let replay_id = res.entry_id;
+                    let orig_id = res.replayed_from.or(parsed.id);
+                    let (primary, mut related): (u64, Vec<u64>) = match target.as_str() {
+                        "replay" => (replay_id, orig_id.into_iter().collect()),
+                        _ => {
+                            // "both" and "original" attach to the original entry and link the replay.
+                            let primary = orig_id.unwrap_or(replay_id);
+                            let mut rel = Vec::new();
+                            if primary != replay_id {
+                                rel.push(replay_id);
+                            }
+                            (primary, rel)
+                        }
+                    };
+                    related.extend(fields.related_traffic_ids.iter().copied());
+                    let snapshot = pool
+                        .traffic_store()
+                        .get(primary)
+                        .map(|detail| TrafficSnapshot::from_detail(&detail))
+                        .unwrap_or_default();
+                    let new = NewVuln {
+                        traffic_id: primary,
+                        related_traffic_ids: related,
+                        session_id: ctx.session_id.clone(),
+                        owner: ctx.caller_id.clone(),
+                        category: fields.category,
+                        verdict: fields.verdict,
+                        confidence: fields.confidence,
+                        param: fields.param,
+                        payload: fields.payload,
+                        note: fields.note,
+                        url: None,
+                        method: None,
+                        path: None,
+                        author: ctx
+                            .caller_id
+                            .clone()
+                            .or_else(|| Some("main".to_string())),
+                    };
+                    match pool.vuln_store().add_or_update(new, snapshot) {
+                        Ok((record, updated)) => {
+                            text.push_str(&format!(
+                                "\nAnnotation recorded: #{} {} {} (updated: {})",
+                                record.id, record.category, record.verdict, updated
+                            ));
+                            text.push('\n');
+                            text.push_str(&serde_json::to_string(&record).unwrap_or_default());
+                            summary = format!(
+                                "traffic_replay → entry #{} · annotation #{} {} {}",
+                                res.entry_id, record.id, record.category, record.verdict
+                            );
+                        }
+                        Err(e) => {
+                            text.push_str(&format!("\nAnnotation failed: {e}"));
+                            summary = format!(
+                                "traffic_replay → entry #{} · annotation failed",
+                                res.entry_id
+                            );
+                        }
+                    }
+                }
+                Ok(ToolResult::ok(text).with_summary(summary))
             }
             Err(e) => {
                 Ok(ToolResult::error(format!("traffic_replay failed ({}): {}", e.status, e.message))
                     .with_summary(format!("traffic_replay failed ({})", e.status)))
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// traffic_annotate
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct TrafficAnnotateTool {
+    pool: Option<Arc<BrowserPool>>,
+}
+
+impl TrafficAnnotateTool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn with_pool(pool: Arc<BrowserPool>) -> Self {
+        Self { pool: Some(pool) }
+    }
+}
+
+#[async_trait]
+impl Tool for TrafficAnnotateTool {
+    fn name(&self) -> &str {
+        "traffic_annotate"
+    }
+
+    fn description(&self) -> &str {
+        "Record a vulnerability finding or test result on a captured traffic entry. Call after \
+analyzing, replaying or verifying a request: give `traffic_id`, `category`, `verdict`, and evidence \
+(`param`, `payload`, `note`, optional `confidence`). Upserts per (traffic_id, category): annotating \
+the same traffic entry and category again updates the existing record and merges `related_traffic_ids`. \
+Use verdict `confirmed` only when response evidence proves the vulnerability, `not_vulnerable` when \
+tested with a negative result, and `suspected` when evidence is unclear."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "traffic_id": { "type": "integer", "minimum": 0, "description": "Traffic entry id to annotate." },
+                "category": { "type": "string", "enum": VULN_CATEGORY_KEYS, "description": "Vulnerability category." },
+                "verdict": { "type": "string", "enum": VULN_VERDICT_KEYS, "description": "Finding verdict." },
+                "confidence": { "type": "string", "enum": VULN_CONFIDENCES, "description": "Confidence level (optional)." },
+                "param": { "type": "string", "description": "Vulnerable parameter name (optional)." },
+                "payload": { "type": "string", "description": "Payload used (optional)." },
+                "note": { "type": "string", "description": "Evidence / reasoning note (optional)." },
+                "related_traffic_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": "Related traffic entry ids (optional)." }
+            },
+            "required": ["traffic_id", "category", "verdict"]
+        })
+    }
+
+    fn is_read_only(&self, _input: &Value) -> bool {
+        false
+    }
+
+    fn is_concurrency_safe(&self, _input: &Value) -> bool {
+        false
+    }
+
+    fn should_defer(&self) -> bool {
+        false
+    }
+
+    fn validate_input(&self, input: &Value, _ctx: &ToolContext) -> Result<(), String> {
+        let Some(obj) = input.as_object() else {
+            return Err("traffic_annotate: input must be a JSON object".into());
+        };
+        if obj.get("traffic_id").and_then(Value::as_u64).is_none() {
+            return Err(
+                "traffic_annotate: `traffic_id` is required and must be a non-negative integer"
+                    .into(),
+            );
+        }
+        parse_annotate_fields(obj, "traffic_annotate").map(|_| ())
+    }
+
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+        if let Err(e) = self.validate_input(&input, ctx) {
+            return Ok(ToolResult::error(e));
+        }
+        let Some(obj) = input.as_object() else {
+            return Ok(ToolResult::error("traffic_annotate: input must be a JSON object"));
+        };
+        let fields = match parse_annotate_fields(obj, "traffic_annotate") {
+            Ok(f) => f,
+            Err(e) => return Ok(ToolResult::error(e)),
+        };
+        let traffic_id = obj.get("traffic_id").and_then(Value::as_u64).unwrap_or(0);
+        let pool = pool_for(&self.pool, ctx);
+        let Some(detail) = pool.traffic_store().get(traffic_id) else {
+            return Ok(ToolResult::error(format!("traffic entry {traffic_id} not found"))
+                .with_summary(format!("traffic_annotate → traffic #{traffic_id} not found")));
+        };
+        let snapshot = TrafficSnapshot::from_detail(&detail);
+        let new = NewVuln {
+            traffic_id,
+            related_traffic_ids: fields.related_traffic_ids,
+            session_id: detail
+                .summary
+                .session_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| ctx.session_id.clone()),
+            owner: detail
+                .summary
+                .owner
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| ctx.caller_id.clone()),
+            category: fields.category,
+            verdict: fields.verdict,
+            confidence: fields.confidence,
+            param: fields.param,
+            payload: fields.payload,
+            note: fields.note,
+            url: Some(detail.summary.url.clone()),
+            method: Some(detail.summary.method.clone()),
+            path: Some(detail.summary.path.clone()),
+            author: ctx
+                .caller_id
+                .clone()
+                .or_else(|| Some("main".to_string())),
+        };
+        match pool.vuln_store().add_or_update(new, snapshot) {
+            Ok((record, updated)) => {
+                let summary = format!(
+                    "traffic_annotate → {} {} #{}",
+                    record.category, record.verdict, record.id
+                );
+                let payload = json!({ "ok": true, "updated": updated, "vuln": &record });
+                let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+                Ok(ToolResult::ok(text).with_summary(summary))
+            }
+            Err(e) => Ok(ToolResult::error(format!("traffic_annotate: {e}"))
+                .with_summary("traffic_annotate → failed".to_string())),
         }
     }
 }
@@ -1209,5 +1595,417 @@ mod tests {
         // 3rd: explicit override for truncated entry.
         assert_eq!(captured[2].1.as_slice(), b"fixed");
         assert!(captured[2].0.to_ascii_lowercase().contains("content-length: 5"));
+    }
+
+    #[test]
+    fn annotate_and_replay_annotate_metadata_validation() {
+        let a = TrafficAnnotateTool::new();
+        assert_eq!(a.name(), "traffic_annotate");
+        assert!(!a.is_read_only(&json!({})));
+        assert!(!a.is_concurrency_safe(&json!({})));
+        assert!(!a.should_defer());
+        let schema = a.input_schema();
+        assert_eq!(schema["required"], json!(["traffic_id", "category", "verdict"]));
+        assert_eq!(schema["properties"]["category"]["enum"].as_array().unwrap().len(), 11);
+        assert_eq!(
+            schema["properties"]["verdict"]["enum"],
+            json!(["confirmed", "suspected", "not_vulnerable", "skipped"])
+        );
+        assert_eq!(schema["properties"]["confidence"]["enum"], json!(["low", "medium", "high"]));
+
+        let dir = TempDir::new("annotate-validate");
+        let ctx = dir.ctx();
+        let ok = json!({"traffic_id": 1, "category": "sqli", "verdict": "confirmed"});
+        assert!(a.validate_input(&ok, &ctx).is_ok());
+        for bad in [
+            json!({}),
+            json!({"traffic_id": "1", "category": "sqli", "verdict": "confirmed"}),
+            json!({"traffic_id": 1, "category": "nope", "verdict": "confirmed"}),
+            json!({"traffic_id": 1, "category": "sqli", "verdict": "nope"}),
+            json!({"traffic_id": 1, "category": "sqli", "verdict": "confirmed", "confidence": "x"}),
+            json!({"traffic_id": 1, "category": "sqli", "verdict": "confirmed", "related_traffic_ids": "x"}),
+            json!({"traffic_id": 1, "category": "sqli", "verdict": "confirmed", "note": 5}),
+        ] {
+            assert!(a.validate_input(&bad, &ctx).is_err(), "{bad}");
+        }
+
+        let r = TrafficReplayTool::new();
+        let schema = r.input_schema();
+        assert_eq!(schema["properties"]["annotate_target"]["enum"], json!(["original", "replay", "both"]));
+        assert_eq!(schema["properties"]["annotate"]["required"], json!(["category", "verdict"]));
+        assert!(r.validate_input(&json!({"url": "http://example.com/", "annotate": {"category": "xss", "verdict": "suspected"}}), &ctx).is_ok());
+        assert!(r.validate_input(&json!({"url": "http://example.com/", "annotate": {"category": "bogus", "verdict": "suspected"}}), &ctx).is_err());
+        assert!(r.validate_input(&json!({"url": "http://example.com/", "annotate": {"category": "xss", "verdict": "bogus"}}), &ctx).is_err());
+        assert!(r.validate_input(&json!({"url": "http://example.com/", "annotate_target": "nowhere"}), &ctx).is_err());
+        assert!(r.validate_input(&json!({"id": 1, "annotate": "nope"}), &ctx).is_err());
+    }
+
+    #[tokio::test]
+    async fn annotate_tool_records_snapshot_upserts_and_reports_missing_traffic() {
+        let (store, pool) = make_pool(BrowserPolicyConfig::default());
+        store.handle_notification_tagged(
+            &json!({
+                "key": "a1", "phase": "request", "owner": "main",
+                "request": {
+                    "method": "POST", "url": "https://target.test/api/login?x=1",
+                    "headers": {}, "timestamp_ms": 1
+                }
+            }),
+            Some("sess-9"),
+            Some("inst"),
+        );
+        store.handle_notification(&json!({
+            "key": "a1", "phase": "response",
+            "response": {
+                "status": 200, "status_text": "OK", "mime": "text/plain", "headers": {},
+                "body": "ok", "body_encoding": "text", "body_truncated": false,
+                "encoded_data_length": 2
+            }
+        }));
+        let id = store.query(&TrafficFilter::default())[0].id;
+        // Untagged entry so session/owner fall back to the tool context.
+        store.handle_notification(&json!({
+            "key": "a2", "phase": "request",
+            "request": {"method": "GET", "url": "http://plain.test/x", "headers": {}, "timestamp_ms": 2}
+        }));
+        let plain_id = store.query(&TrafficFilter::default())[0].id;
+
+        let dir = TempDir::new("annotate-tool");
+        let mut ctx = dir.ctx();
+        ctx.caller_id = Some("subagent-7".into());
+        ctx.session_id = Some("ctx-sess".into());
+        let tool = TrafficAnnotateTool::with_pool(pool.clone());
+
+        let res = tool
+            .call(
+                json!({
+                    "traffic_id": id,
+                    "category": "sqli",
+                    "verdict": "suspected",
+                    "confidence": "low",
+                    "param": "user",
+                    "payload": "' OR 1=1--",
+                    "note": "first look",
+                    "related_traffic_ids": [99, id]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        assert_eq!(res.summary.as_deref(), Some("traffic_annotate → sqli suspected #1"));
+        let v: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["updated"], false);
+        let vuln = &v["vuln"];
+        assert_eq!(vuln["id"], 1);
+        assert_eq!(vuln["traffic_id"], id);
+        assert_eq!(vuln["category_label"], "SQL 注入");
+        assert_eq!(vuln["url"], "https://target.test/api/login?x=1");
+        assert_eq!(vuln["method"], "POST");
+        assert_eq!(vuln["path"], "/api/login?x=1");
+        assert_eq!(vuln["session_id"], "sess-9");
+        assert_eq!(vuln["owner"], "main");
+        assert_eq!(vuln["author"], "subagent-7");
+        assert_eq!(vuln["related_traffic_ids"], json!([99]));
+
+        // Upsert same traffic + category -> update, preserve id and untouched fields.
+        let res2 = tool
+            .call(
+                json!({
+                    "traffic_id": id, "category": "sqli", "verdict": "confirmed",
+                    "note": "proven by error", "related_traffic_ids": [100]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res2.is_error, "{}", res2.content);
+        let v2: Value = serde_json::from_str(&res2.content).unwrap();
+        assert_eq!(v2["updated"], true);
+        assert_eq!(v2["vuln"]["id"], 1);
+        assert_eq!(v2["vuln"]["verdict"], "confirmed");
+        assert_eq!(v2["vuln"]["note"], "proven by error");
+        assert_eq!(v2["vuln"]["param"], "user");
+        assert_eq!(v2["vuln"]["related_traffic_ids"], json!([99, 100]));
+
+        // Untagged traffic: session_id / owner fall back to ctx, author = caller or main.
+        let res3 = tool
+            .call(json!({"traffic_id": plain_id, "category": "xss", "verdict": "not_vulnerable"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!res3.is_error, "{}", res3.content);
+        let v3: Value = serde_json::from_str(&res3.content).unwrap();
+        assert_eq!(v3["vuln"]["session_id"], "ctx-sess");
+        assert_eq!(v3["vuln"]["owner"], "subagent-7");
+        assert_eq!(v3["vuln"]["author"], "subagent-7");
+        let mut bare_ctx = dir.ctx();
+        bare_ctx.session_id = None;
+        // Different category on another entry with no ctx caller/session keeps nulls.
+        let res4 = tool
+            .call(json!({"traffic_id": plain_id, "category": "ssrf", "verdict": "skipped"}), &bare_ctx)
+            .await
+            .unwrap();
+        let v4: Value = serde_json::from_str(&res4.content).unwrap();
+        assert_eq!(v4["vuln"]["author"], "main");
+        assert_eq!(v4["vuln"]["owner"], Value::Null);
+        assert_eq!(v4["vuln"]["session_id"], Value::Null);
+        assert_eq!(pool.vuln_store().len(), 3);
+
+        let miss = tool
+            .call(json!({"traffic_id": 4242, "category": "sqli", "verdict": "confirmed"}), &ctx)
+            .await
+            .unwrap();
+        assert!(miss.is_error);
+        assert!(miss.content.contains("traffic entry 4242 not found"), "{}", miss.content);
+
+        let invalid = tool
+            .call(json!({"traffic_id": 4242, "category": "nope", "verdict": "confirmed"}), &ctx)
+            .await
+            .unwrap();
+        assert!(invalid.is_error);
+        assert_eq!(pool.vuln_store().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn replay_tool_annotate_targets_upsert_and_failure_paths() {
+        let (port, _rx) = spawn_capture_server(5).await;
+        let policy = BrowserPolicyConfig { block_private: false, ..Default::default() };
+        let (store, pool) = make_pool(policy);
+        let url = format!("http://127.0.0.1:{port}/vuln");
+        store.handle_notification_tagged(
+            &json!({
+                "key": "orig", "phase": "request", "owner": "main",
+                "request": {"method": "GET", "url": url, "headers": {}, "timestamp_ms": 1}
+            }),
+            Some("s1"),
+            Some("inst"),
+        );
+        store.handle_notification(&json!({
+            "key": "orig", "phase": "response",
+            "response": {
+                "status": 200, "status_text": "OK", "mime": "text/plain", "headers": {},
+                "body": "ok", "body_encoding": "text", "body_truncated": false,
+                "encoded_data_length": 2
+            }
+        }));
+        let orig_id = store.query(&TrafficFilter::default())[0].id;
+
+        let dir = TempDir::new("replay-annotate");
+        let mut ctx = dir.ctx();
+        ctx.session_id = Some("s1".into());
+        ctx.caller_id = Some("main".into());
+        let tool = TrafficReplayTool::with_pool(pool.clone());
+
+        // 1) default target `both`: primary original, related replay.
+        let res = tool
+            .call(
+                json!({
+                    "id": orig_id,
+                    "annotate": {
+                        "category": "sqli", "verdict": "confirmed",
+                        "confidence": "high", "param": "id", "payload": "1 OR 1=1",
+                        "note": "error-based proof"
+                    }
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        assert!(res.content.contains("Annotation recorded: #1 sqli confirmed"), "{}", res.content);
+        let summary = res.summary.as_deref().unwrap();
+        assert!(summary.contains("annotation #1 sqli confirmed"), "{summary}");
+        let record1 = pool.vuln_store().get(1).unwrap();
+        assert_eq!(record1.traffic_id, orig_id);
+        assert_eq!(record1.related_traffic_ids, vec![2]);
+        assert_eq!(record1.category_label, "SQL 注入");
+        assert_eq!(record1.url.as_deref(), Some(url.as_str()));
+        assert_eq!(record1.method.as_deref(), Some("GET"));
+        assert_eq!(record1.session_id.as_deref(), Some("s1"));
+        assert_eq!(record1.owner.as_deref(), Some("main"));
+        assert_eq!(record1.author.as_deref(), Some("main"));
+        assert_eq!(record1.param.as_deref(), Some("id"));
+        assert_eq!(record1.confidence.as_deref(), Some("high"));
+        assert_eq!(pool.vuln_store().list_for_traffic(2).len(), 1);
+
+        // 2) target `replay`: primary replay entry, related original.
+        let res = tool
+            .call(
+                json!({
+                    "id": orig_id,
+                    "annotate": {"category": "xss", "verdict": "suspected", "note": "replay reflection"},
+                    "annotate_target": "replay"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        let record2 = pool.vuln_store().list(&VulnFilter { category: Some("xss".into()), ..Default::default() }).0;
+        assert_eq!(record2.len(), 1);
+        let record2 = &record2[0];
+        let replay2 = store.query(&TrafficFilter::default()).into_iter().find(|e| e.source == "repeater" && e.id != 2).unwrap().id;
+        assert_eq!(record2.traffic_id, replay2);
+        assert_eq!(record2.related_traffic_ids, vec![orig_id]);
+        assert_eq!(pool.vuln_store().list_for_traffic(orig_id).iter().filter(|r| r.category == "xss").count(), 1);
+
+        // 3) target `original` on existing (orig, sqli) -> update and merge replay link.
+        let res = tool
+            .call(
+                json!({
+                    "id": orig_id,
+                    "annotate": {"category": "sqli", "verdict": "not_vulnerable", "note": "patched?"},
+                    "annotate_target": "original"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        let record1b = pool.vuln_store().get(1).unwrap();
+        assert_eq!(record1b.traffic_id, orig_id);
+        assert_eq!(record1b.verdict, "not_vulnerable");
+        assert_eq!(record1b.related_traffic_ids.len(), 2);
+        assert_eq!(record1b.related_traffic_ids[0], 2);
+        assert_ne!(record1b.related_traffic_ids[1], 2);
+        assert_eq!(record1b.param.as_deref(), Some("id"), "prior fields preserved");
+        assert_eq!(pool.vuln_store().len(), 2);
+
+        // 4) url-only replay (no original id): target both -> primary is the replay entry.
+        let res = tool
+            .call(
+                json!({
+                    "url": url,
+                    "annotate": {"category": "ssrf", "verdict": "confirmed"},
+                    "annotate_target": "both"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        let ssrf = pool
+            .vuln_store()
+            .list(&VulnFilter { category: Some("ssrf".into()), ..Default::default() })
+            .0;
+        assert_eq!(ssrf.len(), 1);
+        assert!(ssrf[0].related_traffic_ids.is_empty());
+        let newest_replay = store.query(&TrafficFilter::default())[0].id;
+        assert_eq!(ssrf[0].traffic_id, newest_replay);
+        assert_eq!(ssrf[0].session_id.as_deref(), Some("s1"));
+        assert_eq!(ssrf[0].author.as_deref(), Some("main"));
+        assert_eq!(pool.vuln_store().len(), 3);
+
+        // 5) No annotate -> replay succeeds without creating annotations.
+        let res = tool.call(json!({"id": orig_id}), &ctx).await.unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        assert!(!res.content.contains("Annotation recorded"));
+        assert_eq!(pool.vuln_store().len(), 3);
+
+        // Invalid annotate is rejected before any request/animation.
+        let res = tool
+            .call(
+                json!({"url": url, "annotate": {"category": "bogus", "verdict": "confirmed"}}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(res.is_error);
+        assert!(res.content.contains("category"), "{}", res.content);
+
+        // Replay failure (policy) with a valid annotate records nothing.
+        let res = tool
+            .call(
+                json!({
+                    "url": "http://169.254.169.254/latest/meta-data/",
+                    "annotate": {"category": "ssrf", "verdict": "confirmed"}
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(res.is_error, "{}", res.content);
+        assert_eq!(pool.vuln_store().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn traffic_get_and_query_include_annotations() {
+        let (store, pool) = make_pool(BrowserPolicyConfig::default());
+        store.handle_notification(&json!({
+            "key": "a", "phase": "request",
+            "request": {"method": "GET", "url": "http://a.test/one", "headers": {}, "timestamp_ms": 1}
+        }));
+        store.handle_notification(&json!({
+            "key": "a", "phase": "response",
+            "response": {
+                "status": 200, "status_text": "OK", "mime": "text/plain", "headers": {},
+                "body": "ok", "body_encoding": "text", "body_truncated": false,
+                "encoded_data_length": 2
+            }
+        }));
+        store.handle_notification(&json!({
+            "key": "b", "phase": "request",
+            "request": {"method": "GET", "url": "http://b.test/two", "headers": {}, "timestamp_ms": 2}
+        }));
+        let snapshot = TrafficSnapshot::from_detail(&store.get(1).unwrap());
+        pool.vuln_store()
+            .add_or_update(
+                NewVuln {
+                    traffic_id: 1,
+                    related_traffic_ids: vec![2],
+                    category: "sqli".into(),
+                    verdict: "confirmed".into(),
+                    note: Some("evidence".into()),
+                    author: Some("main".into()),
+                    ..Default::default()
+                },
+                snapshot,
+            )
+            .unwrap();
+
+        let dir = TempDir::new("traffic-annotations");
+        let ctx = dir.ctx();
+        let g = TrafficGetTool::with_pool(pool.clone());
+        for id in [1u64, 2] {
+            let res = g.call(json!({"id": id}), &ctx).await.unwrap();
+            assert!(!res.is_error, "{}", res.content);
+            let v: Value = serde_json::from_str(&res.content).unwrap();
+            let anns = v["annotations"].as_array().unwrap();
+            assert_eq!(anns.len(), 1, "id {id}: {v}");
+            assert_eq!(anns[0]["id"], 1);
+            assert_eq!(anns[0]["category"], "sqli");
+            assert_eq!(anns[0]["verdict"], "confirmed");
+            assert_eq!(anns[0]["note"], "evidence");
+        }
+
+        // traffic_query compact rows include id/category/verdict only when present.
+        store.handle_notification(&json!({
+            "key": "c", "phase": "request",
+            "request": {"method": "GET", "url": "http://c.test/three", "headers": {}, "timestamp_ms": 3}
+        }));
+        let q = TrafficQueryTool::with_pool(pool);
+        let res = q.call(json!({}), &ctx).await.unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        let lines: Vec<Value> = res
+            .content
+            .lines()
+            .skip(1)
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        for line in &lines {
+            let id = line["id"].as_u64().unwrap();
+            if id == 1 || id == 2 {
+                let anns = line["annotations"].as_array().unwrap();
+                assert_eq!(anns.len(), 1);
+                assert_eq!(anns[0]["id"], 1);
+                assert_eq!(anns[0]["category"], "sqli");
+                assert_eq!(anns[0]["verdict"], "confirmed");
+                assert!(anns[0].get("note").is_none(), "compact annotations: {anns:?}");
+            } else {
+                assert!(line.get("annotations").is_none(), "id 3 has no annotations: {line}");
+            }
+        }
     }
 }

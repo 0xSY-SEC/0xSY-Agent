@@ -1,0 +1,1332 @@
+//! Persistent vulnerability/finding annotation store (`VulnStore`).
+//!
+//! The store keeps one record per `(traffic_id, category)` pair (upsert semantics) so the AI
+//! can annotate captured traffic after testing/replaying, and the web UI can display and edit
+//! the vulnerability library. Records are kept thread-safe in memory and, when a path is
+//! configured, rewritten atomically as JSONL on every mutation (one [`VulnRecord`] per line;
+//! corrupt/unparseable lines are ignored on load).
+//!
+//! Live mutations are broadcast on a bounded channel as [`VulnStreamEvent`] frames
+//! (`{"type":"vulns","action":"new"|"update"|"delete"|"clear","item":...,"id":...}`).
+
+use crate::traffic::{TrafficDetail, TrafficSummary, now_unix_ms};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex as StdMutex;
+use tokio::sync::broadcast;
+
+/// Broadcast channel capacity for live vulnerability events.
+pub const VULN_EVENT_CHANNEL_CAP: usize = 256;
+
+/// Canonical vulnerability categories and their display labels (fixed order).
+pub const VULN_CATEGORIES: &[(&str, &str)] = &[
+    ("sqli", "SQL 注入"),
+    ("xss", "XSS"),
+    ("ssrf", "SSRF"),
+    ("idor", "越权/IDOR"),
+    ("auth_bypass", "认证绕过"),
+    ("cmd_injection", "命令注入"),
+    ("path_traversal", "路径穿越"),
+    ("upload", "文件上传"),
+    ("info_leak", "信息泄露"),
+    ("csrf", "CSRF"),
+    ("other", "其他"),
+];
+
+/// Canonical category keys in fixed order.
+pub const VULN_CATEGORY_KEYS: &[&str] = &[
+    "sqli",
+    "xss",
+    "ssrf",
+    "idor",
+    "auth_bypass",
+    "cmd_injection",
+    "path_traversal",
+    "upload",
+    "info_leak",
+    "csrf",
+    "other",
+];
+
+/// Canonical verdicts and their display labels (fixed order).
+pub const VULN_VERDICTS: &[(&str, &str)] = &[
+    ("confirmed", "已确认"),
+    ("suspected", "可疑"),
+    ("not_vulnerable", "未发现"),
+    ("skipped", "跳过"),
+];
+
+/// Canonical verdict keys in fixed order.
+pub const VULN_VERDICT_KEYS: &[&str] = &["confirmed", "suspected", "not_vulnerable", "skipped"];
+
+/// Allowed confidence levels.
+pub const VULN_CONFIDENCES: &[&str] = &["low", "medium", "high"];
+
+/// Normalize a category string to its canonical key (trim + lowercase).
+pub fn normalize_category(input: &str) -> Option<&'static str> {
+    let key = input.trim().to_ascii_lowercase();
+    VULN_CATEGORIES
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(k, _)| *k)
+}
+
+/// Display label for a canonical category key (trim + case-insensitive lookup).
+pub fn vuln_category_label(cat: &str) -> Option<&'static str> {
+    let key = cat.trim().to_ascii_lowercase();
+    VULN_CATEGORIES
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, label)| *label)
+}
+
+/// Validate/normalize a category key, returning a canonical key or an error message.
+pub fn validate_category(input: &str) -> Result<String, String> {
+    match normalize_category(input) {
+        Some(cat) => Ok(cat.to_string()),
+        None => Err(format!(
+            "invalid vulnerability category `{}` (expected one of: {})",
+            input.trim(),
+            VULN_CATEGORY_KEYS.join(", ")
+        )),
+    }
+}
+
+/// Normalize a verdict string to its canonical key (trim + lowercase).
+pub fn normalize_verdict(input: &str) -> Option<&'static str> {
+    let key = input.trim().to_ascii_lowercase();
+    VULN_VERDICTS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(k, _)| *k)
+}
+
+/// Display label for a canonical verdict key (trim + case-insensitive lookup).
+pub fn vuln_verdict_label(verdict: &str) -> Option<&'static str> {
+    let key = verdict.trim().to_ascii_lowercase();
+    VULN_VERDICTS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, label)| *label)
+}
+
+/// Validate/normalize a verdict key, returning a canonical key or an error message.
+pub fn validate_verdict(input: &str) -> Result<String, String> {
+    match normalize_verdict(input) {
+        Some(verdict) => Ok(verdict.to_string()),
+        None => Err(format!(
+            "invalid vulnerability verdict `{}` (expected one of: confirmed, suspected, not_vulnerable, skipped)",
+            input.trim()
+        )),
+    }
+}
+
+/// Normalize a confidence string (trim + lowercase).
+pub fn normalize_confidence(input: &str) -> Option<&'static str> {
+    let key = input.trim().to_ascii_lowercase();
+    VULN_CONFIDENCES.iter().copied().find(|c| *c == key)
+}
+
+/// Validate/normalize a confidence level, returning a canonical level or an error message.
+pub fn validate_confidence(input: &str) -> Result<String, String> {
+    match normalize_confidence(input) {
+        Some(conf) => Ok(conf.to_string()),
+        None => Err(format!(
+            "invalid vulnerability confidence `{}` (expected one of: low, medium, high)",
+            input.trim()
+        )),
+    }
+}
+
+/// Default JSONL path (`<oxsy_home>/vulns/vulns.jsonl`).
+pub fn default_vuln_persist_path() -> PathBuf {
+    match crate::config::oxsy_home_dir() {
+        Some(home) => home.join("vulns").join("vulns.jsonl"),
+        None => std::env::temp_dir().join("oxsy-vulns").join("vulns.jsonl"),
+    }
+}
+
+/// One vulnerability/finding annotation attached to a captured traffic entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VulnRecord {
+    pub id: u64,
+    pub traffic_id: u64,
+    #[serde(default)]
+    pub related_traffic_ids: Vec<u64>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
+    pub category: String,
+    #[serde(default)]
+    pub category_label: String,
+    pub verdict: String,
+    #[serde(default)]
+    pub confidence: Option<String>,
+    #[serde(default)]
+    pub param: Option<String>,
+    #[serde(default)]
+    pub payload: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+/// Input for creating or upserting a vulnerability annotation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewVuln {
+    pub traffic_id: u64,
+    pub related_traffic_ids: Vec<u64>,
+    pub session_id: Option<String>,
+    pub owner: Option<String>,
+    pub category: String,
+    pub verdict: String,
+    pub confidence: Option<String>,
+    pub param: Option<String>,
+    pub payload: Option<String>,
+    pub note: Option<String>,
+    pub url: Option<String>,
+    pub method: Option<String>,
+    pub path: Option<String>,
+    pub author: Option<String>,
+}
+
+/// Snapshot of the primary traffic entry metadata copied onto a vulnerability record.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficSnapshot {
+    pub url: Option<String>,
+    pub method: Option<String>,
+    pub path: Option<String>,
+    pub session_id: Option<String>,
+    pub owner: Option<String>,
+}
+
+impl TrafficSnapshot {
+    pub fn from_summary(summary: &TrafficSummary) -> Self {
+        let clean = |s: &str| {
+            if s.trim().is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        };
+        Self {
+            url: clean(&summary.url),
+            method: clean(&summary.method),
+            path: clean(&summary.path),
+            session_id: summary
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            owner: summary
+                .owner
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        }
+    }
+
+    pub fn from_detail(detail: &TrafficDetail) -> Self {
+        Self::from_summary(&detail.summary)
+    }
+}
+
+/// Partial update for an existing record (`None` = leave unchanged; list a field in `clear`
+/// to explicitly reset an optional field to `None`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VulnPatch {
+    pub category: Option<String>,
+    pub verdict: Option<String>,
+    pub confidence: Option<String>,
+    pub param: Option<String>,
+    pub payload: Option<String>,
+    pub note: Option<String>,
+    pub related_traffic_ids: Option<Vec<u64>>,
+    /// Optional field names explicitly cleared (`confidence`, `param`, `payload`, `note`).
+    pub clear: Vec<String>,
+}
+
+/// Filter + pagination for [`VulnStore::list`]. Counts/categories ignore `offset`/`limit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VulnFilter {
+    pub session_id: Option<String>,
+    pub traffic_id: Option<u64>,
+    pub category: Option<String>,
+    pub verdict: Option<String>,
+    pub q: Option<String>,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+impl Default for VulnFilter {
+    fn default() -> Self {
+        Self {
+            session_id: None,
+            traffic_id: None,
+            category: None,
+            verdict: None,
+            q: None,
+            offset: 0,
+            limit: 200,
+        }
+    }
+}
+
+/// Aggregate counts over the filtered (non-paginated) record set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VulnCounts {
+    pub total: usize,
+    pub confirmed: usize,
+    pub suspected: usize,
+    pub not_vulnerable: usize,
+    pub skipped: usize,
+}
+
+/// SSE payload for `/api/vulns/stream`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VulnStreamEvent {
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<VulnRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counts: Option<VulnCounts>,
+}
+
+#[derive(Default)]
+struct VulnInner {
+    next_id: u64,
+    records: Vec<VulnRecord>,
+}
+
+/// Thread-safe vulnerability annotation store with optional atomic JSONL persistence.
+pub struct VulnStore {
+    persist_path: Option<PathBuf>,
+    inner: StdMutex<VulnInner>,
+    events: broadcast::Sender<VulnStreamEvent>,
+}
+
+impl std::fmt::Debug for VulnStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VulnStore")
+            .field("persist_path", &self.persist_path)
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+fn clean_opt(value: Option<String>) -> Option<String> {
+    value.filter(|s| !s.trim().is_empty())
+}
+
+fn clean_related(ids: impl IntoIterator<Item = u64>, primary: u64) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for id in ids {
+        if id == primary || out.contains(&id) {
+            continue;
+        }
+        out.push(id);
+    }
+    out
+}
+
+fn record_matches_traffic(record: &VulnRecord, traffic_id: u64) -> bool {
+    record.traffic_id == traffic_id || record.related_traffic_ids.contains(&traffic_id)
+}
+
+fn record_search_text(record: &VulnRecord) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let push = |parts: &mut Vec<String>, s: &str| parts.push(s.to_lowercase());
+    push(&mut parts, &record.category);
+    push(&mut parts, &record.category_label);
+    push(&mut parts, &record.verdict);
+    if let Some(label) = vuln_verdict_label(&record.verdict) {
+        push(&mut parts, label);
+    }
+    for field in [
+        &record.confidence,
+        &record.param,
+        &record.payload,
+        &record.note,
+        &record.url,
+        &record.method,
+        &record.path,
+        &record.author,
+        &record.owner,
+        &record.session_id,
+    ] {
+        if let Some(v) = field {
+            push(&mut parts, v);
+        }
+    }
+    parts.push(record.traffic_id.to_string());
+    for id in &record.related_traffic_ids {
+        parts.push(id.to_string());
+    }
+    parts.join("\n")
+}
+
+fn matches_filter(record: &VulnRecord, filter: &VulnFilter) -> bool {
+    if let Some(sid) = filter
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && record.session_id.as_deref() != Some(sid)
+    {
+        return false;
+    }
+    if let Some(traffic_id) = filter.traffic_id
+        && !record_matches_traffic(record, traffic_id)
+    {
+        return false;
+    }
+    if let Some(cat) = filter
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let wanted = normalize_category(cat)
+            .map(str::to_string)
+            .unwrap_or_else(|| cat.to_ascii_lowercase());
+        if record.category != wanted {
+            return false;
+        }
+    }
+    if let Some(verdict) = filter
+        .verdict
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let wanted = normalize_verdict(verdict)
+            .map(str::to_string)
+            .unwrap_or_else(|| verdict.to_ascii_lowercase());
+        if record.verdict != wanted {
+            return false;
+        }
+    }
+    if let Some(q) = filter
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let needle = q.to_lowercase();
+        if !record_search_text(record).contains(&needle) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sort_records(records: &mut [VulnRecord]) {
+    records.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+}
+
+fn persist_records(path: &Option<PathBuf>, records: &[VulnRecord]) {
+    let Some(path) = path else { return };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        tracing::debug!(path = %parent.display(), %err, "cannot create vulns persistence dir");
+        return;
+    }
+    let mut sorted: Vec<&VulnRecord> = records.iter().collect();
+    sorted.sort_by_key(|r| r.id);
+    let mut content = String::new();
+    for record in sorted {
+        match serde_json::to_string(record) {
+            Ok(json) => {
+                content.push_str(&json);
+                content.push('\n');
+            }
+            Err(err) => tracing::debug!(%err, "cannot serialize vulnerability record"),
+        }
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("vulns.jsonl");
+    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4().simple()));
+    let write_tmp = std::fs::write(&tmp, content.as_bytes());
+    match write_tmp {
+        Ok(()) => {
+            if let Err(err) = std::fs::rename(&tmp, path) {
+                let _ = std::fs::remove_file(&tmp);
+                if let Err(err2) = std::fs::write(path, content.as_bytes()) {
+                    tracing::debug!(path = %path.display(), %err, %err2, "failed to persist vulns JSONL");
+                }
+            }
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            if let Err(err2) = std::fs::write(path, content.as_bytes()) {
+                tracing::debug!(path = %path.display(), %err, %err2, "failed to persist vulns JSONL");
+            }
+        }
+    }
+}
+
+impl VulnStore {
+    /// Create a store, loading existing records from `persist_path` when provided.
+    pub fn new(persist_path: Option<PathBuf>) -> Self {
+        let store = Self {
+            persist_path,
+            inner: StdMutex::new(VulnInner {
+                next_id: 1,
+                records: Vec::new(),
+            }),
+            events: broadcast::channel(VULN_EVENT_CHANNEL_CAP).0,
+        };
+        store.load_persisted();
+        store
+    }
+
+    pub fn persist_path(&self) -> Option<&Path> {
+        self.persist_path.as_deref()
+    }
+
+    fn load_persisted(&self) {
+        let Some(path) = &self.persist_path else { return };
+        let Ok(file) = std::fs::File::open(path) else { return };
+        let reader = BufReader::new(file);
+        let mut by_id: HashMap<u64, VulnRecord> = HashMap::new();
+        for line in reader.lines() {
+            let Ok(line) = line else { continue };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(mut record) = serde_json::from_str::<VulnRecord>(trimmed) else {
+                continue;
+            };
+            let Some(category) = normalize_category(&record.category) else {
+                continue;
+            };
+            let Some(verdict) = normalize_verdict(&record.verdict) else {
+                continue;
+            };
+            record.category = category.to_string();
+            record.category_label = vuln_category_label(category).unwrap_or("").to_string();
+            record.verdict = verdict.to_string();
+            if let Some(conf) = record.confidence.as_deref() {
+                record.confidence = normalize_confidence(conf).map(str::to_string);
+            }
+            record.related_traffic_ids =
+                clean_related(record.related_traffic_ids, record.traffic_id);
+            if record.created_at == 0 {
+                record.created_at = record.updated_at;
+            }
+            if record.updated_at == 0 {
+                record.updated_at = record.created_at;
+            }
+            by_id.insert(record.id, record);
+        }
+        let mut records: Vec<VulnRecord> = by_id.into_values().collect();
+        records.sort_by_key(|r| r.id);
+        let max_id = records.iter().map(|r| r.id).max().unwrap_or(0);
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.records = records;
+        guard.next_id = max_id.saturating_add(1).max(1);
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<VulnStreamEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .records
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, id: u64) -> Option<VulnRecord> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.records.iter().find(|r| r.id == id).cloned()
+    }
+
+    fn emit(&self, action: &str, item: Option<VulnRecord>, id: Option<u64>) {
+        let _ = self.events.send(VulnStreamEvent {
+            event_type: "vulns".to_string(),
+            action: action.to_string(),
+            item,
+            id,
+            counts: None,
+        });
+    }
+
+    /// Create a new record, or update the existing record with the same
+    /// `(primary traffic_id, category)` pair. Returns `(record, updated)`.
+    pub fn add_or_update(
+        &self,
+        new: NewVuln,
+        snapshot: TrafficSnapshot,
+    ) -> Result<(VulnRecord, bool), String> {
+        let category = validate_category(&new.category)?;
+        let verdict = validate_verdict(&new.verdict)?;
+        let confidence = match clean_opt(new.confidence.clone()) {
+            Some(c) => Some(validate_confidence(&c)?),
+            None => None,
+        };
+        let category_label = vuln_category_label(&category).unwrap_or("").to_string();
+        let related = clean_related(new.related_traffic_ids.iter().copied(), new.traffic_id);
+
+        let param = clean_opt(new.param.clone());
+        let payload = clean_opt(new.payload.clone());
+        let note = clean_opt(new.note.clone());
+        let author = clean_opt(new.author.clone());
+        let explicit_session = clean_opt(new.session_id.clone());
+        let explicit_owner = clean_opt(new.owner.clone());
+        let explicit_url = clean_opt(new.url.clone());
+        let explicit_method = clean_opt(new.method.clone());
+        let explicit_path = clean_opt(new.path.clone());
+
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+
+        if let Some(idx) = guard
+            .records
+            .iter()
+            .position(|r| r.traffic_id == new.traffic_id && r.category == category)
+        {
+            let updated_record = {
+                let record = &mut guard.records[idx];
+                record.verdict = verdict;
+                if confidence.is_some() {
+                    record.confidence = confidence;
+                }
+                if let Some(v) = param {
+                    record.param = Some(v);
+                }
+                if let Some(v) = payload {
+                    record.payload = Some(v);
+                }
+                if let Some(v) = note {
+                    record.note = Some(v);
+                }
+                record.category_label = category_label;
+                for id in related {
+                    if id != record.traffic_id && !record.related_traffic_ids.contains(&id) {
+                        record.related_traffic_ids.push(id);
+                    }
+                }
+                if record.session_id.is_none() {
+                    record.session_id = explicit_session.or_else(|| snapshot.session_id.clone());
+                }
+                if record.owner.is_none() {
+                    record.owner = explicit_owner.or_else(|| snapshot.owner.clone());
+                }
+                if record.url.is_none() {
+                    record.url = explicit_url.or_else(|| snapshot.url.clone());
+                }
+                if record.method.is_none() {
+                    record.method = explicit_method.or_else(|| snapshot.method.clone());
+                }
+                if record.path.is_none() {
+                    record.path = explicit_path.or_else(|| snapshot.path.clone());
+                }
+                if record.author.is_none() {
+                    record.author = author;
+                }
+                let now = now_unix_ms();
+                record.updated_at = if now > record.updated_at {
+                    now
+                } else {
+                    record.updated_at.saturating_add(1)
+                };
+                record.clone()
+            };
+            persist_records(&self.persist_path, &guard.records);
+            drop(guard);
+            self.emit("update", Some(updated_record.clone()), Some(updated_record.id));
+            return Ok((updated_record, true));
+        }
+
+        let id = guard.next_id;
+        guard.next_id = guard.next_id.saturating_add(1).max(1);
+        let now = now_unix_ms();
+        let record = VulnRecord {
+            id,
+            traffic_id: new.traffic_id,
+            related_traffic_ids: related,
+            session_id: explicit_session.or_else(|| snapshot.session_id.clone()),
+            owner: explicit_owner.or_else(|| snapshot.owner.clone()),
+            category,
+            category_label,
+            verdict,
+            confidence,
+            param,
+            payload,
+            note,
+            url: explicit_url.or_else(|| snapshot.url.clone()),
+            method: explicit_method.or_else(|| snapshot.method.clone()),
+            path: explicit_path.or_else(|| snapshot.path.clone()),
+            author,
+            created_at: now,
+            updated_at: now,
+        };
+        guard.records.push(record.clone());
+        persist_records(&self.persist_path, &guard.records);
+        drop(guard);
+        self.emit("new", Some(record.clone()), Some(record.id));
+        Ok((record, false))
+    }
+
+    /// Apply a partial update by id. `Ok(None)` when no record has that id; `Err` on invalid
+    /// patch values (before any mutation).
+    pub fn update(&self, id: u64, patch: VulnPatch) -> Result<Option<VulnRecord>, String> {
+        let category = match patch.category.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(validate_category(raw)?),
+            None => None,
+        };
+        let verdict = match patch.verdict.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(validate_verdict(raw)?),
+            None => None,
+        };
+        let confidence = match clean_opt(patch.confidence.clone()) {
+            Some(raw) => Some(Some(validate_confidence(&raw)?)),
+            None => None,
+        };
+        let clear = |name: &str| patch.clear.iter().any(|c| c == name);
+
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = guard.records.iter_mut().find(|r| r.id == id) else {
+            return Ok(None);
+        };
+
+        let has_change = category.is_some()
+            || verdict.is_some()
+            || confidence.is_some()
+            || patch.param.is_some()
+            || patch.payload.is_some()
+            || patch.note.is_some()
+            || patch.related_traffic_ids.is_some()
+            || clear("confidence")
+            || clear("param")
+            || clear("payload")
+            || clear("note");
+        if !has_change {
+            return Ok(Some(record.clone()));
+        }
+
+        if let Some(cat) = category {
+            record.category_label = vuln_category_label(&cat).unwrap_or("").to_string();
+            record.category = cat;
+        }
+        if let Some(v) = verdict {
+            record.verdict = v;
+        }
+        if clear("confidence") {
+            record.confidence = None;
+        } else if let Some(conf) = confidence {
+            record.confidence = conf;
+        }
+        if clear("param") {
+            record.param = None;
+        } else if let Some(v) = patch.param {
+            record.param = clean_opt(Some(v));
+        }
+        if clear("payload") {
+            record.payload = None;
+        } else if let Some(v) = patch.payload {
+            record.payload = clean_opt(Some(v));
+        }
+        if clear("note") {
+            record.note = None;
+        } else if let Some(v) = patch.note {
+            record.note = clean_opt(Some(v));
+        }
+        if let Some(ids) = patch.related_traffic_ids {
+            record.related_traffic_ids = clean_related(ids, record.traffic_id);
+        }
+        let now = now_unix_ms();
+        record.updated_at = if now > record.updated_at {
+            now
+        } else {
+            record.updated_at.saturating_add(1)
+        };
+        let updated = record.clone();
+        persist_records(&self.persist_path, &guard.records);
+        drop(guard);
+        self.emit("update", Some(updated.clone()), Some(updated.id));
+        Ok(Some(updated))
+    }
+
+    /// Delete one record by id; returns whether a record was removed.
+    pub fn delete(&self, id: u64) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(pos) = guard.records.iter().position(|r| r.id == id) else {
+            return false;
+        };
+        guard.records.remove(pos);
+        persist_records(&self.persist_path, &guard.records);
+        drop(guard);
+        self.emit("delete", None, Some(id));
+        true
+    }
+
+    /// Remove all records (persisted file is rewritten empty; `next_id` stays monotonic in
+    /// memory). Returns the number of removed records.
+    pub fn clear(&self) -> usize {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let removed = guard.records.len();
+        guard.records.clear();
+        persist_records(&self.persist_path, &guard.records);
+        drop(guard);
+        self.emit("clear", None, None);
+        removed
+    }
+
+    /// List records matching `filter`, sorted newest first (`updated_at` desc, `id` desc).
+    /// Returns `(items after offset/limit, total matches before pagination, counts)`.
+    pub fn list(&self, filter: &VulnFilter) -> (Vec<VulnRecord>, usize, VulnCounts) {
+        let (items, total, counts, _) = self.list_with_categories(filter);
+        (items, total, counts)
+    }
+
+    /// Like [`VulnStore::list`] but also returns per-category counts over the filtered
+    /// (non-paginated) set, including zero entries for all canonical categories.
+    pub fn list_with_categories(
+        &self,
+        filter: &VulnFilter,
+    ) -> (Vec<VulnRecord>, usize, VulnCounts, BTreeMap<String, usize>) {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut matched: Vec<VulnRecord> = guard
+            .records
+            .iter()
+            .filter(|r| matches_filter(r, filter))
+            .cloned()
+            .collect();
+        let total = matched.len();
+        let mut counts = VulnCounts {
+            total,
+            ..Default::default()
+        };
+        let mut categories: BTreeMap<String, usize> = VULN_CATEGORY_KEYS
+            .iter()
+            .map(|key| (key.to_string(), 0))
+            .collect();
+        for record in &matched {
+            match record.verdict.as_str() {
+                "confirmed" => counts.confirmed += 1,
+                "suspected" => counts.suspected += 1,
+                "not_vulnerable" => counts.not_vulnerable += 1,
+                "skipped" => counts.skipped += 1,
+                _ => {}
+            }
+            if let Some(slot) = categories.get_mut(&record.category) {
+                *slot += 1;
+            }
+        }
+        sort_records(&mut matched);
+        let items = if filter.limit == 0 {
+            Vec::new()
+        } else {
+            let start = filter.offset.min(matched.len());
+            let end = start.saturating_add(filter.limit).min(matched.len());
+            matched[start..end].to_vec()
+        };
+        (items, total, counts, categories)
+    }
+
+    /// Counts over all records matching `filter` (ignoring `offset`/`limit`).
+    pub fn counts(&self, filter: &VulnFilter) -> VulnCounts {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut counts = VulnCounts::default();
+        for record in guard.records.iter().filter(|r| matches_filter(r, filter)) {
+            counts.total += 1;
+            match record.verdict.as_str() {
+                "confirmed" => counts.confirmed += 1,
+                "suspected" => counts.suspected += 1,
+                "not_vulnerable" => counts.not_vulnerable += 1,
+                "skipped" => counts.skipped += 1,
+                _ => {}
+            }
+        }
+        counts
+    }
+
+    /// Per-category counts over all records matching `filter` (ignoring pagination).
+    pub fn category_counts(&self, filter: &VulnFilter) -> BTreeMap<String, usize> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut categories: BTreeMap<String, usize> = VULN_CATEGORY_KEYS
+            .iter()
+            .map(|key| (key.to_string(), 0))
+            .collect();
+        for record in guard.records.iter().filter(|r| matches_filter(r, filter)) {
+            if let Some(slot) = categories.get_mut(&record.category) {
+                *slot += 1;
+            }
+        }
+        categories
+    }
+
+    /// Records attached to `traffic_id` (primary match or listed in `related_traffic_ids`),
+    /// newest first.
+    pub fn list_for_traffic(&self, traffic_id: u64) -> Vec<VulnRecord> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut list: Vec<VulnRecord> = guard
+            .records
+            .iter()
+            .filter(|r| record_matches_traffic(r, traffic_id))
+            .cloned()
+            .collect();
+        sort_records(&mut list);
+        list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap(url: &str, method: &str, path: &str, session: Option<&str>, owner: Option<&str>) -> TrafficSnapshot {
+        TrafficSnapshot {
+            url: Some(url.to_string()),
+            method: Some(method.to_string()),
+            path: Some(path.to_string()),
+            session_id: session.map(str::to_string),
+            owner: owner.map(str::to_string),
+        }
+    }
+
+    fn new_vuln(traffic_id: u64, category: &str, verdict: &str) -> NewVuln {
+        NewVuln {
+            traffic_id,
+            category: category.to_string(),
+            verdict: verdict.to_string(),
+            author: Some("main".into()),
+            ..Default::default()
+        }
+    }
+
+    fn temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!("oxsy-vulns-{tag}-{}", uuid::Uuid::new_v4()))
+            .join("vulns.jsonl")
+    }
+
+    #[test]
+    fn categories_and_verdicts_validate_and_have_labels() {
+        let expected = [
+            ("sqli", "SQL 注入"),
+            ("xss", "XSS"),
+            ("ssrf", "SSRF"),
+            ("idor", "越权/IDOR"),
+            ("auth_bypass", "认证绕过"),
+            ("cmd_injection", "命令注入"),
+            ("path_traversal", "路径穿越"),
+            ("upload", "文件上传"),
+            ("info_leak", "信息泄露"),
+            ("csrf", "CSRF"),
+            ("other", "其他"),
+        ];
+        assert_eq!(VULN_CATEGORIES, expected.as_slice());
+        assert_eq!(VULN_CATEGORY_KEYS.len(), 11);
+        for (key, label) in expected {
+            assert_eq!(vuln_category_label(key), Some(label));
+            assert_eq!(validate_category(key).unwrap(), key);
+        }
+        assert_eq!(vuln_category_label("SQLI"), Some("SQL 注入"));
+        assert_eq!(vuln_category_label("unknown"), None);
+        assert!(validate_category("unknown").is_err());
+        assert!(validate_category("").is_err());
+
+        let verdicts = [
+            ("confirmed", "已确认"),
+            ("suspected", "可疑"),
+            ("not_vulnerable", "未发现"),
+            ("skipped", "跳过"),
+        ];
+        assert_eq!(VULN_VERDICTS, verdicts.as_slice());
+        for (key, label) in verdicts {
+            assert_eq!(vuln_verdict_label(key), Some(label));
+            assert_eq!(validate_verdict(key).unwrap(), key);
+        }
+        assert_eq!(vuln_verdict_label("CONFIRMED"), Some("已确认"));
+        assert_eq!(vuln_verdict_label("bogus"), None);
+        assert!(validate_verdict("bogus").is_err());
+
+        for level in ["low", "medium", "high"] {
+            assert_eq!(validate_confidence(level).unwrap(), level);
+        }
+        assert!(validate_confidence("extreme").is_err());
+    }
+
+    #[test]
+    fn add_or_update_upserts_per_traffic_and_category() {
+        let store = VulnStore::new(None);
+        let mut rx = store.subscribe();
+        let snapshot = snap(
+            "https://a.test/login",
+            "POST",
+            "/login",
+            Some("sess-1"),
+            Some("main"),
+        );
+
+        let mut first = new_vuln(1, "sqli", "suspected");
+        first.confidence = Some("medium".into());
+        first.param = Some("username".into());
+        first.payload = Some("' OR 1=1--".into());
+        first.note = Some("error based hint".into());
+        first.related_traffic_ids = vec![2, 3, 2, 1];
+        let (rec1, updated) = store.add_or_update(first, snapshot.clone()).unwrap();
+        assert!(!updated);
+        assert_eq!(rec1.id, 1);
+        assert_eq!(rec1.traffic_id, 1);
+        assert_eq!(rec1.category, "sqli");
+        assert_eq!(rec1.category_label, "SQL 注入");
+        assert_eq!(rec1.verdict, "suspected");
+        assert_eq!(rec1.confidence.as_deref(), Some("medium"));
+        assert_eq!(rec1.related_traffic_ids, vec![2, 3]);
+        assert_eq!(rec1.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(rec1.owner.as_deref(), Some("main"));
+        assert_eq!(rec1.url.as_deref(), Some("https://a.test/login"));
+        assert_eq!(rec1.method.as_deref(), Some("POST"));
+        assert_eq!(rec1.path.as_deref(), Some("/login"));
+        assert_eq!(rec1.author.as_deref(), Some("main"));
+        assert!(rec1.created_at > 0);
+        assert_eq!(rec1.created_at, rec1.updated_at);
+
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.event_type, "vulns");
+        assert_eq!(event.action, "new");
+        assert_eq!(event.item.as_ref().unwrap().id, 1);
+
+        // Same (traffic_id, category) -> update preserves id/created_at, bumps updated_at.
+        let mut second = new_vuln(1, "sqli", "confirmed");
+        second.confidence = Some("high".into());
+        second.note = Some("verified by UNION output".into());
+        second.payload = Some("' UNION SELECT 1,2--".into());
+        second.related_traffic_ids = vec![4, 3];
+        let (rec2, updated) = store.add_or_update(second, snapshot.clone()).unwrap();
+        assert!(updated);
+        assert_eq!(rec2.id, rec1.id);
+        assert_eq!(rec2.created_at, rec1.created_at);
+        assert!(rec2.updated_at > rec1.updated_at);
+        assert_eq!(rec2.verdict, "confirmed");
+        assert_eq!(rec2.confidence.as_deref(), Some("high"));
+        assert_eq!(rec2.param.as_deref(), Some("username"), "omitted param preserved");
+        assert_eq!(rec2.note.as_deref(), Some("verified by UNION output"));
+        assert_eq!(rec2.payload.as_deref(), Some("' UNION SELECT 1,2--"));
+        assert_eq!(rec2.related_traffic_ids, vec![2, 3, 4]);
+        assert_eq!(store.len(), 1);
+
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.action, "update");
+        assert_eq!(event.item.as_ref().unwrap().id, 1);
+
+        // Same traffic, different category -> new record.
+        let (rec3, updated) = store.add_or_update(new_vuln(1, "xss", "suspected"), snapshot.clone()).unwrap();
+        assert!(!updated);
+        assert_eq!(rec3.id, 2);
+        assert_eq!(rec3.category_label, "XSS");
+        // Same category, different traffic -> new record.
+        let (rec4, updated) = store.add_or_update(new_vuln(2, "sqli", "not_vulnerable"), snapshot).unwrap();
+        assert!(!updated);
+        assert_eq!(rec4.id, 3);
+        assert_eq!(store.len(), 3);
+    }
+
+    #[test]
+    fn add_or_update_rejects_invalid_category_verdict_and_confidence() {
+        let snapshot = snap("https://a.test/", "GET", "/", None, None);
+        let store = VulnStore::new(None);
+        let err = store.add_or_update(new_vuln(1, "bogus", "confirmed"), snapshot.clone()).unwrap_err();
+        assert!(err.contains("category"), "{err}");
+        let err = store.add_or_update(new_vuln(1, "sqli", "maybe"), snapshot.clone()).unwrap_err();
+        assert!(err.contains("verdict"), "{err}");
+        let mut bad_conf = new_vuln(1, "sqli", "confirmed");
+        bad_conf.confidence = Some("certain".into());
+        let err = store.add_or_update(bad_conf, snapshot).unwrap_err();
+        assert!(err.contains("confidence"), "{err}");
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn list_filters_counts_categories_pagination_and_sorting() {
+        let store = VulnStore::new(None);
+        let s1 = snap("https://a.test/a", "GET", "/a", Some("sess-1"), Some("main"));
+        let s2 = snap("https://b.test/b", "POST", "/b", Some("sess-2"), Some("sub"));
+        let s3 = snap("https://c.test/c", "GET", "/c", Some("sess-1"), Some("main"));
+
+        let mut a = new_vuln(1, "sqli", "confirmed");
+        a.note = Some("login error leak".into());
+        a.related_traffic_ids = vec![10];
+        let (r1, _) = store.add_or_update(a, s1.clone()).unwrap();
+        let mut b = new_vuln(2, "xss", "suspected");
+        b.note = Some("reflected payload".into());
+        let (r2, _) = store.add_or_update(b, s2.clone()).unwrap();
+        let c = new_vuln(3, "sqli", "not_vulnerable");
+        let (r3, _) = store.add_or_update(c, s3.clone()).unwrap();
+        let (r4, _) = store.add_or_update(new_vuln(4, "csrf", "skipped"), s1).unwrap();
+
+        // Newest first by updated_at desc, id desc.
+        let (all, total, counts) = store.list(&VulnFilter::default());
+        assert_eq!(total, 4);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all.iter().map(|r| r.id).collect::<Vec<_>>(), vec![r4.id, r3.id, r2.id, r1.id]);
+        assert_eq!(counts.total, 4);
+        assert_eq!(counts.confirmed, 1);
+        assert_eq!(counts.suspected, 1);
+        assert_eq!(counts.not_vulnerable, 1);
+        assert_eq!(counts.skipped, 1);
+
+        // Category counts over filtered none-paginated set (all 11 keys present).
+        let (_, _, _, cats) = store.list_with_categories(&VulnFilter::default());
+        assert_eq!(cats.len(), 11);
+        assert_eq!(cats["sqli"], 2);
+        assert_eq!(cats["xss"], 1);
+        assert_eq!(cats["csrf"], 1);
+        assert_eq!(cats["ssrf"], 0);
+
+        let by_cat = VulnFilter { category: Some("sqli".into()), ..Default::default() };
+        let (items, total, counts, cats) = store.list_with_categories(&by_cat);
+        assert_eq!(total, 2);
+        assert_eq!(items.len(), 2);
+        assert_eq!(counts.total, 2);
+        assert_eq!(cats["sqli"], 2);
+        assert_eq!(cats["xss"], 0);
+        assert!(items.iter().all(|r| r.category == "sqli"));
+
+        let by_verdict = VulnFilter { verdict: Some("confirmed".into()), ..Default::default() };
+        let (items, total, counts) = store.list(&by_verdict);
+        assert_eq!(total, 1);
+        assert_eq!(items[0].id, r1.id);
+        assert_eq!(counts.confirmed, 1);
+
+        let by_session = VulnFilter { session_id: Some("sess-2".into()), ..Default::default() };
+        let (items, total, _) = store.list(&by_session);
+        assert_eq!(total, 1);
+        assert_eq!(items[0].id, r2.id);
+
+        let by_q = VulnFilter { q: Some("REFLECTED".into()), ..Default::default() };
+        let (items, total, _) = store.list(&by_q);
+        assert_eq!(total, 1);
+        assert_eq!(items[0].id, r2.id);
+
+        let by_label_q = VulnFilter { q: Some("SQL 注入".into()), ..Default::default() };
+        let (_, total, _) = store.list(&by_label_q);
+        assert_eq!(total, 2);
+
+        // Related traffic id matches as well as primary traffic id.
+        let by_traffic = VulnFilter { traffic_id: Some(10), ..Default::default() };
+        let (items, total, _) = store.list(&by_traffic);
+        assert_eq!(total, 1);
+        assert_eq!(items[0].id, r1.id);
+        let (items, total, _) = store.list(&VulnFilter { traffic_id: Some(3), ..Default::default() });
+        assert_eq!(total, 1);
+        assert_eq!(items[0].id, r3.id);
+
+        // Pagination keeps total/counts over the filtered non-paginated set.
+        let page = VulnFilter { offset: 1, limit: 2, ..Default::default() };
+        let (items, total, counts, cats) = store.list_with_categories(&page);
+        assert_eq!(total, 4);
+        assert_eq!(items.len(), 2);
+        assert_eq!(counts.total, 4);
+        assert_eq!(counts.confirmed, 1);
+        assert_eq!(cats["sqli"], 2);
+        assert_eq!(items[0].id, r3.id);
+        assert_eq!(items[1].id, r2.id);
+
+        let zero = VulnFilter { limit: 0, ..Default::default() };
+        let (items, total, _) = store.list(&zero);
+        assert!(items.is_empty());
+        assert_eq!(total, 4);
+
+        let (_, _, list_counts) = store.list(&VulnFilter::default());
+        assert_eq!(store.counts(&VulnFilter::default()), list_counts);
+        assert_eq!(store.category_counts(&by_cat)["sqli"], 2);
+    }
+
+    #[test]
+    fn list_for_traffic_includes_primary_and_related() {
+        let store = VulnStore::new(None);
+        let snapshot = snap("https://a.test/", "GET", "/", None, None);
+        let mut a = new_vuln(1, "sqli", "confirmed");
+        a.related_traffic_ids = vec![2, 3];
+        store.add_or_update(a, snapshot.clone()).unwrap();
+        store.add_or_update(new_vuln(4, "xss", "suspected"), snapshot).unwrap();
+
+        assert_eq!(store.list_for_traffic(1).len(), 1);
+        assert_eq!(store.list_for_traffic(2).len(), 1);
+        assert_eq!(store.list_for_traffic(2)[0].category, "sqli");
+        assert_eq!(store.list_for_traffic(3).len(), 1);
+        assert_eq!(store.list_for_traffic(4)[0].category, "xss");
+        assert!(store.list_for_traffic(99).is_empty());
+    }
+
+    #[test]
+    fn update_patch_validates_applies_and_clears() {
+        let store = VulnStore::new(None);
+        let mut rx = store.subscribe();
+        let snapshot = snap("https://a.test/", "GET", "/", None, None);
+        let (rec, _) = store.add_or_update(new_vuln(1, "sqli", "suspected"), snapshot).unwrap();
+        let _ = rx.try_recv().unwrap();
+
+        let patch = VulnPatch {
+            verdict: Some("confirmed".into()),
+            confidence: Some("high".into()),
+            param: Some("id".into()),
+            payload: Some("1 OR 1=1".into()),
+            note: Some("verified".into()),
+            related_traffic_ids: Some(vec![7, 8, 1]),
+            ..Default::default()
+        };
+        let updated = store.update(rec.id, patch).unwrap().unwrap();
+        assert_eq!(updated.verdict, "confirmed");
+        assert_eq!(updated.confidence.as_deref(), Some("high"));
+        assert_eq!(updated.param.as_deref(), Some("id"));
+        assert_eq!(updated.payload.as_deref(), Some("1 OR 1=1"));
+        assert_eq!(updated.note.as_deref(), Some("verified"));
+        assert_eq!(updated.related_traffic_ids, vec![7, 8]);
+        assert_eq!(updated.created_at, rec.created_at);
+        assert!(updated.updated_at > rec.updated_at);
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(ev.action, "update");
+        assert_eq!(ev.item.unwrap().id, rec.id);
+
+        // Category change updates category + label; clear resets optional fields.
+        let patch = VulnPatch {
+            category: Some("xss".into()),
+            clear: vec!["confidence".into(), "note".into(), "payload".into(), "param".into()],
+            ..Default::default()
+        };
+        let updated = store.update(rec.id, patch).unwrap().unwrap();
+        assert_eq!(updated.category, "xss");
+        assert_eq!(updated.category_label, "XSS");
+        assert_eq!(updated.confidence, None);
+        assert_eq!(updated.note, None);
+        assert_eq!(updated.payload, None);
+        assert_eq!(updated.param, None);
+        let ev2 = rx.try_recv().unwrap();
+        assert_eq!(ev2.action, "update");
+        assert_eq!(ev2.item.unwrap().category, "xss");
+
+        // Invalid patch leaves record untouched and emits no event.
+        let err = store
+            .update(rec.id, VulnPatch { verdict: Some("nope".into()), ..Default::default() })
+            .unwrap_err();
+        assert!(err.contains("verdict"), "{err}");
+        assert_eq!(store.get(rec.id).unwrap().verdict, "confirmed");
+        assert!(rx.try_recv().is_err());
+
+        assert!(store.update(999, VulnPatch::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn delete_and_clear_emit_events() {
+        let store = VulnStore::new(None);
+        let mut rx = store.subscribe();
+        let snapshot = snap("https://a.test/", "GET", "/", None, None);
+        let (a, _) = store.add_or_update(new_vuln(1, "sqli", "confirmed"), snapshot.clone()).unwrap();
+        let (b, _) = store.add_or_update(new_vuln(2, "xss", "suspected"), snapshot).unwrap();
+        let _ = rx.try_recv().unwrap();
+        let _ = rx.try_recv().unwrap();
+
+        assert!(store.delete(a.id));
+        assert!(!store.delete(a.id));
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(ev.action, "delete");
+        assert_eq!(ev.id, Some(a.id));
+        assert!(ev.item.is_none());
+        assert!(rx.try_recv().is_err(), "failed delete emits nothing");
+        assert_eq!(store.len(), 1);
+        assert!(store.get(a.id).is_none());
+
+        assert_eq!(store.clear(), 1);
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(ev.action, "clear");
+        assert!(ev.id.is_none() && ev.item.is_none());
+        assert!(store.is_empty());
+        assert!(store.get(b.id).is_none());
+        assert_eq!(store.clear(), 0);
+    }
+
+    #[test]
+    fn persistence_roundtrip_ignores_corrupt_lines() {
+        let path = temp_path("persist");
+        let snapshot = snap("https://p.test/x", "POST", "/x", Some("s"), Some("main"));
+        let rec1 = {
+            let store = VulnStore::new(Some(path.clone()));
+            let (r, _) = store.add_or_update(new_vuln(1, "sqli", "confirmed"), snapshot.clone()).unwrap();
+            let mut second = new_vuln(2, "ssrf", "suspected");
+            second.note = Some("persisted note".into());
+            second.related_traffic_ids = vec![5];
+            store.add_or_update(second, snapshot.clone()).unwrap();
+            r
+        };
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        // Append corrupt / empty / invalid-category lines.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(f, "not json at all").unwrap();
+            writeln!(f).unwrap();
+            writeln!(f, "{{\"id\":99,\"traffic_id\":1,\"category\":\"bogus\",\"verdict\":\"confirmed\"}}").unwrap();
+        }
+
+        let reloaded = VulnStore::new(Some(path.clone()));
+        assert_eq!(reloaded.len(), 2);
+        let r1 = reloaded.get(rec1.id).unwrap();
+        assert_eq!(r1.category, "sqli");
+        assert_eq!(r1.category_label, "SQL 注入");
+        assert_eq!(r1.verdict, "confirmed");
+        assert_eq!(r1.url.as_deref(), Some("https://p.test/x"));
+        let r2 = reloaded.get(2).unwrap();
+        assert_eq!(r2.note.as_deref(), Some("persisted note"));
+        assert_eq!(r2.related_traffic_ids, vec![5]);
+        assert_eq!(r2.category_label, "SSRF");
+
+        // New mutations continue after the max persisted id.
+        let (r3, _) = reloaded.add_or_update(new_vuln(3, "xss", "suspected"), snapshot).unwrap();
+        assert_eq!(r3.id, 3);
+
+        // Persisted update and delete survive another reload.
+        reloaded.delete(2);
+        let again = VulnStore::new(Some(path.clone()));
+        assert_eq!(again.len(), 2);
+        assert!(again.get(2).is_none());
+        assert_eq!(again.get(3).unwrap().category, "xss");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn default_persist_path_ends_with_vulns_jsonl() {
+        let path = default_vuln_persist_path();
+        assert!(path.ends_with(Path::new("vulns").join("vulns.jsonl")), "{}", path.display());
+    }
+}

@@ -107,6 +107,14 @@
 - **浏览器/抓包健壮性**：Linux 启动的 Chrome 设置 `PR_SET_PDEATHSIG=SIGKILL`（sidecar 被硬杀不留孤儿进程），sidecar 退出时客户端收集 stderr 并记录 WARN；过滤 `data:`/`blob:` 内联请求避免撑爆流量列表与 API 负载；multipart 表单上传缺失的请求体通过 CDP `Network.getRequestPostData` 回补并以 base64 保留原始字节（boundary 不变、可原样重放），取不到时标 `body_unavailable` 并禁止原样重放；`TrafficSummary` 拆分 `body_bytes`（解码正文长度）与 `wire_bytes`（含 chunked 开销的网络传输长度），前端表格显示正文大小；`traffic_get` 默认截断 >8KB 的 body 并支持 `body_offset`/`body_limit` 分页；流量页“清空”需弹窗确认（清空全部会话流量与重放记录），HAR 导出区分“当前会话 / 当前筛选 / 单条”，流量表每页 100 行并提示仅显示最近 500 条，旧记录缺失请求体时显示“请求体未捕获，重放可能缺失”。修复 JS 不消费 `fetch` 响应体（或 SSE/流式响应）时 Chrome 不触发 `Network.loadingFinished` 导致流量条目永久 `Pending`、无状态码的问题——对 `Fetch/XHR/EventSource/Ping/Preflight` 响应在 0.5s 宽限期后先行发出真实状态码与响应头（`loadingFinished` 到达后仍正常补全 body），大响应/流式接口在流量面板中立即可见。
 
 
+### 6. 流量漏洞标注与漏洞库（AI 测试结论沉淀）
+- **AI 自己写标注**：新增第 20 个内置工具 `traffic_annotate`（以及 `traffic_replay` 可选 `annotate`/`annotate_target`），AI 在分析/重放/验证某条流量后，把漏洞类型（SQL 注入、XSS、SSRF、IDOR、认证绕过、命令注入、路径穿越、文件上传、信息泄露、CSRF、其他）、结论（已确认/可疑/未发现/跳过）、参数、Payload、证据说明写入；固定枚举 + 按 `(traffic_id, category)` upsert，`related_traffic_ids` 关联重放请求，`traffic_get`/`traffic_query` 也会返回已有标注避免重复测试；系统提示词与 `research` 子 Agent/`web-research` Skill 白名单已加引导（仅 `confirmed` 需证据）。
+- **流量页即时可见**：流量表格请求路径后显示 `SQL 注入·确认`、`XSS·可疑` 等徽标（悬停看参数/Payload/说明），工具栏按结论/类型筛选（含“未测试”），详情抽屉新增「AI 测试记录」卡片（类型/结论/置信度/参数/Payload 复制/说明/作者/时间/关联流量跳转）；聊天内嵌流量面板同步显示。
+- **漏洞库页面 `/vulns/`**：侧栏新增「漏洞库」，实时 SSE 看板统计全部/已确认/可疑/未发现/跳过与各类型数量；支持结论/类型/会话/关键词筛选、详情抽屉查看完整证据与关联请求、改结论与删除；新标注到达实时刷新并轻提示。数据持久化在 `<OXSY_HOME>/vulns/vulns.jsonl`，清空流量不会删除漏洞库记录。
+- **REST / SSE**：`GET /api/vulns`（过滤+分页+counts/categories）、`POST/PATCH/DELETE /api/vulns/{id}`（手动/改结论/删除）、`GET /api/vulns/stream` 实时事件。
+
+---
+
 ### 7. 平台日常闭环能力
 - **后台 Bash 与长驻进程**：`bash` 的 `run_in_background` 立即返回 `task_id` 并落盘日志与 manifest；`task_output` 支持 `offset` / `limit_bytes` 增量读取（UTF-8 边界安全不重复）与 `block` 等待；`task_stop` 杀整个进程组/进程树。`/tasks/` 是跨会话真实看板（统计卡、类型/状态/会话筛选、实时日志抽屉）。
 - **附件与多模态输入**：输入框支持粘贴截图/文件、拖拽、文件选择（图片缩略图、20MB 限制、失败重传）；`read` 工具支持直接读本地图片（PNG/JPEG/GIF/WEBP）与 PDF（`pdftotext` 抽文本、扫描件自动 `pdftoppm` 渲染成图片给模型看）。
@@ -159,7 +167,7 @@ flowchart TD
     CTX --> MEM[("Memory 存储 ~/.0xsy/memory + .0xsy/memory")]
 
     LOOP --> ORCH["工具执行编排 (Schema 校验 / Hooks / 权限 / 并发调度 / microcompact 落盘)"]
-    ORCH --> T1["内置 19 个工具 (bash/read/write/edit/agent/skill/browser/traffic_*/site_map/memory 等)"]
+    ORCH --> T1["内置 20 个工具 (bash/read/write/edit/agent/skill/browser/traffic_*/traffic_annotate/site_map/memory 等)"]
     ORCH --> T2["MCP Manager (stdio + Streamable HTTP, prompts, listChanged 热更新)"]
     ORCH --> T3["任务注册表 TaskRegistry (后台 Agent / Bash, manifest 与通知)"]
 
@@ -186,7 +194,7 @@ flowchart TD
 
 ## 内置工具
 
-当前内置工具共 **19 个**（固定注册顺序；`structured_output` 在开启结构化输出时作为按需虚拟工具注入，不占固定槽位）：
+当前内置工具共 **20 个**（固定注册顺序；`structured_output` 在开启结构化输出时作为按需虚拟工具注入，不占固定槽位）：
 
 | # | 工具名 | 说明 |
 |---|---|---|
@@ -209,6 +217,7 @@ flowchart TD
 | 17 | `web_search` | 多源联网搜索（Parallel/Exa/AnySearch 免 Key + Tavily/Brave/SearXNG 配 Key），支持 `domains`/`exclude_domains`/`site:`/`recency`/`mode(failover/merge)`，带熔断与域名防截胡 |
 | 18 | `web_fetch` | 网页抓取（GitHub/X/arXiv/公众号专用解析 + 本地正文提取 + BM25 `objective` 抽取 + `offset` 分页 + ETag 缓存 + jina 与浏览器池兜底），`include_images` 可附图给模型看 |
 | 19 | `site_map` | 路径路线图只读查询：`overview` 站点概览 / `list_groups`（按 `prefix` 目录聚合下钻，含 count/hidden/unauthorized/risk_counts）/ `list_endpoints`（`source="js_only"` 找仅在 JS 出现的隐藏接口，按 `script`/`q`/`status`/`path_prefix` 过滤分页）/ `list_scripts` / `endpoint_context`（来源 JS 代码片段）；24KB 输出上限，默认按会话隔离，显式 `browser_instance` 优先 |
+| 20 | `traffic_annotate` | 记录 AI 对某条抓包流量的安全测试结论：`traffic_id` + `category`（`sqli/xss/ssrf/idor/auth_bypass/cmd_injection/path_traversal/upload/info_leak/csrf/other`）+ `verdict`（`confirmed/suspected/not_vulnerable/skipped`），可带 `confidence/param/payload/note/related_traffic_ids`；按 `(traffic_id, category)` upsert 并持久化到 `<OXSY_HOME>/vulns/vulns.jsonl`，同时 `traffic_replay` 支持可选 `annotate` + `annotate_target`（original/replay/both），测试并重放后一步写入标注 |
 
 此外还有按需延迟加载的 **MCP 外部工具**（命名形如 `mcp__<server>__<tool>`，默认走 `tool_search` 发现）与内置/自定义 **斜杠命令 Skill**。
 
@@ -222,7 +231,8 @@ flowchart TD
 |---|---|---|
 | `/` | 概览 | 平台工作台入口与运行概况 |
 | `/chat/` | 对话 | Markdown/GFM 渲染、思维链时间线（按 run 隔离排序）、工具调用链、模型与推理档位选择、附件多模态、子 Agent 胶囊与对话抽屉、内嵌流量面板、`ContextMeter`、搜索/重命名/Fork/重试/中断恢复、可拖动「路径路线图」浮窗（浏览器→网站→JS→隐藏 URL 路径） |
-| `/traffic/` | 流量 | 全量抓包表格与实时 SSE、筛选、请求/响应查看、Repeater、复制 cURL/Python、导出 HAR、WS 帧、「发给 Agent 分析」 |
+| `/traffic/` | 流量 | 全量抓包表格与实时 SSE、筛选、请求/响应查看、Repeater、复制 cURL/Python、导出 HAR、WS 帧、「发给 Agent 分析」；AI 漏洞标注 chips、结论/类型筛选与详情「AI 测试记录」 |
+| `/vulns/` | 漏洞库 | AI 写入的漏洞/测试结论实时看板：统计卡（已确认/可疑/未发现/跳过）、结论/类型/会话/搜索筛选、证据与 Payload 详情抽屉、关联流量跳转、实时 SSE 与删除/改结论 |
 | `/agents/` | Agents | 查看内置与自定义子 Agent 定义（提示词、工具白名单、模型等） |
 | `/skills/` | 技能 | 查看可用 Skill 清单与说明 |
 | `/tools/` | 工具 | 查看当前注册的全部工具（含 MCP 动态工具）与 schema 说明 |
@@ -413,7 +423,7 @@ cd ..
 │   ├── main.rs                   # CLI 入口（交互 / -p / --continue / --resume / --coordinator / web）
 │   ├── config.rs                 # 三层 settings + env 合并配置（Config / FileSettings）
 │   ├── core/                     # Agent 主循环 (agent_loop)、AgentContext、事件定义、工具编排
-│   ├── tools/                    # 19 个内置工具实现、Tool trait、ToolRegistry、orchestrator
+│   ├── tools/                    # 20 个内置工具实现、Tool trait、ToolRegistry、orchestrator
 │   ├── agents/                   # 子 Agent 定义解析、注册表与运行时（派生上下文、后台任务）
 │   ├── skills/                   # Skill 定义、注册表（内置 + 文件目录）与展开/斜杠命令
 │   ├── mcp/                      # MCP 客户端（stdio + Streamable HTTP）、连接池管理、工具桥接

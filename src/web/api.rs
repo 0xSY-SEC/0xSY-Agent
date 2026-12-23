@@ -69,6 +69,7 @@ pub fn router() -> Router<Arc<WebState>> {
         .route("/api/agents/{agent_id}/transcript", get(agent_transcript))
         .merge(super::browser_api::router())
         .merge(super::traffic_api::router())
+        .merge(super::vuln_api::router())
         .route("/api/{*rest}", any(api_not_found))
 }
 

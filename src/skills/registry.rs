@@ -138,6 +138,7 @@ pub fn builtin_skills() -> Vec<SkillDefinition> {
                 "traffic_query",
                 "traffic_get",
                 "traffic_replay",
+                "traffic_annotate",
                 "agent",
             ]
             .into_iter()
@@ -496,8 +497,8 @@ mod tests {
         assert!(!web.disable_model_invocation);
         assert_eq!(web.context, SkillContext::Inline);
         assert_eq!(web.when_to_use.as_deref(), Some(WEB_RESEARCH_SKILL_WHEN_TO_USE));
-        assert_eq!(web.allowed_tools.len(), 7);
-        for tool in ["web_search", "web_fetch", "browser", "traffic_query", "traffic_get", "traffic_replay", "agent"] {
+        assert_eq!(web.allowed_tools.len(), 8);
+        for tool in ["web_search", "web_fetch", "browser", "traffic_query", "traffic_get", "traffic_replay", "traffic_annotate", "agent"] {
             assert!(web.allowed_tools.contains(&tool.to_string()), "missing allowed tool {tool}");
         }
         assert!(web.body.lines().count() <= 150, "web-research body too long");

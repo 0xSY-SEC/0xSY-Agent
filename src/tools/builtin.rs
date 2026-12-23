@@ -5,7 +5,8 @@
 //! prefix, so it must stay fixed: `bash`, `read`, `write`, `edit`, `glob`, `grep`, `agent`,
 //! `skill`, `task_output`, `task_stop`, `send_message`, `browser`, the traffic tools
 //! `traffic_query`, `traffic_get`, `traffic_replay`, then the memory tool `memory`, and finally
-//! `web_search` and `web_fetch` (appended at the end in that order), then `site_map` (19th).
+//! `web_search` and `web_fetch` (appended at the end in that order), then `site_map` (19th),
+//! and `traffic_annotate` (20th).
 
 use crate::fetch::WebFetchTool;
 use crate::search::WebSearchTool;
@@ -24,7 +25,9 @@ use crate::tools::skill::SkillTool;
 use crate::tools::spawn_agent::SpawnAgentTool;
 use crate::tools::task_output::TaskOutputTool;
 use crate::tools::task_stop::TaskStopTool;
-use crate::tools::traffic::{TrafficGetTool, TrafficQueryTool, TrafficReplayTool};
+use crate::tools::traffic::{
+    TrafficAnnotateTool, TrafficGetTool, TrafficQueryTool, TrafficReplayTool,
+};
 use std::sync::Arc;
 
 /// All built-in tools in their fixed registration order.
@@ -49,6 +52,7 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(WebSearchTool::new()),
         Arc::new(WebFetchTool::new()),
         Arc::new(SiteMapTool::new()),
+        Arc::new(TrafficAnnotateTool::new()),
     ]
 }
 
@@ -66,9 +70,10 @@ mod tests {
             "bash", "read", "write", "edit", "glob", "grep", "agent", "skill", "task_output",
             "task_stop", "send_message", "browser", "traffic_query", "traffic_get",
             "traffic_replay", "memory", "web_search", "web_fetch", "site_map",
+            "traffic_annotate",
         ];
         assert_eq!(names, all_names);
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 20);
 
         let mut registry = ToolRegistry::new();
         for tool in tools {
@@ -76,11 +81,11 @@ mod tests {
         }
         assert_eq!(registry.names(), all_names);
         assert!(!registry.is_empty());
-        assert_eq!(registry.len(), 19);
+        assert_eq!(registry.len(), 20);
 
         // Every tool converts to a valid SDK tool definition with an object schema.
         let sdk_tools = registry.to_sdk_tools();
-        assert_eq!(sdk_tools.len(), 19);
+        assert_eq!(sdk_tools.len(), 20);
         for tool in sdk_tools {
             let json = serde_json::to_value(&tool).unwrap();
             assert_eq!(json["input_schema"]["type"], "object", "{json}");
@@ -136,6 +141,7 @@ mod tests {
         assert_eq!(required("traffic_query"), json!(null));
         assert_eq!(required("traffic_get"), json!(["id"]));
         assert_eq!(required("traffic_replay"), json!(null));
+        assert_eq!(required("traffic_annotate"), json!(["traffic_id", "category", "verdict"]));
         assert_eq!(required("memory"), json!(["action"]));
         assert_eq!(required("web_search"), json!(["query"]));
         assert_eq!(required("web_fetch"), json!(["url"]));
@@ -146,9 +152,14 @@ mod tests {
         let tq = find("traffic_query");
         let tg = find("traffic_get");
         let tr = find("traffic_replay");
+        let ta = find("traffic_annotate");
         assert!(tq.is_read_only(&input) && tq.is_concurrency_safe(&input));
         assert!(tg.is_read_only(&input) && tg.is_concurrency_safe(&input));
         assert!(!tr.is_read_only(&input) && !tr.is_concurrency_safe(&input));
+        assert!(!ta.is_read_only(&input) && !ta.is_concurrency_safe(&input));
+        assert!(!ta.should_defer());
+        assert_eq!(ta.input_schema()["properties"]["category"]["enum"].as_array().unwrap().len(), 11);
+        assert_eq!(ta.input_schema()["properties"]["verdict"]["enum"].as_array().unwrap().len(), 4);
 
         let memory = find("memory");
         assert!(!memory.is_read_only(&input) && !memory.is_concurrency_safe(&input));

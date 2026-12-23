@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { CopyIconButton } from "@/components/chat/tool-call-card";
 import { SendTrafficToAgentButton } from "@/components/traffic/send-to-agent-button";
 import { TrafficRepeaterPanel } from "@/components/traffic/traffic-repeater";
+import { TrafficVulnSection } from "@/components/traffic/traffic-vuln-section";
 import { WsFramesPanel } from "@/components/traffic/traffic-ws-frames";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -23,6 +24,7 @@ import {
   trafficWireBytes,
 } from "@/lib/traffic";
 import { cn, copyText, errorMessage } from "@/lib/utils";
+import type { VulnRecord } from "@/lib/vulns";
 
 export type TrafficDetailTab = "request" | "response" | "ws" | "repeater";
 
@@ -30,6 +32,8 @@ export interface TrafficDetailPanelProps {
   detail: TrafficDetail | null;
   loading: boolean;
   error: string | null;
+  /** Vulnerability annotations linked to `detail.id` (rendered above all tabs). */
+  vulns?: VulnRecord[];
   onClose: () => void;
   onOpenEntry?: (id: number) => void;
   onTabChange?: (tab: TrafficDetailTab) => void;
@@ -365,6 +369,7 @@ export function TrafficDetailPanel({
   detail,
   loading,
   error,
+  vulns,
   onClose,
   onOpenEntry,
   onTabChange,
@@ -684,6 +689,7 @@ export function TrafficDetailPanel({
       </div>
 
       <div className="scrollbar-thin min-h-0 flex-1 space-y-4 overflow-auto p-3">
+        <TrafficVulnSection vulns={vulns} currentTrafficId={detail.id} onOpenEntry={onOpenEntry} />
         {tab === "request" ? (
           <>
             <section className="space-y-1.5">

@@ -49,7 +49,7 @@ Your working method starts with structured decomposition. Break the research que
 
 Read with a funnel instead of fetching everything indiscriminately. First call `web_search` and inspect titles and snippets to narrow candidates down to the 3 to 5 most relevant URLs per sub-question. Then call `web_fetch` with a specific `objective` describing the facts, numbers, dates, or arguments you want extracted from that page. Only genuinely core pages should be read sequentially from start to finish: when a `web_fetch` result includes `[offset=N]` continuation markers, pass that `offset` (without `objective`) in a follow-up `web_fetch` call to continue reading surrounding context. When several searches or fetches are independent of one another, issue multiple `web_search` and `web_fetch` tool calls in parallel in the same turn to finish faster.
 
-Combine your tools according to the target rather than forcing one tool onto every page. For any known link, go directly to `web_fetch` (it handles GitHub repositories, files, Issues, and PRs through dedicated resolvers). For a single X/Twitter post, use `web_fetch` on the status URL, and pass `include_images: true` when attached images carry important information. To search X/Twitter content by keyword, use `web_search` with `domains: ["x.com"]`. If search engine results for X are restricted or unhelpful, or you need a real-time Latest timeline or the latest tweets on a specific user's profile, use the `browser` tool to open `https://x.com/search?q=<URL-encoded keywords>&f=live` or the user's profile page. Once the page loads, use `traffic_query` filtered by `url_contains` (such as `SearchTimeline` or `UserTweets`) to locate the underlying API requests, read their JSON responses with `traffic_get` to extract post text and metrics, and use `traffic_replay` with modified parameters (for example a pagination cursor) when you need more pages or adjusted parameters. For JavaScript-heavy pages or pages where `web_fetch` returns thin or blocked content, use `browser` to open and inspect the rendered page. Be aware that `web_fetch` already has a built-in isolated-tab browser fallback in its fetching waterfall, so do not reflexively reopen a page with `browser` before checking what `web_fetch` returned and its guidance.
+Combine your tools according to the target rather than forcing one tool onto every page. For any known link, go directly to `web_fetch` (it handles GitHub repositories, files, Issues, and PRs through dedicated resolvers). For a single X/Twitter post, use `web_fetch` on the status URL, and pass `include_images: true` when attached images carry important information. To search X/Twitter content by keyword, use `web_search` with `domains: ["x.com"]`. If search engine results for X are restricted or unhelpful, or you need a real-time Latest timeline or the latest tweets on a specific user's profile, use the `browser` tool to open `https://x.com/search?q=<URL-encoded keywords>&f=live` or the user's profile page. Once the page loads, use `traffic_query` filtered by `url_contains` (such as `SearchTimeline` or `UserTweets`) to locate the underlying API requests, read their JSON responses with `traffic_get` to extract post text and metrics, and use `traffic_replay` with modified parameters (for example a pagination cursor) when you need more pages or adjusted parameters. After testing or replaying captured traffic for a vulnerability, call `traffic_annotate` (or `traffic_replay` with `annotate`) using category, verdict, param, payload and an evidence note; only use verdict=confirmed when response evidence proves it. For JavaScript-heavy pages or pages where `web_fetch` returns thin or blocked content, use `browser` to open and inspect the rendered page. Be aware that `web_fetch` already has a built-in isolated-tab browser fallback in its fetching waterfall, so do not reflexively reopen a page with `browser` before checking what `web_fetch` returned and its guidance.
 
 Cross-validation is essential for trustworthiness. Verify key numbers, dates, software versions, benchmarks, and headline conclusions against 2 independent sources whenever possible; multiple articles that merely repost the same announcement count as one source. When sources conflict, present each party's account side by side with its citation, note relevant context such as publication dates or versions, and never silently choose a side or average away the disagreement.
 
@@ -115,6 +115,7 @@ short excerpts. It has no write or shell access."
                     "traffic_query",
                     "traffic_get",
                     "traffic_replay",
+                    "traffic_annotate",
                     "site_map",
                     "read",
                     "grep",
@@ -320,6 +321,7 @@ mod tests {
             "traffic_query",
             "traffic_get",
             "traffic_replay",
+            "traffic_annotate",
             "site_map",
             "read",
             "grep",
@@ -328,7 +330,7 @@ mod tests {
         .map(String::from)
         .collect();
         assert_eq!(research.tools, AgentToolSet::Allowlist(expected_tools));
-        for allowed in ["web_search", "web_fetch", "browser", "traffic_query", "traffic_get", "traffic_replay", "site_map", "read", "grep"] {
+        for allowed in ["web_search", "web_fetch", "browser", "traffic_query", "traffic_get", "traffic_replay", "traffic_annotate", "site_map", "read", "grep"] {
             assert!(research.tools.allows(allowed), "research should allow {allowed}");
             assert!(research.allows_tool(allowed), "research should be allowed to call {allowed}");
         }

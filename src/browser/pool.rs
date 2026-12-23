@@ -14,6 +14,7 @@ use crate::browser::manager::{BrowserManager, BrowserManagerConfig};
 use crate::browser::policy::BrowserPolicyConfig;
 use crate::config::{Config, oxsy_home_dir, tool_output_dir};
 use crate::traffic::{TrafficStore, now_unix_ms};
+use crate::vulns::VulnStore;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -87,6 +88,7 @@ pub struct BrowserPool {
     base_config: BrowserManagerConfig,
     policy: BrowserPolicyConfig,
     traffic: Arc<TrafficStore>,
+    vulns: Arc<VulnStore>,
     profiles_root: PathBuf,
     screenshots_root: PathBuf,
     max_instances: usize,
@@ -120,6 +122,7 @@ impl BrowserPool {
             base_config,
             policy,
             traffic,
+            vulns: Arc::new(VulnStore::new(None)),
             profiles_root,
             screenshots_root,
             max_instances,
@@ -137,12 +140,23 @@ impl BrowserPool {
         let home = oxsy_home_dir().unwrap_or_else(|| std::env::temp_dir().join("oxsy-home"));
         let profiles_root = home.join("browser").join("profiles");
         let mut pool = Self::new(base, traffic, profiles_root, screenshots_root);
+        pool.vulns = Arc::new(VulnStore::new(if cfg.traffic_persist {
+            Some(crate::vulns::default_vuln_persist_path())
+        } else {
+            None
+        }));
         pool.sitemap_config = crate::sitemap::SitemapConfig::from_config(cfg);
         pool
     }
 
     pub fn traffic_store(&self) -> Arc<TrafficStore> {
         Arc::clone(&self.traffic)
+    }
+
+    /// Shared vulnerability/finding annotation store (`GET/POST/PATCH/DELETE /api/vulns*`
+    /// and the `traffic_annotate` / `traffic_replay` / `traffic_get` / `traffic_query` tools).
+    pub fn vuln_store(&self) -> Arc<VulnStore> {
+        Arc::clone(&self.vulns)
     }
 
     /// Lazily create (once per pool) and return the shared site/JS URL roadmap store.
@@ -379,4 +393,27 @@ impl BrowserPool {
 
 fn cfg_session_id(manager: &BrowserManager) -> Option<String> {
     manager.config().session_id.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traffic::{TrafficConfig, TrafficStore};
+
+    #[test]
+    fn vuln_store_is_shared_and_in_memory_for_new_pool() {
+        let dir = std::env::temp_dir().join(format!("oxsy-pool-vulns-{}", uuid::Uuid::new_v4()));
+        let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+        let pool = BrowserPool::new(
+            BrowserManagerConfig::default(),
+            traffic,
+            dir.join("profiles"),
+            dir.join("shots"),
+        );
+        let a = pool.vuln_store();
+        let b = pool.vuln_store();
+        assert!(Arc::ptr_eq(&a, &b), "pool returns the same shared VulnStore");
+        assert!(a.is_empty());
+        assert!(a.persist_path().is_none(), "BrowserPool::new is in-memory (tests)");
+    }
 }

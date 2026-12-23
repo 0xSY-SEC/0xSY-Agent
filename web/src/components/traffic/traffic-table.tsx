@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import * as React from "react";
 import { AppLink } from "@/components/app-link";
+import { VulnChips } from "@/components/traffic/vuln-chips";
 import { Button } from "@/components/ui/button";
 import {
   formatBytes,
@@ -26,6 +27,7 @@ import {
   trafficWireBytes,
 } from "@/lib/traffic";
 import { cn } from "@/lib/utils";
+import type { VulnRecord } from "@/lib/vulns";
 
 export type TrafficSortKey = "id" | "time" | "method" | "host" | "path" | "status" | "size" | "mime" | "duration_ms";
 export type TrafficSortDir = "asc" | "desc";
@@ -42,6 +44,8 @@ export interface TrafficTableProps {
   sortDir: TrafficSortDir;
   /** Changes whenever client-side filters change, resetting pagination to page 1. */
   resetKey?: string;
+  /** Annotation records indexed by traffic id (`groupVulnsByTraffic`) for inline chips. */
+  vulnsByTraffic?: Map<number, VulnRecord[]>;
   onToggleSort: (key: TrafficSortKey) => void;
   onSelect: (id: number) => void;
   onResetFilters: () => void;
@@ -113,6 +117,7 @@ export function TrafficTable({
   sortKey,
   sortDir,
   resetKey,
+  vulnsByTraffic,
   onToggleSort,
   onSelect,
   onResetFilters,
@@ -338,7 +343,13 @@ export function TrafficTable({
                               重放
                             </span>
                           ) : null}
-                          <span className="truncate font-mono text-[11.5px]">{entry.path || "/"}</span>
+                          <span
+                            className="min-w-0 flex-1 truncate font-mono text-[11.5px]"
+                            title={entry.url || entry.path}
+                          >
+                            {entry.path || "/"}
+                          </span>
+                          <VulnChips entryId={entry.id} vulns={vulnsByTraffic?.get(entry.id)} max={2} />
                         </div>
                       </td>
                       <td className="border-b border-border/60 px-2 py-1.5">

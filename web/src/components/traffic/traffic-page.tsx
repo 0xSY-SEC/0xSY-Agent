@@ -10,6 +10,7 @@ import {
   type TrafficConnectionState,
   type TrafficStatusFilter,
   TrafficToolbar,
+  type TrafficVulnFilter,
 } from "@/components/traffic/traffic-toolbar";
 import { Button } from "@/components/ui/button";
 import {
@@ -20,6 +21,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useTrafficVulns } from "@/hooks/use-vulns";
 import { ApiError } from "@/lib/api";
 import { type BrowserStatus, getBrowserStatus } from "@/lib/browser";
 import {
@@ -37,6 +39,7 @@ import {
   upsertTrafficSummaries,
 } from "@/lib/traffic";
 import { cn, errorMessage, isAbortError } from "@/lib/utils";
+import { groupVulnsByTraffic } from "@/lib/vulns";
 
 const INITIAL_LIMIT = TRAFFIC_RECENT_LIMIT;
 const DETAIL_REFRESH_DEBOUNCE_MS = 200;
@@ -112,6 +115,8 @@ export function TrafficPage() {
   const [statusFilter, setStatusFilter] = React.useState<TrafficStatusFilter>("all");
   const [sessionFilter, setSessionFilter] = React.useState(() => initialUrlSession || "all");
   const [ownerFilter, setOwnerFilter] = React.useState("all");
+  const [vulnFilter, setVulnFilter] = React.useState<TrafficVulnFilter>("all");
+  const [vulnCategoryFilter, setVulnCategoryFilter] = React.useState("all");
   const [browserStatus, setBrowserStatus] = React.useState<BrowserStatus | null>(null);
   const [hideStatic, setHideStatic] = React.useState(false);
   const [sortKey, setSortKey] = React.useState<TrafficSortKey>("id");
@@ -119,6 +124,8 @@ export function TrafficPage() {
   const [clearing, setClearing] = React.useState(false);
   const [clearDialogOpen, setClearDialogOpen] = React.useState(false);
   const [detailTab, setDetailTab] = React.useState<TrafficDetailTab>("request");
+  const { items: vulnItems } = useTrafficVulns();
+  const vulnsByTraffic = React.useMemo(() => groupVulnsByTraffic(vulnItems), [vulnItems]);
 
   const pausedRef = React.useRef(false);
   const sessionFilterRef = React.useRef(initialUrlSession || "all");
@@ -432,6 +439,8 @@ export function TrafficPage() {
     setQuery("");
     setMethodFilter("all");
     setStatusFilter("all");
+    setVulnFilter("all");
+    setVulnCategoryFilter("all");
     setHideStatic(false);
     ownerFilterRef.current = "all";
     setOwnerFilter("all");
@@ -482,13 +491,35 @@ export function TrafficPage() {
         if (entry.status < classStart || entry.status >= classStart + 100) return false;
       }
       if (hideStatic && isStaticTrafficEntry(entry)) return false;
+      const linkedVulns = vulnsByTraffic.get(entry.id);
+      if (vulnFilter === "untested") {
+        if (linkedVulns && linkedVulns.length > 0) return false;
+      } else if (vulnFilter !== "all") {
+        if (!linkedVulns?.some((vuln) => vuln.verdict === vulnFilter)) return false;
+      }
+      if (vulnCategoryFilter !== "all") {
+        if (!linkedVulns?.some((vuln) => vuln.category === vulnCategoryFilter)) return false;
+      }
       return true;
     });
     list.sort((a, b) => compareTraffic(a, b, sortKey, sortDir));
     return list;
-  }, [entries, query, methodFilter, statusFilter, sessionFilter, ownerFilter, hideStatic, sortKey, sortDir]);
+  }, [
+    entries,
+    query,
+    methodFilter,
+    statusFilter,
+    sessionFilter,
+    ownerFilter,
+    hideStatic,
+    vulnFilter,
+    vulnCategoryFilter,
+    vulnsByTraffic,
+    sortKey,
+    sortDir,
+  ]);
 
-  const tableResetKey = `${query}\u0000${methodFilter}\u0000${statusFilter}\u0000${sessionFilter}\u0000${ownerFilter}\u0000${hideStatic}`;
+  const tableResetKey = `${query}\u0000${methodFilter}\u0000${statusFilter}\u0000${sessionFilter}\u0000${ownerFilter}\u0000${hideStatic}\u0000${vulnFilter}\u0000${vulnCategoryFilter}`;
 
   const clearSessionCount = React.useMemo(() => {
     const set = new Set<string>();
@@ -512,6 +543,8 @@ export function TrafficPage() {
         sessionOptions={sessionOptions}
         ownerFilter={ownerFilter}
         ownerOptions={ownerOptions}
+        vulnFilter={vulnFilter}
+        vulnCategoryFilter={vulnCategoryFilter}
         query={query}
         hideStatic={hideStatic}
         clearing={clearing}
@@ -519,6 +552,8 @@ export function TrafficPage() {
         onStatusChange={setStatusFilter}
         onSessionChange={handleSessionFilterChange}
         onOwnerChange={handleOwnerFilterChange}
+        onVulnFilterChange={setVulnFilter}
+        onVulnCategoryFilterChange={setVulnCategoryFilter}
         onQueryChange={setQuery}
         onHideStaticChange={setHideStatic}
         onTogglePause={handleTogglePause}
@@ -551,6 +586,7 @@ export function TrafficPage() {
             sortKey={sortKey}
             sortDir={sortDir}
             resetKey={tableResetKey}
+            vulnsByTraffic={vulnsByTraffic}
             onToggleSort={handleToggleSort}
             onSelect={handleSelect}
             onResetFilters={resetFilters}
@@ -572,6 +608,7 @@ export function TrafficPage() {
             detail={detail}
             loading={detailLoading && !detail}
             error={detailError}
+            vulns={detail ? vulnsByTraffic.get(detail.id) : undefined}
             onClose={handleCloseDetail}
             onOpenEntry={handleSelect}
             onTabChange={setDetailTab}

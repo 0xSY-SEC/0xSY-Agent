@@ -1,0 +1,1012 @@
+//! HTTP + SSE routes for vulnerability/finding annotations (`/api/vulns*`).
+//!
+//! * `GET /api/vulns` — filtered, newest-first list (`?session_id&traffic_id&category&verdict&q&offset&limit`).
+//!   `limit` defaults to 200 and is clamped to `1..=500`; invalid numeric/known-enum params -> 400
+//!   `{"error":"..."}`. Response:
+//!   `{"ok":true,"items":[...],"total":N,"offset":0,"limit":200,"counts":{...},"categories":{...}}`
+//!   where `total`, `counts` (by verdict) and `categories` (all 11 canonical keys) are computed
+//!   over the filtered set ignoring `offset`/`limit`.
+//! * `GET /api/vulns/stream` — SSE (`data:` frames, unnamed events): initial
+//!   `{"type":"vulns","action":"hello","counts":{...}}`, then `new`/`update`/`delete`/`clear`.
+//! * `GET /api/vulns/{id}` — record or 404; non-numeric id -> 400.
+//! * `POST /api/vulns` — manual create/upsert keyed by `(traffic_id, category)`; requires an
+//!   existing traffic entry for `traffic_id`; returns `{"ok":true,"item":{...},"updated":bool}`.
+//! * `PATCH /api/vulns/{id}` — partial update (`verdict`, `confidence`, `param`, `payload`,
+//!   `note`, `related_traffic_ids`, `category`); null clears optional text fields; returns the
+//!   updated record or 404.
+//! * `DELETE /api/vulns/{id}` — `{"ok":true,"deleted":bool}`.
+//! * `DELETE /api/vulns` — clears all records, returns `{"ok":true}`.
+
+use super::WebState;
+use crate::vulns::{
+    NewVuln, TrafficSnapshot, VulnFilter, VulnPatch, VulnStreamEvent, validate_category,
+    validate_confidence, validate_verdict,
+};
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::Arc;
+use tokio::sync::broadcast;
+use tokio_stream::wrappers::ReceiverStream;
+
+const DEFAULT_VULN_LIMIT: usize = 200;
+const MAX_VULN_LIMIT: usize = 500;
+
+pub(super) fn router() -> Router<Arc<WebState>> {
+    Router::new()
+        .route(
+            "/api/vulns",
+            get(list_vulns).post(create_vuln).delete(clear_vulns),
+        )
+        .route("/api/vulns/stream", get(vuln_stream))
+        .route(
+            "/api/vulns/{id}",
+            get(get_vuln).patch(patch_vuln).delete(delete_vuln),
+        )
+}
+
+fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+fn clean_str(query: &HashMap<String, String>, key: &str) -> Option<String> {
+    query
+        .get(key)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_query_usize(
+    query: &HashMap<String, String>,
+    key: &str,
+) -> Result<Option<usize>, String> {
+    match query.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<usize>()
+            .map(Some)
+            .map_err(|_| format!("invalid `{key}` `{raw}` (expected a non-negative integer)")),
+    }
+}
+
+fn parse_query_u64(query: &HashMap<String, String>, key: &str) -> Result<Option<u64>, String> {
+    match query.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("invalid `{key}` `{raw}` (expected a non-negative integer)")),
+    }
+}
+
+fn parse_path_id(raw: &str) -> Result<u64, Response> {
+    raw.trim().parse::<u64>().map_err(|_| {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid vuln id `{raw}` (expected an unsigned integer)"),
+        )
+    })
+}
+
+fn parse_json_object(body: &Bytes) -> Result<Map<String, Value>, Response> {
+    let value: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid JSON body: {e}"),
+            ));
+        }
+    };
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "request body must be a JSON object",
+        )),
+    }
+}
+
+fn parse_required_string(obj: &Map<String, Value>, key: &str) -> Result<String, String> {
+    match obj.get(key) {
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(s.trim().to_string()),
+        Some(Value::String(_)) | None => Err(format!(
+            "`{key}` is required and must be a non-empty string"
+        )),
+        Some(_) => Err(format!("`{key}` must be a string")),
+    }
+}
+
+fn parse_required_u64(obj: &Map<String, Value>, key: &str) -> Result<u64, String> {
+    match obj.get(key) {
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| format!("`{key}` is required and must be a non-negative integer")),
+        None => Err(format!(
+            "`{key}` is required and must be a non-negative integer"
+        )),
+    }
+}
+
+fn parse_optional_string(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(s.clone()))
+            }
+        }
+        Some(_) => Err(format!("`{key}` must be a string")),
+    }
+}
+
+fn parse_related_ids(obj: &Map<String, Value>, key: &str) -> Result<Option<Vec<u64>>, String> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(Vec::new())),
+        Some(Value::Array(items)) => {
+            let mut ids = Vec::with_capacity(items.len());
+            for item in items {
+                let id = item.as_u64().ok_or_else(|| {
+                    format!("`{key}` must be an array of non-negative integers")
+                })?;
+                ids.push(id);
+            }
+            Ok(Some(ids))
+        }
+        Some(_) => Err(format!("`{key}` must be an array of non-negative integers")),
+    }
+}
+
+async fn list_vulns(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let limit = match query.get("limit").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => DEFAULT_VULN_LIMIT,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) => n.clamp(1, MAX_VULN_LIMIT),
+            Err(_) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid `limit` `{raw}` (expected a non-negative integer)"),
+                );
+            }
+        },
+    };
+    let offset = match parse_query_usize(&query, "offset") {
+        Ok(v) => v.unwrap_or(0),
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    let traffic_id = match parse_query_u64(&query, "traffic_id") {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    let category = match clean_str(&query, "category") {
+        Some(raw) => match validate_category(&raw) {
+            Ok(cat) => Some(cat),
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+        },
+        None => None,
+    };
+    let verdict = match clean_str(&query, "verdict") {
+        Some(raw) => match validate_verdict(&raw) {
+            Ok(v) => Some(v),
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+        },
+        None => None,
+    };
+    let filter = VulnFilter {
+        session_id: clean_str(&query, "session_id"),
+        traffic_id,
+        category,
+        verdict,
+        q: clean_str(&query, "q"),
+        offset,
+        limit,
+    };
+    let store = state.browser_pool.vuln_store();
+    let (items, total, counts, categories) = store.list_with_categories(&filter);
+    Json(json!({
+        "ok": true,
+        "items": items,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "counts": counts,
+        "categories": categories,
+    }))
+    .into_response()
+}
+
+async fn get_vuln(
+    State(state): State<Arc<WebState>>,
+    Path(raw_id): Path<String>,
+) -> Response {
+    let id = match parse_path_id(&raw_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    match state.browser_pool.vuln_store().get(id) {
+        Some(record) => Json(record).into_response(),
+        None => json_error(StatusCode::NOT_FOUND, "vuln record not found"),
+    }
+}
+
+async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Response {
+    let obj = match parse_json_object(&body) {
+        Ok(obj) => obj,
+        Err(resp) => return resp,
+    };
+    let parsed = (|| -> Result<(NewVuln, u64), String> {
+        let traffic_id = parse_required_u64(&obj, "traffic_id")?;
+        let category = validate_category(&parse_required_string(&obj, "category")?)?;
+        let verdict = validate_verdict(&parse_required_string(&obj, "verdict")?)?;
+        let confidence = match parse_optional_string(&obj, "confidence")? {
+            Some(raw) => Some(validate_confidence(&raw)?),
+            None => None,
+        };
+        let param = parse_optional_string(&obj, "param")?;
+        let payload = parse_optional_string(&obj, "payload")?;
+        let note = parse_optional_string(&obj, "note")?;
+        let related_traffic_ids = parse_related_ids(&obj, "related_traffic_ids")?.unwrap_or_default();
+        let session_id = parse_optional_string(&obj, "session_id")?;
+        let owner = parse_optional_string(&obj, "owner")?;
+        let author = parse_optional_string(&obj, "author")?;
+        Ok((
+            NewVuln {
+                traffic_id,
+                related_traffic_ids,
+                session_id,
+                owner,
+                category,
+                verdict,
+                confidence,
+                param,
+                payload,
+                note,
+                url: None,
+                method: None,
+                path: None,
+                author: Some(author.unwrap_or_else(|| "manual".to_string())),
+            },
+            traffic_id,
+        ))
+    })();
+    let (mut new, traffic_id) = match parsed {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    let Some(detail) = state.traffic.get(traffic_id) else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!("traffic entry {traffic_id} not found"),
+        );
+    };
+    let snapshot = TrafficSnapshot::from_detail(&detail);
+    if new.owner.is_none() {
+        new.owner = Some(
+            snapshot
+                .owner
+                .clone()
+                .unwrap_or_else(|| "manual".to_string()),
+        );
+    }
+    let store = state.browser_pool.vuln_store();
+    match store.add_or_update(new, snapshot) {
+        Ok((item, updated)) => {
+            Json(json!({ "ok": true, "item": item, "updated": updated })).into_response()
+        }
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn patch_vuln(
+    State(state): State<Arc<WebState>>,
+    Path(raw_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let id = match parse_path_id(&raw_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let obj = match parse_json_object(&body) {
+        Ok(obj) => obj,
+        Err(resp) => return resp,
+    };
+    let parsed = (|| -> Result<VulnPatch, String> {
+        let mut patch = VulnPatch::default();
+        if let Some(v) = obj.get("category") {
+            match v {
+                Value::String(s) if !s.trim().is_empty() => {
+                    patch.category = Some(validate_category(s)?);
+                }
+                Value::String(_) | Value::Null => {
+                    return Err("`category` must be a non-empty string".into());
+                }
+                _ => return Err("`category` must be a string".into()),
+            }
+        }
+        if let Some(v) = obj.get("verdict") {
+            match v {
+                Value::String(s) if !s.trim().is_empty() => {
+                    patch.verdict = Some(validate_verdict(s)?);
+                }
+                Value::String(_) | Value::Null => {
+                    return Err("`verdict` must be a non-empty string".into());
+                }
+                _ => return Err("`verdict` must be a string".into()),
+            }
+        }
+        if let Some(v) = obj.get("confidence") {
+            match v {
+                Value::Null => patch.clear.push("confidence".into()),
+                Value::String(s) if s.trim().is_empty() => patch.clear.push("confidence".into()),
+                Value::String(s) => {
+                    patch.confidence = Some(validate_confidence(s)?);
+                }
+                _ => return Err("`confidence` must be a string".into()),
+            }
+        }
+        for key in ["param", "payload", "note"] {
+            if let Some(v) = obj.get(key) {
+                match v {
+                    Value::Null => patch.clear.push(key.to_string()),
+                    Value::String(s) if s.trim().is_empty() => patch.clear.push(key.to_string()),
+                    Value::String(s) => {
+                        let value = Some(s.clone());
+                        match key {
+                            "param" => patch.param = value,
+                            "payload" => patch.payload = value,
+                            _ => patch.note = value,
+                        }
+                    }
+                    _ => return Err(format!("`{key}` must be a string")),
+                }
+            }
+        }
+        if obj.contains_key("related_traffic_ids") {
+            patch.related_traffic_ids = parse_related_ids(&obj, "related_traffic_ids")?;
+        }
+        Ok(patch)
+    })();
+    let patch = match parsed {
+        Ok(p) => p,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    let store = state.browser_pool.vuln_store();
+    match store.update(id, patch) {
+        Ok(Some(item)) => Json(item).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "vuln record not found"),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn delete_vuln(
+    State(state): State<Arc<WebState>>,
+    Path(raw_id): Path<String>,
+) -> Response {
+    let id = match parse_path_id(&raw_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let deleted = state.browser_pool.vuln_store().delete(id);
+    Json(json!({ "ok": true, "deleted": deleted })).into_response()
+}
+
+async fn clear_vulns(State(state): State<Arc<WebState>>) -> Response {
+    state.browser_pool.vuln_store().clear();
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn vuln_stream(State(state): State<Arc<WebState>>) -> Response {
+    let store = state.browser_pool.vuln_store();
+    let mut rx = store.subscribe();
+    let hello = VulnStreamEvent {
+        event_type: "vulns".to_string(),
+        action: "hello".to_string(),
+        item: None,
+        id: None,
+        counts: Some(store.counts(&VulnFilter::default())),
+    };
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(256);
+    tokio::spawn(async move {
+        if let Ok(text) = serde_json::to_string(&hello)
+            && out_tx.send(Ok(Event::default().data(text))).await.is_err()
+        {
+            return;
+        }
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let Ok(text) = serde_json::to_string(&ev) else {
+                        continue;
+                    };
+                    if out_tx.send(Ok(Event::default().data(text))).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::debug!(skipped, "vuln stream lagged; continuing from next event");
+                    continue;
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    Sse::new(ReceiverStream::new(out_rx))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::testing::{ScriptedProvider, TempDir};
+    use crate::config::Config;
+    use crate::mcp::McpManager;
+    use crate::tools::ToolRegistry;
+    use crate::traffic::{TrafficFilter, TrafficStore};
+    use crate::web::{WebState, router};
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use http_body_util::BodyExt;
+    use serde_json::Value;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    fn test_config(dir: &TempDir) -> Config {
+        Config {
+            model: "test-model".into(),
+            cwd: dir.path().to_path_buf(),
+            session_dir: Some(dir.path().join("sessions")),
+            wait_background_on_end: false,
+            traffic_persist: false,
+            browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
+            ..Config::default()
+        }
+    }
+
+    fn make_state(dir: &TempDir) -> Arc<WebState> {
+        Arc::new(WebState::new(
+            test_config(dir),
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        ))
+    }
+
+    fn feed_traffic(
+        traffic: &TrafficStore,
+        key: &str,
+        method: &str,
+        url: &str,
+        session_id: &str,
+        owner: &str,
+    ) -> u64 {
+        traffic.handle_notification_tagged(
+            &json!({
+                "key": key,
+                "phase": "request",
+                "owner": owner,
+                "request": {
+                    "method": method,
+                    "url": url,
+                    "headers": {"X-Test": "1"},
+                    "timestamp_ms": 1_797_000_000_000u64
+                }
+            }),
+            Some(session_id),
+            Some("inst"),
+        );
+        let id = traffic
+            .query(&TrafficFilter { limit: 1000, ..Default::default() })
+            .into_iter()
+            .find(|e| e.url == url)
+            .expect("traffic entry")
+            .id;
+        traffic.handle_notification(&json!({
+            "key": key,
+            "phase": "response",
+            "response": {
+                "status": 200,
+                "status_text": "OK",
+                "mime": "text/html",
+                "headers": {"Content-Type": "text/html"},
+                "body": "ok",
+                "body_encoding": "text",
+                "body_truncated": false,
+                "encoded_data_length": 2
+            }
+        }));
+        id
+    }
+
+    async fn send(app: &Router, req: Request<Body>) -> (StatusCode, String, String) {
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let content_type = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, content_type, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn get(uri: &str) -> Request<Body> {
+        Request::builder().uri(uri).body(Body::empty()).unwrap()
+    }
+
+    fn delete(uri: &str) -> Request<Body> {
+        Request::builder().method("DELETE").uri(uri).body(Body::empty()).unwrap()
+    }
+
+    fn json_req(method: &str, uri: &str, body: Value) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    }
+
+    fn body_json(body: &str) -> Value {
+        serde_json::from_str(body).unwrap_or_else(|e| panic!("invalid JSON ({e}): {body}"))
+    }
+
+    #[tokio::test]
+    async fn list_create_validation_and_upsert() {
+        let dir = TempDir::new("vuln-api-create");
+        let state = make_state(&dir);
+        let t1 = feed_traffic(&state.traffic, "k1", "POST", "https://alpha.test/login", "sess-1", "main");
+        let t2 = feed_traffic(&state.traffic, "k2", "GET", "https://beta.test/item?id=1", "sess-2", "sub");
+        let app = router(state.clone());
+
+        // Empty list shape.
+        let (st, ct, body) = send(&app, get("/api/vulns")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(ct.contains("application/json"), "{ct}");
+        let v = body_json(&body);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["items"], json!([]));
+        assert_eq!(v["total"], 0);
+        assert_eq!(v["offset"], 0);
+        assert_eq!(v["limit"], 200);
+        assert_eq!(
+            v["counts"],
+            json!({"total": 0, "confirmed": 0, "suspected": 0, "not_vulnerable": 0, "skipped": 0})
+        );
+        assert_eq!(v["categories"].as_object().unwrap().len(), 11);
+        assert_eq!(v["categories"]["sqli"], 0);
+
+        // Create manual annotation; snapshot fills url/method/path/session/owner from traffic.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({
+                    "traffic_id": t1,
+                    "category": "sqli",
+                    "verdict": "suspected",
+                    "confidence": "medium",
+                    "param": "username",
+                    "payload": "' OR 1=1--",
+                    "note": "error hint",
+                    "related_traffic_ids": [t2, t1]
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let created = body_json(&body);
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["updated"], false);
+        let item = &created["item"];
+        assert_eq!(item["id"], 1);
+        assert_eq!(item["traffic_id"], t1);
+        assert_eq!(item["category"], "sqli");
+        assert_eq!(item["category_label"], "SQL 注入");
+        assert_eq!(item["verdict"], "suspected");
+        assert_eq!(item["confidence"], "medium");
+        assert_eq!(item["param"], "username");
+        assert_eq!(item["payload"], "' OR 1=1--");
+        assert_eq!(item["note"], "error hint");
+        assert_eq!(item["related_traffic_ids"], json!([t2]));
+        assert_eq!(item["url"], "https://alpha.test/login");
+        assert_eq!(item["method"], "POST");
+        assert_eq!(item["path"], "/login");
+        assert_eq!(item["session_id"], "sess-1");
+        assert_eq!(item["owner"], "main");
+        assert_eq!(item["author"], "manual");
+        assert!(item["created_at"].as_u64().unwrap() > 0);
+
+        // Same (traffic_id, category) upserts and preserves id/created_at.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({
+                    "traffic_id": t1,
+                    "category": "sqli",
+                    "verdict": "confirmed",
+                    "note": "proven by UNION"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let upsert = body_json(&body);
+        assert_eq!(upsert["updated"], true);
+        assert_eq!(upsert["item"]["id"], 1);
+        assert_eq!(upsert["item"]["verdict"], "confirmed");
+        assert_eq!(upsert["item"]["note"], "proven by UNION");
+        assert_eq!(upsert["item"]["param"], "username", "omitted fields kept");
+        assert_eq!(upsert["item"]["author"], "manual");
+
+        // Another record.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({"traffic_id": t2, "category": "xss", "verdict": "not_vulnerable", "session_id": "override"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let second = body_json(&body);
+        assert_eq!(second["item"]["id"], 2);
+        assert_eq!(second["item"]["category_label"], "XSS");
+        assert_eq!(second["item"]["session_id"], "override");
+        assert_eq!(second["item"]["owner"], "sub");
+        assert_eq!(second["item"]["method"], "GET");
+
+        // Validation errors -> 400 JSON {"error": ...}.
+        for bad in [
+            json!({"category": "sqli", "verdict": "confirmed"}),
+            json!({"traffic_id": t1, "category": "bogus", "verdict": "confirmed"}),
+            json!({"traffic_id": t1, "category": "sqli", "verdict": "maybe"}),
+            json!({"traffic_id": t1, "category": "sqli", "verdict": "confirmed", "confidence": "extreme"}),
+            json!({"traffic_id": t1, "category": "sqli", "verdict": "confirmed", "related_traffic_ids": "x"}),
+            json!({"traffic_id": "one", "category": "sqli", "verdict": "confirmed"}),
+        ] {
+            let (st, _, body) = send(&app, json_req("POST", "/api/vulns", bad.clone())).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {body}");
+            let v = body_json(&body);
+            assert!(v.get("error").and_then(Value::as_str).is_some(), "{body}");
+        }
+        // Unknown traffic entry -> 404.
+        let (st, _, body) = send(
+            &app,
+            json_req("POST", "/api/vulns", json!({"traffic_id": 999, "category": "sqli", "verdict": "confirmed"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("traffic entry 999 not found"), "{body}");
+        // Malformed JSON -> 400.
+        let (st, _, body) = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/vulns")
+                .header("content-type", "application/json")
+                .body(Body::from("{nope"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(body_json(&body)["error"].is_string());
+        assert_eq!(state.browser_pool.vuln_store().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn list_filters_counts_categories_and_pagination() {
+        let dir = TempDir::new("vuln-api-list");
+        let state = make_state(&dir);
+        let t1 = feed_traffic(&state.traffic, "k1", "POST", "https://alpha.test/login", "sess-1", "main");
+        let t2 = feed_traffic(&state.traffic, "k2", "GET", "https://beta.test/item", "sess-2", "sub");
+        let app = router(state.clone());
+        for body in [
+            json!({"traffic_id": t1, "category": "sqli", "verdict": "confirmed", "note": "login error"}),
+            json!({"traffic_id": t1, "category": "xss", "verdict": "suspected", "note": "reflected"}),
+            json!({"traffic_id": t2, "category": "sqli", "verdict": "not_vulnerable", "related_traffic_ids": [t1]}),
+            json!({"traffic_id": t2, "category": "csrf", "verdict": "skipped"}),
+        ] {
+            let (st, _, b) = send(&app, json_req("POST", "/api/vulns", body)).await;
+            assert_eq!(st, StatusCode::OK, "{b}");
+        }
+        let (_, _, body) = send(&app, get("/api/vulns")).await;
+        let v = body_json(&body);
+        assert_eq!(v["total"], 4);
+        assert_eq!(v["items"].as_array().unwrap().len(), 4);
+        assert_eq!(v["counts"]["confirmed"], 1);
+        assert_eq!(v["counts"]["suspected"], 1);
+        assert_eq!(v["counts"]["not_vulnerable"], 1);
+        assert_eq!(v["counts"]["skipped"], 1);
+        assert_eq!(v["categories"]["sqli"], 2);
+        assert_eq!(v["categories"]["xss"], 1);
+        assert_eq!(v["categories"]["ssrf"], 0);
+
+        let (_, _, body) = send(&app, get("/api/vulns?category=sqli&verdict=confirmed")).await;
+        let v = body_json(&body);
+        assert_eq!(v["total"], 1);
+        assert_eq!(v["items"][0]["category"], "sqli");
+        assert_eq!(v["counts"]["total"], 1);
+        assert_eq!(v["categories"]["sqli"], 1);
+        assert_eq!(v["categories"]["xss"], 0);
+
+        let (_, _, body) = send(&app, get("/api/vulns?session_id=sess-2")).await;
+        let v = body_json(&body);
+        assert_eq!(v["total"], 2);
+        assert!(v["items"].as_array().unwrap().iter().all(|i| i["session_id"] == "sess-2"));
+
+        let (_, _, body) = send(&app, get("/api/vulns?q=REFLECTED")).await;
+        let v = body_json(&body);
+        assert_eq!(v["total"], 1);
+        assert_eq!(v["items"][0]["category"], "xss");
+
+        let (_, _, body) = send(&app, get(&format!("/api/vulns?traffic_id={t2}&category=sqli"))).await;
+        let v = body_json(&body);
+        assert_eq!(v["total"], 1);
+        assert_eq!(v["items"][0]["verdict"], "not_vulnerable");
+
+        // Related traffic annotation is found via traffic_id too.
+        let (_, _, body) = send(&app, get(&format!("/api/vulns?traffic_id={t1}&category=sqli"))).await;
+        let v = body_json(&body);
+        assert_eq!(v["total"], 2);
+
+        // Pagination does not change total/counts/categories.
+        let (_, _, body) = send(&app, get("/api/vulns?limit=2&offset=1")).await;
+        let v = body_json(&body);
+        assert_eq!(v["total"], 4);
+        assert_eq!(v["offset"], 1);
+        assert_eq!(v["limit"], 2);
+        assert_eq!(v["items"].as_array().unwrap().len(), 2);
+        assert_eq!(v["counts"]["total"], 4);
+        assert_eq!(v["categories"]["sqli"], 2);
+
+        // limit clamps to 1..=500.
+        let (_, _, body) = send(&app, get("/api/vulns?limit=9999")).await;
+        assert_eq!(body_json(&body)["limit"], 500);
+        let (_, _, body) = send(&app, get("/api/vulns?limit=0")).await;
+        assert_eq!(body_json(&body)["limit"], 1);
+
+        // Invalid params -> 400.
+        for uri in [
+            "/api/vulns?limit=abc",
+            "/api/vulns?offset=-1",
+            "/api/vulns?traffic_id=abc",
+            "/api/vulns?category=bogus",
+            "/api/vulns?verdict=bogus",
+        ] {
+            let (st, _, body) = send(&app, get(uri)).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert!(body_json(&body)["error"].is_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn get_patch_delete_and_clear_endpoints() {
+        let dir = TempDir::new("vuln-api-detail");
+        let state = make_state(&dir);
+        let t1 = feed_traffic(&state.traffic, "k1", "POST", "https://alpha.test/login", "sess-1", "main");
+        let t2 = feed_traffic(&state.traffic, "k2", "GET", "https://beta.test/item", "sess-2", "sub");
+        let app = router(state.clone());
+        let (_, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({
+                    "traffic_id": t1,
+                    "category": "sqli",
+                    "verdict": "suspected",
+                    "confidence": "low",
+                    "param": "u",
+                    "payload": "'",
+                    "note": "initial"
+                }),
+            ),
+        )
+        .await;
+        let created = body_json(&body);
+        let id = created["item"]["id"].as_u64().unwrap();
+
+        let (st, _, body) = send(&app, get(&format!("/api/vulns/{id}"))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body_json(&body)["id"], id);
+
+        let (st, _, body) = send(&app, get("/api/vulns/999")).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(body_json(&body)["error"], "vuln record not found");
+
+        let (st, _, body) = send(&app, get("/api/vulns/abc")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(body_json(&body)["error"].is_string());
+
+        // PATCH updates fields, category label, clears null fields and replaces related.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "PATCH",
+                &format!("/api/vulns/{id}"),
+                json!({
+                    "category": "xss",
+                    "verdict": "confirmed",
+                    "confidence": null,
+                    "note": "updated evidence",
+                    "payload": null,
+                    "related_traffic_ids": [t2]
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let item = body_json(&body);
+        assert_eq!(item["id"], id);
+        assert_eq!(item["category"], "xss");
+        assert_eq!(item["category_label"], "XSS");
+        assert_eq!(item["verdict"], "confirmed");
+        assert_eq!(item["confidence"], Value::Null);
+        assert_eq!(item["note"], "updated evidence");
+        assert_eq!(item["payload"], Value::Null);
+        assert_eq!(item["param"], "u", "omitted param preserved");
+        assert_eq!(item["related_traffic_ids"], json!([t2]));
+
+        // PATCH invalid verdict -> 400 and record untouched.
+        let (st, _, body) = send(
+            &app,
+            json_req("PATCH", &format!("/api/vulns/{id}"), json!({"verdict": "bogus"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(body_json(&body)["error"].is_string());
+        let (_, _, body) = send(&app, get(&format!("/api/vulns/{id}"))).await;
+        assert_eq!(body_json(&body)["verdict"], "confirmed");
+
+        // PATCH unknown id -> 404; bad id -> 400.
+        let (st, _, _) = send(
+            &app,
+            json_req("PATCH", "/api/vulns/999", json!({"verdict": "confirmed"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _, _) = send(
+            &app,
+            json_req("PATCH", "/api/vulns/abc", json!({"verdict": "confirmed"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // DELETE individual.
+        let (st, _, body) = send(&app, delete(&format!("/api/vulns/{id}"))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body_json(&body), json!({"ok": true, "deleted": true}));
+        let (st, _, body) = send(&app, delete(&format!("/api/vulns/{id}"))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body_json(&body), json!({"ok": true, "deleted": false}));
+        let (st, _, _) = send(&app, get(&format!("/api/vulns/{id}"))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // Create two more then DELETE collection clears all.
+        for category in ["sqli", "xss"] {
+            let (st, _, _) = send(
+                &app,
+                json_req("POST", "/api/vulns", json!({"traffic_id": t1, "category": category, "verdict": "suspected"})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+        let (st, _, body) = send(&app, delete("/api/vulns")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body_json(&body), json!({"ok": true}));
+        let (_, _, body) = send(&app, get("/api/vulns")).await;
+        assert_eq!(body_json(&body)["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn stream_sends_hello_then_mutation_events() {
+        let dir = TempDir::new("vuln-api-sse");
+        let state = make_state(&dir);
+        let t1 = feed_traffic(&state.traffic, "k1", "GET", "https://alpha.test/a", "sess-1", "main");
+        let app = router(state.clone());
+
+        let response = app.clone().oneshot(get("/api/vulns/stream")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let ct = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(ct.starts_with("text/event-stream"), "{ct}");
+        let mut body = response.into_body();
+
+        async fn next_data_frame(body: &mut Body) -> (String, Value) {
+            let mut raw = String::new();
+            loop {
+                let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+                    .await
+                    .expect("timed out waiting for SSE frame")
+                    .expect("stream ended unexpectedly")
+                    .expect("body error");
+                let data = frame.into_data().map(|d| d.to_vec()).unwrap_or_default();
+                raw.push_str(&String::from_utf8_lossy(&data));
+                if let Some(pos) = raw.find("\n\n") {
+                    let chunk = raw[..pos].to_string();
+                    let data_lines: Vec<&str> = chunk
+                        .lines()
+                        .filter_map(|l| l.strip_prefix("data:").map(str::trim_start))
+                        .collect();
+                    if !data_lines.is_empty() {
+                        let payload = data_lines.join("\n");
+                        let val: Value = serde_json::from_str(&payload).unwrap();
+                        return (chunk, val);
+                    }
+                    raw.clear();
+                }
+            }
+        }
+
+        let (raw_hello, hello) = next_data_frame(&mut body).await;
+        assert!(raw_hello.starts_with("data:"), "{raw_hello}");
+        assert!(!raw_hello.contains("event:"), "unnamed data event: {raw_hello}");
+        assert_eq!(hello["type"], "vulns");
+        assert_eq!(hello["action"], "hello");
+        assert_eq!(hello["counts"]["total"], 0);
+
+        // Create -> new.
+        let (st, _, b) = send(
+            &app,
+            json_req("POST", "/api/vulns", json!({"traffic_id": t1, "category": "sqli", "verdict": "suspected"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{b}");
+        let (_, ev) = next_data_frame(&mut body).await;
+        assert_eq!(ev["type"], "vulns");
+        assert_eq!(ev["action"], "new");
+        assert_eq!(ev["item"]["id"], 1);
+        assert_eq!(ev["item"]["category"], "sqli");
+
+        // PATCH -> update.
+        let (st, _, b) = send(
+            &app,
+            json_req("PATCH", "/api/vulns/1", json!({"verdict": "confirmed"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{b}");
+        let (_, ev) = next_data_frame(&mut body).await;
+        assert_eq!(ev["action"], "update");
+        assert_eq!(ev["item"]["verdict"], "confirmed");
+
+        // DELETE -> delete with id.
+        let (st, _, _) = send(&app, delete("/api/vulns/1")).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, ev) = next_data_frame(&mut body).await;
+        assert_eq!(ev["action"], "delete");
+        assert_eq!(ev["id"], 1);
+        assert!(ev.get("item").is_none());
+
+        // Clear collection -> clear.
+        let (st, _, _) = send(&app, delete("/api/vulns")).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, ev) = next_data_frame(&mut body).await;
+        assert_eq!(ev["action"], "clear");
+        assert!(ev.get("item").is_none() && ev.get("id").is_none());
+    }
+}

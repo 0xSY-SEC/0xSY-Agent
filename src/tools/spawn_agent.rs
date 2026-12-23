@@ -653,7 +653,7 @@ mod tests {
         let child_t1 = &seen[1];
         assert_eq!(
             child_t1.tool_names,
-            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map"],
+            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate"],
             "general-purpose keeps all tools except agent"
         );
         assert!(child_t1.system.contains("general-purpose subagent"), "{}", child_t1.system);
@@ -2213,7 +2213,7 @@ mod tests {
         assert!(seen[0].system.contains("general-purpose subagent"), "{}", seen[0].system);
         assert_eq!(
             seen[0].tool_names,
-            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map"]
+            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate"]
         );
         assert!(!seen[0].tool_names.contains(&"agent".to_string()));
     }

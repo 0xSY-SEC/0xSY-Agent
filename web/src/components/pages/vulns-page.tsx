@@ -1,0 +1,1312 @@
+"use client";
+
+import { ChevronRight, ExternalLink, Loader2, RefreshCw, Search, SearchX, ShieldAlert, Trash2, X } from "lucide-react";
+import * as React from "react";
+import { toast } from "sonner";
+import { AppLink } from "@/components/app-link";
+import { CopyIconButton } from "@/components/chat/tool-call-card";
+import { ErrorState, PageContainer, PageHeader } from "@/components/page-chrome";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { formatDateTime, formatRelativeTime } from "@/lib/format";
+import { methodBadgeClass } from "@/lib/traffic";
+import { cn, errorMessage, isAbortError } from "@/lib/utils";
+import {
+  deleteVuln,
+  emptyVulnCounts,
+  fetchVulns,
+  openVulnStream,
+  patchVuln,
+  removeVulnRecord,
+  shortVulnSessionId,
+  upsertVulnRecords,
+  VULN_CATEGORIES,
+  VULN_RECENT_LIMIT,
+  VULN_VERDICTS,
+  type VulnCategory,
+  type VulnCounts,
+  type VulnRecord,
+  type VulnStreamEvent,
+  type VulnVerdict,
+  vulnCategoryBadgeClass,
+  vulnCategoryDotClass,
+  vulnCategoryLabel,
+  vulnMatchesFilters,
+  vulnVerdictBadgeClass,
+  vulnVerdictLabel,
+} from "@/lib/vulns";
+
+type VerdictFilter = VulnVerdict | "all";
+type ConnState = "connecting" | "connected" | "reconnecting";
+
+interface ListFilters {
+  verdict: VerdictFilter;
+  category: string;
+  session: string;
+  q: string;
+}
+
+const VERDICT_OPTIONS: { value: VerdictFilter; label: string }[] = [
+  { value: "all", label: "全部" },
+  ...VULN_VERDICTS.map((v) => ({ value: v.value as VerdictFilter, label: v.label })),
+];
+
+const SEARCH_DEBOUNCE_MS = 280;
+const SSE_RELOAD_DEBOUNCE_MS = 350;
+const LIVE_TOAST_GRACE_MS = 1200;
+
+function StatTile({
+  label,
+  value,
+  tone,
+  valueClass,
+  loading,
+  testId,
+}: {
+  label: string;
+  value: number;
+  tone: string;
+  valueClass?: string;
+  loading: boolean;
+  testId: string;
+}) {
+  return (
+    <Card className="gap-1.5 py-3.5" data-testid={`${testId}-card`}>
+      <CardHeader className="px-4">
+        <CardDescription className="flex items-center justify-between gap-2 text-xs font-medium">
+          <span>{label}</span>
+          <span className={cn("size-2 shrink-0 rounded-full", tone)} aria-hidden="true" />
+        </CardDescription>
+        <CardTitle
+          className={cn("text-2xl font-semibold tracking-tight tabular-nums", valueClass)}
+          data-testid={testId}
+        >
+          {loading ? <Skeleton className="h-7 w-10" /> : value}
+        </CardTitle>
+      </CardHeader>
+    </Card>
+  );
+}
+
+function DetailField({ label, children, className }: { label: string; children: React.ReactNode; className?: string }) {
+  return (
+    <div className={cn("min-w-0 space-y-0.5", className)}>
+      <dt className="text-[11px] font-medium text-muted-foreground">{label}</dt>
+      <dd className="min-w-0 text-xs">{children}</dd>
+    </div>
+  );
+}
+
+function TrafficLinkButton({ id, sessionId }: { id: number; sessionId: string | null }) {
+  const sid = sessionId?.trim() ?? "";
+  const href = sid ? `/traffic/?session_id=${encodeURIComponent(sid)}` : "/traffic/";
+  return (
+    <AppLink
+      href={href}
+      data-testid={`vulns-related-${id}`}
+      className="inline-flex items-center gap-1 rounded-md border bg-background px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground shadow-xs transition-colors hover:bg-accent"
+      title={sid ? `在流量页查看会话 ${sid} 的流量（#${id}）` : `在流量页查看流量 #${id}`}
+    >
+      #{id}
+      <ExternalLink className="size-2.5 text-muted-foreground" aria-hidden="true" />
+    </AppLink>
+  );
+}
+
+const CHIP_CLASS =
+  "inline-flex h-6 items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40";
+
+function filterChipClass(selected: boolean): string {
+  return cn(
+    CHIP_CLASS,
+    selected
+      ? "border-foreground/25 bg-accent text-foreground"
+      : "border-border bg-background text-muted-foreground hover:border-foreground/20 hover:text-foreground",
+  );
+}
+
+export function VulnsPage() {
+  const [items, setItems] = React.useState<VulnRecord[]>([]);
+  const [total, setTotal] = React.useState(0);
+  const [counts, setCounts] = React.useState<VulnCounts>(() => emptyVulnCounts());
+  const [categories, setCategories] = React.useState<Record<string, number>>({});
+  const [initialLoading, setInitialLoading] = React.useState(true);
+  const [listLoading, setListLoading] = React.useState(false);
+  const [refreshing, setRefreshing] = React.useState(false);
+  const [loadError, setLoadError] = React.useState<string | null>(null);
+  const [unsupported, setUnsupported] = React.useState(false);
+  const [connState, setConnState] = React.useState<ConnState>("connecting");
+
+  const [verdictFilter, setVerdictFilter] = React.useState<VerdictFilter>("all");
+  const [categoryFilter, setCategoryFilter] = React.useState("all");
+  const [sessionFilter, setSessionFilter] = React.useState("all");
+  const [query, setQuery] = React.useState("");
+  const [debouncedQuery, setDebouncedQuery] = React.useState("");
+  const [sessionOptions, setSessionOptions] = React.useState<string[]>([]);
+  const [urlInitialized, setUrlInitialized] = React.useState(false);
+
+  const [selectedId, setSelectedId] = React.useState<number | null>(null);
+  const [selectedSnapshot, setSelectedSnapshot] = React.useState<VulnRecord | null>(null);
+  const [detailOpen, setDetailOpen] = React.useState(false);
+  const [verdictSaving, setVerdictSaving] = React.useState<VulnVerdict | null>(null);
+  const [deleteDialogOpen, setDeleteDialogOpen] = React.useState(false);
+  const [deleting, setDeleting] = React.useState(false);
+
+  const selectedIdRef = React.useRef<number | null>(null);
+  selectedIdRef.current = selectedId;
+
+  const filtersRef = React.useRef({
+    verdict: "all" as VerdictFilter,
+    category: "all",
+    session: "all",
+    q: "",
+  });
+  filtersRef.current = {
+    verdict: verdictFilter,
+    category: categoryFilter,
+    session: sessionFilter,
+    q: debouncedQuery,
+  };
+
+  const fetchSeqRef = React.useRef(0);
+  const fetchAbortRef = React.useRef<AbortController | null>(null);
+  const loadListRef = React.useRef<(opts?: { manual?: boolean }) => Promise<void>>(async () => {});
+
+  const loadList = React.useCallback(async (f: ListFilters, opts?: { manual?: boolean }) => {
+    const manual = Boolean(opts?.manual);
+    fetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+    const seq = ++fetchSeqRef.current;
+    if (manual) setRefreshing(true);
+    else setListLoading(true);
+    try {
+      const data = await fetchVulns({
+        verdict: f.verdict !== "all" ? f.verdict : undefined,
+        category: f.category !== "all" ? f.category : undefined,
+        session_id: f.session !== "all" ? f.session : undefined,
+        q: f.q || undefined,
+        limit: VULN_RECENT_LIMIT,
+        offset: 0,
+        signal: controller.signal,
+      });
+      if (seq !== fetchSeqRef.current || controller.signal.aborted) return;
+      setItems(data.items);
+      setTotal(data.total);
+      setCounts(data.counts);
+      setCategories(data.categories);
+      setUnsupported(Boolean(data.unsupported));
+      setLoadError(null);
+      if (data.items.length > 0) {
+        setSessionOptions((prev) => {
+          const set = new Set(prev);
+          for (const item of data.items) {
+            if (item.session_id?.trim()) set.add(item.session_id.trim());
+          }
+          return set.size === prev.length ? prev : Array.from(set).sort();
+        });
+      }
+    } catch (error) {
+      if (seq !== fetchSeqRef.current || controller.signal.aborted || isAbortError(error)) return;
+      setLoadError(errorMessage(error));
+      if (manual) toast.error("刷新漏洞库失败", { description: errorMessage(error) });
+    } finally {
+      if (seq === fetchSeqRef.current && !controller.signal.aborted) {
+        setInitialLoading(false);
+        setListLoading(false);
+        setRefreshing(false);
+      }
+    }
+  }, []);
+
+  loadListRef.current = (opts) => loadList(filtersRef.current, opts);
+
+  // Read optional initial `?session_id=` filter client-side (no useSearchParams Suspense).
+  React.useEffect(() => {
+    let sid = "";
+    try {
+      sid = new URLSearchParams(window.location.search).get("session_id")?.trim() ?? "";
+    } catch {
+      sid = "";
+    }
+    if (sid) {
+      setSessionFilter(sid);
+      setSessionOptions((prev) => (prev.includes(sid) ? prev : [sid]));
+    }
+    setUrlInitialized(true);
+  }, []);
+
+  // Debounce search input.
+  React.useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  // Fetch snapshot whenever a server-side filter changes.
+  React.useEffect(() => {
+    if (!urlInitialized) return;
+    void loadList({
+      verdict: verdictFilter,
+      category: categoryFilter,
+      session: sessionFilter,
+      q: debouncedQuery,
+    });
+    return () => {
+      fetchAbortRef.current?.abort();
+    };
+  }, [urlInitialized, verdictFilter, categoryFilter, sessionFilter, debouncedQuery, loadList]);
+
+  // Live SSE subscription: optimistic list updates + debounced refetch to sync total / counts.
+  React.useEffect(() => {
+    let disposed = false;
+    let openedOnce = false;
+    let sawError = false;
+    let connectedAt = 0;
+    let reloadTimer: number | null = null;
+
+    const scheduleReload = () => {
+      if (disposed) return;
+      if (reloadTimer !== null) window.clearTimeout(reloadTimer);
+      reloadTimer = window.setTimeout(() => {
+        reloadTimer = null;
+        void loadListRef.current();
+      }, SSE_RELOAD_DEBOUNCE_MS);
+    };
+
+    const applyEvent = (event: VulnStreamEvent) => {
+      if (disposed) return;
+      if (event.action === "clear") {
+        setItems([]);
+        setTotal(0);
+        setSelectedId(null);
+        setSelectedSnapshot(null);
+        setDetailOpen(false);
+        scheduleReload();
+        return;
+      }
+      if (event.action === "delete" && event.id !== undefined) {
+        const deletedId = event.id;
+        setItems((prev) => removeVulnRecord(prev, deletedId));
+        setTotal((prev) => Math.max(0, prev - 1));
+        if (selectedIdRef.current === deletedId) {
+          setSelectedId(null);
+          setSelectedSnapshot(null);
+          setDetailOpen(false);
+        }
+        scheduleReload();
+        return;
+      }
+      if ((event.action === "new" || event.action === "update") && event.item) {
+        const item = event.item;
+        const f = filtersRef.current;
+        const matches = vulnMatchesFilters(item, {
+          session_id: f.session,
+          category: f.category,
+          verdict: f.verdict,
+          q: f.q,
+        });
+        setItems((prev) => (matches ? upsertVulnRecords(prev, [item]) : removeVulnRecord(prev, item.id)));
+        const sid = item.session_id?.trim();
+        if (sid) {
+          setSessionOptions((prev) => (prev.includes(sid) ? prev : [...prev, sid].sort()));
+        }
+        if (selectedIdRef.current === item.id) setSelectedSnapshot(item);
+        if (event.action === "new" && openedOnce && Date.now() - connectedAt > LIVE_TOAST_GRACE_MS) {
+          toast.success("收到新的漏洞标注", {
+            description: `${vulnCategoryLabel(item.category, item.category_label)} · ${vulnVerdictLabel(item.verdict)}`,
+          });
+        }
+        scheduleReload();
+      }
+    };
+
+    const disposeStream = openVulnStream({
+      onOpen: () => {
+        if (disposed) return;
+        setConnState("connected");
+        if (openedOnce || sawError) void loadListRef.current();
+        openedOnce = true;
+        sawError = false;
+        connectedAt = Date.now();
+      },
+      onError: () => {
+        if (disposed) return;
+        sawError = true;
+        setConnState("reconnecting");
+      },
+      onEvent: applyEvent,
+    });
+
+    return () => {
+      disposed = true;
+      if (reloadTimer !== null) window.clearTimeout(reloadTimer);
+      disposeStream();
+    };
+  }, []);
+
+  React.useEffect(() => {
+    return () => {
+      fetchAbortRef.current?.abort();
+      fetchSeqRef.current += 1;
+    };
+  }, []);
+
+  const hasActiveFilters =
+    verdictFilter !== "all" ||
+    categoryFilter !== "all" ||
+    sessionFilter !== "all" ||
+    query.trim() !== "" ||
+    debouncedQuery !== "";
+
+  const resetFilters = React.useCallback(() => {
+    setVerdictFilter("all");
+    setCategoryFilter("all");
+    setSessionFilter("all");
+    setQuery("");
+    setDebouncedQuery("");
+  }, []);
+
+  const handleRefresh = React.useCallback(() => {
+    void loadListRef.current({ manual: true });
+  }, []);
+
+  const openDetail = React.useCallback((item: VulnRecord) => {
+    setSelectedId(item.id);
+    setSelectedSnapshot(item);
+    setDetailOpen(true);
+  }, []);
+
+  const handleDetailOpenChange = React.useCallback((open: boolean) => {
+    setDetailOpen(open);
+    if (!open) {
+      setDeleteDialogOpen(false);
+      setSelectedId(null);
+      setSelectedSnapshot(null);
+    }
+  }, []);
+
+  const selectedRecord = React.useMemo(() => {
+    if (selectedId === null) return null;
+    const fresh = items.find((item) => item.id === selectedId);
+    if (fresh) return fresh;
+    return selectedSnapshot && selectedSnapshot.id === selectedId ? selectedSnapshot : null;
+  }, [items, selectedId, selectedSnapshot]);
+
+  const handleSetVerdict = React.useCallback(
+    async (nextVerdict: VulnVerdict) => {
+      if (!selectedRecord || verdictSaving !== null || selectedRecord.verdict === nextVerdict) return;
+      const target = selectedRecord;
+      setVerdictSaving(nextVerdict);
+      try {
+        const updated = await patchVuln(target.id, { verdict: nextVerdict });
+        const record: VulnRecord = updated ?? { ...target, verdict: nextVerdict, updated_at: Date.now() };
+        const f = filtersRef.current;
+        const matches = vulnMatchesFilters(record, {
+          session_id: f.session,
+          category: f.category,
+          verdict: f.verdict,
+          q: f.q,
+        });
+        setSelectedSnapshot(record);
+        setItems((prev) => (matches ? upsertVulnRecords(prev, [record]) : removeVulnRecord(prev, record.id)));
+        toast.success("已更新漏洞结论", {
+          description: `${vulnCategoryLabel(record.category, record.category_label)} · ${vulnVerdictLabel(nextVerdict)}`,
+        });
+        void loadListRef.current();
+      } catch (error) {
+        toast.error("更新结论失败", { description: errorMessage(error) });
+      } finally {
+        setVerdictSaving(null);
+      }
+    },
+    [selectedRecord, verdictSaving],
+  );
+
+  const handleConfirmDelete = React.useCallback(async () => {
+    if (!selectedRecord || deleting) return;
+    const target = selectedRecord;
+    setDeleting(true);
+    try {
+      await deleteVuln(target.id);
+      setItems((prev) => removeVulnRecord(prev, target.id));
+      setTotal((prev) => Math.max(0, prev - 1));
+      setDeleteDialogOpen(false);
+      setDetailOpen(false);
+      setSelectedId(null);
+      setSelectedSnapshot(null);
+      toast.success("已删除漏洞记录", {
+        description: `#${target.id} · ${vulnCategoryLabel(target.category, target.category_label)}`,
+      });
+      void loadListRef.current();
+    } catch (error) {
+      toast.error("删除失败", { description: errorMessage(error) });
+    } finally {
+      setDeleting(false);
+    }
+  }, [selectedRecord, deleting]);
+
+  const allSessionOptions = React.useMemo(() => {
+    if (sessionFilter !== "all" && !sessionOptions.includes(sessionFilter)) {
+      return [sessionFilter, ...sessionOptions].sort();
+    }
+    return sessionOptions;
+  }, [sessionOptions, sessionFilter]);
+
+  const connected = connState === "connected";
+  const liveLabel = unsupported
+    ? "后端未就绪"
+    : connected
+      ? "实时同步"
+      : connState === "reconnecting"
+        ? "重连中…"
+        : "连接中…";
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col" data-testid="vulns-page">
+      <PageContainer className="max-w-7xl">
+        <PageHeader
+          title="漏洞库"
+          description="AI 测试流量后写入的漏洞与测试结论，实时汇总已确认、可疑与未发现项。"
+          badge={
+            <Badge
+              variant="outline"
+              className={cn(
+                "gap-1.5 font-normal",
+                unsupported
+                  ? "text-muted-foreground"
+                  : connected
+                    ? "border-emerald-500/30 text-emerald-700 dark:text-emerald-300"
+                    : "border-amber-500/30 text-amber-700 dark:text-amber-300",
+              )}
+              data-testid="vulns-live-status"
+              data-state={unsupported ? "unsupported" : connState}
+              title={unsupported ? "后端 GET /api/vulns 返回 404" : "SSE /api/vulns/stream 实时同步状态"}
+            >
+              <span
+                className={cn(
+                  "size-1.5 rounded-full",
+                  unsupported ? "bg-muted-foreground/50" : connected ? "bg-emerald-500" : "animate-pulse bg-amber-500",
+                )}
+                aria-hidden="true"
+              />
+              {liveLabel}
+            </Badge>
+          }
+          actions={
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleRefresh}
+              disabled={refreshing}
+              data-testid="vulns-refresh-btn"
+            >
+              <RefreshCw className={cn(refreshing && "animate-spin")} />
+              刷新
+            </Button>
+          }
+        />
+
+        {unsupported ? (
+          <Card className="border-dashed bg-muted/10 py-0" data-testid="vulns-unsupported">
+            <Empty className="p-8 md:p-12">
+              <EmptyHeader className="max-w-md">
+                <EmptyMedia variant="icon">
+                  <ShieldAlert />
+                </EmptyMedia>
+                <EmptyTitle>当前后端暂未提供漏洞库接口（HTTP 404）</EmptyTitle>
+                <EmptyDescription>
+                  GET /api/vulns 返回了 404。请升级并重启 0xSY Agent 后端后重新加载或点击重试，届时 AI 通过
+                  traffic_annotate 写入的漏洞与测试结论会显示在这里。
+                </EmptyDescription>
+              </EmptyHeader>
+              <EmptyContent className="items-center">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={handleRefresh}
+                  disabled={refreshing}
+                  data-testid="vulns-unsupported-retry"
+                >
+                  <RefreshCw className={cn(refreshing && "animate-spin")} />
+                  重试
+                </Button>
+              </EmptyContent>
+            </Empty>
+          </Card>
+        ) : (
+          <>
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5" data-testid="vulns-stats">
+              <StatTile
+                label="总记录"
+                value={counts.total}
+                tone="bg-muted-foreground/40"
+                loading={initialLoading}
+                testId="vulns-stat-total"
+              />
+              <StatTile
+                label="已确认"
+                value={counts.confirmed}
+                tone="bg-red-500"
+                valueClass="text-red-600 dark:text-red-400"
+                loading={initialLoading}
+                testId="vulns-stat-confirmed"
+              />
+              <StatTile
+                label="可疑"
+                value={counts.suspected}
+                tone="bg-amber-500"
+                valueClass="text-amber-600 dark:text-amber-400"
+                loading={initialLoading}
+                testId="vulns-stat-suspected"
+              />
+              <StatTile
+                label="未发现"
+                value={counts.not_vulnerable}
+                tone="bg-emerald-500"
+                valueClass="text-emerald-600 dark:text-emerald-400"
+                loading={initialLoading}
+                testId="vulns-stat-not_vulnerable"
+              />
+              <StatTile
+                label="跳过"
+                value={counts.skipped}
+                tone="bg-muted-foreground/40"
+                valueClass="text-muted-foreground"
+                loading={initialLoading}
+                testId="vulns-stat-skipped"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2" data-testid="vulns-filters">
+              <fieldset
+                className="m-0 inline-flex min-w-0 flex-wrap items-center rounded-lg border bg-muted/40 p-0.5"
+                aria-label="按漏洞结论筛选"
+                data-testid="vulns-verdict-filter"
+              >
+                {VERDICT_OPTIONS.map((opt) => {
+                  const selected = verdictFilter === opt.value;
+                  const count = opt.value === "all" ? counts.total : counts[opt.value];
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => setVerdictFilter(opt.value)}
+                      data-testid={`vulns-verdict-${opt.value}`}
+                      className={cn(
+                        "h-7 rounded-md px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                        selected
+                          ? "bg-background text-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {opt.label}
+                      <span className="ml-1.5 tabular-nums text-muted-foreground">{initialLoading ? "…" : count}</span>
+                    </button>
+                  );
+                })}
+              </fieldset>
+
+              <Select value={categoryFilter} onValueChange={setCategoryFilter}>
+                <SelectTrigger
+                  size="sm"
+                  aria-label="按漏洞类型筛选"
+                  title="按漏洞类型筛选"
+                  data-testid="vulns-category-filter"
+                  className="h-8 w-[140px] text-xs"
+                >
+                  <SelectValue placeholder="全部类型" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">全部类型</SelectItem>
+                  {VULN_CATEGORIES.map((category) => (
+                    <SelectItem key={category.value} value={category.value}>
+                      {category.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+
+              <Select value={sessionFilter} onValueChange={setSessionFilter}>
+                <SelectTrigger
+                  size="sm"
+                  aria-label="按会话筛选"
+                  title="按会话筛选（session_id）"
+                  data-testid="vulns-session-filter"
+                  className="h-8 w-[176px] font-mono text-xs"
+                >
+                  <SelectValue placeholder="全部会话" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">全部会话</SelectItem>
+                  {allSessionOptions.map((sid) => (
+                    <SelectItem key={sid} value={sid} title={sid}>
+                      <span className="font-mono text-xs">{shortVulnSessionId(sid, 20)}</span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+
+              <div className="relative min-w-[200px] flex-1 sm:max-w-xs">
+                <Search
+                  className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+                  aria-hidden="true"
+                />
+                <Input
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  placeholder="搜索参数、Payload、说明或 URL…"
+                  aria-label="搜索漏洞记录"
+                  data-testid="vulns-search"
+                  className="h-8 pr-7 pl-8 text-xs"
+                />
+                {query ? (
+                  <button
+                    type="button"
+                    onClick={() => setQuery("")}
+                    aria-label="清空搜索"
+                    data-testid="vulns-search-clear"
+                    className="absolute top-1/2 right-2 -translate-y-1/2 rounded-sm text-muted-foreground hover:text-foreground"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                ) : null}
+              </div>
+
+              {hasActiveFilters ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={resetFilters}
+                  data-testid="vulns-reset-filters"
+                  className="h-8 px-2 text-xs"
+                >
+                  重置筛选
+                </Button>
+              ) : null}
+            </div>
+
+            <fieldset
+              className="m-0 flex min-w-0 flex-wrap items-center gap-1.5 border-0 p-0"
+              data-testid="vulns-category-chips"
+            >
+              <legend className="sr-only">按漏洞类型快速筛选</legend>
+              <button
+                type="button"
+                aria-pressed={categoryFilter === "all"}
+                onClick={() => setCategoryFilter("all")}
+                data-testid="vulns-chip-all"
+                className={filterChipClass(categoryFilter === "all")}
+              >
+                <span className="inline-flex size-1.5 rounded-full bg-muted-foreground/40" aria-hidden="true" />
+                全部类型
+                <span className="tabular-nums text-muted-foreground">{initialLoading ? "…" : counts.total}</span>
+              </button>
+              {VULN_CATEGORIES.map((category) => {
+                const selected = categoryFilter === category.value;
+                const count = categories[category.value] ?? 0;
+                return (
+                  <button
+                    key={category.value}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => setCategoryFilter(selected ? "all" : (category.value as VulnCategory))}
+                    data-testid={`vulns-chip-${category.value}`}
+                    title={`${category.label}：${count} 条`}
+                    className={filterChipClass(selected)}
+                  >
+                    <span
+                      className={cn("inline-flex size-1.5 rounded-full", vulnCategoryDotClass(category.value))}
+                      aria-hidden="true"
+                    />
+                    {category.label}
+                    <span className="tabular-nums text-muted-foreground">{initialLoading ? "…" : count}</span>
+                  </button>
+                );
+              })}
+            </fieldset>
+
+            <div
+              className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"
+              data-testid="vulns-summary"
+            >
+              <span>
+                共{" "}
+                <span data-testid="vulns-total" className="font-mono font-medium tabular-nums text-foreground">
+                  {initialLoading ? "…" : total}
+                </span>{" "}
+                条漏洞记录
+                {hasActiveFilters ? "（筛选后）" : ""}
+                {!initialLoading && items.length < total ? ` · 当前显示前 ${items.length} 条` : ""}
+              </span>
+              {listLoading ? (
+                <Loader2
+                  className="size-3.5 shrink-0 animate-spin text-muted-foreground"
+                  aria-label="加载中"
+                  data-testid="vulns-list-loading"
+                />
+              ) : null}
+            </div>
+
+            {loadError && items.length > 0 ? (
+              <div
+                className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+                role="status"
+                data-testid="vulns-load-warning"
+              >
+                刷新漏洞库失败：{loadError}（当前显示上次加载的数据）
+              </div>
+            ) : null}
+
+            {initialLoading || (listLoading && items.length === 0) ? (
+              <Card className="py-0" data-testid="vulns-loading">
+                <div
+                  className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground"
+                  role="status"
+                >
+                  <Loader2 className="size-4 animate-spin" />
+                  正在加载漏洞库…
+                </div>
+              </Card>
+            ) : loadError && items.length === 0 ? (
+              <div data-testid="vulns-error">
+                <ErrorState
+                  title="无法加载漏洞库"
+                  description={loadError}
+                  onRetry={() => void loadListRef.current({ manual: true })}
+                />
+              </div>
+            ) : items.length === 0 ? (
+              hasActiveFilters ? (
+                <Card className="border-dashed bg-muted/10 py-0" data-testid="vulns-no-match">
+                  <Empty className="p-8 md:p-12">
+                    <EmptyHeader className="max-w-md">
+                      <EmptyMedia variant="icon">
+                        <SearchX />
+                      </EmptyMedia>
+                      <EmptyTitle>没有匹配的漏洞记录</EmptyTitle>
+                      <EmptyDescription>当前筛选或搜索条件过滤掉了所有漏洞记录，请调整条件后重试。</EmptyDescription>
+                    </EmptyHeader>
+                    <EmptyContent className="items-center">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={resetFilters}
+                        data-testid="vulns-no-match-reset"
+                      >
+                        重置筛选
+                      </Button>
+                    </EmptyContent>
+                  </Empty>
+                </Card>
+              ) : (
+                <Card className="border-dashed bg-muted/10 py-0" data-testid="vulns-empty">
+                  <Empty className="p-8 md:p-12">
+                    <EmptyHeader className="max-w-md">
+                      <EmptyMedia variant="icon">
+                        <ShieldAlert />
+                      </EmptyMedia>
+                      <EmptyTitle>漏洞库还是空的</EmptyTitle>
+                      <EmptyDescription>
+                        AI 在使用浏览器或 Repeater 测试流量后，会通过 traffic_annotate
+                        工具写入漏洞与测试结论；写入后会实时出现在这里。也可以先到「流量」页查看 AI 测试记录与漏洞标注。
+                      </EmptyDescription>
+                    </EmptyHeader>
+                    <EmptyContent className="items-center">
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <Button asChild variant="outline" size="sm">
+                          <AppLink href="/traffic" data-testid="vulns-empty-go-traffic">
+                            去流量页
+                          </AppLink>
+                        </Button>
+                        <Button asChild size="sm">
+                          <AppLink href="/chat" data-testid="vulns-empty-go-chat">
+                            去对话
+                          </AppLink>
+                        </Button>
+                      </div>
+                    </EmptyContent>
+                  </Empty>
+                </Card>
+              )
+            ) : (
+              <Card className="gap-0 overflow-hidden py-0" data-testid="vulns-list-card">
+                <CardHeader className="border-b px-4 py-3 [.border-b]:pb-3">
+                  <CardTitle className="text-base">漏洞记录</CardTitle>
+                  <CardDescription className="text-xs">点击任意记录查看完整证据、Payload 与关联流量</CardDescription>
+                </CardHeader>
+                <CardContent className="px-0">
+                  <Table className="min-w-[640px]" data-testid="vulns-table">
+                    <TableHeader>
+                      <TableRow className="hover:bg-transparent">
+                        <TableHead className="h-9 pl-4 text-xs font-medium text-muted-foreground">类型</TableHead>
+                        <TableHead className="h-9 text-xs font-medium text-muted-foreground">结论</TableHead>
+                        <TableHead className="h-9 text-xs font-medium text-muted-foreground">目标</TableHead>
+                        <TableHead className="hidden h-9 text-xs font-medium text-muted-foreground md:table-cell">
+                          参数 / Payload
+                        </TableHead>
+                        <TableHead className="hidden h-9 text-xs font-medium text-muted-foreground lg:table-cell">
+                          说明
+                        </TableHead>
+                        <TableHead className="hidden h-9 text-xs font-medium text-muted-foreground sm:table-cell">
+                          会话
+                        </TableHead>
+                        <TableHead className="h-9 text-xs font-medium text-muted-foreground">更新时间</TableHead>
+                        <TableHead className="h-9 w-10 pr-4">
+                          <span className="sr-only">查看详情</span>
+                        </TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {items.map((item) => {
+                        const categoryText = item.category_label || vulnCategoryLabel(item.category);
+                        const targetPath = item.path || item.url || "—";
+                        return (
+                          <TableRow
+                            key={item.id}
+                            tabIndex={0}
+                            data-testid={`vulns-row-${item.id}`}
+                            data-category={item.category}
+                            data-verdict={item.verdict}
+                            onClick={() => openDetail(item)}
+                            onKeyDown={(event) => {
+                              if (event.target !== event.currentTarget) return;
+                              if (event.key === "Enter" || event.key === " ") {
+                                event.preventDefault();
+                                openDetail(item);
+                              }
+                            }}
+                            className="cursor-pointer outline-none focus-visible:bg-accent/50"
+                          >
+                            <TableCell className="py-2.5 pl-4 align-top">
+                              <span
+                                className={cn(
+                                  "inline-flex items-center rounded border px-1.5 py-0.5 text-[11px] leading-none font-medium whitespace-nowrap",
+                                  vulnCategoryBadgeClass(item.category),
+                                )}
+                                data-testid={`vulns-cell-category-${item.id}`}
+                              >
+                                {categoryText}
+                              </span>
+                              <div className="mt-1 font-mono text-[10px] text-muted-foreground">
+                                #{item.id} · traffic #{item.traffic_id}
+                              </div>
+                            </TableCell>
+                            <TableCell className="py-2.5 align-top">
+                              <span
+                                className={cn(
+                                  "inline-flex items-center rounded border px-1.5 py-0.5 text-[11px] leading-none font-medium whitespace-nowrap",
+                                  vulnVerdictBadgeClass(item.verdict),
+                                )}
+                                data-testid={`vulns-cell-verdict-${item.id}`}
+                              >
+                                {vulnVerdictLabel(item.verdict)}
+                              </span>
+                              {item.confidence ? (
+                                <div className="mt-1 text-[10px] text-muted-foreground">置信度 {item.confidence}</div>
+                              ) : null}
+                            </TableCell>
+                            <TableCell className="max-w-[240px] py-2.5 align-top">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                {item.method ? (
+                                  <span
+                                    className={cn(
+                                      "inline-flex shrink-0 items-center rounded border px-1 py-0.5 font-mono text-[10px] leading-none font-semibold",
+                                      methodBadgeClass(item.method),
+                                    )}
+                                  >
+                                    {item.method}
+                                  </span>
+                                ) : null}
+                                <span
+                                  className="min-w-0 truncate font-mono text-[11.5px]"
+                                  title={`${item.method ?? ""} ${item.url || item.path || ""}`.trim()}
+                                  data-testid={`vulns-cell-target-${item.id}`}
+                                >
+                                  {targetPath}
+                                </span>
+                              </div>
+                              {item.url && item.url !== targetPath ? (
+                                <div
+                                  className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground"
+                                  title={item.url}
+                                >
+                                  {item.url}
+                                </div>
+                              ) : null}
+                            </TableCell>
+                            <TableCell className="hidden max-w-[240px] py-2.5 align-top md:table-cell">
+                              {item.param || item.payload ? (
+                                <div className="space-y-0.5">
+                                  {item.param ? (
+                                    <div
+                                      className="truncate font-mono text-[11px]"
+                                      title={item.param}
+                                      data-testid={`vulns-cell-param-${item.id}`}
+                                    >
+                                      {item.param}
+                                    </div>
+                                  ) : null}
+                                  {item.payload ? (
+                                    <div
+                                      className="truncate font-mono text-[11px] text-muted-foreground"
+                                      title={item.payload}
+                                      data-testid={`vulns-cell-payload-${item.id}`}
+                                    >
+                                      {item.payload}
+                                    </div>
+                                  ) : null}
+                                </div>
+                              ) : (
+                                <span className="text-xs text-muted-foreground">—</span>
+                              )}
+                            </TableCell>
+                            <TableCell className="hidden max-w-[220px] py-2.5 align-top lg:table-cell">
+                              {item.note ? (
+                                <p
+                                  className="line-clamp-2 text-xs leading-relaxed break-words text-muted-foreground"
+                                  title={item.note}
+                                  data-testid={`vulns-cell-note-${item.id}`}
+                                >
+                                  {item.note}
+                                </p>
+                              ) : (
+                                <span className="text-xs text-muted-foreground">—</span>
+                              )}
+                            </TableCell>
+                            <TableCell className="hidden py-2.5 align-top sm:table-cell">
+                              {item.session_id ? (
+                                <AppLink
+                                  href={`/chat?session=${encodeURIComponent(item.session_id)}`}
+                                  onClick={(event) => event.stopPropagation()}
+                                  onKeyDown={(event) => {
+                                    if (event.key === "Enter" || event.key === " ") {
+                                      event.stopPropagation();
+                                    }
+                                  }}
+                                  title={`在对话页打开会话 ${item.session_id}`}
+                                  data-testid={`vulns-cell-session-${item.id}`}
+                                  className="inline-flex max-w-[120px] items-center gap-1 truncate font-mono text-[11px] text-sky-600 hover:underline dark:text-sky-400"
+                                >
+                                  {shortVulnSessionId(item.session_id)}
+                                </AppLink>
+                              ) : (
+                                <span className="text-xs text-muted-foreground">—</span>
+                              )}
+                            </TableCell>
+                            <TableCell
+                              className="py-2.5 align-top text-xs whitespace-nowrap text-muted-foreground"
+                              title={formatDateTime(item.updated_at)}
+                            >
+                              {formatRelativeTime(item.updated_at) || "—"}
+                            </TableCell>
+                            <TableCell className="py-2.5 pr-4 text-right align-top text-muted-foreground">
+                              <span className="inline-flex items-center gap-1 text-[11px]">
+                                <span className="sr-only">查看详情</span>
+                                <ChevronRight className="ml-auto size-4" aria-hidden="true" />
+                              </span>
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                </CardContent>
+              </Card>
+            )}
+          </>
+        )}
+      </PageContainer>
+
+      <Sheet open={detailOpen && selectedRecord !== null} onOpenChange={handleDetailOpenChange}>
+        <SheetContent
+          side="right"
+          showCloseButton={false}
+          className="w-full gap-0 p-0 sm:max-w-xl"
+          data-testid="vulns-detail"
+        >
+          {selectedRecord ? (
+            <>
+              <SheetHeader className="shrink-0 space-y-2 border-b px-4 py-4 text-left">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 space-y-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge variant="secondary" className="h-5 rounded-md px-1.5 font-mono text-[11px]">
+                        #{selectedRecord.id}
+                      </Badge>
+                      <span
+                        className={cn(
+                          "inline-flex items-center rounded border px-1.5 py-0.5 text-[11px] leading-none font-medium",
+                          vulnCategoryBadgeClass(selectedRecord.category),
+                        )}
+                      >
+                        {selectedRecord.category_label || vulnCategoryLabel(selectedRecord.category)}
+                      </span>
+                      <span
+                        className={cn(
+                          "inline-flex items-center rounded border px-1.5 py-0.5 text-[11px] leading-none font-medium",
+                          vulnVerdictBadgeClass(selectedRecord.verdict),
+                        )}
+                        data-testid="vulns-detail-verdict"
+                      >
+                        {vulnVerdictLabel(selectedRecord.verdict)}
+                      </span>
+                      {selectedRecord.confidence ? (
+                        <span className="rounded bg-muted/60 px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                          置信度 {selectedRecord.confidence}
+                        </span>
+                      ) : null}
+                    </div>
+                    <SheetTitle className="text-base">
+                      {selectedRecord.category_label || vulnCategoryLabel(selectedRecord.category)} · 漏洞记录 #
+                      {selectedRecord.id}
+                    </SheetTitle>
+                    <SheetDescription className="text-xs">
+                      由 {selectedRecord.author || "AI"} 写入 · 更新于{" "}
+                      {formatDateTime(selectedRecord.updated_at) || "—"}
+                    </SheetDescription>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    onClick={() => handleDetailOpenChange(false)}
+                    aria-label="关闭漏洞详情"
+                    title="关闭"
+                    data-testid="vulns-detail-close"
+                    className="shrink-0 text-muted-foreground hover:text-foreground"
+                  >
+                    <X />
+                  </Button>
+                </div>
+              </SheetHeader>
+
+              <div className="scrollbar-thin min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
+                <dl className="grid grid-cols-1 gap-3 rounded-lg border bg-muted/15 p-3 sm:grid-cols-2">
+                  <DetailField label="作者">{selectedRecord.author || "AI"}</DetailField>
+                  <DetailField label="会话">
+                    {selectedRecord.session_id ? (
+                      <AppLink
+                        href={`/chat?session=${encodeURIComponent(selectedRecord.session_id)}`}
+                        title={selectedRecord.session_id}
+                        data-testid="vulns-detail-session"
+                        className="inline-flex max-w-full items-center gap-1 font-mono text-xs text-sky-600 hover:underline dark:text-sky-400"
+                      >
+                        <span className="truncate">{shortVulnSessionId(selectedRecord.session_id, 24)}</span>
+                        <ExternalLink className="size-3 shrink-0" aria-hidden="true" />
+                      </AppLink>
+                    ) : (
+                      <span className="text-muted-foreground">—</span>
+                    )}
+                  </DetailField>
+                  <DetailField label="创建时间">
+                    <span className="font-mono text-[11px]" title={formatDateTime(selectedRecord.created_at)}>
+                      {formatDateTime(selectedRecord.created_at) || "—"}
+                    </span>
+                  </DetailField>
+                  <DetailField label="更新时间">
+                    <span className="font-mono text-[11px]" title={formatRelativeTime(selectedRecord.updated_at)}>
+                      {formatDateTime(selectedRecord.updated_at) || "—"}
+                    </span>
+                  </DetailField>
+                  <DetailField label="目标请求" className="sm:col-span-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {selectedRecord.method ? (
+                        <span
+                          className={cn(
+                            "inline-flex shrink-0 items-center rounded border px-1 py-0.5 font-mono text-[10px] leading-none font-semibold",
+                            methodBadgeClass(selectedRecord.method),
+                          )}
+                        >
+                          {selectedRecord.method}
+                        </span>
+                      ) : null}
+                      <span className="min-w-0 font-mono text-xs break-all">{selectedRecord.path || "—"}</span>
+                    </div>
+                    {selectedRecord.url ? (
+                      <div className="mt-1 flex items-start gap-1">
+                        <span
+                          className="min-w-0 flex-1 font-mono text-[11px] break-all text-muted-foreground"
+                          data-testid="vulns-detail-url"
+                        >
+                          {selectedRecord.url}
+                        </span>
+                        <CopyIconButton text={selectedRecord.url} label="复制 URL" />
+                      </div>
+                    ) : null}
+                  </DetailField>
+                </dl>
+
+                <section className="space-y-1.5">
+                  <h3 className="text-xs font-medium text-muted-foreground">参数</h3>
+                  {selectedRecord.param ? (
+                    <span
+                      className="inline-flex max-w-full rounded border bg-muted/40 px-2 py-1 font-mono text-[11.5px] break-all"
+                      data-testid="vulns-detail-param"
+                    >
+                      {selectedRecord.param}
+                    </span>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">（未记录参数）</p>
+                  )}
+                </section>
+
+                <section className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-medium text-muted-foreground">Payload</h3>
+                    {selectedRecord.payload ? (
+                      <CopyIconButton text={selectedRecord.payload} label="复制 Payload" />
+                    ) : null}
+                  </div>
+                  {selectedRecord.payload ? (
+                    <pre
+                      className="scrollbar-thin max-h-72 overflow-auto rounded-lg border bg-muted/30 p-2.5 font-mono text-[11.5px] leading-relaxed break-all whitespace-pre-wrap select-text"
+                      data-testid="vulns-detail-payload"
+                    >
+                      {selectedRecord.payload}
+                    </pre>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">（未记录 Payload）</p>
+                  )}
+                </section>
+
+                <section className="space-y-1.5">
+                  <h3 className="text-xs font-medium text-muted-foreground">说明 / 证据</h3>
+                  {selectedRecord.note ? (
+                    <p
+                      className="rounded-lg border bg-muted/20 p-2.5 text-xs leading-relaxed break-words whitespace-pre-wrap select-text"
+                      data-testid="vulns-detail-note"
+                    >
+                      {selectedRecord.note}
+                    </p>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">（无说明）</p>
+                  )}
+                </section>
+
+                <section className="space-y-1.5">
+                  <h3 className="text-xs font-medium text-muted-foreground">关联流量</h3>
+                  <div className="flex flex-wrap items-center gap-1.5" data-testid="vulns-detail-related">
+                    <span className="text-[11px] text-muted-foreground">主流量</span>
+                    <TrafficLinkButton id={selectedRecord.traffic_id} sessionId={selectedRecord.session_id} />
+                    {selectedRecord.related_traffic_ids.length > 0 ? (
+                      <span className="ml-1 text-[11px] text-muted-foreground">关联</span>
+                    ) : null}
+                    {selectedRecord.related_traffic_ids.map((id) => (
+                      <TrafficLinkButton key={id} id={id} sessionId={selectedRecord.session_id} />
+                    ))}
+                  </div>
+                  <p className="text-[10px] leading-relaxed text-muted-foreground">
+                    在流量页按会话筛选查看请求详情；流量详情面板会展示本条 AI 测试标注。
+                  </p>
+                </section>
+              </div>
+
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-background px-4 py-3">
+                <div className="flex flex-wrap items-center gap-1" data-testid="vulns-verdict-edit">
+                  <span className="mr-1 text-[11px] text-muted-foreground">标记为</span>
+                  {VULN_VERDICTS.map((verdict) => {
+                    const active = selectedRecord.verdict === verdict.value;
+                    return (
+                      <Button
+                        key={verdict.value}
+                        type="button"
+                        variant={active ? "default" : "outline"}
+                        size="xs"
+                        disabled={verdictSaving !== null || active}
+                        aria-pressed={active}
+                        onClick={() => void handleSetVerdict(verdict.value)}
+                        data-testid={`vulns-verdict-set-${verdict.value}`}
+                        className="h-6 px-2 text-[11px]"
+                      >
+                        {verdictSaving === verdict.value ? <Loader2 className="size-3 animate-spin" /> : null}
+                        {verdict.label}
+                      </Button>
+                    );
+                  })}
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setDeleteDialogOpen(true)}
+                  disabled={deleting}
+                  data-testid="vulns-detail-delete"
+                  className="h-7 gap-1.5 text-xs text-destructive hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
+                >
+                  <Trash2 className="size-3.5" />
+                  删除
+                </Button>
+              </div>
+            </>
+          ) : null}
+        </SheetContent>
+      </Sheet>
+
+      <Dialog
+        open={deleteDialogOpen}
+        onOpenChange={(open) => {
+          if (!deleting) setDeleteDialogOpen(open);
+        }}
+      >
+        <DialogContent data-testid="vulns-delete-dialog" showCloseButton={false} className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base">
+              <Trash2 className="size-4 text-destructive" aria-hidden="true" />
+              删除这条漏洞标注？
+            </DialogTitle>
+            <DialogDescription className="text-xs leading-relaxed">
+              {selectedRecord
+                ? `将永久删除 #${selectedRecord.id}（${vulnCategoryLabel(selectedRecord.category, selectedRecord.category_label)} · ${vulnVerdictLabel(selectedRecord.verdict)}），此操作不可撤销。`
+                : "此操作不可撤销。"}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setDeleteDialogOpen(false)}
+              disabled={deleting}
+              data-testid="vulns-delete-cancel"
+              className="h-8 text-xs"
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              onClick={() => void handleConfirmDelete()}
+              disabled={deleting}
+              data-testid="vulns-delete-confirm"
+              className="h-8 gap-1.5 text-xs"
+            >
+              {deleting ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
+              {deleting ? "删除中…" : "确认删除"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

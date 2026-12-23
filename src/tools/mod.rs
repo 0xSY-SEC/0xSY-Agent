@@ -47,5 +47,5 @@ pub use spawn_agent::SpawnAgentTool;
 pub use task_output::TaskOutputTool;
 pub use task_stop::TaskStopTool;
 pub use tool_search::{TOOL_SEARCH_NAME, ToolSearchTool};
-pub use traffic::{TrafficGetTool, TrafficQueryTool, TrafficReplayTool};
+pub use traffic::{TrafficAnnotateTool, TrafficGetTool, TrafficQueryTool, TrafficReplayTool};
 pub use util::prune_tool_outputs;

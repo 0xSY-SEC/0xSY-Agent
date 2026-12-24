@@ -13,9 +13,10 @@ use crate::core::context::AgentContext;
 use crate::core::events::{AgentEvent, AssistantTurn, ToolUseInfo, TurnDone, UsageTotals};
 use crate::core::structured::{self, STRUCTURED_OUTPUT_TOOL_NAME};
 use crate::providers::LlmTurnRequest;
-use crate::tools::orchestrator::execute_tool_uses;
+use crate::tools::orchestrator::execute_tool_uses_with_pre_errors;
 use anthropic::types::messages::{
-    ContentBlock, Message, MessageParam, StopReason, ToolResultBlockParam, ToolUseBlock, Usage,
+    ContentBlock, ContentBlockParam, MessageContentParam, MessageParam, StopReason,
+    TextBlockParam, ToolResultBlockParam, ToolUseBlock, Usage,
 };
 use std::collections::VecDeque;
 use std::fmt;
@@ -49,6 +50,109 @@ impl fmt::Display for AgentLoopError {
 
 impl std::error::Error for AgentLoopError {}
 
+/// Consecutive identical tool calls (same name + canonical JSON input) that trigger a
+/// model-visible warning. Only one warning is injected per streak.
+pub const REPEATED_TOOL_CALL_WARNING_THRESHOLD: u32 = 3;
+/// Maximum number of anomaly `<system-reminder>` blocks injected per agent-loop run, so the
+/// warnings themselves cannot flood the context.
+pub const MAX_ANOMALY_WARNINGS_PER_TURN: u32 = 3;
+
+fn stable_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = String::from("{");
+            for (index, key) in keys.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).unwrap_or_default());
+                out.push(':');
+                out.push_str(&stable_json(&map[key]));
+            }
+            out.push('}');
+            out
+        }
+        serde_json::Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(stable_json).collect();
+            format!("[{}]", parts.join(","))
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+struct RepeatedToolCallTracker {
+    last_key: Option<String>,
+    streak: u32,
+    warned_this_streak: bool,
+    warnings_injected: u32,
+    pending_reminders: Vec<String>,
+}
+
+impl RepeatedToolCallTracker {
+    fn new() -> Self {
+        Self {
+            last_key: None,
+            streak: 0,
+            warned_this_streak: false,
+            warnings_injected: 0,
+            pending_reminders: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.last_key = None;
+        self.streak = 0;
+        self.warned_this_streak = false;
+    }
+
+    fn observe(
+        &mut self,
+        block: &ToolUseBlock,
+        turn: u32,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        let key = format!("{}\u{0}{}", block.name, stable_json(&block.input));
+        if self.last_key.as_deref() == Some(key.as_str()) {
+            self.streak = self.streak.saturating_add(1);
+        } else {
+            self.last_key = Some(key);
+            self.streak = 1;
+            self.warned_this_streak = false;
+        }
+        if self.streak < REPEATED_TOOL_CALL_WARNING_THRESHOLD || self.warned_this_streak {
+            return;
+        }
+        self.warned_this_streak = true;
+        let message = format!(
+            "Repeated identical tool call detected: `{}` was called {} consecutive times with the same arguments. If this is not making progress, stop repeating it and try a different approach or explain what is blocking you.",
+            block.name, self.streak
+        );
+        let warning_injected = self.warnings_injected < MAX_ANOMALY_WARNINGS_PER_TURN;
+        if warning_injected {
+            self.warnings_injected += 1;
+            self.pending_reminders
+                .push(format!("<system-reminder>\n{message}\n</system-reminder>"));
+        }
+        let _ = tx.send(AgentEvent::ModelAnomalyWarning {
+            turn,
+            category: "repeated_tool_call".to_string(),
+            severity: "warning".to_string(),
+            observed_count: self.streak,
+            threshold: REPEATED_TOOL_CALL_WARNING_THRESHOLD,
+            tool_name: Some(block.name.clone()),
+            tool_call_id: Some(block.id.clone()),
+            warning_injected,
+            message,
+        });
+    }
+
+    fn take_reminders(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_reminders)
+    }
+}
+
 /// Spawn the agent loop on the current Tokio runtime and return its event stream.
 ///
 /// Errors are reported through [`AgentEvent::Error`] before the channel closes.
@@ -77,6 +181,7 @@ pub async fn run_agent_loop(
     ctx.structured_output = None;
     let mut invalid_attempts: u32 = 0;
     let mut end_turn_reminders: u32 = 0;
+    let mut repeated_tools = RepeatedToolCallTracker::new();
 
     loop {
         // Cooperative cancellation (task_stop): checked at the start of every round.
@@ -96,7 +201,10 @@ pub async fn run_agent_loop(
         // SendMessage inbox: queued user messages are delivered at the start of the round.
         // The main agent also emits an event for each drained message so the session event
         // stream can mark queued user bubbles as delivered.
-        drain_inbox(ctx, &tx).await;
+        let inbox_count = drain_inbox(ctx, &tx).await;
+        if inbox_count > 0 {
+            repeated_tools.reset();
+        }
 
         // `<task-notification>` messages from finished background tasks enter the main
         // agent's history as user messages (subagents must not steal the parent's queue).
@@ -172,13 +280,17 @@ pub async fn run_agent_loop(
             }
         };
 
-        let mut message: Message = response.message;
+        let crate::providers::LlmTurnResponse {
+            mut message,
+            mut stop_reason,
+            malformed_tool_calls,
+        } = response;
         // The API rejects empty text blocks when a message is replayed in history.
         message.content.retain(
             |block| !matches!(block, ContentBlock::Text(text) if text.text.trim().is_empty()),
         );
 
-        let stop_reason = response.stop_reason.or_else(|| message.stop_reason.clone());
+        let stop_reason = stop_reason.take().or_else(|| message.stop_reason.clone());
         let stop_label = stop_reason.as_ref().map(|r| r.as_str()).unwrap_or("none").to_string();
         let turn_usage = usage_from_sdk(&message.usage);
         totals.add(turn_usage);
@@ -235,8 +347,54 @@ pub async fn run_agent_loop(
             return Err(cancel_agent_loop(turn, &tx));
         }
 
-        match stop_reason {
-            Some(StopReason::ToolUse) => {
+        let provider_stop_mismatch = !tool_uses.is_empty()
+            && matches!(
+                stop_reason.as_ref(),
+                Some(StopReason::EndTurn) | Some(StopReason::StopSequence)
+            );
+        if provider_stop_mismatch {
+            let message = format!(
+                "provider returned {} tool call(s) with stop_reason={stop_label}; processing the tool calls anyway",
+                tool_uses.len()
+            );
+            tracing::warn!(turn, %stop_label, count = tool_uses.len(), "provider finish reason mismatch");
+            let _ = tx.send(AgentEvent::ModelAnomalyWarning {
+                turn,
+                category: "provider_finish_mismatch".to_string(),
+                severity: "warning".to_string(),
+                observed_count: tool_uses.len() as u32,
+                threshold: 0,
+                tool_name: None,
+                tool_call_id: None,
+                warning_injected: false,
+                message,
+            });
+        }
+        let tool_use_turn = matches!(stop_reason.as_ref(), Some(StopReason::ToolUse))
+            || provider_stop_mismatch;
+        if tool_use_turn {
+                if !tool_uses.is_empty() {
+                    for block in &tool_uses {
+                        repeated_tools.observe(block, turn, &tx);
+                    }
+                }
+                for (id, error) in &malformed_tool_calls {
+                    let tool_name = tool_uses
+                        .iter()
+                        .find(|block| &block.id == id)
+                        .map(|block| block.name.clone());
+                    let _ = tx.send(AgentEvent::ModelAnomalyWarning {
+                        turn,
+                        category: "malformed_tool_call".to_string(),
+                        severity: "warning".to_string(),
+                        observed_count: 1,
+                        threshold: 0,
+                        tool_name,
+                        tool_call_id: Some(id.clone()),
+                        warning_injected: false,
+                        message: error.clone(),
+                    });
+                }
                 if tool_uses.is_empty() {
                     // Abnormal: stop_reason=tool_use without tool calls. Under structured
                     // output, still try to capture JSON / send a bounded reminder rather
@@ -277,9 +435,16 @@ pub async fn run_agent_loop(
                         if other_uses.is_empty() {
                             VecDeque::new()
                         } else {
-                            execute_tool_uses(&other_uses, &ctx.tools, &env, turn, &tx)
-                                .await
-                                .into()
+                            execute_tool_uses_with_pre_errors(
+                                &other_uses,
+                                &ctx.tools,
+                                &env,
+                                turn,
+                                &tx,
+                                &malformed_tool_calls,
+                            )
+                            .await
+                            .into()
                         };
                     let mut results = Vec::with_capacity(tool_uses.len());
                     for block in &tool_uses {
@@ -298,32 +463,46 @@ pub async fn run_agent_loop(
                             input: block.input.clone(),
                         });
                         let (is_error, content, summary, result_block) =
-                            match structured::validate_value(&schema, &block.input) {
-                                Ok(()) => {
-                                    if ctx.structured_output.is_none() {
-                                        ctx.structured_output = Some(block.input.clone());
+                            if let Some(error) = malformed_tool_calls.get(&block.id) {
+                                let content = format!(
+                                    "<tool_use_error>Error: {}</tool_use_error>",
+                                    error.split_whitespace().collect::<Vec<_>>().join(" ")
+                                );
+                                let result_block = block.error_result(content.clone());
+                                (
+                                    true,
+                                    content,
+                                    "malformed tool call".to_string(),
+                                    result_block,
+                                )
+                            } else {
+                                match structured::validate_value(&schema, &block.input) {
+                                    Ok(()) => {
+                                        if ctx.structured_output.is_none() {
+                                            ctx.structured_output = Some(block.input.clone());
+                                        }
+                                        accepted_structured = true;
+                                        (
+                                            false,
+                                            "Structured output accepted.".to_string(),
+                                            "structured output accepted".to_string(),
+                                            block.result("Structured output accepted."),
+                                        )
                                     }
-                                    accepted_structured = true;
-                                    (
-                                        false,
-                                        "Structured output accepted.".to_string(),
-                                        "structured output accepted".to_string(),
-                                        block.result("Structured output accepted."),
-                                    )
-                                }
-                                Err(errors) => {
-                                    invalid_attempts += 1;
-                                    let content = format!(
-                                        "Schema validation failed:\n- {}",
-                                        errors.join("\n- ")
-                                    );
-                                    let result_block = block.error_result(content.clone());
-                                    (
-                                        true,
-                                        content,
-                                        "structured output schema validation failed".to_string(),
-                                        result_block,
-                                    )
+                                    Err(errors) => {
+                                        invalid_attempts += 1;
+                                        let content = format!(
+                                            "Schema validation failed:\n- {}",
+                                            errors.join("\n- ")
+                                        );
+                                        let result_block = block.error_result(content.clone());
+                                        (
+                                            true,
+                                            content,
+                                            "structured output schema validation failed".to_string(),
+                                            result_block,
+                                        )
+                                    }
                                 }
                             };
                         let _ = tx.send(AgentEvent::ToolResult {
@@ -339,14 +518,32 @@ pub async fn run_agent_loop(
                     }
                     results
                 } else {
-                    execute_tool_uses(&tool_uses, &ctx.tools, &env, turn, &tx).await
+                    execute_tool_uses_with_pre_errors(
+                        &tool_uses,
+                        &ctx.tools,
+                        &env,
+                        turn,
+                        &tx,
+                        &malformed_tool_calls,
+                    )
+                    .await
                 };
 
                 // Inline skills with `effort` frontmatter apply their reasoning effort to
                 // this context (persists on `ctx` until the next override).
                 apply_inline_skill_efforts(ctx, &tool_uses, &results);
 
-                ctx.messages.push(MessageParam::user(results));
+                let reminders = repeated_tools.take_reminders();
+                if reminders.is_empty() {
+                    ctx.messages.push(MessageParam::user(results));
+                } else {
+                    let mut blocks: Vec<ContentBlockParam> =
+                        results.into_iter().map(ContentBlockParam::from).collect();
+                    for reminder in reminders {
+                        blocks.push(ContentBlockParam::Text(TextBlockParam::new(reminder)));
+                    }
+                    ctx.messages.push(MessageParam::user(MessageContentParam::Blocks(blocks)));
+                }
                 persist_main_session(ctx);
 
                 if accepted_structured
@@ -379,7 +576,23 @@ pub async fn run_agent_loop(
                     );
                     return finish(turn, "end_turn", totals, &tx);
                 }
+        } else {
+            let empty_response = message.content.is_empty() && tool_uses.is_empty();
+            if empty_response
+                && ctx.output_schema.is_none()
+                && matches!(
+                    stop_reason.as_ref(),
+                    Some(StopReason::EndTurn) | Some(StopReason::StopSequence)
+                )
+            {
+                let message = format!(
+                    "model returned an empty response on turn {turn} (stop_reason={stop_label})"
+                );
+                tracing::warn!(turn, %stop_label, "empty model response");
+                let _ = tx.send(AgentEvent::Error { turn, message: message.clone() });
+                return Err(AgentLoopError::new(turn, message));
             }
+            match stop_reason {
             Some(StopReason::EndTurn) | Some(StopReason::StopSequence) => {
                 let reply_text = message.text();
                 ctx.messages.push(message.into());
@@ -435,6 +648,7 @@ pub async fn run_agent_loop(
                 let message = format!("model stopped unexpectedly: stop_reason={label} on turn {turn}");
                 let _ = tx.send(AgentEvent::Error { turn, message: message.clone() });
                 return Err(AgentLoopError::new(turn, message));
+            }
             }
         }
     }
@@ -557,15 +771,16 @@ fn cancel_agent_loop(turn: u32, tx: &mpsc::UnboundedSender<AgentEvent>) -> Agent
 ///
 /// For the main agent (`agent_depth == 0`) each drained message is also reported as
 /// [`AgentEvent::InboxMessage`] so the session event stream can emit `user_message` events.
-async fn drain_inbox(ctx: &mut AgentContext, tx: &mpsc::UnboundedSender<AgentEvent>) {
-    let Some(inbox) = ctx.inbox.clone() else { return };
+async fn drain_inbox(ctx: &mut AgentContext, tx: &mpsc::UnboundedSender<AgentEvent>) -> usize {
+    let Some(inbox) = ctx.inbox.clone() else { return 0 };
     let queued: Vec<String> = {
         let mut guard = inbox.lock().await;
         std::mem::take(&mut *guard)
     };
     if queued.is_empty() {
-        return;
+        return 0;
     }
+    let count = queued.len();
     for message in queued {
         if ctx.agent_depth == 0 {
             let _ = tx.send(AgentEvent::InboxMessage { text: message.clone() });
@@ -583,6 +798,7 @@ async fn drain_inbox(ctx: &mut AgentContext, tx: &mpsc::UnboundedSender<AgentEve
     if let Some(task_id) = &ctx.task_id {
         ctx.tasks.clear_pending_messages(task_id);
     }
+    count
 }
 
 /// Drain queued model-only messages (finished-task `<task-notification>` blocks plus
@@ -734,7 +950,7 @@ mod tests {
     };
     use crate::tools::contract::ToolImage;
     use crate::tools::{Tool, ToolContext, ToolError, ToolRegistry, ToolResult};
-    use anthropic::types::messages::{ContentBlockParam, MessageContentParam};
+    use anthropic::types::messages::{ContentBlockParam, Message, MessageContentParam};
     use async_trait::async_trait;
     use serde_json::{Value, json};
     use std::collections::VecDeque;
@@ -841,7 +1057,7 @@ mod tests {
                     let message: Message = serde_json::from_value(message)
                         .map_err(|e| LlmError::new(format!("bad scripted message: {e}")))?;
                     let stop_reason = message.stop_reason.clone();
-                    Ok(LlmTurnResponse { message, stop_reason })
+                    Ok(LlmTurnResponse { message, stop_reason, malformed_tool_calls: Default::default() })
                 }
                 ScriptedReply::MessageWithThinking { thinking, deltas, message } => {
                     for delta in &thinking {
@@ -853,7 +1069,7 @@ mod tests {
                     let message: Message = serde_json::from_value(message)
                         .map_err(|e| LlmError::new(format!("bad scripted message: {e}")))?;
                     let stop_reason = message.stop_reason.clone();
-                    Ok(LlmTurnResponse { message, stop_reason })
+                    Ok(LlmTurnResponse { message, stop_reason, malformed_tool_calls: Default::default() })
                 }
             }
         }
@@ -970,7 +1186,7 @@ mod tests {
                 ))
                 .unwrap();
                 let stop_reason = message.stop_reason.clone();
-                Ok(LlmTurnResponse { message, stop_reason })
+                Ok(LlmTurnResponse { message, stop_reason, malformed_tool_calls: Default::default() })
             }
         }
 
@@ -2892,5 +3108,224 @@ mod tests {
         assert_eq!(results[1].0, "t_struct");
         assert!(!results[1].1);
         assert_eq!(results[1].2, "Structured output accepted.");
+    }
+
+    #[tokio::test]
+    async fn provider_end_turn_with_tool_calls_executes_tools_and_records_mismatch() {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: Vec::new(),
+                message: message_json(
+                    json!([tool_use_block("toolu_mismatch", "echo", json!({"text": "mismatch"}))]),
+                    "end_turn",
+                ),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["done".into()],
+                message: message_json(json!([text_block("done")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2, "tool call on end_turn must be processed");
+        let events = drain_events(&mut rx);
+        let mismatch = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::ModelAnomalyWarning {
+                    category,
+                    observed_count,
+                    warning_injected,
+                    ..
+                } => Some((category.clone(), *observed_count, *warning_injected)),
+                _ => None,
+            })
+            .expect("provider mismatch event");
+        assert_eq!(mismatch, ("provider_finish_mismatch".to_string(), 1, false));
+        let seen = provider.seen();
+        let results = &seen[1].messages.as_array().unwrap()[2 + META_OFFSET]["content"][0];
+        assert_eq!(results["type"], "tool_result");
+        assert_eq!(results["tool_use_id"], "toolu_mismatch");
+        assert_eq!(results["content"], "echo:mismatch");
+    }
+
+    #[tokio::test]
+    async fn repeated_identical_tool_calls_warn_once_at_threshold_and_inject_reminder() {
+        let mut replies = Vec::new();
+        for i in 1..=4 {
+            replies.push(ScriptedReply::Message {
+                deltas: Vec::new(),
+                message: message_json(
+                    json!([tool_use_block(
+                        &format!("toolu_repeat_{i}"),
+                        "echo",
+                        json!({"text": "same"})
+                    )]),
+                    "tool_use",
+                ),
+            });
+        }
+        replies.push(ScriptedReply::Message {
+            deltas: vec!["finished".into()],
+            message: message_json(json!([text_block("finished")]), "end_turn"),
+        });
+        let provider = ScriptedProvider::new(replies);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 5);
+
+        let events = drain_events(&mut rx);
+        let warnings: Vec<(String, u32, bool)> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ModelAnomalyWarning {
+                    category,
+                    observed_count,
+                    warning_injected,
+                    tool_name,
+                    ..
+                } => Some((
+                    format!("{category}:{}", tool_name.as_deref().unwrap_or("")),
+                    *observed_count,
+                    *warning_injected,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings, vec![("repeated_tool_call:echo".to_string(), 3, true)]);
+
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 5);
+        // Request 4 follows the third identical call and carries the reminder block.
+        let req4 = seen[3].messages.as_array().unwrap();
+        let last4 = req4.last().unwrap();
+        let last4_text = serde_json::to_string(last4).unwrap();
+        assert!(last4_text.contains("<system-reminder>"), "{last4_text}");
+        assert!(last4_text.contains("`echo` was called 3 consecutive times"), "{last4_text}");
+        // Request 5 follows the fourth identical call: warning is not repeated for the streak.
+        let req5 = seen[4].messages.as_array().unwrap();
+        let last5_text = serde_json::to_string(req5.last().unwrap()).unwrap();
+        assert!(!last5_text.contains("system-reminder"), "{last5_text}");
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_call_recovers_with_paired_error_result() {
+        struct MalformedOnceProvider {
+            calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl LlmProvider for MalformedOnceProvider {
+            async fn stream_turn<'a>(
+                &'a self,
+                _req: LlmTurnRequest<'a>,
+                _on_text: TextCallback<'a>,
+                _on_thinking: ThinkingCallback<'a>,
+            ) -> Result<LlmTurnResponse, LlmError> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let message: Message = serde_json::from_value(message_json(
+                        json!([tool_use_block("call_bad", "echo", json!({}))]),
+                        "tool_use",
+                    ))
+                    .unwrap();
+                    let stop_reason = message.stop_reason.clone();
+                    return Ok(LlmTurnResponse {
+                        message,
+                        stop_reason,
+                        malformed_tool_calls: std::collections::HashMap::from([(
+                            "call_bad".to_string(),
+                            "malformed JSON arguments for tool `echo` (id `call_bad`): expected value".to_string(),
+                        )]),
+                    });
+                }
+                let message: Message = serde_json::from_value(message_json(
+                    json!([text_block("fixed")]),
+                    "end_turn",
+                ))
+                .unwrap();
+                let stop_reason = message.stop_reason.clone();
+                Ok(LlmTurnResponse {
+                    message,
+                    stop_reason,
+                    malformed_tool_calls: Default::default(),
+                })
+            }
+        }
+
+        let provider = Arc::new(MalformedOnceProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(EchoTool));
+        let cfg = crate::config::Config {
+            model: "test-model".into(),
+            max_turns: 10,
+            cwd: PathBuf::from("."),
+            ..crate::config::Config::default()
+        };
+        let mut ctx =
+            AgentContext::from_config(&cfg, provider.clone(), Arc::new(registry));
+        ctx.system_prompt = "test system prompt".into();
+        ctx.user_context = UserContext::date_only("2026-01-01");
+        ctx.tool_ctx.tool_output_dir = std::env::temp_dir().join("oxsy-agent-loop-tests");
+        isolate_session(&mut ctx);
+        ctx.push_user_message("hello");
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+        let events = drain_events(&mut rx);
+        let result = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::ToolResult { is_error, content, .. } => {
+                    Some((*is_error, content.clone()))
+                }
+                _ => None,
+            })
+            .expect("tool result");
+        assert!(result.0);
+        assert!(result.1.contains("malformed JSON arguments for tool `echo`"), "{}", result.1);
+        assert!(!result.1.contains("echo:"), "malformed tool must not execute: {}", result.1);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::ModelAnomalyWarning { category, .. } if category == "malformed_tool_call"
+        )));
+        // The paired tool_result was sent back on the next request.
+        let history = serde_json::to_value(&ctx.messages).unwrap();
+        let paired = history
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|message| {
+                let blocks = tool_result_blocks(message);
+                blocks
+                    .into_iter()
+                    .find(|(id, is_error, content)| {
+                        id == "call_bad" && *is_error && content.contains("malformed JSON arguments")
+                    })
+                    .map(|_| ())
+            });
+        assert!(paired.is_some(), "malformed call must have a paired error result");
+    }
+
+    #[tokio::test]
+    async fn empty_end_turn_response_without_schema_is_a_model_error() {
+        let provider = ScriptedProvider::new(vec![ScriptedReply::Message {
+            deltas: Vec::new(),
+            message: message_json(json!([]), "end_turn"),
+        }]);
+        let mut ctx = test_ctx(provider, 10);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let err = run_agent_loop(&mut ctx, tx).await.unwrap_err();
+        assert!(err.message.contains("empty response"), "{}", err.message);
+        assert!(err.message.contains("end_turn"), "{}", err.message);
+        let events = drain_events(&mut rx);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Error { message, .. } if message.contains("empty response")
+        )));
+        assert!(!events.iter().any(|event| matches!(event, AgentEvent::TurnDone(_))));
     }
 }

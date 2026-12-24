@@ -74,6 +74,20 @@ pub async fn execute_tool_uses(
     turn: u32,
     tx: &mpsc::UnboundedSender<AgentEvent>,
 ) -> Vec<ToolResultBlockParam> {
+    execute_tool_uses_with_pre_errors(tool_uses, tools, env, turn, tx, &HashMap::new()).await
+}
+
+/// Like [`execute_tool_uses`], but tool calls whose id appears in `pre_errors` (for example
+/// malformed provider-supplied JSON arguments) are never executed: each gets a paired
+/// model-visible `<tool_use_error>` result, emitted through the normal tool events.
+pub async fn execute_tool_uses_with_pre_errors(
+    tool_uses: &[ToolUseBlock],
+    tools: &Arc<ToolRegistry>,
+    env: &ToolExecutionEnv,
+    turn: u32,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+    pre_errors: &HashMap<String, String>,
+) -> Vec<ToolResultBlockParam> {
     // Announce every call first, in input order.
     for block in tool_uses {
         let _ = tx.send(AgentEvent::ToolUseStart {
@@ -84,24 +98,50 @@ pub async fn execute_tool_uses(
         });
     }
 
-    let batches = partition_tool_calls(tool_uses, tools);
-    let mut outcomes: Vec<Option<ToolExecutionOutcome>> = (0..tool_uses.len()).map(|_| None).collect();
+    let mut outcomes: Vec<Option<ToolExecutionOutcome>> =
+        (0..tool_uses.len()).map(|_| None).collect();
 
+    // Pre-execution errors (malformed arguments / empty tool name): no tool execution,
+    // no hooks or permissions; the model gets an error result it can correct.
+    let mut executable_blocks: Vec<ToolUseBlock> = Vec::new();
+    let mut executable_positions: Vec<usize> = Vec::new();
+    for (index, block) in tool_uses.iter().enumerate() {
+        if let Some(error) = pre_errors.get(&block.id) {
+            let message = one_line_error(error);
+            let outcome = ToolExecutionOutcome {
+                content: format!("<tool_use_error>Error: {message}</tool_use_error>"),
+                is_error: true,
+                summary: format!("malformed tool call: {}", one_line_error(&block.name)),
+                duration_ms: 0,
+                images: Vec::new(),
+            };
+            emit_tool_result(tx, turn, block, &outcome);
+            outcomes[index] = Some(outcome);
+        } else {
+            executable_blocks.push(block.clone());
+            executable_positions.push(index);
+        }
+    }
+
+    let batches = partition_tool_calls(&executable_blocks, tools);
     for batch in batches {
         match batch {
             ToolBatch::Serial(index) => {
-                let call_env = env_for_call(env, &tool_uses[index], tx);
-                let outcome = execute_tool(&tool_uses[index], tools, &call_env).await;
-                emit_tool_result(tx, turn, &tool_uses[index], &outcome);
-                outcomes[index] = Some(outcome);
+                let original = executable_positions[index];
+                let block = &executable_blocks[index];
+                let call_env = env_for_call(env, block, tx);
+                let outcome = execute_tool(block, tools, &call_env).await;
+                emit_tool_result(tx, turn, block, &outcome);
+                outcomes[original] = Some(outcome);
             }
             ToolBatch::Concurrent(indices) => {
-                let mut results = run_concurrent_batch(&indices, tool_uses, tools, env, tx).await;
+                let mut results = run_concurrent_batch(&indices, &executable_blocks, tools, env, tx).await;
                 // Results are emitted in the original tool_use order, not completion order.
                 results.sort_by_key(|(index, _)| *index);
                 for (index, outcome) in results {
-                    emit_tool_result(tx, turn, &tool_uses[index], &outcome);
-                    outcomes[index] = Some(outcome);
+                    let original = executable_positions[index];
+                    emit_tool_result(tx, turn, &executable_blocks[index], &outcome);
+                    outcomes[original] = Some(outcome);
                 }
             }
         }
@@ -126,6 +166,10 @@ pub async fn execute_tool_uses(
             }
         })
         .collect()
+}
+
+fn one_line_error(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Build the `tool_result.content` payload: a plain string when the outcome has no images

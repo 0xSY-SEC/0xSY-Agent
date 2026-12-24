@@ -102,6 +102,22 @@ pub enum AgentEvent {
         model: String,
         phase: String,
     },
+    /// A non-fatal model-anomaly guard fired (repeated identical tool calls, provider stop
+    /// reason mismatch, malformed tool call, ...). Never fails the turn by itself.
+    ModelAnomalyWarning {
+        turn: u32,
+        /// `repeated_tool_call` / `provider_finish_mismatch` / `malformed_tool_call`
+        category: String,
+        /// `info` or `warning`
+        severity: String,
+        observed_count: u32,
+        threshold: u32,
+        tool_name: Option<String>,
+        tool_call_id: Option<String>,
+        /// Whether a `<system-reminder>` was attached to the next model request.
+        warning_injected: bool,
+        message: String,
+    },
     /// The loop finished normally.
     TurnDone(TurnDone),
     /// The loop ended with an error (the event is always followed by the loop exiting).

@@ -600,7 +600,7 @@ mod tests {
             }))
             .map_err(|e| LlmError::new(format!("bad scripted message: {e}")))?;
             let stop_reason = message.stop_reason.clone();
-            Ok(LlmTurnResponse { message, stop_reason })
+            Ok(LlmTurnResponse { message, stop_reason, malformed_tool_calls: Default::default() })
         }
     }
 

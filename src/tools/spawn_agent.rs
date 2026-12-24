@@ -1066,7 +1066,7 @@ mod tests {
                 let message: Message =
                     serde_json::from_value(message_json(content, stop_reason)).unwrap();
                 let stop_reason = message.stop_reason.clone();
-                Ok(LlmTurnResponse { message, stop_reason })
+                Ok(LlmTurnResponse { message, stop_reason, malformed_tool_calls: Default::default() })
             };
 
             // Parent's second turn: the tool results arrived -> finish.

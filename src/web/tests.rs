@@ -904,6 +904,22 @@ fn event_to_json_maps_every_agent_event_variant() {
         json!({"type": "user_message", "text": "queued hi", "source": "queued"})
     );
 
+    let value = event_to_json(&AgentEvent::ModelAnomalyWarning {
+        turn: 2,
+        category: "repeated_tool_call".into(),
+        severity: "warning".into(),
+        observed_count: 3,
+        threshold: 3,
+        tool_name: Some("echo".into()),
+        tool_call_id: Some("toolu_3".into()),
+        warning_injected: true,
+        message: "repeat warning".into(),
+    });
+    assert_eq!(value["type"], "model_anomaly_warning");
+    assert_eq!(value["category"], "repeated_tool_call");
+    assert_eq!(value["observed_count"], 3);
+    assert_eq!(value["warning_injected"], true);
+
     let value = event_to_json(&AgentEvent::AssistantMessage(AssistantTurn {
         turn: 3,
         stop_reason: "end_turn".into(),

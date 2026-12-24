@@ -697,6 +697,7 @@ impl StreamAccumulator {
         if !self.text.is_empty() {
             blocks.push(json!({"type": "text", "text": self.text}));
         }
+        let mut malformed_tool_calls = std::collections::HashMap::new();
         for (index, call) in &self.tool_calls {
             let id = call
                 .id
@@ -705,18 +706,38 @@ impl StreamAccumulator {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("call_{index}"));
+            let raw_name = call.name.trim();
+            let name = if raw_name.is_empty() {
+                "invalid_tool_call".to_string()
+            } else {
+                raw_name.to_string()
+            };
+            if raw_name.is_empty() {
+                malformed_tool_calls.insert(
+                    id.clone(),
+                    format!(
+                        "model returned a tool call with an empty tool name (id `{id}`); the call was not executed"
+                    ),
+                );
+            }
             let raw_args = call.arguments.trim();
             let input: Value = if raw_args.is_empty() {
                 json!({})
             } else {
-                serde_json::from_str(raw_args).map_err(|err| {
-                    LlmError::new(format!(
-                        "OpenAI tool call `{name}` (id `{id}`) returned invalid JSON arguments: {err}",
-                        name = call.name
-                    ))
-                })?
+                match serde_json::from_str(raw_args) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        malformed_tool_calls.entry(id.clone()).or_insert_with(|| {
+                            format!(
+                                "malformed JSON arguments for tool `{name}` (id `{id}`): {err}; raw arguments: {}",
+                                truncate_for_error(raw_args)
+                            )
+                        });
+                        json!({})
+                    }
+                }
             };
-            blocks.push(json!({"type": "tool_use", "id": id, "name": call.name, "input": input}));
+            blocks.push(json!({"type": "tool_use", "id": id, "name": name, "input": input}));
         }
 
         let stop_reason_str = if !self.tool_calls.is_empty() {
@@ -724,7 +745,12 @@ impl StreamAccumulator {
         } else {
             match self.finish_reason.as_deref() {
                 Some("length") => "max_tokens",
-                Some("tool_calls") => "tool_use",
+                Some("tool_calls") | Some("function_call") => "tool_use",
+                Some("content_filter") | Some("refusal") => "refusal",
+                Some("model_context_window_exceeded")
+                | Some("context_length_exceeded")
+                | Some("context_exceeded")
+                | Some("prompt_too_long") => "model_context_window_exceeded",
                 _ => "end_turn",
             }
         };
@@ -750,7 +776,7 @@ impl StreamAccumulator {
         let message: Message = serde_json::from_value(message_json)
             .map_err(|err| LlmError::new(format!("failed to build assistant Message: {err}")))?;
         let stop_reason = message.stop_reason.clone();
-        Ok(LlmTurnResponse { message, stop_reason })
+        Ok(LlmTurnResponse { message, stop_reason, malformed_tool_calls })
     }
 }
 
@@ -1103,6 +1129,7 @@ impl OpenAiClient {
             }
 
             let mut retries_done: u32 = 0;
+            let mut empty_completion_retried = false;
             loop {
                 let outcome = self
                     .attempt_stream(
@@ -1117,6 +1144,28 @@ impl OpenAiClient {
                     .await;
                 match outcome {
                     Ok(response) => {
+                        if !empty_completion_retried
+                            && crate::providers::llm::is_generic_empty_completion(&response)
+                        {
+                            empty_completion_retried = true;
+                            let notice = LlmRetryNotice {
+                                attempt: 1,
+                                max_attempts: 1,
+                                delay_ms: 0,
+                                reason: "empty completion response".to_string(),
+                                model: model.clone(),
+                                phase: RETRY_PHASE_RETRY.to_string(),
+                            };
+                            tracing::warn!(
+                                model = %model,
+                                reason = %notice.reason,
+                                "OpenAI LLM returned an empty completion; retrying once"
+                            );
+                            if let Some(callback) = on_retry.as_deref_mut() {
+                                callback(&notice);
+                            }
+                            continue;
+                        }
                         if model_index > 0 {
                             *self
                                 .model
@@ -1693,7 +1742,8 @@ mod tests {
         assert_eq!(tools[2].name, "third");
         assert_eq!(tools[2].input, json!({}), "empty arguments default to {{}}");
 
-        // Invalid JSON arguments surface an error.
+        // Invalid JSON arguments are recovered as a normal tool_use block with an empty
+        // object plus an entry in `malformed_tool_calls` (the loop returns an error result).
         let mut bad = StreamAccumulator::new("m");
         let mut p2 = StreamProgress::default();
         bad.apply_data(
@@ -1703,7 +1753,28 @@ mod tests {
             &mut p2,
         )
         .unwrap();
-        assert!(bad.into_turn_response().is_err());
+        let bad_resp = bad.into_turn_response().expect("malformed args must not fail the turn");
+        assert!(bad_resp.malformed_tool_calls.contains_key("x"));
+        assert!(bad_resp.malformed_tool_calls["x"].contains("malformed JSON arguments"));
+        let bad_tools: Vec<_> = bad_resp.message.tool_uses().collect();
+        assert_eq!(bad_tools.len(), 1);
+        assert_eq!(bad_tools[0].name, "f");
+        assert_eq!(bad_tools[0].input, json!({}));
+
+        // An empty tool name is also recovered with a safe placeholder name and error entry.
+        let mut empty_name = StreamAccumulator::new("m");
+        let mut p2b = StreamProgress::default();
+        empty_name
+            .apply_data(
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"y","function":{"name":"","arguments":"{}"}}]}}]}"#,
+                &mut on_text,
+                &mut on_thinking,
+                &mut p2b,
+            )
+            .unwrap();
+        let empty_resp = empty_name.into_turn_response().unwrap();
+        assert!(empty_resp.malformed_tool_calls.contains_key("y"));
+        assert_eq!(empty_resp.message.tool_uses().next().unwrap().name, "invalid_tool_call");
 
         // `reasoning` alias and `length` stop reason.
         let mut r = StreamAccumulator::new("m");
@@ -2537,5 +2608,80 @@ mod tests {
         assert_eq!(compute_retry_delay_ms(&retry, 1, None, 1.0), 1_000);
         assert_eq!(compute_retry_delay_ms(&retry, 5, None, 1.0), 4_000);
         assert!((0.0..1.0).contains(&pseudo_random_fraction()));
+    }
+
+    fn empty_sse_string() -> String {
+        let mut s = String::new();
+        s.push_str(&sse_data(json!({
+            "id": "chatcmpl-empty",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        })));
+        s.push_str(&sse_data(json!({
+            "id": "chatcmpl-empty",
+            "choices": [],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        })));
+        s.push_str("data: [DONE]\n\n");
+        s
+    }
+
+    #[tokio::test]
+    async fn empty_completion_is_retried_once_then_succeeds() {
+        let empty = empty_sse_string();
+        let text = text_sse_string(&["recovered"], 0, 0);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let server = spawn_mock_server(move |_idx, _body| {
+            let n = calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                MockResponse::sse(empty.clone())
+            } else {
+                MockResponse::sse(text.clone())
+            }
+        })
+        .await;
+        let (sleep, delays) = instant_sleep();
+        let client = test_openai_client(&server, "openai/mock-main", "k", 2, vec![], sleep);
+        let messages = vec![MessageParam::user("hi")];
+        let (result, streamed, _thinking, notices) =
+            run_turn(&client, &messages, Vec::new(), None).await;
+        let response = result.expect("empty completion should retry once");
+        assert_eq!(streamed, "recovered");
+        assert_eq!(response.message.text(), "recovered");
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].reason, "empty completion response");
+        assert_eq!(notices[0].attempt, 1);
+        assert_eq!(notices[0].max_attempts, 1);
+        assert!(delays.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_arguments_are_recovered_instead_of_failing_turn() {
+        let mut s = String::new();
+        s.push_str(&sse_data(json!({
+            "choices": [{
+                "index": 0,
+                "delta": {"tool_calls": [{"index": 0, "id": "call_bad", "function": {"name": "bash", "arguments": "{not-json"}}]},
+                "finish_reason": null
+            }]
+        })));
+        s.push_str(&sse_data(json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+        })));
+        s.push_str("data: [DONE]\n\n");
+        let server = spawn_mock_server(move |_idx, _b| MockResponse::sse(s.clone())).await;
+        let (sleep, _delays) = instant_sleep();
+        let client = test_openai_client(&server, "openai/mock-main", "k", 0, vec![], sleep);
+        let messages = vec![MessageParam::user("hi")];
+        let (result, _text, _thinking, notices) =
+            run_turn(&client, &messages, Vec::new(), None).await;
+        let response = result.expect("malformed arguments must not fail the turn");
+        assert!(response.malformed_tool_calls.contains_key("call_bad"));
+        assert_eq!(server.requests.lock().unwrap().len(), 1, "malformed call is not retried");
+        assert!(notices.is_empty());
+        let tool = response.message.tool_uses().next().expect("tool_use block");
+        assert_eq!(tool.name, "bash");
+        assert_eq!(tool.input, json!({}));
     }
 }

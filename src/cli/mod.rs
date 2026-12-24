@@ -39,6 +39,18 @@ impl EventPrinter {
                     );
                 }
             }
+            AgentEvent::ModelAnomalyWarning {
+                category,
+                severity,
+                observed_count,
+                tool_name,
+                message,
+                ..
+            } => {
+                self.end_line();
+                let tool = tool_name.as_deref().unwrap_or("-");
+                eprintln!("[{severity}] {category} (tool={tool}, count={observed_count}): {message}");
+            }
             AgentEvent::TextDelta { text, .. } => {
                 if text.is_empty() {
                     return;

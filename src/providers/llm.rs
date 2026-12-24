@@ -10,12 +10,13 @@
 use crate::config::{normalize_reasoning_effort, Config};
 use crate::prompts::SystemPrompt;
 use anthropic::types::messages::{
-    CacheControl, ContentBlockDelta, EffortLevel, Message, MessageCreateParams,
+    CacheControl, ContentBlock, ContentBlockDelta, EffortLevel, Message, MessageCreateParams,
     MessageCreateSystem, MessageParam, MessageStreamEvent, OutputConfig, StopReason,
     TextBlockParam, ThinkingConfigParam, ToolUnion,
 };
 use anthropic::{CallError, Client, ClientBuilder, StreamError};
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -48,6 +49,43 @@ pub struct LlmTurnResponse {
     pub message: Message,
     /// Convenience copy of `message.stop_reason`.
     pub stop_reason: Option<StopReason>,
+    /// Tool calls whose model-supplied arguments could not be parsed into a JSON object,
+    /// keyed by tool-call id (OpenAI-compatible stream adapter). The paired `tool_use`
+    /// block carries an empty object; the agent loop turns each entry into a model-visible
+    /// error `tool_result` without executing the tool.
+    pub malformed_tool_calls: HashMap<String, String>,
+}
+
+/// Whether a provider response has no usable payload (no non-empty text/thinking/content
+/// block and no tool call) and is not an explicit refusal/truncation/context/pause stop.
+/// Such generic empty completions are retried once by the provider adapter.
+pub fn is_generic_empty_completion(response: &LlmTurnResponse) -> bool {
+    let stop = response
+        .stop_reason
+        .as_ref()
+        .or(response.message.stop_reason.as_ref());
+    if matches!(
+        stop,
+        Some(
+            StopReason::Refusal
+                | StopReason::MaxTokens
+                | StopReason::ModelContextWindowExceeded
+                | StopReason::PauseTurn
+        )
+    ) {
+        return false;
+    }
+    if response.message.tool_uses().next().is_some() {
+        return false;
+    }
+    !response.message.content.iter().any(|block| match block {
+        ContentBlock::Text(text) => !text.text.trim().is_empty(),
+        ContentBlock::Thinking(thinking) => {
+            !thinking.thinking.trim().is_empty() || !thinking.signature.trim().is_empty()
+        }
+        ContentBlock::RedactedThinking(_) => true,
+        _ => true,
+    })
 }
 
 /// Error raised while talking to the model. The message is already formatted for humans.
@@ -315,6 +353,7 @@ impl LlmClient {
             }
 
             let mut retries_done: u32 = 0;
+            let mut empty_completion_retried = false;
             loop {
                 let outcome = self
                     .attempt_stream(
@@ -329,6 +368,26 @@ impl LlmClient {
                     .await;
                 match outcome {
                     Ok(response) => {
+                        if !empty_completion_retried && is_generic_empty_completion(&response) {
+                            empty_completion_retried = true;
+                            let notice = LlmRetryNotice {
+                                attempt: 1,
+                                max_attempts: 1,
+                                delay_ms: 0,
+                                reason: "empty completion response".to_string(),
+                                model: model.clone(),
+                                phase: RETRY_PHASE_RETRY.to_string(),
+                            };
+                            tracing::warn!(
+                                model = %model,
+                                reason = %notice.reason,
+                                "LLM returned an empty completion; retrying once"
+                            );
+                            if let Some(callback) = on_retry.as_deref_mut() {
+                                callback(&notice);
+                            }
+                            continue;
+                        }
                         if model_index > 0 {
                             *self
                                 .model
@@ -450,13 +509,61 @@ impl LlmClient {
         }
 
         match stream.final_message().await {
-            Ok(message) => {
+            Ok(mut message) => {
+                let malformed_tool_calls = extract_malformed_tool_calls(&mut message);
                 let stop_reason = message.stop_reason.clone();
-                Ok(LlmTurnResponse { message, stop_reason })
+                Ok(LlmTurnResponse { message, stop_reason, malformed_tool_calls })
             }
             Err(err) => Err(classify_stream_error(&err, emitted_any_delta, saw_tool_use)),
         }
     }
+}
+
+/// The Anthropic SDK accumulator represents malformed streamed tool arguments as
+/// `{"INVALID_JSON": "<raw>"}` and preserves empty tool names. Normalize those blocks to an
+/// empty object (safe to replay in assistant history) and return model-visible error text
+/// keyed by tool call id so the agent loop returns a paired error `tool_result` instead of
+/// executing the call.
+fn extract_malformed_tool_calls(message: &mut Message) -> HashMap<String, String> {
+    let mut malformed = HashMap::new();
+    for block in &mut message.content {
+        let ContentBlock::ToolUse(tool_use) = block else {
+            continue;
+        };
+        let raw_name = tool_use.name.trim().to_string();
+        if raw_name.is_empty() {
+            malformed.insert(
+                tool_use.id.clone(),
+                format!(
+                    "model returned a tool call with an empty tool name (id `{}`); the call was not executed",
+                    tool_use.id
+                ),
+            );
+            tool_use.name = "invalid_tool_call".to_string();
+        }
+        let raw_invalid_json = tool_use
+            .input
+            .as_object()
+            .and_then(|object| {
+                if object.len() == 1 {
+                    object.get("INVALID_JSON").and_then(|value| value.as_str())
+                } else {
+                    None
+                }
+            })
+            .map(str::to_string);
+        if let Some(raw) = raw_invalid_json {
+            malformed.entry(tool_use.id.clone()).or_insert_with(|| {
+                let preview: String = raw.chars().take(500).collect();
+                format!(
+                    "malformed JSON arguments for tool `{}` (id `{}`); raw arguments: {preview}",
+                    tool_use.name, tool_use.id
+                )
+            });
+            tool_use.input = serde_json::json!({});
+        }
+    }
+    malformed
 }
 
 /// One failed attempt with retry classification and streaming progress flags.
@@ -1318,5 +1425,134 @@ mod tests {
         let json = params_json(Some("max"), 8_000);
         assert_eq!(json["thinking"]["budget_tokens"], 7_999);
         assert_eq!(json["output_config"]["effort"], "max");
+    }
+
+    fn sse_empty_reply() -> Vec<Value> {
+        vec![
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_empty",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "mock-model",
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": {
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0
+                    }
+                }
+            }),
+            json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                "usage": {"output_tokens": 0}
+            }),
+            json!({"type": "message_stop"}),
+        ]
+    }
+
+    #[tokio::test]
+    async fn empty_completion_is_retried_once_then_succeeds() {
+        let server = spawn_mock_gateway(vec![
+            MockReply::Sse { events: sse_empty_reply(), truncated: false },
+            MockReply::Sse { events: sse_text_reply(&["recovered"]), truncated: false },
+        ])
+        .await;
+        let cfg = retry_test_config(&server.base_url);
+        let (sleep, delays) = instant_sleep();
+        let client = LlmClient::from_config_with_sleep(&cfg, sleep).unwrap();
+
+        let (result, text, notices) = collect_stream(&client, "hi").await;
+        let response = result.expect("empty completion should be retried and recover");
+        assert_eq!(text, "recovered");
+        assert_eq!(response.message.text(), "recovered");
+        assert_eq!(server.requests.lock().unwrap().len(), 2, "one empty retry only");
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].reason, "empty completion response");
+        assert_eq!(notices[0].attempt, 1);
+        assert_eq!(notices[0].max_attempts, 1);
+        assert!(delays.lock().unwrap().is_empty(), "empty retry is immediate");
+    }
+
+    #[test]
+    fn generic_empty_completion_excludes_explicit_refusal_and_limits() {
+        let make = |stop: &str| {
+            let mut message: Message = serde_json::from_value(json!({
+                "id": "msg_empty_test",
+                "type": "message",
+                "role": "assistant",
+                "model": "mock-model",
+                "content": [],
+                "stop_reason": stop,
+                "stop_sequence": null,
+                "usage": {
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0
+                }
+            }))
+            .unwrap();
+            let stop_reason = message.stop_reason.clone();
+            let _ = &mut message;
+            LlmTurnResponse {
+                message,
+                stop_reason,
+                malformed_tool_calls: HashMap::new(),
+            }
+        };
+        assert!(is_generic_empty_completion(&make("end_turn")));
+        assert!(!is_generic_empty_completion(&make("refusal")));
+        assert!(!is_generic_empty_completion(&make("max_tokens")));
+        assert!(!is_generic_empty_completion(&make("model_context_window_exceeded")));
+        assert!(!is_generic_empty_completion(&make("pause_turn")));
+    }
+
+    #[tokio::test]
+    async fn malformed_streamed_tool_json_is_normalized_for_the_agent_loop() {
+        let events = vec![
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_bad_tool", "type": "message", "role": "assistant", "model": "mock-model",
+                    "content": [], "stop_reason": null, "stop_sequence": null,
+                    "usage": {"input_tokens": 10, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+                }
+            }),
+            json!({
+                "type": "content_block_start", "index": 0,
+                "content_block": {"type": "tool_use", "id": "call_bad", "name": "bash", "input": {}}
+            }),
+            json!({
+                "type": "content_block_delta", "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": "{not-json"}
+            }),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+                "usage": {"output_tokens": 4}
+            }),
+            json!({"type": "message_stop"}),
+        ];
+        let server = spawn_mock_gateway(vec![MockReply::Sse { events, truncated: false }]).await;
+        let cfg = retry_test_config(&server.base_url);
+        let (sleep, _delays) = instant_sleep();
+        let client = LlmClient::from_config_with_sleep(&cfg, sleep).unwrap();
+        let (result, _text, notices) = collect_stream(&client, "hi").await;
+        let response = result.expect("malformed tool JSON must not fail the request");
+        assert!(notices.is_empty());
+        assert_eq!(response.stop_reason, Some(StopReason::ToolUse));
+        assert!(response.malformed_tool_calls.contains_key("call_bad"));
+        assert!(response.malformed_tool_calls["call_bad"].contains("malformed JSON arguments"));
+        let tool = response.message.tool_uses().next().expect("tool_use block");
+        assert_eq!(tool.id, "call_bad");
+        assert_eq!(tool.name, "bash");
+        assert_eq!(tool.input, json!({}));
     }
 }

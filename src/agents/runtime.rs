@@ -828,7 +828,8 @@ async fn execute_subagent_loop(
                 | AgentEvent::TextDelta { .. }
                 | AgentEvent::ToolUseStart { .. }
                 | AgentEvent::ToolResult { .. }
-                | AgentEvent::LlmRetry { .. }) => {
+                | AgentEvent::LlmRetry { .. }
+                | AgentEvent::ModelAnomalyWarning { .. }) => {
                     if let Some(forwarder) = &forwarder {
                         let _ = forwarder.tx.send(AgentEvent::SubagentEvent {
                             parent_tool_use_id: forwarder.parent_tool_use_id.clone(),

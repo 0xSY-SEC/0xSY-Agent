@@ -145,6 +145,7 @@
   - OpenAI 兼容 `/chat/completions` 流式通道（`reasoning_content` 思考流、`tool_calls` 跨分片累积、`role:"tool"` 协议、多模态 `image_url`、非流式响应兜底）。
   - **混合路由**：模型 ID 以 `openai/` 开头（调 API 自动剥前缀）或设 `OXSY_PROVIDER=openai` 即走 OpenAI 通道；主 Agent 用 Anthropic 模型、子 Agent 指定 `model: "openai/<id>"` 可以在同一进程内混跑。
 - **可靠重试与故障切换**：指数退避 + 抖动、尊重 `Retry-After`、429/5xx/网络超时重试、流式中途断连策略门控（`OXSY_LLM_RETRY_MID_STREAM`）、可配置备用模型链 `OXSY_LLM_FALLBACK_MODELS`；重试与切换过程发 SSE `llm_retry` 事件并在前端给出提示。
+- **模型异常兜底（参照 ZCode v4.0.0）**：generic empty completion（无可用正文/思考/工具且非 refusal/max_tokens/context/pause）在每个模型 attempt 内自动重试 1 次；仍为空则终止并给出明确 `empty response` 模型错误。provider 返回 `end_turn`/`stop_sequence` 但带 tool calls 时优先正常执行工具并发出 `provider_finish_mismatch` 警告；连续 3 次相同工具名 + canonical JSON 参数触发一次非阻塞 `repeated_tool_call` 警告，并在下一条 tool_result 后附加 `<system-reminder>`（每次 run 最多注入 3 条，新的用户输入重置连续计数）。OpenAI 非法 JSON 参数 / 空工具名与 Anthropic SDK `INVALID_JSON` 均归一为空对象 + `malformed_tool_calls`，映射为配对的 `<tool_use_error>` tool_result，不执行工具、不终止会话；所有异常警告发 SSE `model_anomaly_warning` 事件，前端历史隐藏模型专用 `<system-reminder>` 块。
 - **推理强度（effort）**：支持 `none` / `low` / `medium` / `high` / `xhigh` / `max`（与模型目录档位联动）；Skill frontmatter `effort`、Agent frontmatter `effort` 与 `agent` 工具 `effort` 参数分层覆盖。
 - **模型选择器来源渠道标注**：下拉按 `模型名 · 渠道名` 展示（如 `DeepSeek V4.1 Flash · DeepSeek 官方`、`MiniMax-M3.1-Flash · MiniMax (China)`、`DeepSeek1017 · Group`、`Kimi K3.2 Flash · OpenCode Go`），未知渠道自动美化 slug，副标题保留完整模型路由 ID，重名模型一目了然；`/api/meta` 的 `models[]` 附带 `provider` 渠道字段，触发器、顶部模型徽章与侧栏 tooltip 同步显示来源。
 - **JSON Schema 结构化输出**：通过 `POST /api/sessions/{id}/messages` 的 `output_schema` 字段开启，后端注入 `structured_output` 工具并用内置 Schema 校验器校验，不符合时回灌错误自动纠错（有限重试预算），最终返回干净 JSON。
@@ -465,7 +466,7 @@ cd ..
 ## 测试与验收
 
 ```bash
-# 1. Rust 全量单元与集成测试（当前主干 799 lib + 3 bin = 802 测试全绿，全部离线 mock 不依赖外网）
+# 1. Rust 全量单元与集成测试（当前主干 808 lib + 3 bin = 811 测试全绿，全部离线 mock 不依赖外网）
 cargo test
 
 # 2. Sidecar Python 冒烟测试（Linux/WSL，需先 uv sync）

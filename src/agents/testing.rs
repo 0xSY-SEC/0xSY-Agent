@@ -113,7 +113,7 @@ impl LlmProvider for ScriptedProvider {
                 let message: Message = serde_json::from_value(message)
                     .map_err(|e| LlmError::new(format!("bad scripted message: {e}")))?;
                 let stop_reason = message.stop_reason.clone();
-                Ok(LlmTurnResponse { message, stop_reason })
+                Ok(LlmTurnResponse { message, stop_reason, malformed_tool_calls: Default::default() })
             }
             ScriptedReply::MessageWithThinking { thinking, deltas, message } => {
                 for delta in &thinking {
@@ -125,7 +125,7 @@ impl LlmProvider for ScriptedProvider {
                 let message: Message = serde_json::from_value(message)
                     .map_err(|e| LlmError::new(format!("bad scripted message: {e}")))?;
                 let stop_reason = message.stop_reason.clone();
-                Ok(LlmTurnResponse { message, stop_reason })
+                Ok(LlmTurnResponse { message, stop_reason, malformed_tool_calls: Default::default() })
             }
         }
     }

@@ -11,8 +11,10 @@ import {
   fetchTaskOutput,
   formatTaskElapsed,
   isTaskActive,
+  isTaskTerminal,
   parseTaskStatus,
   stopTaskById,
+  TaskApiError,
   type TaskItem,
   type TaskStatus,
   taskDisplayTitle,
@@ -44,10 +46,12 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
   const [committedOffset, setCommittedOffset] = React.useState(0);
   const [tailPhase, setTailPhase] = React.useState<TailPhase>("streaming");
   const [fetchError, setFetchError] = React.useState<string | null>(null);
+  const [terminalError, setTerminalError] = React.useState<string | null>(null);
   const [initialLoading, setInitialLoading] = React.useState(true);
   const [liveStatus, setLiveStatus] = React.useState<TaskStatus>(task?.status ?? "pending");
   const [reloadNonce, setReloadNonce] = React.useState(0);
   const [stopping, setStopping] = React.useState(false);
+  const [endedNotice, setEndedNotice] = React.useState(false);
   const [clearedNotice, setClearedNotice] = React.useState(false);
   const [showJump, setShowJump] = React.useState(false);
 
@@ -60,7 +64,14 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
     if (task) setLiveStatus(task.status);
   }, [task]);
 
-  const now = useTicker(Boolean(open && taskId && isTaskActive(liveStatus)));
+  // A different task (or reopening the sheet) clears the previous "already ended" notice.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: taskId is a deliberate trigger for switching tasks
+  React.useEffect(() => {
+    if (!open) return;
+    setEndedNotice(false);
+  }, [open, taskId]);
+
+  const now = useTicker(Boolean(open && taskId && isTaskActive(liveStatus) && !endedNotice && !terminalError));
 
   // Incremental output tail loop. Single sequential in-flight request at a time (scheduled with setTimeout
   // after each response settles), plus cursor monotonicity checks so stale/duplicate responses never overwrite text.
@@ -77,18 +88,20 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
     let controller: AbortController | null = null;
     let inFlight = false;
     let pendingImmediate = false;
+    let terminal = false;
 
     setOutput("");
     setCommittedOffset(0);
     setTailPhase("streaming");
     setFetchError(null);
+    setTerminalError(null);
     setInitialLoading(true);
     setClearedNotice(false);
     stickRef.current = true;
     setShowJump(false);
 
     const scheduleNext = (delayMs: number) => {
-      if (disposed) return;
+      if (disposed || terminal) return;
       if (timer !== null) clearTimeout(timer);
       timer = setTimeout(() => {
         timer = null;
@@ -148,6 +161,13 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
         const chunkStatus = parseTaskStatus(chunk.status);
         if (chunkStatus) setLiveStatus(chunkStatus);
 
+        if (chunk.eof && chunkStatus && isTaskTerminal(chunkStatus)) {
+          // Historical / already-finished task: the returned slice covers the whole log, so stop
+          // immediately instead of spending extra EOF confirmation polls.
+          setTailPhase("done");
+          return;
+        }
+
         if (chunk.eof && !appendedNew) {
           // Process finished and no new payload in this pull: confirm 1–2 more times, then stop polling.
           eofEmptyCount += 1;
@@ -165,6 +185,16 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
       } catch (error) {
         if (disposed || isAbortError(error)) return;
         setInitialLoading(false);
+        const status = error instanceof TaskApiError ? error.status : 0;
+        if (status === 404) {
+          // Persisted task/output missing: never spin in a 404 retry loop — stop with a terminal error.
+          terminal = true;
+          setFetchError(null);
+          setTerminalError("任务不存在或日志已被清理（HTTP 404），无法读取输出");
+          setTailPhase("done");
+          return;
+        }
+        setTerminalError(null);
         setFetchError(errorMessage(error));
         // Keep tailing across transient errors, retrying a bit slower.
         scheduleNext(2000);
@@ -236,7 +266,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
   }, []);
 
   const handleStop = React.useCallback(async () => {
-    if (!task || stopping || !isTaskActive(liveStatus)) return;
+    if (!task || stopping || endedNotice || !isTaskActive(liveStatus)) return;
     setStopping(true);
     try {
       const res = await stopTaskById(task.id);
@@ -246,13 +276,25 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
       pullNowRef.current();
       onRefreshRequest?.();
     } catch (error) {
-      toast.error("停止任务失败", { description: errorMessage(error) });
+      if (error instanceof TaskApiError && error.status === 409) {
+        // Historical / already-finished task: read-only log, stop is no longer possible.
+        setEndedNotice(true);
+        toast.info("任务已结束", { description: "该任务已不在运行中，无法停止" });
+        pullNowRef.current();
+        onRefreshRequest?.();
+      } else if (error instanceof TaskApiError && error.status === 404) {
+        setTerminalError("任务不存在或已被清理（HTTP 404），无法读取输出");
+        toast.error("任务不存在", { description: "该任务可能已被清理" });
+        onRefreshRequest?.();
+      } else {
+        toast.error("停止任务失败", { description: errorMessage(error) });
+      }
     } finally {
       setStopping(false);
     }
-  }, [task, stopping, liveStatus, onRefreshRequest]);
+  }, [task, stopping, liveStatus, endedNotice, onRefreshRequest]);
 
-  const canStop = Boolean(task && isTaskActive(liveStatus));
+  const canStop = Boolean(task && isTaskActive(liveStatus) && !endedNotice && !terminalError);
   const titleText = task ? taskDisplayTitle(task) : "";
   const startMs = task ? toEpochMs(task.started_at) : 0;
   const tailLabel =
@@ -263,6 +305,11 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
         : isTaskActive(liveStatus)
           ? "实时 tail · 每 1s 增量刷新"
           : "正在读取输出…";
+  const tailStatusText = terminalError
+    ? terminalError
+    : fetchError
+      ? `拉取失败：${fetchError}（自动重试中）`
+      : tailLabel;
 
   return (
     <Sheet open={open && Boolean(task)} onOpenChange={onOpenChange}>
@@ -299,6 +346,15 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                       : titleText || (task.kind === "bash" ? "后台命令" : "子 Agent 详情")}
                   </SheetTitle>
                   <TaskStatusBadge status={liveStatus} />
+                  {endedNotice || isTaskTerminal(liveStatus) ? (
+                    <span
+                      className="text-[11px] text-muted-foreground"
+                      data-testid="task-log-ended"
+                      title="任务已结束，日志为只读"
+                    >
+                      任务已结束
+                    </span>
+                  ) : null}
                 </div>
 
                 {task.kind === "bash" || task.command ? (
@@ -379,13 +435,15 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                 <span
                   className={cn(
                     "size-1.5 shrink-0 rounded-full",
-                    tailPhase === "done" ? "bg-emerald-500" : "animate-pulse bg-blue-500",
+                    terminalError
+                      ? "bg-destructive"
+                      : tailPhase === "done"
+                        ? "bg-emerald-500"
+                        : "animate-pulse bg-blue-500",
                   )}
                   aria-hidden="true"
                 />
-                <span data-testid="task-log-tail-state">
-                  {fetchError ? `拉取失败：${fetchError}（自动重试中）` : tailLabel}
-                </span>
+                <span data-testid="task-log-tail-state">{tailStatusText}</span>
               </div>
               <div className="flex items-center gap-1.5">
                 <Button
@@ -441,13 +499,15 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                   <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-6 text-center font-mono text-xs text-zinc-500">
                     {initialLoading
                       ? "正在读取输出…"
-                      : clearedNotice
-                        ? "屏幕已清空（仅清除本地显示，服务端日志保留；点击「刷新」重新加载）"
-                        : isTaskActive(liveStatus)
-                          ? "进程正在运行，等待输出…"
-                          : task.kind === "agent"
-                            ? "（暂无结果文本）"
-                            : "（无输出内容）"}
+                      : terminalError
+                        ? terminalError
+                        : clearedNotice
+                          ? "屏幕已清空（仅清除本地显示，服务端日志保留；点击「刷新」重新加载）"
+                          : isTaskActive(liveStatus)
+                            ? "进程正在运行，等待输出…"
+                            : task.kind === "agent"
+                              ? "（暂无结果文本）"
+                              : "（无输出内容）"}
                   </div>
                 ) : null}
               </div>

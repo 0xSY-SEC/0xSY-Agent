@@ -48,6 +48,9 @@ pub const MIN_HOOK_TIMEOUT_SECS: u64 = 1;
 pub const MAX_HOOK_TIMEOUT_SECS: u64 = 3_600;
 /// Upper bound on how long we wait for hook output pipes after the process exited.
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum serialized bytes of `tool_input` embedded in the hook stdin payload. Larger inputs
+/// are replaced by a small object marked `"truncated": true` with a bounded preview.
+pub const MAX_HOOK_TOOL_INPUT_BYTES: usize = 256 * 1024;
 
 /// `hooks` section of `settings.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -265,7 +268,7 @@ impl HookRunner {
         let mut payload = Map::new();
         payload.insert("hook_event_name".into(), Value::String(event.name().to_string()));
         payload.insert("tool_name".into(), Value::String(tool_name.to_string()));
-        payload.insert("tool_input".into(), input.clone());
+        payload.insert("tool_input".into(), limit_hook_tool_input(input));
         payload.insert("cwd".into(), Value::String(cwd.display().to_string()));
         if let Some(Value::Object(extra)) = extra {
             for (key, value) in extra {
@@ -313,6 +316,45 @@ fn apply_env_filter(cmd: &mut Command) {
     }
 }
 
+fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Bound the `tool_input` value sent to hooks. Normal-sized inputs pass through unchanged;
+/// oversized inputs become `{"truncated": true, "original_bytes": N, "preview": "..."}` whose
+/// serialized size stays close to [`MAX_HOOK_TOOL_INPUT_BYTES`].
+fn limit_hook_tool_input(input: &Value) -> Value {
+    let Ok(raw) = serde_json::to_vec(input) else {
+        return input.clone();
+    };
+    if raw.len() <= MAX_HOOK_TOOL_INPUT_BYTES {
+        return input.clone();
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let mut preview_bytes = MAX_HOOK_TOOL_INPUT_BYTES;
+    loop {
+        let preview = truncate_utf8_prefix(&text, preview_bytes).to_string();
+        let limited = serde_json::json!({
+            "truncated": true,
+            "original_bytes": raw.len(),
+            "limit_bytes": MAX_HOOK_TOOL_INPUT_BYTES,
+            "preview": preview,
+        });
+        let size = serde_json::to_vec(&limited).map(|bytes| bytes.len()).unwrap_or(usize::MAX);
+        if size <= MAX_HOOK_TOOL_INPUT_BYTES.saturating_add(1024) || preview_bytes <= 1024 {
+            return limited;
+        }
+        preview_bytes /= 2;
+    }
+}
+
 /// Run one hook command with the JSON payload on stdin and a hard timeout.
 async fn run_hook_command(hook: &HookCommand, payload: &Value, cwd: &Path) -> HookOutcome {
     let mut outcome = HookOutcome::default();
@@ -335,10 +377,14 @@ async fn run_hook_command(hook: &HookCommand, payload: &Value, cwd: &Path) -> Ho
         }
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&stdin_bytes).await;
-        let _ = stdin.shutdown().await;
-    }
+    // Write stdin concurrently with the child wait/timeout: a hook that never reads stdin
+    // (or exits early) must not block the hook forever on a full pipe.
+    let stdin_task = child.stdin.take().map(|mut stdin| {
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&stdin_bytes).await;
+            let _ = stdin.shutdown().await;
+        })
+    });
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -357,7 +403,12 @@ async fn run_hook_command(hook: &HookCommand, payload: &Value, cwd: &Path) -> Ho
         buf
     });
 
-    let status = match tokio::time::timeout(hook.timeout, child.wait()).await {
+    let wait_result = tokio::time::timeout(hook.timeout, child.wait()).await;
+    // The child exited (or timed out): stop any pending stdin write and close the pipe.
+    if let Some(task) = stdin_task {
+        task.abort();
+    }
+    let status = match wait_result {
         Ok(Ok(status)) => status,
         Ok(Err(err)) => {
             tracing::warn!(command = %hook.command, %err, "failed to wait for hook command; ignoring");
@@ -689,6 +740,62 @@ mod tests {
         let empty = HookRunner::disabled();
         assert!(empty.is_empty());
         assert_eq!(empty.run_pre_tool_use("bash", &json!({}), dir.path()).await, HookOutcome::default());
+    }
+
+    #[test]
+    fn oversized_tool_input_is_truncated_and_marked() {
+        let small = json!({"command": "echo hi"});
+        assert_eq!(limit_hook_tool_input(&small), small, "small payload untouched");
+
+        let big = json!({"content": "x".repeat(MAX_HOOK_TOOL_INPUT_BYTES + 50_000)});
+        let limited = limit_hook_tool_input(&big);
+        let serialized_len = serde_json::to_vec(&limited).unwrap().len();
+        assert!(serialized_len <= MAX_HOOK_TOOL_INPUT_BYTES + 1024, "limit exceeded: {serialized_len}");
+        assert_eq!(limited["truncated"], true);
+        assert!(limited["original_bytes"].as_u64().unwrap() as usize > MAX_HOOK_TOOL_INPUT_BYTES);
+        assert!(limited["preview"].as_str().is_some_and(|preview| !preview.is_empty()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn large_payload_is_truncated_before_reaching_hook_stdin() {
+        let dir = TempDir::new("hooks-large-payload");
+        let runner = HookRunner::with_timeout(
+            &settings(&[("bash", "cat")], &[], &[]),
+            Duration::from_secs(5),
+        );
+        let input = json!({"content": "y".repeat(MAX_HOOK_TOOL_INPUT_BYTES + 20_000)});
+        let outcome = runner.run_pre_tool_use("bash", &input, dir.path()).await;
+        let payload: Value = serde_json::from_str(&outcome.additional_context[0]).unwrap();
+        assert_eq!(payload["tool_input"]["truncated"], true);
+        assert!(payload["tool_input"]["original_bytes"].as_u64().unwrap() as usize > MAX_HOOK_TOOL_INPUT_BYTES);
+        assert!(
+            outcome.additional_context[0].len() <= MAX_HOOK_TOOL_INPUT_BYTES + 4096,
+            "hook stdin payload too large: {} bytes",
+            outcome.additional_context[0].len()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_aborts_blocked_stdin_write_when_hook_never_reads_stdin() {
+        let dir = TempDir::new("hooks-stdin-timeout");
+        // `sleep 5` never reads stdin; a >pipe-buffer payload would block write_all forever on
+        // the old sequential path. The hook timeout must still fire and kill the process group.
+        let runner = HookRunner::with_timeout(
+            &settings(&[("bash", "sleep 5")], &[], &[]),
+            Duration::from_millis(250),
+        );
+        let input = json!({"content": "z".repeat(MAX_HOOK_TOOL_INPUT_BYTES + 50_000)});
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            runner.run_pre_tool_use("bash", &input, dir.path()),
+        )
+        .await
+        .expect("hook timeout must interrupt a blocked stdin write");
+        assert_eq!(outcome, HookOutcome::default());
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
     }
 
     #[cfg(unix)]

@@ -44,6 +44,9 @@ export function McpPage() {
     let timer: number | null = null;
     let controller: AbortController | null = null;
     let seq = 0;
+    // Set when the backend reports the MCP admin endpoints are unavailable (404): stop polling
+    // until a later manual refresh succeeds.
+    let unsupported = false;
 
     const clearTimer = () => {
       if (timer !== null) {
@@ -57,7 +60,7 @@ export function McpPage() {
 
     const schedule = () => {
       clearTimer();
-      if (disposed || document.hidden) return;
+      if (disposed || unsupported || document.hidden) return;
       timer = window.setTimeout(() => {
         void runRefresh(false);
       }, nextDelay());
@@ -77,14 +80,17 @@ export function McpPage() {
       try {
         const list = await listMcpServers(ctrl.signal);
         if (disposed || mySeq !== seq) return false;
+        unsupported = false;
         commitServers(list);
         setLoadError(null);
         setActionUnavailable(false);
         return true;
       } catch (error) {
         if (disposed || ctrl.signal.aborted || isAbortError(error)) return false;
+        const status = error instanceof ApiError ? error.status : 0;
+        if (status === 404) unsupported = true;
         setLoadError({
-          status: error instanceof ApiError ? error.status : 0,
+          status,
           message: errorMessage(error),
         });
         return false;
@@ -92,7 +98,8 @@ export function McpPage() {
         if (!disposed && mySeq === seq) {
           setLoading(false);
           if (manual) setRefreshing(false);
-          schedule();
+          if (unsupported) clearTimer();
+          else schedule();
         }
       }
     };
@@ -101,7 +108,7 @@ export function McpPage() {
 
     const onVisibilityChange = () => {
       if (document.hidden) clearTimer();
-      else void runRefresh(false);
+      else if (!unsupported) void runRefresh(false);
     };
 
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -130,6 +137,11 @@ export function McpPage() {
 
   const handleReconnect = React.useCallback(
     async (name: string) => {
+      const target = serversRef.current.find((server) => server.name === name);
+      if (target && (!target.enabled || target.status === "disabled")) {
+        toast.info("请先启用服务器后再重连", { description: name });
+        return;
+      }
       setBusyMap((prev) => ({ ...prev, [name]: "reconnect" }));
       setActionError(null);
       try {
@@ -147,6 +159,12 @@ export function McpPage() {
         if (error instanceof ApiError && error.status === 404) {
           setActionUnavailable(true);
           toast.error(UNAVAILABLE_TEXT);
+        } else if (error instanceof ApiError && error.status === 409) {
+          const message = errorMessage(error);
+          const hint = /disabled|禁用/i.test(message) ? `服务器已禁用，请先启用后再重连（${message}）` : message;
+          setActionError(`无法重连：${hint}`);
+          toast.warning("无法重连", { description: hint });
+          void refreshRef.current(false);
         } else {
           const message = errorMessage(error);
           setActionError(`重连失败：${message}`);
@@ -188,6 +206,7 @@ export function McpPage() {
   const connectedCount = servers.filter((s) => s.status === "connected").length;
   const connectingCount = servers.filter((s) => s.status === "connecting").length;
   const failedCount = servers.filter((s) => s.status === "failed").length;
+  const disconnectedCount = servers.filter((s) => s.status === "disconnected").length;
   const disabledCount = servers.filter((s) => !s.enabled || s.status === "disabled").length;
 
   const showSkeleton = loading && servers.length === 0 && !loadError;
@@ -210,7 +229,7 @@ export function McpPage() {
         <CardContent className="space-y-2 px-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p data-slot="mcp-summary" className="text-sm font-medium">
-              {`共 ${total} 个 · 已连接 ${connectedCount} · 连接中 ${connectingCount} · 失败 ${failedCount}`}
+              {`共 ${total} 个 · 已连接 ${connectedCount} · 连接中 ${connectingCount} · 失败 ${failedCount} · 未连接 ${disconnectedCount}`}
             </p>
             {disabledCount > 0 ? (
               <span className="text-xs text-muted-foreground tabular-nums">{`已禁用 ${disabledCount}`}</span>

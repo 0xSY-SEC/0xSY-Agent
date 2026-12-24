@@ -131,9 +131,9 @@ export function UsageKpiCards({ totals, loading }: { totals: UsageTotals | null;
               >
                 {loading ? <Skeleton className="h-7 w-16" /> : card.value}
               </div>
-              <p className="mt-1 truncate text-[11px] text-muted-foreground" title={loading ? undefined : card.hint}>
+              <div className="mt-1 truncate text-[11px] text-muted-foreground" title={loading ? undefined : card.hint}>
                 {loading ? <Skeleton className="h-3.5 w-24" /> : card.hint}
-              </p>
+              </div>
             </div>
           </Card>
         );

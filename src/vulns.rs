@@ -310,10 +310,14 @@ pub struct VulnPatch {
 /// Filter + pagination for [`VulnStore::list`]/[`VulnStore::list_with_categories`].
 /// `offset`/`limit` affect only returned items; facet counts ignore them and each drop their
 /// own dimension (`counts` drops `verdict`, `categories` drops `category`).
+///
+/// `unassigned = true` selects records without an owning project (`project_id = None`) and
+/// takes precedence over `project_id` (matching the usage ledger's `unassigned` semantics).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VulnFilter {
     pub session_id: Option<String>,
     pub project_id: Option<String>,
+    pub unassigned: bool,
     pub traffic_id: Option<u64>,
     pub category: Option<String>,
     pub verdict: Option<String>,
@@ -327,6 +331,7 @@ impl Default for VulnFilter {
         Self {
             session_id: None,
             project_id: None,
+            unassigned: false,
             traffic_id: None,
             category: None,
             verdict: None,
@@ -336,6 +341,55 @@ impl Default for VulnFilter {
         }
     }
 }
+
+/// Error returned by [`VulnStore::update`]. The web layer maps variants to HTTP status codes
+/// (`Invalid` → 400, `CategoryConflict` / `ManualCategoryLocked` → 409 with a stable `code`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VulnUpdateError {
+    /// Invalid patch value (category/verdict/confidence), before any mutation.
+    Invalid(String),
+    /// Changing `category` would collide with another record of the same primary `traffic_id`.
+    CategoryConflict {
+        traffic_id: u64,
+        category: String,
+        existing_id: u64,
+    },
+    /// Manual records use a synthetic `traffic_id` derived from method/url/category/param, so
+    /// changing `category` would break the id ↔ record invariant.
+    ManualCategoryLocked,
+}
+
+impl VulnUpdateError {
+    /// Stable machine-readable error code for the HTTP API (`None` for generic validation errors).
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::Invalid(_) => None,
+            Self::CategoryConflict { .. } => Some("category_conflict"),
+            Self::ManualCategoryLocked => Some("manual_category_locked"),
+        }
+    }
+}
+
+impl std::fmt::Display for VulnUpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(msg) => f.write_str(msg),
+            Self::CategoryConflict {
+                traffic_id,
+                category,
+                existing_id,
+            } => write!(
+                f,
+                "traffic entry {traffic_id} already has a vulnerability record for category `{category}` (id {existing_id}); delete or change that record first"
+            ),
+            Self::ManualCategoryLocked => f.write_str(
+                "category cannot be changed on a manual record: its synthetic traffic_id is derived from method, url, category and param; delete and re-create the finding instead",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for VulnUpdateError {}
 
 /// Aggregate counts by verdict over a filtered (non-paginated) record set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,7 +499,12 @@ fn matches_filter(record: &VulnRecord, filter: &VulnFilter) -> bool {
     {
         return false;
     }
-    if let Some(pid) = filter
+    if filter.unassigned {
+        // `unassigned=true` takes precedence over `project_id` (mirrors `UsageFilter`).
+        if record.project_id.is_some() {
+            return false;
+        }
+    } else if let Some(pid) = filter
         .project_id
         .as_deref()
         .map(str::trim)
@@ -769,23 +828,31 @@ impl VulnStore {
 
     /// Apply a partial update by id. `Ok(None)` when no record has that id; `Err` on invalid
     /// patch values (before any mutation).
-    pub fn update(&self, id: u64, patch: VulnPatch) -> Result<Option<VulnRecord>, String> {
+    ///
+    /// Category changes are restricted to keep the `(traffic_id, category)` key unique:
+    /// * manual records (synthetic `traffic_id`) reject any category change with
+    ///   [`VulnUpdateError::ManualCategoryLocked`];
+    /// * captured-traffic records reject a change that would collide with another record for
+    ///   the same `traffic_id` with [`VulnUpdateError::CategoryConflict`].
+    /// Setting the category to its current value is always a no-op.
+    pub fn update(&self, id: u64, patch: VulnPatch) -> Result<Option<VulnRecord>, VulnUpdateError> {
+        let invalid = |msg: String| VulnUpdateError::Invalid(msg);
         let category = match patch.category.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => Some(validate_category(raw)?),
+            Some(raw) => Some(validate_category(raw).map_err(invalid)?),
             None => None,
         };
         let verdict = match patch.verdict.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => Some(validate_verdict(raw)?),
+            Some(raw) => Some(validate_verdict(raw).map_err(invalid)?),
             None => None,
         };
         let confidence = match clean_opt(patch.confidence.clone()) {
-            Some(raw) => Some(Some(validate_confidence(&raw)?)),
+            Some(raw) => Some(Some(validate_confidence(&raw).map_err(invalid)?)),
             None => None,
         };
         let clear = |name: &str| patch.clear.iter().any(|c| c == name);
 
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(record) = guard.records.iter_mut().find(|r| r.id == id) else {
+        let Some(idx) = guard.records.iter().position(|r| r.id == id) else {
             return Ok(None);
         };
 
@@ -803,9 +870,35 @@ impl VulnStore {
             || clear("payload")
             || clear("note");
         if !has_change {
-            return Ok(Some(record.clone()));
+            return Ok(Some(guard.records[idx].clone()));
         }
 
+        if let Some(cat) = category.as_deref() {
+            let current_traffic_id = guard.records[idx].traffic_id;
+            let current_category = guard.records[idx].category.as_str();
+            if cat != current_category {
+                if is_manual_traffic_id(current_traffic_id) {
+                    return Err(VulnUpdateError::ManualCategoryLocked);
+                }
+                if let Some(existing) = guard
+                    .records
+                    .iter()
+                    .enumerate()
+                    .find(|(i, r)| {
+                        *i != idx && r.traffic_id == current_traffic_id && r.category == cat
+                    })
+                    .map(|(_, r)| r)
+                {
+                    return Err(VulnUpdateError::CategoryConflict {
+                        traffic_id: current_traffic_id,
+                        category: cat.to_string(),
+                        existing_id: existing.id,
+                    });
+                }
+            }
+        }
+
+        let record = &mut guard.records[idx];
         if let Some(cat) = category {
             record.category_label = vuln_category_label(&cat).unwrap_or("").to_string();
             record.category = cat;
@@ -1522,11 +1615,130 @@ mod tests {
         let err = store
             .update(rec.id, VulnPatch { verdict: Some("nope".into()), ..Default::default() })
             .unwrap_err();
-        assert!(err.contains("verdict"), "{err}");
+        assert!(matches!(&err, VulnUpdateError::Invalid(msg) if msg.contains("verdict")), "{err}");
         assert_eq!(store.get(rec.id).unwrap().verdict, "confirmed");
         assert!(rx.try_recv().is_err());
 
         assert!(store.update(999, VulnPatch::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn patch_category_guards_uniqueness_and_locks_manual_records() {
+        let store = VulnStore::new(None);
+        let snapshot = snap("https://a.test/", "GET", "/", None, None);
+
+        // Two categories on the same captured traffic entry.
+        let (sqli, _) = store.add_or_update(new_vuln(1, "sqli", "confirmed"), snapshot.clone()).unwrap();
+        let (xss, _) = store.add_or_update(new_vuln(1, "xss", "suspected"), snapshot.clone()).unwrap();
+
+        // Changing sqli -> xss would collide with the existing (1, xss) record.
+        let err = store
+            .update(sqli.id, VulnPatch { category: Some("xss".into()), ..Default::default() })
+            .unwrap_err();
+        assert_eq!(
+            err,
+            VulnUpdateError::CategoryConflict {
+                traffic_id: 1,
+                category: "xss".into(),
+                existing_id: xss.id,
+            }
+        );
+        assert_eq!(err.code(), Some("category_conflict"));
+        assert!(err.to_string().contains("already has a vulnerability record"));
+        assert_eq!(store.get(sqli.id).unwrap().category, "sqli");
+        assert_eq!(store.len(), 2, "conflicting patch must not create a duplicate");
+
+        // Same category is a harmless no-op; a free category change succeeds.
+        let same = store
+            .update(sqli.id, VulnPatch { category: Some("sqli".into()), ..Default::default() })
+            .unwrap()
+            .unwrap();
+        assert_eq!(same.category, "sqli");
+        let moved = store
+            .update(sqli.id, VulnPatch { category: Some("ssrf".into()), ..Default::default() })
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.category, "ssrf");
+        assert_eq!(moved.category_label, "SSRF");
+        assert_eq!(store.len(), 2);
+
+        // Manual record: traffic_id is derived from method/url/category/param, so category is locked.
+        let manual_tid = manual_traffic_id("GET", "https://m.test/api/item?id=1", "sqli", Some("id"));
+        let mut manual = new_vuln(manual_tid, "sqli", "confirmed");
+        manual.url = Some("https://m.test/api/item?id=1".into());
+        manual.method = Some("GET".into());
+        manual.path = Some("/api/item".into());
+        manual.param = Some("id".into());
+        let (manual_rec, _) = store
+            .add_or_update(manual, TrafficSnapshot::default())
+            .unwrap();
+        let err = store
+            .update(manual_rec.id, VulnPatch { category: Some("xss".into()), ..Default::default() })
+            .unwrap_err();
+        assert_eq!(err, VulnUpdateError::ManualCategoryLocked);
+        assert_eq!(err.code(), Some("manual_category_locked"));
+        assert_eq!(store.get(manual_rec.id).unwrap().category, "sqli");
+        // Other fields and a same-category patch remain editable.
+        let edited = store
+            .update(
+                manual_rec.id,
+                VulnPatch {
+                    category: Some("sqli".into()),
+                    verdict: Some("suspected".into()),
+                    note: Some("re-checked".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited.category, "sqli");
+        assert_eq!(edited.verdict, "suspected");
+        assert_eq!(edited.note.as_deref(), Some("re-checked"));
+        assert_eq!(store.len(), 3);
+    }
+
+    #[test]
+    fn unassigned_filter_selects_records_without_project_and_takes_precedence() {
+        let store = VulnStore::new(None);
+        let snapshot = snap("https://a.test/", "GET", "/", None, None);
+        let mut a = new_vuln(1, "sqli", "confirmed");
+        a.project_id = Some("proj-a".into());
+        store.add_or_update(a, snapshot.clone()).unwrap();
+        let mut b = new_vuln(2, "xss", "suspected");
+        b.project_id = Some("proj-b".into());
+        store.add_or_update(b, snapshot.clone()).unwrap();
+        store.add_or_update(new_vuln(3, "csrf", "skipped"), snapshot).unwrap();
+
+        let unassigned = VulnFilter { unassigned: true, ..Default::default() };
+        let (items, total, counts, cats) = store.list_with_categories(&unassigned);
+        assert_eq!(total, 1);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].traffic_id, 3);
+        assert!(items[0].project_id.is_none());
+        assert_eq!(counts.total, 1);
+        assert_eq!(counts.skipped, 1);
+        assert_eq!(counts.confirmed, 0);
+        assert_eq!(cats["csrf"], 1);
+        assert_eq!(cats["sqli"], 0);
+
+        // `unassigned=true` wins over a concrete project_id (usage ledger semantics).
+        let both = VulnFilter {
+            project_id: Some("proj-a".into()),
+            unassigned: true,
+            ..Default::default()
+        };
+        let (items, total, _) = store.list(&both);
+        assert_eq!(total, 1);
+        assert_eq!(items[0].traffic_id, 3);
+
+        // `unassigned=false` keeps the normal project filter.
+        let project_only = VulnFilter {
+            project_id: Some("proj-a".into()),
+            unassigned: false,
+            ..Default::default()
+        };
+        assert_eq!(store.list(&project_only).1, 1);
+        assert_eq!(store.list(&VulnFilter::default()).1, 3);
     }
 
     #[test]

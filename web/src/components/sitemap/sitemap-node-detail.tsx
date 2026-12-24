@@ -98,6 +98,8 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
     entryId?: number;
   } | null>(null);
   const copyTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const nodeIdRef = React.useRef(node.id);
+  nodeIdRef.current = node.id;
 
   const [prevNodeIdForReplay, setPrevNodeIdForReplay] = React.useState(node.id);
   if (prevNodeIdForReplay !== node.id) {
@@ -108,6 +110,8 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
   React.useEffect(() => {
     void refreshNonce;
     const controller = new AbortController();
+    // Drop the previous node's detail immediately so its URL/sources are never shown for the new node.
+    setDetail((prev) => (prev && prev.node.id === node.id ? prev : null));
     setLoading(true);
     setError(null);
     fetchSitemapDetail(node.id, controller.signal)
@@ -211,9 +215,11 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
 
   const handleReplay = React.useCallback(async () => {
     if (trafficIds.length === 0 || replayBusy) return;
+    const startedNodeId = node.id;
     setReplayBusy(true);
     try {
       const res = await replaySitemapTraffic(trafficIds[0]);
+      if (nodeIdRef.current !== startedNodeId) return;
       const r = res.response;
       const ms = r.duration_ms !== null ? `${Math.round(r.duration_ms)} ms` : "—";
       const rawBody = r.body_encoding === "base64" ? "[base64 编码响应体]" : (r.body ?? "");
@@ -225,12 +231,13 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
       });
       toast.success("重放完成", { description: `状态码 ${r.status}，耗时 ${ms}` });
     } catch (err) {
+      if (nodeIdRef.current !== startedNodeId) return;
       setReplayInfo({ ok: false, text: `重放失败：${errorMessage(err)}` });
       toast.error("重放失败", { description: errorMessage(err) });
     } finally {
       setReplayBusy(false);
     }
-  }, [trafficIds, replayBusy]);
+  }, [trafficIds, replayBusy, node.id]);
 
   const handleSendAi = React.useCallback(async () => {
     if (sendBusy) return;

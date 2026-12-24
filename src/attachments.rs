@@ -139,6 +139,118 @@ pub fn infer_media_type(filename: &str, provided: Option<&str>) -> String {
         .to_string()
 }
 
+/// Whether `media_type` is one of the raster image types that may be served inline.
+/// Returns the canonical lowercase MIME type; SVG/HTML/XML and all other types return `None`
+/// and are forced to download instead.
+pub fn inline_image_media_type(media_type: &str) -> Option<&'static str> {
+    let base = media_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" => Some("image/jpeg"),
+        "image/webp" => Some("image/webp"),
+        "image/gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+fn is_dangerous_media_type(media_type: &str) -> bool {
+    let base = media_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "text/html"
+            | "application/xhtml+xml"
+            | "image/svg+xml"
+            | "text/xml"
+            | "application/xml"
+            | "text/javascript"
+            | "application/javascript"
+            | "application/x-javascript"
+            | "application/ecmascript"
+            | "text/ecmascript"
+            | "text/vbscript"
+            | "application/x-shockwave-flash"
+            | "application/x-httpd-php"
+            | "application/x-msdownload"
+            | "application/x-msdos-program"
+            | "application/x-executable"
+            | "application/x-dosexec"
+            | "application/x-mach-binary"
+            | "application/x-sh"
+            | "application/x-shellscript"
+            | "text/x-shellscript"
+            | "application/java-archive"
+            | "application/x-msi"
+    )
+}
+
+fn is_dangerous_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "html"
+            | "htm"
+            | "xhtml"
+            | "xht"
+            | "shtml"
+            | "svg"
+            | "svgz"
+            | "xml"
+            | "xsl"
+            | "xslt"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "swf"
+            | "hta"
+            | "htc"
+            | "php"
+            | "phtml"
+            | "php3"
+            | "php4"
+            | "php5"
+            | "php7"
+            | "php8"
+            | "jsp"
+            | "jspx"
+            | "asp"
+            | "aspx"
+            | "ashx"
+            | "exe"
+            | "dll"
+            | "com"
+            | "bat"
+            | "cmd"
+            | "scr"
+            | "ps1"
+            | "vbs"
+            | "vbe"
+            | "jar"
+            | "msi"
+            | "sh"
+            | "bash"
+    )
+}
+
+/// Whether an upload is obviously active web content or an executable (HTML / SVG / XML / JS /
+/// server-side scripts / binaries). Such types are rejected at upload time; downloads also
+/// force `attachment` + `application/octet-stream` for any non-raster type (legacy files).
+pub fn is_dangerous_upload(filename: &str, provided_media_type: Option<&str>) -> bool {
+    if provided_media_type.is_some_and(is_dangerous_media_type) {
+        return true;
+    }
+    let resolved = infer_media_type(filename, provided_media_type);
+    is_dangerous_media_type(&resolved) || is_dangerous_extension(&extension_lower(filename))
+}
+
 /// `"image"` when MIME starts with `image/` or extension is png/jpg/jpeg/gif/webp; else `"file"`.
 pub fn kind_for(media_type: &str, filename: &str) -> &'static str {
     if media_type.trim().to_ascii_lowercase().starts_with("image/") {
@@ -215,12 +327,12 @@ pub fn store_attachment(
     Ok((meta, absolute_display(data_path)))
 }
 
-/// API JSON view of an attachment: the five metadata fields plus `path`.
-pub fn meta_json(meta: &AttachmentMeta, path: &Path) -> serde_json::Value {
+/// API JSON view of an attachment: only public metadata (`id`, `filename`, `media_type`,
+/// `kind`, `size`). Local filesystem paths are never exposed to clients.
+pub fn meta_json(meta: &AttachmentMeta) -> serde_json::Value {
     serde_json::json!({
         "id": meta.id,
         "filename": meta.filename,
-        "path": path.to_string_lossy(),
         "media_type": meta.media_type,
         "kind": meta.kind,
         "size": meta.size,
@@ -361,6 +473,29 @@ mod tests {
     }
 
     #[test]
+    fn dangerous_upload_and_inline_raster_rules() {
+        assert!(is_dangerous_upload("evil.html", None));
+        assert!(is_dangerous_upload("evil.HTM", Some("image/png")));
+        assert!(is_dangerous_upload("logo.svg", None));
+        assert!(is_dangerous_upload("payload.svg", Some("image/svg+xml")));
+        assert!(is_dangerous_upload("script.js", None));
+        assert!(is_dangerous_upload("page", Some("text/html")));
+        assert!(is_dangerous_upload("page", Some("text/html; charset=utf-8")));
+        assert!(is_dangerous_upload("tool.exe", None));
+        assert!(!is_dangerous_upload("photo.png", None));
+        assert!(!is_dangerous_upload("notes.txt", None));
+        assert!(!is_dangerous_upload("archive.zip", Some("application/zip")));
+
+        assert_eq!(inline_image_media_type("image/png"), Some("image/png"));
+        assert_eq!(inline_image_media_type("IMAGE/JPEG; foo=bar"), Some("image/jpeg"));
+        assert_eq!(inline_image_media_type("image/webp"), Some("image/webp"));
+        assert_eq!(inline_image_media_type("image/gif"), Some("image/gif"));
+        assert_eq!(inline_image_media_type("image/svg+xml"), None);
+        assert_eq!(inline_image_media_type("text/html"), None);
+        assert_eq!(inline_image_media_type("image/bmp"), None);
+    }
+
+    #[test]
     fn file_id_and_percent_encoding() {
         let id = Uuid::new_v4().to_string();
         assert!(is_valid_file_id(&id));
@@ -427,9 +562,10 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].0.id, m1.id);
         assert_eq!(list[1].0.id, m2.id);
-        let j = meta_json(&list[0].0, &list[0].1);
+        let j = meta_json(&list[0].0);
         assert_eq!(j["id"], serde_json::json!(m1.id));
-        assert!(j["path"].as_str().unwrap().ends_with(&m1.id));
+        assert_eq!(j.as_object().unwrap().len(), 5);
+        assert!(j.get("path").is_none(), "absolute path must not be exposed: {j}");
 
         assert_eq!(list_session_attachments(&root, "other-sess").unwrap().len(), 0);
         assert!(list_session_attachments(&root, "..").is_err());

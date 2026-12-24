@@ -6,6 +6,10 @@ import { isRecord } from "./utils";
 
 export interface BrowserInstanceInfo {
   session_id: string | null;
+  /** Owning project resolved by the browser pool (may be present without a session id). */
+  project_id?: string | null;
+  /** Traffic/pool instance key (`<session_id or "default">:<browser_session>`). */
+  instance_key?: string | null;
   browser_session: string | null;
   key: string;
   url: string | null;
@@ -33,11 +37,17 @@ function nullableString(value: unknown): string | null {
 
 function normalizeBrowserInstance(raw: unknown): BrowserInstanceInfo | null {
   if (!isRecord(raw)) return null;
-  const key = typeof raw.key === "string" && raw.key ? raw.key : (nullableString(raw.session_id) ?? "");
+  const sessionId = nullableString(raw.session_id);
+  const browserSession = nullableString(raw.browser_session);
+  const rawKey = nullableString(raw.key);
+  const instanceKey = nullableString(raw.instance_key) ?? rawKey;
+  const key = rawKey ?? instanceKey ?? sessionId ?? browserSession ?? "";
   if (!key) return null;
   return {
-    session_id: nullableString(raw.session_id),
-    browser_session: nullableString(raw.browser_session),
+    session_id: sessionId,
+    project_id: nullableString(raw.project_id),
+    instance_key: instanceKey,
+    browser_session: browserSession,
     key,
     url: nullableString(raw.url),
     title: nullableString(raw.title),
@@ -46,6 +56,52 @@ function normalizeBrowserInstance(raw: unknown): BrowserInstanceInfo | null {
     control_mode: typeof raw.control_mode === "string" ? raw.control_mode : null,
     idle_ms: typeof raw.idle_ms === "number" && Number.isFinite(raw.idle_ms) ? raw.idle_ms : null,
     ...(Array.isArray(raw.tabs) ? { tabs: normalizeBrowserPageInfo({ tabs: raw.tabs })?.tabs ?? [] } : {}),
+  };
+}
+
+/**
+ * Whether a browser pool instance belongs to `sessionId`. Matches the explicit session id, the
+ * pool/traffic instance key (`<session_id>:<browser_session>` or bare session id), and — only for
+ * project-scoped instances with no session binding — the session's project.
+ */
+export function browserInstanceMatchesSession(
+  instance: BrowserInstanceInfo,
+  sessionId: string | null | undefined,
+  projectId?: string | null,
+): boolean {
+  const sid = sessionId?.trim();
+  if (!sid) return false;
+  if (instance.session_id === sid) return true;
+  for (const value of [instance.instance_key, instance.key]) {
+    if (!value) continue;
+    if (value === sid || value.startsWith(`${sid}:`)) return true;
+  }
+  if (!instance.session_id && projectId && instance.project_id === projectId) return true;
+  return false;
+}
+
+/**
+ * Narrow a global `/api/browser/status` payload down to the instances owned by the active chat
+ * session. Returns null when the current session has no browser instance.
+ */
+export function browserStatusForSession(
+  status: BrowserStatus | null,
+  sessionId: string | null | undefined,
+  projectId?: string | null,
+): BrowserStatus | null {
+  if (!status || !sessionId) return null;
+  const allInstances = Array.isArray(status.instances) ? status.instances : [];
+  if (allInstances.length === 0) return null;
+  const instances = allInstances.filter((instance) => browserInstanceMatchesSession(instance, sessionId, projectId));
+  if (instances.length === 0) return null;
+  const running = instances.find((instance) => instance.running) ?? null;
+  return {
+    ...status,
+    running: Boolean(running),
+    url: running?.url ?? null,
+    title: running?.title ?? null,
+    cdp_url: running?.cdp_url ?? null,
+    instances,
   };
 }
 

@@ -608,13 +608,25 @@ impl TaskRegistry {
     pub fn claim_run(&self, mut task: TaskState) -> ClaimOutcome {
         let mut inner = self.lock();
         let id = task.id.clone();
-        let generation = match inner.tasks.get(&id) {
+        let (generation, carried_pending) = match inner.tasks.get(&id) {
             Some(existing) if !existing.status.is_terminal() => {
                 return ClaimOutcome::Busy(existing.clone());
             }
-            Some(existing) => existing.generation.wrapping_add(1).max(1),
-            None => 1,
+            Some(existing) => (
+                existing.generation.wrapping_add(1).max(1),
+                existing.pending_messages.clone(),
+            ),
+            None => (1, Vec::new()),
         };
+        // Carry over messages that could not be delivered before the previous run turned
+        // terminal (for example a `send_message` that raced with a cancelled/failed run or a
+        // NotDrained finalize): they stay in `pending_messages` and the new runner replays
+        // them from its inbox instead of silently losing them.
+        if !carried_pending.is_empty() {
+            let mut pending = carried_pending;
+            pending.append(&mut task.pending_messages);
+            task.pending_messages = pending;
+        }
         task.generation = generation;
         task.status = TaskStatus::Running;
         task.notified = false;
@@ -1083,7 +1095,13 @@ impl TaskRegistry {
     /// the wait timed out. Wakes immediately on every registry change instead of polling.
     pub async fn wait_for_terminal(&self, id: &str, timeout: Duration) -> Option<TaskState> {
         let mut rx = self.version_tx.subscribe();
-        let deadline = tokio::time::Instant::now() + timeout;
+        // `Instant + Duration` panics on overflow (a huge caller-supplied timeout); clamp an
+        // unrepresentable deadline to a far-future one instead of panicking.
+        let now = tokio::time::Instant::now();
+        let deadline = now
+            .checked_add(timeout)
+            .or_else(|| now.checked_add(Duration::from_secs(365 * 24 * 60 * 60)))
+            .unwrap_or(now);
         loop {
             {
                 let inner = self.lock();
@@ -1663,5 +1681,54 @@ mod tests {
         assert_eq!(st_ok.status, TaskStatus::Completed);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claim_run_carries_undelivered_pending_messages_from_a_terminal_task() {
+        let registry = TaskRegistry::new();
+        let mut state = agent_task("a-pending", "old run");
+        state.pending_messages = vec!["undelivered message".to_string()];
+        let ClaimOutcome::Claimed(claimed) = registry.claim_run(state) else {
+            panic!("first claim");
+        };
+        assert_eq!(claimed.pending_messages, vec!["undelivered message".to_string()]);
+        // Turn the run terminal with the message still pending (e.g. cancelled/killed).
+        let outcome = registry.finalize_agent_run("a-pending", claimed.generation, RunTerminal::Killed, false);
+        assert!(matches!(outcome, FinalizeOutcome::Applied(_)));
+        assert_eq!(
+            registry.get("a-pending").unwrap().pending_messages,
+            vec!["undelivered message".to_string()],
+            "finalize must not drop undelivered messages"
+        );
+
+        // The next claim (resume) starts a fresh TaskState; the old pending messages are
+        // carried over so the new runner replays them.
+        let mut resumed = agent_task("a-pending", "resumed run");
+        resumed.status = TaskStatus::Pending;
+        resumed.pending_messages.clear();
+        let ClaimOutcome::Claimed(next) = registry.claim_run(resumed) else {
+            panic!("resume claim");
+        };
+        assert_eq!(next.pending_messages, vec!["undelivered message".to_string()]);
+        assert!(next.generation > claimed.generation);
+    }
+
+    #[tokio::test]
+    async fn wait_for_terminal_handles_overflowing_timeout_without_panicking() {
+        let registry = TaskRegistry::new();
+        registry.register(agent_task("a-huge", "already running"));
+        // Duration::MAX used to panic on `Instant + Duration`; it must keep waiting cleanly.
+        let waited = tokio::time::timeout(
+            Duration::from_millis(50),
+            registry.wait_for_terminal("a-huge", Duration::MAX),
+        )
+        .await;
+        assert!(waited.is_err(), "huge timeout must still be waiting, not panic or return early");
+
+        // A terminal task returns immediately regardless of the huge timeout.
+        registry.complete("a-huge", "done");
+        let state = registry.wait_for_terminal("a-huge", Duration::MAX).await.unwrap();
+        assert_eq!(state.status, TaskStatus::Completed);
+        assert_eq!(state.result.as_deref(), Some("done"));
     }
 }

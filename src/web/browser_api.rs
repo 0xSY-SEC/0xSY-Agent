@@ -21,6 +21,8 @@
 
 use super::WebState;
 use crate::browser::pool::BrowserInstance;
+use crate::session;
+use crate::session_meta;
 use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, Query, State};
@@ -75,6 +77,70 @@ fn opt_string_field(v: &Value, key: &str) -> Result<Option<String>, Response> {
         }
         Some(_) => Err(json_error(StatusCode::BAD_REQUEST, format!("`{key}` must be a string or null"))),
     }
+}
+
+/// Browser endpoints only accept safe session ids: `[A-Za-z0-9_-]{1,128}` (session ids are
+/// UUIDs; legacy ids share this shape). Rejects path separators, dots, spaces and overlong ids.
+fn is_valid_browser_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= 128
+        && session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+/// A session exists when its metadata file or transcript file is present.
+fn session_exists(state: &WebState, session_id: &str) -> bool {
+    if !is_valid_browser_session_id(session_id) {
+        return false;
+    }
+    session_meta::meta_path(&state.session_dir, session_id).is_file()
+        || session::transcript_path(&state.session_dir, session_id)
+            .map(|path| path.is_file())
+            .unwrap_or(false)
+}
+
+/// Validate an optional `session_id` parameter (format + existence).
+fn validate_session_id_param(state: &WebState, session_id: Option<&str>) -> Result<(), Response> {
+    let Some(session_id) = session_id else {
+        return Ok(());
+    };
+    if !is_valid_browser_session_id(session_id) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid session_id: {session_id}"),
+        ));
+    }
+    if !session_exists(state, session_id) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown session_id: {session_id}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an optional `project_id` parameter: it must name an existing project.
+fn validate_project_id_param(state: &WebState, project_id: Option<&str>) -> Result<(), Response> {
+    let Some(project_id) = project_id else {
+        return Ok(());
+    };
+    if state.projects.get(project_id).is_none() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown project_id: {project_id}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_browser_target(
+    state: &WebState,
+    session_id: Option<&str>,
+    project_id: Option<&str>,
+) -> Result<(), Response> {
+    validate_project_id_param(state, project_id)?;
+    validate_session_id_param(state, session_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -198,6 +264,9 @@ async fn browser_takeover(State(state): State<Arc<WebState>>, body: Bytes) -> Re
         Ok(p) => p,
         Err(r) => return r,
     };
+    if let Err(r) = validate_browser_target(&state, session_id.as_deref(), project_id.as_deref()) {
+        return r;
+    }
     let pool = &state.browser_pool;
     let inst_result = if let Some(k) = explicit_key {
         match pool.find_by_key(&k) {
@@ -271,6 +340,9 @@ async fn browser_instances_stop(State(state): State<Arc<WebState>>, body: Bytes)
         Ok(s) => s,
         Err(r) => return r,
     };
+    if let Err(r) = validate_session_id_param(&state, session_id.as_deref()) {
+        return r;
+    }
     let found = if let Some(k) = v.get("key").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         state.browser_pool.find_by_key(k)
     } else {
@@ -318,22 +390,35 @@ async fn browser_view_stream(
     let session_id = clean_q("session_id").or_else(|| clean_q("session"));
     let browser_session = clean_q("browser_session");
     let project_id = clean_q("project_id");
+    if let Err(r) = validate_browser_target(&state, session_id.as_deref(), project_id.as_deref()) {
+        return r;
+    }
 
     let inst_res = if session_id.is_some() || browser_session.is_some() {
-        state
+        match state
             .browser_pool
-            .get_or_create_checked_with_project(
-                session_id.as_deref(),
-                browser_session.as_deref(),
-                project_id.as_deref(),
-            )
-            .await
+            .find(session_id.as_deref(), browser_session.as_deref())
+        {
+            Some(existing) => {
+                // Read-only stream: never re-tag an existing instance just because the request
+                // carried a `project_id`; ownership is set only on explicit create/takeover.
+                existing.touch();
+                Ok(existing)
+            }
+            None => {
+                state
+                    .browser_pool
+                    .get_or_create_checked_with_project(
+                        session_id.as_deref(),
+                        browser_session.as_deref(),
+                        project_id.as_deref(),
+                    )
+                    .await
+            }
+        }
     } else {
         match state.browser_pool.most_recent_instance() {
             Some(existing) => {
-                if let Some(p) = project_id.as_deref() {
-                    existing.manager.set_project_id(p);
-                }
                 existing.touch();
                 Ok(existing)
             }
@@ -508,6 +593,9 @@ async fn browser_view_input(State(state): State<Arc<WebState>>, body: Bytes) -> 
         Ok(s) => s,
         Err(r) => return r,
     };
+    if let Err(r) = validate_session_id_param(&state, session_id.as_deref()) {
+        return r;
+    }
 
     let pool = &state.browser_pool;
     let inst = if session_id.is_some() || browser_session.is_some() {
@@ -644,6 +732,9 @@ async fn browser_view_action(State(state): State<Arc<WebState>>, body: Bytes) ->
         Ok(p) => p,
         Err(r) => return r,
     };
+    if let Err(r) = validate_browser_target(&state, session_id.as_deref(), project_id.as_deref()) {
+        return r;
+    }
     let url = match opt_string_field(&v, "url") {
         Ok(u) => u,
         Err(r) => return r,
@@ -729,9 +820,8 @@ async fn browser_view_action(State(state): State<Arc<WebState>>, body: Bytes) ->
             Err(msg) => return json_error(StatusCode::CONFLICT, msg),
         },
     };
-    if let Some(p) = project_id.as_deref() {
-        inst.manager.set_project_id(p);
-    }
+    // Existing instances keep their ownership: view/action is not an explicit takeover and
+    // must not re-tag an instance just because the request carried `project_id`.
     inst.touch();
 
     let mut params = json!({ "action": action });
@@ -912,16 +1002,35 @@ mod view_tests {
             dir.path().join("profiles"),
             dir.path().join("screenshots"),
         ));
-        Arc::new(
-            WebState::new(
-                cfg,
-                Arc::new(ScriptedProvider::new(Vec::new())),
-                Arc::new(ToolRegistry::new()),
-                Arc::new(McpManager::empty()),
-                None,
-            )
-            .with_browser_pool(pool),
+        let state = WebState::new(
+            cfg,
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
         )
+        .with_browser_pool(pool);
+        // Browser endpoints require the referenced chat session to exist (meta or transcript).
+        let _ = std::fs::create_dir_all(&state.session_dir);
+        for id in ["v1", "s-off", "s-shell", "bp1", "bp2", "vn1", "th1", "vs-page"] {
+            std::fs::write(state.session_dir.join(format!("{id}.jsonl")), "").unwrap();
+        }
+        Arc::new(state)
+    }
+
+    fn seed_session(state: &WebState, id: &str) {
+        let _ = std::fs::create_dir_all(&state.session_dir);
+        std::fs::write(state.session_dir.join(format!("{id}.jsonl")), "").unwrap();
+    }
+
+    async fn create_project_via_http(app: &Router, name: &str) -> String {
+        let (st, body) = send(
+            app,
+            post_json("/api/projects", json!({"name": name})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        parse_body(&body)["project"]["id"].as_str().unwrap().to_string()
     }
 
     async fn send(app: &Router, req: Request<Body>) -> (StatusCode, Vec<u8>) {
@@ -1377,5 +1486,171 @@ mod view_tests {
         if let Some(inst) = state.browser_pool.find(Some("vs-page"), None) {
             inst.manager.stop().await;
         }
+    }
+
+    #[tokio::test]
+    async fn browser_endpoints_validate_project_id_and_session_id() {
+        let dir = TempDir::new("view-id-validation");
+        let fake = FakeSidecar::new("view-id-validation-fake");
+        let state = make_state(
+            &dir,
+            &fake.config(),
+            BrowserPolicyConfig { block_private: false, ..Default::default() },
+        );
+        let app = router(state.clone());
+        seed_session(&state, "valid-sess");
+        let default_id = state.projects.default_project_id().unwrap();
+
+        // Unknown project_id -> 400 `unknown project_id`, no instance created.
+        for req in [
+            post_json(
+                "/api/browser/takeover",
+                json!({"session_id": "valid-sess", "mode": "agent", "project_id": "missing-project"}),
+            ),
+            post_json(
+                "/api/browser/view/action",
+                json!({"action": "state", "session_id": "valid-sess", "project_id": "missing-project"}),
+            ),
+            get("/api/browser/view/stream?session_id=valid-sess&project_id=missing-project"),
+        ] {
+            let (st, b) = send(&app, req).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&b));
+            assert!(
+                parse_body(&b)["error"].as_str().unwrap_or("").contains("unknown project_id"),
+                "{}",
+                String::from_utf8_lossy(&b)
+            );
+            assert!(state.browser_pool.is_empty(), "invalid project must not create instance");
+        }
+
+        // Malformed session_id -> 400.
+        let overlong = "a".repeat(129);
+        for bad_id in ["../etc", "bad id", "a.b", overlong.as_str()] {
+            let (st, b) = send(
+                &app,
+                post_json(
+                    "/api/browser/takeover",
+                    json!({"session_id": bad_id, "mode": "agent"}),
+                ),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_id}: {}", String::from_utf8_lossy(&b));
+            assert!(
+                parse_body(&b)["error"].as_str().unwrap_or("").contains("invalid session_id"),
+                "{}",
+                String::from_utf8_lossy(&b)
+            );
+            assert!(state.browser_pool.is_empty());
+        }
+
+        // Valid-format but non-existent session -> 400 across endpoints.
+        for req in [
+            post_json("/api/browser/takeover", json!({"session_id": "ghost-sess", "mode": "agent"})),
+            post_json(
+                "/api/browser/view/action",
+                json!({"action": "state", "session_id": "ghost-sess"}),
+            ),
+            get("/api/browser/view/stream?session_id=ghost-sess"),
+            post_json(
+                "/api/browser/view/input",
+                json!({"session_id": "ghost-sess", "event": {"kind": "mouse", "x": 1, "y": 2}}),
+            ),
+            post_json("/api/browser/instances/stop", json!({"session_id": "ghost-sess"})),
+        ] {
+            let (st, b) = send(&app, req).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&b));
+            assert!(
+                parse_body(&b)["error"].as_str().unwrap_or("").contains("unknown session_id"),
+                "{}",
+                String::from_utf8_lossy(&b)
+            );
+            assert!(state.browser_pool.is_empty(), "unknown session must not create instance");
+        }
+
+        // Existing session + existing project pass validation.
+        let (st, b) = send(
+            &app,
+            post_json(
+                "/api/browser/takeover",
+                json!({"session_id": "valid-sess", "mode": "agent", "project_id": default_id}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let inst = state.browser_pool.find(Some("valid-sess"), None).expect("instance");
+        assert_eq!(inst.manager.project_id().as_deref(), Some(default_id.as_str()));
+        inst.manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn view_stream_and_view_action_do_not_retag_existing_instance() {
+        let dir = TempDir::new("view-no-retag");
+        let fake = FakeSidecar::new("view-no-retag-fake");
+        let state = make_state(
+            &dir,
+            &fake.config(),
+            BrowserPolicyConfig { block_private: false, ..Default::default() },
+        );
+        let app = router(state.clone());
+        seed_session(&state, "lock-sess");
+        let default_id = state.projects.default_project_id().unwrap();
+        let other_id = create_project_via_http(&app, "Other Project").await;
+
+        // Explicit takeover creates the instance owned by the default project.
+        let (st, b) = send(
+            &app,
+            post_json(
+                "/api/browser/takeover",
+                json!({"session_id": "lock-sess", "mode": "agent", "project_id": default_id}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let inst = state.browser_pool.find(Some("lock-sess"), None).unwrap();
+        assert_eq!(inst.manager.project_id().as_deref(), Some(default_id.as_str()));
+
+        // view stream with a different project_id must not re-tag the existing instance.
+        let res = app
+            .clone()
+            .oneshot(get(&format!(
+                "/api/browser/view/stream?session_id=lock-sess&project_id={other_id}"
+            )))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        drop(res.into_body());
+        assert_eq!(
+            inst.manager.project_id().as_deref(),
+            Some(default_id.as_str()),
+            "view stream must not re-tag an existing instance"
+        );
+
+        // view action (state) with a different project_id also keeps ownership unchanged.
+        let (st, b) = send(
+            &app,
+            post_json(
+                "/api/browser/view/action",
+                json!({"action": "state", "session_id": "lock-sess", "project_id": other_id}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(inst.manager.project_id().as_deref(), Some(default_id.as_str()));
+
+        // Unnamed view stream (most-recent instance branch) with project_id also keeps ownership.
+        let res = app
+            .clone()
+            .oneshot(get(&format!("/api/browser/view/stream?project_id={other_id}")))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        drop(res.into_body());
+        assert_eq!(
+            inst.manager.project_id().as_deref(),
+            Some(default_id.as_str()),
+            "unnamed view stream must not re-tag the most recent instance"
+        );
+
+        inst.manager.stop().await;
     }
 }

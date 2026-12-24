@@ -7,9 +7,14 @@
 //! <session_dir>/usage/usage.jsonl
 //! ```
 //!
-//! On startup the file is loaded into memory, malformed lines are skipped with a WARN, and the
-//! ledger is pruned to the most recent 365 days / 200,000 records (the file is atomically
-//! rewritten when pruning removed anything).
+//! On startup the file is loaded into memory, malformed / invalid-UTF-8 lines are skipped with a
+//! WARN and the file is atomically rewritten clean, and the ledger is pruned to the most recent
+//! 365 days / 200,000 records (the file is atomically rewritten when pruning removed anything).
+//! An unreadable ledger file is moved aside to `<file>.corrupt-<ts>` before starting empty.
+//!
+//! Records are appended to memory synchronously (immediately queryable) while disk writes go
+//! through a background writer thread so [`UsageStore::record`] never blocks the model call path
+//! on filesystem I/O. [`UsageStore::flush`] waits for queued writes and `Drop` drains them.
 //!
 //! The store answers the queries needed by the usage dashboard / API:
 //!
@@ -27,7 +32,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum number of records kept in the ledger (applied on startup load).
@@ -382,26 +389,46 @@ pub struct FilterOptions {
 
 /// Process-wide in-memory + JSONL usage ledger.
 ///
-/// Reads are served from the in-memory `Vec` under an `RwLock`; writes append to memory and to
-/// the JSONL file under a process-local `Mutex`. Disk failures only log a WARN and never block
-/// or panic the model call path.
+/// Reads are served from the in-memory `Vec` under an `RwLock`. New records are pushed to memory
+/// synchronously and queued to a background writer thread that appends them to the JSONL file;
+/// disk failures only log a WARN and never block or panic the model call path.
 pub struct UsageStore {
     path: PathBuf,
     records: RwLock<Vec<UsageRecord>>,
+    /// Serializes fallback synchronous appends when the writer thread is unavailable.
     write_lock: Mutex<()>,
+    /// Background JSONL writer (lazily created in [`UsageStore::new`]).
+    writer: Option<UsageWriter>,
+}
+
+struct UsageWriter {
+    tx: Mutex<mpsc::Sender<WriterMsg>>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+enum WriterMsg {
+    Line(String),
+    Flush(mpsc::SyncSender<()>),
+    Shutdown(mpsc::SyncSender<()>),
 }
 
 impl UsageStore {
     /// Open (or create on first record) a usage store at `path`, loading existing JSONL records
     /// and pruning anything older than 365 days or beyond 200,000 records.
+    ///
+    /// When the load skipped malformed / invalid-UTF-8 lines the file is atomically rewritten
+    /// clean on startup. Unreadable files (non-`NotFound` I/O errors) are moved to a
+    /// `<file>.corrupt-<ts>` backup so the ledger starts empty without losing the original bytes.
     pub fn new(path: PathBuf) -> Self {
-        let records = load_records(&path);
+        let (records, needs_rewrite) = load_records(&path);
+        let writer = spawn_writer(path.clone());
         let store = Self {
             path,
             records: RwLock::new(records),
             write_lock: Mutex::new(()),
+            writer,
         };
-        store.prune_on_startup();
+        store.prune_on_startup(needs_rewrite);
         store
     }
 
@@ -454,22 +481,70 @@ impl UsageStore {
                 return;
             }
         };
-        let _guard = self.write_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Memory is updated synchronously so the record is immediately queryable; disk
+        // persistence is handed off to the background writer thread.
         self.records
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(record);
+        self.enqueue_line(line);
+    }
+
+    fn enqueue_line(&self, line: String) {
+        if let Some(writer) = &self.writer {
+            let sent = {
+                let tx = writer
+                    .tx
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                tx.send(WriterMsg::Line(line))
+            };
+            match sent {
+                Ok(()) => return,
+                Err(mpsc::SendError(WriterMsg::Line(line))) => {
+                    // Writer thread is gone: fall back to a fallback append so the
+                    // record is not lost.
+                    self.append_line_sync(line);
+                }
+                Err(_) => return,
+            }
+        } else {
+            self.append_line_sync(line);
+        }
+    }
+
+    fn append_line_sync(&self, line: String) {
+        let _guard = self.write_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Err(err) = append_line(&self.path, &line) {
             tracing::warn!(%err, path = %self.path.display(), "failed to append usage record");
         }
     }
 
-    /// Apply startup retention: keep the last 365 days and at most 200,000 records, and atomically
-    /// rewrite the JSONL file when anything was dropped.
-    fn prune_on_startup(&self) {
+    /// Wait until every record queued so far has been written to the JSONL file (test /
+    /// shutdown helper; [`UsageStore::record`] itself never waits for disk I/O).
+    pub fn flush(&self) {
+        let Some(writer) = &self.writer else { return };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let sent = {
+            let tx = writer
+                .tx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tx.send(WriterMsg::Flush(ack_tx))
+        };
+        if sent.is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+
+    /// Apply startup retention (and rewrite when the load skipped bad lines): keep the last 365
+    /// days and at most 200,000 records, and atomically rewrite the JSONL file when anything was
+    /// dropped or the original file contained malformed / invalid-UTF-8 lines.
+    fn prune_on_startup(&self, rewrite_clean: bool) {
         let now = current_ts_ms();
         let mut records = self.records.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !prune_records(&mut records, now, MAX_RECORDS, RETENTION_DAYS) {
+        let pruned = prune_records(&mut records, now, MAX_RECORDS, RETENTION_DAYS);
+        if !pruned && !rewrite_clean {
             return;
         }
         let remaining = records.len();
@@ -477,15 +552,17 @@ impl UsageStore {
             Ok(()) => {
                 tracing::info!(
                     remaining,
+                    pruned,
+                    rewrite_clean,
                     path = %self.path.display(),
-                    "pruned usage store on startup"
+                    "rewrote usage store on startup"
                 );
             }
             Err(err) => {
                 tracing::warn!(
                     %err,
                     path = %self.path.display(),
-                    "failed to rewrite pruned usage store"
+                    "failed to rewrite usage store after pruning/cleanup"
                 );
             }
         }
@@ -821,26 +898,49 @@ impl UsageStore {
     }
 
     /// RFC 4180 CSV export of the records matching `filter`, in the same order as
-    /// [`UsageStore::query_all`] (`ts_ms` descending). Header is [`CSV_HEADER`]; rows are
-    /// terminated with CRLF.
+    /// [`UsageStore::query_all`] (`ts_ms` descending). The output starts with a UTF-8 BOM
+    /// (`\u{feff}`), followed by [`CSV_HEADER`]; rows are terminated with CRLF. Fields that
+    /// could be interpreted as spreadsheet formulas (`=`, `+`, `-`, `@`, tab, CR) are prefixed
+    /// with a single quote.
     ///
     /// `project` prefers the recorded project name (fallback project id);
     /// `session` prefers the session title (fallback session id).
     pub fn export_csv(&self, filter: &UsageFilter) -> String {
+        self.export_csv_with(filter, |_| None, |_| None)
+    }
+
+    /// Like [`UsageStore::export_csv`] but with optional live-name resolvers: `project_name` /
+    /// `session_title` receive each record and return `Some(name)` to override the recorded
+    /// snapshot (used by the HTTP layer to show current project / session names).
+    pub fn export_csv_with<P, S>(
+        &self,
+        filter: &UsageFilter,
+        project_name: P,
+        session_title: S,
+    ) -> String
+    where
+        P: Fn(&UsageRecord) -> Option<String>,
+        S: Fn(&UsageRecord) -> Option<String>,
+    {
         let mut out = String::new();
+        out.push('\u{feff}');
         out.push_str(CSV_HEADER);
         out.push_str("\r\n");
         for record in self.query_all(filter) {
-            let project = opt_non_blank(&record.project_name)
-                .or_else(|| opt_non_blank(&record.project_id))
-                .unwrap_or("");
-            let session = opt_non_blank(&record.session_title)
-                .or_else(|| opt_non_blank(&record.session_id))
-                .unwrap_or("");
+            let project = project_name(&record)
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| opt_non_blank(&record.project_name).map(str::to_string))
+                .or_else(|| opt_non_blank(&record.project_id).map(str::to_string))
+                .unwrap_or_default();
+            let session = session_title(&record)
+                .filter(|title| !title.trim().is_empty())
+                .or_else(|| opt_non_blank(&record.session_title).map(str::to_string))
+                .or_else(|| opt_non_blank(&record.session_id).map(str::to_string))
+                .unwrap_or_default();
             let fields = [
                 record.ts_ms.to_string(),
-                project.to_string(),
-                session.to_string(),
+                project,
+                session,
                 effective_agent_id(&record).to_string(),
                 effective_agent_type(&record).to_string(),
                 record.source.as_str().to_string(),
@@ -854,11 +954,84 @@ impl UsageStore {
                 record.cache_creation_input_tokens.to_string(),
                 record.total_tokens().to_string(),
             ];
-            let escaped: Vec<String> = fields.iter().map(|field| csv_escape(field)).collect();
+            let escaped: Vec<String> = fields
+                .iter()
+                .map(|field| csv_escape(&csv_formula_guard(field)))
+                .collect();
             out.push_str(&escaped.join(","));
             out.push_str("\r\n");
         }
         out
+    }
+}
+
+impl Drop for UsageStore {
+    fn drop(&mut self) {
+        let Some(writer) = &self.writer else { return };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let sent = {
+            let tx = writer
+                .tx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tx.send(WriterMsg::Shutdown(ack_tx))
+        };
+        if sent.is_ok() {
+            let _ = ack_rx.recv();
+        }
+        if let Some(handle) = writer
+            .join
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Spawn the background JSONL writer thread for `path`. Returns `None` (falls back to
+/// fallback appends) when the OS refuses to create a thread.
+fn spawn_writer(path: PathBuf) -> Option<UsageWriter> {
+    let (tx, rx) = mpsc::channel::<WriterMsg>();
+    let thread_path = path.clone();
+    let handle = std::thread::Builder::new()
+        .name("usage-writer".to_string())
+        .spawn(move || {
+            while let Ok(message) = rx.recv() {
+                match message {
+                    WriterMsg::Line(line) => {
+                        if let Err(err) = append_line(&thread_path, &line) {
+                            tracing::warn!(
+                                %err,
+                                path = %thread_path.display(),
+                                "failed to append usage record"
+                            );
+                        }
+                    }
+                    WriterMsg::Flush(ack) => {
+                        let _ = ack.send(());
+                    }
+                    WriterMsg::Shutdown(ack) => {
+                        let _ = ack.send(());
+                        break;
+                    }
+                }
+            }
+        });
+    match handle {
+        Ok(handle) => Some(UsageWriter {
+            tx: Mutex::new(tx),
+            join: Mutex::new(Some(handle)),
+        }),
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                path = %path.display(),
+                "failed to spawn usage writer thread; falling back to synchronous appends"
+            );
+            None
+        }
     }
 }
 
@@ -1023,28 +1196,51 @@ fn current_ts_ms() -> u64 {
 // Persistence
 // ---------------------------------------------------------------------------
 
-fn load_records(path: &Path) -> Vec<UsageRecord> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+/// Load the JSONL ledger as bytes so a single invalid UTF-8 line can never wipe the whole
+/// ledger. Each non-empty line is decoded independently; invalid UTF-8 and malformed JSON lines
+/// are skipped with a WARN. Returns `(records, needs_clean_rewrite)` where the second flag is
+/// `true` when at least one line was skipped and the file should be atomically rewritten.
+///
+/// A non-`NotFound` read failure moves the original file to `<file>.corrupt-<ts>` (best effort)
+/// and starts with an empty ledger so the unreadable bytes stay recoverable.
+fn load_records(path: &Path) -> (Vec<UsageRecord>, bool) {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), false),
         Err(err) => {
             tracing::warn!(
                 %err,
                 path = %path.display(),
-                "failed to read usage store; starting with an empty ledger"
+                "failed to read usage store; backing up the file and starting with an empty ledger"
             );
-            return Vec::new();
+            backup_unreadable_file(path);
+            return (Vec::new(), false);
         }
     };
     let mut records = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    let mut needs_rewrite = false;
+    for (index, raw_line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+        let line_bytes = trim_ascii_bytes(raw_line);
+        if line_bytes.is_empty() {
             continue;
         }
-        match serde_json::from_str::<UsageRecord>(trimmed) {
+        let line = match std::str::from_utf8(line_bytes) {
+            Ok(line) => line,
+            Err(err) => {
+                needs_rewrite = true;
+                tracing::warn!(
+                    line = index + 1,
+                    %err,
+                    path = %path.display(),
+                    "skipping usage record line with invalid UTF-8"
+                );
+                continue;
+            }
+        };
+        match serde_json::from_str::<UsageRecord>(line) {
             Ok(record) => records.push(record),
             Err(err) => {
+                needs_rewrite = true;
                 tracing::warn!(
                     line = index + 1,
                     %err,
@@ -1054,7 +1250,54 @@ fn load_records(path: &Path) -> Vec<UsageRecord> {
             }
         }
     }
-    records
+    (records, needs_rewrite)
+}
+
+/// Trim ASCII whitespace (`\r`, `\t`, space, ...) from both ends of a raw line.
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if !first.is_ascii_whitespace() {
+            break;
+        }
+        bytes = rest;
+    }
+    while let Some((last, rest)) = bytes.split_last() {
+        if !last.is_ascii_whitespace() {
+            break;
+        }
+        bytes = rest;
+    }
+    bytes
+}
+
+/// Move an unreadable ledger file aside to `<file>.corrupt-<ts>` (best effort) so it stays
+/// recoverable while the store starts fresh at the original path.
+fn backup_unreadable_file(path: &Path) {
+    if path.symlink_metadata().is_err() {
+        return;
+    }
+    let ts = current_ts_ms();
+    let mut backup_name = path.file_name().unwrap_or_default().to_os_string();
+    backup_name.push(format!(".corrupt-{ts}"));
+    let mut backup = path.with_file_name(&backup_name);
+    if backup.exists() {
+        let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut suffix_name = path.file_name().unwrap_or_default().to_os_string();
+        suffix_name.push(format!(".corrupt-{ts}-{counter}"));
+        backup = path.with_file_name(suffix_name);
+    }
+    match fs::rename(path, &backup) {
+        Ok(()) => tracing::warn!(
+            path = %path.display(),
+            backup = %backup.display(),
+            "moved unreadable usage store aside; starting with an empty ledger"
+        ),
+        Err(err) => tracing::warn!(
+            %err,
+            path = %path.display(),
+            "failed to back up unreadable usage store; starting with an empty ledger"
+        ),
+    }
 }
 
 /// Prune `records` in place: drop entries older than `retention_days` and keep at most
@@ -1132,6 +1375,15 @@ fn rewrite_jsonl(path: &Path, records: &[UsageRecord]) -> std::io::Result<()> {
 // ---------------------------------------------------------------------------
 // CSV / date helpers
 // ---------------------------------------------------------------------------
+
+/// Neutralize spreadsheet formula injection: fields starting with `=`, `+`, `-`, `@`, tab or
+/// carriage return get a leading single quote before CSV quoting.
+fn csv_formula_guard(field: &str) -> String {
+    match field.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => format!("'{field}"),
+        _ => field.to_string(),
+    }
+}
 
 fn csv_escape(field: &str) -> String {
     if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
@@ -1353,6 +1605,7 @@ mod tests {
             ..test_meta(&store, UsageSource::MemoryExtract)
         };
         store.record(&meta2, "req-model", "openai", &totals(-5, 7, 0, 0));
+        store.flush();
 
         assert!(path.is_file());
         let content = fs::read_to_string(&path).unwrap();
@@ -1414,8 +1667,74 @@ mod tests {
         assert_eq!(result.total, 2);
         assert_eq!(result.items[0].id, "second");
         assert_eq!(result.items[1].id, "first");
-        // Loading never rewrites the file unless pruning drops something.
-        assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        // Skipping bad lines triggers an atomic clean rewrite of the ledger file.
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{good1}\n{good2}\n"));
+    }
+
+    #[test]
+    fn invalid_utf8_and_bad_json_lines_are_skipped_and_file_rewritten_clean() {
+        let dir = TempDir::new("usage-invalid-utf8");
+        let path = usage_file_path(dir.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let now = current_ts_ms();
+        let mut first = base_record(now.saturating_sub(1_000));
+        first.id = "first".into();
+        let mut second = base_record(now);
+        second.id = "second".into();
+        let good1 = serde_json::to_string(&first).unwrap();
+        let good2 = serde_json::to_string(&second).unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(good1.as_bytes());
+        bytes.push(b'\n');
+        // Invalid UTF-8 bytes in a line that could otherwise look like a JSON record.
+        bytes.extend_from_slice(b"{\"id\":\"bad\",\"title\":\"");
+        bytes.extend_from_slice(&[0xff, 0xfe, 0x80, b'\\', b'n', b'"', b'}']);
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"not json at all\n");
+        bytes.extend_from_slice(good2.as_bytes());
+        bytes.push(b'\n');
+        fs::write(&path, &bytes).unwrap();
+
+        let store = UsageStore::open(path.clone());
+        let result = store.query(&UsageFilter::default(), 0, 10);
+        assert_eq!(result.total, 2, "valid records survive invalid UTF-8 and bad JSON lines");
+        assert_eq!(result.items[0].id, "second");
+        assert_eq!(result.items[1].id, "first");
+
+        // The rewritten file is clean UTF-8 containing only the valid records.
+        let rewritten = fs::read(&path).unwrap();
+        let text = std::str::from_utf8(&rewritten).expect("rewritten ledger is valid UTF-8");
+        assert_eq!(text, format!("{good1}\n{good2}\n"));
+        assert_eq!(store.query(&UsageFilter::default(), 0, 10).total, 2);
+    }
+
+    #[test]
+    fn unreadable_ledger_file_is_backed_up_and_store_starts_empty() {
+        let dir = TempDir::new("usage-unreadable");
+        let path = usage_file_path(dir.path());
+        // A directory at the ledger path makes `fs::read` fail with a non-NotFound error.
+        fs::create_dir_all(&path).unwrap();
+
+        let store = UsageStore::open(path.clone());
+        assert_eq!(store.query(&UsageFilter::default(), 0, 10).total, 0);
+
+        // The original entry was moved aside as `usage.jsonl.corrupt-<ts>`.
+        let backups: Vec<String> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("usage.jsonl.corrupt-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "expected one corrupt backup: {backups:?}");
+        assert!(path.parent().unwrap().join(&backups[0]).is_dir());
+
+        // The store can still record and persist new entries at the original path.
+        let meta = test_meta(&store, UsageSource::ChatMain);
+        store.record(&meta, "m", "anthropic", &totals(1, 2, 0, 0));
+        store.flush();
+        assert!(path.is_file());
+        let reopened = UsageStore::open(path.clone());
+        assert_eq!(reopened.query(&UsageFilter::default(), 0, 10).total, 1);
     }
 
     #[test]
@@ -1427,6 +1746,8 @@ mod tests {
         assert_eq!(store.query(&UsageFilter::default(), 0, 10).total, 0);
         let meta = test_meta(&store, UsageSource::TitleAuto);
         store.record(&meta, "m", "anthropic", &totals(1, 1, 0, 0));
+        assert_eq!(store.query(&UsageFilter::default(), 0, 10).total, 1, "memory is updated synchronously");
+        store.flush();
         assert!(path.is_file());
         assert_eq!(store.query(&UsageFilter::default(), 0, 10).total, 1);
     }
@@ -1991,7 +2312,7 @@ mod tests {
         let dir = TempDir::new("usage-csv");
         let (_, store) = store_in(&dir);
         let header = store.export_csv(&UsageFilter::default());
-        assert_eq!(header, format!("{CSV_HEADER}\r\n"), "header only when empty");
+        assert_eq!(header, format!("\u{feff}{CSV_HEADER}\r\n"), "BOM + header only when empty");
 
         let mut a = base_record(2_000);
         a.id = "a".into();
@@ -2029,10 +2350,12 @@ mod tests {
 
         seed(&store, vec![a, b]);
         let csv = store.export_csv(&UsageFilter::default());
+        assert!(csv.starts_with('\u{feff}'), "CSV export must start with a UTF-8 BOM");
         assert!(csv.ends_with("\r\n"));
 
         // Parse rows by scanning RFC 4180 fields (quoted fields may contain commas/newlines).
-        let rows = parse_csv_rows(&csv);
+        let csv_body = csv.strip_prefix('\u{feff}').expect("BOM prefix");
+        let rows = parse_csv_rows(csv_body);
         assert_eq!(rows.len(), 3, "header + 2 data rows");
         assert_eq!(rows[0].join(","), CSV_HEADER);
         assert_eq!(rows[0].len(), 15);
@@ -2075,9 +2398,72 @@ mod tests {
             project_id: Some("p1".into()),
             ..Default::default()
         });
-        let filtered_rows = parse_csv_rows(&filtered);
+        let filtered_body = filtered.strip_prefix('\u{feff}').expect("BOM prefix");
+        let filtered_rows = parse_csv_rows(filtered_body);
         assert_eq!(filtered_rows.len(), 2);
         assert_eq!(filtered_rows[1][0], "2000");
+    }
+
+    #[test]
+    fn export_csv_guards_formula_prefixes_and_uses_current_name_overrides() {
+        let dir = TempDir::new("usage-csv-formula");
+        let (_, store) = store_in(&dir);
+        let mut record = base_record(1_000);
+        record.id = "formula".into();
+        record.project_name = Some("=SUM(A1:A2)".into());
+        record.session_title = Some("@cmd".into());
+        record.agent_id = Some("+1".into());
+        record.agent_type = Some("-2".into());
+        record.model = "\tmodel".into();
+        record.provider = "\rprovider".into();
+        record.run_id = Some("=1+1".into());
+        seed(&store, vec![record]);
+
+        let csv = store.export_csv(&UsageFilter::default());
+        assert!(csv.starts_with('\u{feff}'));
+        let body = csv.strip_prefix('\u{feff}').unwrap();
+        let rows = parse_csv_rows(body);
+        assert_eq!(rows.len(), 2);
+        let row = &rows[1];
+        assert_eq!(row[1], "'=SUM(A1:A2)");
+        assert_eq!(row[2], "'@cmd");
+        assert_eq!(row[3], "'+1");
+        assert_eq!(row[4], "'-2");
+        assert_eq!(row[5], "chat.main", "plain values are not altered");
+        assert_eq!(row[6], "'\tmodel");
+        assert_eq!(row[7], "'\rprovider");
+        assert_eq!(row[8], "'=1+1");
+        // Guarded fields that also contain CR are still quoted by RFC 4180.
+        assert!(body.contains("\"'\rprovider\""), "{body}");
+
+        // Live-name resolvers override the recorded snapshots in the CSV.
+        let overridden = store.export_csv_with(
+            &UsageFilter::default(),
+            |_| Some("Current Project".to_string()),
+            |_| Some("Current Session".to_string()),
+        );
+        let rows = parse_csv_rows(overridden.strip_prefix('\u{feff}').unwrap());
+        assert_eq!(rows[1][1], "Current Project");
+        assert_eq!(rows[1][2], "Current Session");
+    }
+
+    #[test]
+    fn record_flush_and_drop_persist_queued_writes() {
+        let dir = TempDir::new("usage-async-writer");
+        let path = usage_file_path(dir.path());
+        {
+            let store = UsageStore::open(path.clone());
+            let meta = test_meta(&store, UsageSource::ChatMain);
+            store.record(&meta, "m", "anthropic", &totals(1, 1, 0, 0));
+            assert_eq!(store.query(&UsageFilter::default(), 0, 10).total, 1);
+            store.flush();
+            let lines = fs::read_to_string(&path).unwrap().lines().count();
+            assert_eq!(lines, 1, "flush waits for queued disk writes");
+            store.record(&meta, "m", "anthropic", &totals(2, 2, 0, 0));
+            // Dropping the store drains queued writes before returning.
+        }
+        let lines = fs::read_to_string(&path).unwrap().lines().count();
+        assert_eq!(lines, 2, "drop drains queued writes");
     }
 
     /// Minimal RFC 4180 parser used only to verify the export escaping.
@@ -2177,6 +2563,7 @@ mod tests {
             handle.join().unwrap();
         }
         assert_eq!(store.query(&UsageFilter::default(), 0, 100).total, 40);
+        store.flush();
         let reopened = UsageStore::open(usage_file_path(dir.path()));
         assert_eq!(reopened.query(&UsageFilter::default(), 0, 100).total, 40);
     }

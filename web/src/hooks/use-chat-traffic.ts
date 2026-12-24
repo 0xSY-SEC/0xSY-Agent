@@ -4,12 +4,20 @@ import * as React from "react";
 import {
   fetchTraffic,
   openTrafficStream,
+  replaceTrafficSummaries,
   type TrafficStreamEvent,
   type TrafficSummary,
   upsertTrafficSummaries,
 } from "@/lib/traffic";
 
 export type ChatTrafficConnState = "connecting" | "connected" | "reconnecting";
+
+interface LoggedTrafficEvent {
+  seq: number;
+  event: TrafficStreamEvent;
+}
+
+const LIVE_EVENT_LOG_LIMIT = 2000;
 
 /**
  * Page-level shared traffic stream + list for the chat page: one dedicated
@@ -19,29 +27,47 @@ export type ChatTrafficConnState = "connecting" | "connected" | "reconnecting";
 export function useChatTraffic(): { entries: TrafficSummary[]; connState: ChatTrafficConnState } {
   const [entries, setEntries] = React.useState<TrafficSummary[]>([]);
   const [connState, setConnState] = React.useState<ChatTrafficConnState>("connecting");
+  const liveSeqRef = React.useRef(0);
+  const liveLogRef = React.useRef<LoggedTrafficEvent[]>([]);
 
   React.useEffect(() => {
     let disposed = false;
     let openedOnce = false;
     let sawError = false;
+    let snapshotOk = false;
 
-    const loadSnapshot = async (isResync: boolean) => {
+    const loadSnapshot = async () => {
+      const sinceSeq = liveSeqRef.current;
       try {
         const data = await fetchTraffic({ limit: 500 });
         if (disposed) return;
-        setEntries((prev) => upsertTrafficSummaries(isResync ? prev : data.entries, isResync ? data.entries : prev));
+        // Replace (never union) so cleared / expired entries disappear, then replay live events
+        // that arrived while the snapshot request was in flight.
+        let next = replaceTrafficSummaries(data.entries);
+        for (const logged of liveLogRef.current) {
+          if (logged.seq <= sinceSeq) continue;
+          const ev = logged.event;
+          if (ev.action === "clear") {
+            next = [];
+            continue;
+          }
+          if (ev.entry) next = upsertTrafficSummaries(next, [ev.entry]);
+        }
+        setEntries(next);
+        snapshotOk = true;
       } catch {
         // Stream still delivers live entries even if initial snapshot fails.
       }
     };
 
-    void loadSnapshot(false);
+    void loadSnapshot();
 
     const applyEvents = (events: TrafficStreamEvent[]) => {
       if (disposed || events.length === 0) return;
       let clearAll = false;
       const upserts = new Map<number, TrafficSummary>();
       for (const ev of events) {
+        liveLogRef.current.push({ seq: ++liveSeqRef.current, event: ev });
         if (ev.action === "clear") {
           clearAll = true;
           upserts.clear();
@@ -49,8 +75,11 @@ export function useChatTraffic(): { entries: TrafficSummary[]; connState: ChatTr
           upserts.set(ev.entry.id, ev.entry);
         }
       }
+      if (liveLogRef.current.length > LIVE_EVENT_LOG_LIMIT) {
+        liveLogRef.current.splice(0, liveLogRef.current.length - LIVE_EVENT_LOG_LIMIT);
+      }
       if (clearAll) {
-        setEntries(upsertTrafficSummaries([], Array.from(upserts.values())));
+        setEntries(replaceTrafficSummaries(Array.from(upserts.values())));
         return;
       }
       if (upserts.size > 0) setEntries((prev) => upsertTrafficSummaries(prev, Array.from(upserts.values())));
@@ -60,7 +89,7 @@ export function useChatTraffic(): { entries: TrafficSummary[]; connState: ChatTr
       onOpen: () => {
         if (disposed) return;
         setConnState("connected");
-        if (openedOnce || sawError) void loadSnapshot(true);
+        if (openedOnce || sawError || !snapshotOk) void loadSnapshot();
         openedOnce = true;
         sawError = false;
       },

@@ -9,7 +9,7 @@ use crate::traffic::{BodyEncoding, TrafficState, TrafficStore, now_unix_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -236,6 +236,8 @@ struct SiteData {
     session_ids: BTreeSet<String>,
     /// Owning project ids (a site may be visited from several projects).
     project_ids: BTreeSet<String>,
+    /// Session id → project ids observed together (rejects cross-project session scopes).
+    session_projects: BTreeMap<String, BTreeSet<String>>,
     owners: BTreeSet<String>,
     page_paths: BTreeSet<String>,
     doc_count: u64,
@@ -255,6 +257,7 @@ impl SiteData {
             host: host_of(origin),
             session_ids: BTreeSet::new(),
             project_ids: BTreeSet::new(),
+            session_projects: BTreeMap::new(),
             owners: BTreeSet::new(),
             page_paths: BTreeSet::new(),
             doc_count: 0,
@@ -284,22 +287,59 @@ impl SiteData {
         }
     }
 
+    fn push_session_project(&mut self, session_id: &Option<String>, project_id: Option<&str>) {
+        let Some(sid) = session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let Some(pid) = project_id.map(str::trim).filter(|p| !p.is_empty()) else {
+            return;
+        };
+        self.session_projects
+            .entry(sid.to_string())
+            .or_default()
+            .insert(pid.to_string());
+    }
+
+    /// Remove `project_id` from this site (and from per-session project mappings). Returns
+    /// whether the site previously belonged to the project.
+    fn detach_project(&mut self, project_id: &str) -> bool {
+        let removed = self.project_ids.remove(project_id);
+        for projects in self.session_projects.values_mut() {
+            projects.remove(project_id);
+        }
+        self.session_projects.retain(|_, projects| !projects.is_empty());
+        removed
+    }
+
+    /// Default listing counts: assets are hidden unless `include_assets` is requested, so
+    /// overview counts must exclude them to match `/api/sitemap/tree` and `children` totals.
+    fn visible_endpoint_count(&self) -> usize {
+        self.endpoints.values().filter(|e| !e.asset).count()
+    }
+
     fn hidden_count(&self) -> usize {
-        self.endpoints.values().filter(|e| !e.from_traffic).count()
+        self.endpoints
+            .values()
+            .filter(|e| !e.asset && !e.from_traffic)
+            .count()
     }
 
     fn script_hidden_count(&self, s: &ScriptRecord) -> usize {
         s.owned_ep_keys
             .iter()
             .filter_map(|k| self.endpoints.get(k))
-            .filter(|e| !e.from_traffic)
+            .filter(|e| !e.asset && !e.from_traffic)
             .count()
     }
 
     fn unauthorized_count(&self) -> usize {
         self.endpoints
             .values()
-            .filter(|e| e.statuses.iter().any(|st| *st == 401 || *st == 403))
+            .filter(|e| !e.asset && e.statuses.iter().any(|st| *st == 401 || *st == 403))
             .count()
     }
 
@@ -328,6 +368,7 @@ impl SiteData {
             origin: self.origin.clone(),
             session_ids: self.session_ids.clone(),
             project_ids: self.project_ids.clone(),
+            session_projects: self.session_projects.clone(),
             owners: self.owners.clone(),
             page_paths: self.page_paths.iter().take(5_000).cloned().collect(),
             doc_count: self.doc_count,
@@ -491,14 +532,25 @@ impl IndexInner {
         }
     }
 
+    /// Clear sites matching the optional instance/site/project filters. Returns
+    /// `(cleared_count, full_clear)`:
+    /// * without a project filter, matching sites are removed entirely (`cleared_count` counts
+    ///   removed endpoints + scripts);
+    /// * with a project filter, sites owned only by that project are removed, while shared sites
+    ///   merely lose that project's membership (counted as 1 each) so other projects keep their
+    ///   data.
     fn clear_matching(
         &mut self,
         inst_filter: Option<&str>,
         site_filter: Option<&str>,
+        project_filter: Option<&str>,
         pool: Option<&BrowserPool>,
-    ) -> usize {
+    ) -> (usize, bool) {
         let inst_f = inst_filter.map(str::trim).filter(|s| !s.is_empty());
+        let site_f = site_filter.map(str::trim).filter(|s| !s.is_empty());
+        let proj_f = project_filter.map(str::trim).filter(|s| !s.is_empty());
         let mut to_clear: Vec<String> = Vec::new();
+        let mut to_detach: Vec<(String, String)> = Vec::new();
         for (sk, site) in &self.sites {
             let inst_ok = match inst_f {
                 None => true,
@@ -513,18 +565,32 @@ impl IndexInner {
             if !inst_ok {
                 continue;
             }
-            let site_ok = site_filter
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none_or(|sf| site_matches_param(site, sf));
-            if site_ok {
-                to_clear.push(sk.clone());
+            if site_f.is_some_and(|sf| !site_matches_param(site, sf)) {
+                continue;
+            }
+            if let (Some(bi), Some(pid)) = (inst_f, proj_f)
+                && !SiteMapStore::site_matches_browser_session_project(site, Some(bi), Some(pid))
+            {
+                continue;
+            }
+            match proj_f {
+                None => to_clear.push(sk.clone()),
+                Some(pid) => {
+                    if !site.project_ids.contains(pid) {
+                        continue;
+                    }
+                    if site.project_ids.len() == 1 {
+                        to_clear.push(sk.clone());
+                    } else {
+                        to_detach.push((sk.clone(), pid.to_string()));
+                    }
+                }
             }
         }
-        let mut removed_items = 0usize;
+        let mut cleared = 0usize;
         for sk in to_clear {
             if let Some(site) = self.sites.remove(&sk) {
-                removed_items += site.endpoints.len() + site.scripts.len();
+                cleared += site.endpoints.len() + site.scripts.len();
                 self.node_locs.remove(&site.node_id);
                 for s in site.scripts.values() {
                     self.node_locs.remove(&s.node_id);
@@ -534,11 +600,123 @@ impl IndexInner {
                 }
             }
         }
-        if inst_f.is_none() {
+        for (sk, pid) in to_detach {
+            if let Some(site) = self.sites.get_mut(&sk)
+                && site.detach_project(&pid)
+            {
+                cleared += 1;
+            }
+        }
+        let full_clear = inst_f.is_none() && site_f.is_none() && proj_f.is_none();
+        if full_clear {
             self.last_doc_origin_by_tab.clear();
             self.last_doc_origin_by_instance.clear();
         }
-        removed_items
+        (cleared, full_clear)
+    }
+
+    /// Reconcile sitemap data after a traffic reset (`clear` event): keep entries backed by
+    /// traffic ids still present in the traffic store (or scripts whose URL is still present),
+    /// drop everything only backed by removed traffic. Used so a project-scoped traffic purge
+    /// does not wipe other projects' roadmap data.
+    fn reconcile_live_traffic(
+        &mut self,
+        live_ids: &HashSet<u64>,
+        live_scripts: &HashMap<String, u64>,
+    ) -> bool {
+        let Self { sites, node_locs, .. } = self;
+        let mut changed = false;
+        let site_keys: Vec<String> = sites.keys().cloned().collect();
+        for sk in site_keys {
+            let Some(site) = sites.get_mut(&sk) else { continue };
+            // 1. Drop scripts whose traffic is gone, unless the same script URL is still live
+            //    under another traffic id (re-point it to the newest live id).
+            let mut dead_scripts: Vec<String> = Vec::new();
+            for (script_key, script) in site.scripts.iter_mut() {
+                if live_ids.contains(&script.traffic_id) {
+                    continue;
+                }
+                if let Some(&new_id) = live_scripts.get(&script.script_url) {
+                    if script.traffic_id != new_id {
+                        script.traffic_id = new_id;
+                        changed = true;
+                    }
+                } else {
+                    dead_scripts.push(script_key.clone());
+                }
+            }
+            for script_key in dead_scripts {
+                if let Some(script) = site.scripts.remove(&script_key) {
+                    changed = true;
+                    node_locs.remove(&script.node_id);
+                    for ep_key in &script.owned_ep_keys {
+                        if let Some(ep) = site.endpoints.get_mut(ep_key) {
+                            ep.js_set.remove(&script.node_id);
+                            ep.from_js = !ep.js_set.is_empty();
+                            ep.snippets.retain(|sn| sn.script_node_id != script.node_id);
+                        }
+                    }
+                }
+            }
+            // 2. Prune endpoint traffic references to live ids and drop endpoints left with
+            //    neither live traffic nor JS ownership.
+            let mut dead_eps: Vec<(String, String)> = Vec::new();
+            for (ep_key, ep) in site.endpoints.iter_mut() {
+                let before = ep.traffic_ids.len();
+                ep.traffic_ids.retain(|id| live_ids.contains(id));
+                if ep.traffic_ids.len() != before {
+                    changed = true;
+                }
+                let from_traffic = !ep.traffic_ids.is_empty();
+                if ep.from_traffic != from_traffic {
+                    ep.from_traffic = from_traffic;
+                    changed = true;
+                }
+                let from_js = !ep.js_set.is_empty();
+                if ep.from_js != from_js {
+                    ep.from_js = from_js;
+                    changed = true;
+                }
+                if ep.traffic_ids.is_empty() && ep.js_set.is_empty() {
+                    dead_eps.push((ep_key.clone(), ep.node_id.clone()));
+                }
+            }
+            for (ep_key, node_id) in dead_eps {
+                site.endpoints.remove(&ep_key);
+                node_locs.remove(&node_id);
+                for script in site.scripts.values_mut() {
+                    script.owned_ep_keys.remove(&ep_key);
+                }
+                changed = true;
+            }
+            // 3. Refresh script endpoint counts after pruning.
+            for script in site.scripts.values_mut() {
+                let mut non_asset = 0usize;
+                let mut asset = 0usize;
+                for ep_key in &script.owned_ep_keys {
+                    if let Some(ep) = site.endpoints.get(ep_key) {
+                        if ep.asset {
+                            asset += 1;
+                        } else {
+                            non_asset += 1;
+                        }
+                    }
+                }
+                if script.extracted_count != non_asset || script.asset_count != asset {
+                    script.extracted_count = non_asset;
+                    script.asset_count = asset;
+                    changed = true;
+                }
+            }
+            // 4. Drop sites that lost all content.
+            if site.scripts.is_empty() && site.endpoints.is_empty() {
+                let node_id = site.node_id.clone();
+                sites.remove(&sk);
+                node_locs.remove(&node_id);
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -716,6 +894,10 @@ fn endpoint_node_value(site: &SiteData, e: &EndpointRecord, parent_id: &str) -> 
         (false, false) => Vec::new(),
     };
     let cross_origin = e.resolved_origin != site.origin;
+    // Newest traffic first so UI actions that pick `traffic_ids[0]` (replay / cURL export)
+    // use the most recent observation, matching `detail.traffic_samples` ordering.
+    let mut traffic_ids = e.traffic_ids.clone();
+    traffic_ids.sort_unstable_by(|a, b| b.cmp(a));
     let mut stats = base_stats();
     stats["child_count"] = json!(e.js_set.len());
     json!({
@@ -740,7 +922,7 @@ fn endpoint_node_value(site: &SiteData, e: &EndpointRecord, parent_id: &str) -> 
             "confidence": e.confidence,
             "asset": e.asset,
             "cross_origin": cross_origin,
-            "traffic_ids": e.traffic_ids.iter().copied().collect::<Vec<_>>(),
+            "traffic_ids": traffic_ids,
             "js_count": e.js_set.len(),
             "owners": e.owners.iter().take(20).cloned().collect::<Vec<_>>(),
         },
@@ -777,6 +959,15 @@ fn pass_ep_filters(e: &EndpointRecord, q: Option<&str>, source: &str, include_as
         }
     }
     true
+}
+
+fn validate_source_param(raw: &str) -> Result<(), String> {
+    match raw.trim() {
+        "all" | "js_only" | "requested_only" => Ok(()),
+        other => Err(format!(
+            "invalid `source` `{other}` (expected one of: all, js_only, requested_only)"
+        )),
+    }
 }
 
 fn paginated_json(
@@ -1088,6 +1279,7 @@ impl SiteMapStore {
                 let mut site = SiteData::new(&ps.browser_instance_key, &ps.origin, ps.last_seen);
                 site.session_ids = ps.session_ids;
                 site.project_ids = ps.project_ids;
+                site.session_projects = ps.session_projects;
                 site.owners = ps.owners;
                 site.page_paths = ps.page_paths;
                 site.doc_count = ps.doc_count;
@@ -1220,17 +1412,54 @@ impl SiteMapStore {
     }
 
     fn on_traffic_clear(&self) {
+        // Traffic emits `clear` both for a full clear and as the head of a project-scoped
+        // reset sequence (`clear` followed by `update` for every remaining entry). Reconcile
+        // against what is still live instead of blindly wiping every project's roadmap.
+        let summaries = self.traffic.summaries(usize::MAX);
+        let live_ids: HashSet<u64> = summaries.iter().map(|s| s.id).collect();
+        let mut live_scripts: HashMap<String, u64> = HashMap::new();
+        for s in &summaries {
+            if !crate::traffic::is_script_resource(s.resource_type.as_deref(), s.mime.as_deref()) {
+                continue;
+            }
+            let url = s.url.trim().split('#').next().unwrap_or("").to_string();
+            if url.is_empty() {
+                continue;
+            }
+            live_scripts
+                .entry(url)
+                .and_modify(|id| {
+                    if s.id > *id {
+                        *id = s.id;
+                    }
+                })
+                .or_insert(s.id);
+        }
         {
             let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
-            g.sites.clear();
-            g.node_locs.clear();
-            g.last_doc_origin_by_tab.clear();
-            g.last_doc_origin_by_instance.clear();
+            if live_ids.is_empty() {
+                g.sites.clear();
+                g.node_locs.clear();
+                g.last_doc_origin_by_tab.clear();
+                g.last_doc_origin_by_instance.clear();
+            } else {
+                g.reconcile_live_traffic(&live_ids, &live_scripts);
+            }
         }
-        self.processed_traffic
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        {
+            let mut done = self
+                .processed_traffic
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if live_ids.is_empty() {
+                done.clear();
+            } else {
+                // Keep already-ingested live entries deduped; dead ids can be ingested again
+                // if they ever reappear. The trailing `update` events re-add any live entry
+                // that was never ingested.
+                done.retain(|id| live_ids.contains(id));
+            }
+        }
         self.notify_changed();
         if self.config.persist {
             self.persist_now();
@@ -1392,6 +1621,7 @@ impl SiteMapStore {
                     .or_insert_with(|| SiteData::new(&inst_key, &site_origin, time));
                 site.touch_meta(time, &session_id, &owner);
                 site.push_project(project_id.as_deref());
+                site.push_session_project(&session_id, project_id.as_deref());
                 node_locs.insert(
                     site.node_id.clone(),
                     NodeLocator::Site { site_key: site_key.clone() },
@@ -1655,6 +1885,7 @@ impl SiteMapStore {
                 .or_insert_with(|| SiteData::new(&inst_key, &site_origin, time));
             site.touch_meta(time, &session_id, &owner);
             site.push_project(project_id.as_deref());
+            site.push_session_project(&session_id, project_id.as_deref());
             node_locs.insert(
                 site.node_id.clone(),
                 NodeLocator::Site { site_key: site_key.clone() },
@@ -1771,6 +2002,47 @@ impl SiteMapStore {
             .is_none_or(|pid| site.project_ids.contains(pid))
     }
 
+    /// When both `session_id` and `project_id` are given, require the session to have actually
+    /// been observed together with that project on this site. Prevents a cross-project session
+    /// deep link from leaking a site shared by several projects. Legacy sites without per-session
+    /// project mappings fall back to plain set membership.
+    fn site_matches_session_project(
+        site: &SiteData,
+        session_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> bool {
+        let sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+        let pid = project_id.map(str::trim).filter(|p| !p.is_empty());
+        let (Some(sid), Some(pid)) = (sid, pid) else {
+            return true;
+        };
+        match site.session_projects.get(sid) {
+            Some(projects) => projects.contains(pid),
+            None => site.session_ids.contains(sid) && site.project_ids.contains(pid),
+        }
+    }
+
+    /// Same guard when a session id is passed through `browser_instance` (children/tree and the
+    /// `site_map` tool do this). If the value is an instance key rather than a known session id,
+    /// no extra restriction is applied.
+    fn site_matches_browser_session_project(
+        site: &SiteData,
+        browser_instance: Option<&str>,
+        project_id: Option<&str>,
+    ) -> bool {
+        let bi = browser_instance.map(str::trim).filter(|s| !s.is_empty());
+        let pid = project_id.map(str::trim).filter(|p| !p.is_empty());
+        let (Some(bi), Some(pid)) = (bi, pid) else {
+            return true;
+        };
+        if !site.session_ids.contains(bi) {
+            return true;
+        }
+        site.session_projects
+            .get(bi)
+            .is_none_or(|projects| projects.contains(pid))
+    }
+
     /// Summaries scoped by `browser_instance` / `session_id` / `site` and optional
     /// `project_id` (`site.project_ids` membership).
     pub fn site_summaries(
@@ -1799,6 +2071,8 @@ impl SiteMapStore {
             .values()
             .filter(|s| Self::site_in_scope(None, s, browser_instance, session_id))
             .filter(|s| Self::site_in_project(s, project_id))
+            .filter(|s| Self::site_matches_session_project(s, session_id, project_id))
+            .filter(|s| Self::site_matches_browser_session_project(s, browser_instance, project_id))
             .filter(|s| {
                 site_filter
                     .map(str::trim)
@@ -1813,7 +2087,7 @@ impl SiteMapStore {
                 pages: s.page_count(),
                 scripts: s.scripts.len(),
                 third_party_scripts: s.scripts.values().filter(|sc| sc.third_party).count(),
-                endpoints: s.endpoints.len(),
+                endpoints: s.visible_endpoint_count(),
                 hidden: s.hidden_count(),
                 unauthorized: s.unauthorized_count(),
                 last_seen: s.last_seen,
@@ -1866,6 +2140,8 @@ impl SiteMapStore {
             .values()
             .filter(|s| Self::site_in_scope(None, s, browser_instance, session_id))
             .filter(|s| Self::site_in_project(s, project_id))
+            .filter(|s| Self::site_matches_session_project(s, session_id, project_id))
+            .filter(|s| Self::site_matches_browser_session_project(s, browser_instance, project_id))
             .collect();
         best_matching_site(candidates, site_filter).map(|s| s.key.clone())
     }
@@ -1917,6 +2193,8 @@ impl SiteMapStore {
                 .values()
                 .filter(|s| Self::site_in_scope(Some(pool), s, browser_instance, session_id))
                 .filter(|s| Self::site_in_project(s, project_id))
+                .filter(|s| Self::site_matches_session_project(s, session_id, project_id))
+                .filter(|s| Self::site_matches_browser_session_project(s, browser_instance, project_id))
                 .filter(|s| {
                     site_filter
                         .map(str::trim)
@@ -1941,17 +2219,18 @@ impl SiteMapStore {
                     });
                 entry.max_last = entry.max_last.max(s.last_seen);
                 entry.sum_scripts += s.scripts.len();
-                entry.sum_endpoints += s.endpoints.len();
+                entry.sum_endpoints += s.visible_endpoint_count();
                 entry.sum_hidden += s.hidden_count();
                 entry.total_sites += 1;
                 entry.sites.push(json!({
                     "id": s.node_id,
                     "origin": s.origin,
                     "host": s.host,
+                    "project_ids": s.project_ids.iter().cloned().collect::<Vec<_>>(),
                     "page_count": s.page_count(),
                     "script_count": s.scripts.len(),
                     "third_party_scripts": s.scripts.values().filter(|sc| sc.third_party).count(),
-                    "endpoint_count": s.endpoints.len(),
+                    "endpoint_count": s.visible_endpoint_count(),
                     "hidden_count": s.hidden_count(),
                     "unauthorized_count": s.unauthorized_count(),
                     "last_seen": s.last_seen,
@@ -2058,6 +2337,13 @@ impl SiteMapStore {
         {
             return Err("`script` is required when `parent_kind` is `script`".to_string());
         }
+        if p.view != "js" && p.view != "paths" {
+            return Err(format!(
+                "invalid `view` `{}` (expected `js` or `paths`)",
+                p.view
+            ));
+        }
+        validate_source_param(&p.source)?;
 
         let limit = p.limit.min(500);
         if !self.enabled {
@@ -2070,6 +2356,13 @@ impl SiteMapStore {
             .values()
             .filter(|s| Self::site_in_scope(pool, s, Some(&p.browser_instance), None))
             .filter(|s| Self::site_in_project(s, p.project_id.as_deref()))
+            .filter(|s| {
+                Self::site_matches_browser_session_project(
+                    s,
+                    Some(&p.browser_instance),
+                    p.project_id.as_deref(),
+                )
+            })
             .collect();
         let Some(site) = best_matching_site(candidates, Some(&p.site)) else {
             return Ok(paginated_json(Vec::new(), 0, p.offset, limit, true));
@@ -2171,6 +2464,13 @@ impl SiteMapStore {
         if p.site.trim().is_empty() {
             return Err("`site` is required and must be non-empty".to_string());
         }
+        validate_source_param(&p.source)?;
+        if !p.sort.trim().eq_ignore_ascii_case("count") && !p.sort.trim().eq_ignore_ascii_case("path") {
+            return Err(format!(
+                "invalid `sort` `{}` (expected `count` or `path`)",
+                p.sort
+            ));
+        }
         let limit = p.limit.clamp(1, 500);
         let prefix = normalize_tree_prefix(&p.prefix);
         let q_opt = p.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -2187,6 +2487,13 @@ impl SiteMapStore {
             .values()
             .filter(|s| Self::site_in_scope(pool, s, Some(&p.browser_instance), None))
             .filter(|s| Self::site_in_project(s, p.project_id.as_deref()))
+            .filter(|s| {
+                Self::site_matches_browser_session_project(
+                    s,
+                    Some(&p.browser_instance),
+                    p.project_id.as_deref(),
+                )
+            })
             .collect();
         let Some(site) = best_matching_site(candidates, Some(&p.site)) else {
             return Ok(tree_response(true, mode, &prefix, 0, 0, 0, p.offset, limit, Vec::new()));
@@ -2428,7 +2735,7 @@ impl SiteMapStore {
                 let site = g.sites.get(&site_key)?;
                 let mut stats = base_stats();
                 stats["scripts"] = json!(site.scripts.len());
-                stats["endpoints"] = json!(site.endpoints.len());
+                stats["endpoints"] = json!(site.visible_endpoint_count());
                 stats["hidden"] = json!(site.hidden_count());
                 stats["pages"] = json!(site.page_count());
                 stats["unauthorized"] = json!(site.unauthorized_count());
@@ -2466,7 +2773,7 @@ impl SiteMapStore {
                             .filter(|s| s.browser_instance_key == site.browser_instance_key)
                             .collect();
                         let scripts: usize = inst_sites.iter().map(|s| s.scripts.len()).sum();
-                        let eps: usize = inst_sites.iter().map(|s| s.endpoints.len()).sum();
+                        let eps: usize = inst_sites.iter().map(|s| s.visible_endpoint_count()).sum();
                         return Some(json!({
                             "ok": true,
                             "node": browser_node_value(None, &site.browser_instance_key, site.session_ids.iter().next().cloned(), inst_sites.len(), scripts, eps),
@@ -2484,7 +2791,7 @@ impl SiteMapStore {
     }
 
     pub fn clear(&self, browser_instance: Option<&str>, site: Option<&str>) -> usize {
-        self.clear_with_pool_opt(None, browser_instance, site)
+        self.clear_with_pool_opt(None, browser_instance, site, None)
     }
 
     pub fn clear_with_pool(
@@ -2493,7 +2800,20 @@ impl SiteMapStore {
         browser_instance: Option<&str>,
         site: Option<&str>,
     ) -> usize {
-        self.clear_with_pool_opt(Some(pool), browser_instance, site)
+        self.clear_with_pool_opt(Some(pool), browser_instance, site, None)
+    }
+
+    /// Project-scoped clear: sites owned only by `project_id` are removed; shared sites lose
+    /// that project's membership but keep data for other projects. Without `project_id` this
+    /// behaves like [`SiteMapStore::clear_with_pool`] (all matching sites cleared).
+    pub fn clear_with_pool_filtered(
+        &self,
+        pool: &BrowserPool,
+        browser_instance: Option<&str>,
+        site: Option<&str>,
+        project_id: Option<&str>,
+    ) -> usize {
+        self.clear_with_pool_opt(Some(pool), browser_instance, site, project_id)
     }
 
     fn clear_with_pool_opt(
@@ -2501,15 +2821,18 @@ impl SiteMapStore {
         pool: Option<&BrowserPool>,
         browser_instance: Option<&str>,
         site: Option<&str>,
+        project_id: Option<&str>,
     ) -> usize {
-        let cleared = {
+        let (cleared, full_clear) = {
             let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
-            g.clear_matching(browser_instance, site, pool)
+            g.clear_matching(browser_instance, site, project_id, pool)
         };
-        self.processed_traffic
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        if full_clear {
+            self.processed_traffic
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+        }
         self.notify_changed();
         if self.config.persist {
             self.persist_now();
@@ -2535,7 +2858,7 @@ impl SiteMapStore {
                     best = Some(s);
                 }
             }
-            best.map(|s| (s.host.clone(), s.scripts.len(), s.endpoints.len(), s.hidden_count()))
+            best.map(|s| (s.host.clone(), s.scripts.len(), s.visible_endpoint_count(), s.hidden_count()))
         };
         match found {
             Some((h, scripts, total, hidden)) => Some(format!(
@@ -2577,10 +2900,16 @@ impl SiteMapStore {
                 if !site.project_ids.is_empty() {
                     continue;
                 }
-                let session = site.session_ids.iter().next().map(String::as_str);
-                let resolved = resolve(session).filter(|p| !p.trim().is_empty());
+                let session = site.session_ids.iter().next().cloned();
+                let resolved = resolve(session.as_deref()).filter(|p| !p.trim().is_empty());
                 if let Some(project_id) = resolved {
-                    site.project_ids.insert(project_id);
+                    site.project_ids.insert(project_id.clone());
+                    if let Some(sid) = session {
+                        site.session_projects
+                            .entry(sid)
+                            .or_default()
+                            .insert(project_id);
+                    }
                     changed += 1;
                 }
             }
@@ -2601,7 +2930,7 @@ impl SiteMapStore {
         {
             let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
             for site in g.sites.values_mut() {
-                if site.project_ids.remove(project_id) {
+                if site.detach_project(project_id) {
                     changed += 1;
                 }
             }
@@ -2641,7 +2970,7 @@ impl SiteMapStore {
             }
             // Shared sites: just drop this project's membership.
             for site in g.sites.values_mut() {
-                if site.project_ids.remove(project_id) {
+                if site.detach_project(project_id) {
                     removed += 1;
                 }
             }

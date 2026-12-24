@@ -193,6 +193,51 @@ async fn traffic_list_filters_order_next_and_validation() {
     assert_eq!(v["entries"].as_array().unwrap().len(), 0);
     assert_eq!(v["next"], 0);
 
+    // `unassigned=true` selects only entries without a project and takes precedence over
+    // `project_id` (matching `GET /api/vulns?unassigned=true`); skipped/total follow that scope.
+    state.traffic.handle_notification_for_project(
+        &json!({
+            "key": "k4", "phase": "request",
+            "request": {
+                "method": "GET", "url": "http://assigned.test/only",
+                "headers": {}, "timestamp_ms": 1_797_000_000_400u64
+            }
+        }),
+        None,
+        None,
+        Some("proj-x"),
+    );
+    let (st, _, b) = send(&app, get("/api/traffic?unassigned=true")).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    let ids: Vec<u64> = v["entries"].as_array().unwrap().iter().map(|e| e["id"].as_u64().unwrap()).collect();
+    assert_eq!(ids, vec![3, 2, 1], "assigned entry excluded");
+    assert_eq!(v["total"], 3);
+    assert_eq!(v["skipped"], 0);
+    assert_eq!(v["has_more"], false);
+
+    let (st, _, b) = send(&app, get("/api/traffic?unassigned=1&limit=2")).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(v["total"], 3);
+    assert_eq!(v["skipped"], 1);
+    assert_eq!(v["has_more"], true);
+
+    let (st, _, b) = send(&app, get("/api/traffic?unassigned=true&project_id=proj-x")).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["entries"].as_array().unwrap().len(), 3, "unassigned overrides project_id");
+    let (st, _, b) = send(&app, get("/api/traffic?unassigned=false&project_id=proj-x")).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(v["entries"][0]["id"], 4);
+    let (st, _, b) = send(&app, get("/api/traffic?unassigned=maybe")).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert!(v["error"].as_str().unwrap().contains("unassigned"));
+
     // Invalid numeric params -> 400 (documented choice; `status` is HTTP code, not state).
     for bad in [
         "/api/traffic?since=abc",
@@ -260,7 +305,10 @@ async fn traffic_detail_and_delete_endpoints() {
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"ok": true}));
     let (_, _, b) = send(&app, get("/api/traffic")).await;
     let v: Value = serde_json::from_str(&b).unwrap();
-    assert_eq!(v, json!({"entries": [], "next": 0}));
+    assert_eq!(v["entries"], json!([]));
+    assert_eq!(v["next"], 0);
+    assert_eq!(v["has_more"], false);
+    assert_eq!(v["skipped"], 0);
     let (st, _, _) = send(&app, get("/api/traffic/1")).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 }

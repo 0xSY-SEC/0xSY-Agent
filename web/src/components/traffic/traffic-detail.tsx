@@ -634,10 +634,20 @@ export function TrafficDetailPanel({
             {detail.session_id ? (
               <Button asChild variant="outline" size="xs" className="h-6 gap-1 px-2 text-[11px]">
                 <a
-                  href={trafficHarDownloadUrl({ sessionId: detail.session_id, projectId: detail.project_id })}
+                  href={trafficHarDownloadUrl({
+                    sessionId: detail.session_id,
+                    projectId: detail.project_id,
+                    unassigned: detail.project_id === null,
+                  })}
                   download={`traffic-session-${detail.session_id.replace(/[^A-Za-z0-9._-]/g, "_")}.har`}
                   data-testid="traffic-export-har"
-                  title={`仅导出当前会话 HAR（session_id: ${detail.session_id}${detail.project_id ? `，项目 ${detail.project_id}` : "（未归属）"}），不包含其它会话流量`}
+                  title={`仅导出当前会话 HAR（session_id: ${detail.session_id}${
+                    detail.project_id
+                      ? `，项目 ${detail.project_id}`
+                      : detail.project_id === null
+                        ? "，未归属"
+                        : "，全部项目"
+                  }），不包含其它会话流量`}
                 >
                   <Download className="size-3" />
                   导出当前会话 HAR

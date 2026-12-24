@@ -23,6 +23,12 @@
 //! * `GET /api/mcp/servers`, `POST /api/mcp/servers/{name}/reconnect`,
 //!   `POST /api/mcp/servers/{name}/toggle` — MCP server runtime status & management.
 //!
+//! Cross-origin protection replaces permissive CORS: same-origin requests (Origin matches the
+//! `Host` header, with localhost/127.0.0.1/::1 equivalent on the same port) and requests with
+//! no `Origin` header are allowed; comma-separated allow-listed origins come from
+//! `OXSY_CORS_ORIGINS` (and receive CORS headers, including OPTIONS preflight); every other
+//! cross-origin request is rejected with `403 {"error":"cross-origin request rejected"}`.
+//!
 //! Static files come from `--static-dir`, then `OXSY_WEB_DIR`, then `./web/out`. Unknown
 //! paths fall back to `index.html` (client-side routing). When the directory does not exist
 //! `/` answers with a short plain-text hint instead of an error.
@@ -59,7 +65,10 @@ use crate::session;
 use crate::tasks::TaskRegistry;
 use crate::tools::ToolRegistry;
 use crate::traffic::{TrafficConfig, TrafficStore, default_traffic_persist_path};
-use axum::http::{Uri, header};
+use axum::Json;
+use axum::extract::Request;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use clap::Args;
@@ -68,7 +77,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use tokio::sync::Mutex as AsyncMutex;
-use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 /// Default bind host for `oxsy web`.
@@ -77,6 +85,9 @@ pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8080;
 /// Environment variable that overrides the static frontend directory.
 pub const WEB_DIR_ENV: &str = "OXSY_WEB_DIR";
+/// Environment variable holding a comma-separated allow-list of full origins for CORS
+/// (e.g. `http://localhost:3000`). Empty/unset means no cross-origin access and no CORS headers.
+pub const CORS_ORIGINS_ENV: &str = "OXSY_CORS_ORIGINS";
 /// Default static directory (relative to the process working directory).
 pub const DEFAULT_STATIC_DIR: &str = "./web/out";
 
@@ -94,6 +105,69 @@ pub struct WebArgs {
     /// Directory with the built frontend static files (overrides OXSY_WEB_DIR and ./web/out).
     #[arg(long = "static-dir", value_name = "DIR")]
     pub static_dir: Option<PathBuf>,
+}
+
+/// Marker file in the session directory recording that the one-time legacy project-data
+/// backfill (vulnerabilities / traffic / sitemap sites) has completed.
+pub(crate) const PROJECT_DATA_MIGRATION_FILE: &str = "project_data_migration.json";
+const PROJECT_DATA_MIGRATION_VERSION: u64 = 1;
+
+fn project_data_migration_path(session_dir: &Path) -> PathBuf {
+    session_dir.join(PROJECT_DATA_MIGRATION_FILE)
+}
+
+/// Whether the one-time project-data migration already ran for `session_dir`.
+fn project_data_migrated(session_dir: &Path) -> bool {
+    let Ok(raw) = std::fs::read(project_data_migration_path(session_dir)) else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|value| value.get("data_migrated").and_then(serde_json::Value::as_u64))
+        .is_some_and(|version| version >= PROJECT_DATA_MIGRATION_VERSION)
+}
+
+fn mark_project_data_migrated(session_dir: &Path) {
+    let path = project_data_migration_path(session_dir);
+    if let Some(parent) = path.parent() {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            tracing::warn!(path = %parent.display(), %err, "failed to create migration marker directory");
+            return;
+        }
+    }
+    let migrated_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    let payload = serde_json::json!({
+        "data_migrated": PROJECT_DATA_MIGRATION_VERSION,
+        "migrated_at_ms": migrated_at_ms,
+    });
+    match serde_json::to_vec_pretty(&payload) {
+        Ok(bytes) => {
+            if let Err(err) = crate::attachments::atomic_write(&path, &bytes) {
+                tracing::warn!(path = %path.display(), %err, "failed to persist project data migration marker");
+            }
+        }
+        Err(err) => tracing::warn!(%err, "failed to serialize project data migration marker"),
+    }
+}
+
+/// Strictly resolve the owning project for `session_id`: only an existing session meta whose
+/// `project_id` points at an existing project counts. Missing sessions and missing/dangling
+/// project ids return `None` (unattributed) — never the default project.
+fn session_project_strict(
+    projects: &crate::projects::ProjectStore,
+    session_dir: &Path,
+    session_id: &str,
+) -> Option<String> {
+    let meta = crate::session_meta::load(session_dir, session_id)?;
+    let project_id = meta.project_id?;
+    if projects.get(&project_id).is_some() {
+        Some(project_id)
+    } else {
+        None
+    }
 }
 
 /// Shared state for all HTTP handlers.
@@ -215,27 +289,33 @@ impl WebState {
         state
     }
 
-    /// Backfill `project_id` on legacy vulnerability / traffic / sitemap-site records:
-    /// records mapping to a session inherit the session project; everything else falls back
-    /// to the default project (traffic without a session stays unattributed). Idempotent —
-    /// already-attributed records are left untouched. Safe to call more than once.
+    /// One-time backfill of `project_id` on legacy vulnerability / traffic / sitemap-site
+    /// records (gated by a marker file in the session directory so intentionally detached
+    /// `project_id: None` records are never re-attached on later startups):
+    /// * records with a `session_id` inherit the session's project only when the session meta
+    ///   exists and names an existing project; otherwise they stay unattributed (`None`);
+    /// * records without a `session_id` are legacy data and fall back to the default project
+    ///   on the initial migration run only.
+    ///
+    /// Safe to call more than once: after the first run the marker makes this a no-op.
     pub fn migrate_project_data(&self) {
         let session_dir = self.session_dir.clone();
+        if project_data_migrated(&session_dir) {
+            return;
+        }
         let projects = Arc::clone(&self.projects);
         let default_id = self.projects.default_project_id();
 
-        // Vulnerabilities: session → project, otherwise default project.
+        // Vulnerabilities: strict session attribution; legacy no-session records get the
+        // default project on this one-time run.
         let vulns = self.browser_pool.vuln_store();
         let session_dir_v = session_dir.clone();
         let projects_v = Arc::clone(&projects);
         let default_v = default_id.clone();
         let v_changed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            vulns.migrate_projects(|record| {
-                record
-                    .session_id
-                    .as_deref()
-                    .and_then(|sid| projects_v.project_for_session(&session_dir_v, sid))
-                    .or_else(|| default_v.clone())
+            vulns.migrate_projects(|record| match record.session_id.as_deref() {
+                Some(sid) => session_project_strict(&projects_v, &session_dir_v, sid),
+                None => default_v.clone(),
             })
         }))
         .unwrap_or_else(|_| {
@@ -243,15 +323,14 @@ impl WebState {
             0
         });
 
-        // Traffic: session → project, otherwise default project (legacy unattributed data).
+        // Traffic: same rules (session → project strictly; no-session legacy → default once).
         let session_dir_t = session_dir.clone();
         let projects_t = Arc::clone(&projects);
         let default_t = default_id.clone();
         let t_changed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.traffic.migrate_projects(|session_id| {
-                session_id
-                    .and_then(|sid| projects_t.project_for_session(&session_dir_t, sid))
-                    .or_else(|| default_t.clone())
+            self.traffic.migrate_projects(|session_id| match session_id {
+                Some(sid) => session_project_strict(&projects_t, &session_dir_t, sid),
+                None => default_t.clone(),
             })
         }))
         .unwrap_or_else(|_| {
@@ -259,16 +338,14 @@ impl WebState {
             0
         });
 
-        // Sitemap sites: session → project, otherwise the default project (matches the
-        // documented "unmappable sites fall back to the default project" migration rule).
+        // Sitemap sites: same rules.
         let session_dir_s = session_dir.clone();
         let projects_s = Arc::clone(&projects);
         let default_s = default_id.clone();
         let s_changed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.browser_pool.sitemap_store().migrate_projects(|session_id| {
-                session_id
-                    .and_then(|sid| projects_s.project_for_session(&session_dir_s, sid))
-                    .or_else(|| default_s.clone())
+            self.browser_pool.sitemap_store().migrate_projects(|session_id| match session_id {
+                Some(sid) => session_project_strict(&projects_s, &session_dir_s, sid),
+                None => default_s.clone(),
             })
         }))
         .unwrap_or_else(|_| {
@@ -276,6 +353,7 @@ impl WebState {
             0
         });
 
+        mark_project_data_migrated(&session_dir);
         if v_changed > 0 || t_changed > 0 || s_changed > 0 {
             tracing::info!(
                 vulns = v_changed,
@@ -355,15 +433,19 @@ impl WebState {
     }
 
     /// Effective project id for a session's metadata: the meta's `project_id` when it points
-    /// at an existing project, otherwise the default project (legacy / unassigned sessions).
+    /// at an existing project. A dangling explicit project id yields `None` (unattributed);
+    /// legacy / pre-project sessions without a project id fall back to the default project.
     pub(crate) fn session_project_id(
         &self,
         meta: Option<&crate::session_meta::SessionMeta>,
     ) -> Option<String> {
-        meta.and_then(|meta| meta.project_id.as_deref())
-            .filter(|project_id| self.projects.get(project_id).is_some())
-            .map(str::to_string)
-            .or_else(|| self.projects.default_project_id())
+        match meta.and_then(|meta| meta.project_id.as_deref()) {
+            Some(project_id) if self.projects.get(project_id).is_some() => {
+                Some(project_id.to_string())
+            }
+            Some(_) => None,
+            None => self.projects.default_project_id(),
+        }
     }
 
     /// Display name of a project id (`None` when the project no longer exists).
@@ -611,8 +693,286 @@ impl SessionSlot {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Cross-origin protection (replaces permissive CORS)
+// ---------------------------------------------------------------------------
+
+/// Parsed `scheme://host:port` origin (default port normalized).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OriginParts {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+fn parse_origin(raw: &str) -> Option<OriginParts> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let url = url::Url::parse(trimmed).ok()?;
+    let scheme = url.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    if url.path() != "/" && !url.path().is_empty() {
+        return None;
+    }
+    let host = url.host_str()?.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    Some(OriginParts { scheme, host, port })
+}
+
+/// Parse a `Host` header (`host`, `host:port`, `[::1]:port`).
+fn parse_host_header(raw: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('@')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = rest[..end].to_ascii_lowercase();
+        let after = &rest[end + 1..];
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':')?.parse::<u16>().ok()?)
+        };
+        return Some((host, port));
+    }
+    match trimmed.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => {
+            if host.is_empty() {
+                return None;
+            }
+            Some((host.to_ascii_lowercase(), Some(port.parse::<u16>().ok()?)))
+        }
+        _ => Some((trimmed.to_ascii_lowercase(), None)),
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Whether the request `Host` header names the same authority as `origin`
+/// (treating `localhost`, `127.0.0.1` and `::1` as equivalent on the same port).
+fn origin_matches_host(origin: &OriginParts, host_header: Option<&str>) -> bool {
+    let Some(raw_host) = host_header else {
+        return false;
+    };
+    let Some((host, port)) = parse_host_header(raw_host) else {
+        return false;
+    };
+    let host_matches =
+        origin.host == host || (is_loopback_host(&origin.host) && is_loopback_host(&host));
+    if !host_matches {
+        return false;
+    }
+    match port {
+        Some(port) => port == origin.port,
+        None => {
+            let default_port = if origin.scheme == "https" { 443 } else { 80 };
+            origin.port == default_port
+        }
+    }
+}
+
+fn parse_allowed_origins(entries: &[String]) -> Vec<OriginParts> {
+    let mut allowed = Vec::new();
+    for raw in entries {
+        match parse_origin(raw) {
+            Some(parts) => {
+                if !allowed.contains(&parts) {
+                    allowed.push(parts);
+                }
+            }
+            None => tracing::warn!(origin = %raw, "ignoring invalid OXSY_CORS_ORIGINS entry"),
+        }
+    }
+    allowed
+}
+
+fn cors_origins_from_env() -> Vec<String> {
+    std::env::var(CORS_ORIGINS_ENV)
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn cross_origin_rejected() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({ "error": "cross-origin request rejected" })),
+    )
+        .into_response()
+}
+
+fn append_vary(response: &mut Response, value: &str) {
+    let existing = response
+        .headers()
+        .get(header::VARY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if existing
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(value))
+    {
+        return;
+    }
+    let next = if existing.trim().is_empty() {
+        value.to_string()
+    } else {
+        format!("{existing}, {value}")
+    };
+    if let Ok(header_value) = HeaderValue::from_str(&next) {
+        response.headers_mut().insert(header::VARY, header_value);
+    }
+}
+
+fn cors_preflight_response(origin: &str, requested_headers: Option<&str>) -> Response {
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = HeaderValue::from_str(origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+    );
+    let allow_headers = requested_headers
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 512
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() || b == b' ' || b == b',')
+        })
+        .unwrap_or("content-type, authorization");
+    if let Ok(value) = HeaderValue::from_str(allow_headers) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, value);
+    }
+    headers.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+    headers.insert(
+        header::VARY,
+        HeaderValue::from_static(
+            "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+        ),
+    );
+    (StatusCode::NO_CONTENT, headers).into_response()
+}
+
+/// Cross-site write/read guard. Allows:
+/// * requests without an `Origin` header (curl, tests, same-origin navigation), unless
+///   `Sec-Fetch-Site: cross-site`;
+/// * whitelisted origins (`OXSY_CORS_ORIGINS`), which also receive CORS headers (including
+///   OPTIONS preflight);
+/// * same-origin requests whose `Origin` authority matches the request `Host`
+///   (localhost / 127.0.0.1 / ::1 treated as equivalent on the same port).
+///
+/// Every other cross-origin request is rejected with 403 JSON and never receives CORS headers.
+async fn cors_guard(allowed: Arc<Vec<OriginParts>>, req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let origin_header = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let sec_fetch_site = req
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().to_ascii_lowercase());
+    let is_cross_site = sec_fetch_site.as_deref() == Some("cross-site");
+    let host_header = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| req.uri().authority().map(|authority| authority.as_str().to_string()));
+    let is_preflight = method == Method::OPTIONS
+        && req.headers().contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let requested_headers = req
+        .headers()
+        .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+
+    let Some(raw_origin) = origin_header else {
+        if is_cross_site {
+            return cross_origin_rejected();
+        }
+        return next.run(req).await;
+    };
+
+    let parsed = parse_origin(&raw_origin);
+    let whitelisted = parsed.as_ref().is_some_and(|origin| allowed.contains(origin));
+    if whitelisted {
+        if is_preflight {
+            return cors_preflight_response(&raw_origin, requested_headers.as_deref());
+        }
+        let mut response = next.run(req).await;
+        if let Ok(value) = HeaderValue::from_str(&raw_origin) {
+            response
+                .headers_mut()
+                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+        }
+        append_vary(&mut response, "Origin");
+        return response;
+    }
+
+    let same_origin = parsed
+        .as_ref()
+        .is_some_and(|origin| origin_matches_host(origin, host_header.as_deref()));
+    if same_origin {
+        return next.run(req).await;
+    }
+
+    // Unknown cross-origin request: reject both reads and writes; no CORS headers are emitted.
+    cross_origin_rejected()
+}
+
 /// Build the axum application (API + static frontend) for `state`.
 pub fn router(state: Arc<WebState>) -> Router {
+    router_with_cors_origins(state, cors_origins_from_env())
+}
+
+/// Same as [`router`] with an explicit CORS origin allow-list (tests / custom deployments).
+pub(crate) fn router_with_cors_origins(
+    state: Arc<WebState>,
+    allowed_origins: Vec<String>,
+) -> Router {
+    let app = build_app_router(state);
+    let allowed = Arc::new(parse_allowed_origins(&allowed_origins));
+    app.layer(middleware::from_fn(move |req, next| {
+        let allowed = Arc::clone(&allowed);
+        async move { cors_guard(allowed, req, next).await }
+    }))
+}
+
+fn build_app_router(state: Arc<WebState>) -> Router {
     let static_dir = state
         .static_dir
         .as_deref()
@@ -628,7 +988,8 @@ pub fn router(state: Arc<WebState>) -> Router {
         .merge(crate::sitemap::http::router())
         .merge(mcp_api::router())
         .merge(api::router())
-        .layer(CorsLayer::permissive());
+        .route("/api", axum::routing::any(api::api_not_found))
+        .route("/api/", axum::routing::any(api::api_not_found));
     let app = Router::new().merge(api).with_state(state);
     match static_dir {
         Some(dir) => {

@@ -7,6 +7,7 @@ import { useAppStore } from "@/components/app-store";
 import { PageContainer, PageHeader } from "@/components/page-chrome";
 import {
   PROJECT_FILTER_ACTIVE,
+  PROJECT_FILTER_ALL,
   ProjectFilter,
   projectFilterMatches,
   resolveProjectFilterId,
@@ -37,9 +38,30 @@ type KindFilter = "all" | TaskKind;
 type StatusFilter = "all" | TaskStatus;
 
 const POLL_INTERVAL_MS = 2000;
+/** Idle boards (no running/pending tasks) poll far less often; manual refresh stays available. */
+const IDLE_POLL_INTERVAL_MS = 12_000;
+const PROJECT_FILTER_PREFIX = "project:";
+
+/**
+ * Normalize a project filter token inside the tasks page: pinned tokens for deleted/unknown
+ * projects degrade to «全部项目» so the UI and the server scope never disagree.
+ */
+function normalizeProjectFilterToken(
+  value: string,
+  projects: ReadonlyArray<{ id: string }>,
+  projectsLoading: boolean,
+): string {
+  if (value === PROJECT_FILTER_ACTIVE || value === PROJECT_FILTER_ALL) return value;
+  if (value.startsWith(PROJECT_FILTER_PREFIX)) {
+    if (projectsLoading) return value;
+    const id = value.slice(PROJECT_FILTER_PREFIX.length).trim();
+    return id && projects.some((project) => project.id === id) ? value : PROJECT_FILTER_ALL;
+  }
+  return PROJECT_FILTER_ALL;
+}
 
 export function TasksPage() {
-  const { activeProjectId } = useAppStore();
+  const { activeProjectId, projects, projectsLoading } = useAppStore();
   const [tasks, setTasks] = React.useState<TaskItem[]>([]);
   const [initialLoading, setInitialLoading] = React.useState(true);
   const [manualRefreshing, setManualRefreshing] = React.useState(false);
@@ -61,6 +83,9 @@ export function TasksPage() {
   const inFlightRef = React.useRef(false);
   const unsupportedRef = React.useRef(false);
   const hasActiveTasksRef = React.useRef(false);
+  const loadSeqRef = React.useRef(0);
+  const loadAbortRef = React.useRef<AbortController | null>(null);
+  const lastFetchAtRef = React.useRef(0);
   const projectFilterRef = React.useRef(projectFilter);
   projectFilterRef.current = projectFilter;
   const activeProjectIdRef = React.useRef(activeProjectId);
@@ -72,31 +97,40 @@ export function TasksPage() {
 
   const loadTasks = React.useCallback(async (options?: { manual?: boolean; projectId?: string | null }) => {
     const manual = Boolean(options?.manual);
-    if (!manual) {
-      if (inFlightRef.current) return;
-      inFlightRef.current = true;
-    }
+    if (!manual && inFlightRef.current) return;
     // Project scope: explicit override (filter change) or the current filter token.
     const scope =
       options?.projectId !== undefined
         ? options.projectId
         : resolveProjectFilterId(projectFilterRef.current, activeProjectIdRef.current);
+    // Only the newest request may commit; superseded requests are aborted and ignored by seq.
+    const seq = ++loadSeqRef.current;
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    inFlightRef.current = true;
+    lastFetchAtRef.current = Date.now();
     try {
-      const list = await fetchTasks(scope ? { project_id: scope } : undefined);
-      if (!mountedRef.current) return;
+      const list = await fetchTasks(scope ? { project_id: scope } : undefined, controller.signal);
+      if (!mountedRef.current || seq !== loadSeqRef.current || controller.signal.aborted) return;
       setTasks((prev) => reconcileTaskList(prev, list));
       setLoadError(null);
       unsupportedRef.current = false;
       setLastUpdatedAt(Date.now());
       setInitialLoading(false);
     } catch (error) {
-      if (!mountedRef.current || isAbortError(error)) return;
+      if (!mountedRef.current || seq !== loadSeqRef.current || controller.signal.aborted || isAbortError(error)) {
+        return;
+      }
       const status = error instanceof TaskApiError ? error.status : 0;
       if (status === 404) unsupportedRef.current = true;
       setLoadError({ status, message: errorMessage(error) });
       setInitialLoading(false);
     } finally {
-      if (!manual) inFlightRef.current = false;
+      if (seq === loadSeqRef.current) {
+        inFlightRef.current = false;
+        if (loadAbortRef.current === controller) loadAbortRef.current = null;
+      }
     }
   }, []);
 
@@ -110,19 +144,23 @@ export function TasksPage() {
     }
   }, []);
 
-  // Initial load + light polling (every 2s while page visible, or whenever running tasks exist). Stops on unmount.
+  // Initial load + adaptive polling: 2s while a task is running/pending, then a slow idle cadence
+  // (12s) until something changes; manual refresh is always available. Stops on unmount.
   React.useEffect(() => {
     mountedRef.current = true;
+    lastFetchAtRef.current = 0;
     void loadTasks();
 
     const intervalId = window.setInterval(() => {
       if (unsupportedRef.current) return;
-      if (document.visibilityState === "hidden" && !hasActiveTasksRef.current) return;
+      const active = hasActiveTasksRef.current;
+      if (document.visibilityState === "hidden" && !active) return;
+      if (!active && Date.now() - lastFetchAtRef.current < IDLE_POLL_INTERVAL_MS) return;
       void loadTasks();
     }, POLL_INTERVAL_MS);
 
     const handleVisibility = () => {
-      if (document.visibilityState === "visible" && !unsupportedRef.current) void loadTasks();
+      if (document.visibilityState === "visible" && !unsupportedRef.current) void loadTasks({ manual: true });
     };
     document.addEventListener("visibilitychange", handleVisibility);
 
@@ -130,6 +168,10 @@ export function TasksPage() {
       mountedRef.current = false;
       window.clearInterval(intervalId);
       document.removeEventListener("visibilitychange", handleVisibility);
+      loadSeqRef.current += 1;
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+      inFlightRef.current = false;
     };
   }, [loadTasks]);
 
@@ -157,7 +199,16 @@ export function TasksPage() {
           if (mountedRef.current) void loadTasks();
         }, 1200);
       } catch (error) {
-        toast.error("停止任务失败", { description: errorMessage(error) });
+        if (error instanceof TaskApiError && error.status === 409) {
+          // Task ended between list poll and click: show a benign notice and refresh the board.
+          toast.info("任务已结束", { description: "该任务已不在运行中，列表即将刷新" });
+          await loadTasks({ manual: true });
+        } else if (error instanceof TaskApiError && error.status === 404) {
+          toast.info("任务不存在", { description: "该任务可能已被清理，列表即将刷新" });
+          await loadTasks({ manual: true });
+        } else {
+          toast.error("停止任务失败", { description: errorMessage(error) });
+        }
       } finally {
         if (mountedRef.current) {
           setStoppingIds((prev) => {
@@ -197,31 +248,32 @@ export function TasksPage() {
     query.trim() !== "";
 
   const clearFilters = React.useCallback(() => {
+    const scopeChanged = projectFilterRef.current !== PROJECT_FILTER_ACTIVE;
+    projectFilterRef.current = PROJECT_FILTER_ACTIVE;
     setKindFilter("all");
     setStatusFilter("all");
     setSessionFilter("all");
     setProjectFilter(PROJECT_FILTER_ACTIVE);
     setQuery("");
-    if (projectFilterRef.current !== PROJECT_FILTER_ACTIVE) {
+    if (scopeChanged) {
       // Re-scope the polling fetch back to the active project right away.
       void loadTasks({ manual: true, projectId: activeProjectIdRef.current });
     }
   }, [loadTasks]);
 
-  const sessionIds: string[] = [];
-  for (const task of tasks) {
-    if (task.session_id && !sessionIds.includes(task.session_id)) sessionIds.push(task.session_id);
-  }
+  const sessionIds = React.useMemo(() => {
+    const ids: string[] = [];
+    for (const task of tasks) {
+      if (task.session_id && !ids.includes(task.session_id)) ids.push(task.session_id);
+    }
+    return ids;
+  }, [tasks]);
 
-  const allCount = tasks.length;
-  const agentCount = tasks.reduce((sum, t) => sum + (t.kind === "agent" ? 1 : 0), 0);
-  const bashCount = tasks.length - agentCount;
-
-  const filteredTasks = React.useMemo(() => {
+  // Scope filters other than kind/status (project + session + search), used for both the table
+  // and the facet counts so numbers and visible rows always agree.
+  const scopedTasks = React.useMemo(() => {
     const keyword = query.trim().toLowerCase();
     return tasks.filter((task) => {
-      if (kindFilter !== "all" && task.kind !== kindFilter) return false;
-      if (statusFilter !== "all" && task.status !== statusFilter) return false;
       if (sessionFilter !== "all" && task.session_id !== sessionFilter) return false;
       if (!projectFilterMatches(task.project_id, projectFilter, activeProjectId)) return false;
       if (keyword) {
@@ -231,7 +283,39 @@ export function TasksPage() {
       }
       return true;
     });
-  }, [tasks, kindFilter, statusFilter, sessionFilter, projectFilter, activeProjectId, query]);
+  }, [tasks, sessionFilter, projectFilter, activeProjectId, query]);
+
+  // Facet semantics: kind counts ignore the kind filter but honor every other filter (status
+  // included); status-derived stats ignore the status filter but honor the kind filter.
+  const kindFacetTasks = React.useMemo(
+    () => (statusFilter === "all" ? scopedTasks : scopedTasks.filter((task) => task.status === statusFilter)),
+    [scopedTasks, statusFilter],
+  );
+  const statusFacetTasks = React.useMemo(
+    () => (kindFilter === "all" ? scopedTasks : scopedTasks.filter((task) => task.kind === kindFilter)),
+    [scopedTasks, kindFilter],
+  );
+
+  const allCount = kindFacetTasks.length;
+  const agentCount = kindFacetTasks.reduce((sum, t) => sum + (t.kind === "agent" ? 1 : 0), 0);
+  const bashCount = allCount - agentCount;
+
+  const filteredTasks = React.useMemo(
+    () =>
+      scopedTasks.filter((task) => {
+        if (kindFilter !== "all" && task.kind !== kindFilter) return false;
+        if (statusFilter !== "all" && task.status !== statusFilter) return false;
+        return true;
+      }),
+    [scopedTasks, kindFilter, statusFilter],
+  );
+
+  // Drop a session filter that no longer exists in the currently loaded scope.
+  React.useEffect(() => {
+    if (sessionFilter === "all") return;
+    if (tasks.some((task) => task.session_id === sessionFilter)) return;
+    setSessionFilter("all");
+  }, [tasks, sessionFilter]);
 
   // 全部项目 (or a page without an active project) shows a project chip on each task row.
   const showProjectTags = projectFilter !== PROJECT_FILTER_ACTIVE || !activeProjectId;
@@ -242,18 +326,32 @@ export function TasksPage() {
     if (prevActiveProjectRef.current === activeProjectId) return;
     prevActiveProjectRef.current = activeProjectId;
     if (projectFilterRef.current !== PROJECT_FILTER_ACTIVE) return;
+    // Sessions belong to the previous project — drop any stale session filter for the new scope.
+    setSessionFilter("all");
     void loadTasks({ manual: true, projectId: activeProjectId });
   }, [activeProjectId, loadTasks]);
 
+  // Normalize pinned project tokens once the project catalog is loaded (deleted/unknown → all).
+  React.useEffect(() => {
+    const normalized = normalizeProjectFilterToken(projectFilter, projects, projectsLoading);
+    if (normalized === projectFilter) return;
+    projectFilterRef.current = normalized;
+    setProjectFilter(normalized);
+    setSessionFilter("all");
+    void loadTasks({ manual: true, projectId: resolveProjectFilterId(normalized, activeProjectIdRef.current) });
+  }, [projectFilter, projects, projectsLoading, loadTasks]);
+
   const handleProjectFilterChange = React.useCallback(
     (value: string) => {
-      projectFilterRef.current = value;
-      setProjectFilter(value);
+      const normalized = normalizeProjectFilterToken(value, projects, projectsLoading);
+      projectFilterRef.current = normalized;
+      setProjectFilter(normalized);
+      setSessionFilter("all");
       // The server list is project-scoped; refetch immediately with the new scope so counts and
       // rows match (the 2s poll would otherwise lag one tick behind).
-      void loadTasks({ manual: true, projectId: resolveProjectFilterId(value, activeProjectIdRef.current) });
+      void loadTasks({ manual: true, projectId: resolveProjectFilterId(normalized, activeProjectIdRef.current) });
     },
-    [loadTasks],
+    [loadTasks, projects, projectsLoading],
   );
 
   const activeLogTask = selectedTaskId
@@ -302,7 +400,7 @@ export function TasksPage() {
         }
       />
 
-      <TaskStatsBar tasks={tasks} />
+      <TaskStatsBar tasks={statusFacetTasks} />
 
       <div className="flex flex-wrap items-center gap-2.5" data-testid="tasks-filter-bar">
         <ProjectFilter

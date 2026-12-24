@@ -118,7 +118,20 @@ impl Tool for GrepTool {
     }
 
     fn permission_subject(&self, input: &serde_json::Value) -> Option<String> {
-        input.get("pattern").and_then(serde_json::Value::as_str).map(str::to_string)
+        let pattern = input.get("pattern").and_then(serde_json::Value::as_str)?;
+        if pattern.is_empty() {
+            return None;
+        }
+        let raw_path = input
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .unwrap_or(".");
+        Some(format!(
+            "{pattern}\n{}",
+            crate::permissions::normalize_permission_subject_path(raw_path)
+        ))
     }
 
     async fn call(&self, input: serde_json::Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
@@ -261,7 +274,18 @@ impl Tool for GrepTool {
                 let text = truncate_line(&line, MAX_MATCH_LINE_CHARS);
                 let entry = format!("{}:{}:{}\n", candidate.display, line_no, text);
                 let entry_chars = entry.chars().count();
-                if matches > 0 && out_chars.saturating_add(entry_chars) > budget {
+                if out_chars.saturating_add(entry_chars) > budget {
+                    let remaining = budget.saturating_sub(out_chars);
+                    if matches == 0 {
+                        // The first match itself may exceed the budget: keep a truncated prefix
+                        // (bounded by the remaining budget) and mark the budget hit below.
+                        if remaining > 0 {
+                            let prefix: String = entry.chars().take(remaining).collect();
+                            out.push_str(&prefix);
+                        }
+                        matches += 1;
+                        files_with_matches += 1;
+                    }
                     hit_budget = true;
                     break 'files;
                 }
@@ -399,6 +423,16 @@ mod tests {
         assert!(result.content.contains("output truncated at 40 chars"), "{}", result.content);
         assert!(result.summary.unwrap().contains("(truncated)"));
 
+        // A first match larger than the budget is truncated to the remaining budget and marked.
+        ctx.max_result_size_chars = 10;
+        let result = GrepTool::new().call(json!({"pattern": "^hit"}), &ctx).await.unwrap();
+        assert!(!result.is_error, "content: {}", result.content);
+        assert!(result.content.contains("output truncated at 10 chars"), "{}", result.content);
+        assert!(result.content.contains("showing 1 matches"), "{}", result.content);
+        assert!(result.content.starts_with("many.txt:1"), "{}", result.content);
+        assert!(!result.content.contains(":hit 1\n"), "{}", result.content);
+        assert!(result.summary.unwrap().contains("(truncated)"));
+
         // No matches is a normal (non-error) result.
         let none = GrepTool::new().call(json!({"pattern": "zzz"}), &ctx).await.unwrap();
         assert!(!none.is_error);
@@ -442,5 +476,20 @@ mod tests {
         assert!(tool.is_read_only(&input));
         assert!(tool.is_concurrency_safe(&input));
         assert_eq!(tool.name(), "grep");
+    }
+
+    #[test]
+    fn permission_subject_includes_pattern_and_path() {
+        let tool = GrepTool::new();
+        let subject = tool
+            .permission_subject(&json!({"pattern": "secret", "path": "./src"}))
+            .unwrap();
+        assert!(subject.starts_with("secret\n"), "{subject}");
+        assert!(subject.ends_with("\nsrc"), "{subject}");
+        assert_eq!(
+            tool.permission_subject(&json!({"pattern": "secret"})),
+            Some("secret\n.".to_string())
+        );
+        assert_eq!(tool.permission_subject(&json!({"pattern": ""})), None);
     }
 }

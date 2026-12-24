@@ -122,6 +122,10 @@ pub struct ParentAgentState {
     /// Parent agent's caller identity (`"main"` for the root agent, the agent id for a
     /// subagent). Recorded as `parent_agent_id` on child usage entries.
     pub caller_id: Option<String>,
+    /// Cooperative cancel flag of the parent snapshot's own agent run (`None` when the run
+    /// cannot be cancelled). Inherited by derived child contexts and exposed to tools through
+    /// `ToolContext::cancel_flag()` so foreground bash/autocompact/task waits can be interrupted.
+    pub cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 impl ParentAgentState {
@@ -168,6 +172,7 @@ impl ParentAgentState {
             project_name: ctx.project_name.clone(),
             session_title: ctx.session_title.clone(),
             caller_id: Some(ctx.caller_id.clone()).filter(|id| !id.trim().is_empty()),
+            cancel_flag: ctx.cancel_flag.clone(),
         }
     }
 }
@@ -285,6 +290,14 @@ fn last_assistant_tool_use_ids(messages: &[MessageParam]) -> Vec<String> {
         _ => Vec::new(),
     }
 }
+
+/// Dynamic system-prompt section appended to a fork child that inherited the parent's
+/// dispatch-only main-agent prompt. It explicitly overrides that role (fork children must
+/// execute directly) without touching the static prefix, so the prompt cache prefix stays
+/// shared with the parent and other forks.
+pub const FORK_ROLE_OVERRIDE_SECTION: &str = "\
+# Fork subagent execution role\n\
+You are a fork subagent running on a task delegated by the parent agent. The `# Main agent role: dispatch and advise only` section above was inherited from the parent conversation and does NOT apply to you: ignore its rule against executing tools directly. Use your execution tools (bash, read, write, edit, glob, grep, browser, traffic_*, web_search, web_fetch, skill, ...) yourself to complete the task. Do NOT call the `agent` tool and do NOT delegate to further subagents. Do not call the task-management tools (`send_message`, `task_output`, `task_stop`); they are parent-only. If you are unsure whether a tool is allowed for you, prefer doing the work directly.";
 
 /// Fork rules card prepended to the child's prompt (design doc §2.8): you are a fork, do not
 /// spawn further agents, execute directly, and finish with a concise structured report.
@@ -609,7 +622,7 @@ fn derive_fresh_child_context(
         agent_depth: parent.agent_depth.saturating_add(1),
         tasks: Arc::clone(&parent.tasks),
         task_id: None,
-        cancel_flag: None,
+        cancel_flag: parent.cancel_flag.clone(),
         inbox: None,
         coordinator_mode: parent.coordinator_mode,
         async_task_wait_timeout_ms: parent.async_task_wait_timeout_ms,
@@ -643,8 +656,11 @@ fn derive_fork_child_context(
 ) -> AgentContext {
     // Exact same tool registry (Arc clone) keeps the tool definitions prefix identical.
     let tools = Arc::clone(&parent.tools);
-    // Byte-for-byte parent system prompt; a worktree notice is only appended when isolated.
+    // Byte-for-byte parent system prompt; a fork role override is appended as a dynamic
+    // section (the static cacheable prefix stays identical) and a worktree notice is only
+    // appended when isolated.
     let mut system_prompt = parent.system_prompt.clone();
+    system_prompt.push_dynamic(FORK_ROLE_OVERRIDE_SECTION);
     if let Some(worktree) = worktree {
         system_prompt.push_dynamic(worktree_notice(worktree));
     }
@@ -696,7 +712,7 @@ fn derive_fork_child_context(
         agent_depth: parent.agent_depth.saturating_add(1),
         tasks: Arc::clone(&parent.tasks),
         task_id: None,
-        cancel_flag: None,
+        cancel_flag: parent.cancel_flag.clone(),
         inbox: None,
         coordinator_mode: parent.coordinator_mode,
         async_task_wait_timeout_ms: parent.async_task_wait_timeout_ms,
@@ -820,6 +836,48 @@ struct SubagentLoopResult {
     error_event: Option<String>,
 }
 
+/// Maximum characters of the last assistant text included in a failed subagent message or
+/// `<task-notification>` (keeps errors readable while preserving the model's final summary).
+pub const MAX_FAILURE_FINAL_TEXT_CHARS: usize = 4000;
+
+/// Append the child's last assistant text (bounded), persisted transcript path and optional
+/// worktree trailer to a subagent failure message.
+///
+/// The text is skipped when the base error already contains it (for example the agent loop's
+/// `max_turns` error embeds the same final text). This keeps the control flow unchanged while
+/// ensuring callers and `<task-notification>` readers still receive the model's last summary
+/// when the child hits a turn limit or fails after producing partial results.
+fn append_failure_context(
+    message: &mut String,
+    final_text: &str,
+    transcript_path: Option<&Path>,
+    worktree: Option<&WorktreeIsolation>,
+) {
+    let trimmed = final_text.trim();
+    if !trimmed.is_empty() {
+        let total_chars = trimmed.chars().count();
+        let text = if total_chars > MAX_FAILURE_FINAL_TEXT_CHARS {
+            let mut clipped: String = trimmed.chars().take(MAX_FAILURE_FINAL_TEXT_CHARS).collect();
+            clipped.push('…');
+            clipped
+        } else {
+            trimmed.to_string()
+        };
+        let probe: String = trimmed.chars().take(120).collect();
+        if !message.contains(&probe) {
+            message.push_str("\n\nLast assistant message (partial):\n");
+            message.push_str(&text);
+        }
+    }
+    if let Some(path) = transcript_path {
+        message.push_str(&format!("\n\nTranscript: {}", path.display()));
+    }
+    if let Some(info) = worktree {
+        message.push('\n');
+        message.push_str(&info.result_trailer());
+    }
+}
+
 /// Tagger for subagent-internal events forwarded to a parent run's event stream.
 struct SubagentEventForwarder {
     parent_tool_use_id: String,
@@ -853,7 +911,12 @@ async fn execute_subagent_loop(
         while let Some(event) = rx.recv().await {
             match event {
                 AgentEvent::AssistantMessage(turn) => {
-                    final_text = turn.text;
+                    // Keep the most recent non-empty assistant text: if the loop is cut off
+                    // by `max_turns` on a tool-only turn, the last summary text is still
+                    // available for the failure message and `<task-notification>`.
+                    if !turn.text.trim().is_empty() || final_text.is_empty() {
+                        final_text = turn.text;
+                    }
                     turns = turns.max(turn.turn);
                     accumulated_usage.add(turn.usage);
                 }
@@ -1029,10 +1092,12 @@ pub async fn run_subagent(
         Err(err) => {
             let message = outcome.error_event.unwrap_or_else(|| err.message.clone());
             let mut full = format!("subagent `{}` failed: {message}", def.name);
-            if let Some(info) = &kept_worktree {
-                full.push('\n');
-                full.push_str(&info.result_trailer());
-            }
+            append_failure_context(
+                &mut full,
+                &outcome.final_text,
+                transcript_path.as_deref(),
+                kept_worktree.as_ref(),
+            );
             Err(AgentLoopError::new(err.turn, full))
         }
     }
@@ -1370,6 +1435,16 @@ fn spawn_background_agent(
         ClaimOutcome::Claimed(claimed) => claimed,
         ClaimOutcome::Busy(busy) => return Ok(BackgroundStart::Busy(busy)),
     };
+    // Replay messages carried over from a previous run that turned terminal before they
+    // could be delivered: append them to the child history through the same history-repair
+    // path as a normal user turn (merging safely with any resume prompt) and clear the
+    // pending mirror so the resumed run does not deliver them twice.
+    if !claimed.pending_messages.is_empty() {
+        for message in &claimed.pending_messages {
+            child.begin_user_turn(wrap_child_inbox_message(message));
+        }
+        tasks.clear_pending_messages(&agent_id);
+    }
 
     let runner_tasks = Arc::clone(&tasks);
     let runner_def = def.clone();
@@ -1482,8 +1557,24 @@ async fn run_background_subagent(
         }
 
         let cancelled = background_cancelled(&cancel_flag, &outcome);
+        // When the run was cancelled (`task_stop`) or failed, messages that raced in after
+        // the last inbox drain are still delivered into the child history before the
+        // transcript is persisted, so a later resume sees them instead of losing them.
+        // Anything that cannot be delivered yet stays in `TaskState::pending_messages` and
+        // is replayed by the next claim/resume.
+        if cancelled {
+            let delivered = deliver_queued_child_messages(&mut child).await;
+            if delivered > 0 {
+                tracing::debug!(task_id = %agent_id, delivered, "delivered queued messages before cancelled finalize");
+            }
+        }
         let worktree_trailer = kept_worktree.as_ref().map(WorktreeIsolation::result_trailer);
         let final_text = with_worktree_trailer(&outcome.final_text, worktree_trailer.as_deref());
+        let transcript_note = options
+            .transcript_dir
+            .clone()
+            .unwrap_or_else(default_transcript_dir)
+            .join(format!("{agent_id}.jsonl"));
         let terminal = if cancelled {
             RunTerminal::Killed
         } else {
@@ -1493,10 +1584,12 @@ async fn run_background_subagent(
                     let message =
                         outcome.error_event.clone().unwrap_or_else(|| err.message.clone());
                     let mut full = format!("subagent `{}` failed: {message}", def.name);
-                    if let Some(info) = &kept_worktree {
-                        full.push('\n');
-                        full.push_str(&info.result_trailer());
-                    }
+                    append_failure_context(
+                        &mut full,
+                        &outcome.final_text,
+                        Some(&transcript_note),
+                        kept_worktree.as_ref(),
+                    );
                     RunTerminal::Failed(full)
                 }
             }
@@ -1674,6 +1767,14 @@ async fn has_queued_child_messages(
         .is_some_and(|task| !task.pending_messages.is_empty())
 }
 
+/// Wrap a child inbox message with the same framing the agent loop applies when it drains
+/// the inbox at round start.
+fn wrap_child_inbox_message(message: &str) -> String {
+    format!(
+        "Message from the main agent:\n{message}\n\nIf this asks for a reply before you finish, respond with `respond_to_parent`; otherwise continue your task unless the main agent explicitly changed or ended it."
+    )
+}
+
 /// Append queued `send_message` input to the child history after its loop returned, using the
 /// same wrapping the agent loop applies when it drains the inbox at round start.
 async fn deliver_queued_child_messages(child: &mut AgentContext) -> usize {
@@ -1684,13 +1785,10 @@ async fn deliver_queued_child_messages(child: &mut AgentContext) -> usize {
     };
     let count = queued.len();
     for message in queued {
-        let wrapped = format!(
-            "Message from the main agent:\n{message}\n\nIf this asks for a reply before you finish, respond with `respond_to_parent`; otherwise continue your task unless the main agent explicitly changed or ended it."
-        );
         // Use the same history-repair/merge path as a normal user turn: the child loop may
         // have ended on a tool_result or dangling tool_use, and a raw push could create two
         // consecutive user messages or leave an unpaired tool_use.
-        child.begin_user_turn(wrapped);
+        child.begin_user_turn(wrap_child_inbox_message(&message));
     }
     if count > 0
         && let Some(task_id) = &child.task_id
@@ -1738,7 +1836,7 @@ fn persist_transcript(
             Err(err) => tracing::warn!(%err, "failed to serialize subagent message"),
         }
     }
-    if let Err(err) = std::fs::write(&jsonl_path, lines) {
+    if let Err(err) = crate::session::write_atomic(&jsonl_path, lines.as_bytes()) {
         tracing::warn!(path = %jsonl_path.display(), %err, "failed to write subagent transcript");
         return None;
     }
@@ -1773,7 +1871,8 @@ fn persist_transcript(
         "worktree_repo": worktree.map(|info| info.repo_root.display().to_string()),
     });
     let meta_path = dir.join(format!("{agent_id}.json"));
-    if let Err(err) = std::fs::write(&meta_path, serde_json::to_string_pretty(&metadata).unwrap_or_default()) {
+    let metadata_json = serde_json::to_string_pretty(&metadata).unwrap_or_default();
+    if let Err(err) = crate::session::write_atomic(&meta_path, metadata_json.as_bytes()) {
         tracing::warn!(path = %meta_path.display(), %err, "failed to write subagent metadata");
     }
 
@@ -2334,7 +2433,6 @@ mod tests {
     fn fork_child_reuses_parent_prefix_system_prompt_tools_and_model() {
         let mut parent = parent_with_pending_tool_use();
         parent.reasoning_effort = Some("medium".into());
-        let parent_system = parent.system_prompt.render();
         let parent_messages_json = serde_json::to_value(&parent.messages).unwrap();
         let snap = snapshot(&parent);
         let def = parent.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
@@ -2350,10 +2448,35 @@ mod tests {
             None,
         );
 
-        // System prompt is byte-for-byte identical; tools are the exact same registry (so the
-        // `agent` tool stays in the pool for cache consistency); model/provider inherit parent.
-        assert_eq!(child.system_prompt.render(), parent_system);
-        assert_eq!(child.system_prompt.sections(), parent.system_prompt.sections());
+        // The static (cacheable) prefix stays byte-for-byte identical; the fork role override
+        // is appended as a dynamic section so the shared prompt-cache prefix is preserved.
+        assert_eq!(
+            child.system_prompt.static_sections(),
+            parent.system_prompt.static_sections(),
+            "fork must not change the cached static prefix"
+        );
+        let child_dynamic = child.system_prompt.dynamic_sections();
+        assert!(
+            child_dynamic.starts_with(parent.system_prompt.dynamic_sections()),
+            "parent dynamic sections stay first: {child_dynamic:?}"
+        );
+        let override_section = child_dynamic
+            .iter()
+            .find(|section| section.contains("# Fork subagent execution role"))
+            .expect("fork role override dynamic section");
+        assert!(override_section.contains("does NOT apply to you"), "{override_section}");
+        assert!(override_section.contains("`agent` tool"), "{override_section}");
+        assert!(override_section.contains("Do NOT call the `agent` tool"), "{override_section}");
+        assert!(override_section.contains("execution tools"), "{override_section}");
+        assert!(
+            child.system_prompt.render().contains("# Fork subagent execution role"),
+            "rendered fork prompt must include the override"
+        );
+        assert!(
+            child.system_prompt.render().contains("# Main agent role: dispatch and advise only") == false
+                || child.system_prompt.render().contains("does NOT apply to you"),
+            "inherited main-agent role must be explicitly overridden"
+        );
         assert!(Arc::ptr_eq(&child.tools, &parent.tools), "fork shares the parent tool registry");
         assert!(tool_names(&child).contains(&"agent".to_string()));
         assert_eq!(child.model, "test-model", "model override ignored for fork");
@@ -3032,5 +3155,230 @@ mod tests {
         assert_eq!(state.status, TaskStatus::Completed);
         assert_eq!(state.result.as_deref(), Some("second answer"));
         assert_eq!(provider.inner.seen().len(), 2, "exactly one resumed runner ran");
+    }
+
+    #[tokio::test]
+    async fn run_subagent_max_turns_error_keeps_last_assistant_text_and_transcript_path() {
+        let dir = TempDir::new("run-max-turns");
+        let transcripts = dir.path().join("transcripts");
+        let summary_reply = ScriptedReply::Message {
+            deltas: vec![],
+            message: crate::agents::testing::message_json(
+                json!([
+                    crate::agents::testing::text_block("SUMMARY: 49 turns done, still verifying"),
+                    crate::agents::testing::tool_use_block("t1", "read", json!({"text": "x"}))
+                ]),
+                "tool_use",
+            ),
+        };
+        let tool_only = tool_use_reply(&[("t2", "read", json!({"text": "y"}))]);
+        let scripted = Arc::new(ScriptedProvider::new(vec![summary_reply, tool_only]));
+        let parent = parent_context(
+            scripted as Arc<dyn LlmProvider>,
+            fake_tool_registry(),
+            dir.path(),
+            AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        let snap = snapshot(&parent);
+        let mut def = parent.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
+        def.max_turns = Some(2);
+
+        let err = run_subagent(
+            &snap,
+            &def,
+            "do it",
+            SubagentOptions {
+                description: "max turns".into(),
+                transcript_dir: Some(transcripts.clone()),
+                ..SubagentOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("max_turns (2)"), "{}", err.message);
+        assert!(err.message.contains("SUMMARY: 49 turns done, still verifying"), "{}", err.message);
+        let transcript_line = err
+            .message
+            .lines()
+            .find_map(|line| line.strip_prefix("Transcript: "))
+            .expect("failure message names the transcript path");
+        assert!(Path::new(transcript_line).is_file(), "transcript exists at {transcript_line}");
+    }
+
+    #[tokio::test]
+    async fn background_failed_notification_includes_final_text() {
+        let dir = TempDir::new("bg-max-turns");
+        let transcripts = dir.path().join("transcripts");
+        let reply = ScriptedReply::Message {
+            deltas: vec![],
+            message: crate::agents::testing::message_json(
+                json!([
+                    crate::agents::testing::text_block("BG PARTIAL SUMMARY"),
+                    crate::agents::testing::tool_use_block("t1", "read", json!({"text": "x"}))
+                ]),
+                "tool_use",
+            ),
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![reply]));
+        let parent = parent_context(
+            provider as Arc<dyn LlmProvider>,
+            fake_tool_registry(),
+            dir.path(),
+            AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        let snap = snapshot(&parent);
+        let mut def = parent.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
+        def.max_turns = Some(1);
+        let launch = launch_async_subagent(
+            &snap,
+            &def,
+            "do it",
+            SubagentOptions {
+                description: "bg max".into(),
+                transcript_dir: Some(transcripts.clone()),
+                ..SubagentOptions::default()
+            },
+        )
+        .unwrap();
+        let state = snap
+            .tasks
+            .wait_for_terminal(&launch.agent_id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(state.status, TaskStatus::Failed);
+        let error = state.error.clone().expect("failure error");
+        assert!(error.contains("BG PARTIAL SUMMARY"), "{error}");
+        assert!(error.contains("Transcript: "), "{error}");
+        assert_eq!(state.result.as_deref(), Some("BG PARTIAL SUMMARY"));
+        let notes = snap.tasks.drain_notifications();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("BG PARTIAL SUMMARY"), "{}", notes[0]);
+    }
+
+    #[tokio::test]
+    async fn cancelled_background_run_delivers_queued_messages_before_finalize() {
+        let dir = TempDir::new("bg-cancel-queued");
+        let transcripts = dir.path().join("transcripts");
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let parent = parent_context(
+            provider.clone() as Arc<dyn LlmProvider>,
+            fake_tool_registry(),
+            dir.path(),
+            AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        let snap = snapshot(&parent);
+        let def = parent.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
+        let agent_id = "acancelq1";
+        let mut child = derive_child_context(&snap, &def, "do it", agent_id);
+        let inbox = Arc::new(tokio::sync::Mutex::new(vec!["queued while cancelled".to_string()]));
+        let cancel = Arc::new(AtomicBool::new(true));
+        child.tasks = Arc::clone(&snap.tasks);
+        child.task_id = Some(agent_id.to_string());
+        child.inbox = Some(Arc::clone(&inbox));
+        child.cancel_flag = Some(Arc::clone(&cancel));
+        let mut state = TaskState::new_agent(
+            agent_id,
+            "cancel queued",
+            "general-purpose",
+            "test-model",
+            transcripts.join(format!("{agent_id}.jsonl")),
+        );
+        state.inbox = Some(Arc::clone(&inbox));
+        state.cancel_flag = Some(Arc::clone(&cancel));
+        state.pending_messages = vec!["queued while cancelled".to_string()];
+        let ClaimOutcome::Claimed(claimed) = snap.tasks.claim_run(state) else {
+            panic!("claim");
+        };
+        run_background_subagent(
+            Arc::clone(&snap.tasks),
+            def,
+            SubagentOptions { transcript_dir: Some(transcripts.clone()), ..SubagentOptions::default() },
+            "do it".to_string(),
+            child,
+            Instant::now(),
+            agent_id.to_string(),
+            cancel,
+            None,
+            claimed.generation,
+        )
+        .await;
+        let state = snap.tasks.get(agent_id).unwrap();
+        assert_eq!(state.status, TaskStatus::Killed);
+        assert!(state.pending_messages.is_empty(), "delivered message clears pending_messages");
+        assert!(provider.seen().is_empty(), "a cancelled run must not call the model");
+        let transcript = std::fs::read_to_string(transcripts.join(format!("{agent_id}.jsonl"))).unwrap();
+        assert!(transcript.contains("queued while cancelled"), "{transcript}");
+    }
+
+    #[tokio::test]
+    async fn cancelled_background_run_keeps_undeliverable_pending_messages_in_task_state() {
+        let dir = TempDir::new("bg-cancel-pending");
+        let transcripts = dir.path().join("transcripts");
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let parent = parent_context(
+            provider as Arc<dyn LlmProvider>,
+            fake_tool_registry(),
+            dir.path(),
+            AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        let snap = snapshot(&parent);
+        let def = parent.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
+        let agent_id = "acancelp1";
+        let mut child = derive_child_context(&snap, &def, "do it", agent_id);
+        let inbox = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let cancel = Arc::new(AtomicBool::new(true));
+        child.tasks = Arc::clone(&snap.tasks);
+        child.task_id = Some(agent_id.to_string());
+        child.inbox = Some(Arc::clone(&inbox));
+        child.cancel_flag = Some(Arc::clone(&cancel));
+        let mut state = TaskState::new_agent(
+            agent_id,
+            "cancel pending",
+            "general-purpose",
+            "test-model",
+            transcripts.join(format!("{agent_id}.jsonl")),
+        );
+        state.inbox = Some(Arc::clone(&inbox));
+        state.cancel_flag = Some(Arc::clone(&cancel));
+        state.pending_messages = vec!["pending only, push still in flight".to_string()];
+        let ClaimOutcome::Claimed(claimed) = snap.tasks.claim_run(state) else {
+            panic!("claim");
+        };
+        run_background_subagent(
+            Arc::clone(&snap.tasks),
+            def,
+            SubagentOptions { transcript_dir: Some(transcripts.clone()), ..SubagentOptions::default() },
+            "do it".to_string(),
+            child,
+            Instant::now(),
+            agent_id.to_string(),
+            cancel,
+            None,
+            claimed.generation,
+        )
+        .await;
+        let state = snap.tasks.get(agent_id).unwrap();
+        assert_eq!(state.status, TaskStatus::Killed);
+        assert_eq!(
+            state.pending_messages,
+            vec!["pending only, push still in flight".to_string()],
+            "undeliverable messages must stay in TaskState for the next claim/resume"
+        );
+        // The next claim carries them over so the resumed runner replays them.
+        let mut resumed = TaskState::new_agent(
+            agent_id,
+            "resumed",
+            "general-purpose",
+            "test-model",
+            transcripts.join(format!("{agent_id}.jsonl")),
+        );
+        resumed.status = TaskStatus::Pending;
+        let ClaimOutcome::Claimed(next) = snap.tasks.claim_run(resumed) else {
+            panic!("resume claim");
+        };
+        assert_eq!(
+            next.pending_messages,
+            vec!["pending only, push still in flight".to_string()]
+        );
     }
 }

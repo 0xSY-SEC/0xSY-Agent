@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::UNIX_EPOCH;
 
 /// Directory name under the user home / project `.0xsy` dir.
@@ -420,9 +420,11 @@ pub fn render_memory_file_with_origin(
 }
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-static MEMORY_DIR_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+/// Per-directory writer locks, held weakly so entries disappear once no writer holds the
+/// lock (long-running processes no longer accumulate one map entry per memory directory).
+static MEMORY_DIR_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
 
-fn memory_dir_lock_map() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
+fn memory_dir_lock_map() -> &'static Mutex<HashMap<PathBuf, Weak<Mutex<()>>>> {
     MEMORY_DIR_LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -443,10 +445,14 @@ fn memory_dir_lock(dir: &Path) -> Arc<Mutex<()>> {
     let mut map = memory_dir_lock_map()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    Arc::clone(
-        map.entry(key)
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
-    )
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    // Drop entries whose lock is no longer held by anyone.
+    map.retain(|_, weak| weak.strong_count() > 0);
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    lock
 }
 
 /// Run `f` while holding the process-local lock shared by every memory writer for `dir`
@@ -461,8 +467,10 @@ pub fn with_memory_dir_lock<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
 }
 
 /// Atomic file write: write a uniquely named `<file>.tmp-<pid>-<counter>` sibling and rename
-/// it into place. Falls back to removing the destination first (Windows cannot rename over an
-/// existing file) and retries briefly so concurrent writers cannot leave the target missing.
+/// it into place. Rename retries briefly on transient failures (Windows can reject
+/// `MoveFileEx(MOVEFILE_REPLACE_EXISTING)` while another handle is open). If every attempt
+/// fails the temp file is removed and the error returned: the destination is never deleted
+/// and there is no non-atomic direct-write fallback.
 pub fn atomic_write(path: &Path, content: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -481,14 +489,15 @@ pub fn atomic_write(path: &Path, content: &str) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
+    const ATTEMPTS: u32 = 5;
     let mut last_err = None;
-    for attempt in 0..5 {
+    for attempt in 0..ATTEMPTS {
         match std::fs::rename(&tmp, path) {
             Ok(()) => return Ok(()),
             Err(err) => {
                 last_err = Some(err);
-                if attempt < 4 {
-                    let _ = std::fs::remove_file(path);
+                if attempt + 1 < ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(5 * u64::from(attempt + 1)));
                 }
             }
         }
@@ -811,32 +820,23 @@ fn excerpt(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn find_char_subsequence_ci(haystack: &[char], needle: &str) -> Option<usize> {
-    let needle_chars: Vec<char> = needle.chars().collect();
-    if needle_chars.is_empty() || needle_chars.len() > haystack.len() {
+/// Case-insensitive contiguous substring search: returns the character index of `needle`
+/// (already lowercased) in `body`, or `None`. Matching is substring-based (not a scattered
+/// subsequence), consistent with the scoring in [`search_memories`].
+fn find_substring_ci_char_index(body_lower: &str, needle_lower: &str) -> Option<usize> {
+    if needle_lower.is_empty() {
         return None;
     }
-    let needle_lower: Vec<String> = needle_chars.iter().map(|ch| ch.to_lowercase().to_string()).collect();
-    for start in 0..=haystack.len() - needle_chars.len() {
-        let mut matched = true;
-        for (offset, expected) in needle_lower.iter().enumerate() {
-            if haystack[start + offset].to_lowercase().to_string() != *expected {
-                matched = false;
-                break;
-            }
-        }
-        if matched {
-            return Some(start);
-        }
-    }
-    None
+    let byte_index = body_lower.find(needle_lower)?;
+    Some(body_lower[..byte_index].chars().count())
 }
 
 fn snippet_for_terms(body: &str, terms: &[String]) -> String {
     let chars: Vec<char> = body.chars().collect();
+    let body_lower = body.to_lowercase();
     let mut best: Option<(usize, usize)> = None;
     for term in terms {
-        if let Some(index) = find_char_subsequence_ci(&chars, term) {
+        if let Some(index) = find_substring_ci_char_index(&body_lower, term) {
             let len = term.chars().count();
             if best.is_none_or(|(best_index, _)| index < best_index) {
                 best = Some((index, len));
@@ -1606,5 +1606,70 @@ mod tests {
         assert!(blocked.is_dir(), "the unreadable path must not be replaced");
         assert!(remove_index_entry(dir, "slug").is_err());
         assert!(blocked.is_dir());
+    }
+
+    #[test]
+    fn atomic_write_failure_keeps_destination_and_cleans_temp_file() {
+        let tmp = TempDir::new("atomic-fail");
+        let target = tmp.path().join("target-dir");
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(atomic_write(&target, "data").is_err());
+        assert!(target.is_dir(), "a failed rename must not delete or replace the destination");
+        let leftovers: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn search_uses_contiguous_case_insensitive_substring_matching() {
+        let tmp = TempDir::new("search-substring");
+        let user_dir = tmp.path().join("user-memory");
+        let project_dir = tmp.path().join("project-memory");
+        save_memory(
+            &user_dir,
+            "scattered",
+            "Scattered",
+            "letters apart",
+            "reference",
+            "alpha beta gamma delta",
+        )
+        .unwrap();
+
+        // "abg" is a subsequence but not a contiguous substring: no hit.
+        assert!(search_memories(&user_dir, &project_dir, "abg", 10).is_empty());
+        // Case-insensitive contiguous substring matches and the snippet finds the hit.
+        let hits = search_memories(&user_dir, &project_dir, "BETA", 10);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].snippet.contains("beta"), "{}", hits[0].snippet);
+    }
+
+    #[test]
+    fn memory_dir_lock_map_does_not_accumulate_dead_entries() {
+        let tmp = TempDir::new("lock-weak");
+        let mut dead_keys = Vec::new();
+        for i in 0..5 {
+            let dir = tmp.path().join(format!("m{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            dead_keys.push(memory_dir_lock_key(&dir));
+            with_memory_dir_lock(&dir, || ());
+        }
+        // Acquiring a lock for another directory prunes weak entries whose strong count hit
+        // zero, so dead per-directory locks are not kept forever.
+        let final_dir = tmp.path().join("m-final");
+        std::fs::create_dir_all(&final_dir).unwrap();
+        with_memory_dir_lock(&final_dir, || ());
+        let map = memory_dir_lock_map().lock().unwrap();
+        for key in &dead_keys {
+            assert!(!map.contains_key(key), "dead lock entry was not pruned: {}", key.display());
+        }
+        // The currently-acquired (then dropped) final entry may still be present until the
+        // next prune; it must be weak so the map does not own the mutex.
+        if let Some(weak) = map.get(&memory_dir_lock_key(&final_dir)) {
+            assert_eq!(weak.strong_count(), 0, "map must hold only weak references");
+        }
     }
 }

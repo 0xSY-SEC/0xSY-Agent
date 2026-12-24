@@ -153,6 +153,7 @@ impl Tool for BashTool {
             timeout_ms,
             &ctx.tool_output_dir,
             ctx.max_result_size_chars,
+            ctx.cancel_flag(),
         )
         .await?;
         let summary = format!("{} → {}", summarize_command(&parsed.command), run.status_label);
@@ -294,14 +295,18 @@ struct BashRun {
 }
 
 /// Run `command` in `cwd` with a timeout; never returns `Err` for command failures
-/// (non-zero exit / timeout are reported in the result), only for infrastructure errors
-/// such as being unable to create the output file or spawn the shell.
+/// (non-zero exit / timeout / cancellation are reported in the result), only for
+/// infrastructure errors such as being unable to create the output file or spawn the shell.
+///
+/// When `cancel` is set, the wait races the cancel flag: setting it kills the whole process
+/// group and returns a cancelled result promptly (used by `task_stop` / session interruption).
 async fn run_bash(
     command: &str,
     cwd: &Path,
     timeout_ms: u64,
     output_dir: &Path,
     max_result_chars: usize,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<BashRun, ToolError> {
     tokio::fs::create_dir_all(output_dir).await.map_err(|e| {
         ToolError::new(format!("failed to create tool output dir {}: {e}", output_dir.display()))
@@ -319,9 +324,31 @@ async fn run_bash(
     // The child owns duplicated descriptors; drop the parent's copy.
     drop(out_file);
 
-    let waited = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await;
-    let (status_label, is_error) = match waited {
-        Ok(Ok(status)) => {
+    enum WaitOutcome {
+        Finished(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+        Cancelled,
+    }
+    let outcome = match cancel {
+        Some(flag) => {
+            tokio::select! {
+                biased;
+                _ = crate::providers::llm::wait_for_cancel(flag) => WaitOutcome::Cancelled,
+                waited = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()) => {
+                    match waited {
+                        Ok(result) => WaitOutcome::Finished(result),
+                        Err(_) => WaitOutcome::TimedOut,
+                    }
+                }
+            }
+        }
+        None => match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await {
+            Ok(result) => WaitOutcome::Finished(result),
+            Err(_) => WaitOutcome::TimedOut,
+        },
+    };
+    let (status_label, is_error) = match outcome {
+        WaitOutcome::Finished(Ok(status)) => {
             let secs = started.elapsed().as_secs_f64();
             match status.code() {
                 Some(0) => (format!("exit 0, {secs:.1}s"), false),
@@ -329,12 +356,18 @@ async fn run_bash(
                 None => (format!("killed by signal, {secs:.1}s"), true),
             }
         }
-        Ok(Err(e)) => return Err(ToolError::new(format!("failed to wait for command: {e}"))),
-        Err(_) => {
+        WaitOutcome::Finished(Err(e)) => return Err(ToolError::new(format!("failed to wait for command: {e}"))),
+        WaitOutcome::TimedOut => {
             kill_process_tree(&mut child);
             // Reap the killed child, bounded so a stuck process cannot hang the agent.
             let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
             (format!("killed after {}s timeout", format_timeout_secs(timeout_ms)), true)
+        }
+        WaitOutcome::Cancelled => {
+            kill_process_tree(&mut child);
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            let secs = started.elapsed().as_secs_f64();
+            (format!("cancelled after {secs:.1}s"), true)
         }
     };
 
@@ -564,6 +597,41 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn foreground_bash_is_interrupted_by_the_cancel_flag() {
+        use crate::agents::runtime::ParentAgentState;
+        let dir = TestDir::new();
+        let flag = Arc::new(AtomicBool::new(false));
+        let provider: Arc<dyn crate::providers::LlmProvider> =
+            Arc::new(crate::agents::testing::ScriptedProvider::new(Vec::new()));
+        let mut parent = crate::agents::testing::parent_context(
+            provider,
+            crate::tools::registry::ToolRegistry::new(),
+            dir.path(),
+            crate::agents::registry::AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        parent.cancel_flag = Some(Arc::clone(&flag));
+        let mut ctx = dir.ctx(30_000, 30_000);
+        ctx.parent_agent = Some(Arc::new(ParentAgentState::from_context(&parent)));
+
+        let trigger = Arc::clone(&flag);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            trigger.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let result = BashTool::new()
+            .call(json!({"command": "sleep 10"}), &ctx)
+            .await
+            .expect("cancelled bash returns a result, not an infrastructure error");
+        assert!(started.elapsed() < Duration::from_secs(3), "cancel must interrupt promptly");
+        assert!(result.is_error);
+        assert!(result.content.contains("[cancelled after "), "content: {}", result.content);
+        let summary = result.summary.unwrap_or_default();
+        assert!(summary.contains("cancelled after "), "summary: {summary}");
     }
 
     #[tokio::test]

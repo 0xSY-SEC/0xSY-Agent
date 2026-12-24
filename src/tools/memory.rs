@@ -19,9 +19,11 @@ kept in the user memory directory (`~/.0xsy/memory/`, shared across sessions) an
 (`<cwd>/.0xsy/memory/`), each indexed in a `MEMORY.md` file whose entries are shown in your system prompt. Actions: \
 `search` (keywords matched case-insensitively against title, description and body; returns top hits with snippets), \
 `list` (list memories from both scopes, project first), `read` (`filename`: slug or `<slug>.md`; returns the body, \
-preferring the project scope unless `scope` is given), `write` (`name` slug, `title`, `description`, `type`, \
-`content` markdown; `scope` defaults to `user`; creates or updates `<slug>.md` and its `MEMORY.md` line), and \
-`delete` (`filename` plus optional `scope`; removes the file and its index line). Use `write` proactively when you \
+using the project scope unless `scope` is given), `write` (`name` slug, `title`, `description`, `type`, \
+`content` markdown; `scope` defaults to `project`; creates or updates `<slug>.md` and its `MEMORY.md` line), and \
+`delete` (`filename` plus optional `scope`; defaults to the project scope; removes the file and its index line). \
+When `scope` is omitted, read/write/delete all target the project scope first so the same slug resolves \
+consistently; read/delete fall back to user memory only when no project memory with that slug exists. Use `write` proactively when you \
 learn durable user preferences, project constraints or non-obvious environment conventions worth remembering in \
 future sessions. Slugs must match [a-z0-9][a-z0-9-]{0,63}.";
 
@@ -224,7 +226,7 @@ impl MemoryTool {
                 }
             }
         };
-        let scope = parsed.scope.unwrap_or(Scope::User);
+        let scope = parsed.scope.unwrap_or(Scope::Project);
         let dir = match scope {
             Scope::User => memory::user_memory_dir(),
             Scope::Project => memory::project_memory_dir(&ctx.cwd),
@@ -310,8 +312,8 @@ impl MemoryTool {
             Some(Scope::User) => vec![(Scope::User, user_dir)],
             Some(Scope::Project) => vec![(Scope::Project, project_dir)],
             None => vec![
-                (Scope::User, user_dir),
                 (Scope::Project, project_dir),
+                (Scope::User, user_dir),
             ],
         };
         let filename = format!("{slug}.md");
@@ -498,7 +500,7 @@ fn memory_input_schema() -> Value {
             "scope": {
                 "type": "string",
                 "enum": ["user", "project"],
-                "description": "Target scope: `user` (default for write/delete; global `~/.0xsy/memory`) or `project` (`<cwd>/.0xsy/memory`). Read prefers the project scope unless `scope` is given."
+                "description": "Target scope: `project` (default for read/write/delete; `<cwd>/.0xsy/memory`) or `user` (global `~/.0xsy/memory`). When omitted, operations target the project scope first; read/delete fall back to user memory only when no project memory with that slug exists."
             },
             "limit": {
                 "type": "integer",
@@ -861,6 +863,7 @@ mod tests {
                     "title": "Preferred editor",
                     "description": "User prefers Neovim keybindings",
                     "type": "user",
+                    "scope": "user",
                     "content": body
                 }),
                 &ctx,
@@ -955,6 +958,7 @@ mod tests {
                     "name": "user-editor-pref",
                     "title": "Editor preference v2",
                     "description": "Now uses Helix",
+                    "scope": "user",
                     "content": "Now uses Helix instead."
                 }),
                 &ctx,
@@ -1176,7 +1180,7 @@ mod tests {
         let tool = MemoryTool::new();
 
         // name accepts <slug>.md and is lowercased; description defaults to the first body
-        // line; type defaults to reference; scope defaults to user.
+        // line; type defaults to reference; scope defaults to project (same as read/delete).
         let long_first_line = format!("{} trailing words", "Default description ".repeat(5));
         let write = tool
             .call(
@@ -1190,14 +1194,16 @@ mod tests {
             .await
             .unwrap();
         assert!(!write.is_error, "{}", write.content);
-        assert!(write.content.contains("Saved memory \"my-note\" to user memory"), "{}", write.content);
-        let file = home.join("memory").join("my-note.md");
-        assert!(file.is_file());
+        assert!(write.content.contains("Saved memory \"my-note\" to project memory"), "{}", write.content);
+        let project_memory_dir = project.join(".0xsy").join("memory");
+        let file = project_memory_dir.join("my-note.md");
+        assert!(file.is_file(), "default write must target project memory: {}", file.display());
+        assert!(!home.join("memory").join("my-note.md").exists(), "user memory must stay untouched");
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("name: my-note"), "{text}");
         assert!(text.contains("  type: reference"), "{text}");
         assert!(text.contains("Default description"), "{text}");
-        let index = std::fs::read_to_string(home.join("memory").join("MEMORY.md")).unwrap();
+        let index = std::fs::read_to_string(project_memory_dir.join("MEMORY.md")).unwrap();
         assert!(index.contains("](my-note.md)"), "{index}");
         let description_line = index.lines().find(|line| line.contains("](my-note.md)")).unwrap();
         let desc = description_line.rsplit(" — ").next().unwrap();
@@ -1220,7 +1226,7 @@ mod tests {
         assert!(bad_type.is_error);
         assert!(bad_type.content.contains("invalid `type`"), "{}", bad_type.content);
 
-        // Project-only memory is deleted when no scope is given (user checked first, then project).
+        // Project-only memory is deleted when no scope is given (project scope is the default).
         let project_write = tool
             .call(
                 json!({
@@ -1244,6 +1250,30 @@ mod tests {
         assert!(delete.content.contains("from project memory"), "{}", delete.content);
         assert!(!project_file.exists());
 
+        // A user-only memory is still found by an omitted-scope delete (fallback after project).
+        let user_only = tool
+            .call(
+                json!({
+                    "action": "write",
+                    "name": "user-only",
+                    "scope": "user",
+                    "content": "user scoped body"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!user_only.is_error, "{}", user_only.content);
+        let user_file = home.join("memory").join("user-only.md");
+        assert!(user_file.is_file());
+        let delete = tool
+            .call(json!({"action": "delete", "filename": "user-only"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!delete.is_error, "{}", delete.content);
+        assert!(delete.content.contains("from user memory"), "{}", delete.content);
+        assert!(!user_file.exists());
+
         // Missing required fields are hard errors (Err/ToolError), invalid types are errors.
         assert!(tool.call(json!({"action": "write", "name": "x"}), &ctx).await.is_err());
         assert!(tool.call(json!({"action": "write", "name": "x", "content": "   "}), &ctx).await.is_err());
@@ -1256,6 +1286,74 @@ mod tests {
             .unwrap();
         assert!(read_missing.is_error);
         assert!(read_missing.content.contains("no memory named"), "{}", read_missing.content);
+    }
+
+    #[tokio::test]
+    async fn omitted_scope_targets_project_consistently_when_slug_exists_in_both_scopes() {
+        let _lock = lock_env().await;
+        let root = TempDir::new("memory-omitted-scope");
+        let home = root.path().join("oxsy-home");
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let _guard = EnvHomeGuard::set(&home);
+        let mut ctx = root.ctx();
+        ctx.cwd = project.clone();
+        let tool = MemoryTool::new();
+
+        for (scope, body) in [("user", "user body"), ("project", "project body")] {
+            let result = tool
+                .call(
+                    json!({
+                        "action": "write",
+                        "name": "shared",
+                        "title": "Shared",
+                        "description": "Shared desc",
+                        "scope": scope,
+                        "content": body
+                    }),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(!result.is_error, "{}", result.content);
+        }
+        let user_file = home.join("memory").join("shared.md");
+        let project_file = project.join(".0xsy").join("memory").join("shared.md");
+
+        // Read without scope sees the project copy.
+        let read = tool.call(json!({"action": "read", "filename": "shared"}), &ctx).await.unwrap();
+        assert_eq!(read.content, "project body");
+
+        // Write without scope updates the project copy only; user copy is untouched.
+        let write = tool
+            .call(
+                json!({
+                    "action": "write",
+                    "name": "shared",
+                    "title": "Shared project v2",
+                    "description": "updated project",
+                    "content": "project body v2"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!write.is_error, "{}", write.content);
+        assert!(write.content.contains("to project memory"), "{}", write.content);
+        assert!(std::fs::read_to_string(&project_file).unwrap().contains("project body v2"));
+        assert!(std::fs::read_to_string(&user_file).unwrap().contains("user body"));
+
+        // Delete without scope removes the project copy first; user copy remains.
+        let delete = tool.call(json!({"action": "delete", "filename": "shared"}), &ctx).await.unwrap();
+        assert!(!delete.is_error, "{}", delete.content);
+        assert!(delete.content.contains("from project memory"), "{}", delete.content);
+        assert!(!project_file.exists());
+        assert!(user_file.is_file(), "user memory must not be deleted while project copy existed");
+
+        // Now that only the user copy exists, omitted-scope read falls back to user memory.
+        let read = tool.call(json!({"action": "read", "filename": "shared"}), &ctx).await.unwrap();
+        assert_eq!(read.content, "user body");
     }
 
     #[tokio::test]

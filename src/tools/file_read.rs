@@ -15,6 +15,7 @@
 //!   10 MiB produce clear messages (or a note) instead of garbage.
 //! - Read-only and safe to run concurrently.
 
+use crate::permissions::normalize_permission_subject_path;
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolImage, ToolResult};
 use crate::tools::util::{
     display_path, input_schema_for, read_line_capped, resolve_path, strip_line_ending, truncate_line,
@@ -562,7 +563,11 @@ impl Tool for ReadTool {
     }
 
     fn permission_subject(&self, input: &serde_json::Value) -> Option<String> {
-        input.get("file_path").and_then(serde_json::Value::as_str).map(str::to_string)
+        input
+            .get("file_path")
+            .and_then(serde_json::Value::as_str)
+            .map(normalize_permission_subject_path)
+            .filter(|path| !path.is_empty())
     }
 
     async fn call(&self, input: serde_json::Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
@@ -724,7 +729,18 @@ impl Tool for ReadTool {
             let text = truncate_line(&text, MAX_LINE_CHARS);
             let entry = format!("{line_no:>6}\t{text}\n");
             let entry_chars = entry.chars().count();
-            if shown > 0 && out_chars.saturating_add(entry_chars) > char_budget {
+            if out_chars.saturating_add(entry_chars) > char_budget {
+                let remaining = char_budget.saturating_sub(out_chars);
+                if shown == 0 {
+                    // The first line itself may exceed the budget: keep a truncated prefix
+                    // (bounded by the remaining budget) and mark the budget hit below.
+                    if remaining > 0 {
+                        let prefix: String = entry.chars().take(remaining).collect();
+                        out.push_str(&prefix);
+                    }
+                    shown += 1;
+                    last_shown = line_no;
+                }
                 hit_budget = true;
                 break;
             }
@@ -928,6 +944,35 @@ mod tests {
         assert!(result.content.contains("offset="), "{}", result.content);
         assert!(result.content.starts_with("     1\trow-01\n"), "{}", result.content);
         assert!(!result.content.contains("row-50"), "{}", result.content);
+
+        // A first line larger than the budget is truncated to the remaining budget and marked.
+        let mut tiny_ctx = dir.ctx();
+        tiny_ctx.max_result_size_chars = 12;
+        let result = ReadTool::new()
+            .call(json!({"file_path": "long.txt"}), &tiny_ctx)
+            .await
+            .unwrap();
+        assert!(!result.is_error, "content: {}", result.content);
+        assert!(result.content.contains("output truncated at 12 chars"), "{}", result.content);
+        assert!(result.content.contains("offset=2"), "{}", result.content);
+        assert!(!result.content.contains("short"), "{}", result.content);
+        let prefix: String = result.content.chars().take(12).collect();
+        assert_eq!(prefix, "     1\txxxxx", "content: {}", result.content);
+        assert_eq!(result.summary.unwrap(), "read long.txt → lines 1-1 (truncated)");
+    }
+
+    #[test]
+    fn permission_subject_is_lexically_normalized() {
+        let tool = ReadTool::new();
+        assert_eq!(
+            tool.permission_subject(&json!({"file_path": "./secrets/key.txt"})),
+            Some("secrets/key.txt".to_string())
+        );
+        assert_eq!(
+            tool.permission_subject(&json!({"file_path": "src/../secrets/./key.txt"})),
+            Some("secrets/key.txt".to_string())
+        );
+        assert_eq!(tool.permission_subject(&json!({"file_path": "   "})), None);
     }
 
     #[test]

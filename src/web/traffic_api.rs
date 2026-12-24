@@ -1,9 +1,13 @@
 //! HTTP + SSE routes for network traffic (P3 + E5).
 //!
-//! * `GET /api/traffic` — newest-first summaries (`?since&limit&method&status&host&q&session_id&project_id`).
+//! * `GET /api/traffic` — newest-first summaries (`?since&limit&method&status&host&q&session_id&project_id&unassigned&owner`).
 //!   Invalid numeric query values -> `400 {"error":"..."}` (`status` is numeric HTTP status only).
-//!   `limit` defaults to 500, capped at 2000.
-//! * `GET /api/traffic/export.har` — HAR 1.2 download (`?session_id=&project_id=` filters
+//!   `unassigned` accepts `true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off` (invalid -> 400); when
+//!   true it selects entries with `project_id = null` and takes precedence over `project_id`
+//!   (matching `GET /api/vulns?unassigned=true`).
+//!   `limit` defaults to 500, capped at 2000. Response: `{entries, next, total, has_more, skipped}`
+//!   (`skipped` = matching entries omitted by `limit`; `has_more` = `skipped > 0`).
+//! * `GET /api/traffic/export.har` — HAR 1.2 download (`?session_id=&project_id=&unassigned=` filters
 //!   supported), with `Content-Disposition: attachment; filename="traffic.har"`.
 //! * `GET /api/traffic/{id}` — `TrafficDetail` (all Summary fields + `request` + `response` +
 //!   `error` + `frames` + `replayed_from`); non-numeric id -> 400, unknown id -> 404.
@@ -57,6 +61,19 @@ fn parse_query_u64(query: &HashMap<String, String>, key: &str) -> Result<Option<
     }
 }
 
+fn parse_query_bool(query: &HashMap<String, String>, key: &str) -> Result<bool, String> {
+    match query.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Ok(false),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(format!(
+                "invalid `{key}` `{raw}` (expected `true` or `false`)"
+            )),
+        },
+    }
+}
+
 fn parse_traffic_filters(
     query: &HashMap<String, String>,
     limit: usize,
@@ -69,6 +86,7 @@ fn parse_traffic_filters(
                 .map_err(|_| format!("invalid `status` `{raw}` (expected an HTTP status code 0..=65535)"))?,
         ),
     };
+    let unassigned = parse_query_bool(query, "unassigned")?;
     let clean_str = |key: &str| {
         query
             .get(key)
@@ -84,7 +102,22 @@ fn parse_traffic_filters(
         q: clean_str("q"),
         session_id: clean_str("session_id"),
         project_id: clean_str("project_id"),
+        unassigned,
         owner: clean_str("owner"),
+    })
+}
+
+/// Build the `GET /api/traffic` JSON body. `skipped` counts matching entries omitted by
+/// `limit`; `has_more` mirrors `skipped > 0` and `total` is the full match count.
+fn list_payload(entries: Vec<crate::traffic::TrafficSummary>, skipped: usize) -> serde_json::Value {
+    let next = entries.first().map(|e| e.id).unwrap_or(0);
+    let total = entries.len().saturating_add(skipped);
+    json!({
+        "entries": entries,
+        "next": next,
+        "total": total,
+        "has_more": skipped > 0,
+        "skipped": skipped,
     })
 }
 
@@ -108,9 +141,8 @@ async fn list_traffic(
         Ok(f) => f,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };
-    let entries = state.traffic.query(&filter);
-    let next = entries.first().map(|e| e.id).unwrap_or(0);
-    Json(json!({ "entries": entries, "next": next })).into_response()
+    let (entries, skipped) = state.traffic.query_page(&filter);
+    Json(list_payload(entries, skipped)).into_response()
 }
 
 async fn export_har(
@@ -267,4 +299,45 @@ async fn traffic_stream(State(state): State<Arc<WebState>>) -> Response {
     Sse::new(ReceiverStream::new(out_rx))
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traffic::{TrafficConfig, TrafficFilter, TrafficStore};
+
+    #[test]
+    fn list_payload_reports_total_has_more_and_skipped() {
+        let store = TrafficStore::new(TrafficConfig::default());
+        for i in 0..3u64 {
+            store.handle_notification(&json!({
+                "key": format!("k{i}"), "phase": "request",
+                "request": {
+                    "method": "GET", "url": format!("http://h.test/{i}"),
+                    "headers": {}, "timestamp_ms": 10 + i
+                }
+            }));
+        }
+        let filter = TrafficFilter { limit: 2, ..TrafficFilter::default() };
+        let (entries, skipped) = store.query_page(&filter);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(skipped, 1);
+        let v = list_payload(entries, skipped);
+        assert_eq!(v["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(v["next"], 3);
+        assert_eq!(v["total"], 3);
+        assert_eq!(v["has_more"], true);
+        assert_eq!(v["skipped"], 1);
+
+        let all = list_payload(store.query(&TrafficFilter::default()), 0);
+        assert_eq!(all["has_more"], false);
+        assert_eq!(all["skipped"], 0);
+        assert_eq!(all["total"], 3);
+
+        let empty = list_payload(Vec::new(), 0);
+        assert_eq!(empty["entries"], json!([]));
+        assert_eq!(empty["next"], 0);
+        assert_eq!(empty["has_more"], false);
+        assert_eq!(empty["skipped"], 0);
+    }
 }

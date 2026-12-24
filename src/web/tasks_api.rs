@@ -10,8 +10,10 @@
 //!   Bash tasks, cooperative cancel + `TaskRegistry::kill` for Agent tasks).
 
 use super::{SessionSlot, WebState};
-use crate::tasks::{TaskKind, TaskRegistry, TaskState, now_ms};
-use crate::tools::task_output::{DEFAULT_BASH_LIMIT_BYTES, read_bash_log};
+use crate::tasks::{TaskKind, TaskRegistry, TaskState, TaskStatus, now_ms};
+use crate::tools::task_output::{
+    DEFAULT_BASH_LIMIT_BYTES, read_bash_log, read_bash_log_once,
+};
 use crate::tools::task_stop::stop_bash_task_process;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -184,6 +186,45 @@ fn find_task_in_slots(state: &WebState, task_id: &str) -> Option<FoundTask> {
     None
 }
 
+/// Look up a historical (not in any live slot) task from its persisted Bash manifest
+/// (`<tasks_dir>/<task_id>.json`) or, when the manifest is missing, from its log file
+/// (`<tasks_dir>/<task_id>.log`). Returns `None` when neither exists.
+fn find_historical_task(task_id: &str) -> Option<TaskState> {
+    let dir = crate::tasks::bash_tasks_dir();
+    let manifest_path = dir.join(format!("{task_id}.json"));
+    if let Ok(bytes) = std::fs::read(&manifest_path)
+        && let Ok(mut manifest) =
+            serde_json::from_slice::<crate::tasks::InnerManifest>(&bytes)
+    {
+        if manifest.id.is_empty() {
+            manifest.id = task_id.to_string();
+        }
+        if manifest.id == task_id {
+            let interrupted = matches!(manifest.status.as_str(), "pending" | "running");
+            return Some(manifest.to_task_state(interrupted));
+        }
+    }
+    let log_path = dir.join(format!("{task_id}.log"));
+    if log_path.is_file() {
+        let mut task = TaskState::new_bash(task_id, "", dir, "", log_path);
+        // No manifest: treat the retained log as a finished historical task.
+        task.status = TaskStatus::Completed;
+        task.notified = true;
+        task.end_time = Some(now_ms());
+        return Some(task);
+    }
+    None
+}
+
+/// Session-scoped task routes require the task to belong to that session explicitly; tasks
+/// without a `session_id` are only readable through the global `/api/tasks/{id}/output` route.
+fn session_owner_matches(task: &TaskState, requested_session: Option<&str>) -> bool {
+    match requested_session {
+        None => true,
+        Some(session_id) => task.session_id.as_deref() == Some(session_id),
+    }
+}
+
 fn parse_offset(query: &HashMap<String, String>) -> Result<u64, String> {
     match query.get("offset").map(|s| s.trim()).filter(|s| !s.is_empty()) {
         None => Ok(0),
@@ -198,7 +239,7 @@ async fn get_task_output(
     Path(task_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    task_output_response(&state, &task_id, &query).await
+    task_output_response(&state, &task_id, &query, None).await
 }
 
 async fn get_session_task_output(
@@ -209,13 +250,14 @@ async fn get_session_task_output(
     if let Err(err) = crate::session::validate_session_id(&session_id) {
         return json_error(StatusCode::BAD_REQUEST, err.to_string());
     }
-    task_output_response(&state, &task_id, &query).await
+    task_output_response(&state, &task_id, &query, Some(&session_id)).await
 }
 
 async fn task_output_response(
     state: &WebState,
     task_id: &str,
     query: &HashMap<String, String>,
+    requested_session: Option<&str>,
 ) -> Response {
     if !is_valid_task_id(task_id) {
         return json_error(StatusCode::BAD_REQUEST, "invalid task id");
@@ -224,32 +266,51 @@ async fn task_output_response(
         Ok(offset) => offset,
         Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
     };
-    let Some(found) = find_task_in_slots(state, task_id) else {
-        return json_error(StatusCode::NOT_FOUND, "task not found");
-    };
-    if found.task.kind == TaskKind::Bash {
-        let slice = read_bash_log(
-            &found.registry,
-            &found.task,
-            offset,
-            DEFAULT_BASH_LIMIT_BYTES,
-            false,
-            0,
-        )
-        .await;
+    if let Some(found) = find_task_in_slots(state, task_id) {
+        if !session_owner_matches(&found.task, requested_session) {
+            return json_error(StatusCode::NOT_FOUND, "task not found");
+        }
+        if found.task.kind == TaskKind::Bash {
+            let slice = read_bash_log(
+                &found.registry,
+                &found.task,
+                offset,
+                DEFAULT_BASH_LIMIT_BYTES,
+                false,
+                0,
+                None,
+            )
+            .await;
+            return Json(json!({
+                "text": slice.text,
+                "next_offset": slice.next_offset,
+                "eof": slice.is_eof(),
+                "status": slice.status.as_str(),
+            }))
+            .into_response();
+        }
         return Json(json!({
-            "text": slice.text,
-            "next_offset": slice.next_offset,
-            "eof": slice.is_eof(),
-            "status": slice.status.as_str(),
+            "text": found.task.result.clone().unwrap_or_default(),
+            "next_offset": 0,
+            "eof": found.task.status.is_terminal(),
+            "status": found.task.status.as_str(),
         }))
         .into_response();
     }
+    // Historical tasks (e.g. after a server restart) are served from their persisted
+    // manifest / log file instead of 404.
+    let Some(task) = find_historical_task(task_id) else {
+        return json_error(StatusCode::NOT_FOUND, "task not found");
+    };
+    if !session_owner_matches(&task, requested_session) {
+        return json_error(StatusCode::NOT_FOUND, "task not found");
+    }
+    let slice = read_bash_log_once(&task, offset, DEFAULT_BASH_LIMIT_BYTES);
     Json(json!({
-        "text": found.task.result.clone().unwrap_or_default(),
-        "next_offset": 0,
-        "eof": found.task.status.is_terminal(),
-        "status": found.task.status.as_str(),
+        "text": slice.text,
+        "next_offset": slice.next_offset,
+        "eof": slice.is_eof(),
+        "status": slice.status.as_str(),
     }))
     .into_response()
 }
@@ -262,6 +323,10 @@ async fn stop_task(
         return json_error(StatusCode::BAD_REQUEST, "invalid task id");
     }
     let Some(found) = find_task_in_slots(&state, &task_id) else {
+        if find_historical_task(&task_id).is_some() {
+            // Persisted-only tasks have no live monitor/process in this server process.
+            return json_error(StatusCode::CONFLICT, "task is not running");
+        }
         return json_error(StatusCode::NOT_FOUND, "task not found");
     };
     let was_running = !found.task.status.is_terminal();
@@ -529,6 +594,7 @@ mod tests {
         std::fs::write(&log_path, content.as_bytes()).unwrap();
         let mut bt = make_bash_task("b-out-bash", "read me", &log_path, TaskStatus::Completed);
         bt.result = Some("summary".to_string());
+        bt.session_id = Some("sess-out-a".to_string());
         slot_a.tasks.register(bt);
         env.track_bash("b-out-bash");
 
@@ -703,5 +769,159 @@ mod tests {
         assert_eq!(finished.2["ended_at"], 700);
         assert_has_all_keys(&orphan.2);
         assert_has_all_keys(&finished.2);
+    }
+
+    #[tokio::test]
+    async fn historical_task_output_and_stop_use_persisted_manifest_and_log() {
+        let mut env = TestEnv::new();
+        let tasks_dir = crate::tasks::bash_tasks_dir();
+        std::fs::create_dir_all(&tasks_dir).unwrap();
+
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let hist_id = format!("b-hist-{suffix}");
+        let log_id = format!("b-histlog-{suffix}");
+        let running_id = format!("b-histrun-{suffix}");
+        env.track_bash(&hist_id);
+        env.track_bash(&log_id);
+        env.track_bash(&running_id);
+
+        // 1. Manifest + log: a completed historical Bash task.
+        let log_path = tasks_dir.join(format!("{hist_id}.log"));
+        std::fs::write(&log_path, "historical output\n中文第二行\n".as_bytes()).unwrap();
+        let manifest = json!({
+            "id": hist_id,
+            "command": "echo historical",
+            "cwd": env.dir.path(),
+            "description": "historical cmd",
+            "session_id": "sess-hist",
+            "project_id": null,
+            "start_time": 1_000u64,
+            "end_time": 2_000u64,
+            "duration_ms": 1_000u64,
+            "status": "completed",
+            "exit_code": 0
+        });
+        std::fs::write(
+            tasks_dir.join(format!("{hist_id}.json")),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let (status, body) = env.send("GET", &format!("/api/tasks/{hist_id}/output?offset=0")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["text"], "historical output\n中文第二行\n");
+        assert_eq!(body["status"], "completed");
+        assert_eq!(body["eof"], true);
+
+        // Session-scoped alias succeeds for the owning session and 404s for others.
+        let (status, body) = env
+            .send("GET", &format!("/api/sessions/sess-hist/tasks/{hist_id}/output"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["text"], "historical output\n中文第二行\n");
+        let (status, _) = env
+            .send("GET", &format!("/api/sessions/sess-other/tasks/{hist_id}/output"))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Filtering /api/tasks by session_id includes the persisted manifest row.
+        let (_, filtered) = env.send("GET", "/api/tasks?kind=bash&session_id=sess-hist").await;
+        let rows = filtered["tasks"].as_array().unwrap();
+        assert!(rows.iter().any(|r| r["id"] == hist_id), "{filtered}");
+        assert!(rows.iter().all(|r| r["session_id"] == "sess-hist"));
+        let (_, other) = env.send("GET", "/api/tasks?session_id=sess-other").await;
+        assert!(!other["tasks"].as_array().unwrap().iter().any(|r| r["id"] == hist_id));
+
+        // Stopping a historical (non-running) task -> 409 "task is not running", not 404.
+        let (status, body) = env.send("POST", &format!("/api/tasks/{hist_id}/stop")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, json!({"error": "task is not running"}));
+
+        // 2. Log file without manifest: still readable globally (200), never via a session route.
+        let log_only_path = tasks_dir.join(format!("{log_id}.log"));
+        std::fs::write(&log_only_path, "log only output\n").unwrap();
+        let (status, body) = env.send("GET", &format!("/api/tasks/{log_id}/output")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["text"], "log only output\n");
+        assert_eq!(body["eof"], true);
+        let (status, _) = env
+            .send("GET", &format!("/api/sessions/sess-hist/tasks/{log_id}/output"))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "task without session_id is global-only");
+        let (status, body) = env.send("POST", &format!("/api/tasks/{log_id}/stop")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, json!({"error": "task is not running"}));
+
+        // 3. Stale running manifest (server restarted) -> status failed, readable, stop 409.
+        let run_log = tasks_dir.join(format!("{running_id}.log"));
+        std::fs::write(&run_log, "partial\n").unwrap();
+        let running_manifest = json!({
+            "id": running_id,
+            "command": "sleep 30",
+            "description": "interrupted cmd",
+            "session_id": "sess-hist",
+            "start_time": 3_000u64,
+            "status": "running"
+        });
+        std::fs::write(
+            tasks_dir.join(format!("{running_id}.json")),
+            serde_json::to_vec(&running_manifest).unwrap(),
+        )
+        .unwrap();
+        let (status, body) = env.send("GET", &format!("/api/tasks/{running_id}/output")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["text"], "partial\n");
+        assert_eq!(body["status"], "failed");
+        assert_eq!(body["eof"], true);
+        let (status, _) = env.send("POST", &format!("/api/tasks/{running_id}/stop")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // Unknown task still 404s on both routes.
+        let (status, _) = env.send("GET", &format!("/api/tasks/b-missing-{suffix}/output")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = env.send("POST", &format!("/api/tasks/b-missing-{suffix}/stop")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn session_scoped_output_requires_matching_task_session_id() {
+        let env = TestEnv::new();
+        let slot_a = insert_slot(&env.state, "sess-owner-a");
+        let log_path = env.dir.path().join("scoped.log");
+        std::fs::write(&log_path, b"scoped output\n").unwrap();
+
+        let mut owned = make_bash_task("b-scoped-owned", "owned", &log_path, TaskStatus::Completed);
+        owned.session_id = Some("sess-owner-a".to_string());
+        slot_a.tasks.register(owned);
+
+        let mut orphan = make_bash_task("b-scoped-orphan", "orphan", &log_path, TaskStatus::Completed);
+        orphan.session_id = None;
+        slot_a.tasks.register(orphan);
+
+        // Matching session_id -> 200; mismatched session -> 404; global -> 200.
+        let (status, body) = env
+            .send("GET", "/api/sessions/sess-owner-a/tasks/b-scoped-owned/output")
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["text"], "scoped output\n");
+        let (status, _) = env
+            .send("GET", "/api/sessions/sess-other/tasks/b-scoped-owned/output")
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = env
+            .send("GET", "/api/tasks/b-scoped-owned/output")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Task without a session_id is readable only through the global route.
+        let (status, _) = env
+            .send("GET", "/api/sessions/sess-owner-a/tasks/b-scoped-orphan/output")
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, body) = env
+            .send("GET", "/api/tasks/b-scoped-orphan/output")
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["text"], "scoped output\n");
     }
 }

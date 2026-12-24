@@ -22,6 +22,13 @@ import type { ProjectInput, ProjectSummary, UpdateProjectInput } from "@/lib/typ
 import { errorMessage } from "@/lib/utils";
 
 const DEFAULT_COLOR_VALUE = "__default__";
+const NAME_MAX_CHARS = 80;
+const DESCRIPTION_MAX_CHARS = 500;
+
+/** Length in Unicode code points (matches backend Rust `str::chars().count()`). */
+function codePointLength(value: string): number {
+  return Array.from(value).length;
+}
 
 interface FormState {
   name: string;
@@ -82,15 +89,16 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
         setError("请输入项目名称");
         return;
       }
-      if (trimmedName.length > 80) {
-        setError("项目名称不能超过 80 个字符");
+      if (codePointLength(trimmedName) > NAME_MAX_CHARS) {
+        setError(`项目名称不能超过 ${NAME_MAX_CHARS} 个字符`);
         return;
       }
-      if (state.description.length > 500) {
-        setError("项目描述不能超过 500 个字符");
+      if (codePointLength(state.description) > DESCRIPTION_MAX_CHARS) {
+        setError(`项目描述不能超过 ${DESCRIPTION_MAX_CHARS} 个字符`);
         return;
       }
-      const color = colorTrimmed && colorTrimmed !== DEFAULT_COLOR_VALUE ? colorTrimmed : undefined;
+      const hasColor = Boolean(colorTrimmed && colorTrimmed !== DEFAULT_COLOR_VALUE);
+      const color = hasColor ? colorTrimmed : null;
       const cwd = state.cwd.trim();
       setSubmitting(true);
       setError(null);
@@ -99,7 +107,8 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
           ? await updateProject(editTarget.id, {
               name: trimmedName,
               description: state.description.trim(),
-              ...(color ? { color } : {}),
+              // Explicit null clears the custom color; the backend treats an omitted key as "unchanged".
+              color,
               ...(cwd ? { cwd } : {}),
             } satisfies UpdateProjectInput)
           : await createProject({
@@ -158,7 +167,6 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
               value={state.name}
               onChange={(event) => setState((prev) => ({ ...prev, name: event.target.value }))}
               autoFocus
-              maxLength={80}
               placeholder="例如：订单系统渗透测试"
               aria-label="项目名称"
               data-testid="project-name-input"
@@ -176,14 +184,15 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
               id="project-description"
               value={state.description}
               onChange={(event) => setState((prev) => ({ ...prev, description: event.target.value }))}
-              maxLength={500}
               rows={3}
               placeholder="可选：项目目标、范围或备注"
               aria-label="项目描述"
               data-testid="project-description-input"
               className="max-h-32 text-sm"
             />
-            <p className="text-right text-[11px] text-muted-foreground tabular-nums">{state.description.length}/500</p>
+            <p className="text-right text-[11px] text-muted-foreground tabular-nums">
+              {codePointLength(state.description)}/{DESCRIPTION_MAX_CHARS}
+            </p>
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-[1fr_auto]">
@@ -197,7 +206,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
                   <SelectValue placeholder="选择颜色" />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value={DEFAULT_COLOR_VALUE}>{isEdit ? "保持不变" : "默认颜色"}</SelectItem>
+                  <SelectItem value={DEFAULT_COLOR_VALUE}>{isEdit ? "默认颜色（清除）" : "默认颜色"}</SelectItem>
                   {PROJECT_COLOR_TOKENS.map((token) => (
                     <SelectItem key={token.value} value={token.value}>
                       <span

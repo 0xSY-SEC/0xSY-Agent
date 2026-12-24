@@ -8,6 +8,7 @@ import { findProjectById, projectColorHex } from "@/lib/projects";
 import {
   formatInteger,
   formatShare,
+  isFallbackModel,
   sharePercent,
   shortUsageId,
   usageChatHref,
@@ -29,14 +30,17 @@ export function UsageSourceBadge({ source, className }: { source: string | null 
   );
 }
 
-/** Project chip keeping the snapshot name even after a project was deleted. */
+/** Project chip: current store/filters name first, snapshot name as fallback when deleted. */
 export function UsageProjectLabel({
   projectId,
   projectName,
+  projectExists,
   className,
 }: {
   projectId: string | null | undefined;
   projectName?: string | null;
+  /** Backend hint: false when the project was deleted (no link, show a deleted marker). */
+  projectExists?: boolean;
   className?: string;
 }) {
   const { projects } = useAppStore();
@@ -56,8 +60,30 @@ export function UsageProjectLabel({
     );
   }
   const known = findProjectById(projects, projectId);
-  const name = (projectName ?? "").trim() || known?.name || "未知项目";
+  // Never let a stale snapshot override the live project name from the store / filters.
+  const name = known?.name || (projectName ?? "").trim() || "未知项目";
   const color = known ? projectColorHex(known.color) : "#64748b";
+  if (projectExists === false) {
+    return (
+      <span
+        className={cn(
+          "inline-flex min-w-0 max-w-[200px] items-center gap-1.5 text-xs text-muted-foreground",
+          className,
+        )}
+        title={`${name}（项目已删除） · ${projectId}`}
+        data-testid="usage-project-deleted"
+      >
+        <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: color }} aria-hidden="true" />
+        <span className="truncate">{name}</span>
+        <Badge
+          variant="outline"
+          className="h-4 shrink-0 rounded-md border-dashed px-1.5 text-[10px] font-normal text-muted-foreground"
+        >
+          已删除
+        </Badge>
+      </span>
+    );
+  }
   return (
     <AppLink
       href={`/projects/?project=${encodeURIComponent(projectId)}`}
@@ -87,7 +113,7 @@ export function UsageModelCell({
 }) {
   const short = shortModelName(model) || model;
   const requested = (requestedModel ?? "").trim();
-  const isFallback = Boolean(requested && model && requested !== model);
+  const isFallback = isFallbackModel({ model, requested_model: requestedModel ?? null, provider: provider ?? null });
   const sub = provider ? `${model} · ${provider}` : model;
   return (
     <div className="min-w-0 max-w-[260px] space-y-0.5">
@@ -163,21 +189,46 @@ export function UsageShareMeter({ value, total }: { value: number; total: number
   );
 }
 
-/** Clickable session title linking to `/chat/?project=<pid>&session=<sid>`. */
+/** Session title: links to `/chat/?project=<pid>&session=<sid>`, or plain text + deleted marker. */
 export function UsageSessionLink({
   sessionId,
   sessionTitle,
   projectId,
+  sessionExists,
   showId = false,
 }: {
   sessionId: string | null | undefined;
   sessionTitle?: string | null;
   projectId?: string | null;
+  /** Backend hint: false when the session was deleted (no link, show a deleted marker). */
+  sessionExists?: boolean;
   showId?: boolean;
 }) {
   const id = (sessionId ?? "").trim();
   if (!id) return <span className="text-muted-foreground">—</span>;
   const title = (sessionTitle ?? "").trim() || `会话 ${shortUsageId(id, 8)}`;
+  if (sessionExists === false) {
+    return (
+      <div
+        className="min-w-0 max-w-[220px]"
+        title={`会话已删除：${title}（${id}）`}
+        data-testid="usage-session-deleted"
+      >
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="block truncate text-[13px] text-muted-foreground">{title}</span>
+          <Badge
+            variant="outline"
+            className="h-4 shrink-0 rounded-md border-dashed px-1.5 text-[10px] font-normal text-muted-foreground"
+          >
+            已删除
+          </Badge>
+        </span>
+        {showId ? (
+          <span className="block truncate font-mono text-[10px] text-muted-foreground">{shortUsageId(id, 12)}</span>
+        ) : null}
+      </div>
+    );
+  }
   return (
     <AppLink
       href={usageChatHref(projectId, id)}

@@ -3,8 +3,16 @@
 //! Supports two transports:
 //! * `"reqwest"` (default): direct HTTP request from Rust with timeout (default 15000 ms),
 //!   optional `follow_redirects` (default false), optional `insecure_tls` (default false).
+//!   Redirects are followed manually hop-by-hop (max 10) and every hop target is re-validated
+//!   against the same SSRF/domain policy as the initial URL before any request is sent.
 //! * `"browser"`: executes an in-page `fetch(url, {method, headers, body, credentials:"include"})`
 //!   on the target pool instance's page via sidecar `act` `evaluate_js` (inherits browser cookies).
+//!   The in-page fetch uses `redirect: "manual"` and rejects redirect responses: the browser
+//!   cannot expose redirect targets for per-hop policy checks, so redirects must use `"reqwest"`.
+//!
+//! Explicit `body` strings may carry `body_encoding: "base64"` (or `is_base64: true`) to be
+//! decoded to raw bytes before sending; omitted `body` inherits the captured request body
+//! (preserving its original text/base64 encoding).
 //!
 //! Every successful upstream response (any HTTP status code, including 4xx/5xx) returns HTTP 200
 //! to callers and stores a new `source: "repeater"` entry in `TrafficStore` (emitting SSE `new`).
@@ -15,7 +23,7 @@ use super::{
     BodyEncoding, TrafficBody, TrafficStore, base64_decode, base64_encode, build_body_for_limit,
     is_textual_mime,
 };
-use crate::browser::policy::{check_url_policy_async, parse_url_parts};
+use crate::browser::policy::{BrowserPolicyConfig, check_url_policy_async, parse_url_parts};
 use crate::browser::pool::BrowserPool;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -23,6 +31,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_REPLAY_TIMEOUT_MS: u64 = 15_000;
+/// Maximum redirect hops followed by the manual reqwest redirect loop.
+pub const MAX_REPLAY_REDIRECTS: usize = 10;
 /// Upper bound on response bytes buffered in memory before the store's own cap is applied.
 const MAX_REPLAY_READ_BYTES: usize = 4 * 1024 * 1024;
 
@@ -64,6 +74,8 @@ pub struct ReplayInput {
     pub headers: Option<BTreeMap<String, String>>,
     /// `None` = field omitted (use original request body when `id` given); `Some(None)` = explicit null.
     pub body: Option<Option<String>>,
+    /// Encoding of an explicit `body` string (`text` default, or `base64`).
+    pub body_encoding: BodyEncoding,
     pub follow_redirects: bool,
     pub timeout_ms: u64,
     pub insecure_tls: bool,
@@ -71,6 +83,8 @@ pub struct ReplayInput {
     pub browser_session: Option<String>,
     /// Owning project id for the recorded replay entry (`None` = inherit/derive at call site).
     pub project_id: Option<String>,
+    /// Owner / caller id for the recorded replay entry (`None` = inherit from original entry).
+    pub owner: Option<String>,
     pub via: String,
 }
 
@@ -120,6 +134,42 @@ pub fn parse_replay_input(value: &Value) -> Result<ReplayInput, ReplayError> {
         Some(Value::String(s)) => Some(Some(s.clone())),
         Some(_) => return Err(ReplayError::bad_request("`body` must be a string or null")),
     };
+    // Explicit body encoding: `body_encoding: "text"|"base64"` (primary) or `is_base64: bool`
+    // alias. Only applies to an explicit `body`; omitted `body` inherits the captured encoding.
+    let body_encoding = {
+        let explicit = match obj.get("body_encoding").filter(|v| !v.is_null()) {
+            None => None,
+            Some(Value::String(s)) if s.eq_ignore_ascii_case("text") => Some(BodyEncoding::Text),
+            Some(Value::String(s)) if s.eq_ignore_ascii_case("base64") => Some(BodyEncoding::Base64),
+            Some(Value::String(other)) => {
+                return Err(ReplayError::bad_request(format!(
+                    "invalid `body_encoding` `{other}` (expected \"text\" or \"base64\")"
+                )));
+            }
+            Some(_) => {
+                return Err(ReplayError::bad_request(
+                    "`body_encoding` must be \"text\" or \"base64\"",
+                ));
+            }
+        };
+        let is_base64 = match obj.get("is_base64").filter(|v| !v.is_null()) {
+            None => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err(ReplayError::bad_request("`is_base64` must be a boolean")),
+        };
+        if let (Some(enc), Some(flag)) = (explicit, is_base64)
+            && (enc == BodyEncoding::Base64) != flag
+        {
+            return Err(ReplayError::bad_request(
+                "`body_encoding` and `is_base64` disagree (base64 vs text)",
+            ));
+        }
+        explicit.unwrap_or(if is_base64 == Some(true) {
+            BodyEncoding::Base64
+        } else {
+            BodyEncoding::Text
+        })
+    };
     let bool_field = |name: &str, default: bool| -> Result<bool, ReplayError> {
         match obj.get(name).filter(|v| !v.is_null()) {
             None => Ok(default),
@@ -159,6 +209,12 @@ pub fn parse_replay_input(value: &Value) -> Result<ReplayInput, ReplayError> {
         Some(Value::String(_)) => None,
         Some(_) => return Err(ReplayError::bad_request("`project_id` must be a string")),
     };
+    let owner = match obj.get("owner").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(Value::String(_)) => None,
+        Some(_) => return Err(ReplayError::bad_request("`owner` must be a string")),
+    };
     let via = match obj.get("via").filter(|v| !v.is_null()) {
         None => "reqwest".to_string(),
         Some(Value::String(s)) if s == "reqwest" || s == "browser" => s.clone(),
@@ -176,12 +232,14 @@ pub fn parse_replay_input(value: &Value) -> Result<ReplayInput, ReplayError> {
         url,
         headers,
         body,
+        body_encoding,
         follow_redirects,
         timeout_ms,
         insecure_tls,
         session_id,
         browser_session,
         project_id,
+        owner,
         via,
     })
 }
@@ -279,6 +337,7 @@ struct ResolvedReplay {
     session_id: Option<String>,
     browser_session: Option<String>,
     project_id: Option<String>,
+    owner: Option<String>,
     via: String,
     replayed_from: Option<u64>,
 }
@@ -335,10 +394,19 @@ fn resolve_input(
     // Explicit `body` (including explicit `null`) overrides the captured body.
     let body_overridden = input.body.is_some();
     let body = match &input.body {
-        Some(b) => b.as_ref().map(|s| ResolvedBody {
-            bytes: s.as_bytes().to_vec(),
-            encoding: BodyEncoding::Text,
-        }),
+        Some(b) => match b {
+            None => None,
+            Some(s) if input.body_encoding == BodyEncoding::Base64 => {
+                let bytes = base64_decode(s).map_err(|e| {
+                    ReplayError::bad_request(format!("`body` is not valid base64: {e}"))
+                })?;
+                Some(ResolvedBody { bytes, encoding: BodyEncoding::Base64 })
+            }
+            Some(s) => Some(ResolvedBody {
+                bytes: s.as_bytes().to_vec(),
+                encoding: BodyEncoding::Text,
+            }),
+        },
         None => match orig.as_ref().and_then(|d| d.request.as_ref()) {
             Some(r) => inherited_body(r)?,
             None => None,
@@ -380,6 +448,12 @@ fn resolve_input(
         .project_id
         .clone()
         .or_else(|| orig.as_ref().and_then(|d| d.summary.project_id.clone()));
+    // Explicit `owner` wins, then the original entry's owner (callers may override with the
+    // calling agent id, e.g. the `traffic_replay` tool sets `ctx.caller_id`).
+    let owner = input
+        .owner
+        .clone()
+        .or_else(|| orig.as_ref().and_then(|d| d.summary.owner.clone()));
 
     Ok(ResolvedReplay {
         method,
@@ -392,6 +466,7 @@ fn resolve_input(
         session_id,
         browser_session: input.browser_session.clone(),
         project_id,
+        owner,
         via: input.via.clone(),
         replayed_from: orig.as_ref().map(|d| d.summary.id),
     })
@@ -461,8 +536,13 @@ pub async fn execute_replay(
     let store = pool.traffic_store();
     let resolved = resolve_input(input, &store)?;
 
-    // SSRF / domain policy check before any outbound request (403 on rejection).
-    check_url_policy_async(&resolved.url, &pool.policy_config())
+    // SSRF / domain policy check before any outbound request (403 on rejection). Parse through
+    // the WHATWG URL parser first so host normalization (backslashes, userinfo, IDNA, ports)
+    // matches what reqwest/the browser will actually connect to.
+    let normalized_url = reqwest::Url::parse(resolved.url.trim())
+        .map_err(|e| ReplayError::bad_request(format!("invalid `url`: {e}")))?;
+    let policy = pool.policy_config();
+    check_url_policy_async(normalized_url.as_str(), &policy)
         .await
         .map_err(|reason| ReplayError::forbidden(format!("blocked by policy: {reason}")))?;
 
@@ -473,16 +553,55 @@ pub async fn execute_replay(
     }
 }
 
+fn remove_header_ci(headers: &mut BTreeMap<String, String>, name: &str) {
+    let keys: Vec<String> = headers
+        .keys()
+        .filter(|k| k.eq_ignore_ascii_case(name))
+        .cloned()
+        .collect();
+    for key in keys {
+        headers.remove(&key);
+    }
+}
+
+fn origin_key(url: &reqwest::Url) -> (String, String, Option<u16>) {
+    (
+        url.scheme().to_string(),
+        url.host_str().unwrap_or("").to_ascii_lowercase(),
+        url.port_or_known_default(),
+    )
+}
+
+/// Resolve a redirect `Location` against the current URL and run the full SSRF/domain policy
+/// check on the resulting target before any request is sent to it.
+async fn validate_redirect_target(
+    current: &reqwest::Url,
+    location: &str,
+    policy: &BrowserPolicyConfig,
+) -> Result<reqwest::Url, ReplayError> {
+    let next = current.join(location).map_err(|e| {
+        ReplayError::bad_gateway(format!("invalid redirect location `{location}`: {e}"))
+    })?;
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err(ReplayError::forbidden(format!(
+            "blocked by policy: redirect to unsupported scheme `{}`",
+            next.scheme()
+        )));
+    }
+    check_url_policy_async(next.as_str(), policy)
+        .await
+        .map_err(|reason| ReplayError::forbidden(format!("blocked by policy on redirect: {reason}")))?;
+    Ok(next)
+}
+
 async fn execute_reqwest(
     pool: &Arc<BrowserPool>,
     resolved: ResolvedReplay,
 ) -> Result<ReplaySuccess, ReplayError> {
+    // Always disable reqwest's automatic redirects: redirects are followed manually below so
+    // every hop target is re-validated against the SSRF/domain policy.
     let mut builder = reqwest::Client::builder()
-        .redirect(if resolved.follow_redirects {
-            reqwest::redirect::Policy::limited(10)
-        } else {
-            reqwest::redirect::Policy::none()
-        })
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(resolved.timeout_ms))
         .no_proxy();
     if resolved.insecure_tls {
@@ -492,25 +611,95 @@ async fn execute_reqwest(
         .build()
         .map_err(|e| ReplayError::internal(format!("failed to build HTTP client: {e}")))?;
 
-    let method = reqwest::Method::from_bytes(resolved.method.as_bytes())
+    let policy = pool.policy_config();
+    let deadline = Instant::now() + Duration::from_millis(resolved.timeout_ms);
+    let mut current_url = reqwest::Url::parse(resolved.url.trim())
+        .map_err(|e| ReplayError::bad_request(format!("invalid `url`: {e}")))?;
+    let mut current_method = reqwest::Method::from_bytes(resolved.method.as_bytes())
         .map_err(|_| ReplayError::bad_request("invalid HTTP method"))?;
-    let mut req_builder = client.request(method, &resolved.url);
-    for (k, v) in &resolved.headers {
-        let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
-            .map_err(|_| ReplayError::bad_request(format!("invalid header name `{k}`")))?;
-        let val = reqwest::header::HeaderValue::from_str(v)
-            .map_err(|_| ReplayError::bad_request(format!("invalid header value for `{k}`")))?;
-        req_builder = req_builder.header(name, val);
-    }
-    if let Some(b) = &resolved.body {
-        req_builder = req_builder.body(b.bytes.clone());
-    }
+    let mut current_headers = resolved.headers.clone();
+    let mut current_body: Option<Vec<u8>> = resolved.body.as_ref().map(|b| b.bytes.clone());
+    let mut redirects = 0usize;
 
     let start = Instant::now();
-    let resp = req_builder
-        .send()
-        .await
-        .map_err(|e| ReplayError::bad_gateway(format!("upstream request failed: {e}")))?;
+    let resp = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ReplayError::bad_gateway("upstream request timed out".to_string()));
+        }
+        let mut req_builder = client
+            .request(current_method.clone(), current_url.clone())
+            .timeout(remaining);
+        for (k, v) in &current_headers {
+            let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
+                .map_err(|_| ReplayError::bad_request(format!("invalid header name `{k}`")))?;
+            let val = reqwest::header::HeaderValue::from_str(v)
+                .map_err(|_| ReplayError::bad_request(format!("invalid header value for `{k}`")))?;
+            req_builder = req_builder.header(name, val);
+        }
+        if let Some(b) = &current_body {
+            req_builder = req_builder.body(b.clone());
+        }
+        let resp = req_builder
+            .send()
+            .await
+            .map_err(|e| ReplayError::bad_gateway(format!("upstream request failed: {e}")))?;
+        let status = resp.status();
+        let is_redirect = matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308);
+        if resolved.follow_redirects && is_redirect {
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(location) = location {
+                if redirects >= MAX_REPLAY_REDIRECTS {
+                    return Err(ReplayError::bad_gateway(format!(
+                        "too many redirects (max {MAX_REPLAY_REDIRECTS})"
+                    )));
+                }
+                let next_url = validate_redirect_target(&current_url, &location, &policy).await?;
+                // Standard redirect semantics: 307/308 preserve method + body; 303 switches to
+                // GET (except HEAD); 301/302 switch POST to GET.
+                let code = status.as_u16();
+                let mut drop_body = false;
+                if code == 303 {
+                    if current_method != reqwest::Method::HEAD {
+                        current_method = reqwest::Method::GET;
+                    }
+                    drop_body = true;
+                } else if (code == 301 || code == 302) && current_method == reqwest::Method::POST {
+                    current_method = reqwest::Method::GET;
+                    drop_body = true;
+                }
+                if drop_body {
+                    current_body = None;
+                    for h in [
+                        "content-length",
+                        "content-type",
+                        "transfer-encoding",
+                        "content-encoding",
+                        "expect",
+                    ] {
+                        remove_header_ci(&mut current_headers, h);
+                    }
+                }
+                // Recompute Host for the new target; never forward credentials cross-origin.
+                remove_header_ci(&mut current_headers, "host");
+                if origin_key(&next_url) != origin_key(&current_url) {
+                    for h in ["authorization", "cookie", "proxy-authorization"] {
+                        remove_header_ci(&mut current_headers, h);
+                    }
+                }
+                current_url = next_url;
+                redirects += 1;
+                continue;
+            }
+        }
+        break resp;
+    };
 
     let status = resp.status().as_u16();
     let status_text = resp
@@ -575,7 +764,7 @@ async fn execute_reqwest(
     );
     let req_body = build_replay_request_body(&resolved.headers, resolved.body.as_ref(), max_body);
     let store: &TrafficStore = &pool.traffic_store();
-    let summary = store.record_replay(
+    let summary = store.record_replay_with_owner(
         &resolved.method,
         &resolved.url,
         req_body,
@@ -589,6 +778,7 @@ async fn execute_reqwest(
         resolved.session_id.clone(),
         None,
         resolved.project_id.clone(),
+        resolved.owner.clone(),
     );
 
     Ok(ReplaySuccess {
@@ -596,6 +786,34 @@ async fn execute_reqwest(
         replayed_from: resolved.replayed_from,
         response_json: make_response_json(status, &status_text, &resp_headers, &resp_body, duration_ms),
     })
+}
+
+/// Build the in-page `fetch` script. `redirect: "manual"` prevents the browser from silently
+/// following redirects past the SSRF policy (an opaque redirect response is reported as a
+/// policy error instead; callers that need redirects should use `via: "reqwest"`).
+fn browser_fetch_script(
+    url: &str,
+    method: &str,
+    headers: &BTreeMap<String, String>,
+    body: Option<&ResolvedBody>,
+) -> String {
+    let url_lit = serde_json::to_string(url).unwrap_or_default();
+    let method_lit = serde_json::to_string(method).unwrap_or_default();
+    let headers_lit = serde_json::to_string(headers).unwrap_or_else(|_| "{}".into());
+    let (body_lit, body_is_base64) = match body {
+        None => ("null".to_string(), false),
+        Some(b) if b.encoding == BodyEncoding::Text && std::str::from_utf8(&b.bytes).is_ok() => {
+            let text = std::str::from_utf8(&b.bytes).unwrap_or("");
+            (serde_json::to_string(text).unwrap_or_else(|_| "null".into()), false)
+        }
+        Some(b) => (
+            serde_json::to_string(&base64_encode(&b.bytes)).unwrap_or_else(|_| "null".into()),
+            true,
+        ),
+    };
+    format!(
+        r#"(async () => {{ try {{ const __b = {body_lit}; const __b64 = {body_is_base64}; const __init = {{ method: {method_lit}, headers: {headers_lit}, credentials: "include", redirect: "manual" }}; if (__b !== null) __init.body = __b64 ? Uint8Array.from(atob(__b), c => c.charCodeAt(0)) : __b; const r = await fetch({url_lit}, __init); if (r.type === "opaqueredirect" || (r.status === 0 && r.type !== "opaque")) {{ return JSON.stringify({{ ok: false, redirect: true, error: "redirect blocked: browser replay cannot validate redirect targets; use via=reqwest" }}); }} const buf = await r.arrayBuffer(); const u8 = new Uint8Array(buf); let bin = ""; for (let i = 0; i < u8.length; i += 32768) {{ bin += String.fromCharCode.apply(null, u8.subarray(i, i + 32768)); }} const hs = {{}}; r.headers.forEach((v, k) => {{ hs[k] = hs[k] ? (hs[k] + ", " + v) : v; }}); return JSON.stringify({{ ok: true, status: r.status, status_text: r.statusText || "", headers: hs, body_base64: btoa(bin) }}); }} catch (e) {{ return JSON.stringify({{ ok: false, error: String((e && e.message) ? e.message : e) }}); }} }})()"#
+    )
 }
 
 async fn execute_in_browser(
@@ -611,22 +829,11 @@ async fn execute_in_browser(
         .map_err(|msg| ReplayError { status: 409, message: msg })?;
     inst.manager.touch_last_used();
 
-    let url_lit = serde_json::to_string(&resolved.url).unwrap_or_default();
-    let method_lit = serde_json::to_string(&resolved.method).unwrap_or_default();
-    let headers_lit = serde_json::to_string(&resolved.headers).unwrap_or_else(|_| "{}".into());
-    let (body_lit, body_is_base64) = match &resolved.body {
-        None => ("null".to_string(), false),
-        Some(b) if b.encoding == BodyEncoding::Text && std::str::from_utf8(&b.bytes).is_ok() => {
-            let text = std::str::from_utf8(&b.bytes).unwrap_or("");
-            (serde_json::to_string(text).unwrap_or_else(|_| "null".into()), false)
-        }
-        Some(b) => (
-            serde_json::to_string(&base64_encode(&b.bytes)).unwrap_or_else(|_| "null".into()),
-            true,
-        ),
-    };
-    let script = format!(
-        "(async () => {{ try {{ const __b = {body_lit}; const __b64 = {body_is_base64}; const __init = {{ method: {method_lit}, headers: {headers_lit}, credentials: \"include\" }}; if (__b !== null) __init.body = __b64 ? Uint8Array.from(atob(__b), c => c.charCodeAt(0)) : __b; const r = await fetch({url_lit}, __init); const buf = await r.arrayBuffer(); const u8 = new Uint8Array(buf); let bin = \"\"; for (let i = 0; i < u8.length; i += 32768) {{ bin += String.fromCharCode.apply(null, u8.subarray(i, i + 32768)); }} const hs = {{}}; r.headers.forEach((v, k) => {{ hs[k] = hs[k] ? (hs[k] + \", \" + v) : v; }}); return JSON.stringify({{ ok: true, status: r.status, status_text: r.statusText || \"\", headers: hs, body_base64: btoa(bin) }}); }} catch (e) {{ return JSON.stringify({{ ok: false, error: String((e && e.message) ? e.message : e) }}); }} }})()"
+    let script = browser_fetch_script(
+        &resolved.url,
+        &resolved.method,
+        &resolved.headers,
+        resolved.body.as_ref(),
     );
 
     let start = Instant::now();
@@ -662,6 +869,9 @@ async fn execute_in_browser(
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("in-page fetch rejected");
+        if obj.get("redirect").and_then(Value::as_bool) == Some(true) {
+            return Err(ReplayError::forbidden(format!("blocked by policy: {msg}")));
+        }
         return Err(ReplayError::bad_gateway(format!("in-page fetch failed: {msg}")));
     }
 
@@ -712,7 +922,7 @@ async fn execute_in_browser(
     let req_body = build_replay_request_body(&resolved.headers, resolved.body.as_ref(), max_body);
 
     let store: &TrafficStore = &pool.traffic_store();
-    let summary = store.record_replay(
+    let summary = store.record_replay_with_owner(
         &resolved.method,
         &resolved.url,
         req_body,
@@ -726,6 +936,7 @@ async fn execute_in_browser(
         resolved.session_id.clone().or_else(|| inst.session_id.clone()),
         Some(inst.key.clone()),
         resolved.project_id.clone(),
+        resolved.owner.clone(),
     );
 
     Ok(ReplaySuccess {
@@ -733,4 +944,109 @@ async fn execute_in_browser(
         replayed_from: resolved.replayed_from,
         response_json: make_response_json(status, &status_text, &resp_headers, &resp_body, duration_ms),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_replay_input_body_encoding_aliases_and_owner() {
+        // Default text encoding.
+        let text = parse_replay_input(&json!({"url": "http://example.com/", "body": "hi"})).unwrap();
+        assert_eq!(text.body_encoding, BodyEncoding::Text);
+        assert_eq!(text.owner, None);
+
+        // Explicit body_encoding base64.
+        let b64 = parse_replay_input(&json!({
+            "url": "http://example.com/", "body": "AAEC", "body_encoding": "BASE64"
+        }))
+        .unwrap();
+        assert_eq!(b64.body_encoding, BodyEncoding::Base64);
+
+        // is_base64 boolean alias.
+        let alias = parse_replay_input(&json!({
+            "url": "http://example.com/", "body": "AAEC", "is_base64": true
+        }))
+        .unwrap();
+        assert_eq!(alias.body_encoding, BodyEncoding::Base64);
+        let alias_false = parse_replay_input(&json!({
+            "url": "http://example.com/", "body": "AAEC", "is_base64": false
+        }))
+        .unwrap();
+        assert_eq!(alias_false.body_encoding, BodyEncoding::Text);
+
+        // Agreeing aliases are accepted; conflicting / invalid values are 400.
+        assert!(parse_replay_input(&json!({
+            "url": "http://example.com/", "body": "AAEC", "body_encoding": "base64", "is_base64": true
+        }))
+        .is_ok());
+        for bad in [
+            json!({"url": "http://example.com/", "body": "AAEC", "body_encoding": "base64", "is_base64": false}),
+            json!({"url": "http://example.com/", "body": "AAEC", "body_encoding": "hex"}),
+            json!({"url": "http://example.com/", "body": "AAEC", "body_encoding": 1}),
+            json!({"url": "http://example.com/", "body": "AAEC", "is_base64": "yes"}),
+            json!({"url": "http://example.com/", "owner": 5}),
+        ] {
+            let err = parse_replay_input(&bad).unwrap_err();
+            assert_eq!(err.status, 400, "{bad}: {err}");
+        }
+
+        let owned = parse_replay_input(&json!({
+            "url": "http://example.com/", "owner": " sub-7 ", "follow_redirects": true
+        }))
+        .unwrap();
+        assert_eq!(owned.owner.as_deref(), Some("sub-7"));
+        assert!(owned.follow_redirects);
+    }
+
+    #[tokio::test]
+    async fn redirect_targets_are_revalidated_against_policy() {
+        let policy = BrowserPolicyConfig { block_private: true, ..Default::default() };
+        let current = reqwest::Url::parse("http://8.8.8.8/a/b").unwrap();
+        // Relative redirect joins and passes the policy for a public IP.
+        let next = validate_redirect_target(&current, "../c?x=1", &policy).await.unwrap();
+        assert_eq!(next.as_str(), "http://8.8.8.8/c?x=1");
+
+        // Private/loopback, metadata (even with block_private=false) and non-http schemes are blocked.
+        for target in [
+            "http://127.0.0.1/admin",
+            "http://10.0.0.5/",
+            "http://[::1]/",
+            "http://169.254.169.254/latest/meta-data/",
+            "file:///etc/passwd",
+            "ftp://example.com/a",
+        ] {
+            let err = validate_redirect_target(&current, target, &policy).await.unwrap_err();
+            assert_eq!(err.status, 403, "{target}: {err}");
+            assert!(err.message.contains("policy"), "{target}: {err}");
+        }
+        let open = BrowserPolicyConfig { block_private: false, ..Default::default() };
+        let err = validate_redirect_target(&current, "http://169.254.169.254/", &open).await.unwrap_err();
+        assert_eq!(err.status, 403, "metadata always blocked: {err}");
+
+        // Allowlist applies to redirect hops too.
+        let allow = BrowserPolicyConfig {
+            allow_domains: vec!["8.8.8.8".into()],
+            block_private: true,
+            ..Default::default()
+        };
+        assert!(validate_redirect_target(&current, "http://8.8.8.8/ok", &allow).await.is_ok());
+        let err = validate_redirect_target(&current, "http://1.1.1.1/other", &allow).await.unwrap_err();
+        assert_eq!(err.status, 403, "{err}");
+    }
+
+    #[test]
+    fn browser_fetch_script_uses_manual_redirect_and_reports_opaque_redirect() {
+        let script = browser_fetch_script(
+            "http://example.com/api",
+            "POST",
+            &BTreeMap::from([("X-Test".to_string(), "1".to_string())]),
+            None,
+        );
+        assert!(script.contains("redirect: \"manual\""), "{script}");
+        assert!(script.contains("opaqueredirect"), "{script}");
+        assert!(script.contains("credentials: \"include\""), "{script}");
+        assert!(script.contains("fetch(\"http://example.com/api\""), "{script}");
+    }
 }

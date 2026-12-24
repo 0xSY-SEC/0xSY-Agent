@@ -243,6 +243,8 @@ async fn takeover_view_input_and_control_mode_enforcement() {
     let policy = BrowserPolicyConfig { block_private: false, ..Default::default() };
     let state = make_pool_state(&dir, Some(&fake.config()), policy, traffic);
     let app = router(state.clone());
+    std::fs::create_dir_all(&state.session_dir).unwrap();
+    std::fs::write(state.session_dir.join("t1.jsonl"), "").unwrap();
 
     // Invalid takeover modes -> 400 (also bad JSON / non-string mode).
     for bad in [
@@ -348,6 +350,8 @@ async fn browser_view_stream_sse_frames_control_and_stop_on_disconnect() {
         traffic,
     );
     let app = router(state.clone());
+    std::fs::create_dir_all(&state.session_dir).unwrap();
+    std::fs::write(state.session_dir.join("vs1.jsonl"), "").unwrap();
 
     let res = app
         .clone()
@@ -560,8 +564,12 @@ async fn traffic_har_and_curl_python_export_routes() {
             }
             "python" => assert!(content.starts_with("import requests") && content.contains("requests.request("), "{content}"),
             "har" => {
+                // Single-entry export is a valid HAR 1.2 document with one entry.
                 let hv: Value = serde_json::from_str(content).unwrap();
-                assert!(hv.get("request").is_some() && hv.get("response").is_some(), "{hv}");
+                assert_eq!(hv["log"]["version"], "1.2");
+                let entries = hv["log"]["entries"].as_array().unwrap();
+                assert_eq!(entries.len(), 1);
+                assert!(entries[0].get("request").is_some() && entries[0].get("response").is_some(), "{hv}");
             }
             _ => unreachable!(),
         }
@@ -899,20 +907,28 @@ async fn browser_pool_and_view_action_attribute_traffic_to_project() {
         Arc::new(TrafficStore::new(TrafficConfig::default())),
     );
     let app = router(state.clone());
+    std::fs::create_dir_all(&state.session_dir).unwrap();
+    std::fs::write(state.session_dir.join("proj-sess.jsonl"), "").unwrap();
+    let (st, _, pbody) = send(&app, post_json("/api/projects", json!({"name": "Proj 1"}))).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&pbody));
+    let proj_id = serde_json::from_slice::<Value>(&pbody).unwrap()["project"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Explicit project via the view action creates/retags the instance.
     let (st, _, _) = send(
         &app,
         post_json(
             "/api/browser/view/action",
-            json!({"action": "navigate", "session_id": "proj-sess", "url": "https://proj.test/", "project_id": "proj-1"}),
+            json!({"action": "navigate", "session_id": "proj-sess", "url": "https://proj.test/", "project_id": proj_id}),
         ),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
 
     let inst = state.browser_pool.find(Some("proj-sess"), None).unwrap();
-    assert_eq!(inst.manager.project_id().as_deref(), Some("proj-1"));
+    assert_eq!(inst.manager.project_id().as_deref(), Some(proj_id.as_str()));
 
     // Sidecar traffic notifications for this instance inherit the project.
     state.traffic.handle_notification_for_project(
@@ -921,15 +937,15 @@ async fn browser_pool_and_view_action_attribute_traffic_to_project() {
         Some(&inst.key),
         inst.manager.project_id().as_deref(),
     );
-    let rows = state.traffic.query(&TrafficFilter { project_id: Some("proj-1".into()), ..Default::default() });
+    let rows = state.traffic.query(&TrafficFilter { project_id: Some(proj_id.clone()), ..Default::default() });
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].project_id.as_deref(), Some("proj-1"));
+    assert_eq!(rows[0].project_id.as_deref(), Some(proj_id.as_str()));
 
     // Status exposes the instance project id.
     let (_, _, body) = send(&app, get("/api/browser/status")).await;
     let v: Value = serde_json::from_slice(&body).unwrap();
     let inst_row = v["instances"].as_array().unwrap().iter().find(|i| i["key"] == inst.key.as_str()).unwrap();
-    assert_eq!(inst_row["project_id"], "proj-1");
+    assert_eq!(inst_row["project_id"], proj_id.as_str());
 
     inst.manager.stop().await;
 }

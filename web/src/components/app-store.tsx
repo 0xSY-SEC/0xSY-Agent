@@ -78,6 +78,16 @@ interface AppStoreValue {
   selectedModelInfo: ModelInfo | null;
   /** Currently effective reasoning effort for the selected model (valid for its levels). */
   selectedEffort: string;
+  /**
+   * True when the user explicitly picked a model (persisted). False = following the global
+   * `meta.model`; ChatPage should only send a per-message `model` override when this is true.
+   */
+  modelExplicit: boolean;
+  /**
+   * True when the user explicitly picked a reasoning effort (persisted). False = following the
+   * global default; ChatPage should only send `reasoning_effort` when this is true.
+   */
+  effortExplicit: boolean;
   selectModel: (id: string) => void;
   selectEffort: (level: string) => void;
 }
@@ -99,6 +109,9 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   const [runningSessionId, setRunningSessionId] = React.useState<string | null>(null);
   const [storedModel, setStoredModel] = React.useState<string | null>(null);
   const [storedEffort, setStoredEffort] = React.useState<string | null>(null);
+  const storedModelRef = React.useRef<string | null>(null);
+  const storedEffortRef = React.useRef<string | null>(null);
+  const metaRef = React.useRef<Meta | null>(null);
 
   const metaSeqRef = React.useRef(0);
   const sessionsSeqRef = React.useRef(0);
@@ -111,23 +124,93 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
   // Hydrate persisted chat model/effort after mount (keeps SSR output deterministic).
   React.useEffect(() => {
-    setStoredModel(readStorage(REASONING_STORAGE_KEYS.model));
-    setStoredEffort(readStorage(REASONING_STORAGE_KEYS.effort));
+    const model = readStorage(REASONING_STORAGE_KEYS.model);
+    const effort = readStorage(REASONING_STORAGE_KEYS.effort);
+    storedModelRef.current = model;
+    storedEffortRef.current = effort;
+    setStoredModel(model);
+    setStoredEffort(effort);
   }, []);
+
+  const clearStoredSelection = React.useCallback((key: "model" | "effort") => {
+    try {
+      window.localStorage.removeItem(REASONING_STORAGE_KEYS[key]);
+    } catch {
+      // Storage unavailable — ignore.
+    }
+    if (key === "model") {
+      storedModelRef.current = null;
+      setStoredModel(null);
+    } else {
+      storedEffortRef.current = null;
+      setStoredEffort(null);
+    }
+  }, []);
+
+  /**
+   * Store a fresh `/api/meta` snapshot and drop persisted chat overrides that no longer make
+   * sense. A stored model/effort that vanished from the catalog, or that merely mirrored the
+   * previous global default, falls back to following the new global default ("explicit" only
+   * when the user's choice still differs from what the backend is configured with).
+   */
+  const applyMeta = React.useCallback(
+    (next: Meta) => {
+      const prev = metaRef.current;
+      metaRef.current = next;
+      setMeta(next);
+      if (typeof window === "undefined") return;
+
+      const nextModels = next.models ?? [];
+      const prevModels = prev?.models ?? [];
+      const defaultModelChanged = Boolean(prev) && prev?.model !== next.model;
+      const prevStoredModel = storedModelRef.current;
+      let keptModel = prevStoredModel;
+      if (prevStoredModel) {
+        const inCatalog = nextModels.some((entry) => entry.id === prevStoredModel);
+        const wasOldDefault = Boolean(prev?.model) && prevStoredModel === (prev?.model ?? "");
+        if (!inCatalog || (wasOldDefault && defaultModelChanged)) {
+          keptModel = null;
+          clearStoredSelection("model");
+        }
+      }
+
+      const savedEffort = storedEffortRef.current;
+      if (savedEffort) {
+        const effectiveModelId = keptModel ?? next.model ?? nextModels[0]?.id ?? "";
+        const effectiveModel = nextModels.find((entry) => entry.id === effectiveModelId) ?? null;
+        const levels = normalizeReasoningLevels(effectiveModel?.reasoning_levels);
+        const nextDefaultEffort = defaultEffortFor(next.reasoning_effort, levels);
+
+        const prevModelId = prevStoredModel ?? prev?.model ?? prevModels[0]?.id ?? "";
+        const prevModel = prevModels.find((entry) => entry.id === prevModelId) ?? null;
+        const prevDefaultEffort = prev
+          ? defaultEffortFor(prev.reasoning_effort, normalizeReasoningLevels(prevModel?.reasoning_levels))
+          : null;
+
+        const invalid = !levels.includes(savedEffort);
+        const mirroredOldDefault = prevDefaultEffort !== null && savedEffort === prevDefaultEffort;
+        const globalDefaultMoved = nextDefaultEffort !== prevDefaultEffort || defaultModelChanged;
+        if (invalid || (mirroredOldDefault && globalDefaultMoved)) {
+          clearStoredSelection("effort");
+        }
+      }
+    },
+    [clearStoredSelection],
+  );
 
   const refreshMeta = React.useCallback(async (): Promise<Meta | null> => {
     const seq = ++metaSeqRef.current;
     try {
       const next = await getMeta();
       if (seq !== metaSeqRef.current) return null;
-      setMeta(next);
+      applyMeta(next);
       setMetaError(false);
       return next;
     } catch {
       if (seq === metaSeqRef.current) setMetaError(true);
       return null;
     }
-  }, []);
+  }, [applyMeta]);
 
   const refreshProjects = React.useCallback(async (): Promise<ProjectSummary[] | null> => {
     const seq = ++projectsSeqRef.current;
@@ -386,6 +469,9 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     return defaultEffortFor(meta.reasoning_effort, selectedLevels);
   }, [meta, storedEffort, selectedLevels]);
 
+  const modelExplicit = Boolean(storedModel && meta?.models.some((entry) => entry.id === storedModel));
+  const effortExplicit = Boolean(storedEffort && selectedLevels.includes(storedEffort));
+
   const selectModel = React.useCallback(
     (id: string) => {
       if (!meta) return;
@@ -394,6 +480,8 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       const nextLevels = normalizeReasoningLevels(next.reasoning_levels);
       const current = storedEffort ?? selectedEffort ?? meta.reasoning_effort ?? "none";
       const nextEffort = nextLevels.includes(current) ? current : clampReasoningLevel(current, nextLevels);
+      storedModelRef.current = id;
+      storedEffortRef.current = nextEffort;
       setStoredModel(id);
       setStoredEffort(nextEffort);
       writeStorage(REASONING_STORAGE_KEYS.model, id);
@@ -405,6 +493,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   const selectEffort = React.useCallback(
     (level: string) => {
       if (!meta || !isValidReasoningLevel(level) || !selectedLevels.includes(level)) return;
+      storedEffortRef.current = level;
       setStoredEffort(level);
       writeStorage(REASONING_STORAGE_KEYS.effort, level);
     },
@@ -450,6 +539,8 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       selectedModel,
       selectedModelInfo,
       selectedEffort,
+      modelExplicit,
+      effortExplicit,
       selectModel,
       selectEffort,
     }),
@@ -482,6 +573,8 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       selectedModel,
       selectedModelInfo,
       selectedEffort,
+      modelExplicit,
+      effortExplicit,
       selectModel,
       selectEffort,
     ],

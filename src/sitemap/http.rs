@@ -9,7 +9,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -46,13 +46,37 @@ fn parse_usize_param(q: &HashMap<String, String>, key: &str) -> Result<Option<us
     }
 }
 
-fn param_flag(q: &HashMap<String, String>, key: &str, default_true: bool) -> bool {
-    match q.get(key).map(|s| s.trim().to_ascii_lowercase()) {
-        None => default_true,
-        Some(v) if v.is_empty() => default_true,
-        Some(v) if v == "1" || v == "true" => true,
-        Some(v) if v == "0" || v == "false" => false,
-        Some(_) => default_true,
+fn parse_flag_param(
+    q: &HashMap<String, String>,
+    key: &str,
+    default_true: bool,
+) -> Result<bool, String> {
+    match q.get(key).map(|s| s.trim()) {
+        None => Ok(default_true),
+        Some(raw) if raw.is_empty() => Ok(default_true),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(format!(
+                "invalid `{key}` `{raw}` (expected `true` or `false`)"
+            )),
+        },
+    }
+}
+
+/// Parse an optional body field: absent/null/blank -> `None`; non-string -> error.
+fn body_string(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err(format!("`{key}` must be a string")),
     }
 }
 
@@ -83,6 +107,14 @@ async fn children(
         Ok(v) => v.unwrap_or(120).clamp(1, 500),
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
+    let include_assets = match parse_flag_param(&q, "include_assets", false) {
+        Ok(v) => v,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let hide_third_party = match parse_flag_param(&q, "hide_third_party", true) {
+        Ok(v) => v,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
     let params = ChildrenParams {
         parent_kind: q.get("parent_kind").cloned().unwrap_or_default(),
         browser_instance: q.get("browser_instance").cloned().unwrap_or_default(),
@@ -93,8 +125,8 @@ async fn children(
         limit,
         q: clean_param(&q, "q"),
         source: clean_param(&q, "source").unwrap_or_else(|| "all".to_string()),
-        include_assets: param_flag(&q, "include_assets", false),
-        hide_third_party: param_flag(&q, "hide_third_party", true),
+        include_assets,
+        hide_third_party,
         project_id: clean_param(&q, "project_id"),
     };
     let store = state.browser_pool.sitemap_store();
@@ -116,15 +148,23 @@ async fn tree(
         Ok(v) => v.unwrap_or(100).clamp(1, 500),
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
+    let flat = match parse_flag_param(&q, "flat", false) {
+        Ok(v) => v,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let include_assets = match parse_flag_param(&q, "include_assets", false) {
+        Ok(v) => v,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
     let params = TreeParams {
         browser_instance: q.get("browser_instance").cloned().unwrap_or_default(),
         site: q.get("site").cloned().unwrap_or_default(),
         prefix: clean_param(&q, "prefix").unwrap_or_default(),
         script: clean_param(&q, "script"),
         q: clean_param(&q, "q"),
-        flat: param_flag(&q, "flat", false),
+        flat,
         source: clean_param(&q, "source").unwrap_or_else(|| "all".to_string()),
-        include_assets: param_flag(&q, "include_assets", false),
+        include_assets,
         sort: clean_param(&q, "sort").unwrap_or_else(|| "count".to_string()),
         offset,
         limit,
@@ -152,27 +192,52 @@ async fn detail(
 }
 
 async fn clear(State(state): State<Arc<WebState>>, body: Bytes) -> Response {
-    let parsed: Option<Value> = if body.is_empty() {
-        None
+    let obj: Map<String, Value> = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        Map::new()
     } else {
-        serde_json::from_slice(&body).ok().filter(Value::is_object)
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "request body must be a JSON object",
+                );
+            }
+            Err(e) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid JSON body: {e}"),
+                );
+            }
+        }
     };
-    let bi = parsed
-        .as_ref()
-        .and_then(|v| v.get("browser_instance"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let site = parsed
-        .as_ref()
-        .and_then(|v| v.get("site"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let bi = match body_string(&obj, "browser_instance") {
+        Ok(v) => v,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let site = match body_string(&obj, "site") {
+        Ok(v) => v,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let project_id = match body_string(&obj, "project_id") {
+        Ok(v) => v,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    if let Some(pid) = project_id.as_deref()
+        && state.projects.get(pid).is_none()
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown project_id `{pid}`"),
+        );
+    }
     let store = state.browser_pool.sitemap_store();
-    let cleared = store.clear_with_pool(&state.browser_pool, bi.as_deref(), site.as_deref());
+    let cleared = store.clear_with_pool_filtered(
+        &state.browser_pool,
+        bi.as_deref(),
+        site.as_deref(),
+        project_id.as_deref(),
+    );
     Json(json!({ "ok": true, "cleared": cleared })).into_response()
 }
 

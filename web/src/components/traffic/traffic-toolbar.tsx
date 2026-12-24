@@ -3,6 +3,7 @@
 import { Download, Loader2, Pause, Play, Search, Trash2 } from "lucide-react";
 import {
   isProjectFilterAll,
+  isUnassignedFilter,
   PROJECT_FILTER_ACTIVE,
   ProjectFilter,
   resolveProjectFilterId,
@@ -18,7 +19,7 @@ import { cn } from "@/lib/utils";
 import { VULN_CATEGORIES } from "@/lib/vulns";
 
 export type TrafficStatusFilter = "all" | "2xx" | "3xx" | "4xx" | "5xx" | "failed";
-export type TrafficVulnFilter = "all" | "confirmed" | "suspected" | "not_vulnerable" | "untested";
+export type TrafficVulnFilter = "all" | "confirmed" | "suspected" | "not_vulnerable" | "skipped" | "untested";
 export type TrafficConnectionState = "connecting" | "connected" | "reconnecting";
 
 const METHOD_OPTIONS = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"] as const;
@@ -44,6 +45,12 @@ export interface TrafficToolbarProps {
   query: string;
   hideStatic: boolean;
   clearing: boolean;
+  /** Count of matching entries omitted by the backend `limit` (`skipped` in GET /api/traffic). */
+  skippedCount?: number;
+  /** Full match count reported by the backend (`total` in GET /api/traffic; null on old backends). */
+  serverTotal?: number | null;
+  /** True when the backend reports more matching entries than were returned. */
+  hasMore?: boolean;
   onMethodChange: (value: string) => void;
   onStatusChange: (value: TrafficStatusFilter) => void;
   onSessionChange: (value: string) => void;
@@ -76,6 +83,9 @@ export function TrafficToolbar({
   query,
   hideStatic,
   clearing,
+  skippedCount = 0,
+  serverTotal = null,
+  hasMore = false,
   onMethodChange,
   onStatusChange,
   onSessionChange,
@@ -91,18 +101,23 @@ export function TrafficToolbar({
   const liveLabel = paused ? "实时更新已暂停" : live ? "实时捕获中" : "实时连接未就绪";
   const hasSessionFilter = sessionFilter !== "all";
   const safeSessionSegment = sessionFilter.replace(/[^A-Za-z0-9._-]/g, "_");
-  // Project scope for HAR export: a concrete project id is forwarded as `project_id`; «全部项目»
-  // (or «未归属», which the backend contract does not model) exports everything and relies on the
-  // client-side filter/未归属 chips instead of fabricating an unsupported query parameter.
+  // Project scope for HAR export: concrete project → `project_id`, «未归属» → `unassigned=true`,
+  // «全部项目» → no project parameter. All three are supported by `/api/traffic/export.har`.
   const exportProjectId = resolveProjectFilterId(projectFilter, activeProjectId);
   const projectAll = isProjectFilterAll(projectFilter, activeProjectId);
+  const projectUnassigned = isUnassignedFilter(projectFilter);
   const sessionHarUrl = hasSessionFilter
-    ? trafficHarDownloadUrl({ sessionId: sessionFilter, projectId: exportProjectId })
+    ? trafficHarDownloadUrl({
+        sessionId: sessionFilter,
+        projectId: exportProjectId,
+        unassigned: projectUnassigned,
+      })
     : "";
-  // Backend export supports session/project/owner/method/q; status class and hideStatic are client-only filters.
+  // Backend export supports session/project/unassigned/owner/method/q; status class and hideStatic are client-only filters.
   const filterHarUrl = trafficHarDownloadUrl({
     sessionId: hasSessionFilter ? sessionFilter : null,
     projectId: exportProjectId,
+    unassigned: projectUnassigned,
     owner: ownerFilter !== "all" ? ownerFilter : null,
     method: methodFilter !== "all" ? methodFilter : null,
     q: query.trim() || null,
@@ -116,9 +131,11 @@ export function TrafficToolbar({
   const filterHarFilename = hasBackendFilter ? "traffic-filtered.har" : "traffic.har";
   const projectScopeHint = projectAll
     ? "全部项目"
-    : exportProjectId
-      ? `项目 ${exportProjectId.slice(0, 8)}`
-      : "未归属（客户端）";
+    : projectUnassigned
+      ? "未归属"
+      : exportProjectId
+        ? `项目 ${exportProjectId.slice(0, 8)}`
+        : "全部项目";
 
   return (
     <div className="shrink-0 space-y-2.5 border-b bg-background px-3 py-2.5 sm:px-4" data-testid="traffic-toolbar">
@@ -151,13 +168,24 @@ export function TrafficToolbar({
             />
             <span className="hidden sm:inline">{paused ? "已暂停" : live ? "实时" : "未连接"}</span>
           </span>
-          {totalCount >= TRAFFIC_RECENT_LIMIT ? (
+          {totalCount >= TRAFFIC_RECENT_LIMIT || skippedCount > 0 || hasMore ? (
             <span
               className="text-[11px] text-amber-700 dark:text-amber-300"
               data-testid="traffic-limit-hint"
               title="后端 GET /api/traffic 默认只返回最近 500 条；可通过会话 / 来源 / 方法 / 搜索筛选缩小范围，或导出 HAR 获取完整记录"
             >
               仅显示最近 {TRAFFIC_RECENT_LIMIT} 条（后端上限；可用筛选缩小范围）
+            </span>
+          ) : null}
+          {skippedCount > 0 ? (
+            <span
+              className="text-[11px] text-amber-700 dark:text-amber-300"
+              data-testid="traffic-skipped-hint"
+              title="后端 GET /api/traffic 只返回最近的匹配记录，其余计入 skipped；可用筛选缩小范围，或导出 HAR 获取完整记录"
+            >
+              {serverTotal !== null
+                ? `共 ${serverTotal} 条匹配流量，已加载最近 ${totalCount} 条，另有 ${skippedCount} 条未加载`
+                : `另有 ${skippedCount} 条匹配流量超出返回上限未加载`}
             </span>
           ) : null}
         </div>
@@ -245,7 +273,7 @@ export function TrafficToolbar({
               href={filterHarUrl}
               download={filterHarFilename}
               data-testid="traffic-export-har-filter"
-              title={`按当前筛选导出 HAR（项目 / 方法 / 会话 / 来源 / 搜索；项目范围：${projectScopeHint}${hasBackendFilter ? "" : "；当前无筛选，等同全部流量"}）；「未归属」与状态类别、隐藏静态资源仅在本页生效，不包含在导出中`}
+              title={`按当前筛选导出 HAR（项目 / 方法 / 会话 / 来源 / 搜索；项目范围：${projectScopeHint}${hasBackendFilter ? "" : "；当前无筛选，等同全部流量"}）；状态类别、隐藏静态资源仅在本页生效，不包含在导出中`}
             >
               <Download className="size-3.5" />
               导出当前筛选 HAR
@@ -387,6 +415,7 @@ export function TrafficToolbar({
             <SelectItem value="confirmed">已确认</SelectItem>
             <SelectItem value="suspected">可疑</SelectItem>
             <SelectItem value="not_vulnerable">未发现</SelectItem>
+            <SelectItem value="skipped">跳过</SelectItem>
             <SelectItem value="untested">未测试</SelectItem>
           </SelectContent>
         </Select>

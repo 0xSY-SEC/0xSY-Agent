@@ -65,7 +65,8 @@ export interface ProjectInput {
 export interface UpdateProjectInput {
   name?: string;
   description?: string;
-  color?: string;
+  /** String sets the color; `null` explicitly clears it (leave undefined to keep unchanged). */
+  color?: string | null;
   cwd?: string;
 }
 
@@ -113,6 +114,10 @@ export interface SessionDetail {
   project_id?: string | null;
   project_name?: string | null;
   cwd?: string | null;
+  /** True while the session has an in-flight run (backend `GET /api/sessions/{id}`). */
+  running?: boolean;
+  /** True when the session has a queued message waiting for the next turn. */
+  has_pending?: boolean;
 }
 
 export interface Usage {

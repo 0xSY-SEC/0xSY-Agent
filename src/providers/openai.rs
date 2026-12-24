@@ -23,12 +23,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Model id prefix that routes a model to OpenAI (stripped before calling OpenAI).
 pub const OPENAI_MODEL_PREFIX: &str = "openai/";
-/// Default OpenAI API origin used when neither config nor `OPENAI_BASE_URL` is set.
-pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com";
+/// Default OpenAI API base URL used when neither OpenAI settings nor `OPENAI_BASE_URL` is set.
+pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 /// Maximum response body bytes read for error previews.
 const ERROR_BODY_READ_CAP: usize = 16 * 1024;
 /// Maximum characters of response body included in error messages.
 const ERROR_BODY_DISPLAY_CHARS: usize = 500;
+/// Connect timeout for OpenAI HTTP clients.
+pub const OPENAI_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Total request timeout (connect + headers + body) for OpenAI HTTP clients.
+pub const OPENAI_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Default idle timeout while waiting for the next streamed chunk from OpenAI.
+pub const OPENAI_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 fn default_retry_sleep() -> RetrySleepFn {
     std::sync::Arc::new(|delay_ms| {
@@ -38,8 +44,9 @@ fn default_retry_sleep() -> RetrySleepFn {
     })
 }
 
-/// Resolve the OpenAI API key: non-blank `OPENAI_API_KEY` env value first, then `cfg.api_key`.
-/// Returns `None` when neither is present.
+/// Resolve the OpenAI API key: non-blank `OPENAI_API_KEY` env value first, then the
+/// OpenAI-specific settings value (`openai_api_key`). Never falls back to `cfg.api_key` /
+/// `ANTHROPIC_API_KEY`. Returns `None` when neither is present.
 pub fn resolve_openai_api_key(env_key: Option<&str>, cfg_key: Option<&str>) -> Option<String> {
     env_key
         .map(str::trim)
@@ -58,18 +65,48 @@ pub fn strip_openai_prefix(model: &str) -> String {
         .to_string()
 }
 
-/// Resolve the OpenAI base URL (without trailing `/`) from config and `OPENAI_BASE_URL`.
+/// Resolve the OpenAI base URL (without trailing `/`) from OpenAI settings and
+/// `OPENAI_BASE_URL`.
 ///
-/// Non-empty `cfg.base_url` wins; `OPENAI_BASE_URL` fills in when `cfg.base_url` is empty;
-/// otherwise [`DEFAULT_OPENAI_BASE_URL`].
+/// Non-empty env wins; OpenAI settings (`openai_base_url`) fills in; otherwise
+/// [`DEFAULT_OPENAI_BASE_URL`]. Never reads the Anthropic `base_url` / `ANTHROPIC_BASE_URL`
+/// channel.
 pub fn resolve_openai_base_url(cfg_base_url: Option<&str>, env_base_url: Option<&str>) -> String {
-    for candidate in [cfg_base_url, env_base_url].into_iter().flatten() {
+    for candidate in [env_base_url, cfg_base_url].into_iter().flatten() {
         let trimmed = candidate.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
     }
     DEFAULT_OPENAI_BASE_URL.to_string()
+}
+
+/// Resolve the endpoint + API key for an OpenAI client. Only `OPENAI_BASE_URL` /
+/// `OPENAI_API_KEY` (environment) and the OpenAI-specific `cfg.openai_base_url` /
+/// `cfg.openai_api_key` settings are consulted; Anthropic credentials are never inherited.
+/// A missing key is a clear configuration error instead of falling back to `ANTHROPIC_API_KEY`.
+pub fn resolve_openai_config<F>(cfg: &Config, env: &F) -> Result<(String, String), LlmError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let env_base = env("OPENAI_BASE_URL");
+    let env_key = env("OPENAI_API_KEY");
+    let base_url = resolve_openai_base_url(cfg.openai_base_url.as_deref(), env_base.as_deref());
+    let api_key = resolve_openai_api_key(env_key.as_deref(), cfg.openai_api_key.as_deref())
+        .ok_or_else(|| {
+            LlmError::new(
+                "OpenAI API key is not configured: set OPENAI_API_KEY or settings `openai_api_key`                  (the Anthropic API key is never used for OpenAI requests)",
+            )
+        })?;
+    Ok((base_url, api_key))
+}
+
+fn build_openai_http_client() -> Result<reqwest::Client, LlmError> {
+    reqwest::Client::builder()
+        .connect_timeout(OPENAI_CONNECT_TIMEOUT)
+        .timeout(OPENAI_REQUEST_TIMEOUT)
+        .build()
+        .map_err(|err| LlmError::new(format!("failed to initialize OpenAI HTTP client: {err}")))
 }
 
 /// Build the chat completions endpoint URL from a base URL.
@@ -81,7 +118,7 @@ pub fn resolve_openai_base_url(cfg_base_url: Option<&str>, env_base_url: Option<
 pub fn chat_completions_url(base_url: &str) -> String {
     let base = base_url.trim().trim_end_matches('/');
     if base.is_empty() {
-        return format!("{DEFAULT_OPENAI_BASE_URL}/v1/chat/completions");
+        return format!("{DEFAULT_OPENAI_BASE_URL}/chat/completions");
     }
     if base.ends_with("/chat/completions") {
         return base.to_string();
@@ -515,6 +552,8 @@ struct StreamAccumulator {
     thinking: String,
     tool_calls: BTreeMap<u64, ToolCallAcc>,
     finish_reason: Option<String>,
+    /// Whether an SSE `[DONE]` sentinel was received.
+    saw_done: bool,
     prompt_tokens: i64,
     cache_read_tokens: i64,
     output_tokens: i64,
@@ -529,6 +568,7 @@ impl StreamAccumulator {
             thinking: String::new(),
             tool_calls: BTreeMap::new(),
             finish_reason: None,
+            saw_done: false,
             prompt_tokens: 0,
             cache_read_tokens: 0,
             output_tokens: 0,
@@ -576,6 +616,7 @@ impl StreamAccumulator {
             return Ok(false);
         }
         if trimmed == "[DONE]" {
+            self.saw_done = true;
             return Ok(true);
         }
         if !trimmed.starts_with('{') {
@@ -771,9 +812,15 @@ impl StreamAccumulator {
                 }
             }
             None => {
-                return Err(LlmError::new(
-                    "OpenAI response is incomplete: missing finish_reason (truncated stream)",
-                ));
+                // A stream that ended cleanly with `[DONE]` is complete even when the gateway
+                // omitted finish_reason; derive the stop reason from what was received.
+                if self.saw_done {
+                    if self.tool_calls.is_empty() { "end_turn" } else { "tool_use" }
+                } else {
+                    return Err(LlmError::new(
+                        "OpenAI response is incomplete: missing finish_reason (truncated stream)",
+                    ));
+                }
             }
         };
         let cache_read = self.cache_read_tokens.min(self.prompt_tokens).max(0);
@@ -1003,36 +1050,33 @@ pub struct OpenAiClient {
     max_tokens: i64,
     retry: LlmRetryConfig,
     sleep: RetrySleepFn,
+    /// Idle timeout while waiting for the next stream chunk.
+    stream_idle_timeout: Duration,
 }
 
 impl OpenAiClient {
-    /// Build a client from configuration (`cfg.model` `openai/` prefix stripped; `OPENAI_API_KEY`
-    /// env preferred over `cfg.api_key`; `cfg.base_url` preferred over `OPENAI_BASE_URL`).
+    /// Build a client from configuration (`cfg.model` `openai/` prefix stripped). Endpoint and
+    /// credentials come only from `OPENAI_BASE_URL` / `OPENAI_API_KEY` or the OpenAI-specific
+    /// settings (`cfg.openai_base_url` / `cfg.openai_api_key`); the Anthropic `cfg.base_url` /
+    /// `cfg.api_key` values are never used. A missing OpenAI key is a clear error.
     pub fn from_config(cfg: &Config) -> Result<Self, LlmError> {
         Self::from_config_with_sleep(cfg, default_retry_sleep())
     }
 
     /// Like [`OpenAiClient::from_config`] with an injectable backoff sleep function (tests).
     pub fn from_config_with_sleep(cfg: &Config, sleep: RetrySleepFn) -> Result<Self, LlmError> {
-        let base_url = resolve_openai_base_url(
-            cfg.base_url.as_deref(),
-            std::env::var("OPENAI_BASE_URL").ok().as_deref(),
-        );
-        let api_key = resolve_openai_api_key(
-            std::env::var("OPENAI_API_KEY").ok().as_deref(),
-            cfg.api_key.as_deref(),
-        );
-        let http = reqwest::Client::builder().build().map_err(|err| {
-            LlmError::new(format!("failed to initialize OpenAI HTTP client: {err}"))
-        })?;
+        let (base_url, api_key) =
+            resolve_openai_config(cfg, &|name| std::env::var(name).ok())?;
+        let http = build_openai_http_client()?;
         Ok(Self {
             http,
             base_url,
-            api_key,
+            api_key: Some(api_key),
             model: Mutex::new(strip_openai_prefix(&cfg.model)),
             max_tokens: cfg.max_tokens,
             retry: LlmRetryConfig::from_config(cfg),
             sleep,
+            stream_idle_timeout: OPENAI_STREAM_IDLE_TIMEOUT,
         })
     }
 
@@ -1044,9 +1088,7 @@ impl OpenAiClient {
         max_tokens: i64,
         retry: LlmRetryConfig,
     ) -> Result<Self, LlmError> {
-        let http = reqwest::Client::builder().build().map_err(|err| {
-            LlmError::new(format!("failed to initialize OpenAI HTTP client: {err}"))
-        })?;
+        let http = build_openai_http_client()?;
         Ok(Self::new_with_client(
             http,
             base_url,
@@ -1077,7 +1119,14 @@ impl OpenAiClient {
             max_tokens,
             retry,
             sleep,
+            stream_idle_timeout: OPENAI_STREAM_IDLE_TIMEOUT,
         }
+    }
+
+    /// Override the idle timeout applied while waiting for stream chunks (tests).
+    pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_idle_timeout = timeout;
+        self
     }
 
     /// Replace the retry / fallback configuration (builder style).
@@ -1424,6 +1473,18 @@ impl OpenAiClient {
         self.consume_sse_response(&mut response, model, on_text, on_thinking, cancel).await
     }
 
+    fn stream_timeout_failure(&self, progress: StreamProgress) -> AttemptFailure {
+        AttemptFailure {
+            reason: format!(
+                "OpenAI stream read timed out after {} ms (idle timeout)",
+                self.stream_idle_timeout.as_millis()
+            ),
+            retryable: true,
+            retry_after_ms: None,
+            progress,
+        }
+    }
+
     async fn consume_json_response(
         &self,
         response: &mut reqwest::Response,
@@ -1439,12 +1500,18 @@ impl OpenAiClient {
             }
             let chunk = match cancel {
                 Some(flag) => tokio::select! {
-                    result = response.chunk() => result,
+                    result = tokio::time::timeout(self.stream_idle_timeout, response.chunk()) => match result {
+                        Ok(chunk) => chunk,
+                        Err(_) => return Err(self.stream_timeout_failure(StreamProgress::default())),
+                    },
                     _ = wait_for_cancel(Arc::clone(flag)) => {
                         return Err(cancelled_failure(StreamProgress::default()));
                     }
                 },
-                None => response.chunk().await,
+                None => match tokio::time::timeout(self.stream_idle_timeout, response.chunk()).await {
+                    Ok(chunk) => chunk,
+                    Err(_) => return Err(self.stream_timeout_failure(StreamProgress::default())),
+                },
             };
             match chunk {
                 Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
@@ -1494,12 +1561,18 @@ impl OpenAiClient {
             }
             let chunk = match cancel {
                 Some(flag) => tokio::select! {
-                    result = response.chunk() => result,
+                    result = tokio::time::timeout(self.stream_idle_timeout, response.chunk()) => match result {
+                        Ok(chunk) => chunk,
+                        Err(_) => return Err(self.stream_timeout_failure(progress)),
+                    },
                     _ = wait_for_cancel(Arc::clone(flag)) => {
                         return Err(cancelled_failure(progress));
                     }
                 },
-                None => response.chunk().await,
+                None => match tokio::time::timeout(self.stream_idle_timeout, response.chunk()).await {
+                    Ok(chunk) => chunk,
+                    Err(_) => return Err(self.stream_timeout_failure(progress)),
+                },
             };
             let chunk = match chunk {
                 Ok(Some(chunk)) => chunk,
@@ -1635,13 +1708,26 @@ mod tests {
             chat_completions_url("https://gateway.example.com/openai/v1"),
             "https://gateway.example.com/openai/v1/chat/completions"
         );
+        assert_eq!(
+            chat_completions_url(DEFAULT_OPENAI_BASE_URL),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url(""),
+            "https://api.openai.com/v1/chat/completions"
+        );
     }
 
     #[test]
     fn base_url_api_key_and_prefix_resolution() {
+        // OPENAI_BASE_URL env wins over the OpenAI settings field.
         assert_eq!(
-            resolve_openai_base_url(Some("http://cfg/v1/"), Some("http://env")),
-            "http://cfg/v1"
+            resolve_openai_base_url(Some("http://settings/v1/"), Some("http://env")),
+            "http://env"
+        );
+        assert_eq!(
+            resolve_openai_base_url(Some("http://settings/v1/"), Some("  ")),
+            "http://settings/v1"
         );
         assert_eq!(
             resolve_openai_base_url(Some("   "), Some("http://env/v1/")),
@@ -1651,18 +1737,88 @@ mod tests {
         assert_eq!(resolve_openai_base_url(None, None), DEFAULT_OPENAI_BASE_URL);
 
         assert_eq!(
-            resolve_openai_api_key(Some(" sk-env "), Some("sk-cfg")).as_deref(),
+            resolve_openai_api_key(Some(" sk-env "), Some("sk-settings")).as_deref(),
             Some("sk-env")
         );
         assert_eq!(
-            resolve_openai_api_key(Some("   "), Some(" sk-cfg ")).as_deref(),
-            Some("sk-cfg")
+            resolve_openai_api_key(Some("   "), Some(" sk-settings ")).as_deref(),
+            Some("sk-settings")
         );
         assert_eq!(resolve_openai_api_key(None, Some("")), None);
 
         assert_eq!(strip_openai_prefix("openai/gpt-4.1"), "gpt-4.1");
         assert_eq!(strip_openai_prefix("deepseek-chat"), "deepseek-chat");
         assert_eq!(strip_openai_prefix(" openai/vendor/model "), "vendor/model");
+    }
+
+    #[test]
+    fn openai_config_resolution_isolated_from_anthropic_and_env_precedence() {
+        let anthropic_only = Config {
+            model: "openai/gpt-test".into(),
+            base_url: Some("http://anthropic-gw/v1".into()),
+            api_key: Some("sk-ant-settings".into()),
+            ..Config::default()
+        };
+        let anthropic_env = |name: &str| match name {
+            "ANTHROPIC_BASE_URL" => Some("http://anthropic-env/v1".into()),
+            "ANTHROPIC_API_KEY" => Some("sk-ant-env".into()),
+            _ => None,
+        };
+
+        // Only Anthropic credentials configured: the OpenAI key is missing and reported clearly;
+        // the Anthropic base URL / key are never used as a fallback.
+        let err = resolve_openai_config(&anthropic_only, &anthropic_env).unwrap_err();
+        assert!(err.message.contains("OPENAI_API_KEY"), "{}", err.message);
+        assert!(err.message.contains("never used"), "{}", err.message);
+        assert!(!err.message.contains("sk-ant"), "{}", err.message);
+
+        // OPENAI_* env wins and the two channels do not cross.
+        let openai_env = |name: &str| match name {
+            "ANTHROPIC_BASE_URL" => Some("http://anthropic-env/v1".into()),
+            "ANTHROPIC_API_KEY" => Some("sk-ant-env".into()),
+            "OPENAI_BASE_URL" => Some(" http://openai-env/v1/ ".into()),
+            "OPENAI_API_KEY" => Some(" sk-openai-env ".into()),
+            _ => None,
+        };
+        let (base, key) = resolve_openai_config(&anthropic_only, &openai_env).unwrap();
+        assert_eq!(base, "http://openai-env/v1");
+        assert_eq!(key, "sk-openai-env");
+
+        // OpenAI settings (`openai_base_url` / `openai_api_key`) work without env.
+        let openai_settings = Config {
+            model: "openai/gpt-test".into(),
+            base_url: Some("http://anthropic-gw/v1".into()),
+            api_key: Some("sk-ant-settings".into()),
+            openai_base_url: Some("http://openai-settings/v1/".into()),
+            openai_api_key: Some("sk-openai-settings".into()),
+            ..Config::default()
+        };
+        let (base, key) =
+            resolve_openai_config(&openai_settings, &(|_: &str| None::<String>)).unwrap();
+        assert_eq!(base, "http://openai-settings/v1");
+        assert_eq!(key, "sk-openai-settings");
+
+        // OpenAI env still beats OpenAI settings.
+        let (base, key) = resolve_openai_config(&openai_settings, &openai_env).unwrap();
+        assert_eq!(base, "http://openai-env/v1");
+        assert_eq!(key, "sk-openai-env");
+
+        // Default endpoint when only the key is configured.
+        let key_only = Config {
+            openai_api_key: Some("sk-only".into()),
+            ..Config::default()
+        };
+        let (base, key) =
+            resolve_openai_config(&key_only, &(|_: &str| None::<String>)).unwrap();
+        assert_eq!(base, DEFAULT_OPENAI_BASE_URL);
+        assert_eq!(key, "sk-only");
+
+        assert!(OPENAI_CONNECT_TIMEOUT >= Duration::from_secs(5));
+        assert!(OPENAI_CONNECT_TIMEOUT <= Duration::from_secs(15));
+        assert!(OPENAI_REQUEST_TIMEOUT >= Duration::from_secs(60));
+        assert!(OPENAI_REQUEST_TIMEOUT <= Duration::from_secs(120));
+        assert!(OPENAI_STREAM_IDLE_TIMEOUT >= Duration::from_secs(60));
+        assert!(OPENAI_STREAM_IDLE_TIMEOUT <= Duration::from_secs(120));
     }
 
     #[test]
@@ -2089,6 +2245,7 @@ mod tests {
         body: String,
         splits: Vec<usize>,
         truncated: bool,
+        delay_before_body: Duration,
     }
 
     impl MockResponse {
@@ -2100,6 +2257,7 @@ mod tests {
                 body,
                 splits: Vec::new(),
                 truncated: false,
+                delay_before_body: Duration::ZERO,
             }
         }
 
@@ -2111,6 +2269,7 @@ mod tests {
                 body: body.to_string(),
                 splits: Vec::new(),
                 truncated: false,
+                delay_before_body: Duration::ZERO,
             }
         }
 
@@ -2126,6 +2285,11 @@ mod tests {
 
         fn truncated(mut self) -> Self {
             self.truncated = true;
+            self
+        }
+
+        fn with_delay_before_body(mut self, delay: Duration) -> Self {
+            self.delay_before_body = delay;
             self
         }
     }
@@ -2205,6 +2369,7 @@ mod tests {
 
     async fn write_mock_response(socket: &mut TcpStream, reply: MockResponse) {
         let body_bytes = reply.body.as_bytes();
+        let delay_before_body = reply.delay_before_body;
         let declared =
             if reply.truncated { body_bytes.len() + 100_000 } else { body_bytes.len() };
         let mut head = format!(
@@ -2219,6 +2384,10 @@ mod tests {
         head.push_str("\r\n");
         if socket.write_all(head.as_bytes()).await.is_err() {
             return;
+        }
+        let _ = socket.flush().await;
+        if !delay_before_body.is_zero() {
+            tokio::time::sleep(delay_before_body).await;
         }
 
         let mut offsets: Vec<usize> =
@@ -2857,6 +3026,157 @@ mod tests {
         assert_eq!(compute_retry_delay_ms(&retry, 1, None, 1.0), 1_000);
         assert_eq!(compute_retry_delay_ms(&retry, 5, None, 1.0), 4_000);
         assert!((0.0..1.0).contains(&pseudo_random_fraction()));
+    }
+
+    #[tokio::test]
+    async fn http_done_without_finish_reason_accepts_text_and_tool_calls() {
+        // Text-only stream: no finish_reason anywhere, but [DONE] proves the stream completed.
+        let mut text_stream = String::new();
+        text_stream.push_str(&sse_data(json!({
+            "id": "chatcmpl-done-text",
+            "choices": [{"index": 0, "delta": {"content": "done via marker"}, "finish_reason": null}]
+        })));
+        text_stream.push_str(&sse_data(json!({
+            "id": "chatcmpl-done-text",
+            "choices": [],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 3}
+        })));
+        text_stream.push_str("data: [DONE]\n\n");
+        let server = spawn_mock_server(move |_idx, _b| MockResponse::sse(text_stream.clone())).await;
+        let (sleep, _d) = instant_sleep();
+        let client = test_openai_client(&server, "openai/mock-main", "k", 0, vec![], sleep);
+        let messages = vec![MessageParam::user("hi")];
+        let (result, text, _thinking, _notices) =
+            run_turn(&client, &messages, Vec::new(), None).await;
+        let resp = result.expect("[DONE] without finish_reason should be accepted");
+        assert_eq!(text, "done via marker");
+        assert_eq!(resp.stop_reason, Some(StopReason::EndTurn));
+        assert_eq!(resp.message.usage.input_tokens, 4);
+        assert_eq!(resp.message.usage.output_tokens, 3);
+
+        // Tool-call stream without finish_reason but with [DONE] is accepted as tool_use.
+        let mut tool_stream = String::new();
+        tool_stream.push_str(&sse_data(json!({
+            "id": "chatcmpl-done-tool",
+            "choices": [{
+                "index": 0,
+                "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call_done",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": "{\"command\":\"pwd\"}"}
+                }]},
+                "finish_reason": null
+            }]
+        })));
+        tool_stream.push_str("data: [DONE]\n\n");
+        let server = spawn_mock_server(move |_idx, _b| MockResponse::sse(tool_stream.clone())).await;
+        let (sleep, _d) = instant_sleep();
+        let client = test_openai_client(&server, "openai/mock-main", "k", 0, vec![], sleep);
+        let (result, _text, _thinking, _notices) =
+            run_turn(&client, &messages, Vec::new(), None).await;
+        let resp = result.expect("[DONE] tool_calls without finish_reason should be accepted");
+        assert_eq!(resp.stop_reason, Some(StopReason::ToolUse));
+        let tool = resp.message.tool_uses().next().expect("tool_use block");
+        assert_eq!(tool.id, "call_done");
+        assert_eq!(tool.name, "bash");
+        assert_eq!(tool.input, json!({"command": "pwd"}));
+    }
+
+    #[tokio::test]
+    async fn http_stream_idle_timeout_is_retryable() {
+        let server = spawn_mock_server(|index, _body| {
+            if index == 0 {
+                MockResponse::sse(text_sse_string(&["too late"], 1, 1))
+                    .with_delay_before_body(Duration::from_millis(400))
+            } else {
+                MockResponse::sse(text_sse_string(&["recovered"], 1, 1))
+            }
+        })
+        .await;
+        let (sleep, _delays) = instant_sleep();
+        let client = test_openai_client(&server, "openai/mock-main", "k", 1, vec![], sleep)
+            .with_stream_idle_timeout(Duration::from_millis(60));
+        let messages = vec![MessageParam::user("hi")];
+        let (result, text, _thinking, notices) =
+            run_turn(&client, &messages, Vec::new(), None).await;
+        let resp = result.expect("idle timeout must be retryable");
+        assert_eq!(resp.message.text(), "recovered");
+        assert_eq!(text, "recovered");
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].reason.contains("timed out"), "{}", notices[0].reason);
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn from_config_requires_openai_key_and_ignores_anthropic_credentials() {
+        let _guard = crate::mcp::integration_tests::OXSY_HOME_ENV_LOCK.lock().await;
+        struct RestoreEnv {
+            base: Option<String>,
+            key: Option<String>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                // SAFETY: guarded by OXSY_HOME_ENV_LOCK and restores the previous values.
+                unsafe {
+                    match &self.base {
+                        Some(v) => std::env::set_var("OPENAI_BASE_URL", v),
+                        None => std::env::remove_var("OPENAI_BASE_URL"),
+                    }
+                    match &self.key {
+                        Some(v) => std::env::set_var("OPENAI_API_KEY", v),
+                        None => std::env::remove_var("OPENAI_API_KEY"),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreEnv {
+            base: std::env::var("OPENAI_BASE_URL").ok(),
+            key: std::env::var("OPENAI_API_KEY").ok(),
+        };
+        // SAFETY: guarded by OXSY_HOME_ENV_LOCK above; restored by RestoreEnv::drop.
+        unsafe {
+            std::env::remove_var("OPENAI_BASE_URL");
+            std::env::remove_var("OPENAI_API_KEY");
+        }
+
+        let anthropic_only = Config {
+            model: "openai/gpt-test".into(),
+            base_url: Some("http://127.0.0.1:1/v1".into()),
+            api_key: Some("sk-ant-only".into()),
+            ..Config::default()
+        };
+        let err = OpenAiClient::from_config(&anthropic_only)
+            .err()
+            .expect("Anthropic credentials must not satisfy the OpenAI client");
+        assert!(err.message.contains("OPENAI_API_KEY"), "{}", err.message);
+        assert!(!err.message.contains("sk-ant-only"), "{}", err.message);
+
+        // OPENAI_* env is used and wins over the Anthropic base_url / api_key fields.
+        // SAFETY: guarded by OXSY_HOME_ENV_LOCK above; restored by RestoreEnv::drop.
+        unsafe {
+            std::env::set_var("OPENAI_BASE_URL", "http://127.0.0.1:9/v1/");
+            std::env::set_var("OPENAI_API_KEY", "sk-openai-env");
+        }
+        let client = OpenAiClient::from_config(&anthropic_only).unwrap();
+        assert_eq!(client.base_url(), "http://127.0.0.1:9/v1");
+        assert_eq!(client.endpoint_url(), "http://127.0.0.1:9/v1/chat/completions");
+
+        // Without env, the OpenAI-specific settings fields are used (still not Anthropic fields).
+        unsafe {
+            std::env::remove_var("OPENAI_BASE_URL");
+            std::env::remove_var("OPENAI_API_KEY");
+        }
+        let settings_cfg = Config {
+            model: "openai/gpt-test".into(),
+            base_url: Some("http://127.0.0.1:1/v1".into()),
+            api_key: Some("sk-ant-only".into()),
+            openai_base_url: Some("http://settings-openai/v1".into()),
+            openai_api_key: Some("sk-openai-settings".into()),
+            ..Config::default()
+        };
+        let client = OpenAiClient::from_config(&settings_cfg).unwrap();
+        assert_eq!(client.base_url(), "http://settings-openai/v1");
     }
 
     fn empty_sse_string() -> String {

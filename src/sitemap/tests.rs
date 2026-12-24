@@ -2364,3 +2364,412 @@ async fn site_map_tool_filters_by_caller_and_explicit_project() {
     // Different site -> empty; the tool returns total 0.
     assert_eq!(eps["total"], 0, "{eps}");
 }
+
+// ---------------------------------------------------------------------------
+// Review fixes: overview/tree count parity, session/project scope, project-scoped clear,
+// traffic reset reconciliation, newest-first traffic samples.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn overview_counts_match_tree_and_expose_project_ids() {
+    let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+    let store = mem_store(&traffic);
+    let tag = Tag { sid: Some("s1"), inst: Some("inst"), tab: Some("t"), owner: Some("main") };
+    let doc = ingest_traffic_project(
+        &traffic, "c-doc", "GET", "https://c.test/home", "Document", "text/html", 200,
+        "<html>", tag, 1000, Some("proj-a"),
+    );
+    feed_detail(&store, &traffic, doc);
+    let js = "fetch('/api/a/list'); fetch('/api/a/save'); fetch('/assets/logo.png');";
+    let jsid = ingest_traffic_project(
+        &traffic, "c-js", "GET", "https://c.test/app.js", "Script", "application/javascript", 200,
+        js, tag, 1100, Some("proj-a"),
+    );
+    feed_detail(&store, &traffic, jsid);
+    let xhr = ingest_traffic_project(
+        &traffic, "c-xhr", "GET", "https://c.test/api/secret/get", "XHR", "application/json", 403,
+        "{}", tag, 1200, Some("proj-a"),
+    );
+    feed_detail(&store, &traffic, xhr);
+    let pool = in_mem_pool(&traffic);
+
+    // 4 non-asset endpoints: /home (requested), /api/a/list + /api/a/save (hidden),
+    // /api/secret/get (requested, 403); the asset /assets/logo.png is excluded by default.
+    let tree = store.tree_json(Some(&pool), &tree_params("inst", "c.test")).unwrap();
+    assert_eq!(tree["total"], 4, "{tree}");
+    assert_eq!(tree["hidden_count"], 2, "{tree}");
+
+    let ov = store.overview_json_filtered(&pool, None, None, None, None);
+    let site = &ov["browsers"][0]["sites"][0];
+    assert_eq!(site["endpoint_count"], tree["total"], "overview endpoint_count == tree total");
+    assert_eq!(site["hidden_count"], tree["hidden_count"], "overview hidden_count == tree hidden_count");
+    assert_eq!(site["unauthorized_count"], 1);
+    assert_eq!(site["project_ids"], json!(["proj-a"]));
+    assert_eq!(ov["totals"]["endpoints"], 4);
+
+    // `include_assets=1` remains the explicit way to see the asset endpoint.
+    let mut ta = tree_params("inst", "c.test");
+    ta.include_assets = true;
+    assert_eq!(store.tree_json(Some(&pool), &ta).unwrap()["total"], 5);
+
+    // Same counts under a project scope across overview / tree / tool summaries.
+    let ov_a = store.overview_json_filtered(&pool, None, None, None, Some("proj-a"));
+    assert_eq!(ov_a["totals"]["sites"], 1);
+    assert_eq!(ov_a["browsers"][0]["sites"][0]["endpoint_count"], 4);
+    let mut tp = tree_params("inst", "c.test");
+    tp.project_id = Some("proj-a".to_string());
+    let tree_a = store.tree_json(Some(&pool), &tp).unwrap();
+    assert_eq!(tree_a["total"], 4);
+    assert_eq!(ov_a["browsers"][0]["sites"][0]["hidden_count"], tree_a["hidden_count"]);
+    let sums = store.site_summaries_filtered(None, None, None, Some("proj-a"));
+    assert_eq!(sums.len(), 1);
+    assert_eq!(sums[0].endpoints, 4);
+    assert_eq!(sums[0].hidden, 2);
+    assert_eq!(sums[0].unauthorized, 1);
+
+    // Another project sees nothing.
+    let ov_b = store.overview_json_filtered(&pool, None, None, None, Some("proj-b"));
+    assert_eq!(ov_b["totals"]["sites"], 0);
+}
+
+#[test]
+fn cross_project_session_scope_does_not_leak_shared_site() {
+    let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+    let store = mem_store(&traffic);
+    let tag_a = Tag { sid: Some("sess-A"), inst: Some("inst-shared"), tab: Some("t"), owner: Some("main") };
+    let tag_b = Tag { sid: Some("sess-B"), inst: Some("inst-shared"), tab: Some("t"), owner: Some("main") };
+    let a = ingest_traffic_project(
+        &traffic, "sh-a", "GET", "https://shared.test/a", "XHR", "application/json", 200,
+        "{}", tag_a, 1000, Some("proj-a"),
+    );
+    feed_detail(&store, &traffic, a);
+    let b = ingest_traffic_project(
+        &traffic, "sh-b", "GET", "https://shared.test/b", "XHR", "application/json", 200,
+        "{}", tag_b, 1100, Some("proj-b"),
+    );
+    feed_detail(&store, &traffic, b);
+    let pool = in_mem_pool(&traffic);
+
+    // Shared site accumulates both sessions and both projects.
+    let ov = store.overview_json(&pool, None, None, None);
+    let site = &ov["browsers"][0]["sites"][0];
+    let pids: Vec<&str> = site["project_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(pids, vec!["proj-a", "proj-b"]);
+
+    // Matching session + project sees the site.
+    let ok = store.overview_json_filtered(&pool, None, Some("sess-A"), None, Some("proj-a"));
+    assert_eq!(ok["totals"]["sites"], 1, "{ok}");
+    // Cross-project session deep link returns empty instead of leaking the shared site.
+    let cross = store.overview_json_filtered(&pool, None, Some("sess-A"), None, Some("proj-b"));
+    assert_eq!(cross["totals"]["sites"], 0, "{cross}");
+    assert_eq!(cross["browsers"], json!([]));
+    assert!(store.site_summaries_filtered(None, Some("sess-A"), None, Some("proj-b")).is_empty());
+    assert!(store.resolve_site_key_filtered(None, Some("sess-A"), Some("shared.test"), Some("proj-b")).is_none());
+    // Session scope without a project filter still sees the site.
+    let sess_only = store.overview_json_filtered(&pool, None, Some("sess-A"), None, None);
+    assert_eq!(sess_only["totals"]["sites"], 1);
+
+    // Tree/children accept the session id through `browser_instance`; cross-project scope must
+    // likewise be empty there.
+    let mut cross_tree = tree_params("sess-A", "shared.test");
+    cross_tree.project_id = Some("proj-b".to_string());
+    assert_eq!(store.tree_json(Some(&pool), &cross_tree).unwrap()["total"], 0);
+    let mut ok_tree = tree_params("sess-A", "shared.test");
+    ok_tree.project_id = Some("proj-a".to_string());
+    assert_eq!(store.tree_json(Some(&pool), &ok_tree).unwrap()["total"], 2);
+
+    let mut cross_ch = children_params("site", "sess-A", "shared.test");
+    cross_ch.project_id = Some("proj-b".to_string());
+    assert_eq!(store.children_json(Some(&pool), &cross_ch).unwrap()["total"], 0);
+    let mut ok_ch = children_params("site", "sess-A", "shared.test");
+    ok_ch.project_id = Some("proj-a".to_string());
+    assert_eq!(store.children_json(Some(&pool), &ok_ch).unwrap()["total"], 2);
+}
+
+#[test]
+fn project_scoped_clear_detaches_shared_site_and_keeps_other_project() {
+    let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+    let store = mem_store(&traffic);
+    let tag = Tag { sid: Some("s1"), inst: Some("inst"), tab: Some("t"), owner: Some("main") };
+    let a = ingest_traffic_project(
+        &traffic, "ps-a", "GET", "https://ps.test/a", "XHR", "application/json", 200,
+        "{}", tag, 1000, Some("proj-a"),
+    );
+    feed_detail(&store, &traffic, a);
+    let b = ingest_traffic_project(
+        &traffic, "ps-b", "GET", "https://ps.test/b", "XHR", "application/json", 200,
+        "{}", tag, 1100, Some("proj-b"),
+    );
+    feed_detail(&store, &traffic, b);
+    let pool = in_mem_pool(&traffic);
+    assert_eq!(store.site_summaries(None, None, None).len(), 1);
+
+    // Shared site: clearing proj-a only detaches the membership; proj-b keeps both endpoints.
+    let cleared = store.clear_with_pool_filtered(&pool, None, None, Some("proj-a"));
+    assert_eq!(cleared, 1, "shared site detachment counted once");
+    assert!(store.site_summaries_filtered(None, None, None, Some("proj-a")).is_empty());
+    let b_sites = store.site_summaries_filtered(None, None, None, Some("proj-b"));
+    assert_eq!(b_sites.len(), 1);
+    assert_eq!(b_sites[0].endpoints, 2);
+    let ov_b = store.overview_json_filtered(&pool, None, None, None, Some("proj-b"));
+    assert_eq!(ov_b["browsers"][0]["sites"][0]["project_ids"], json!(["proj-b"]));
+
+    // Clearing the last owning project removes the site entirely (2 endpoints, no scripts).
+    let cleared_b = store.clear_with_pool_filtered(&pool, None, None, Some("proj-b"));
+    assert_eq!(cleared_b, 2);
+    assert!(store.site_summaries(None, None, None).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn traffic_reset_reconciles_only_removed_project_sites() {
+    let dir = TempDir::new("sitemap-traffic-reset");
+    let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+    let pool = Arc::new(BrowserPool::new(
+        BrowserManagerConfig::default(),
+        traffic.clone(),
+        dir.path().join("profiles"),
+        dir.path().join("screenshots"),
+    ));
+    let store = pool.sitemap_store();
+    let tag_a = Tag { sid: Some("sess-A"), inst: Some("inst-A"), tab: Some("t"), owner: Some("main") };
+    let tag_b = Tag { sid: Some("sess-B"), inst: Some("inst-B"), tab: Some("t"), owner: Some("main") };
+    let doc_a = ingest_traffic_project(
+        &traffic, "ra-doc", "GET", "https://a.test/home", "Document", "text/html", 200,
+        "<html>", tag_a, 1000, Some("proj-a"),
+    );
+    let js_a = ingest_traffic_project(
+        &traffic, "ra-js", "GET", "https://a.test/app.js", "Script", "application/javascript", 200,
+        "fetch('/api/a/only');", tag_a, 1010, Some("proj-a"),
+    );
+    let doc_b = ingest_traffic_project(
+        &traffic, "rb-doc", "GET", "https://b.test/home", "Document", "text/html", 200,
+        "<html>", tag_b, 2000, Some("proj-b"),
+    );
+    let xhr_b = ingest_traffic_project(
+        &traffic, "rb-xhr", "GET", "https://b.test/api/b/keep", "XHR", "application/json", 200,
+        "{}", tag_b, 2010, Some("proj-b"),
+    );
+    for id in [doc_a, js_a, doc_b, xhr_b] {
+        feed_detail(&store, &traffic, id);
+    }
+    assert_eq!(store.site_summaries(None, None, None).len(), 2);
+
+    // Project-scoped traffic purge emits `clear` + remaining updates; only proj-a is pruned.
+    assert_eq!(traffic.remove_by_project("proj-a"), 2);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let s = store.site_summaries(None, None, None);
+            if s.len() == 1 && s[0].origin == "https://b.test" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("sitemap reconciled after project traffic purge");
+    let b_site = store.site_summaries(None, None, None)[0].clone();
+    assert_eq!(b_site.endpoints, 2, "b.test document + xhr survive");
+    let eps = store.site_endpoints_snapshot(&b_site.site_key);
+    assert!(eps.iter().any(|e| e.path == "/api/b/keep" && e.from_traffic));
+
+    // Detaching proj-b traffic (force delete without purge) must not wipe the roadmap either.
+    assert_eq!(traffic.clear_project("proj-b"), 2);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let after_detach = store.site_summaries(None, None, None);
+    assert_eq!(after_detach.len(), 1, "detach reset keeps existing sites");
+    assert_eq!(after_detach[0].origin, "https://b.test");
+    assert_eq!(after_detach[0].endpoints, 2);
+
+    // A full traffic clear still clears the roadmap.
+    traffic.clear();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if store.site_summaries(None, None, None).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("full traffic clear clears sitemap");
+}
+
+#[test]
+fn endpoint_traffic_ids_and_detail_samples_are_newest_first() {
+    let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+    let store = mem_store(&traffic);
+    let tag = Tag { sid: Some("s1"), inst: Some("inst"), tab: Some("t"), owner: Some("main") };
+    let older = ingest_traffic(
+        &traffic, "d-old", "GET", "https://d.test/api/item?id=1", "XHR", "application/json", 200,
+        "{}", tag, 1000,
+    );
+    feed_detail(&store, &traffic, older);
+    let newer = ingest_traffic(
+        &traffic, "d-new", "POST", "https://d.test/api/item?id=2", "XHR", "application/json", 201,
+        "{}", tag, 2000,
+    );
+    feed_detail(&store, &traffic, newer);
+    let pool = in_mem_pool(&traffic);
+    let ch = store.children_json(Some(&pool), &children_params("site", "inst", "d.test")).unwrap();
+    let node = &ch["nodes"][0];
+    assert_eq!(node["endpoint"]["traffic_ids"], json!([newer, older]));
+    let det = store.detail_json(&traffic, node["id"].as_str().unwrap()).unwrap();
+    let sample_ids: Vec<u64> = det["traffic_samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sample_ids, vec![newer, older]);
+    assert_eq!(det["traffic_samples"][0]["method"], "POST");
+    assert_eq!(det["node"]["endpoint"]["traffic_ids"], json!([newer, older]));
+}
+
+#[test]
+fn session_project_mapping_survives_persist_roundtrip() {
+    let dir = TempDir::new("sitemap-session-proj-persist");
+    let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+    let mut cfg = SitemapConfig::default();
+    cfg.persist = true;
+    cfg.persist_dir = dir.path().join("snaps");
+    std::fs::create_dir_all(&cfg.persist_dir).unwrap();
+    {
+        let store = SiteMapStore::new(cfg.clone(), traffic.clone());
+        let tag = Tag { sid: Some("sess-p"), inst: Some("inst-p"), tab: None, owner: None };
+        let a = ingest_traffic_project(
+            &traffic, "sp-a", "GET", "https://sp.test/a", "XHR", "application/json", 200,
+            "{}", tag, 1000, Some("proj-a"),
+        );
+        feed_detail(&store, &traffic, a);
+        store.persist_now();
+    }
+    let restored = SiteMapStore::new(cfg, traffic);
+    assert_eq!(
+        restored.site_summaries_filtered(None, Some("sess-p"), None, Some("proj-a")).len(),
+        1,
+        "session/project mapping survives reload"
+    );
+    assert!(
+        restored.site_summaries_filtered(None, Some("sess-p"), None, Some("proj-b")).is_empty(),
+        "cross-project session scope stays empty after reload"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_clear_validation_project_scope_and_filter_validation() {
+    let dir = TempDir::new("sitemap-http-clear-scope");
+    let state = make_web_state(&dir, true);
+    let cwd = dir.path().join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let proj_a = state
+        .projects
+        .create(&crate::projects::ProjectInput {
+            name: "Clear A".into(),
+            description: None,
+            color: None,
+            cwd: Some(cwd_str.clone()),
+        })
+        .unwrap();
+    let proj_b = state
+        .projects
+        .create(&crate::projects::ProjectInput {
+            name: "Clear B".into(),
+            description: None,
+            color: None,
+            cwd: Some(cwd_str),
+        })
+        .unwrap();
+    let tag_a = Tag { sid: Some("sa"), inst: Some("inst-a"), tab: Some("t"), owner: Some("main") };
+    let tag_b = Tag { sid: Some("sb"), inst: Some("inst-b"), tab: Some("t"), owner: Some("main") };
+    ingest_traffic_project(
+        &state.traffic, "ca", "GET", "https://a.test/home", "Document", "text/html", 200,
+        "<html>", tag_a, 1000, Some(&proj_a.id),
+    );
+    ingest_traffic_project(
+        &state.traffic, "cb", "GET", "https://b.test/home", "Document", "text/html", 200,
+        "<html>", tag_b, 2000, Some(&proj_b.id),
+    );
+    let store = state.browser_pool.sitemap_store();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ov = store.overview_json(&state.browser_pool, None, None, None);
+            if ov["totals"]["sites"] == json!(2) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("web traffic auto-indexed");
+    let app = router(state.clone());
+
+    // Invalid JSON / non-object / wrong field types / unknown project -> 400, nothing cleared.
+    for (body, needle) in [
+        ("{nope", "invalid JSON"),
+        ("[]", "JSON object"),
+        ("null", "JSON object"),
+        (r#"{"browser_instance":123}"#, "browser_instance"),
+        (r#"{"site":true}"#, "site"),
+        (r#"{"project_id":5}"#, "project_id"),
+        (r#"{"project_id":"missing"}"#, "unknown project_id"),
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/sitemap/clear")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{body}");
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            v["error"].as_str().unwrap_or("").contains(needle),
+            "{body}: {v}"
+        );
+    }
+    assert_eq!(
+        store.overview_json(&state.browser_pool, None, None, None)["totals"]["sites"],
+        2,
+        "rejected clear must not clear anything"
+    );
+
+    // Project-scoped clear removes only proj-a's site; proj-b keeps its data.
+    let (st, cl) = http_json(&app, "POST", "/api/sitemap/clear", Some(json!({"project_id": proj_a.id}))).await;
+    assert_eq!(st, StatusCode::OK, "{cl}");
+    assert_eq!(cl["ok"], true);
+    assert!(cl["cleared"].as_u64().unwrap() > 0);
+    let ov = store.overview_json(&state.browser_pool, None, None, None);
+    assert_eq!(ov["totals"]["sites"], 1, "{ov}");
+    let origins: Vec<&str> = ov["browsers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|b| b["sites"].as_array().unwrap())
+        .map(|s| s["origin"].as_str().unwrap())
+        .collect();
+    assert_eq!(origins, vec!["https://b.test"]);
+    let ov_b = store.overview_json_filtered(&state.browser_pool, None, None, None, Some(&proj_b.id));
+    assert_eq!(ov_b["totals"]["sites"], 1);
+    assert_eq!(ov_b["browsers"][0]["sites"][0]["project_ids"], json!([proj_b.id]));
+
+    // Invalid filter parameters -> 400 (instead of silently falling back to defaults).
+    for uri in [
+        "/api/sitemap/children?parent_kind=site&browser_instance=inst-b&site=b.test&view=bogus",
+        "/api/sitemap/children?parent_kind=site&browser_instance=inst-b&site=b.test&source=bogus",
+        "/api/sitemap/children?parent_kind=site&browser_instance=inst-b&site=b.test&include_assets=maybe",
+        "/api/sitemap/tree?browser_instance=inst-b&site=b.test&sort=bogus",
+        "/api/sitemap/tree?browser_instance=inst-b&site=b.test&source=bogus",
+        "/api/sitemap/tree?browser_instance=inst-b&site=b.test&flat=maybe",
+    ] {
+        let (st, v) = http_json(&app, "GET", uri, None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{uri}: {v}");
+        assert!(v["error"].is_string(), "{v}");
+    }
+}

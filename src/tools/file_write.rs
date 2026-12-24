@@ -7,6 +7,7 @@
 //! - Returns the number of bytes and lines written.
 //! - Not read-only and not safe for concurrent execution (file edits must be serialized).
 
+use crate::permissions::normalize_permission_subject_path;
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
 use crate::tools::util::{display_path, input_schema_for, resolve_path};
 use async_trait::async_trait;
@@ -73,7 +74,11 @@ impl Tool for WriteTool {
     }
 
     fn permission_subject(&self, input: &serde_json::Value) -> Option<String> {
-        input.get("file_path").and_then(serde_json::Value::as_str).map(str::to_string)
+        input
+            .get("file_path")
+            .and_then(serde_json::Value::as_str)
+            .map(normalize_permission_subject_path)
+            .filter(|path| !path.is_empty())
     }
 
     async fn call(&self, input: serde_json::Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
@@ -213,5 +218,15 @@ mod tests {
         assert!(!tool.is_read_only(&input));
         assert!(!tool.is_concurrency_safe(&input));
         assert_eq!(tool.name(), "write");
+    }
+
+    #[test]
+    fn permission_subject_is_lexically_normalized() {
+        let tool = WriteTool::new();
+        assert_eq!(
+            tool.permission_subject(&json!({"file_path": "./secrets/../secrets/key.txt"})),
+            Some("secrets/key.txt".to_string())
+        );
+        assert_eq!(tool.permission_subject(&json!({"file_path": ""})), None);
     }
 }

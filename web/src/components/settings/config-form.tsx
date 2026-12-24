@@ -44,10 +44,12 @@ const RESTART_REQUIRED_LABELS: Record<string, string> = {
 export interface ConfigFormProps {
   initialConfig: AppConfig;
   modelOptions: string[];
-  onSaved?: (config: AppConfig) => void;
+  onSaved?: (config: AppConfig) => void | Promise<void>;
+  /** Reports whether the form has unsaved edits (used to confirm reloads). */
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
-export function ConfigForm({ initialConfig, modelOptions, onSaved }: ConfigFormProps) {
+export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange }: ConfigFormProps) {
   const [snapshot, setSnapshot] = React.useState<AppConfig>(initialConfig);
   const [draft, setDraft] = React.useState<ConfigDraft>(() => draftFromConfig(initialConfig));
   const [saving, setSaving] = React.useState(false);
@@ -57,6 +59,14 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved }: ConfigFormP
   const errors = validateDraft(draft);
   const errorMessages = Object.values(errors);
   const valid = errorMessages.length === 0;
+
+  React.useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  React.useEffect(() => {
+    return () => onDirtyChange?.(false);
+  }, [onDirtyChange]);
 
   const modelChoices = React.useMemo(() => {
     const set = new Set<string>();
@@ -92,13 +102,28 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved }: ConfigFormP
       setDraft(draftFromConfig(nextSnapshot));
       const restart = serverConfig.restart_required ?? [];
       const restartLabels = restart.map((key) => RESTART_REQUIRED_LABELS[key] ?? key);
-      toast.success("配置已保存", {
-        description:
-          restartLabels.length > 0
-            ? `已即时热更新到运行中的会话；${restartLabels.join("、")}需重启 oxsy web 后生效`
-            : "改动已即时热更新到运行中的会话",
-      });
-      onSaved?.(nextSnapshot);
+      // Fields are optional on older backends: missing runtime_updated keeps the legacy wording.
+      const runtimeUpdated = serverConfig.runtime_updated;
+      const saved = serverConfig.saved !== false;
+      let description: string;
+      if (!saved) {
+        description = "后端未检测到需要写入的变更";
+      } else if (restartLabels.length > 0) {
+        description =
+          runtimeUpdated === false
+            ? `配置已保存；以下项需重启 oxsy web 后生效：${restartLabels.join("、")}`
+            : `已即时热更新到运行中的会话；${restartLabels.join("、")}需重启 oxsy web 后生效`;
+      } else if (runtimeUpdated === false) {
+        description = "配置已保存，需重启 oxsy web 后生效";
+      } else {
+        description = "改动已即时热更新到运行中的会话";
+      }
+      toast.success(saved ? "配置已保存" : "配置未变更", { description });
+      try {
+        await onSaved?.(nextSnapshot);
+      } catch {
+        // Refreshing store meta is best-effort and must not turn a saved config into a failure toast.
+      }
     } catch (error) {
       const message = errorMessage(error);
       setSaveError(message);

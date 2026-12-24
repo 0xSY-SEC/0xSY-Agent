@@ -1,7 +1,7 @@
 // Pure reducer translating SSE events into the chat timeline + streaming phase.
 
 import { summarizeInput } from "./format";
-import { toolResultText } from "./history";
+import { isContinuePromptText, toolResultText } from "./history";
 import { parseAgentResult } from "./subagent";
 import type {
   AssistantTextItem,
@@ -83,7 +83,8 @@ export type SendIntent = "send" | "queue" | "interrupt";
 export type RunAction =
   | { type: "reset"; items: TimelineItem[] }
   | { type: "send"; text: string; clientId?: string; intent?: SendIntent; images?: string[] }
-  | { type: "accepted"; clientId: string; accepted: "started" | "queued" }
+  /** `clientId` is optional: when a response omits `client_id`, fall back to the newest pending bubble. */
+  | { type: "accepted"; clientId?: string; accepted: "started" | "queued" }
   | { type: "event"; event: SseEvent }
   | { type: "fail"; message: string; clientId?: string }
   | { type: "idle" };
@@ -561,6 +562,9 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
 
     case "user_message": {
       const text = typeof event.text === "string" ? event.text : "";
+      // Backend-generated auto-continue prompt is bookkeeping, never a user bubble (also a safety
+      // net for older backends that still publish it as a `user_message` event).
+      if (isContinuePromptText(text)) return state;
       const clientId = typeof event.client_id === "string" && event.client_id ? event.client_id : undefined;
       const items = deliverUserBubble(state.items, { clientId, text, viaQueue: true, appendIfMissing: true });
       return items === state.items ? state : { ...state, items };
@@ -844,13 +848,36 @@ export function runReducer(state: RunState, action: RunAction): RunState {
       return { ...state, items: [...state.items, item] };
     }
     case "accepted": {
-      if (action.accepted !== "queued") return state;
-      const index = state.items.findIndex((item) => item.kind === "user" && item.clientId === action.clientId);
+      const items = state.items;
+      let index = -1;
+      if (action.clientId) {
+        index = items.findIndex((item) => item.kind === "user" && item.clientId === action.clientId);
+      }
+      if (index < 0 && !action.clientId) {
+        // No client id echoed: target the newest optimistic bubble still awaiting delivery.
+        for (let i = items.length - 1; i >= 0; i -= 1) {
+          const item = items[i];
+          if (item.kind !== "user" || item.status === undefined) continue;
+          if (item.status === "sending" || (action.accepted === "started" && item.status === "queued")) {
+            index = i;
+            break;
+          }
+        }
+      }
       if (index < 0) return state;
-      const current = state.items[index] as UserItem;
-      if (current.status !== "sending") return state;
-      const updated: UserItem = { ...current, status: "queued" };
-      return { ...state, items: [...state.items.slice(0, index), updated, ...state.items.slice(index + 1)] };
+      const current = items[index] as UserItem;
+      if (action.accepted === "queued") {
+        if (current.status !== "sending") return state;
+        const updated: UserItem = { ...current, status: "queued" };
+        return { ...state, items: [...items.slice(0, index), updated, ...items.slice(index + 1)] };
+      }
+      // `started`: the server began the run immediately (idle session, or an interrupt replaced
+      // the active run). Mark the bubble delivered right away so it never sticks at 发送中 when
+      // the matching `run_start` event is missed (e.g. a live-only stream attached after it fired).
+      if (current.status === "delivered") return state;
+      if (current.status !== "sending" && current.status !== "queued") return state;
+      const updated: UserItem = { ...current, status: "delivered", queuedDelivery: false };
+      return { ...state, items: [...items.slice(0, index), updated, ...items.slice(index + 1)] };
     }
     case "fail": {
       let items = state.items;

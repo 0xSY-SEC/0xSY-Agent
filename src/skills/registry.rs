@@ -32,6 +32,13 @@ const COMMIT_SKILL_WHEN_TO_USE: &str =
 const COMMIT_SKILL_BODY: &str = "\
 Create a git commit for the current changes in the repository.
 
+## Who executes
+
+- If you are the **main agent** (dispatch-only role): do NOT run these steps yourself. Launch one worker subagent with the `agent` tool (`subagent_type: \"general-purpose\"`, `run_in_background: false` so you can report the result this turn) and give it the complete commit instructions below, including the user's requested message and scope. Then relay the commit hash and message to the user.
+- If you are a **subagent** (a worker): execute the steps below directly with your own `bash` tool.
+
+## Steps
+
 1. Run `git status` and `git diff` (and `git diff --staged` if something is already staged) with the `bash` tool to understand what changed.
 2. Stage the relevant changes with `git add ...`. Prefer naming files explicitly and do not stage unrelated changes.
 3. Write a clear, concise commit message: a short imperative subject line (about 50 characters), then a blank line and a body explaining what changed and why when the change is non-trivial.
@@ -48,22 +55,30 @@ const WEB_RESEARCH_SKILL_BODY: &str = r#"# 联网搜索与网页调研方法论
 
 按「路由决策表」选择执行方式，再按目标站点套用「场景配方」，全程遵守「省 token 纪律」。
 
+## 零、执行角色（先看这里）
+
+- **主 Agent（dispatch-only 角色）**：不要直接调用 `web_search` / `web_fetch` / `browser` / `traffic_*`，也不要内联执行本流程。用 `agent` 工具派发子 Agent，并把目标、URL/关键词、交付物和引用要求写进子 Agent 的 prompt：
+  - 给定 URL 总结 / 简单事实 / 版本 / 新闻：派一个 `subagent_type: "general-purpose"` 子 Agent（同步 `run_in_background: false` 可在本轮拿结果；较长调研用后台），让它按配方执行并返回带来源 URL 的答案。
+  - 深度调研 / 多方案对比 / 大量阅读：用 `agent` 派 `subagent_type: "research"` 子 Agent（默认后台运行），可并行 2–3 个，各自负责不同信息源角度。
+  - 派出后台子 Agent 后先简短告知用户，不要在长 `task_output`（`block: true`）上空等；收到 `<task-notification>` 后再读取报告并汇总。用户明确要求等待时，才用较短的 `block: true` + 较小 `timeout_ms` 查看单个任务。
+- **子 Agent（research / general-purpose 等 worker）**：直接使用执行工具完成下列配方：`web_search`、`web_fetch`、`browser`、`traffic_query` / `traffic_get` / `traffic_replay` / `traffic_annotate`。
+
 ## 一、路由决策表
 
-| 用户请求类型 | 判断标准 | 路由与执行方式 |
+| 用户请求类型 | 判断标准 | 执行方式（主 Agent 派发；子 Agent 直接执行） |
 | --- | --- | --- |
-| 给定具体 URL 总结 / 提取 | 用户直接给了链接，要求总结、提取或解读内容 | 主 Agent 直接 `web_fetch`（长文带 `objective`），**不要派子 Agent** |
-| 简单事实 / 版本 / 新闻 | 1–3 次搜索即可回答的事实、版本号、近期新闻 | 主 Agent 直接 `web_search` + `web_fetch` 核实后回答并附来源 |
-| 深度调研 / 多方案对比 / 大量阅读 | 预计要读 5 篇以上网页、多框架/产品横向对比、全面舆情 | 用 `agent` 工具派 `subagent_type: "research"` 子 Agent（默认后台运行） |
+| 给定具体 URL 总结 / 提取 | 用户直接给了链接，要求总结、提取或解读内容 | 主 Agent 派一个 worker（`general-purpose` 或 `research`）；worker 直接 `web_fetch`（长文带 `objective`），无需浏览器 |
+| 简单事实 / 版本 / 新闻 | 1–3 次搜索即可回答的事实、版本号、近期新闻 | 主 Agent 派一个 worker；worker 直接 `web_search` + `web_fetch` 核实后回答并附来源 |
+| 深度调研 / 多方案对比 / 大量阅读 | 预计要读 5 篇以上网页、多框架/产品横向对比、全面舆情 | 主 Agent 用 `agent` 派 `subagent_type: "research"` 子 Agent（默认后台运行，可并行 2–3 个）；worker 直接执行 |
 
 ### 深度调研派发与汇总
 
 - 可把大问题拆成 2–3 个并行 `research` 子 Agent，各自负责不同信息源角度：例如一个查官方文档与发布说明、一个查 GitHub issue 里的实战坑、一个查 X 与社区评价。
 - 派出后台子 Agent 后，**先简短告知用户已在后台开始调研，不要空等**，也不要反复轮询空转。
 - 收到 `<task-notification>` 任务完成通知后，再读取各子 Agent 的带引用报告并汇总成最终答复。
-- 若用户明确要求立刻拿到结果、不愿后台等待，可用 `task_output` 阻塞等待指定任务完成后再汇总。
+- 若用户明确要求立刻拿到结果、不愿后台等待，可用 `block: true` 配合较短的 `timeout_ms` 等待指定任务完成后再汇总。
 
-## 二、场景配方
+## 二、场景配方（由执行的子 Agent 直接操作）
 
 ### GitHub（仓库 / 代码文件 / Issue / PR）
 
@@ -90,7 +105,7 @@ const WEB_RESEARCH_SKILL_BODY: &str = r#"# 联网搜索与网页调研方法论
 ### JS 重型站点与反爬页面
 
 - `web_fetch` 自带多级瀑布：本地 HTTP 提取 → jina 远程提取兜底（**内网 URL 自动跳过远程兜底以保护隐私**）→ 独立标签浏览器渲染兜底（返回里标 `Source: browser-render`）。大多数情况下先交给 `web_fetch` 走完整条瀑布即可，不要一上来就开 `browser` 重复抓取。
-- 若 `web_fetch` 最终仍返回薄页 / thin / blocked 内容或人工接管指引：先按提示告知用户页面需要登录或人机验证，请用户到 Web 控制台「浏览器画面」点「接管浏览器」完成验证，再用 `web_fetch`（带原 `objective` 或 `offset`）重试读取；必要时也可主 Agent 用 `browser` 的 `navigate` + `get_state` / `evaluate_js` 辅助查看页面状态。
+- 若 `web_fetch` 最终仍返回薄页 / thin / blocked 内容或人工接管指引：先按提示告知用户页面需要登录或人机验证，请用户到 Web 控制台「浏览器画面」点「接管浏览器」完成验证，再用 `web_fetch`（带原 `objective` 或 `offset`）重试读取；必要时再用 `browser` 的 `navigate` + `get_state` / `evaluate_js` 辅助查看页面状态。
 - **不要对同一 URL 无脑反复重试**：连续失败两次就换信息源（如官方镜像、GitHub 仓库内文档、缓存或其他报道），或如实说明该页暂时无法读取。
 
 ### 内网与本地页面
@@ -164,6 +179,9 @@ pub fn builtin_skills() -> Vec<SkillDefinition> {
 pub struct SkillRegistry {
     skills: Vec<SkillDefinition>,
     index: HashMap<String, usize>,
+    /// Working directory used to evaluate conditional `paths` globs. `None` for registries
+    /// built directly via [`SkillRegistry::from_skills`] (path-scoped skills are kept).
+    cwd: Option<PathBuf>,
 }
 
 impl SkillRegistry {
@@ -183,7 +201,7 @@ impl SkillRegistry {
     /// Like [`SkillRegistry::new`] but with an explicit user-level skills directory (used by
     /// tests to stay isolated from the real home directory). `None` skips the user layer.
     pub fn with_dirs(cwd: &Path, user_dir: Option<PathBuf>) -> Self {
-        let mut registry = Self::default();
+        let mut registry = Self { cwd: Some(cwd.to_path_buf()), ..Self::default() };
         for skill in builtin_skills() {
             registry.insert(skill);
         }
@@ -226,8 +244,21 @@ impl SkillRegistry {
     }
 
     /// Insert a skill, replacing any existing skill with the same name (the position of the
-    /// first occurrence is kept).
+    /// first occurrence is kept). Skills declaring conditional `paths` globs are skipped when
+    /// the registry's working directory does not match any of them (they are invisible to the
+    /// listing and uncallable through `get`).
     pub fn insert(&mut self, skill: SkillDefinition) {
+        if let Some(cwd) = self.cwd.as_deref()
+            && !skill_paths_allow_cwd(&skill.paths, cwd)
+        {
+            tracing::debug!(
+                skill = %skill.name,
+                paths = ?skill.paths,
+                cwd = %cwd.display(),
+                "skill paths do not match cwd; skill is inactive"
+            );
+            return;
+        }
         if let Some(&idx) = self.index.get(&skill.name) {
             self.skills[idx] = skill;
         } else {
@@ -269,6 +300,42 @@ impl SkillRegistry {
     pub fn render_listing(&self, char_budget: usize) -> String {
         render_skill_listing(&self.skills, char_budget)
     }
+}
+
+/// Whether a skill's conditional `paths` globs match `cwd` (empty `paths` always matches).
+///
+/// Patterns are matched against the cwd path and its trailing path suffixes, both as the
+/// directory itself and as "inside the directory" (`<suffix>/__probe__`), so patterns like
+/// `src/**` activate when cwd is `.../src` or below, while `**/src/**` or absolute patterns
+/// also work. `literal_separator` is disabled so `*` and `**` behave like typical path globs.
+fn skill_paths_allow_cwd(paths: &[String], cwd: &Path) -> bool {
+    if paths.is_empty() {
+        return true;
+    }
+    let absolute = cwd.to_string_lossy().replace('\\', "/");
+    let absolute = absolute.trim_end_matches('/');
+    let mut candidates: Vec<String> = Vec::new();
+    let mut suffix = absolute;
+    loop {
+        candidates.push(suffix.to_string());
+        candidates.push(format!("{suffix}/"));
+        candidates.push(format!("{suffix}/__probe__"));
+        match suffix.split_once('/') {
+            Some((_, rest)) if !rest.is_empty() => suffix = rest,
+            _ => break,
+        }
+    }
+    paths.iter().any(|pattern| {
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            return false;
+        }
+        let Ok(glob) = globset::GlobBuilder::new(pattern).literal_separator(false).build() else {
+            return false;
+        };
+        let matcher = glob.compile_matcher();
+        candidates.iter().any(|candidate| matcher.is_match(candidate))
+    })
 }
 
 /// Recursively collect `SKILL.md` files under `dir`, sorted by path.
@@ -480,6 +547,12 @@ mod tests {
         assert!(commit.body.contains("git status"));
         assert!(commit.body.contains("git diff"));
         assert!(commit.body.contains("git commit"));
+        // Dispatch-style body: main agent delegates via the `agent` tool; subagents execute
+        // directly (consistent with the dispatch-only main-agent role).
+        assert!(commit.body.contains("main agent"), "{}", commit.body);
+        assert!(commit.body.contains("`agent` tool"), "{}", commit.body);
+        assert!(commit.body.contains("subagent"), "{}", commit.body);
+        assert!(commit.body.contains("directly"), "{}", commit.body);
         assert!(commit.allowed_tools.contains(&"bash".to_string()));
         assert!(!commit.disable_model_invocation);
         assert!(commit.user_invocable);
@@ -505,6 +578,48 @@ mod tests {
         for needle in ["路由决策表", "场景配方", "省 token 纪律", "subagent_type: \"research\"", "<task-notification>", "SearchTimeline", "[offset=N]"] {
             assert!(web.body.contains(needle), "web-research body missing {needle}");
         }
+        // Main agent dispatches via the `agent` tool; subagents execute the recipes directly.
+        assert!(web.body.contains("主 Agent"), "{}", web.body);
+        assert!(web.body.contains("派发子 Agent"), "{}", web.body);
+        assert!(web.body.contains("子 Agent"), "{}", web.body);
+        assert!(web.body.contains("直接执行"), "{}", web.body);
+        assert!(web.body.contains("`agent` 工具"), "{}", web.body);
+        // No stale contradiction telling the main agent to execute directly.
+        assert!(!web.body.contains("不要派子 Agent"), "{}", web.body);
+        assert!(!web.body.contains("主 Agent 直接 `web_fetch`"), "{}", web.body);
+    }
+
+    #[test]
+    fn paths_glob_filters_skills_by_cwd() {
+        let root = TempDir::new("paths-filter");
+        let cwd = root.path().join("src");
+        let skills_dir = cwd.join(".0xsy").join("skills");
+        write_skill(
+            &skills_dir.join("src-only"),
+            "---\nname: src-only\ndescription: matches src cwd\npaths: [\"src/**\"]\n---\nbody\n",
+        );
+        write_skill(
+            &skills_dir.join("docs-only"),
+            "---\nname: docs-only\ndescription: does not match\npaths: [\"docs/**\"]\n---\nbody\n",
+        );
+        write_skill(
+            &skills_dir.join("always"),
+            "---\nname: always\ndescription: unconditional\n---\nbody\n",
+        );
+        let registry = SkillRegistry::with_dirs(&cwd, None);
+        assert!(registry.get("src-only").is_some(), "matching paths skill is visible: {:?}", registry.names());
+        assert!(registry.get("docs-only").is_none(), "non-matching paths skill is hidden");
+        assert!(registry.get("always").is_some());
+        let listing = registry.render_listing(10_000);
+        assert!(listing.contains("src-only"), "{listing}");
+        assert!(!listing.contains("docs-only"), "{listing}");
+        assert_eq!(registry.names(), vec!["commit", "web-research", "always", "src-only"]);
+
+        // from_skills has no cwd context and keeps path-scoped definitions for direct tests.
+        let mut direct_skill = skill("scoped", "scoped", SkillSource::Project);
+        direct_skill.paths = vec!["docs/**".to_string()];
+        let direct = SkillRegistry::from_skills(vec![direct_skill]);
+        assert!(direct.get("scoped").is_some());
     }
 
     #[test]

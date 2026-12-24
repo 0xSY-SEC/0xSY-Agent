@@ -5,12 +5,18 @@
 //!   merge into one WebSocket connection entry per `socket_key` (`key` = `ws:<socket_key>`).
 //! * Replays (`record_replay`) and WebSocket updates create/update entries in the same store
 //!   and publish live SSE events (`new` / `update` / `clear`) on a bounded `broadcast` channel.
+//!   Bulk project mutations publish a reset sequence (`clear` followed by `update` for every
+//!   remaining entry) so clients drop removed entries and keep the rest without a new action type.
 //! * Entries carry `session_id`, `instance_key` (pool instance tags) and `source`
 //!   (`"browser"` or `"repeater"`); `TrafficDetail` also carries `frames` and `replayed_from`.
 //! * Optional JSONL snapshot append (`persist_path`): each mutation appends the full
 //!   `TrafficDetail` JSON on one line; on open, lines are deduplicated by `key` (last wins),
 //!   sorted by `id`, last `max_entries` restored with `next_id = max_id + 1`, and the file is
-//!   compacted. `clear()` empties both memory and the JSONL file.
+//!   compacted. A `{"__meta":{"next_id":N}}` metadata line records the next id so `clear()` /
+//!   project purge never reuse ids after a restart. `clear()` empties both memory and the JSONL
+//!   file (leaving only the metadata line). Ids at or above
+//!   [`MANUAL_TRAFFIC_ID_BASE`] are reserved for synthetic vulnerability traffic ids and are
+//!   never allocated by the store.
 
 pub mod export;
 pub mod replay;
@@ -28,6 +34,45 @@ use tokio::sync::broadcast;
 pub const TRAFFIC_EVENT_CHANNEL_CAP: usize = 256;
 /// Maximum WebSocket frames retained per connection entry (`size` keeps cumulative bytes).
 pub const MAX_WS_FRAMES_PER_ENTRY: usize = 500;
+/// Synthetic `traffic_id` range reserved for vulnerability records created from `traffic_annotate`
+/// URL mode (`crate::vulns::manual_traffic_id`). `TrafficStore` never allocates ids at or above
+/// this base so the two id spaces cannot collide.
+pub const MANUAL_TRAFFIC_ID_BASE: u64 = crate::vulns::MANUAL_TRAFFIC_ID_BASE;
+/// JSONL metadata line key (`{"__meta":{"next_id":N}}`) persisted alongside entry lines.
+const JSONL_META_KEY: &str = "__meta";
+/// Upper bound on the per-store broadcast channel capacity when sized for bulk reset bursts.
+const MAX_EVENT_CHANNEL_CAP: usize = 8_192;
+
+fn jsonl_meta_line(next_id: u64) -> String {
+    serde_json::json!({ JSONL_META_KEY: { "next_id": next_id } }).to_string()
+}
+
+fn parse_jsonl_meta_next_id(line: &str) -> Option<u64> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    value.get(JSONL_META_KEY)?.get("next_id")?.as_u64()
+}
+
+fn write_jsonl_meta(file: &mut std::fs::File, next_id: u64) {
+    let _ = writeln!(file, "{}", jsonl_meta_line(next_id));
+    let _ = file.flush();
+}
+
+/// Keep `next_id` inside the auto-id space (`1..MANUAL_TRAFFIC_ID_BASE`).
+fn normalize_next_id(next_id: u64) -> u64 {
+    next_id.max(1).min(MANUAL_TRAFFIC_ID_BASE)
+}
+
+/// Reserve the next auto traffic id, or `None` when the auto-id space is exhausted at
+/// [`MANUAL_TRAFFIC_ID_BASE`] (synthetic manual ids are never collided with).
+fn allocate_id(guard: &mut StoreInner) -> Option<u64> {
+    guard.next_id = normalize_next_id(guard.next_id);
+    if guard.next_id >= MANUAL_TRAFFIC_ID_BASE {
+        return None;
+    }
+    let id = guard.next_id;
+    guard.next_id = normalize_next_id(id.saturating_add(1));
+    Some(id)
+}
 
 fn default_traffic_source() -> String {
     "browser".to_string()
@@ -94,7 +139,7 @@ pub struct TrafficSummary {
     pub mime: Option<String>,
     /// Legacy size: `wire_bytes` when > 0, otherwise `body_bytes`.
     pub size: u64,
-    /// Decoded body byte length (response body preferred, else request body; 0 when no body).
+    /// Decoded body byte length (non-empty response body preferred, else request body; 0 when no body).
     /// WebSocket entries use the cumulative frame payload byte count.
     #[serde(default)]
     pub body_bytes: u64,
@@ -221,6 +266,9 @@ pub struct TrafficFilter {
     pub q: Option<String>,
     pub session_id: Option<String>,
     pub project_id: Option<String>,
+    /// Select entries without an owning project (`project_id = None`). Takes precedence over
+    /// `project_id` (matching `GET /api/vulns?unassigned=true`).
+    pub unassigned: bool,
     pub owner: Option<String>,
 }
 
@@ -235,8 +283,98 @@ impl Default for TrafficFilter {
             q: None,
             session_id: None,
             project_id: None,
+            unassigned: false,
             owner: None,
         }
+    }
+}
+
+/// Pre-lowercased view of a [`TrafficFilter`] shared by `query` / `query_page` / `query_details`
+/// so every list API applies identical filter semantics without cloning full bodies.
+struct CompiledTrafficFilter<'a> {
+    since: Option<u64>,
+    method: Option<&'a str>,
+    status: Option<u16>,
+    host: Option<String>,
+    q: Option<String>,
+    session_id: Option<&'a str>,
+    project_id: Option<&'a str>,
+    unassigned: bool,
+    owner: Option<&'a str>,
+}
+
+impl<'a> CompiledTrafficFilter<'a> {
+    fn compile(filter: &'a TrafficFilter) -> Self {
+        Self {
+            since: filter.since,
+            method: filter.method.as_deref().filter(|m| !m.is_empty()),
+            status: filter.status,
+            host: filter.host.as_deref().filter(|h| !h.is_empty()).map(str::to_lowercase),
+            q: filter.q.as_deref().filter(|q| !q.is_empty()).map(str::to_lowercase),
+            session_id: filter.session_id.as_deref().filter(|s| !s.is_empty()),
+            project_id: filter.project_id.as_deref().map(str::trim).filter(|p| !p.is_empty()),
+            unassigned: filter.unassigned,
+            owner: filter.owner.as_deref().filter(|o| !o.is_empty()),
+        }
+    }
+
+    fn matches(&self, s: &TrafficSummary) -> bool {
+        if let Some(since) = self.since
+            && s.id <= since
+        {
+            return false;
+        }
+        if let Some(m) = self.method
+            && !s.method.eq_ignore_ascii_case(m)
+        {
+            return false;
+        }
+        if let Some(st) = self.status
+            && s.status != Some(st)
+        {
+            return false;
+        }
+        if let Some(h) = &self.host
+            && !s.host.to_lowercase().contains(h.as_str())
+        {
+            return false;
+        }
+        if let Some(q) = &self.q {
+            // Mirror the frontend traffic search (`web/src/components/traffic/traffic-page.tsx`):
+            // lowercased substring over url, path, method (+ ` ws websocket` tag for WS entries)
+            // and host, separated by newlines.
+            let is_ws = s
+                .resource_type
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("WebSocket"))
+                || (s.resource_type.is_none() && s.method.eq_ignore_ascii_case("WS"));
+            let ws_tag = if is_ws { " ws websocket" } else { "" };
+            let haystack = format!("{}\n{}\n{}{}\n{}", s.url, s.path, s.method, ws_tag, s.host)
+                .to_lowercase();
+            if !haystack.contains(q.as_str()) {
+                return false;
+            }
+        }
+        if let Some(sid) = self.session_id
+            && s.session_id.as_deref() != Some(sid)
+        {
+            return false;
+        }
+        if self.unassigned {
+            if s.project_id.is_some() {
+                return false;
+            }
+        } else if let Some(pid) = self.project_id
+            && s.project_id.as_deref() != Some(pid)
+        {
+            return false;
+        }
+        if let Some(o) = self.owner
+            && s.owner.as_deref() != Some(o)
+        {
+            return false;
+        }
+        true
     }
 }
 
@@ -276,17 +414,18 @@ pub fn decoded_body_len(body: &TrafficBody) -> u64 {
 }
 
 fn effective_body_bytes(request: Option<&TrafficBody>, response: Option<&TrafficBody>) -> u64 {
-    if let Some(resp) = response
-        && resp.body.is_some()
-    {
-        return decoded_body_len(resp);
+    // An empty (0-byte) response body must not mask the request body's bytes.
+    let response_len = response
+        .filter(|r| r.body.is_some())
+        .map(decoded_body_len)
+        .unwrap_or(0);
+    if response_len > 0 {
+        return response_len;
     }
-    if let Some(req) = request
-        && req.body.is_some()
-    {
-        return decoded_body_len(req);
-    }
-    0
+    request
+        .filter(|r| r.body.is_some())
+        .map(decoded_body_len)
+        .unwrap_or(0)
 }
 
 impl StoredEntry {
@@ -339,13 +478,27 @@ impl StoredEntry {
         } else {
             None
         };
+        let request_body_len = request
+            .as_ref()
+            .filter(|r| r.body.is_some())
+            .map(decoded_body_len)
+            .unwrap_or(0);
+        let response_body_len = response
+            .as_ref()
+            .filter(|r| r.body.is_some())
+            .map(decoded_body_len)
+            .unwrap_or(0);
+        // Keep a payload-provided response length only when the response actually has a body;
+        // otherwise `summary.body_bytes` may describe the request body (empty-response fallback).
         let request_body_bytes = if response.is_none() && summary.body_bytes > 0 {
             Some(summary.body_bytes)
+        } else if request_body_len > 0 {
+            Some(request_body_len)
         } else {
             None
         };
-        let response_body_bytes = if response.is_some() && summary.body_bytes > 0 {
-            Some(summary.body_bytes)
+        let response_body_bytes = if response_body_len > 0 {
+            Some(summary.body_bytes.max(response_body_len))
         } else {
             None
         };
@@ -374,17 +527,28 @@ impl StoredEntry {
             self.summary.size = self.ws_total_bytes;
             return;
         }
-        let request_bytes = self.request_body_bytes.or_else(|| {
-            self.request
-                .as_ref()
-                .and_then(|r| r.body.as_ref().map(|_| decoded_body_len(r)))
-        });
-        let response_bytes = self.response_body_bytes.or_else(|| {
-            self.response
-                .as_ref()
-                .and_then(|r| r.body.as_ref().map(|_| decoded_body_len(r)))
-        });
-        let body = response_bytes.or(request_bytes).unwrap_or(0);
+        let request_bytes = self
+            .request_body_bytes
+            .filter(|n| *n > 0)
+            .or_else(|| {
+                self.request
+                    .as_ref()
+                    .and_then(|r| r.body.as_ref().map(|_| decoded_body_len(r)))
+            });
+        let response_bytes = self
+            .response_body_bytes
+            .filter(|n| *n > 0)
+            .or_else(|| {
+                self.response
+                    .as_ref()
+                    .and_then(|r| r.body.as_ref().map(|_| decoded_body_len(r)))
+            });
+        // Prefer a non-empty response body; an empty response (`body_bytes == 0`) falls back to
+        // the request body so the request payload is not reported as 0 bytes.
+        let body = response_bytes
+            .filter(|n| *n > 0)
+            .or(request_bytes.filter(|n| *n > 0))
+            .unwrap_or(0);
         let encoded = self.encoded_data_length.filter(|n| *n > 0).unwrap_or(0);
         let wire = if encoded > 0 { encoded } else { body };
         self.summary.body_bytes = body;
@@ -428,11 +592,15 @@ pub fn default_traffic_persist_path() -> PathBuf {
 
 impl TrafficStore {
     pub fn new(config: TrafficConfig) -> Self {
+        // Size the broadcast ring so a bulk reset (`clear` + remaining entries) fits without
+        // lagging live SSE subscribers at the default `max_entries`.
+        let event_cap = TRAFFIC_EVENT_CHANNEL_CAP
+            .max(config.max_entries.min(MAX_EVENT_CHANNEL_CAP.saturating_sub(64)).saturating_add(64));
         Self {
             config,
             persist_path: None,
             inner: StdMutex::new(StoreInner { next_id: 1, ..StoreInner::default() }),
-            events: broadcast::channel(TRAFFIC_EVENT_CHANNEL_CAP).0,
+            events: broadcast::channel(event_cap).0,
         }
     }
 
@@ -457,13 +625,28 @@ impl TrafficStore {
         let Ok(file) = std::fs::File::open(path) else { return };
         let reader = std::io::BufReader::new(file);
         let mut by_key: HashMap<String, TrafficDetail> = HashMap::new();
+        let mut persisted_next_id = 0u64;
         for line in reader.lines() {
             let Ok(line) = line else { continue };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
+            if trimmed.contains(JSONL_META_KEY)
+                && let Some(next_id) = parse_jsonl_meta_next_id(trimmed)
+            {
+                persisted_next_id = persisted_next_id.max(next_id);
+                continue;
+            }
             if let Ok(detail) = serde_json::from_str::<TrafficDetail>(trimmed) {
+                if detail.summary.id >= MANUAL_TRAFFIC_ID_BASE {
+                    // Never let persisted/foreign rows collide with the synthetic manual-id range.
+                    tracing::debug!(
+                        id = detail.summary.id,
+                        "skipping persisted traffic entry inside manual synthetic id range"
+                    );
+                    continue;
+                }
                 if is_inline_data_url(&detail.summary.url) {
                     continue;
                 }
@@ -484,7 +667,7 @@ impl TrafficStore {
             guard.by_key.insert(d.summary.key.clone(), id);
             guard.entries.push_back((id, StoredEntry::from_detail(d.clone())));
         }
-        guard.next_id = max_id.saturating_add(1);
+        guard.next_id = normalize_next_id(max_id.saturating_add(1).max(persisted_next_id));
 
         // Compact on disk so snapshot lines do not accumulate across restarts.
         if let Some(parent) = path.parent() {
@@ -497,7 +680,7 @@ impl TrafficStore {
                     let _ = f.write_all(b"\n");
                 }
             }
-            let _ = f.flush();
+            write_jsonl_meta(&mut f, guard.next_id);
         }
         guard.file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
     }
@@ -621,8 +804,9 @@ impl TrafficStore {
         let (id, is_new) = match existing_id {
             Some(id) => (id, false),
             None => {
-                let id = guard.next_id;
-                guard.next_id = guard.next_id.saturating_add(1);
+                let Some(id) = allocate_id(&mut guard) else {
+                    return false;
+                };
                 let mut evicted: Vec<(String, u64)> = Vec::new();
                 while guard.entries.len() >= max_entries {
                     match guard.entries.pop_front() {
@@ -768,8 +952,9 @@ impl TrafficStore {
         let (id, is_new) = match existing_id {
             Some(id) => (id, false),
             None => {
-                let id = guard.next_id;
-                guard.next_id = guard.next_id.saturating_add(1);
+                let Some(id) = allocate_id(&mut guard) else {
+                    return false;
+                };
                 let mut evicted = Vec::new();
                 while guard.entries.len() >= max_entries {
                     match guard.entries.pop_front() {
@@ -903,12 +1088,56 @@ impl TrafficStore {
         instance_key: Option<String>,
         project_id: Option<String>,
     ) -> TrafficSummary {
+        self.record_replay_with_owner(
+            method,
+            url,
+            request_body,
+            response_body,
+            response_body_bytes,
+            status,
+            status_text,
+            mime,
+            duration_ms,
+            replayed_from,
+            session_id,
+            instance_key,
+            project_id,
+            None,
+        )
+    }
+
+    /// Like [`TrafficStore::record_replay`] but attributes the recorded entry to `owner` (the
+    /// calling agent / tab owner id; `None` when unattributed).
+    ///
+    /// When `max_entries == 0` (storage disabled) or the auto-id space is exhausted at
+    /// [`MANUAL_TRAFFIC_ID_BASE`], nothing is stored or broadcast (`new` SSE would otherwise
+    /// reference a ghost entry) and the returned summary has `id == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_replay_with_owner(
+        &self,
+        method: &str,
+        url: &str,
+        request_body: TrafficBody,
+        response_body: TrafficBody,
+        // Decoded full response body length before any capture truncation.
+        response_body_bytes: u64,
+        status: u16,
+        status_text: String,
+        mime: Option<String>,
+        duration_ms: f64,
+        replayed_from: Option<u64>,
+        session_id: Option<String>,
+        instance_key: Option<String>,
+        project_id: Option<String>,
+        owner: Option<String>,
+    ) -> TrafficSummary {
         let max_entries = self.config.max_entries;
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let id = guard.next_id;
-        guard.next_id = guard.next_id.saturating_add(1);
+        let allocated = if max_entries > 0 { allocate_id(&mut guard) } else { None };
+        let stored = allocated.is_some();
+        let id = allocated.unwrap_or(0);
 
-        if max_entries > 0 {
+        if stored {
             let mut evicted = Vec::new();
             while guard.entries.len() >= max_entries {
                 match guard.entries.pop_front() {
@@ -927,7 +1156,7 @@ impl TrafficStore {
         let mut entry = StoredEntry {
             summary: TrafficSummary {
                 id,
-                key: format!("replay-{id}"),
+                key: if stored { format!("replay-{id}") } else { "replay-unstored".to_string() },
                 time: now_unix_ms(),
                 method: method.to_string(),
                 url: url.to_string(),
@@ -947,7 +1176,7 @@ impl TrafficStore {
                 project_id,
                 instance_key,
                 source: "repeater".to_string(),
-                owner: None,
+                owner,
                 tab_id: None,
             },
             request: Some(request_body),
@@ -963,32 +1192,38 @@ impl TrafficStore {
         entry.refresh_size();
         // Bodies were already capped by the caller (`build_body_for_limit`).
         let summary = entry.summary.clone();
-        if max_entries > 0 {
+        if stored {
             Self::persist_snapshot(&mut guard.file, &self.persist_path, &entry);
             guard.by_key.insert(entry.summary.key.clone(), id);
             guard.entries.push_back((id, entry));
         }
         drop(guard);
-        let _ = self.events.send(TrafficStreamEvent {
-            event_type: "traffic".to_string(),
-            action: "new".to_string(),
-            entry: Some(summary.clone()),
-        });
+        if stored {
+            let _ = self.events.send(TrafficStreamEvent {
+                event_type: "traffic".to_string(),
+                action: "new".to_string(),
+                entry: Some(summary.clone()),
+            });
+        }
         summary
     }
 
-    /// Remove all entries and publish a `clear` event (`next_id` stays monotonic in memory;
-    /// on disk the JSONL file is reset so cleared entries do not return after restart).
+    /// Remove all entries and publish a `clear` event (`next_id` stays monotonic in memory and
+    /// is persisted as a metadata line so cleared ids are never reused after a restart).
     pub fn clear(&self) {
         {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             guard.entries.clear();
             guard.by_key.clear();
             guard.file = None;
+            guard.next_id = normalize_next_id(guard.next_id);
             if let Some(path) = &self.persist_path {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
                 match std::fs::File::create(path) {
-                    Ok(_) => {}
-                    Err(err) => tracing::debug!(path = %path.display(), %err, "failed to truncate traffic JSONL"),
+                    Ok(mut f) => write_jsonl_meta(&mut f, guard.next_id),
+                    Err(err) => tracing::debug!(path = %path.display(), %err, "failed to reset traffic JSONL"),
                 }
             }
         }
@@ -1000,9 +1235,31 @@ impl TrafficStore {
     }
 
     /// Query matching summaries sorted by `id` descending (newest first), capped at
-    /// `filter.limit` (HTTP handler enforces its own 2000 limit cap).
+    /// `filter.limit` (HTTP handler enforces its own 2000 limit cap). Only summary fields are
+    /// cloned; request/response bodies and WS frames stay untouched in the store.
     pub fn query(&self, filter: &TrafficFilter) -> Vec<TrafficSummary> {
-        self.query_details(filter).into_iter().map(|d| d.summary).collect()
+        self.query_page(filter).0
+    }
+
+    /// Like [`TrafficStore::query`] but also returns the number of matching entries omitted by
+    /// `filter.limit` (`skipped`; `has_more = skipped > 0`), for list API pagination metadata.
+    pub fn query_page(&self, filter: &TrafficFilter) -> (Vec<TrafficSummary>, usize) {
+        let compiled = CompiledTrafficFilter::compile(filter);
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out: Vec<TrafficSummary> = Vec::new();
+        let mut skipped = 0usize;
+        for (_, entry) in guard.entries.iter().rev() {
+            let s = &entry.summary;
+            if is_inline_data_url(&s.url) || !compiled.matches(s) {
+                continue;
+            }
+            if out.len() < filter.limit {
+                out.push(s.clone());
+            } else {
+                skipped += 1;
+            }
+        }
+        (out, skipped)
     }
 
     /// Most recent `limit` summaries in ascending `id` order (oldest of the window first).
@@ -1024,64 +1281,16 @@ impl TrafficStore {
         if filter.limit == 0 {
             return Vec::new();
         }
-        let limit = filter.limit;
-        let method = filter.method.as_deref().filter(|m| !m.is_empty());
-        let host = filter.host.as_deref().filter(|h| !h.is_empty()).map(str::to_lowercase);
-        let q = filter.q.as_deref().filter(|q| !q.is_empty()).map(str::to_lowercase);
-        let sid = filter.session_id.as_deref().filter(|s| !s.is_empty());
-        let project = filter.project_id.as_deref().map(str::trim).filter(|p| !p.is_empty());
-        let owner = filter.owner.as_deref().filter(|o| !o.is_empty());
-
+        let compiled = CompiledTrafficFilter::compile(filter);
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let mut out: Vec<TrafficDetail> = Vec::new();
         for (_, entry) in guard.entries.iter().rev() {
             let s = &entry.summary;
-            if is_inline_data_url(&s.url) {
-                continue;
-            }
-            if let Some(since) = filter.since
-                && s.id <= since
-            {
-                continue;
-            }
-            if let Some(m) = method
-                && !s.method.eq_ignore_ascii_case(m)
-            {
-                continue;
-            }
-            if let Some(st) = filter.status
-                && s.status != Some(st)
-            {
-                continue;
-            }
-            if let Some(h) = &host
-                && !s.host.to_lowercase().contains(h.as_str())
-            {
-                continue;
-            }
-            if let Some(q) = &q
-                && !s.url.to_lowercase().contains(q.as_str())
-                    && !s.path.to_lowercase().contains(q.as_str())
-            {
-                continue;
-            }
-            if let Some(sid) = sid
-                && s.session_id.as_deref() != Some(sid)
-            {
-                continue;
-            }
-            if let Some(pid) = project
-                && s.project_id.as_deref() != Some(pid)
-            {
-                continue;
-            }
-            if let Some(o) = owner
-                && s.owner.as_deref() != Some(o)
-            {
+            if is_inline_data_url(&s.url) || !compiled.matches(s) {
                 continue;
             }
             out.push(entry.to_detail());
-            if out.len() >= limit {
+            if out.len() >= filter.limit {
                 break;
             }
         }
@@ -1142,48 +1351,91 @@ impl TrafficStore {
     }
 
     /// Detach every entry of `project_id` from it (`project_id = None`), keeping the entries.
+    /// Publishes a reset sequence (`clear` + `update` for every remaining entry) when anything
+    /// changed so live clients refresh project badges and drop entries outside their scope.
     /// Returns the number of entries detached.
     pub fn clear_project(&self, project_id: &str) -> usize {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let mut changed = 0usize;
-        for (_, entry) in guard.entries.iter_mut() {
-            if entry.summary.project_id.as_deref() == Some(project_id) {
-                entry.summary.project_id = None;
-                changed += 1;
+        let (changed, remaining) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let mut changed = 0usize;
+            for (_, entry) in guard.entries.iter_mut() {
+                if entry.summary.project_id.as_deref() == Some(project_id) {
+                    entry.summary.project_id = None;
+                    changed += 1;
+                }
             }
-        }
-        if changed > 0 {
+            if changed == 0 {
+                return 0;
+            }
             Self::rewrite_snapshot(&mut guard, &self.persist_path);
-        }
+            let remaining = Self::visible_summaries(&guard);
+            (changed, remaining)
+        };
+        self.emit_reset_events(remaining);
         changed
     }
 
-    /// Physically delete every entry of `project_id` (`purge=true`). Returns removed count.
+    /// Physically delete every entry of `project_id` (`purge=true`). Publishes a reset sequence
+    /// (`clear` + `update` for every remaining entry) when anything was removed so live clients
+    /// drop purged entries without losing other projects. Returns the exact removed count.
     pub fn remove_by_project(&self, project_id: &str) -> usize {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let removed_keys: Vec<String> = guard
-            .entries
-            .iter()
-            .filter(|(_, e)| e.summary.project_id.as_deref() == Some(project_id))
-            .map(|(_, e)| e.summary.key.clone())
-            .collect();
-        if removed_keys.is_empty() {
-            return 0;
-        }
+        let (removed, remaining) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let removed_keys: Vec<String> = guard
+                .entries
+                .iter()
+                .filter(|(_, e)| e.summary.project_id.as_deref() == Some(project_id))
+                .map(|(_, e)| e.summary.key.clone())
+                .collect();
+            if removed_keys.is_empty() {
+                return 0;
+            }
+            let removed = removed_keys.len();
+            guard
+                .entries
+                .retain(|(_, e)| e.summary.project_id.as_deref() != Some(project_id));
+            for key in &removed_keys {
+                guard.by_key.remove(key);
+            }
+            Self::rewrite_snapshot(&mut guard, &self.persist_path);
+            let remaining = Self::visible_summaries(&guard);
+            (removed, remaining)
+        };
+        self.emit_reset_events(remaining);
+        removed
+    }
+
+    fn visible_summaries(guard: &StoreInner) -> Vec<TrafficSummary> {
         guard
             .entries
-            .retain(|(_, e)| e.summary.project_id.as_deref() != Some(project_id));
-        for key in &removed_keys {
-            guard.by_key.remove(key);
+            .iter()
+            .filter(|(_, e)| !is_inline_data_url(&e.summary.url))
+            .map(|(_, e)| e.summary.clone())
+            .collect()
+    }
+
+    /// Publish a `clear` event followed by `update` events for every remaining entry: clients
+    /// replace their list with exactly `remaining` without needing a new stream action type.
+    fn emit_reset_events(&self, remaining: Vec<TrafficSummary>) {
+        let _ = self.events.send(TrafficStreamEvent {
+            event_type: "traffic".to_string(),
+            action: "clear".to_string(),
+            entry: None,
+        });
+        for entry in remaining {
+            let _ = self.events.send(TrafficStreamEvent {
+                event_type: "traffic".to_string(),
+                action: "update".to_string(),
+                entry: Some(entry),
+            });
         }
-        Self::rewrite_snapshot(&mut guard, &self.persist_path);
-        removed_keys.len()
     }
 
     /// Rewrite the whole JSONL snapshot from the current in-memory entries (used after bulk
     /// project mutations). Truncates and rewrites; reopens the append handle afterwards.
     fn rewrite_snapshot(guard: &mut StoreInner, path: &Option<PathBuf>) {
         guard.file = None;
+        guard.next_id = normalize_next_id(guard.next_id);
         let Some(path) = path else { return };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -1196,7 +1448,7 @@ impl TrafficStore {
                         let _ = f.write_all(b"\n");
                     }
                 }
-                let _ = f.flush();
+                write_jsonl_meta(&mut f, guard.next_id);
             }
             Err(err) => {
                 tracing::debug!(path = %path.display(), %err, "failed to rewrite traffic JSONL");
@@ -1895,12 +2147,13 @@ mod tests {
             reopened.clear();
         }
 
-        // After clear + reopen -> empty store, next_id starts at 1.
+        // After clear + reopen -> empty store, and ids stay monotonic (no id reuse): the max id
+        // was 5, so `next_id = 6` is persisted via the JSONL metadata line.
         {
             let reopened2 = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
             assert_eq!(reopened2.len(), 0);
             reopened2.handle_notification(&req("fresh", "GET", "http://x/", 1));
-            assert_eq!(reopened2.query(&TrafficFilter::default())[0].id, 1);
+            assert_eq!(reopened2.query(&TrafficFilter::default())[0].id, 6);
         }
 
         // Capacity truncation on load: reopen with max_entries=2 keeps newest 2 by id.
@@ -2263,7 +2516,18 @@ mod tests {
             Some("sess".into()), None, Some("proj-r".into()),
         );
         assert_eq!(summary.project_id.as_deref(), Some("proj-r"));
+        assert_eq!(summary.owner, None, "legacy wrapper leaves owner unattributed");
         assert_eq!(store.get(summary.id).unwrap().summary.project_id.as_deref(), Some("proj-r"));
+
+        // Owner-aware replay recording writes the caller id into the stored summary/detail.
+        let owned = store.record_replay_with_owner(
+            "POST", "http://rep.test/owned", body("req"), body("resp"), 4, 200, "OK".into(), None, 5.0, None,
+            Some("sess".into()), None, Some("proj-r".into()), Some("subagent-7".into()),
+        );
+        assert_eq!(owned.owner.as_deref(), Some("subagent-7"));
+        let detail = store.get(owned.id).unwrap();
+        assert_eq!(detail.summary.owner.as_deref(), Some("subagent-7"));
+        assert_eq!(serde_json::to_value(&detail).unwrap()["owner"], "subagent-7");
 
         store.handle_ws_notification_for_project(
             &json!({"socket_key":"w1","url":"wss://ws.test/","direction":"sent","opcode":1,"data":"hi","timestamp_ms":40}),
@@ -2271,5 +2535,373 @@ mod tests {
         );
         let ws = store.query(&TrafficFilter::default()).into_iter().find(|s| s.key.starts_with("ws:")).unwrap();
         assert_eq!(ws.project_id.as_deref(), Some("proj-w"));
+    }
+
+    #[test]
+    fn empty_response_body_preserves_request_body_bytes_and_storage() {
+        let store = TrafficStore::new(TrafficConfig::default());
+        // Request body 5 bytes, response 204 with no body and body_bytes=0.
+        store.handle_notification(&json!({
+            "key": "e1", "phase": "request",
+            "request": {
+                "method": "POST", "url": "http://e.test/api",
+                "headers": {"Content-Type": "text/plain"}, "body": "hello",
+                "body_encoding": "text", "body_bytes": 5, "timestamp_ms": 1
+            }
+        }));
+        store.handle_notification(&json!({
+            "key": "e1", "phase": "response",
+            "response": {
+                "status": 204, "status_text": "No Content", "headers": {},
+                "body": null, "body_encoding": "text", "body_bytes": 0, "encoded_data_length": 0
+            }
+        }));
+        let s = store.query(&TrafficFilter::default()).into_iter().next().unwrap();
+        assert_eq!(s.body_bytes, 5, "empty response must not zero out request body bytes");
+        assert_eq!(s.wire_bytes, 5);
+        assert_eq!(s.size, 5);
+        let d = store.get(s.id).unwrap();
+        assert_eq!(d.request.unwrap().body.as_deref(), Some("hello"), "request body kept");
+        assert!(d.response.unwrap().body.is_none());
+
+        // Empty response body string (Some("")) with body_bytes=0 also falls back to request bytes.
+        store.handle_notification(&json!({
+            "key": "e2", "phase": "request",
+            "request": {
+                "method": "POST", "url": "http://e.test/api2", "headers": {},
+                "body": "abc", "body_encoding": "text", "timestamp_ms": 2
+            }
+        }));
+        store.handle_notification(&json!({
+            "key": "e2", "phase": "response",
+            "response": {
+                "status": 200, "headers": {}, "body": "", "body_encoding": "text",
+                "body_bytes": 0, "encoded_data_length": 0
+            }
+        }));
+        let s2 = store.query(&TrafficFilter::default()).into_iter().find(|e| e.key == "e2").unwrap();
+        assert_eq!(s2.body_bytes, 3);
+        assert_eq!(s2.size, 3);
+        let d2 = store.get(s2.id).unwrap();
+        assert_eq!(d2.request.unwrap().body.as_deref(), Some("abc"));
+        assert_eq!(d2.response.unwrap().body.as_deref(), Some(""));
+
+        // A non-empty response body still wins over the request body.
+        store.handle_notification(&json!({
+            "key": "e3", "phase": "request",
+            "request": {
+                "method": "POST", "url": "http://e.test/api3", "headers": {},
+                "body": "request-only", "body_encoding": "text", "body_bytes": 12, "timestamp_ms": 3
+            }
+        }));
+        store.handle_notification(&json!({
+            "key": "e3", "phase": "response",
+            "response": {
+                "status": 200, "headers": {}, "body": "resp", "body_encoding": "text",
+                "body_bytes": 4, "encoded_data_length": 10
+            }
+        }));
+        let s3 = store.query(&TrafficFilter::default()).into_iter().find(|e| e.key == "e3").unwrap();
+        assert_eq!(s3.body_bytes, 4);
+        assert_eq!(s3.wire_bytes, 10);
+        assert_eq!(s3.size, 10);
+
+        // Replay with an empty response body keeps the request body bytes too.
+        let body = |b: &str| build_body_for_limit(BTreeMap::new(), Some(b.to_string()), BodyEncoding::Text, false, false, false, 1024);
+        let summary = store.record_replay_with_owner(
+            "POST", "http://r.test/", body("payload"), body(""), 0, 204, "No Content".into(), None, 1.0, None,
+            None, None, None, Some("main".into()),
+        );
+        assert_eq!(summary.body_bytes, 7, "request payload bytes kept");
+        assert_eq!(summary.size, 7);
+        let rd = store.get(summary.id).unwrap();
+        assert_eq!(rd.request.unwrap().body.as_deref(), Some("payload"));
+        assert_eq!(rd.response.unwrap().body.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn migration_treats_empty_response_body_as_absent() {
+        let dir = std::env::temp_dir().join(format!("oxsy-traffic-empty-mig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("traffic.jsonl");
+        // Legacy entry (no body_bytes/wire_bytes) whose response body is an empty string.
+        let legacy = json!({
+            "id": 1, "key": "emptyresp", "time": 100, "method": "POST", "url": "http://old.test/a",
+            "host": "old.test", "path": "/a", "status": 204, "status_text": "No Content", "mime": null,
+            "size": 0, "duration_ms": 1.0, "ttfb_ms": 0.5, "resource_type": null, "state": "complete",
+            "request": {"headers": {}, "body": "reqbody", "body_encoding": "text", "body_truncated": false},
+            "response": {"headers": {}, "body": "", "body_encoding": "text", "body_truncated": false},
+            "error": null
+        });
+        std::fs::write(&path, format!("{legacy}\n")).unwrap();
+        let store = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
+        let row = store.query(&TrafficFilter::default()).into_iter().next().unwrap();
+        assert_eq!(row.body_bytes, 7, "request body bytes survive empty response migration");
+        assert_eq!(row.wire_bytes, 7);
+        assert_eq!(row.size, 7);
+        let detail = store.get(1).unwrap();
+        assert_eq!(detail.request.unwrap().body.as_deref(), Some("reqbody"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_q_matches_frontend_search_and_query_page_reports_skipped() {
+        let store = TrafficStore::new(TrafficConfig::default());
+        store.handle_notification(&req("q1", "POST", "http://alpha.test/api/login", 10));
+        store.handle_notification(&res("q1", 200, "ok"));
+        store.handle_notification(&req("q2", "GET", "http://beta.test/items", 11));
+        store.handle_ws_notification(
+            &json!({"socket_key":"s1","url":"wss://socket.test/ws","direction":"sent","opcode":1,"data":"hi","timestamp_ms":12}),
+            None, None,
+        );
+        let ids = |q: &str| -> Vec<u64> {
+            store
+                .query(&TrafficFilter { q: Some(q.to_string()), ..TrafficFilter::default() })
+                .into_iter()
+                .map(|s| s.id)
+                .collect()
+        };
+        // Mirrors the frontend haystack: url, path, method (+ ws/websocket tag), host.
+        assert_eq!(ids("post"), vec![1]);
+        assert_eq!(ids("alpha.test"), vec![1]);
+        assert_eq!(ids("get"), vec![2]);
+        assert_eq!(ids("beta.test"), vec![2]);
+        assert_eq!(ids("websocket"), vec![3]);
+        assert_eq!(ids("ws"), vec![3]);
+        assert!(ids("delete").is_empty());
+
+        // query() and query_details() must stay behaviorally identical for every filter shape.
+        for filter in [
+            TrafficFilter::default(),
+            TrafficFilter { limit: 1, ..TrafficFilter::default() },
+            TrafficFilter { limit: 0, ..TrafficFilter::default() },
+            TrafficFilter { q: Some("websocket".into()), ..TrafficFilter::default() },
+            TrafficFilter { q: Some("post".into()), ..TrafficFilter::default() },
+            TrafficFilter { q: Some("alpha.test".into()), ..TrafficFilter::default() },
+            TrafficFilter { method: Some("post".into()), status: Some(200), ..TrafficFilter::default() },
+            TrafficFilter { host: Some("ALPHA".into()), ..TrafficFilter::default() },
+        ] {
+            let summaries = store.query(&filter);
+            let from_details: Vec<TrafficSummary> = store
+                .query_details(&filter)
+                .into_iter()
+                .map(|d| d.summary)
+                .collect();
+            assert_eq!(summaries, from_details, "filter mismatch: {filter:?}");
+        }
+
+        let (rows, skipped) = store.query_page(&TrafficFilter { limit: 2, ..TrafficFilter::default() });
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().map(|s| s.id).collect::<Vec<_>>(), vec![3, 2]);
+        assert_eq!(skipped, 1, "one matching entry omitted by limit");
+        let (rows, skipped) = store.query_page(&TrafficFilter { limit: 0, ..TrafficFilter::default() });
+        assert!(rows.is_empty());
+        assert_eq!(skipped, 3);
+        let (rows, skipped) = store.query_page(&TrafficFilter { limit: 10, ..TrafficFilter::default() });
+        assert_eq!(rows.len(), 3);
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn unassigned_filter_selects_entries_without_project_and_overrides_project_id() {
+        let store = TrafficStore::new(TrafficConfig::default());
+        store.handle_notification_for_project(&req("p1", "GET", "http://p.test/1", 1), None, None, Some("proj-a"));
+        store.handle_notification_for_project(&req("p2", "GET", "http://p.test/2", 2), None, None, Some("proj-b"));
+        store.handle_notification(&req("p3", "GET", "http://p.test/3", 3));
+
+        let ids = |filter: &TrafficFilter| -> Vec<u64> {
+            store.query(filter).into_iter().map(|s| s.id).collect()
+        };
+        let unassigned = TrafficFilter { unassigned: true, ..TrafficFilter::default() };
+        assert_eq!(ids(&unassigned), vec![3]);
+        // `unassigned` wins over `project_id` (same semantics as GET /api/vulns).
+        let precedence = TrafficFilter {
+            unassigned: true,
+            project_id: Some("proj-a".into()),
+            ..TrafficFilter::default()
+        };
+        assert_eq!(ids(&precedence), vec![3]);
+        let assigned = TrafficFilter { project_id: Some("proj-a".into()), ..TrafficFilter::default() };
+        assert_eq!(ids(&assigned), vec![1]);
+        // Explicit false keeps normal project filtering.
+        let assigned_false = TrafficFilter { unassigned: false, ..assigned.clone() };
+        assert_eq!(ids(&assigned_false), vec![1]);
+
+        // query_details and query_page share the exact filter semantics.
+        for filter in [&unassigned, &precedence, &assigned] {
+            let summaries = store.query(filter);
+            let from_details: Vec<TrafficSummary> =
+                store.query_details(filter).into_iter().map(|d| d.summary).collect();
+            assert_eq!(summaries, from_details, "filter mismatch: {filter:?}");
+        }
+        let (rows, skipped) = store.query_page(&TrafficFilter { limit: 0, ..unassigned.clone() });
+        assert!(rows.is_empty());
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn max_entries_zero_replay_is_not_stored_or_broadcast() {
+        let store = TrafficStore::new(TrafficConfig { enabled: true, max_entries: 0, ..TrafficConfig::default() });
+        let mut rx = store.subscribe();
+        assert!(!store.handle_notification(&req("z1", "GET", "http://z.test/", 1)));
+        let body = |b: &str| build_body_for_limit(BTreeMap::new(), Some(b.to_string()), BodyEncoding::Text, false, false, false, 1024);
+        let summary = store.record_replay_with_owner(
+            "GET", "http://rep.test/", body(""), body("ok"), 2, 200, "OK".into(), None, 1.0, None,
+            None, None, None, Some("main".into()),
+        );
+        assert_eq!(summary.id, 0, "unstored replay has no id");
+        assert!(store.is_empty());
+        assert!(store.query(&TrafficFilter::default()).is_empty());
+        assert!(rx.try_recv().is_err(), "no ghost SSE event for an unstored replay");
+        // Ingest also stays a no-op (no events).
+        assert!(!store.handle_ws_notification(
+            &json!({"socket_key":"w","url":"wss://w.test/","data":"x","timestamp_ms":1}),
+            None, None,
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn project_mutations_emit_reset_sse_and_counts_are_exact() {
+        let store = TrafficStore::new(TrafficConfig::default());
+        let mut rx = store.subscribe();
+        store.handle_notification_for_project(&req("a1", "GET", "http://a.test/1", 1), Some("s1"), Some("i"), Some("proj-a"));
+        store.handle_notification_for_project(&req("b1", "GET", "http://b.test/1", 2), Some("s2"), Some("i"), Some("proj-b"));
+        store.handle_notification_for_project(&req("a2", "GET", "http://a.test/2", 3), Some("s1"), Some("i"), Some("proj-a"));
+        store.handle_ws_notification_for_project(
+            &json!({"socket_key":"wa","url":"wss://a.test/ws","direction":"sent","opcode":1,"data":"hi","timestamp_ms":4}),
+            Some("s1"), Some("i"), Some("proj-a"),
+        );
+        let body = |b: &str| build_body_for_limit(BTreeMap::new(), Some(b.to_string()), BodyEncoding::Text, false, false, false, 1024);
+        store.record_replay_with_owner(
+            "GET", "http://a.test/replay", body(""), body("ok"), 2, 200, "OK".into(), None, 1.0, None,
+            Some("s1".into()), Some("i".into()), Some("proj-a".into()), Some("main".into()),
+        );
+        assert_eq!(store.len(), 5);
+        while rx.try_recv().is_ok() {}
+
+        // clear_project detaches proj-a (2 HTTP + 1 WS + 1 replay = 4) and publishes clear + updates.
+        let changed = store.clear_project("proj-a");
+        assert_eq!(changed, 4, "exact detached count");
+        assert_eq!(store.count_by_project("proj-a"), 0);
+        assert_eq!(store.len(), 5, "detached entries are kept");
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() { events.push(ev); }
+        assert_eq!(events[0].action, "clear");
+        assert_eq!(events.len(), 6, "clear + 5 remaining summaries");
+        assert!(events[1..].iter().all(|e| e.action == "update"));
+        let detached = events[1..].iter().find(|e| e.entry.as_ref().is_some_and(|s| s.key == "a1")).unwrap();
+        assert_eq!(detached.entry.as_ref().unwrap().project_id, None);
+        let other = events[1..].iter().find(|e| e.entry.as_ref().is_some_and(|s| s.key == "b1")).unwrap();
+        assert_eq!(other.entry.as_ref().unwrap().project_id.as_deref(), Some("proj-b"));
+
+        // remove_by_project purges proj-b (1 entry) and publishes clear + updates for the 4 left.
+        let removed = store.remove_by_project("proj-b");
+        assert_eq!(removed, 1, "exact purged count");
+        assert_eq!(store.len(), 4);
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() { events.push(ev); }
+        assert_eq!(events[0].action, "clear");
+        assert_eq!(events.len(), 5, "clear + 4 remaining summaries");
+        assert!(events[1..].iter().all(|e| e.action == "update"));
+        assert!(events[1..].iter().all(|e| e.entry.as_ref().is_some_and(|s| s.key != "b1")));
+
+        // No-op mutations emit nothing.
+        assert_eq!(store.remove_by_project("missing"), 0);
+        assert_eq!(store.clear_project("missing"), 0);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn clear_and_manual_id_range_never_reuse_or_collide_ids() {
+        let dir = std::env::temp_dir().join(format!("oxsy-traffic-ids-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // clear() persists next_id via the JSONL metadata line; reopening must not restart at 1.
+        let clear_path = dir.join("clear.jsonl");
+        {
+            let store = TrafficStore::new(TrafficConfig::default()).with_persist_path(&clear_path);
+            store.handle_notification(&req("k1", "GET", "http://h.test/1", 1));
+            store.handle_notification(&req("k2", "GET", "http://h.test/2", 2));
+            assert_eq!(store.query(&TrafficFilter::default())[0].id, 2);
+            store.clear();
+        }
+        {
+            let reopened = TrafficStore::new(TrafficConfig::default()).with_persist_path(&clear_path);
+            assert_eq!(reopened.len(), 0);
+            reopened.handle_notification(&req("k3", "GET", "http://h.test/3", 3));
+            assert_eq!(reopened.query(&TrafficFilter::default())[0].id, 3, "id 3 not reused as 1");
+        }
+
+        // Purging the highest ids (project purge) also persists next_id; reopening continues at 6.
+        let purge_path = dir.join("purge.jsonl");
+        {
+            let store = TrafficStore::new(TrafficConfig::default()).with_persist_path(&purge_path);
+            store.handle_notification_for_project(&req("p1", "GET", "http://p.test/1", 1), Some("s"), Some("i"), Some("proj-a"));
+            store.handle_notification_for_project(&req("p2", "GET", "http://p.test/2", 2), Some("s"), Some("i"), Some("proj-b"));
+            store.handle_notification_for_project(&req("p3", "GET", "http://p.test/3", 3), Some("s"), Some("i"), Some("proj-b"));
+            store.handle_ws_notification_for_project(
+                &json!({"socket_key":"wb","url":"wss://p.test/ws","direction":"sent","opcode":1,"data":"hi","timestamp_ms":4}),
+                Some("s"), Some("i"), Some("proj-b"),
+            );
+            let body = |b: &str| build_body_for_limit(BTreeMap::new(), Some(b.to_string()), BodyEncoding::Text, false, false, false, 1024);
+            store.record_replay_with_owner(
+                "GET", "http://p.test/replay", body(""), body("ok"), 2, 200, "OK".into(), None, 1.0, None,
+                Some("s".into()), Some("i".into()), Some("proj-b".into()), Some("main".into()),
+            );
+            // 2 HTTP + 1 WS + 1 replay entries purged; exact count includes every entry type.
+            assert_eq!(store.remove_by_project("proj-b"), 4);
+        }
+        {
+            let reopened = TrafficStore::new(TrafficConfig::default()).with_persist_path(&purge_path);
+            assert_eq!(reopened.len(), 1);
+            reopened.handle_notification(&req("p4", "GET", "http://p.test/4", 4));
+            let ids: Vec<u64> = reopened.query(&TrafficFilter::default()).into_iter().map(|s| s.id).collect();
+            assert_eq!(ids, vec![6, 1], "purged ids 2..=5 are not reused");
+        }
+
+        // Ids at/above MANUAL_TRAFFIC_ID_BASE belong to synthetic manual traffic_ids: persisted
+        // rows in that range are ignored and auto-allocation refuses to enter the range.
+        let seed = TrafficStore::new(TrafficConfig::default());
+        seed.handle_notification(&req("edge", "GET", "http://edge.test/", 1));
+        let mut edge = seed.get(1).unwrap();
+        edge.summary.id = MANUAL_TRAFFIC_ID_BASE - 1;
+        edge.summary.key = "edge".into();
+        let mut foreign = edge.clone();
+        foreign.summary.id = MANUAL_TRAFFIC_ID_BASE + 5;
+        foreign.summary.key = "foreign".into();
+        let edge_path = dir.join("edge.jsonl");
+        std::fs::write(
+            &edge_path,
+            format!("{}\n{}\n", serde_json::to_string(&edge).unwrap(), serde_json::to_string(&foreign).unwrap()),
+        )
+        .unwrap();
+        let store = TrafficStore::new(TrafficConfig::default()).with_persist_path(&edge_path);
+        assert_eq!(store.len(), 1, "manual-range row skipped on load");
+        assert_eq!(store.query(&TrafficFilter::default())[0].id, MANUAL_TRAFFIC_ID_BASE - 1);
+        assert!(
+            !store.handle_notification(&req("next", "GET", "http://edge.test/next", 2)),
+            "auto-id allocation stops at the manual synthetic-id boundary"
+        );
+        assert_eq!(store.len(), 1);
+        let body = |b: &str| build_body_for_limit(BTreeMap::new(), Some(b.to_string()), BodyEncoding::Text, false, false, false, 1024);
+        let summary = store.record_replay_with_owner(
+            "GET", "http://edge.test/replay", body(""), body("ok"), 2, 200, "OK".into(), None, 1.0, None,
+            None, None, None, Some("main".into()),
+        );
+        assert_eq!(summary.id, 0, "no id allocated inside the manual range");
+
+        // A metadata next_id inside the manual range is clamped to the boundary as well.
+        let meta_path = dir.join("meta.jsonl");
+        std::fs::write(
+            &meta_path,
+            format!("{}\n", json!({"__meta": {"next_id": MANUAL_TRAFFIC_ID_BASE + 100}})),
+        )
+        .unwrap();
+        let meta_store = TrafficStore::new(TrafficConfig::default()).with_persist_path(&meta_path);
+        assert!(!meta_store.handle_notification(&req("m1", "GET", "http://m.test/", 1)));
+        assert!(meta_store.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

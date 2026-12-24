@@ -243,14 +243,18 @@ async fn update_project(
     }
 }
 
-fn parse_bool_query(raw: Option<&String>) -> bool {
-    raw.map(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "true" | "1" | "yes" | "on"
-        )
-    })
-    .unwrap_or(false)
+/// Parse an optional boolean query parameter (`force` / `purge`) with the same semantics as
+/// the usage API: absent/blank → `false`; `true`/`1`/`yes`/`on` → `true`;
+/// `false`/`0`/`no`/`off` → `false`; anything else is rejected with a 400 message.
+fn parse_bool_query(query: &HashMap<String, String>, key: &str) -> Result<bool, String> {
+    match query.get(key).map(|value| value.trim()).filter(|value| !value.is_empty()) {
+        None => Ok(false),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(format!("invalid `{key}` `{raw}` (expected `true` or `false`)")),
+        },
+    }
 }
 
 async fn delete_project(
@@ -261,11 +265,17 @@ async fn delete_project(
     if let Err(response) = validate_project_id(&id) {
         return response;
     }
+    let force = match parse_bool_query(&query, "force") {
+        Ok(force) => force,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+    };
+    let purge = match parse_bool_query(&query, "purge") {
+        Ok(purge) => purge,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+    };
     if state.projects.get(&id).is_none() {
         return json_error(StatusCode::NOT_FOUND, format!("project not found: {id}"));
     }
-    let force = parse_bool_query(query.get("force"));
-    let purge = parse_bool_query(query.get("purge"));
     let session_ids = project_session_ids(&state, &id);
     if !session_ids.is_empty() && !force {
         return json_error(
@@ -591,16 +601,39 @@ mod tests {
         let (st, _) = send(&app, patch_json("/api/projects/missing-id", json!({"name": "x"}))).await;
         assert_eq!(st, StatusCode::NOT_FOUND);
 
+        // Invalid boolean query values are rejected with 400 and do not delete anything
+        // (same semantics as the usage API; absent/blank still means false).
+        for (query, key) in [("force=maybe", "force"), ("purge=maybe", "purge"), ("force=true&purge=nope", "purge")] {
+            let (st, body) = send(&app, delete(&format!("/api/projects/{default_id}?{query}"))).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{query}: {body}");
+            let err = body["error"].as_str().unwrap();
+            assert!(err.contains(key) && err.contains("expected `true` or `false`"), "{query}: {err}");
+            assert!(state.projects.get(&default_id).is_some(), "{query} must not delete");
+        }
+        // Blank boolean values still mean false: an empty project deletes with `?force=`.
+        let temp = create_project(&app, "临时项目", None).await;
+        let temp_id = temp["id"].as_str().unwrap().to_string();
+        let (st, body) = send(&app, delete(&format!("/api/projects/{temp_id}?force="))).await;
+        assert_eq!(st, StatusCode::OK, "blank force still means false: {body}");
+        assert!(state.projects.get(&temp_id).is_none());
+
         // Default project can be deleted when empty; one remaining project becomes default.
         let (st, body) = send(&app, delete(&format!("/api/projects/{default_id}"))).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert!(state.projects.get(&default_id).is_none());
         assert!(state.projects.list().iter().any(|project| project.is_default));
 
-        // Non-empty project returns 409 unless forced.
-        let (st, body) = send(&app, delete(&format!("/api/projects/{project_a_id}"))).await;
-        assert_eq!(st, StatusCode::CONFLICT, "{body}");
-        assert!(body["error"].as_str().unwrap().contains("not empty"), "{body}");
+        // Non-empty project returns 409 unless forced; explicit `force=false` keeps the
+        // existing error text the frontend relies on.
+        for uri in [
+            format!("/api/projects/{project_a_id}"),
+            format!("/api/projects/{project_a_id}?force=false"),
+            format!("/api/projects/{project_a_id}?force=0"),
+        ] {
+            let (st, body) = send(&app, delete(&uri)).await;
+            assert_eq!(st, StatusCode::CONFLICT, "{uri}: {body}");
+            assert!(body["error"].as_str().unwrap().contains("not empty"), "{uri}: {body}");
+        }
 
         // Empty project deletes cleanly; purge param is accepted.
         let (st, body) = send(&app, delete(&format!("/api/projects/{project_b_id}?purge=true"))).await;
@@ -613,7 +646,11 @@ mod tests {
         state.slot(&session_id).running.store(true, std::sync::atomic::Ordering::SeqCst);
         let (st, body) = send(&app, delete(&format!("/api/projects/{project_a_id}?force=true"))).await;
         assert_eq!(st, StatusCode::CONFLICT, "{body}");
-        assert!(body["error"].as_str().unwrap().contains("already running"), "{body}");
+        let running_err = body["error"].as_str().unwrap();
+        assert!(
+            running_err.starts_with("session is already running: ") && running_err.contains(&session_id),
+            "running-session 409 keeps its distinguishable message: {running_err}"
+        );
         assert!(state.projects.get(&project_a_id).is_some());
         assert!(session_meta::load(&state.session_dir, &session_id).is_some());
         state.slot(&session_id).running.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1135,5 +1172,45 @@ mod tests {
             assert_eq!(meta.cwd, dir.path().display().to_string(), "{id}");
         }
         assert_eq!(session_meta::load(&session_dir, "legacy-meta-0").unwrap().created_at_ms, 1000);
+    }
+
+    #[tokio::test]
+    async fn first_project_created_after_deleting_all_projects_is_default_and_survives_restart() {
+        let dir = TempDir::new("project-api-recreate-default");
+        let state = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+        let app = crate::web::router(Arc::clone(&state));
+
+        // Delete every project (the only one is the default) → intentionally empty list.
+        let (st, list) = send(&app, get("/api/projects")).await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        let old_default_id = list["projects"][0]["id"].as_str().unwrap().to_string();
+        let (st, body) = send(&app, delete(&format!("/api/projects/{old_default_id}"))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(state.projects.list().is_empty());
+
+        // Restarting while empty keeps zero projects (nothing is implicitly re-created).
+        let empty_restart = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+        assert!(empty_restart.projects.list().is_empty());
+        drop(empty_restart);
+
+        // The first project created through the API becomes the default.
+        let created = create_project(&app, "新默认项目", None).await;
+        assert_eq!(created["is_default"], true, "{created}");
+        assert_eq!(created["name"], "新默认项目");
+        let new_id = created["id"].as_str().unwrap().to_string();
+        assert_eq!(state.projects.default_project_id().as_deref(), Some(new_id.as_str()));
+
+        // A second created project stays non-default (exactly one default remains).
+        let second = create_project(&app, "第二个项目", None).await;
+        assert_eq!(second["is_default"], false);
+
+        // Restart: no extra default project is created.
+        let restarted = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+        let projects = restarted.projects.list();
+        assert_eq!(projects.len(), 2, "{projects:?}");
+        let defaults: Vec<&Project> = projects.iter().filter(|project| project.is_default).collect();
+        assert_eq!(defaults.len(), 1);
+        assert_eq!(defaults[0].id, new_id);
+        assert_eq!(defaults[0].name, "新默认项目");
     }
 }

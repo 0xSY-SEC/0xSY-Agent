@@ -14,9 +14,11 @@ import { ApiError } from "@/lib/api";
 import {
   formatBytes,
   isTrafficRequestBodyLikelyUncaptured,
+  normalizeBase64ForSend,
   replayTraffic,
   statusColorClass,
   type TrafficDetail,
+  type TrafficReplayRequest,
   type TrafficReplayResult,
   type TrafficReplayVia,
 } from "@/lib/traffic";
@@ -177,12 +179,18 @@ function ReplayResponseCard({
 }
 
 export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPanelProps) {
+  const originalRequestBody = detail.request?.body ?? "";
+  const originalBodyIsBase64 = detail.request?.body_encoding === "base64";
   const [method, setMethod] = React.useState(() => (detail.method === "WS" ? "GET" : detail.method || "GET"));
   const [url, setUrl] = React.useState(detail.url);
   const [rows, setRows] = React.useState<HeaderRow[]>(() =>
     Object.entries(detail.request?.headers ?? {}).map(([key, value]) => ({ localId: nextHeaderRowId(), key, value })),
   );
-  const [body, setBody] = React.useState(detail.request?.body ?? "");
+  const [body, setBody] = React.useState(originalRequestBody);
+  // Captured request bodies marked `base64` hold raw bytes; decode before sending instead of
+  // forwarding the base64 text as if it were the body. Users can still switch to plain text.
+  const [bodyMode, setBodyMode] = React.useState<"base64" | "text">(originalBodyIsBase64 ? "base64" : "text");
+  const [bodyInputError, setBodyInputError] = React.useState<string | null>(null);
   const [via, setVia] = React.useState<TrafficReplayVia>("reqwest");
   const [followRedirects, setFollowRedirects] = React.useState(false);
   const [insecureTls, setInsecureTls] = React.useState(false);
@@ -221,11 +229,35 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
 
   const handleSend = async () => {
     if (sending || !url.trim() || bodyMissing || bodyUnchangedPartial) return;
+    setBodyInputError(null);
     const headers: Record<string, string> = {};
     for (const row of rows) {
       const k = row.key.trim();
       if (k) headers[k] = row.value;
     }
+
+    // Resolve the body to send. Captured base64 bodies are sent as explicit `body` +
+    // `body_encoding: "base64"` so the backend decodes the raw bytes (binary-safe) instead of
+    // forwarding the base64 text as the request body.
+    let replayBody: string | null;
+    let replayBodyEncoding: "text" | "base64" | undefined;
+    if (body.length === 0) {
+      replayBody = null;
+    } else if (originalBodyIsBase64 && bodyMode === "base64") {
+      const normalized = normalizeBase64ForSend(body);
+      if (normalized === null) {
+        setBodyInputError(
+          "Base64 解码失败：Body 不是合法的 Base64 文本。请修正 Base64，或切换到「纯文本」模式按文本发送。",
+        );
+        return;
+      }
+      replayBody = normalized;
+      replayBodyEncoding = "base64";
+    } else {
+      replayBody = body;
+      replayBodyEncoding = "text";
+    }
+
     const controller = new AbortController();
     abortRef.current?.abort();
     abortRef.current = controller;
@@ -233,20 +265,19 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
     setSending(true);
     setReplayError(null);
     try {
-      const res = await replayTraffic(
-        {
-          id: detail.id,
-          method: (method.trim() || "GET").toUpperCase(),
-          url: url.trim(),
-          headers,
-          body: body.length > 0 ? body : null,
-          follow_redirects: followRedirects,
-          insecure_tls: insecureTls,
-          timeout_ms: 15000,
-          via,
-        },
-        controller.signal,
-      );
+      const payload: TrafficReplayRequest = {
+        id: detail.id,
+        method: (method.trim() || "GET").toUpperCase(),
+        url: url.trim(),
+        headers,
+        body: replayBody,
+        ...(replayBodyEncoding ? { body_encoding: replayBodyEncoding } : {}),
+        follow_redirects: followRedirects,
+        insecure_tls: insecureTls,
+        timeout_ms: 15000,
+        via,
+      };
+      const res = await replayTraffic(payload, controller.signal);
       if (controller.signal.aborted) return;
       setResult(res);
       toast.success("重放完成", { description: `新响应 ${res.response.status} · 已写入流量列表 #${res.entry_id}` });
@@ -263,9 +294,16 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
   };
 
   const originalBodyText = prettyMaybeJson(detail.response?.body ?? null);
+  // `via: "browser"` uses an in-page fetch with `redirect: "manual"`; the browser cannot expose
+  // redirect targets for per-hop SSRF/domain checks, so the backend answers 403 and points to reqwest.
+  const browserRedirectBlocked =
+    replayError?.status === 403 &&
+    /redirect blocked|use via=reqwest|browser replay cannot validate redirect targets/i.test(replayError.message);
   const errorTitle =
     replayError?.status === 403
-      ? "请求被 SSRF / 安全策略拦截（HTTP 403）"
+      ? browserRedirectBlocked
+        ? "浏览器内重放遇到重定向，无法校验跳转目标（HTTP 403）"
+        : "请求被 SSRF / 安全策略拦截（HTTP 403）"
       : replayError?.status === 404
         ? "原请求条目不存在（HTTP 404）"
         : replayError?.status === 400
@@ -332,6 +370,12 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
               browser 浏览器内发（带 Cookie）
             </button>
           </div>
+          {via === "browser" ? (
+            <p className="text-[11px] leading-relaxed text-muted-foreground" data-testid="repeater-via-browser-hint">
+              浏览器内 fetch 会自动携带 Cookie，但无法逐跳校验重定向目标，遇到重定向会返回
+              403；如需跟随重定向，请改用「reqwest 直接发」并打开「跟随重定向」。
+            </p>
+          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
@@ -340,10 +384,15 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
               id="repeater-follow-redirects"
               checked={followRedirects}
               onCheckedChange={setFollowRedirects}
+              disabled={via === "browser"}
               data-testid="repeater-follow-redirects"
               className="data-[state=unchecked]:bg-muted-foreground/25"
             />
-            <Label htmlFor="repeater-follow-redirects" className="cursor-pointer text-xs font-normal">
+            <Label
+              htmlFor="repeater-follow-redirects"
+              className="cursor-pointer text-xs font-normal"
+              title={via === "browser" ? "浏览器内重放不支持跟随重定向，请改用 reqwest 直接发" : undefined}
+            >
               跟随重定向
             </Label>
           </div>
@@ -413,21 +462,76 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
         </div>
 
         <div className="space-y-1.5">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[11px] font-medium text-muted-foreground">Body</span>
-            {detail.request?.body_encoding === "base64" ? (
-              <span className="text-[10px] text-amber-600 dark:text-amber-400">原请求体为 Base64 文本</span>
+            {originalBodyIsBase64 ? (
+              <div className="flex items-center gap-1.5">
+                <span className="text-[10px] text-amber-600 dark:text-amber-400">原请求体为 Base64</span>
+                <div className="flex items-center rounded-md border p-0.5" data-testid="repeater-body-mode">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBodyMode("base64");
+                      setBodyInputError(null);
+                    }}
+                    aria-pressed={bodyMode === "base64"}
+                    data-testid="repeater-body-mode-base64"
+                    className={cn(
+                      "rounded px-2 py-0.5 text-[10px] transition-colors",
+                      bodyMode === "base64"
+                        ? "bg-accent text-foreground"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    Base64 解码发送
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBodyMode("text");
+                      setBodyInputError(null);
+                    }}
+                    aria-pressed={bodyMode === "text"}
+                    data-testid="repeater-body-mode-text"
+                    className={cn(
+                      "rounded px-2 py-0.5 text-[10px] transition-colors",
+                      bodyMode === "text" ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    纯文本
+                  </button>
+                </div>
+              </div>
             ) : null}
           </div>
           <Textarea
             value={body}
-            onChange={(e) => setBody(e.target.value)}
+            onChange={(e) => {
+              setBody(e.target.value);
+              setBodyInputError(null);
+            }}
             rows={5}
             spellCheck={false}
             aria-label="重放请求体"
             data-testid="repeater-body"
             className="min-h-24 font-mono text-xs leading-relaxed"
           />
+          {originalBodyIsBase64 ? (
+            <p className="text-[10px] leading-relaxed text-muted-foreground" data-testid="repeater-body-mode-hint">
+              {bodyMode === "base64"
+                ? "发送时会携带 body_encoding=base64，由后端先解码为原始字节再发出（不会把 Base64 文本当请求体）；编辑后仍按 Base64 解析。"
+                : "当前按纯文本发送：编辑框内容会作为 UTF-8 文本请求体原样发送（不再解码 Base64）。"}
+            </p>
+          ) : null}
+          {bodyInputError ? (
+            <div
+              className="rounded-lg border border-destructive/30 bg-destructive/5 px-2.5 py-1.5 text-[11px] text-destructive"
+              data-testid="repeater-body-error"
+              role="alert"
+            >
+              {bodyInputError}
+            </div>
+          ) : null}
           {requestBodyUnavailable ? (
             <div
               className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
@@ -457,6 +561,15 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
               请求体不完整（部分内容如 multipart 文件内容未捕获），不可原样重放；请填写完整 Body 或重新抓包后再发送
             </div>
           ) : null}
+          {detail.request?.body_truncated ? (
+            <div
+              className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+              data-testid="repeater-body-truncated"
+              role="status"
+            >
+              原请求体在抓包时已截断（仅捕获部分内容），直接发送可能缺失字节；请确认或填写完整 Body
+            </div>
+          ) : null}
         </div>
 
         <Button
@@ -481,6 +594,26 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
         >
           <p className="font-medium">{errorTitle}</p>
           <p className="leading-relaxed break-words whitespace-pre-wrap">{replayError.message}</p>
+          {browserRedirectBlocked ? (
+            <div className="flex flex-wrap items-center gap-2 pt-1" data-testid="repeater-redirect-hint">
+              <span className="leading-relaxed">
+                浏览器内 fetch 无法逐跳校验重定向目标；请切换到「reqwest
+                直接发」重试（如需跟随重定向，请同时打开「跟随重定向」，由后端按安全策略逐跳校验）。
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => {
+                  setVia("reqwest");
+                  setReplayError(null);
+                }}
+                data-testid="repeater-switch-reqwest"
+              >
+                改用 reqwest 直接发
+              </Button>
+            </div>
+          ) : null}
         </div>
       ) : null}
 

@@ -17,6 +17,7 @@ use super::{InterruptMessage, SessionSlot, WebState};
 use crate::core::{
     AgentContext, AgentEvent, AgentLoopError, CANCELLED_ERROR_MESSAGE, run_agent_loop,
 };
+use crate::hooks::HookRunner;
 use crate::mcp::apply_instructions;
 use crate::prompts::SystemPrompt;
 use crate::providers::{LlmProvider, LlmTurnRequest};
@@ -55,6 +56,27 @@ fn main_llm_for_config(state: &WebState, cfg: &crate::config::Config) -> Arc<dyn
             Arc::clone(&state.llm)
         }
     }
+}
+
+/// Pick the provider and effective model name for the auxiliary auto-title request.
+///
+/// For the configured model, uses the current runtime configuration (`cfg`) via
+/// [`main_llm_for_config`] so a hot-reloaded model is honored. For a session-level model
+/// override (`ctx_model != cfg.model`) reuses the context's already-built provider (which
+/// was created for that model) instead of invoking the provider factory again. The returned
+/// model always matches the provider that is actually used so usage attribution stays
+/// consistent.
+fn title_llm_for_model(
+    state: &WebState,
+    cfg: &crate::config::Config,
+    ctx_model: &str,
+    ctx_llm: &Arc<dyn LlmProvider>,
+) -> (Arc<dyn LlmProvider>, String) {
+    let preferred = ctx_model.trim();
+    if preferred.is_empty() || preferred == cfg.model {
+        return (main_llm_for_config(state, cfg), cfg.model.clone());
+    }
+    (Arc::clone(ctx_llm), preferred.to_string())
 }
 
 /// Build a fresh agent context for `session_id`, restoring any persisted transcript.
@@ -137,12 +159,16 @@ pub(crate) fn configure_ctx(
 
 /// Apply fields that changed between runtime config snapshots `old` and `new` to an existing
 /// context. Only changed fields are touched so per-session model/effort overrides persist.
+///
+/// Returns `Err` when the hot-reloaded model provider could not be built; in that case the
+/// context keeps its old model/provider pair unchanged (other runtime fields still apply).
 pub(crate) fn apply_config_diff_to_ctx(
     state: &WebState,
     ctx: &mut AgentContext,
     old: &crate::config::Config,
     new: &crate::config::Config,
-) {
+) -> Result<(), String> {
+    let mut model_error: Option<String> = None;
     if old.model != new.model {
         // Rebuild the provider factory so the hot-reloaded model uses the new configuration.
         if let Some(factory) = &state.llm_factory {
@@ -150,12 +176,20 @@ pub(crate) fn apply_config_diff_to_ctx(
         } else if ctx.llm_factory.is_some() {
             ctx.llm_factory = Some(crate::providers::build_llm_factory_for_config(new));
         }
-        if let Err(err) = apply_model_override(ctx, &new.model) {
-            tracing::warn!(%err, model = %new.model, "failed to apply hot-reloaded model; keeping current provider");
-            ctx.model = new.model.clone();
+        // Only follow the new global default when the session has not overridden the model
+        // (ctx.model still equals the old global default); a session override is preserved.
+        if ctx.model == old.model {
+            if let Err(err) = apply_model_override(ctx, &new.model) {
+                tracing::warn!(%err, model = %new.model, "failed to apply hot-reloaded model; keeping current provider and model");
+                model_error = Some(err);
+            }
         }
     }
-    if old.reasoning_effort != new.reasoning_effort {
+    // Effort follows the new global default only when the session still uses the old default
+    // (a per-session effort override is preserved).
+    if old.reasoning_effort != new.reasoning_effort
+        && ctx.reasoning_effort == old.reasoning_effort
+    {
         ctx.reasoning_effort = new.reasoning_effort.clone();
     }
     if old.max_turns != new.max_turns {
@@ -183,22 +217,82 @@ pub(crate) fn apply_config_diff_to_ctx(
     if old.bash_timeout_ms != new.bash_timeout_ms {
         ctx.tool_ctx.bash_timeout_ms = new.bash_timeout_ms;
     }
+    if old.max_result_size_chars != new.max_result_size_chars {
+        ctx.tool_ctx.max_result_size_chars = new.max_result_size_chars;
+    }
+    if old.async_task_wait_timeout_ms != new.async_task_wait_timeout_ms {
+        ctx.async_task_wait_timeout_ms = new.async_task_wait_timeout_ms;
+    }
+    if old.hooks != new.hooks || old.hooks_enabled != new.hooks_enabled {
+        ctx.hooks = Arc::new(if new.hooks_enabled {
+            HookRunner::new(&new.hooks)
+        } else {
+            HookRunner::disabled()
+        });
+    }
+    if old.skill_listing_char_budget != new.skill_listing_char_budget {
+        ctx.skill_listing_char_budget = new.skill_listing_char_budget;
+        refresh_skill_listing_section(ctx);
+    }
     if old.agent_background_default != new.agent_background_default {
         ctx.agent_background_default = new.agent_background_default;
     }
     if old.wait_background_on_end != new.wait_background_on_end {
         ctx.wait_background_on_end = new.wait_background_on_end;
     }
+    match model_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// Rebuild the `# Available skills` dynamic prompt section from the context's skill registry
+/// and current `skill_listing_char_budget`, preserving every other section and its position.
+fn refresh_skill_listing_section(ctx: &mut AgentContext) {
+    let replacement = crate::prompts::available_skills(&ctx.skills, ctx.skill_listing_char_budget);
+    let mut prompt = SystemPrompt::new();
+    for section in ctx.system_prompt.static_sections() {
+        prompt.push_static(section.clone());
+    }
+    let mut replaced = false;
+    for section in ctx.system_prompt.dynamic_sections() {
+        if section.starts_with("# Available skills") {
+            if let Some(replacement) = &replacement {
+                prompt.push_dynamic(replacement.clone());
+            }
+            replaced = true;
+        } else {
+            prompt.push_dynamic(section.clone());
+        }
+    }
+    if !replaced
+        && let Some(replacement) = replacement
+    {
+        prompt.push_dynamic(replacement);
+    }
+    ctx.system_prompt = prompt;
 }
 
 /// Synchronize a reused context with the current runtime configuration. Hot reload is
 /// scoped to the fields handled by [`apply_config_diff_to_ctx`]; provider-only settings
 /// (`max_tokens`, retry knobs, `llm_fallback_models`) and browser settings require a restart.
+/// Hot-reload errors (provider build failure) are logged and otherwise ignored; use
+/// [`sync_ctx_with_runtime_config_checked`] when the caller needs to surface them.
 pub(crate) fn sync_ctx_with_runtime_config(
     state: &WebState,
     slot: &SessionSlot,
     ctx: &mut AgentContext,
 ) {
+    let _ = sync_ctx_with_runtime_config_checked(state, slot, ctx);
+}
+
+/// [`sync_ctx_with_runtime_config`] returning the hot-reload error (if any) so `PUT /api/config`
+/// can report `runtime_updated: false` and keep the old model/provider consistent.
+pub(crate) fn sync_ctx_with_runtime_config_checked(
+    state: &WebState,
+    slot: &SessionSlot,
+    ctx: &mut AgentContext,
+) -> Result<(), String> {
     let current = state.config_snapshot();
     let previous = slot
         .config_seen
@@ -206,12 +300,14 @@ pub(crate) fn sync_ctx_with_runtime_config(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     if previous.as_ref() == Some(&current) {
-        return;
+        return Ok(());
     }
-    if let Some(old) = previous.as_ref() {
-        apply_config_diff_to_ctx(state, ctx, old, &current);
-    }
+    let result = match previous.as_ref() {
+        Some(old) => apply_config_diff_to_ctx(state, ctx, old, &current),
+        None => Ok(()),
+    };
     slot.record_config_seen(current);
+    result
 }
 
 /// Apply a model override to `ctx`, rebuilding the provider through `ctx.llm_factory` when
@@ -281,13 +377,21 @@ fn publish_agent_event(slot: &SessionSlot, run_id: &str, event: &AgentEvent) {
     }
     match event {
         AgentEvent::InboxMessage { text } => {
+            // Consume the queued correlation entry even when the message is synthetic so a
+            // later real queued message still matches its own client id.
+            let client_id = slot.take_queued_client_id(text);
+            // The synthetic continue prompt is an internal driver for `POST /continue`, not a
+            // user-authored message: never surface it as a chat `user_message` event.
+            if text.trim() == session_meta::CONTINUE_PROMPT {
+                return;
+            }
             let mut value = json!({
                 "type": "user_message",
                 "text": text,
                 "source": "queued",
                 "run_id": run_id,
             });
-            if let Some(client_id) = slot.take_queued_client_id(text) {
+            if let Some(client_id) = client_id {
                 value["client_id"] = json!(client_id);
             }
             slot.events.publish(value);
@@ -401,7 +505,7 @@ fn pop_pending_rich(slot: &SessionSlot) -> Option<PendingRich> {
     item
 }
 
-fn has_pending_rich(slot: &SessionSlot) -> bool {
+pub(crate) fn has_pending_rich(slot: &SessionSlot) -> bool {
     let map = pending_rich_map()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -467,6 +571,26 @@ enum NextAction {
     AutoContinue,
 }
 
+/// Begin a rich (attachment-bearing) user turn. For `trigger:"interrupt"` the cancelled
+/// turn's trailing plain prompt is replaced (matching [`AgentContext::replace_cancelled_turn`]),
+/// while `"user"` queue mode merges/repairs history normally.
+fn begin_rich_turn(ctx: &mut AgentContext, rich: PendingRich) {
+    if rich.trigger == "interrupt" {
+        let trailing_plain_prompt = ctx.messages.last().is_some_and(|message| {
+            message.kind() == "user"
+                && session_meta::user_message_has_text(message)
+                && !message
+                    .content()
+                    .as_deref()
+                    .is_some_and(session_meta::content_has_tool_result)
+        });
+        if trailing_plain_prompt {
+            ctx.messages.pop();
+        }
+    }
+    ctx.begin_user_turn_param(rich.message);
+}
+
 async fn run_supervisor(
     state: Arc<WebState>,
     session_id: String,
@@ -527,10 +651,12 @@ async fn run_supervisor(
                 apply_overrides_logged(&mut ctx, pending_model, pending_effort);
                 match action {
                     NextAction::Rich(rich) => {
-                        ctx.begin_user_turn_param(rich.message);
+                        let trigger = rich.trigger;
+                        let client_id = rich.client_id.clone();
+                        begin_rich_turn(&mut ctx, rich);
                         slot.cancel.store(false, Ordering::SeqCst);
                         slot.running.store(true, Ordering::SeqCst);
-                        RunSpec { trigger: rich.trigger, client_id: rich.client_id }
+                        RunSpec { trigger, client_id }
                     }
                     NextAction::Interrupt(message) => {
                         apply_overrides_logged(
@@ -765,8 +891,11 @@ fn maybe_schedule_auto_title(
     }
 
     let scheduled_count = user_count;
-    let llm = Arc::clone(&state.llm);
-    let requested_model = state.config_snapshot().model;
+    let cfg = state.config_snapshot();
+    // Build the title provider from the current runtime config (honoring a session model
+    // override without rebuilding it through the factory) and attribute usage to that same
+    // model.
+    let (llm, requested_model) = title_llm_for_model(state, &cfg, &ctx.model, &ctx.llm);
     let run_id = run_id.to_string();
     let state = Arc::clone(state);
     let weak_slot = Arc::downgrade(slot);
@@ -894,6 +1023,43 @@ fn maybe_schedule_auto_title(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::testing::{ScriptedProvider, TempDir};
+    use crate::config::Config;
+    use crate::hooks::{HookMatcherConfig, HookSettings};
+    use crate::mcp::McpManager;
+    use crate::providers::LlmFactory;
+    use crate::tools::ToolRegistry;
+
+    fn test_config(dir: &TempDir) -> Config {
+        Config {
+            model: "old-model".into(),
+            cwd: dir.path().to_path_buf(),
+            session_dir: Some(dir.path().join("sessions")),
+            traffic_persist: false,
+            wait_background_on_end: false,
+            ..Config::default()
+        }
+    }
+
+    fn make_state(
+        _dir: &TempDir,
+        cfg: Config,
+        provider: Arc<dyn LlmProvider>,
+        factory: Option<LlmFactory>,
+    ) -> Arc<WebState> {
+        let state = WebState::new(
+            cfg,
+            provider,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        );
+        let state = match factory {
+            Some(factory) => state.with_llm_factory(factory),
+            None => state,
+        };
+        Arc::new(state)
+    }
 
     #[test]
     fn llm_retry_events_bridge_to_session_events_with_run_id_and_truncated_reason() {
@@ -920,5 +1086,216 @@ mod tests {
         assert_eq!(event["phase"], "fallback");
         assert_eq!(event["run_id"], "r-7");
         assert_eq!(event["seq"], 1);
+    }
+
+    #[test]
+    fn continue_prompt_inbox_event_is_suppressed_and_correlation_is_consumed() {
+        let slot = SessionSlot::new();
+        {
+            let mut meta = slot
+                .queued_meta
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            meta.push_back(crate::web::QueuedMeta {
+                content: session_meta::CONTINUE_PROMPT.to_string(),
+                client_id: None,
+            });
+            meta.push_back(crate::web::QueuedMeta {
+                content: "real queued question".to_string(),
+                client_id: Some("client-42".to_string()),
+            });
+        }
+        publish_agent_event(
+            &slot,
+            "r-1",
+            &AgentEvent::InboxMessage {
+                text: session_meta::CONTINUE_PROMPT.to_string(),
+            },
+        );
+        assert!(
+            slot.events.replay_since(0).is_empty(),
+            "CONTINUE_PROMPT must not surface as a user_message event"
+        );
+
+        publish_agent_event(
+            &slot,
+            "r-1",
+            &AgentEvent::InboxMessage {
+                text: "real queued question".to_string(),
+            },
+        );
+        let log = slot.events.replay_since(0);
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0]["type"], "user_message");
+        assert_eq!(log[0]["text"], "real queued question");
+        assert_eq!(
+            log[0]["client_id"], "client-42",
+            "the synthetic continue entry must not leave stale queued correlation metadata"
+        );
+    }
+
+    #[test]
+    fn apply_config_diff_updates_all_runtime_fields_including_hooks_and_budgets() {
+        let dir = TempDir::new("runner-diff-fields");
+        let old = test_config(&dir);
+        let mut new = old.clone();
+        new.max_turns = 3;
+        new.max_result_size_chars = 12_345;
+        new.async_task_wait_timeout_ms = 9_876;
+        new.skill_listing_char_budget = 1_500;
+        new.hooks_enabled = true;
+        new.hooks = HookSettings {
+            pre_tool_use: vec![HookMatcherConfig {
+                matcher: "bash".to_string(),
+                command: "true".to_string(),
+                timeout_s: None,
+            }],
+            ..HookSettings::default()
+        };
+        new.agent_background_default = true;
+        new.wait_background_on_end = true;
+        new.memory_auto_extract = true;
+        new.memory_auto_consolidate = true;
+        new.bash_timeout_ms = 777;
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let state = make_state(&dir, old.clone(), Arc::clone(&provider), None);
+        let tools = Arc::new(ToolRegistry::new());
+        let mut ctx = AgentContext::from_config(&old, Arc::clone(&provider), Arc::clone(&tools));
+        // Simulate an older skills section in the prompt to prove it is refreshed.
+        ctx.system_prompt.push_dynamic("# Available skills\nstale listing");
+        assert!(ctx.hooks.is_empty(), "default config has no hooks");
+
+        apply_config_diff_to_ctx(&state, &mut ctx, &old, &new).unwrap();
+
+        assert_eq!(ctx.max_turns, 3);
+        assert_eq!(ctx.tool_ctx.max_result_size_chars, 12_345);
+        assert_eq!(ctx.async_task_wait_timeout_ms, 9_876);
+        assert_eq!(ctx.skill_listing_char_budget, 1_500);
+        assert!(!ctx.hooks.is_empty(), "hooks rebuilt from the new HookSettings");
+        assert_eq!(ctx.agent_background_default, true);
+        assert_eq!(ctx.wait_background_on_end, true);
+        assert!(ctx.memory_auto_extract);
+        assert!(ctx.memory_auto_consolidate);
+        assert_eq!(ctx.tool_ctx.bash_timeout_ms, 777);
+        assert!(
+            !ctx.system_prompt.render().contains("stale listing"),
+            "stale skills listing must be replaced: {}",
+            ctx.system_prompt.render()
+        );
+        if let Some(expected) = crate::prompts::available_skills(&ctx.skills, 1_500) {
+            assert!(
+                ctx.system_prompt.render().contains(&expected),
+                "system prompt should carry the refreshed skills listing"
+            );
+        }
+
+        // Disabling hooks rebuilds an empty runner.
+        let mut disabled = new.clone();
+        disabled.hooks_enabled = false;
+        apply_config_diff_to_ctx(&state, &mut ctx, &new, &disabled).unwrap();
+        assert!(ctx.hooks.is_empty(), "hooks_enabled=false must clear the runner");
+    }
+
+    #[test]
+    fn apply_config_diff_preserves_session_model_and_effort_overrides() {
+        let dir = TempDir::new("runner-diff-override");
+        let old = test_config(&dir);
+        let mut new = old.clone();
+        new.model = "new-global".to_string();
+        new.reasoning_effort = Some("high".to_string());
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let provider_for_factory = Arc::clone(&provider);
+        let factory: LlmFactory = Arc::new(move |_model: &str| Ok(Arc::clone(&provider_for_factory)));
+        let state = make_state(&dir, old.clone(), Arc::clone(&provider), Some(factory));
+
+        let tools = Arc::new(ToolRegistry::new());
+        let mut overridden = AgentContext::from_config(&old, Arc::clone(&provider), Arc::clone(&tools));
+        overridden.model = "session-model".to_string();
+        overridden.reasoning_effort = Some("low".to_string());
+        apply_config_diff_to_ctx(&state, &mut overridden, &old, &new).unwrap();
+        assert_eq!(overridden.model, "session-model", "model override must be kept");
+        assert!(Arc::ptr_eq(&overridden.llm, &provider));
+        assert_eq!(
+            overridden.reasoning_effort.as_deref(),
+            Some("low"),
+            "effort override must be kept"
+        );
+
+        // A context still on the old global defaults follows the new config.
+        let mut follower = AgentContext::from_config(&old, Arc::clone(&provider), Arc::clone(&tools));
+        apply_config_diff_to_ctx(&state, &mut follower, &old, &new).unwrap();
+        assert_eq!(follower.model, "new-global");
+        assert_eq!(follower.reasoning_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn apply_config_diff_model_provider_failure_keeps_old_model_and_provider() {
+        let dir = TempDir::new("runner-diff-failure");
+        let old = test_config(&dir);
+        let mut new = old.clone();
+        new.model = "broken-model".to_string();
+        let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let factory: LlmFactory =
+            Arc::new(|model: &str| Err(crate::providers::LlmError::new(format!("boom {model}"))));
+        let state = make_state(&dir, old.clone(), Arc::clone(&provider), Some(factory));
+        let tools = Arc::new(ToolRegistry::new());
+        let mut ctx = AgentContext::from_config(&old, Arc::clone(&provider), Arc::clone(&tools));
+        ctx.llm_factory = Some(build_failing_factory());
+        // Use the injected state factory (failing) for the override attempt.
+        let err = apply_config_diff_to_ctx(&state, &mut ctx, &old, &new).unwrap_err();
+        assert!(err.contains("broken-model"), "{err}");
+        assert_eq!(ctx.model, "old-model", "failed provider build must not change ctx.model");
+        assert!(Arc::ptr_eq(&ctx.llm, &provider), "old provider stays active");
+    }
+
+    fn build_failing_factory() -> LlmFactory {
+        Arc::new(|model: &str| Err(crate::providers::LlmError::new(format!("boom {model}"))))
+    }
+
+    #[test]
+    fn auto_title_llm_tracks_runtime_config_and_reuses_session_override_provider() {
+        let dir = TempDir::new("runner-title-llm");
+        let startup: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let secondary: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let calls_clone = Arc::clone(&calls);
+        let secondary_clone = Arc::clone(&secondary);
+        let factory: LlmFactory = Arc::new(move |model: &str| {
+            calls_clone
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(model.to_string());
+            Ok(Arc::clone(&secondary_clone))
+        });
+        let cfg = test_config(&dir);
+        let state = make_state(&dir, cfg.clone(), Arc::clone(&startup), Some(factory));
+
+        // Startup model: uses the shared startup provider without rebuilding.
+        let (llm, model) = title_llm_for_model(&state, &cfg, "old-model", &startup);
+        assert!(Arc::ptr_eq(&llm, &startup));
+        assert_eq!(model, "old-model");
+        assert!(calls.lock().unwrap().is_empty());
+
+        // Hot-reloaded global model: factory builds the provider and the reported model matches.
+        let mut hot = cfg.clone();
+        hot.model = "hot-model".to_string();
+        state.set_config(hot.clone());
+        let (llm, model) = title_llm_for_model(&state, &hot, "hot-model", &startup);
+        assert!(Arc::ptr_eq(&llm, &secondary));
+        assert_eq!(model, "hot-model");
+        assert_eq!(calls.lock().unwrap().as_slice(), ["hot-model".to_string()]);
+
+        // Session model override: reuse the context's provider for that model without an
+        // extra factory call, and report the same model name.
+        let (llm, model) = title_llm_for_model(&state, &hot, "override-model", &secondary);
+        assert!(Arc::ptr_eq(&llm, &secondary));
+        assert_eq!(model, "override-model");
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            ["hot-model".to_string()],
+            "session override must not rebuild through the factory"
+        );
     }
 }

@@ -11,12 +11,14 @@
 //!
 //! Files may pull in other files with `@path`, `@./relative/path`, `@../path`, `@~/path` or
 //! `@/absolute/path` on a non-code-fence line. Includes are resolved relative to the
-//! including file, cycles and duplicates are skipped (each file is emitted at most once).
+//! including file, canonicalized, and confined to the current working directory or
+//! `~/.0xsy`; paths outside those roots are rejected with a warning. Cycles and duplicates
+//! are skipped (each file is emitted at most once).
 
 use crate::config::home_dir;
 use anthropic::types::messages::MessageParam;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Where a CLAUDE.md file came from (only affects its description in the prompt).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +46,22 @@ pub struct ClaudeMdFile {
     pub content: String,
 }
 
+/// Canonical roots that `@include` files are allowed to live under.
+#[derive(Debug, Clone)]
+struct IncludeRoots {
+    /// Current working directory (project root).
+    cwd: PathBuf,
+    /// User-level `~/.0xsy` directory, when a home directory is configured.
+    user: Option<PathBuf>,
+}
+
+impl IncludeRoots {
+    fn allows(&self, path: &Path) -> bool {
+        path.starts_with(&self.cwd)
+            || self.user.as_ref().is_some_and(|user| path.starts_with(user))
+    }
+}
+
 /// Discovers and loads CLAUDE.md files for a working directory.
 #[derive(Debug, Clone)]
 pub struct ClaudeMdLoader {
@@ -69,6 +87,11 @@ impl ClaudeMdLoader {
     pub fn load(&self, cwd: &Path) -> Vec<ClaudeMdFile> {
         let mut files = Vec::new();
         let mut visited: HashSet<PathBuf> = HashSet::new();
+        let cwd_key = canonical_key(cwd);
+        let allowed = IncludeRoots {
+            cwd: cwd_key.clone(),
+            user: self.home_dir.as_ref().map(|home| canonical_key(&home.join(".0xsy"))),
+        };
 
         // 1. User-level memory: ~/.0xsy/CLAUDE.md
         if let Some(home) = &self.home_dir {
@@ -78,12 +101,12 @@ impl ClaudeMdLoader {
                 &mut files,
                 &mut visited,
                 0,
+                &allowed,
             );
         }
 
         // 2. Project-level memory: walk from the top-most directory down to cwd so that
         //    nearer files are loaded later (and therefore have higher priority).
-        let cwd_key = canonical_key(cwd);
         let mut dirs: Vec<PathBuf> = Vec::new();
         let mut current: Option<&Path> = Some(cwd_key.as_path());
         while let Some(dir) = current {
@@ -97,13 +120,21 @@ impl ClaudeMdLoader {
         dirs.reverse();
 
         for dir in &dirs {
-            self.load_file(&dir.join("CLAUDE.md"), ClaudeMdScope::Project, &mut files, &mut visited, 0);
+            self.load_file(
+                &dir.join("CLAUDE.md"),
+                ClaudeMdScope::Project,
+                &mut files,
+                &mut visited,
+                0,
+                &allowed,
+            );
             self.load_file(
                 &dir.join(".0xsy").join("CLAUDE.md"),
                 ClaudeMdScope::Project,
                 &mut files,
                 &mut visited,
                 0,
+                &allowed,
             );
         }
 
@@ -117,6 +148,7 @@ impl ClaudeMdLoader {
         files: &mut Vec<ClaudeMdFile>,
         visited: &mut HashSet<PathBuf>,
         depth: usize,
+        allowed: &IncludeRoots,
     ) {
         let key = canonical_key(path);
         if visited.contains(&key) || !key.is_file() {
@@ -130,7 +162,7 @@ impl ClaudeMdLoader {
             return;
         }
         let base_dir = key.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-        let content = self.expand_includes(&raw, &base_dir, visited, depth);
+        let content = self.expand_includes(&raw, &base_dir, visited, depth, allowed);
         files.push(ClaudeMdFile { path: key, scope, content });
     }
 
@@ -142,6 +174,7 @@ impl ClaudeMdLoader {
         base_dir: &Path,
         visited: &mut HashSet<PathBuf>,
         depth: usize,
+        allowed: &IncludeRoots,
     ) -> String {
         if depth >= self.max_include_depth {
             return content.to_string();
@@ -162,7 +195,7 @@ impl ClaudeMdLoader {
                 out.push_str(line);
                 continue;
             }
-            out.push_str(&self.expand_line(line, base_dir, visited, depth));
+            out.push_str(&self.expand_line(line, base_dir, visited, depth, allowed));
         }
         if content.ends_with('\n') {
             out.push('\n');
@@ -176,6 +209,7 @@ impl ClaudeMdLoader {
         base_dir: &Path,
         visited: &mut HashSet<PathBuf>,
         depth: usize,
+        allowed: &IncludeRoots,
     ) -> String {
         let tokens = extract_include_tokens(line);
         if tokens.is_empty() {
@@ -186,7 +220,32 @@ impl ClaudeMdLoader {
             let Some(candidate) = self.resolve_include_path(&token, base_dir) else {
                 continue;
             };
-            let key = canonical_key(&candidate);
+            // Canonicalize first so `..` escapes and symlinks pointing outside are resolved
+            // before the confinement check.
+            let key = match std::fs::canonicalize(&candidate) {
+                Ok(key) => key,
+                Err(_) => {
+                    // Missing target: still reject (with a warning) paths that lexically escape
+                    // the allowed roots.
+                    let lexical = lexical_path(&candidate);
+                    if !allowed.allows(&lexical) {
+                        tracing::warn!(
+                            include = %token,
+                            path = %lexical.display(),
+                            "ignoring CLAUDE.md @include outside the working directory and ~/.0xsy"
+                        );
+                    }
+                    continue;
+                }
+            };
+            if !allowed.allows(&key) {
+                tracing::warn!(
+                    include = %token,
+                    path = %key.display(),
+                    "ignoring CLAUDE.md @include outside the working directory and ~/.0xsy"
+                );
+                continue;
+            }
             if !key.is_file() || visited.contains(&key) {
                 continue;
             }
@@ -196,7 +255,7 @@ impl ClaudeMdLoader {
             // Mark as visited before recursing: this breaks include cycles.
             visited.insert(key.clone());
             let nested_base = key.parent().map(Path::to_path_buf).unwrap_or_else(|| base_dir.to_path_buf());
-            let expanded = self.expand_includes(&text, &nested_base, visited, depth + 1);
+            let expanded = self.expand_includes(&text, &nested_base, visited, depth + 1, allowed);
             result = result.replace(&token, expanded.trim_end_matches('\n'));
         }
         result
@@ -256,6 +315,28 @@ fn extract_include_tokens(line: &str) -> Vec<String> {
 /// Canonicalize when possible so duplicate spellings of the same file share one key.
 fn canonical_key(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Collapse `.` and `..` without touching the filesystem (used for missing include targets).
+fn lexical_path(path: &Path) -> PathBuf {
+    let absolute = path.is_absolute();
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !absolute {
+                    out.push("..");
+                }
+            }
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                out.push(component.as_os_str());
+            }
+        }
+    }
+    out
 }
 
 /// Render loaded CLAUDE.md files in the `# claudeMd` shape used by the user context.
@@ -422,7 +503,7 @@ mod tests {
         let root = TempDir::new("includes");
         let home = root.path().join("home");
         let project = root.path().join("project");
-        let extra_home = home.join("shared.md");
+        let extra_home = home.join(".0xsy").join("shared.md");
 
         write(&extra_home, "SHARED VIA HOME INCLUDE");
         write(&project.join("extra.md"), "EXTRA FILE BODY");
@@ -430,7 +511,7 @@ mod tests {
         write(&project.join("b.md"), "FILE B BODY\n@./a.md\nEND B");
         write(
             &project.join("CLAUDE.md"),
-            "TOP\n@./extra.md\n@~/shared.md\n```\n@./extra.md\n```\n@./a.md\n@./missing.md",
+            "TOP\n@./extra.md\n@~/.0xsy/shared.md\n```\n@./extra.md\n```\n@./a.md\n@./missing.md",
         );
 
         let loader = ClaudeMdLoader::new(Some(home.clone()));
@@ -450,6 +531,53 @@ mod tests {
         assert!(content.contains("@./missing.md"));
         // Not expanded again inside the code fence.
         assert_eq!(content.matches("EXTRA FILE BODY").count(), 1, "{content}");
+    }
+
+    #[test]
+    fn includes_reject_paths_outside_cwd_and_user_0xsy() {
+        let root = TempDir::new("include-confine");
+        let home = root.path().join("home");
+        let project = root.path().join("work/project");
+        let outside = root.path().join("outside.md");
+        let ssh_key = home.join(".ssh/id_rsa");
+        let allowed_user = home.join(".0xsy/allowed.md");
+        let allowed_cwd = project.join("allowed.md");
+
+        write(&outside, "OUTSIDE SECRET BODY");
+        write(&ssh_key, "SSH PRIVATE KEY BODY");
+        write(&allowed_user, "USER 0XSY INCLUDE BODY");
+        write(&allowed_cwd, "CWD INCLUDE BODY");
+        // `project/../../outside.md` resolves to `root/outside.md`, outside cwd.
+        write(
+            &project.join("CLAUDE.md"),
+            "TOP\n@./allowed.md\n@~/.0xsy/allowed.md\n@/etc/passwd\n@~/.ssh/id_rsa\n@../../outside.md\nEND",
+        );
+
+        let loader = ClaudeMdLoader::new(Some(home.clone()));
+        let files = loader.load(&project);
+        let content = &files[0].content;
+
+        assert!(content.contains("CWD INCLUDE BODY"), "cwd include allowed: {content}");
+        assert!(content.contains("USER 0XSY INCLUDE BODY"), "~/.0xsy include allowed: {content}");
+
+        // Absolute paths outside cwd/~/.0xsy, ~/ paths outside ~/.0xsy, and `..` escapes are rejected.
+        assert!(!content.contains("OUTSIDE SECRET BODY"), ".. escape must be rejected: {content}");
+        assert!(!content.contains("SSH PRIVATE KEY BODY"), "~/.ssh include must be rejected: {content}");
+        assert!(!content.contains("root:x:0:0"), "/etc/passwd must be rejected: {content}");
+        assert!(content.contains("@/etc/passwd"), "rejected token stays literal: {content}");
+        assert!(content.contains("@~/.ssh/id_rsa"), "rejected token stays literal: {content}");
+        assert!(content.contains("@../../outside.md"), "rejected token stays literal: {content}");
+
+        // A symlink inside cwd that points outside is also rejected after canonicalization.
+        #[cfg(unix)]
+        {
+            let link = project.join("escape-link.md");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            write(&project.join("CLAUDE.md"), "TOP\n@./escape-link.md\nEND");
+            let files = loader.load(&project);
+            assert!(!files[0].content.contains("OUTSIDE SECRET BODY"), "{}", files[0].content);
+            assert!(files[0].content.contains("@./escape-link.md"));
+        }
     }
 
     #[test]

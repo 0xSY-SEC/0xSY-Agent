@@ -5,8 +5,8 @@ import { errorMessage, isAbortError } from "@/lib/utils";
 import {
   fetchVulns,
   openVulnStream,
-  removeVulnRecord,
-  upsertVulnRecords,
+  reduceVulnStreamEvent,
+  replaceVulnRecords,
   VULN_RECENT_LIMIT,
   type VulnRecord,
   type VulnStreamEvent,
@@ -30,14 +30,24 @@ export interface UseTrafficVulnsResult {
 /** Keep only live items that belong to the selected project (unknown ownership is kept). */
 function streamItemMatches(item: VulnRecord, projectId: string | null): boolean {
   if (!projectId) return true;
+  if (projectId === "unassigned") return item.project_id === undefined || item.project_id === null;
   return item.project_id === undefined || item.project_id === projectId;
 }
+
+interface LoggedVulnEvent {
+  seq: number;
+  event: VulnStreamEvent;
+}
+
+const LIVE_EVENT_LOG_LIMIT = 2000;
 
 /**
  * Shared vulnerability annotations for the traffic page / chat traffic panel:
  * initial `GET /api/vulns?limit=500[&project_id=]` snapshot + `/api/vulns/stream` SSE subscription.
- * Reconciled by id; reconnects resync the snapshot. Older backends (404) yield an empty list.
- * The SSE connection is shared across projects; events are filtered client-side by `project_id`.
+ * Reconciled by id; reconnects replace the snapshot (never union with stale rows) and replay any
+ * live events that arrived while the snapshot request was in flight. Older backends (404) yield
+ * an empty list. The SSE connection is shared across projects; events are filtered client-side
+ * by `project_id`.
  */
 export function useTrafficVulns(options?: UseTrafficVulnsOptions): UseTrafficVulnsResult {
   const projectId = options?.projectId?.trim() || null;
@@ -48,22 +58,36 @@ export function useTrafficVulns(options?: UseTrafficVulnsOptions): UseTrafficVul
   const [connState, setConnState] = React.useState<VulnConnState>("connecting");
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
-  const reloadRef = React.useRef<(isResync: boolean) => Promise<void>>(async () => {});
+  const reloadRef = React.useRef<() => Promise<void>>(async () => {});
+  const liveSeqRef = React.useRef(0);
+  const liveLogRef = React.useRef<LoggedVulnEvent[]>([]);
 
   React.useEffect(() => {
     let disposed = false;
     let openedOnce = false;
     let sawError = false;
+    let snapshotOk = false;
 
-    const loadSnapshot = async (isResync: boolean) => {
+    const loadSnapshot = async () => {
       const scope = projectIdRef.current;
+      const sinceSeq = liveSeqRef.current;
       try {
         const data = await fetchVulns({ limit: VULN_RECENT_LIMIT, project_id: scope ?? undefined });
         if (disposed || projectIdRef.current !== scope) return;
-        setItems((prev) => upsertVulnRecords(isResync ? prev : data.items, isResync ? data.items : prev));
+        // Always replace with the authoritative snapshot, then replay live events that arrived
+        // after the request started so nothing is lost and deleted/expired rows cannot linger.
+        let next = replaceVulnRecords(data.items);
+        for (const logged of liveLogRef.current) {
+          if (logged.seq <= sinceSeq) continue;
+          next = reduceVulnStreamEvent(next, logged.event, {
+            matches: (item) => streamItemMatches(item, scope),
+          });
+        }
+        setItems(next);
         setError(null);
+        snapshotOk = true;
       } catch (err) {
-        if (disposed || isAbortError(err)) return;
+        if (disposed || isAbortError(err) || projectIdRef.current !== scope) return;
         setError(errorMessage(err));
       } finally {
         if (!disposed) setLoading(false);
@@ -71,36 +95,27 @@ export function useTrafficVulns(options?: UseTrafficVulnsOptions): UseTrafficVul
     };
 
     reloadRef.current = loadSnapshot;
-    void loadSnapshot(false);
+    void loadSnapshot();
 
     const applyEvent = (event: VulnStreamEvent) => {
       if (disposed) return;
-      if (event.action === "clear") {
-        setItems([]);
-        return;
+      liveLogRef.current.push({ seq: ++liveSeqRef.current, event });
+      if (liveLogRef.current.length > LIVE_EVENT_LOG_LIMIT) {
+        liveLogRef.current.splice(0, liveLogRef.current.length - LIVE_EVENT_LOG_LIMIT);
       }
-      if (event.action === "delete" && event.id !== undefined) {
-        setItems((prev) => removeVulnRecord(prev, event.id as number));
-        return;
-      }
-      if ((event.action === "new" || event.action === "update") && event.item) {
-        const item = event.item as VulnRecord;
-        const scope = projectIdRef.current;
-        if (!streamItemMatches(item, scope)) {
-          // A record from another project changed; drop it if it was visible before.
-          setItems((prev) => removeVulnRecord(prev, item.id));
-          return;
-        }
-        setItems((prev) => upsertVulnRecords(prev, [item]));
-      }
+      setItems((prev) =>
+        reduceVulnStreamEvent(prev, event, {
+          matches: (item) => streamItemMatches(item, projectIdRef.current),
+        }),
+      );
     };
 
     const disposeStream = openVulnStream({
       onOpen: () => {
         if (disposed) return;
         setConnState("connected");
-        // Resync after any reconnect (or first open after an initial failure).
-        if (openedOnce || sawError) void loadSnapshot(true);
+        // Resync after any reconnect (or first open when the initial snapshot failed / is pending).
+        if (openedOnce || sawError || !snapshotOk) void loadSnapshot();
         openedOnce = true;
         sawError = false;
       },
@@ -129,13 +144,14 @@ export function useTrafficVulns(options?: UseTrafficVulnsOptions): UseTrafficVul
       firstProjectRunRef.current = false;
       return;
     }
+    liveLogRef.current = [];
     setLoading(true);
     setItems([]);
-    void reloadRef.current(false);
+    void reloadRef.current();
   }, [projectId]);
 
   const refresh = React.useCallback(() => {
-    void reloadRef.current(false);
+    void reloadRef.current();
   }, []);
 
   return { items, connState, loading, error, refresh };

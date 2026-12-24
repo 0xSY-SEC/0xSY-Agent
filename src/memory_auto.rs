@@ -438,11 +438,22 @@ pub fn parse_memory_plan(raw: &str, max_saves: usize, max_deletes: usize) -> Opt
     let value: serde_json::Value =
         serde_json::from_str(&trimmed[start..=end]).ok()?;
     let object = value.as_object()?;
-    let memory_items = object.get("memories")?.as_array()?;
-    let delete_items = object
-        .get("delete")
-        .or_else(|| object.get("deletes"))?
-        .as_array()?;
+    // Either array may be omitted (treated as empty), but the object must contain at least
+    // one of them (`memories` or `delete`/`deletes`) so `{}` is still rejected as malformed.
+    let has_memories = object.contains_key("memories");
+    let delete_value = object.get("delete").or_else(|| object.get("deletes"));
+    if !has_memories && delete_value.is_none() {
+        return None;
+    }
+    let empty: &[serde_json::Value] = &[];
+    let memory_items: &[serde_json::Value] = match object.get("memories") {
+        None | Some(serde_json::Value::Null) => empty,
+        Some(value) => value.as_array()?.as_slice(),
+    };
+    let delete_items: &[serde_json::Value] = match delete_value {
+        None | Some(serde_json::Value::Null) => empty,
+        Some(value) => value.as_array()?.as_slice(),
+    };
     let mut plan = MemoryPlan::default();
     let mut seen_saves: HashMap<String, usize> = HashMap::new();
 
@@ -1266,16 +1277,43 @@ mod tests {
     }
 
     #[test]
-    fn parse_plan_rejects_objects_missing_required_arrays() {
+    fn parse_plan_tolerates_missing_arrays_and_skips_invalid_entries() {
+        // Both arrays missing -> malformed.
         assert!(parse_memory_plan("{}", 8, 4).is_none());
-        assert!(parse_memory_plan(r#"{"memories":[]}"#, 8, 4).is_none());
-        assert!(parse_memory_plan(r#"{"delete":[]}"#, 8, 4).is_none());
+        // Either array alone is enough; the missing one is treated as empty.
+        assert_eq!(
+            parse_memory_plan(r#"{"memories":[]}"#, 8, 4),
+            Some(MemoryPlan::default())
+        );
+        assert_eq!(
+            parse_memory_plan(r#"{"delete":[]}"#, 8, 4),
+            Some(MemoryPlan::default())
+        );
+        assert_eq!(
+            parse_memory_plan(r#"{"deletes":["old-fact"]}"#, 8, 4),
+            Some(MemoryPlan { saves: Vec::new(), deletes: vec!["old-fact".to_string()] })
+        );
+        // Present but wrong-typed arrays are still rejected as malformed.
         assert!(parse_memory_plan(r#"{"memories":{},"delete":[]}"#, 8, 4).is_none());
+        assert!(parse_memory_plan(r#"{"memories":[]}"#, 8, 4).is_some());
         assert!(parse_memory_plan(r#"{"memories":[],"delete":"none"}"#, 8, 4).is_none());
+        assert!(parse_memory_plan(r#"{"memories":"nope"}"#, 8, 4).is_none());
         assert_eq!(
             parse_memory_plan(r#"{"memories":[],"delete":[]}"#, 8, 4),
             Some(MemoryPlan::default())
         );
+
+        // Invalid entries are skipped individually instead of failing the whole plan.
+        let plan = parse_memory_plan(
+            r#"{"memories":[123,{"title":"missing content"},{"name":"good-one","title":"Good","content":"Useful fact"},{"name":"bad name!","title":"Bad Slug","content":"still saved via title slug"}],"delete":[7,"good-one","BAD SLUG","old-fact"]}"#,
+            8,
+            4,
+        )
+        .expect("valid plan despite invalid entries");
+        assert_eq!(plan.saves.len(), 2, "{:?}", plan.saves);
+        assert_eq!(plan.saves[0].slug, "good-one");
+        assert_eq!(plan.saves[1].slug, "bad-slug");
+        assert_eq!(plan.deletes, vec!["good-one".to_string(), "old-fact".to_string()]);
     }
 
     #[test]

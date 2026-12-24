@@ -205,8 +205,11 @@ function projectUpdateBody(input: UpdateProjectInput): Record<string, unknown> {
   const body: Record<string, unknown> = {};
   if (input.name !== undefined) body.name = input.name.trim();
   if (input.description !== undefined) body.description = input.description;
-  const color = input.color?.trim();
-  if (color) body.color = color;
+  // `null` is the backend's explicit "clear color"; omitting the key means "keep unchanged".
+  if (input.color !== undefined) {
+    const color = typeof input.color === "string" ? input.color.trim() : "";
+    body.color = color ? color : null;
+  }
   const cwd = input.cwd?.trim();
   if (cwd) body.cwd = cwd;
   return body;
@@ -315,6 +318,8 @@ export async function getSession(id: string): Promise<SessionDetail> {
     ...(projectId ? { project_id: projectId } : {}),
     ...(projectName ? { project_name: projectName } : {}),
     ...(cwd ? { cwd } : {}),
+    ...(typeof data.running === "boolean" ? { running: data.running } : {}),
+    ...(typeof data.has_pending === "boolean" ? { has_pending: data.has_pending } : {}),
   };
 }
 

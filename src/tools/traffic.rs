@@ -55,8 +55,10 @@ impl Tool for TrafficQueryTool {
     fn description(&self) -> &str {
         "Query captured browser/replay HTTP traffic (Burp-style traffic store). Filters (all optional): \
 `method` (exact, case-insensitive), `status` (HTTP status code integer), `host` (substring), `url_contains` \
-(substring of url/path; `q` also accepted), `session_id` (exact session id), `source` (browser|repeater), \
-`limit` (default 50, max 500). Returns newest-first compact summary lines (one JSON object per line). \
+(substring of url/path/method/host; `q` also accepted), `session_id` (exact session id), `project_id` \
+(defaults to the caller's project scope), `owner` (exact caller/agent id), `source` (browser|repeater), \
+`limit` (default 50, max 500). Returns newest-first compact summary lines (one JSON object per line); \
+when more entries match than `limit`, the header reports how many were skipped. \
 Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to resend/modify a request."
     }
 
@@ -67,8 +69,10 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
                 "method": { "type": "string", "description": "HTTP method filter (e.g. GET, POST)." },
                 "status": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "HTTP status code filter." },
                 "host": { "type": "string", "description": "Case-insensitive substring of host." },
-                "url_contains": { "type": "string", "description": "Case-insensitive substring of url/path." },
+                "url_contains": { "type": "string", "description": "Case-insensitive substring of url/path/method/host." },
+                "q": { "type": "string", "description": "Alias of `url_contains`." },
                 "session_id": { "type": "string", "description": "Filter to one session id (exact match)." },
+                "project_id": { "type": "string", "description": "Project scope filter (defaults to the caller project_id)." },
                 "owner": { "type": "string", "description": "Filter to one tab owner (caller id like main or subagent id, exact match)." },
                 "source": { "type": "string", "description": "Optional source filter: browser or repeater." },
                 "limit": { "type": "integer", "minimum": 1, "description": "Max entries to return (default 50, max 500)." }
@@ -112,9 +116,24 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
             .and_then(Value::as_u64)
             .unwrap_or(50)
             .clamp(1, 500) as usize;
+        // Project scope: explicit input wins, otherwise default to the caller's project so
+        // project-scoped agents do not see traffic from other projects.
+        let project_id = input
+            .get("project_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                ctx.project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+            });
         let filter = TrafficFilter {
             since: None,
-            limit: 10_000,
+            limit: usize::MAX,
             method: input.get("method").and_then(Value::as_str).map(str::to_string),
             status: input.get("status").and_then(Value::as_u64).map(|n| n as u16),
             host: input.get("host").and_then(Value::as_str).map(str::to_string),
@@ -124,13 +143,16 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
                 .or_else(|| input.get("q").and_then(Value::as_str))
                 .map(str::to_string),
             session_id: input.get("session_id").and_then(Value::as_str).map(str::to_string),
-            project_id: input.get("project_id").and_then(Value::as_str).map(str::to_string),
+            project_id,
+            unassigned: false,
             owner: input.get("owner").and_then(Value::as_str).map(str::to_string),
         };
         let mut entries = pool.traffic_store().query(&filter);
         if let Some(src) = input.get("source").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             entries.retain(|e| e.source == src);
         }
+        let total_matches = entries.len();
+        let skipped = total_matches.saturating_sub(limit);
         entries.truncate(limit);
 
         // One snapshot of all annotations, then per-entry lookup (primary or related traffic id).
@@ -145,7 +167,14 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
                 .0
         };
 
-        let mut out = format!("Found {} matching traffic entries (newest first):", entries.len());
+        let mut out = if skipped > 0 {
+            format!(
+                "Found {total_matches} matching traffic entries (showing {}; {skipped} skipped; newest first):",
+                entries.len()
+            )
+        } else {
+            format!("Found {} matching traffic entries (newest first):", entries.len())
+        };
         for e in &entries {
             let mut compact = json!({
                 "id": e.id,
@@ -159,6 +188,7 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
                 "wire_bytes": e.wire_bytes,
                 "source": e.source,
                 "session_id": e.session_id,
+                "project_id": e.project_id,
             });
             if let Some(o) = e.owner.as_ref().filter(|o| !o.is_empty()) {
                 compact["owner"] = json!(o);
@@ -183,7 +213,12 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
             out.push('\n');
             out.push_str(&compact.to_string());
         }
-        Ok(ToolResult::ok(out).with_summary(format!("traffic_query → {} entries", entries.len())))
+        let summary = if skipped > 0 {
+            format!("traffic_query → {} entries ({} skipped)", entries.len(), skipped)
+        } else {
+            format!("traffic_query → {} entries", entries.len())
+        };
+        Ok(ToolResult::ok(out).with_summary(summary))
     }
 }
 
@@ -703,11 +738,14 @@ impl Tool for TrafficReplayTool {
         "Replay (resend) a captured traffic request or a custom request through HTTP (Repeater). \
 Provide `id` of an existing traffic entry (its method/url/headers/body/session_id are the base, overridden \
 by any explicit fields) OR `url` directly. Optional: `method`, `headers` (object), `body` (string|null), \
+`body_encoding` (`text`|`base64`, default text; base64 decodes the explicit `body` to raw bytes), \
 `follow_redirects` (default false), `timeout_ms` (default 15000), `insecure_tls` (default false), \
 `via` (reqwest|browser — browser runs fetch inside the page to reuse browser cookies). SSRF policy \
-applies (private/metadata IPs blocked unless allowed). An inherited captured body that is incomplete \
-(`body_partial`, e.g. multipart file content not captured) or inconsistent with its Content-Length is \
-rejected with 400 unless you provide an explicit `body`. Result is recorded as a new repeater entry. \
+applies to the initial URL and to every redirect hop (reqwest follows redirects manually; browser mode \
+rejects redirects because they cannot be policy-checked — use `via:\"reqwest\"`). An inherited captured \
+body that is incomplete (`body_partial`, e.g. multipart file content not captured) or inconsistent with \
+its Content-Length is rejected with 400 unless you provide an explicit `body`. Result is recorded as a new \
+repeater entry attributed to the calling agent (`owner`). \
 Optional `annotate` (category + verdict + confidence/param/payload/note/related_traffic_ids) records a \
 vulnerability annotation after a successful replay; `annotate_target` chooses original, replay or both \
 (default both links the original and replay entries)."
@@ -722,7 +760,9 @@ vulnerability annotation after a successful replay; `annotate_target` chooses or
                 "method": { "type": "string", "description": "HTTP method override (e.g. GET, POST, PUT)." },
                 "headers": { "type": "object", "additionalProperties": {"type": "string"}, "description": "Headers to send (replaces original headers when provided)." },
                 "body": { "type": ["string", "null"], "description": "Request body to send (string or null)." },
-                "follow_redirects": { "type": "boolean", "description": "Follow 3xx redirects (default false)." },
+                "body_encoding": { "type": "string", "enum": ["text", "base64"], "description": "Encoding of an explicit `body` (default text; base64 decodes to raw bytes)." },
+                "is_base64": { "type": "boolean", "description": "Alias for `body_encoding: \"base64\"`." },
+                "follow_redirects": { "type": "boolean", "description": "Follow 3xx redirects (default false; every hop is policy-checked)." },
                 "timeout_ms": { "type": "integer", "description": "Request timeout ms (default 15000)." },
                 "insecure_tls": { "type": "boolean", "description": "Skip TLS certificate verification (default false)." },
                 "via": { "type": "string", "enum": ["reqwest", "browser"], "description": "Replay transport (default reqwest)." },
@@ -810,6 +850,15 @@ vulnerability annotation after a successful replay; `annotate_target` chooses or
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
         }
+        // Replays performed by an agent are owned by that caller (explicit input wins).
+        if parsed.owner.is_none() {
+            parsed.owner = ctx
+                .caller_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
         let annotation = match parse_replay_annotate(&input) {
             Ok(a) => a,
             Err(e) => return Ok(ToolResult::error(e)),
@@ -818,13 +867,24 @@ vulnerability annotation after a successful replay; `annotate_target` chooses or
         match execute_replay(&pool, &parsed).await {
             Ok(res) => {
                 let mut text = serde_json::to_string_pretty(&res.response_json).unwrap_or_default();
-                let header = format!(
-                    "Replay recorded as traffic entry #{} (replayed_from: {})\n",
-                    res.entry_id,
-                    res.replayed_from.map(|v| v.to_string()).unwrap_or_else(|| "null".into())
-                );
+                let header = if res.entry_id == 0 {
+                    format!(
+                        "Replay completed (traffic storage disabled or id space exhausted; not recorded; replayed_from: {})\n",
+                        res.replayed_from.map(|v| v.to_string()).unwrap_or_else(|| "null".into())
+                    )
+                } else {
+                    format!(
+                        "Replay recorded as traffic entry #{} (replayed_from: {})\n",
+                        res.entry_id,
+                        res.replayed_from.map(|v| v.to_string()).unwrap_or_else(|| "null".into())
+                    )
+                };
                 text = format!("{header}{text}");
-                let mut summary = format!("traffic_replay → entry #{}", res.entry_id);
+                let mut summary = if res.entry_id == 0 {
+                    "traffic_replay → completed (not recorded)".to_string()
+                } else {
+                    format!("traffic_replay → entry #{}", res.entry_id)
+                };
                 if let Some((fields, target)) = annotation {
                     let replay_id = res.entry_id;
                     let orig_id = res.replayed_from.or(parsed.id);
@@ -1252,6 +1312,12 @@ mod tests {
 
         let res2 = r.call(json!({"url": "http://127.0.0.1:1/"}), &ctx).await.unwrap();
         assert!(res2.is_error && res2.content.contains("blocked by policy"), "{}", res2.content);
+
+        // WHATWG URL normalization: a backslash terminates the authority, so this targets
+        // 127.0.0.1 even though the naive parser sees host example.com.
+        let res3 = r.call(json!({"url": "http://127.0.0.1\\@example.com/"}), &ctx).await.unwrap();
+        assert!(res3.is_error && res3.content.contains("403"), "{}", res3.content);
+        assert!(res3.content.contains("blocked by policy"), "{}", res3.content);
     }
 
     #[tokio::test]
@@ -2511,5 +2577,202 @@ mod tests {
                 assert!(line.get("annotations").is_none(), "id 3 has no annotations: {line}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn query_tool_scopes_to_caller_project_and_reports_skipped() {
+        let (store, pool) = make_pool(BrowserPolicyConfig::default());
+        store.handle_notification_for_project(
+            &sample_notif("pa", "http://a.test/one", "GET"), Some("s1"), Some("i"), Some("proj-a"),
+        );
+        store.handle_notification_for_project(
+            &sample_notif("pb", "http://b.test/two", "POST"), Some("s2"), Some("i"), Some("proj-b"),
+        );
+        store.handle_notification_for_project(
+            &sample_notif("pa2", "http://a.test/three", "GET"), Some("s1"), Some("i"), Some("proj-a"),
+        );
+        let dir = TempDir::new("traffic-query-project");
+        let mut ctx = dir.ctx();
+        ctx.project_id = Some("proj-a".into());
+        let q = TrafficQueryTool::with_pool(pool);
+
+        // Default scope follows the caller's project_id.
+        let res = q.call(json!({}), &ctx).await.unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        assert!(res.content.contains("Found 2 matching traffic entries"), "{}", res.content);
+        assert!(res.content.contains("http://a.test/one") && res.content.contains("http://a.test/three"));
+        assert!(!res.content.contains("b.test/two"), "{}", res.content);
+        assert!(res.content.contains("\"project_id\":\"proj-a\""), "{}", res.content);
+
+        // Explicit project_id overrides the caller project.
+        let res_b = q.call(json!({"project_id": "proj-b"}), &ctx).await.unwrap();
+        assert!(res_b.content.contains("Found 1 matching traffic entries"), "{}", res_b.content);
+        assert!(res_b.content.contains("b.test/two"), "{}", res_b.content);
+
+        // Truncation by `limit` reports skipped count in header + summary.
+        let res_lim = q.call(json!({"limit": 1}), &ctx).await.unwrap();
+        assert!(
+            res_lim.content.contains("Found 2 matching traffic entries (showing 1; 1 skipped; newest first):"),
+            "{}",
+            res_lim.content
+        );
+        assert_eq!(res_lim.summary.as_deref(), Some("traffic_query → 1 entries (1 skipped)"));
+        let lines: Vec<Value> = res_lim
+            .content
+            .lines()
+            .skip(1)
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert_eq!(lines.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn replay_tool_decodes_base64_body_and_attributes_owner() {
+        let (port, rx) = spawn_capture_server(3).await;
+        let policy = BrowserPolicyConfig { block_private: false, ..Default::default() };
+        let (store, pool) = make_pool(policy);
+        let url = format!("http://127.0.0.1:{port}/b64");
+        // Seed an original entry owned by "main" to verify owner inheritance when caller_id is absent.
+        store.handle_notification(&json!({
+            "key": "orig-owner", "phase": "request", "owner": "main",
+            "request": {"method": "GET", "url": url, "headers": {}, "timestamp_ms": 1}
+        }));
+        let orig_id = store.query(&TrafficFilter::default())[0].id;
+
+        let dir = TempDir::new("traffic-replay-b64");
+        let mut ctx = dir.ctx();
+        ctx.caller_id = Some("sub-9".into());
+        ctx.project_id = Some("proj-x".into());
+        let tool = TrafficReplayTool::with_pool(pool);
+
+        let raw: Vec<u8> = vec![0, 1, 2, 255, 254, b'A', b'\n'];
+        let b64 = base64_encode(&raw);
+        let res = tool
+            .call(json!({"url": url, "method": "POST", "body": b64, "body_encoding": "base64"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        // is_base64 boolean alias.
+        let res2 = tool
+            .call(
+                json!({"url": url, "method": "PUT", "body": base64_encode(b"alias-bytes"), "is_base64": true}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res2.is_error, "{}", res2.content);
+        // Replay by id with no caller_id inherits the original entry's owner.
+        let bare = dir.ctx();
+        let res3 = tool.call(json!({"id": orig_id}), &bare).await.unwrap();
+        assert!(!res3.is_error, "{}", res3.content);
+
+        let captured = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(captured[0].1, raw, "base64 body decoded to raw bytes");
+        assert_eq!(captured[1].1, b"alias-bytes");
+        assert!(captured[2].1.is_empty(), "GET replay has no body");
+
+        let entries = store.query(&TrafficFilter::default());
+        assert_eq!(entries.len(), 4);
+        let replay = |method: &str| -> TrafficDetail {
+            let row = entries.iter().find(|e| e.source == "repeater" && e.method == method).unwrap();
+            store.get(row.id).unwrap()
+        };
+        let post = replay("POST");
+        assert_eq!(post.summary.owner.as_deref(), Some("sub-9"), "owner from ctx.caller_id");
+        assert_eq!(post.summary.project_id.as_deref(), Some("proj-x"));
+        let req = post.request.unwrap();
+        assert_eq!(req.body_encoding, BodyEncoding::Base64);
+        assert_eq!(base64_decode(req.body.as_deref().unwrap()).unwrap(), raw);
+        assert_eq!(replay("PUT").summary.owner.as_deref(), Some("sub-9"));
+        let inherited = entries.iter().find(|e| e.source == "repeater" && e.method == "GET").unwrap();
+        assert_eq!(inherited.owner.as_deref(), Some("main"), "inherits original owner");
+
+        // Invalid base64 is rejected before any outbound request.
+        let bad = tool
+            .call(json!({"url": url, "body": "!!!", "body_encoding": "base64"}), &ctx)
+            .await
+            .unwrap();
+        assert!(bad.is_error && bad.content.contains("base64"), "{}", bad.content);
+    }
+
+    #[tokio::test]
+    async fn replay_redirects_are_policy_checked_on_every_hop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/").to_string();
+                    let (status, extra, body) = match path.as_str() {
+                        "/to-metadata" => (302, "Location: http://169.254.169.254/latest/meta-data/\r\n", ""),
+                        "/to-private" => (302, "Location: http://10.0.0.5/secret\r\n", ""),
+                        "/to-file" => (302, "Location: file:///etc/passwd\r\n", ""),
+                        "/loop" => (302, "Location: /loop\r\n", ""),
+                        "/to-landing" => (302, "Location: /landing\r\n", ""),
+                        "/landing" => (200, "", "landed"),
+                        _ => (200, "", "ok"),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        // 127.0.0.1 is explicitly allowed; redirect hops to private/metadata/file targets must fail.
+        let policy = BrowserPolicyConfig {
+            allow_domains: vec!["127.0.0.1".into()],
+            block_private: true,
+            ..Default::default()
+        };
+        let (store, pool) = make_pool(policy);
+        let dir = TempDir::new("traffic-replay-redirect");
+        let ctx = dir.ctx();
+        let tool = TrafficReplayTool::with_pool(pool);
+        let base = format!("http://127.0.0.1:{port}");
+
+        for (path, needle) in [
+            ("/to-metadata", "policy"),
+            ("/to-private", "policy"),
+            ("/to-file", "policy"),
+        ] {
+            let res = tool
+                .call(json!({"url": format!("{base}{path}"), "follow_redirects": true}), &ctx)
+                .await
+                .unwrap();
+            assert!(res.is_error, "{path}: {}", res.content);
+            assert!(res.content.contains("403") && res.content.contains(needle), "{path}: {}", res.content);
+            assert!(store.is_empty(), "{path} must not record a replay entry");
+        }
+
+        // Redirect loop is bounded.
+        let res = tool
+            .call(json!({"url": format!("{base}/loop"), "follow_redirects": true}), &ctx)
+            .await
+            .unwrap();
+        assert!(res.is_error, "{}", res.content);
+        assert!(res.content.contains("502") && res.content.contains("too many redirects"), "{}", res.content);
+        assert!(store.is_empty());
+
+        // Relative redirect to an allowed target still works (manual hop following).
+        let res = tool
+            .call(json!({"url": format!("{base}/to-landing"), "follow_redirects": true}), &ctx)
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        assert!(res.content.contains("landed"), "{}", res.content);
+        assert_eq!(store.len(), 1, "followed redirect records one repeater entry");
+
+        server.abort();
     }
 }

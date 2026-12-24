@@ -22,6 +22,8 @@ use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Directory name under the 0xSY home holding session files.
@@ -257,6 +259,18 @@ fn cwd_key(cwd: &Path) -> String {
     normalize_cwd(cwd).to_string_lossy().into_owned()
 }
 
+/// Process-local lock serializing `index.json` read-modify-write cycles.
+///
+/// Multiple threads in one process (concurrent agent turns, Web session updates) update the
+/// same index; without the lock two read-modify-write cycles could interleave and drop one
+/// entry. Different processes rely on the atomic rename in [`write_atomic`] (last writer wins
+/// per whole file, never a torn JSON document).
+static SESSION_INDEX_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn session_index_lock() -> &'static Mutex<()> {
+    SESSION_INDEX_LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// Record `cwd -> session_id` in `<session_dir>/index.json`, keeping other entries intact.
 pub fn update_session_index(
     session_dir: &Path,
@@ -268,6 +282,7 @@ pub fn update_session_index(
         path: session_dir.to_path_buf(),
         source,
     })?;
+    let _guard = session_index_lock().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut index = read_index(session_dir);
     index.insert(cwd_key(cwd), session_id.to_string());
     let path = session_dir.join(SESSION_INDEX_FILE);
@@ -360,27 +375,42 @@ pub fn utc_timestamp(now: SystemTime) -> String {
     )
 }
 
-/// Write `content` to `path` via a sibling temp file + rename. Falls back to removing the
-/// destination first (Windows cannot rename over an existing file) and finally to a direct
-/// write.
-fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp = path.with_file_name(tmp_name);
-    std::fs::write(&tmp, content)?;
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = std::fs::remove_file(path);
-            match std::fs::rename(&tmp, path) {
-                Ok(()) => Ok(()),
-                Err(_) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    std::fs::write(path, content)
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Write `content` to `path` via a unique sibling temp file + rename.
+///
+/// The temp file name includes the process id and a monotonic counter, so concurrent writers
+/// never overwrite each other's temp file. The rename retries briefly on transient failures
+/// (Windows can reject `MoveFileEx(MOVEFILE_REPLACE_EXISTING)` while another handle is open).
+/// If every rename fails the temp file is removed and the error returned: the destination is
+/// never deleted and there is no non-atomic direct-write fallback.
+pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name"))?
+        .to_string_lossy()
+        .into_owned();
+    let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{file_name}.tmp-{}-{counter}", std::process::id()));
+    if let Err(err) = std::fs::write(&tmp, content) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    const ATTEMPTS: u32 = 5;
+    let mut last_err = None;
+    for attempt in 0..ATTEMPTS {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(5 * u64::from(attempt + 1)));
                 }
             }
         }
     }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
 }
 
 #[cfg(test)]
@@ -517,6 +547,79 @@ mod tests {
         assert_eq!(latest_session_for_cwd(dir.path(), &a), None);
         update_session_index(dir.path(), &a, "sess-a3").unwrap();
         assert_eq!(latest_session_for_cwd(dir.path(), &a).as_deref(), Some("sess-a3"));
+    }
+
+    #[test]
+    fn concurrent_index_updates_are_serialized_and_lose_no_entries() {
+        let dir = TempDir::new("session-index-concurrent");
+        let sessions = dir.path().join("sessions");
+        let projects: Vec<PathBuf> = (0..16)
+            .map(|i| {
+                let path = dir.path().join(format!("project-{i}"));
+                std::fs::create_dir_all(&path).unwrap();
+                path
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            for (i, project) in projects.iter().enumerate() {
+                let sessions = sessions.clone();
+                scope.spawn(move || {
+                    for round in 0..8 {
+                        let id = format!("sess-{i}-{round}");
+                        update_session_index(&sessions, project, &id).unwrap();
+                    }
+                });
+            }
+        });
+        let index: BTreeMap<String, String> = serde_json::from_str(
+            &std::fs::read_to_string(sessions.join(SESSION_INDEX_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(index.len(), projects.len(), "every cwd entry must survive: {index:?}");
+        for (i, project) in projects.iter().enumerate() {
+            assert_eq!(
+                latest_session_for_cwd(&sessions, project).as_deref(),
+                Some(format!("sess-{i}-7").as_str())
+            );
+        }
+        // Unique temp files are renamed away: no `.tmp-` debris remains.
+        let leftovers: Vec<String> = std::fs::read_dir(&sessions)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn concurrent_transcript_writes_are_atomic_and_leave_no_temp_debris() {
+        let dir = TempDir::new("session-transcript-concurrent");
+        let mut first = sample_messages();
+        let mut second = sample_messages();
+        second.push(MessageParam::user("second variant"));
+        first.push(MessageParam::user("first variant"));
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let dir = dir.path().to_path_buf();
+                let messages = if i % 2 == 0 { first.clone() } else { second.clone() };
+                scope.spawn(move || {
+                    for _ in 0..5 {
+                        save_session(&dir, "sess-race", &messages).unwrap();
+                    }
+                });
+            }
+        });
+        // The final file must be a complete, parseable transcript (no torn JSON).
+        let loaded = load_session(dir.path(), "sess-race").unwrap();
+        assert!(loaded.len() == first.len() || loaded.len() == second.len(), "{loaded:?}");
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]

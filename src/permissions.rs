@@ -18,17 +18,26 @@
 //!    - `acceptEdits` -> `Allow` for read-only tools and for `write` / `edit`, otherwise `Ask`;
 //!    - `plan` -> `Allow` for read-only tools, otherwise `Deny("plan mode: ...")`;
 //!    - `dontAsk` -> `Ask` is converted to `Deny`;
-//!    - `default` -> `Ask`.
+//!    - `default` -> read-only tools are allowed, everything else asks (or is denied when the
+//!      prompter denies).
 //!
 //! Rule syntax: `tool` (matches every call of that tool) or `tool(pattern)` where `pattern` is a
 //! glob matched against [`Tool::permission_subject`] (`*` is a wildcard; a `tool(pattern)` rule
 //! never matches when the tool has no subject). `*` as the tool name matches every tool; simple
 //! wildcards in the tool name (`mcp__*`) are supported too.
+//!
+//! Path-based tools (`read`, `write`, `edit`, `glob`, `grep`) are matched against normalized
+//! absolute paths (symlinks resolved, `.`/`..` collapsed, `/` separators) and their path rule
+//! patterns are resolved against the working directory with `literal_separator(true)` (`*` does
+//! not cross `/`, while `**` does). Deny/ask/allow path rules written for `read` also apply to
+//! `glob`/`grep` search paths so range restrictions cannot be bypassed by listing/searching.
 
 use crate::tools::contract::{Tool, ToolContext};
 use globset::{GlobBuilder, GlobMatcher};
 use serde_json::Value;
+use std::ffi::OsString;
 use std::fmt;
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 /// How permission checks resolve calls that no rule or tool-level check decides.
@@ -134,6 +143,126 @@ pub struct PermissionSettings {
     pub deny: Vec<String>,
 }
 
+/// Tools whose permission subjects are filesystem paths.
+const PATH_TOOLS: &[&str] = &["read", "write", "edit", "glob", "grep"];
+
+fn is_path_tool(tool_name: &str) -> bool {
+    PATH_TOOLS.contains(&tool_name)
+}
+
+fn is_search_tool(tool_name: &str) -> bool {
+    matches!(tool_name, "glob" | "grep")
+}
+
+fn to_slash_string(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) { text.replace('\\', "/") } else { text.into_owned() }
+}
+
+fn normalize_slashes_input(raw: &str) -> String {
+    if cfg!(windows) { raw.replace('\\', "/") } else { raw.to_string() }
+}
+
+/// Lexically normalize a path (`./` and `..` collapsed) without touching the filesystem.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let absolute = path.is_absolute();
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !absolute {
+                    out.push("..");
+                }
+            }
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                out.push(component.as_os_str());
+            }
+        }
+    }
+    if out.as_os_str().is_empty() { PathBuf::from(".") } else { out }
+}
+
+/// Canonicalize `path`, or (when it does not exist yet) canonicalize the deepest existing
+/// ancestor and re-append the remaining components lexically. This resolves symlinks in
+/// existing parents so a write to `link/new.txt` is matched as its real target path.
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(canonical) = std::fs::canonicalize(&absolute) {
+        return lexical_normalize(&canonical);
+    }
+    let mut current = absolute.clone();
+    let mut suffix: Vec<OsString> = Vec::new();
+    while let Some(name) = current.file_name().map(|name| name.to_os_string()) {
+        suffix.push(name);
+        if !current.pop() {
+            break;
+        }
+        if let Ok(canonical) = std::fs::canonicalize(&current) {
+            let mut resolved = canonical;
+            for part in suffix.iter().rev() {
+                resolved.push(part);
+            }
+            return lexical_normalize(&resolved);
+        }
+    }
+    lexical_normalize(&absolute)
+}
+
+/// Normalize a model-supplied path for use as a permission subject (lexical only; relative
+/// paths stay relative and are resolved against the tool context cwd by the checker).
+pub(crate) fn normalize_permission_subject_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let text = normalize_slashes_input(trimmed);
+    to_slash_string(&lexical_normalize(Path::new(&text)))
+}
+
+/// Resolve `raw` against `cwd` and canonicalize it (including symlinks) for permission matching.
+pub(crate) fn canonical_permission_path(cwd: &Path, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let text = normalize_slashes_input(trimmed);
+    let path = Path::new(&text);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        canonicalize_best_effort(cwd).join(path)
+    };
+    to_slash_string(&canonicalize_best_effort(&resolved))
+}
+
+/// Normalize a rule pattern for path matching. Relative patterns are resolved against `cwd`
+/// (or left relative when `cwd` is `None`), and separators become `/`.
+fn normalize_rule_pattern(pattern: &str, cwd: Option<&Path>) -> String {
+    let text = normalize_slashes_input(pattern.trim());
+    let path = Path::new(&text);
+    let resolved = if path.is_absolute() {
+        lexical_normalize(path)
+    } else if let Some(cwd) = cwd {
+        lexical_normalize(&canonicalize_best_effort(cwd).join(path))
+    } else {
+        lexical_normalize(path)
+    };
+    to_slash_string(&resolved)
+}
+
+fn compile_path_glob(pattern: &str) -> Option<GlobMatcher> {
+    GlobBuilder::new(pattern).literal_separator(true).build().ok().map(|glob| glob.compile_matcher())
+}
+
 /// One parsed permission rule (`tool` or `tool(pattern)`).
 #[derive(Debug, Clone)]
 pub struct PermissionRule {
@@ -144,7 +273,11 @@ pub struct PermissionRule {
     /// Compiled glob for wildcard tool names (e.g. `mcp__*`).
     tool_matcher: Option<GlobMatcher>,
     /// Compiled glob matched against [`Tool::permission_subject`]; `None` = whole tool.
+    /// Used for non-path tools (command strings etc., `*` may cross `/`).
     pattern: Option<GlobMatcher>,
+    /// Original pattern text, used for path-aware matching (`literal_separator(true)` and
+    /// cwd-relative normalization).
+    pattern_text: Option<String>,
 }
 
 impl PermissionRule {
@@ -181,38 +314,80 @@ impl PermissionRule {
         } else {
             None
         };
-        let pattern = match pattern {
-            Some(pattern) => Some(
-                GlobBuilder::new(pattern)
+        let (pattern, pattern_text) = match pattern {
+            Some(pattern) => {
+                let compiled = GlobBuilder::new(pattern)
                     .literal_separator(false)
                     .build()
                     .map_err(|e| format!("invalid pattern in permission rule {raw:?}: {e}"))?
-                    .compile_matcher(),
-            ),
-            None => None,
+                    .compile_matcher();
+                (Some(compiled), Some(pattern.to_string()))
+            }
+            None => (None, None),
         };
         Ok(Self {
             raw: text.to_string(),
             tool: tool.to_string(),
             tool_matcher,
             pattern,
+            pattern_text,
         })
+    }
+
+    fn tool_matches(&self, tool_name: &str) -> bool {
+        match &self.tool_matcher {
+            Some(matcher) => matcher.is_match(tool_name),
+            None => self.tool == "*" || self.tool == tool_name,
+        }
+    }
+
+    fn has_pattern(&self) -> bool {
+        self.pattern_text.is_some()
     }
 
     /// Whether this rule matches a call to `tool_name` with the given subject.
     pub fn matches(&self, tool_name: &str, subject: Option<&str>) -> bool {
-        let tool_matches = match &self.tool_matcher {
-            Some(matcher) => matcher.is_match(tool_name),
-            None => self.tool == "*" || self.tool == tool_name,
-        };
-        if !tool_matches {
+        if !self.tool_matches(tool_name) {
             return false;
         }
         match &self.pattern {
             None => true,
             // A `tool(pattern)` rule never matches a tool without a subject.
-            Some(matcher) => subject.is_some_and(|subject| matcher.is_match(subject)),
+            Some(matcher) => subject.is_some_and(|subject| {
+                if is_path_tool(tool_name) {
+                    self.matches_path_candidate(subject, None)
+                } else {
+                    matcher.is_match(subject)
+                }
+            }),
         }
+    }
+
+    fn matches_raw_pattern(&self, subject: &str) -> bool {
+        self.pattern.as_ref().is_some_and(|matcher| matcher.is_match(subject))
+    }
+
+    /// Match a normalized path subject against this rule's path glob.
+    fn matches_path_candidate(&self, subject: &str, cwd: Option<&Path>) -> bool {
+        let Some(pattern) = self.pattern_text.as_deref() else {
+            return true;
+        };
+        let subject_norm = normalize_permission_subject_path(subject);
+        let pattern_norm = normalize_rule_pattern(pattern, cwd);
+        compile_path_glob(&pattern_norm)
+            .is_some_and(|matcher| matcher.is_match(&subject_norm))
+    }
+
+    /// Match a glob/regex search pattern string (e.g. the `pattern` argument of `glob`/`grep`)
+    /// against this rule's path glob without resolving it against cwd.
+    fn matches_pattern_candidate(&self, candidate: &str) -> bool {
+        let Some(pattern) = self.pattern_text.as_deref() else {
+            return true;
+        };
+        let candidate_norm = normalize_permission_subject_path(candidate);
+        let pattern_norm = normalize_rule_pattern(pattern, None);
+        compile_path_glob(&pattern_norm)
+            .is_some_and(|matcher| matcher.is_match(&candidate_norm))
     }
 }
 
@@ -276,11 +451,11 @@ impl PermissionChecker {
         prompter: &dyn PermissionPrompter,
     ) -> PermissionDecision {
         let tool_name = tool.name();
-        let subject = tool.permission_subject(input);
-        let subject = subject.as_deref();
+        let raw_subject = tool.permission_subject(input);
+        let candidates = subject_candidates(tool_name, input, raw_subject.as_deref(), &ctx.cwd);
 
         // 1. Deny rules always win, in every mode.
-        if let Some(rule) = find_match(&self.deny, tool_name, subject) {
+        if let Some(rule) = find_match(&self.deny, tool_name, &candidates, &ctx.cwd) {
             return PermissionDecision::Deny(format!(
                 "permission denied by rule `{}` for tool `{}`",
                 rule.raw, tool_name
@@ -302,7 +477,7 @@ impl PermissionChecker {
         }
 
         // 4. Ask rules go to the prompter (or become a denial in dontAsk mode).
-        if let Some(rule) = find_match(&self.ask, tool_name, subject) {
+        if let Some(rule) = find_match(&self.ask, tool_name, &candidates, &ctx.cwd) {
             return self.resolve_ask(
                 tool_name,
                 format!("permission rule `{}` requires confirmation for `{}`", rule.raw, tool_name),
@@ -311,7 +486,7 @@ impl PermissionChecker {
         }
 
         // 5. Allow rules allow the call outright (even over a tool-level `Ask`).
-        if find_match(&self.allow, tool_name, subject).is_some() {
+        if find_match(&self.allow, tool_name, &candidates, &ctx.cwd).is_some() {
             return PermissionDecision::Allow;
         }
 
@@ -349,7 +524,15 @@ impl PermissionChecker {
                 self.resolve_ask(tool_name, format!("`{}` requires permission", tool_name), prompter)
             }
             PermissionMode::Default => {
-                self.resolve_ask(tool_name, format!("`{}` requires permission", tool_name), prompter)
+                if tool.is_read_only(input) {
+                    PermissionDecision::Allow
+                } else {
+                    self.resolve_ask(
+                        tool_name,
+                        format!("`{}` requires permission", tool_name),
+                        prompter,
+                    )
+                }
             }
         }
     }
@@ -370,12 +553,119 @@ impl PermissionChecker {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubjectKind {
+    /// A filesystem path, normalized and resolved against cwd.
+    Path,
+    /// A glob/regex pattern argument of `glob`/`grep`.
+    Pattern,
+    /// Any other tool subject (command string, memory slug, ...).
+    Raw,
+}
+
+#[derive(Debug, Clone)]
+struct SubjectCandidate {
+    text: String,
+    kind: SubjectKind,
+}
+
+impl SubjectCandidate {
+    fn new(text: impl Into<String>, kind: SubjectKind) -> Self {
+        Self { text: text.into(), kind }
+    }
+}
+
+/// Build the subjects a call can be matched against. File tools produce normalized absolute
+/// paths; `glob`/`grep` also expose their pattern and a probe below the search root so path
+/// rules covering a directory match a search of that directory.
+fn subject_candidates(
+    tool_name: &str,
+    input: &Value,
+    raw_subject: Option<&str>,
+    cwd: &Path,
+) -> Vec<SubjectCandidate> {
+    let mut candidates = Vec::new();
+    match tool_name {
+        "glob" | "grep" => {
+            if let Some(pattern) = input
+                .get("pattern")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|pattern| !pattern.is_empty())
+            {
+                candidates.push(SubjectCandidate::new(pattern, SubjectKind::Pattern));
+            }
+            let raw_path = input
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty());
+            let root = canonical_permission_path(cwd, raw_path.unwrap_or("."));
+            if !root.is_empty() {
+                candidates.push(SubjectCandidate::new(root.clone(), SubjectKind::Path));
+                let probe = if root.ends_with('/') {
+                    format!("{root}__oxsy_search_probe__")
+                } else {
+                    format!("{root}/__oxsy_search_probe__")
+                };
+                candidates.push(SubjectCandidate::new(probe, SubjectKind::Path));
+            }
+        }
+        "read" | "write" | "edit" => {
+            if let Some(raw) = raw_subject.map(str::trim).filter(|subject| !subject.is_empty()) {
+                let path = canonical_permission_path(cwd, raw);
+                if !path.is_empty() {
+                    candidates.push(SubjectCandidate::new(path, SubjectKind::Path));
+                }
+            }
+        }
+        _ => {
+            if let Some(subject) = raw_subject.filter(|subject| !subject.is_empty()) {
+                candidates.push(SubjectCandidate::new(subject.to_string(), SubjectKind::Raw));
+            }
+        }
+    }
+    candidates
+}
+
+fn rule_matches_call(
+    rule: &PermissionRule,
+    tool_name: &str,
+    candidates: &[SubjectCandidate],
+    cwd: &Path,
+) -> bool {
+    let direct = rule.tool_matches(tool_name);
+    // Path rules written for `read` also constrain the search root of `glob`/`grep` so a
+    // read-range deny cannot be bypassed by searching/listing the denied directory.
+    let inherited = is_search_tool(tool_name) && rule.has_pattern() && rule.tool_matches("read");
+    if !direct && !inherited {
+        return false;
+    }
+    if !rule.has_pattern() {
+        return direct;
+    }
+    for candidate in candidates {
+        let matched = match candidate.kind {
+            SubjectKind::Path => rule.matches_path_candidate(&candidate.text, Some(cwd)),
+            SubjectKind::Pattern => {
+                (direct || inherited) && rule.matches_pattern_candidate(&candidate.text)
+            }
+            SubjectKind::Raw => direct && rule.matches_raw_pattern(&candidate.text),
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
 fn find_match<'a>(
     rules: &'a [PermissionRule],
     tool_name: &str,
-    subject: Option<&str>,
+    candidates: &[SubjectCandidate],
+    cwd: &Path,
 ) -> Option<&'a PermissionRule> {
-    rules.iter().find(|rule| rule.matches(tool_name, subject))
+    rules.iter().find(|rule| rule_matches_call(rule, tool_name, candidates, cwd))
 }
 
 fn parse_rules(raw: &[String]) -> Vec<PermissionRule> {
@@ -394,6 +684,7 @@ fn parse_rules(raw: &[String]) -> Vec<PermissionRule> {
 mod tests {
     use super::*;
     use crate::tools::contract::{ToolError, ToolResult};
+    use crate::tools::util::test_support::TempDir;
     use async_trait::async_trait;
     use serde_json::json;
     use std::path::PathBuf;
@@ -905,6 +1196,242 @@ mod tests {
             );
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0, "tool-level Deny must never prompt");
+    }
+
+    #[test]
+    fn default_mode_allows_read_only_tools_and_still_asks_for_writes() {
+        let checker = PermissionChecker::new(PermissionMode::Default, &PermissionSettings::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let read = FakeTool::new("read").read_only();
+        assert_eq!(
+            checker.evaluate(
+                &read,
+                &json!({}),
+                &ctx(),
+                &RecordingPrompter::denying(Arc::clone(&calls)),
+            ),
+            PermissionDecision::Allow,
+            "read-only tools run without prompting in default mode"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // Same with the fail-closed default prompter.
+        assert_eq!(checker.evaluate(&read, &json!({}), &ctx(), &DenyPrompter), PermissionDecision::Allow);
+
+        // Write/execute-class tools still ask (and are denied by DenyPrompter).
+        let bash = FakeTool::new("bash");
+        assert_eq!(
+            checker.evaluate(&bash, &json!({}), &ctx(), &DenyPrompter),
+            PermissionDecision::Deny("permission required for bash; denied (non-interactive)".into())
+        );
+
+        // Deny rules still override the read-only fast path.
+        let deny_read =
+            PermissionChecker::new(PermissionMode::Default, &settings(&[], &[], &["read"]));
+        match deny_read.evaluate(&read, &json!({}), &ctx(), &DenyPrompter) {
+            PermissionDecision::Deny(reason) => {
+                assert!(reason.contains("permission denied by rule `read`"), "{reason}");
+            }
+            other => panic!("expected deny rule to win, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn path_rule_globs_use_literal_separator_and_anchor_whole_path() {
+        let star = PermissionRule::parse("read(secrets/*)").unwrap();
+        assert!(star.matches("read", Some("secrets/key.txt")));
+        assert!(!star.matches("read", Some("secrets/a/b")), "* must not cross /");
+
+        let recursive = PermissionRule::parse("read(secrets/**)").unwrap();
+        assert!(recursive.matches("read", Some("secrets/key.txt")));
+        assert!(recursive.matches("read", Some("secrets/a/b")));
+
+        let exact = PermissionRule::parse("read(secrets/key.txt)").unwrap();
+        assert!(exact.matches("read", Some("secrets/key.txt")));
+        assert!(!exact.matches("read", Some("x/secrets/key.txt")));
+        assert!(!exact.matches("read", Some("secrets/key.txt.bak")));
+
+        // Non-path rules keep the old semantics (`*` may cross `/`).
+        let bash = PermissionRule::parse("bash(rm *)").unwrap();
+        assert!(bash.matches("bash", Some("rm -rf /")));
+    }
+
+    #[test]
+    fn file_deny_rules_match_normalized_paths_and_cannot_be_bypassed() {
+        let dir = TempDir::new("perm-path-deny");
+        let ctx = dir.ctx();
+        std::fs::create_dir_all(dir.path().join("secrets/a")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("secrets/key.txt"), "secret").unwrap();
+        std::fs::write(dir.path().join("secrets/a/b.txt"), "nested secret").unwrap();
+        std::fs::write(dir.path().join("src/ok.txt"), "ok").unwrap();
+
+        let read = FakeTool::new("read").read_only().subject("x");
+        let deny = PermissionChecker::new(
+            PermissionMode::BypassPermissions,
+            &settings(&[], &[], &["read(secrets/**)"]),
+        );
+        let abs = dir.path().join("secrets/key.txt").to_string_lossy().into_owned();
+        for path in ["./secrets/key.txt", "src/../secrets/key.txt", abs.as_str()] {
+            match deny.evaluate(&read, &json!({"subject": path}), &ctx, &DenyPrompter) {
+                PermissionDecision::Deny(reason) => {
+                    assert!(reason.contains("read(secrets/**)"), "{path}: {reason}");
+                }
+                other => panic!("{path} must be denied, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            deny.evaluate(&read, &json!({"subject": "./src/ok.txt"}), &ctx, &DenyPrompter),
+            PermissionDecision::Allow
+        );
+
+        // `secrets/*` does not match a deeper path (`secrets/a/b.txt`).
+        let single = PermissionChecker::new(
+            PermissionMode::BypassPermissions,
+            &settings(&[], &[], &["read(secrets/*)"]),
+        );
+        assert!(matches!(
+            single.evaluate(&read, &json!({"subject": "secrets/key.txt"}), &ctx, &DenyPrompter),
+            PermissionDecision::Deny(_)
+        ));
+        assert_eq!(
+            single.evaluate(&read, &json!({"subject": "secrets/a/b.txt"}), &ctx, &DenyPrompter),
+            PermissionDecision::Allow
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(dir.path().join("secrets"), &link).unwrap();
+            // Reading through a symlink and writing a new file under it resolve to secrets/.
+            match deny.evaluate(&read, &json!({"subject": "link/key.txt"}), &ctx, &DenyPrompter) {
+                PermissionDecision::Deny(reason) => {
+                    assert!(reason.contains("read(secrets/**)"), "{reason}");
+                }
+                other => panic!("symlink read must be denied, got {other:?}"),
+            }
+            // A not-yet-existing target under the symlink still resolves to secrets/.
+            match deny.evaluate(&read, &json!({"subject": "link/new.txt"}), &ctx, &DenyPrompter) {
+                PermissionDecision::Deny(reason) => {
+                    assert!(reason.contains("read(secrets/**)"), "{reason}");
+                }
+                other => panic!("symlink path must be denied, got {other:?}"),
+            }
+            let write = FakeTool::new("write").subject("x");
+            let write_deny = PermissionChecker::new(
+                PermissionMode::BypassPermissions,
+                &settings(&[], &[], &["write(secrets/**)"]),
+            );
+            match write_deny.evaluate(&write, &json!({"subject": "link/new.txt"}), &ctx, &DenyPrompter) {
+                PermissionDecision::Deny(reason) => {
+                    assert!(reason.contains("write(secrets/**)"), "{reason}");
+                }
+                other => panic!("symlink write must be denied, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn glob_and_grep_subjects_include_path_and_honor_read_deny_rules() {
+        let dir = TempDir::new("perm-glob-deny");
+        let ctx = dir.ctx();
+        std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("secrets/key.txt"), "token").unwrap();
+        std::fs::write(dir.path().join("src/ok.txt"), "token").unwrap();
+
+        let glob = FakeTool::new("glob").read_only();
+        let grep = FakeTool::new("grep").read_only();
+
+        // A `read` deny covering a directory also blocks glob/grep rooted there.
+        let read_deny = PermissionChecker::new(
+            PermissionMode::BypassPermissions,
+            &settings(&[], &[], &["read(secrets/**)"]),
+        );
+        for (tool, input) in [
+            (&glob as &dyn Tool, json!({"pattern": "**/*.txt", "path": "secrets"})),
+            (&grep as &dyn Tool, json!({"pattern": "token", "path": "secrets"})),
+            (&grep as &dyn Tool, json!({"pattern": "token", "path": "secrets/key.txt"})),
+        ] {
+            match read_deny.evaluate(tool, &input, &ctx, &DenyPrompter) {
+                PermissionDecision::Deny(reason) => {
+                    assert!(reason.contains("read(secrets/**)"), "{input}: {reason}");
+                }
+                other => panic!("{input} must be denied, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            read_deny.evaluate(&glob, &json!({"pattern": "**/*.txt", "path": "src"}), &ctx, &DenyPrompter),
+            PermissionDecision::Allow
+        );
+
+        // Tool-specific path rules cover the search root too (via the path subject).
+        let glob_deny = PermissionChecker::new(
+            PermissionMode::BypassPermissions,
+            &settings(&[], &[], &["glob(secrets/*)"]),
+        );
+        assert!(matches!(
+            glob_deny.evaluate(&glob, &json!({"pattern": "*.txt", "path": "secrets"}), &ctx, &DenyPrompter),
+            PermissionDecision::Deny(_)
+        ));
+        assert_eq!(
+            glob_deny.evaluate(&glob, &json!({"pattern": "*.txt", "path": "src"}), &ctx, &DenyPrompter),
+            PermissionDecision::Allow
+        );
+
+        // Rules also match a glob/grep `pattern` argument.
+        let pattern_deny = PermissionChecker::new(
+            PermissionMode::BypassPermissions,
+            &settings(&[], &[], &["glob(secrets/**)"]),
+        );
+        assert!(matches!(
+            pattern_deny.evaluate(&glob, &json!({"pattern": "secrets/**"}), &ctx, &DenyPrompter),
+            PermissionDecision::Deny(_)
+        ));
+        assert_eq!(
+            pattern_deny.evaluate(&glob, &json!({"pattern": "src/**"}), &ctx, &DenyPrompter),
+            PermissionDecision::Allow
+        );
+
+        // A `read` deny also covers a grep/glob pattern that targets the denied directory even
+        // when the optional `path` argument is omitted.
+        assert!(matches!(
+            read_deny.evaluate(&glob, &json!({"pattern": "secrets/**"}), &ctx, &DenyPrompter),
+            PermissionDecision::Deny(_)
+        ));
+        assert_eq!(
+            read_deny.evaluate(&glob, &json!({"pattern": "src/**"}), &ctx, &DenyPrompter),
+            PermissionDecision::Allow
+        );
+    }
+
+    #[test]
+    fn glob_grep_ask_rules_with_path_drive_prompter() {
+        let dir = TempDir::new("perm-glob-ask");
+        let ctx = dir.ctx();
+        let grep = FakeTool::new("grep").read_only();
+        let checker = PermissionChecker::new(
+            PermissionMode::Default,
+            &settings(&[], &["grep(secrets/**)"], &[]),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let decision = checker.evaluate(
+            &grep,
+            &json!({"pattern": "token", "path": "secrets"}),
+            &ctx,
+            &RecordingPrompter::denying(Arc::clone(&calls)),
+        );
+        assert_eq!(decision, PermissionDecision::Deny("denied by test prompter".into()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Non-matching path is allowed (read-only in default mode) without prompting.
+        let allowed = checker.evaluate(
+            &grep,
+            &json!({"pattern": "token", "path": "src"}),
+            &ctx,
+            &RecordingPrompter::denying(Arc::clone(&calls)),
+        );
+        assert_eq!(allowed, PermissionDecision::Allow);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

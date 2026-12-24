@@ -6,6 +6,7 @@ import * as React from "react";
 import { toast } from "sonner";
 import { useAppStore } from "@/components/app-store";
 import {
+  isUnassignedFilter,
   PROJECT_FILTER_ACTIVE,
   projectFilterMatches,
   resolveProjectFilterId,
@@ -37,8 +38,10 @@ import {
   isStaticTrafficEntry,
   isWebSocketTraffic as isWebSocketEntry,
   openTrafficStream,
+  replaceTrafficSummaries,
   TRAFFIC_RECENT_LIMIT,
   type TrafficDetail,
+  type TrafficListResponse,
   type TrafficStreamEvent,
   type TrafficSummary,
   trafficBodyBytes,
@@ -50,6 +53,13 @@ import { groupVulnsByTraffic } from "@/lib/vulns";
 const INITIAL_LIMIT = TRAFFIC_RECENT_LIMIT;
 const DETAIL_REFRESH_DEBOUNCE_MS = 200;
 const DETAIL_CACHE_MAX = 50;
+const LIVE_EVENT_LOG_LIMIT = 2000;
+
+interface LoggedTrafficEvent {
+  seq: number;
+  clear?: boolean;
+  entry?: TrafficSummary;
+}
 
 function compareTraffic(a: TrafficSummary, b: TrafficSummary, key: TrafficSortKey, dir: TrafficSortDir): number {
   const mult = dir === "asc" ? 1 : -1;
@@ -131,9 +141,16 @@ export function TrafficPage() {
   const [sortDir, setSortDir] = React.useState<TrafficSortDir>("desc");
   const [clearing, setClearing] = React.useState(false);
   const [clearDialogOpen, setClearDialogOpen] = React.useState(false);
+  const [skippedCount, setSkippedCount] = React.useState(0);
+  const [serverTotal, setServerTotal] = React.useState<number | null>(null);
+  const [hasMoreServer, setHasMoreServer] = React.useState(false);
+  const [knownSessions, setKnownSessions] = React.useState<Set<string>>(() => new Set());
+  const [knownOwners, setKnownOwners] = React.useState<Set<string>>(() => new Set());
   const [detailTab, setDetailTab] = React.useState<TrafficDetailTab>("request");
   const projectId = resolveProjectFilterId(projectFilter, activeProjectId);
-  const { items: vulnItems } = useTrafficVulns({ projectId });
+  const { items: vulnItems } = useTrafficVulns({
+    projectId: isUnassignedFilter(projectFilter) ? "unassigned" : projectId,
+  });
   const vulnsByTraffic = React.useMemo(() => groupVulnsByTraffic(vulnItems), [vulnItems]);
 
   const pausedRef = React.useRef(false);
@@ -151,6 +168,106 @@ export function TrafficPage() {
   const detailSeqRef = React.useRef(0);
   const detailRefreshTimerRef = React.useRef<number | null>(null);
   const initialLoadedRef = React.useRef(false);
+  const snapshotOkRef = React.useRef(false);
+  const liveSeqRef = React.useRef(0);
+  const liveLogRef = React.useRef<LoggedTrafficEvent[]>([]);
+
+  /** Effective server-side scope key (session / owner / project); stale responses are dropped. */
+  const currentScopeKey = React.useCallback(() => {
+    const projectValue = projectFilterRef.current;
+    const activeProject =
+      projectValue === PROJECT_FILTER_ACTIVE
+        ? activeProjectIdRef.current
+        : resolveProjectFilterId(projectValue, activeProjectIdRef.current);
+    return `${sessionFilterRef.current}\u0000${ownerFilterRef.current}\u0000${projectValue}\u0000${activeProject ?? ""}`;
+  }, []);
+
+  /** Server query params for the current project scope (`unassigned=true` takes precedence). */
+  const currentProjectQuery = React.useCallback((): { project_id?: string; unassigned?: boolean } => {
+    const projectValue = projectFilterRef.current;
+    if (isUnassignedFilter(projectValue)) return { unassigned: true };
+    const activeProject = resolveProjectFilterId(projectValue, activeProjectIdRef.current) ?? undefined;
+    return activeProject ? { project_id: activeProject } : {};
+  }, []);
+
+  const logLiveEvent = React.useCallback((item: { clear?: boolean; entry?: TrafficSummary }) => {
+    liveLogRef.current.push({ seq: ++liveSeqRef.current, ...item });
+    if (liveLogRef.current.length > LIVE_EVENT_LOG_LIMIT) {
+      liveLogRef.current.splice(0, liveLogRef.current.length - LIVE_EVENT_LOG_LIMIT);
+    }
+  }, []);
+
+  /**
+   * Remember session / owner ids observed in any snapshot or live event so the filter dropdowns
+   * keep offering values that are not present in the currently filtered list.
+   */
+  const rememberEntries = React.useCallback((list: TrafficSummary[]) => {
+    setKnownSessions((prev) => {
+      let next: Set<string> | null = null;
+      for (const entry of list) {
+        const sid = entry.session_id?.trim();
+        if (!sid || prev.has(sid)) continue;
+        if (!next) next = new Set(prev);
+        next.add(sid);
+      }
+      return next ?? prev;
+    });
+    setKnownOwners((prev) => {
+      let next: Set<string> | null = null;
+      for (const entry of list) {
+        const owner = entry.owner?.trim();
+        if (!owner || prev.has(owner)) continue;
+        if (!next) next = new Set(prev);
+        next.add(owner);
+      }
+      return next ?? prev;
+    });
+  }, []);
+
+  /**
+   * Replace the list with a server snapshot and replay live SSE events that arrived while the
+   * request was in flight. Replacing (not unioning) guarantees cleared / out-of-scope entries
+   * cannot linger across resyncs or filter switches.
+   */
+  const replayLiveAfter = React.useCallback((base: TrafficSummary[], sinceSeq: number) => {
+    let list = replaceTrafficSummaries(base);
+    for (const logged of liveLogRef.current) {
+      if (logged.seq <= sinceSeq) continue;
+      if (logged.clear) {
+        list = [];
+      } else if (logged.entry) {
+        list = upsertTrafficSummaries(list, [logged.entry]);
+      }
+    }
+    return list;
+  }, []);
+
+  const applySnapshotData = React.useCallback(
+    (data: TrafficListResponse, sinceSeq: number) => {
+      const clearedAfterStart = liveLogRef.current.some((logged) => logged.seq > sinceSeq && logged.clear);
+      // The backend scopes project / unassigned / session / owner; keep the snapshot as-is.
+      const scoped = replayLiveAfter(data.entries, sinceSeq);
+      rememberEntries(scoped);
+      setEntries(scoped);
+      if (clearedAfterStart) {
+        setSkippedCount(0);
+        setServerTotal(null);
+        setHasMoreServer(false);
+      } else {
+        setSkippedCount(data.skipped ?? 0);
+        setServerTotal(
+          data.total ??
+            (data.skipped !== undefined || data.hasMore !== undefined
+              ? data.entries.length + (data.skipped ?? 0)
+              : null),
+        );
+        setHasMoreServer(data.hasMore ?? (data.skipped ?? 0) > 0);
+      }
+      setLoadError(null);
+      snapshotOkRef.current = true;
+    },
+    [rememberEntries, replayLiveAfter],
+  );
 
   const fetchDetailIntoState = React.useCallback(async (id: number, silent: boolean) => {
     detailAbortRef.current?.abort();
@@ -191,20 +308,37 @@ export function TrafficPage() {
       if (events.length === 0) return;
       let clearAll = false;
       const upserts = new Map<number, TrafficSummary>();
-      // Live events arrive for every project; keep only entries inside the current project scope.
+      // Live events arrive for every session/project/owner; keep only entries inside the current scope.
       const scopeValue = projectFilterRef.current;
+      const sessionScope = sessionFilterRef.current;
+      const ownerScope = ownerFilterRef.current;
+      const projectScoped: TrafficSummary[] = [];
       for (const ev of events) {
         if (ev.action === "clear") {
           clearAll = true;
           upserts.clear();
+          logLiveEvent({ clear: true });
         } else if (ev.entry) {
-          if (!projectFilterMatches(ev.entry.project_id, scopeValue, activeProjectIdRef.current)) continue;
-          upserts.set(ev.entry.id, ev.entry);
+          const entry = ev.entry;
+          if (!projectFilterMatches(entry.project_id, scopeValue, activeProjectIdRef.current)) continue;
+          projectScoped.push(entry);
+          if (sessionScope !== "all" && entry.session_id !== sessionScope) continue;
+          if (ownerScope !== "all" && entry.owner !== ownerScope) continue;
+          upserts.set(entry.id, entry);
+          logLiveEvent({ entry });
         }
       }
+      if (projectScoped.length > 0) rememberEntries(projectScoped);
 
       if (clearAll) {
-        setEntries(upsertTrafficSummaries([], Array.from(upserts.values())));
+        setKnownSessions(new Set());
+        setKnownOwners(new Set());
+        setEntries(replaceTrafficSummaries(Array.from(upserts.values())));
+        setSkippedCount(0);
+        setServerTotal(null);
+        setHasMoreServer(false);
+        setLoadError(null);
+        snapshotOkRef.current = true;
         selectedIdRef.current = null;
         setSelectedId(null);
         setDetail(null);
@@ -235,7 +369,7 @@ export function TrafficPage() {
         }
       }
     },
-    [scheduleSelectedDetailRefresh],
+    [logLiveEvent, rememberEntries, scheduleSelectedDetailRefresh],
   );
 
   // Supplement session filter options from browser pool instances (best-effort, once on mount).
@@ -258,21 +392,21 @@ export function TrafficPage() {
     let sawError = false;
 
     const loadSnapshot = async (isResync: boolean) => {
+      const scopeKey = currentScopeKey();
+      const sinceSeq = liveSeqRef.current;
       try {
         const activeSession = sessionFilterRef.current !== "all" ? sessionFilterRef.current : undefined;
         const activeOwner = ownerFilterRef.current !== "all" ? ownerFilterRef.current : undefined;
-        const activeProject = resolveProjectFilterId(projectFilterRef.current, activeProjectIdRef.current);
         const data = await fetchTraffic({
           limit: INITIAL_LIMIT,
           session_id: activeSession,
-          project_id: activeProject ?? undefined,
+          ...currentProjectQuery(),
           owner: activeOwner,
         });
-        if (disposed) return;
-        setEntries((prev) => upsertTrafficSummaries(isResync ? prev : data.entries, isResync ? data.entries : prev));
-        setLoadError(null);
+        if (disposed || currentScopeKey() !== scopeKey) return;
+        applySnapshotData(data, sinceSeq);
       } catch (error) {
-        if (disposed || isAbortError(error)) return;
+        if (disposed || isAbortError(error) || currentScopeKey() !== scopeKey) return;
         setLoadError(errorMessage(error));
         if (!isResync) {
           toast.error("加载流量失败", { description: errorMessage(error) });
@@ -291,8 +425,8 @@ export function TrafficPage() {
       onOpen: () => {
         if (disposed) return;
         setConnectionState("connected");
-        // Resync after any reconnect (or first open after an initial connection failure).
-        if (openedOnce || sawError) void loadSnapshot(true);
+        // Resync after any reconnect (or first open when the initial snapshot failed / is pending).
+        if (openedOnce || sawError || !snapshotOkRef.current) void loadSnapshot(true);
         openedOnce = true;
         sawError = false;
       },
@@ -322,7 +456,7 @@ export function TrafficPage() {
         detailRefreshTimerRef.current = null;
       }
     };
-  }, [applyStreamEvents]);
+  }, [applySnapshotData, applyStreamEvents, currentProjectQuery, currentScopeKey]);
 
   const handleSelect = React.useCallback(
     (id: number) => {
@@ -374,9 +508,18 @@ export function TrafficPage() {
     setClearing(true);
     try {
       await clearTraffic();
+      // Record the clear in the live log so an in-flight snapshot cannot resurrect cleared rows.
+      logLiveEvent({ clear: true });
       pendingEventsRef.current = [];
       setBufferedCount(0);
       setEntries([]);
+      setSkippedCount(0);
+      setServerTotal(null);
+      setHasMoreServer(false);
+      setKnownSessions(new Set());
+      setKnownOwners(new Set());
+      setLoadError(null);
+      snapshotOkRef.current = true;
       selectedIdRef.current = null;
       setSelectedId(null);
       setDetail(null);
@@ -385,6 +528,10 @@ export function TrafficPage() {
       detailCacheRef.current.clear();
       detailSeqRef.current += 1;
       detailAbortRef.current?.abort();
+      if (detailRefreshTimerRef.current !== null) {
+        window.clearTimeout(detailRefreshTimerRef.current);
+        detailRefreshTimerRef.current = null;
+      }
       setClearDialogOpen(false);
       toast.success("已清空流量记录");
     } catch (error) {
@@ -396,7 +543,7 @@ export function TrafficPage() {
     } finally {
       setClearing(false);
     }
-  }, [clearing]);
+  }, [clearing, logLiveEvent]);
 
   const handleToggleSort = React.useCallback(
     (key: TrafficSortKey) => {
@@ -411,84 +558,78 @@ export function TrafficPage() {
     [sortKey],
   );
 
-  const handleSessionFilterChange = React.useCallback((value: string) => {
-    sessionFilterRef.current = value;
-    setSessionFilter(value);
-    // Pull matching entries from the backend with session_id (status stays client-side only).
-    const activeOwner = ownerFilterRef.current !== "all" ? ownerFilterRef.current : undefined;
-    const activeProject = resolveProjectFilterId(projectFilterRef.current, activeProjectIdRef.current);
-    void fetchTraffic({
-      limit: INITIAL_LIMIT,
-      session_id: value !== "all" ? value : undefined,
-      project_id: activeProject ?? undefined,
-      owner: activeOwner,
-    })
-      .then((data) => {
-        if (sessionFilterRef.current !== value) return;
-        setEntries((prev) => upsertTrafficSummaries(prev, data.entries));
-      })
-      .catch(() => {
-        // Local filtering still applies immediately to already-loaded entries.
-      });
-  }, []);
-
-  const handleOwnerFilterChange = React.useCallback((value: string) => {
-    ownerFilterRef.current = value;
-    setOwnerFilter(value);
-    const activeSession = sessionFilterRef.current !== "all" ? sessionFilterRef.current : undefined;
-    const activeProject = resolveProjectFilterId(projectFilterRef.current, activeProjectIdRef.current);
-    void fetchTraffic({
-      limit: INITIAL_LIMIT,
-      session_id: activeSession,
-      project_id: activeProject ?? undefined,
-      owner: value !== "all" ? value : undefined,
-    })
-      .then((data) => {
-        if (ownerFilterRef.current !== value) return;
-        setEntries((prev) => upsertTrafficSummaries(prev, data.entries));
-      })
-      .catch(() => {
-        // Local filtering already applied.
-      });
-  }, []);
-
-  // Project scope change: drop entries outside the new scope, clear the selection, and refetch.
-  const handleProjectFilterChange = React.useCallback((value: string) => {
-    projectFilterRef.current = value;
-    setProjectFilter(value);
-    // Prune rows that no longer match immediately (keeps in-scope rows until the snapshot lands,
-    // avoiding an empty-state flash); the server snapshot below replaces them.
-    setEntries((prev) =>
-      prev.filter((entry) => projectFilterMatches(entry.project_id, value, activeProjectIdRef.current)),
-    );
-    selectedIdRef.current = null;
-    setSelectedId(null);
-    setDetail(null);
-    setDetailError(null);
-    detailCacheRef.current.clear();
-    detailSeqRef.current += 1;
-    detailAbortRef.current?.abort();
-    void (async () => {
+  /** Refetch the snapshot for the current session/owner/project scope and replace the list. */
+  const refetchScopeSnapshot = React.useCallback(
+    async (errorTitle: string) => {
+      const scopeKey = currentScopeKey();
+      const sinceSeq = liveSeqRef.current;
       const activeSession = sessionFilterRef.current !== "all" ? sessionFilterRef.current : undefined;
       const activeOwner = ownerFilterRef.current !== "all" ? ownerFilterRef.current : undefined;
-      const activeProject = resolveProjectFilterId(value, activeProjectIdRef.current);
       try {
         const data = await fetchTraffic({
           limit: INITIAL_LIMIT,
           session_id: activeSession,
-          project_id: activeProject ?? undefined,
+          ...currentProjectQuery(),
           owner: activeOwner,
         });
-        if (projectFilterRef.current !== value) return;
-        setEntries((prev) => upsertTrafficSummaries(prev, data.entries));
-        setLoadError(null);
+        if (currentScopeKey() !== scopeKey) return;
+        applySnapshotData(data, sinceSeq);
       } catch (error) {
-        if (projectFilterRef.current !== value || isAbortError(error)) return;
-        setLoadError(errorMessage(error));
-        toast.error("切换项目失败", { description: errorMessage(error) });
+        if (currentScopeKey() !== scopeKey || isAbortError(error)) return;
+        const message = errorMessage(error);
+        setLoadError(message);
+        toast.error(errorTitle, { description: message });
       }
-    })();
-  }, []);
+    },
+    [applySnapshotData, currentProjectQuery, currentScopeKey],
+  );
+
+  const handleSessionFilterChange = React.useCallback(
+    (value: string) => {
+      sessionFilterRef.current = value;
+      setSessionFilter(value);
+      // Drop out-of-scope rows immediately (keeps the count badge honest); the snapshot replaces them.
+      setEntries((prev) => (value === "all" ? prev : prev.filter((entry) => entry.session_id === value)));
+      void refetchScopeSnapshot("切换会话失败");
+    },
+    [refetchScopeSnapshot],
+  );
+
+  const handleOwnerFilterChange = React.useCallback(
+    (value: string) => {
+      ownerFilterRef.current = value;
+      setOwnerFilter(value);
+      setEntries((prev) => (value === "all" ? prev : prev.filter((entry) => entry.owner === value)));
+      void refetchScopeSnapshot("切换来源失败");
+    },
+    [refetchScopeSnapshot],
+  );
+
+  // Project scope change: drop entries outside the new scope, clear the selection, and refetch.
+  const handleProjectFilterChange = React.useCallback(
+    (value: string) => {
+      projectFilterRef.current = value;
+      setProjectFilter(value);
+      // Prune rows that no longer match immediately (keeps in-scope rows until the snapshot lands,
+      // avoiding an empty-state flash); the server snapshot below replaces them.
+      setEntries((prev) =>
+        prev.filter((entry) => projectFilterMatches(entry.project_id, value, activeProjectIdRef.current)),
+      );
+      selectedIdRef.current = null;
+      setSelectedId(null);
+      setDetail(null);
+      setDetailError(null);
+      detailCacheRef.current.clear();
+      detailSeqRef.current += 1;
+      detailAbortRef.current?.abort();
+      if (detailRefreshTimerRef.current !== null) {
+        window.clearTimeout(detailRefreshTimerRef.current);
+        detailRefreshTimerRef.current = null;
+      }
+      void refetchScopeSnapshot("切换项目失败");
+    },
+    [refetchScopeSnapshot],
+  );
 
   // Follow sidebar project switches while the filter token is «当前项目»: refetch the snapshot
   // under the new project (the SSE connection itself stays open and is filtered client-side).
@@ -524,6 +665,7 @@ export function TrafficPage() {
 
   const sessionOptions = React.useMemo(() => {
     const set = new Set<string>();
+    for (const sid of knownSessions) set.add(sid);
     for (const entry of entries) {
       if (entry.session_id?.trim()) set.add(entry.session_id);
     }
@@ -532,10 +674,11 @@ export function TrafficPage() {
     }
     if (sessionFilter !== "all") set.add(sessionFilter);
     return Array.from(set).sort();
-  }, [entries, browserStatus, sessionFilter]);
+  }, [entries, browserStatus, knownSessions, sessionFilter]);
 
   const ownerOptions = React.useMemo(() => {
     const set = new Set<string>();
+    for (const owner of knownOwners) set.add(owner);
     for (const entry of entries) {
       if (entry.owner?.trim()) set.add(entry.owner);
     }
@@ -545,13 +688,12 @@ export function TrafficPage() {
       if (b === "main") return 1;
       return a.localeCompare(b);
     });
-  }, [entries, ownerFilter]);
+  }, [entries, knownOwners, ownerFilter]);
 
   const filteredEntries = React.useMemo(() => {
     const q = query.trim().toLowerCase();
     const list = entries.filter((entry) => {
       if (sessionFilter !== "all" && entry.session_id !== sessionFilter) return false;
-      if (!projectFilterMatches(entry.project_id, projectFilter, activeProjectId)) return false;
       if (ownerFilter !== "all" && entry.owner !== ownerFilter) return false;
       if (q) {
         const wsTag = isWebSocketEntry(entry) ? " ws websocket" : "";
@@ -586,8 +728,6 @@ export function TrafficPage() {
     methodFilter,
     statusFilter,
     sessionFilter,
-    projectFilter,
-    activeProjectId,
     ownerFilter,
     hideStatic,
     vulnFilter,
@@ -632,6 +772,9 @@ export function TrafficPage() {
         query={query}
         hideStatic={hideStatic}
         clearing={clearing}
+        skippedCount={skippedCount}
+        serverTotal={serverTotal}
+        hasMore={hasMoreServer}
         onMethodChange={setMethodFilter}
         onStatusChange={setStatusFilter}
         onSessionChange={handleSessionFilterChange}
@@ -644,13 +787,13 @@ export function TrafficPage() {
         onClear={() => setClearDialogOpen(true)}
       />
 
-      {loadError && entries.length === 0 ? (
+      {loadError ? (
         <div
           className="shrink-0 border-b border-amber-500/25 bg-amber-500/10 px-4 py-1.5 text-xs text-amber-700 dark:text-amber-300"
           role="status"
           data-testid="traffic-load-warning"
         >
-          加载历史流量失败：{loadError}（实时流仍在监听）
+          加载历史流量失败：{loadError}（实时流仍在监听{entries.length > 0 ? "；当前显示上次加载的数据" : ""}）
         </div>
       ) : null}
 
@@ -721,8 +864,9 @@ export function TrafficPage() {
                 <strong className="font-semibold">不可撤销</strong>。
               </span>
               <span className="block" data-testid="traffic-clear-summary">
-                当前已加载 {entries.length} 条流量
-                {clearSessionCount > 0 ? `（${clearSessionCount} 个会话）` : ""}。
+                当前列表已加载 {entries.length} 条流量
+                {clearSessionCount > 0 ? `（${clearSessionCount} 个会话）` : ""}
+                {`；清空范围是后端全部会话（含未加载的历史记录），不受当前筛选影响。`}
               </span>
             </DialogDescription>
           </DialogHeader>

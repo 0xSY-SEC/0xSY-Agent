@@ -363,6 +363,8 @@ export interface VulnListParams {
   session_id?: string | null;
   /** Project scope; omit for all projects (server-side «全部» semantics). */
   project_id?: string | null;
+  /** Select records without project ownership (`?unassigned=true`; takes precedence over project_id). */
+  unassigned?: boolean;
   traffic_id?: number | null;
   category?: string | null;
   verdict?: string | null;
@@ -385,13 +387,18 @@ export interface VulnListResponse {
 }
 
 /**
- * GET /api/vulns?session_id=&traffic_id=&category=&verdict=&q=&limit=&offset=
+ * GET /api/vulns?session_id=&project_id=&unassigned=&traffic_id=&category=&verdict=&q=&limit=&offset=
  * Older backends without the endpoint respond 404 — treated as an empty library (`unsupported: true`).
  */
 export async function fetchVulns(params: VulnListParams = {}): Promise<VulnListResponse> {
   const search = new URLSearchParams();
   if (params.session_id?.trim()) search.set("session_id", params.session_id.trim());
-  if (params.project_id?.trim()) search.set("project_id", params.project_id.trim());
+  const projectId = params.project_id?.trim();
+  if (params.unassigned || projectId === "unassigned") {
+    search.set("unassigned", "true");
+  } else if (projectId) {
+    search.set("project_id", projectId);
+  }
   if (params.traffic_id !== undefined && params.traffic_id !== null && Number.isFinite(params.traffic_id)) {
     search.set("traffic_id", String(params.traffic_id));
   }
@@ -598,11 +605,30 @@ function verdictRank(verdict: string): number {
   return VERDICT_RANK[verdict] ?? 4;
 }
 
-/** Merge (upsert by id) records into a newest-first (id desc) list. */
+/**
+ * Merge (upsert by id) records into a newest-first (id desc) list. When the same id exists in
+ * both lists the record with the newer `updated_at` wins (equal timestamps favour `incoming`),
+ * so a late HTTP response cannot clobber a newer SSE update. Use {@link replaceVulnRecords} for
+ * snapshots / resyncs.
+ */
 export function upsertVulnRecords(prev: VulnRecord[], incoming: VulnRecord[]): VulnRecord[] {
   if (incoming.length === 0) return prev;
   const map = new Map<number, VulnRecord>();
   for (const item of prev) map.set(item.id, item);
+  for (const item of incoming) {
+    const existing = map.get(item.id);
+    if (!existing || item.updated_at >= existing.updated_at) map.set(item.id, item);
+  }
+  return Array.from(map.values()).sort((a, b) => b.id - a.id);
+}
+
+/**
+ * Replace the list with a server snapshot (deduped by id, newest first). Records missing from
+ * `incoming` are dropped so resync / scope switches never keep a union of stale records.
+ */
+export function replaceVulnRecords(incoming: VulnRecord[]): VulnRecord[] {
+  if (incoming.length === 0) return [];
+  const map = new Map<number, VulnRecord>();
   for (const item of incoming) map.set(item.id, item);
   return Array.from(map.values()).sort((a, b) => b.id - a.id);
 }
@@ -610,6 +636,25 @@ export function upsertVulnRecords(prev: VulnRecord[], incoming: VulnRecord[]): V
 export function removeVulnRecord(prev: VulnRecord[], id: number): VulnRecord[] {
   const next = prev.filter((item) => item.id !== id);
   return next.length === prev.length ? prev : next;
+}
+
+/**
+ * Apply one `/api/vulns/stream` event to a list without duplicating rows: `new`/`update` replace
+ * by id (or remove when `matches` rejects the item), `delete` removes by id, `clear` empties.
+ */
+export function reduceVulnStreamEvent(
+  prev: VulnRecord[],
+  event: VulnStreamEvent,
+  options?: { matches?: (item: VulnRecord) => boolean },
+): VulnRecord[] {
+  if (event.action === "clear") return [];
+  if (event.action === "delete" && event.id !== undefined) return removeVulnRecord(prev, event.id);
+  if ((event.action === "new" || event.action === "update") && event.item) {
+    const item = event.item;
+    if (options?.matches && !options.matches(item)) return removeVulnRecord(prev, item.id);
+    return upsertVulnRecords(prev, [item]);
+  }
+  return prev;
 }
 
 /**
@@ -643,7 +688,10 @@ export function groupVulnsByTraffic(items: VulnRecord[]): Map<number, VulnRecord
 
 export interface VulnFilterMatch {
   session_id?: string | null;
-  /** Exact project scope; drop records from other projects (unassigned records never match). */
+  /**
+   * Exact project scope; drop records from other projects (unassigned records never match).
+   * `"unassigned"` mirrors the server `unassigned=true` filter (`project_id === null`).
+   */
   project_id?: string | null;
   category?: string | null;
   verdict?: string | null;
@@ -655,8 +703,12 @@ export function vulnMatchesFilters(item: VulnRecord, filters: VulnFilterMatch): 
   const session = filters.session_id?.trim();
   if (session && session !== "all" && item.session_id !== session) return false;
   const project = filters.project_id?.trim();
-  // `undefined` means the backend didn't send project ownership — trust the server-side filter then.
-  if (project && item.project_id !== undefined && item.project_id !== project) return false;
+  if (project === "unassigned") {
+    // `undefined` means the backend didn't send project ownership — keep it (server decides).
+    if (item.project_id !== undefined && item.project_id !== null) return false;
+  } else if (project && item.project_id !== undefined && item.project_id !== project) {
+    return false;
+  }
   const category = filters.category?.trim();
   if (category && category !== "all" && item.category !== category) return false;
   const verdict = filters.verdict?.trim();

@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use tokio::sync::mpsc;
 
 /// Runtime context handed to every tool call.
@@ -57,6 +58,18 @@ pub struct ToolContext {
     /// Caller identity of the agent invoking the tool (`"main"` for the main agent, or the
     /// subagent's `agent_id`). Used as sidecar `owner` for tab-level isolation.
     pub caller_id: Option<String>,
+}
+
+impl ToolContext {
+    /// Cooperative cancel flag of the agent run executing this tool call, read from the
+    /// parent-agent snapshot attached by `AgentContext::execution_env`. `None` outside an
+    /// agent loop (unit tests / standalone tool calls) or for runs that cannot be cancelled.
+    ///
+    /// Long-running tools (foreground `bash`, blocking `task_output`) race their wait against
+    /// this flag so `task_stop` / session interruption stops them promptly.
+    pub fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.parent_agent.as_ref().and_then(|parent| parent.cancel_flag.clone())
+    }
 }
 
 /// One inline base64 image attached to a [`ToolResult`] (design doc §13.1).

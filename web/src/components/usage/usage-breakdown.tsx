@@ -63,26 +63,52 @@ function TokenCell({ value, strong = false }: { value: number; strong?: boolean 
   );
 }
 
-export function UsageBreakdown({ overview, loading }: { overview: UsageOverview | null; loading: boolean }) {
+const TOP_GROUP_LIMIT = 100;
+
+export function UsageBreakdown({
+  overview,
+  loading,
+  projectNames,
+  sessionTitles,
+}: {
+  overview: UsageOverview | null;
+  loading: boolean;
+  /** Current project names (store / filters); overview row names are only a fallback. */
+  projectNames?: ReadonlyMap<string, string>;
+  /** Current session titles (store); overview row titles are only a fallback. */
+  sessionTitles?: ReadonlyMap<string, string>;
+}) {
   const { projects } = useAppStore();
   const [tab, setTab] = React.useState<BreakdownTab>("model");
 
   const projectNameMap = React.useMemo(() => {
     const map = new Map<string, string>();
-    for (const project of projects) map.set(project.id, project.name);
+    for (const project of projects) {
+      if (project.id && project.name) map.set(project.id, project.name);
+    }
+    for (const [id, name] of projectNames ?? []) {
+      if (id && name && !map.has(id)) map.set(id, name);
+    }
     for (const row of overview?.by_project ?? []) {
-      if (row.project_id && row.project_name) map.set(row.project_id, row.project_name);
+      if (row.project_id && row.project_name && !map.has(row.project_id)) {
+        map.set(row.project_id, row.project_name);
+      }
     }
     return map;
-  }, [projects, overview]);
+  }, [projects, projectNames, overview]);
 
   const sessionTitleMap = React.useMemo(() => {
     const map = new Map<string, string>();
+    for (const [id, title] of sessionTitles ?? []) {
+      if (id && title && !map.has(id)) map.set(id, title);
+    }
     for (const row of overview?.by_session ?? []) {
-      if (row.session_id && row.session_title) map.set(row.session_id, row.session_title);
+      if (row.session_id && row.session_title && !map.has(row.session_id)) {
+        map.set(row.session_id, row.session_title);
+      }
     }
     return map;
-  }, [overview]);
+  }, [sessionTitles, overview]);
 
   const totalTokens = overview?.totals.total_tokens ?? 0;
 
@@ -93,6 +119,23 @@ export function UsageBreakdown({ overview, loading }: { overview: UsageOverview 
     agent: overview?.by_agent.length ?? 0,
     source: overview?.by_source.length ?? 0,
   };
+
+  // Tab badges show the true group total when the backend reports it (rows may be capped at Top 100).
+  const tabCounts: Record<BreakdownTab, number> = {
+    ...counts,
+    session: Math.max(counts.session, overview?.by_session_total ?? 0),
+    agent: Math.max(counts.agent, overview?.by_agent_total ?? 0),
+  };
+
+  const truncatedInfo =
+    tab === "session"
+      ? { shown: counts.session, total: overview?.by_session_total }
+      : tab === "agent"
+        ? { shown: counts.agent, total: overview?.by_agent_total }
+        : null;
+  const isTopTruncated = Boolean(
+    truncatedInfo && (truncatedInfo.shown >= TOP_GROUP_LIMIT || (truncatedInfo.total ?? 0) > truncatedInfo.shown),
+  );
 
   const empty = !overview || counts[tab] === 0;
 
@@ -115,26 +158,29 @@ export function UsageBreakdown({ overview, loading }: { overview: UsageOverview 
           </TableRow>
         </TableHeader>
         <TableBody>
-          {rows.map((row) => (
-            <TableRow key={row.model} data-testid={`usage-model-row-${row.model}`}>
-              <TableCell className={CELL_CLASS}>
-                <UsageModelCell model={row.model} />
-              </TableCell>
-              <TableCell className={CELL_CLASS}>
-                <ProviderBadge provider={row.provider} />
-              </TableCell>
-              <TableCell className={CELL_RIGHT_CLASS}>{formatInteger(row.calls)}</TableCell>
-              <TokenCell value={row.input_tokens} />
-              <TokenCell value={row.output_tokens} />
-              <TokenCell value={row.cache_read_input_tokens} />
-              <TokenCell value={row.cache_creation_input_tokens} />
-              <TokenCell value={row.total_tokens} strong />
-              <TableCell className={CELL_CLASS}>
-                <UsageShareMeter value={row.total_tokens} total={totalTokens} />
-              </TableCell>
-              <LastActiveCell ts={row.last_ts_ms} />
-            </TableRow>
-          ))}
+          {rows.map((row) => {
+            const rowKey = `${row.model}::${row.provider}`;
+            return (
+              <TableRow key={rowKey} data-testid={`usage-model-row-${rowKey}`}>
+                <TableCell className={CELL_CLASS}>
+                  <UsageModelCell model={row.model} provider={row.provider} />
+                </TableCell>
+                <TableCell className={CELL_CLASS}>
+                  <ProviderBadge provider={row.provider} />
+                </TableCell>
+                <TableCell className={CELL_RIGHT_CLASS}>{formatInteger(row.calls)}</TableCell>
+                <TokenCell value={row.input_tokens} />
+                <TokenCell value={row.output_tokens} />
+                <TokenCell value={row.cache_read_input_tokens} />
+                <TokenCell value={row.cache_creation_input_tokens} />
+                <TokenCell value={row.total_tokens} strong />
+                <TableCell className={CELL_CLASS}>
+                  <UsageShareMeter value={row.total_tokens} total={totalTokens} />
+                </TableCell>
+                <LastActiveCell ts={row.last_ts_ms} />
+              </TableRow>
+            );
+          })}
         </TableBody>
       </Table>
     );
@@ -164,7 +210,11 @@ export function UsageBreakdown({ overview, loading }: { overview: UsageOverview 
               data-testid={`usage-project-row-${row.project_id ?? "unassigned"}`}
             >
               <TableCell className={CELL_CLASS}>
-                <UsageProjectLabel projectId={row.project_id} projectName={row.project_name} />
+                <UsageProjectLabel
+                  projectId={row.project_id}
+                  projectName={row.project_id ? (projectNameMap.get(row.project_id) ?? row.project_name) : ""}
+                  projectExists={row.project_exists}
+                />
               </TableCell>
               <TableCell className={CELL_RIGHT_CLASS}>{formatInteger(row.calls)}</TableCell>
               <TokenCell value={row.input_tokens} />
@@ -207,15 +257,19 @@ export function UsageBreakdown({ overview, loading }: { overview: UsageOverview 
               <TableCell className={CELL_CLASS}>
                 <UsageSessionLink
                   sessionId={row.session_id}
-                  sessionTitle={row.session_title}
+                  sessionTitle={
+                    row.session_id ? (sessionTitleMap.get(row.session_id) ?? row.session_title) : row.session_title
+                  }
                   projectId={row.project_id}
+                  sessionExists={row.session_exists}
                   showId
                 />
               </TableCell>
               <TableCell className={CELL_CLASS}>
                 <UsageProjectLabel
                   projectId={row.project_id}
-                  projectName={row.project_id ? projectNameMap.get(row.project_id) : ""}
+                  projectName={row.project_id ? (projectNameMap.get(row.project_id) ?? "") : ""}
+                  projectExists={row.project_exists}
                 />
               </TableCell>
               <TableCell className={CELL_CLASS}>
@@ -262,14 +316,16 @@ export function UsageBreakdown({ overview, loading }: { overview: UsageOverview 
               <TableCell className={CELL_CLASS}>
                 <UsageSessionLink
                   sessionId={row.session_id}
-                  sessionTitle={row.session_id ? sessionTitleMap.get(row.session_id) : ""}
+                  sessionTitle={row.session_id ? (sessionTitleMap.get(row.session_id) ?? "") : ""}
                   projectId={row.project_id}
+                  sessionExists={row.session_exists}
                 />
               </TableCell>
               <TableCell className={CELL_CLASS}>
                 <UsageProjectLabel
                   projectId={row.project_id}
-                  projectName={row.project_id ? projectNameMap.get(row.project_id) : ""}
+                  projectName={row.project_id ? (projectNameMap.get(row.project_id) ?? "") : ""}
+                  projectExists={row.project_exists}
                 />
               </TableCell>
               <TableCell className={CELL_CLASS}>
@@ -369,13 +425,32 @@ export function UsageBreakdown({ overview, loading }: { overview: UsageOverview 
                   )}
                 >
                   {TAB_LABELS[key]}
-                  <span className="text-[10px] tabular-nums text-muted-foreground">{counts[key]}</span>
+                  <span
+                    className="text-[10px] tabular-nums text-muted-foreground"
+                    title={
+                      (key === "session" || key === "agent") && tabCounts[key] > counts[key]
+                        ? `共 ${tabCounts[key]} 条，仅显示 Top ${TOP_GROUP_LIMIT}`
+                        : undefined
+                    }
+                  >
+                    {tabCounts[key]}
+                  </span>
                 </button>
               );
             })}
           </div>
         </div>
-        <span className="text-[11px] text-muted-foreground">按 Token 消耗降序</span>
+        {isTopTruncated && truncatedInfo ? (
+          <span className="text-[11px] text-muted-foreground" data-testid="usage-breakdown-top-limit">
+            仅显示 Top {TOP_GROUP_LIMIT}
+            {typeof truncatedInfo.total === "number" && truncatedInfo.total > truncatedInfo.shown
+              ? ` · 共 ${formatInteger(truncatedInfo.total)} 条`
+              : ""}
+            ，完整明细见下方调用明细
+          </span>
+        ) : (
+          <span className="text-[11px] text-muted-foreground">按 Token 消耗降序</span>
+        )}
       </div>
 
       {loading ? (

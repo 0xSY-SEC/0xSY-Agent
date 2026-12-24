@@ -185,6 +185,9 @@ pub async fn run_agent_loop(
     let mut end_turn_reminders: u32 = 0;
     let mut repeated_tools = RepeatedToolCallTracker::new();
     let mut retrying_empty_tool_use = false;
+    // Last non-empty assistant text produced so far. Embedded in the `max_turns` / structured
+    // output failure messages so a cut-off run still surfaces the model's final summary.
+    let mut last_assistant_text = String::new();
 
     loop {
         // Cooperative cancellation (task_stop): checked at the start of every round.
@@ -192,10 +195,7 @@ pub async fn run_agent_loop(
             return Err(cancel_agent_loop(turn, &tx));
         }
         if turn >= ctx.max_turns {
-            let message = format!(
-                "max_turns ({}) reached before the model finished the task",
-                ctx.max_turns
-            );
+            let message = max_turns_error_message(ctx, &last_assistant_text);
             let _ = tx.send(AgentEvent::Error { turn, message: message.clone() });
             return Err(AgentLoopError::new(turn, message));
         }
@@ -230,6 +230,10 @@ pub async fn run_agent_loop(
 
         // Context pipeline for this request: microcompact → autocompact → attachments.
         prepare_request_context(ctx, turn).await;
+        // The context pipeline can be interrupted (autocompact races the cancel flag).
+        if is_cancelled(ctx) {
+            return Err(cancel_agent_loop(turn, &tx));
+        }
 
         // Persist the main session (full overwrite of `<session_id>.jsonl` + cwd index)
         // after the pipeline and inbox/notification injections changed the history.
@@ -384,6 +388,9 @@ pub async fn run_agent_loop(
         }
 
         let text = message.text();
+        if !text.trim().is_empty() || last_assistant_text.is_empty() {
+            last_assistant_text = text.clone();
+        }
         // Concatenated thinking text of every thinking block in the message.
         let mut thinking = String::new();
         for block in &message.content {
@@ -507,38 +514,52 @@ pub async fn run_agent_loop(
                     if ctx.output_schema.is_some() {
                         persist_main_session(ctx);
                         // Structured output: reuse the end_turn reminder/capture budget.
-                        if handle_structured_end_turn(ctx, turn, &reply_text, &mut end_turn_reminders) {
-                            warn(
-                                &tx,
-                                true,
-                                format!(
-                                    "provider returned stop_reason=tool_use with no tool calls on turn {turn}; preserved assistant text and requested a retry"
-                                ),
-                            );
-                            continue;
+                        match handle_structured_end_turn(ctx, turn, &reply_text, &mut end_turn_reminders) {
+                            StructuredEndTurnOutcome::Continue => {
+                                warn(
+                                    &tx,
+                                    true,
+                                    format!(
+                                        "provider returned stop_reason=tool_use with no tool calls on turn {turn}; preserved assistant text and requested a retry"
+                                    ),
+                                );
+                                continue;
+                            }
+                            StructuredEndTurnOutcome::Done => {
+                                if ctx.structured_output.is_some() {
+                                    warn(
+                                        &tx,
+                                        false,
+                                        format!(
+                                            "provider returned stop_reason=tool_use with no tool calls on turn {turn}; structured output was recovered from assistant text"
+                                        ),
+                                    );
+                                    return finish(turn, "end_turn", totals, &tx);
+                                }
+                                let error = format!(
+                                    "model returned stop_reason=tool_use with no tool calls on turn {turn} (structured output not produced)"
+                                );
+                                warn(&tx, false, error.clone());
+                                let _ = tx.send(AgentEvent::Error { turn, message: error.clone() });
+                                return Err(AgentLoopError::new(turn, error));
+                            }
+                            StructuredEndTurnOutcome::Exhausted(reason) => {
+                                warn(
+                                    &tx,
+                                    false,
+                                    format!(
+                                        "provider returned stop_reason=tool_use with no tool calls on turn {turn}; {reason}"
+                                    ),
+                                );
+                                return fail_structured_output(
+                                    ctx,
+                                    turn,
+                                    &reason,
+                                    &last_assistant_text,
+                                    &tx,
+                                );
+                            }
                         }
-                        if ctx.structured_output.is_some() {
-                            warn(
-                                &tx,
-                                false,
-                                format!(
-                                    "provider returned stop_reason=tool_use with no tool calls on turn {turn}; structured output was recovered from assistant text"
-                                ),
-                            );
-                            return finish(turn, "end_turn", totals, &tx);
-                        }
-                        warn(
-                            &tx,
-                            false,
-                            format!(
-                                "provider returned stop_reason=tool_use with no tool calls on turn {turn}; no structured output could be recovered"
-                            ),
-                        );
-                        let error = format!(
-                            "model returned stop_reason=tool_use with no tool calls on turn {turn} (structured output not produced)"
-                        );
-                        let _ = tx.send(AgentEvent::Error { turn, message: error.clone() });
-                        return Err(AgentLoopError::new(turn, error));
                     }
                     let retry_allowed = !retrying_empty_tool_use;
                     warn(
@@ -737,7 +758,10 @@ pub async fn run_agent_loop(
                         invalid_attempts,
                         "structured output tool validation failed too many times; stopping"
                     );
-                    return finish(turn, "end_turn", totals, &tx);
+                    let reason = format!(
+                        "structured output validation failed {MAX_STRUCT_RETRIES} time(s); no valid result was produced"
+                    );
+                    return fail_structured_output(ctx, turn, &reason, &last_assistant_text, &tx);
                 }
         } else {
             retrying_empty_tool_use = false;
@@ -774,14 +798,28 @@ pub async fn run_agent_loop(
                     && (ctx.tasks.running_count() > 0 || ctx.tasks.has_pending_model_messages())
                 {
                     wait_for_background_tasks(ctx).await;
+                    if is_cancelled(ctx) {
+                        return Err(cancel_agent_loop(turn, &tx));
+                    }
                     if inject_task_notifications(ctx) > 0 {
                         continue;
                     }
                 }
-                if handle_structured_end_turn(ctx, turn, &reply_text, &mut end_turn_reminders) {
-                    continue;
+                match handle_structured_end_turn(ctx, turn, &reply_text, &mut end_turn_reminders) {
+                    StructuredEndTurnOutcome::Continue => continue,
+                    StructuredEndTurnOutcome::Done => {
+                        return finish(turn, &stop_label, totals, &tx);
+                    }
+                    StructuredEndTurnOutcome::Exhausted(reason) => {
+                        return fail_structured_output(
+                            ctx,
+                            turn,
+                            &reason,
+                            &last_assistant_text,
+                            &tx,
+                        );
+                    }
                 }
-                return finish(turn, &stop_label, totals, &tx);
             }
             Some(StopReason::PauseTurn) => {
                 // Send the paused reply back as-is on the next request so the model continues.
@@ -902,44 +940,126 @@ fn preview_accepted_structured_output(
     })
 }
 
+/// Maximum characters of the last assistant text embedded in a loop error message.
+pub const MAX_ERROR_FINAL_TEXT_CHARS: usize = 4000;
+
+/// Truncate `text` for inclusion in an error message (adds `…` when clipped).
+fn truncate_final_text(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= MAX_ERROR_FINAL_TEXT_CHARS {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(MAX_ERROR_FINAL_TEXT_CHARS).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Append the last assistant text (bounded) and, for the main agent, the session transcript
+/// path to `message`. Used by `max_turns` and structured-output failure messages so a cut-off
+/// run still surfaces the model's final summary and where the full transcript lives.
+fn append_error_context(ctx: &AgentContext, message: &mut String, last_assistant_text: &str) {
+    let trimmed = last_assistant_text.trim();
+    if !trimmed.is_empty() {
+        let probe: String = trimmed.chars().take(120).collect();
+        if !message.contains(&probe) {
+            message.push_str("\n\nLast assistant message:\n");
+            message.push_str(&truncate_final_text(trimmed));
+        }
+    }
+    if ctx.agent_depth == 0
+        && !ctx.session_id.trim().is_empty()
+        && let Ok(path) = crate::session::transcript_path(&ctx.session_dir, &ctx.session_id)
+    {
+        message.push_str(&format!("\n\nSession transcript: {}", path.display()));
+    }
+}
+
+/// Build the error message for exhausting `max_turns`, preserving the last assistant text.
+fn max_turns_error_message(ctx: &AgentContext, last_assistant_text: &str) -> String {
+    let mut message = format!(
+        "max_turns ({}) reached before the model finished the task",
+        ctx.max_turns
+    );
+    append_error_context(ctx, &mut message, last_assistant_text);
+    message
+}
+
+/// Emit the structured-output failure event and return the loop error (never `TurnDone`:
+/// exhausting the retry budget is a failure, so Web's `done.ok` is `false`).
+fn fail_structured_output(
+    ctx: &AgentContext,
+    turn: u32,
+    reason: &str,
+    last_assistant_text: &str,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) -> Result<TurnDone, AgentLoopError> {
+    let mut message = format!("structured output not produced on turn {turn}: {reason}");
+    append_error_context(ctx, &mut message, last_assistant_text);
+    let _ = tx.send(AgentEvent::Error { turn, message: message.clone() });
+    Err(AgentLoopError::new(turn, message))
+}
+
+/// Result of [`handle_structured_end_turn`].
+enum StructuredEndTurnOutcome {
+    /// A reminder user message was pushed; run another model turn.
+    Continue,
+    /// The structured result is captured (or no schema is configured); finish normally.
+    Done,
+    /// The reminder budget or `max_turns` was exhausted without a valid result; fail.
+    Exhausted(String),
+}
+
 /// At `end_turn` with an unmet `output_schema`, try to capture JSON from the assistant text;
 /// otherwise push a reminder user message (when retry budget and `max_turns` allow).
-///
-/// Returns `true` when the loop should run another model turn; `false` when the loop may
-/// finish (either `ctx.structured_output` was just populated or budgets are exhausted).
 fn handle_structured_end_turn(
     ctx: &mut AgentContext,
     turn: u32,
     reply_text: &str,
     end_turn_reminders: &mut u32,
-) -> bool {
-    let Some(schema) = ctx.output_schema.as_ref() else { return false };
+) -> StructuredEndTurnOutcome {
+    let Some(schema) = ctx.output_schema.as_ref() else {
+        return StructuredEndTurnOutcome::Done;
+    };
     if ctx.structured_output.is_some() {
-        return false;
+        return StructuredEndTurnOutcome::Done;
     }
     let mut errors = Vec::new();
     if let Some(candidate) = structured::extract_json_candidate(reply_text) {
         match structured::validate_value(schema, &candidate) {
             Ok(()) => {
                 ctx.structured_output = Some(candidate);
-                return false;
+                return StructuredEndTurnOutcome::Done;
             }
             Err(errs) => errors = errs,
         }
     }
-    if *end_turn_reminders >= MAX_END_TURN_REMINDERS || turn >= ctx.max_turns {
+    if *end_turn_reminders >= MAX_END_TURN_REMINDERS {
         tracing::warn!(
             turn,
             reminders = *end_turn_reminders,
             "structured output not produced at end_turn and reminder budget exhausted"
         );
-        return false;
+        return StructuredEndTurnOutcome::Exhausted(format!(
+            "end_turn reminder budget exhausted ({MAX_END_TURN_REMINDERS} reminders) without a schema-valid JSON result"
+        ));
+    }
+    if turn >= ctx.max_turns {
+        tracing::warn!(
+            turn,
+            max_turns = ctx.max_turns,
+            "structured output not produced before max_turns"
+        );
+        return StructuredEndTurnOutcome::Exhausted(format!(
+            "max_turns ({}) reached before a schema-valid JSON result was produced",
+            ctx.max_turns
+        ));
     }
     *end_turn_reminders += 1;
     let reminder = structured::end_turn_reminder_message(&errors);
     ctx.messages.push(MessageParam::user(reminder));
     persist_main_session(ctx);
-    true
+    StructuredEndTurnOutcome::Continue
 }
 
 /// Persist the main agent's conversation after its history changed.
@@ -1042,9 +1162,14 @@ fn inject_task_notifications(ctx: &mut AgentContext) -> usize {
 /// bounded by `ctx.async_task_wait_timeout_ms`; on timeout the wait simply stops (the tasks
 /// keep running in the background).
 async fn wait_for_background_tasks(ctx: &AgentContext) {
+    let cancel = ctx.cancel_flag.clone();
     let deadline =
         tokio::time::Instant::now() + Duration::from_millis(ctx.async_task_wait_timeout_ms);
     loop {
+        if is_cancelled(ctx) {
+            tracing::debug!("cancelled while waiting for background tasks");
+            return;
+        }
         let active = ctx.tasks.active_ids();
         if active.is_empty() {
             return;
@@ -1055,7 +1180,21 @@ async fn wait_for_background_tasks(ctx: &AgentContext) {
                 tracing::debug!("timed out waiting for background tasks");
                 return;
             }
-            match ctx.tasks.wait_for_terminal(&id, remaining).await {
+            let wait = ctx.tasks.wait_for_terminal(&id, remaining);
+            let state = match cancel.clone() {
+                Some(flag) => {
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_cancel(flag) => {
+                            tracing::debug!(task_id = %id, "cancelled while waiting for background task");
+                            return;
+                        }
+                        state = wait => state,
+                    }
+                }
+                None => wait.await,
+            };
+            match state {
                 Some(state) if state.status.is_terminal() => {}
                 _ => {
                     tracing::debug!(task_id = %id, "timed out waiting for background task");
@@ -1135,6 +1274,10 @@ async fn prepare_request_context(ctx: &mut AgentContext, turn: u32) {
                 chars_freed = stats.chars_freed,
                 "microcompact cleared old tool results"
             );
+            // The last API-reported context size still counts the tool results that were
+            // just cleared; reset it so the autocompact check below uses the post-cleanup
+            // heuristic estimate instead of immediately triggering a summarizer call.
+            ctx.last_context_tokens = None;
         }
     }
 
@@ -1142,14 +1285,37 @@ async fn prepare_request_context(ctx: &mut AgentContext, turn: u32) {
         // The summarizer call is attributed to `context.compact` with the same session/project/
         // agent attribution as this round's chat call.
         let compact_usage = build_usage_meta(ctx, UsageSource::ContextCompact, turn);
-        let outcome = autocompact(
-            &mut ctx.messages,
-            ctx.llm.as_ref(),
-            &ctx.compact,
-            ctx.last_context_tokens,
-            compact_usage.as_ref(),
-        )
-        .await;
+        let cancel = ctx.cancel_flag.clone();
+        let outcome = match cancel {
+            Some(flag) => {
+                let compact_future = autocompact(
+                    &mut ctx.messages,
+                    ctx.llm.as_ref(),
+                    &ctx.compact,
+                    ctx.last_context_tokens,
+                    compact_usage.as_ref(),
+                );
+                tokio::select! {
+                    biased;
+                    _ = wait_for_cancel(flag) => {
+                        tracing::debug!(turn, "autocompact cancelled; skipping context pipeline");
+                        return;
+                    }
+                    outcome = compact_future => Some(outcome),
+                }
+            }
+            None => Some(
+                autocompact(
+                    &mut ctx.messages,
+                    ctx.llm.as_ref(),
+                    &ctx.compact,
+                    ctx.last_context_tokens,
+                    compact_usage.as_ref(),
+                )
+                .await,
+            ),
+        };
+        let Some(outcome) = outcome else { return };
         match outcome {
             AutoCompactOutcome::Compacted { tokens_before, tokens_after, ref summary } => {
                 tracing::info!(turn, tokens_before, tokens_after, "autocompact replaced the conversation with a summary");
@@ -1818,6 +1984,161 @@ mod tests {
         let tool_result = &seen[1].messages.as_array().unwrap()[2 + META_OFFSET]["content"][0];
         assert_eq!(tool_result["is_error"], true);
         assert!(tool_result["content"].as_str().unwrap().contains("Unknown tool: missing_tool"));
+    }
+
+    #[tokio::test]
+    async fn max_turns_error_preserves_the_last_assistant_text_and_transcript_path() {
+        let tool_use_reply = |id: &str| ScriptedReply::Message {
+            deltas: vec![],
+            message: message_json(
+                json!([tool_use_block(id, "echo", json!({"text": "again"}))]),
+                "tool_use",
+            ),
+        };
+        let summary_reply = ScriptedReply::Message {
+            deltas: vec![],
+            message: message_json(
+                json!([
+                    text_block("FINAL SUMMARY: fixed the bug in src/lib.rs"),
+                    tool_use_block("toolu_final", "echo", json!({"text": "verify"}))
+                ]),
+                "tool_use",
+            ),
+        };
+        let provider = ScriptedProvider::new(vec![tool_use_reply("toolu_1"), summary_reply]);
+        let mut ctx = test_ctx(provider, 2);
+        let expected_transcript = crate::session::transcript_path(&ctx.session_dir, &ctx.session_id).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let err = run_agent_loop(&mut ctx, tx).await.unwrap_err();
+        assert!(err.message.contains("max_turns (2)"), "{}", err.message);
+        assert!(
+            err.message.contains("FINAL SUMMARY: fixed the bug in src/lib.rs"),
+            "max_turns error must keep the last assistant text: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains(&expected_transcript.display().to_string()),
+            "error should name the transcript path: {}",
+            err.message
+        );
+        let events = drain(&mut rx);
+        let error_event = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::Error { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .expect("error event");
+        assert!(error_event.contains("FINAL SUMMARY"), "{error_event}");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::TurnDone(_))));
+    }
+
+    #[tokio::test]
+    async fn microcompact_resets_reported_context_tokens_and_avoids_autocompact() {
+        use crate::context::compact::{CLEARED_TOOL_RESULT_PLACEHOLDER, CompactSettings};
+        let provider = ScriptedProvider::new(vec![]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        ctx.compact = CompactSettings {
+            auto_compact: true,
+            microcompact: true,
+            auto_compact_threshold_tokens: 1_000,
+            microcompact_keep_tool_results: 1,
+        };
+        // History with one huge old tool result and one small recent tool result. The
+        // heuristic estimate after microcompact stays far below the 1000-token threshold.
+        let big = "x".repeat(40_000); // ~10k tokens before cleanup
+        let tool_use = |id: &str, text: &str| -> ContentBlockParam {
+            ContentBlockParam::ToolUse(
+                serde_json::from_value(json!({
+                    "type": "tool_use",
+                    "id": id,
+                    "name": "echo",
+                    "input": {"text": text}
+                }))
+                .unwrap(),
+            )
+        };
+        ctx.messages.push(MessageParam::assistant(MessageContentParam::Blocks(vec![
+            tool_use("t1", "a"),
+        ])));
+        let tool_result = |id: &str, content: &str| -> ContentBlockParam {
+            serde_json::from_value(json!({
+                "type": "tool_result",
+                "tool_use_id": id,
+                "content": content,
+                "is_error": false
+            }))
+            .unwrap()
+        };
+        ctx.messages.push(MessageParam::user(MessageContentParam::Blocks(vec![
+            tool_result("t1", &big),
+        ])));
+        ctx.messages.push(MessageParam::assistant(MessageContentParam::Blocks(vec![
+            tool_use("t2", "b"),
+        ])));
+        ctx.messages.push(MessageParam::user(MessageContentParam::Blocks(vec![
+            tool_result("t2", "recent"),
+        ])));
+        // Last API-reported size is above the autocompact threshold, but it predates the
+        // microcompact cleanup below.
+        ctx.last_context_tokens = Some(5_000);
+
+        prepare_request_context(&mut ctx, 1).await;
+
+        assert!(
+            provider.seen().is_empty(),
+            "microcompact freed enough context that autocompact must not call the model"
+        );
+        assert_eq!(
+            ctx.last_context_tokens, None,
+            "last_context_tokens must be reset after microcompact cleared results"
+        );
+        let json = serde_json::to_string(&ctx.messages).unwrap();
+        assert!(json.contains(CLEARED_TOOL_RESULT_PLACEHOLDER), "old tool result was cleared");
+        assert!(json.contains("recent"), "recent tool result was kept");
+    }
+
+    #[tokio::test]
+    async fn autocompact_is_interrupted_by_the_cancel_flag() {
+        use crate::context::compact::CompactSettings;
+        struct SlowProvider;
+        #[async_trait]
+        impl LlmProvider for SlowProvider {
+            async fn stream_turn<'a>(
+                &'a self,
+                _req: LlmTurnRequest<'a>,
+                _on_text: TextCallback<'a>,
+                _on_thinking: ThinkingCallback<'a>,
+            ) -> Result<LlmTurnResponse, LlmError> {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Err(LlmError::new("slow summarizer should have been cancelled"))
+            }
+        }
+        let provider = ScriptedProvider::new(vec![]);
+        let mut ctx = test_ctx(provider, 10);
+        ctx.llm = Arc::new(SlowProvider);
+        ctx.compact = CompactSettings {
+            auto_compact: true,
+            microcompact: false,
+            auto_compact_threshold_tokens: 20,
+            microcompact_keep_tool_results: 1,
+        };
+        ctx.push_user_message("u".repeat(500));
+        let flag = Arc::new(AtomicBool::new(false));
+        ctx.cancel_flag = Some(Arc::clone(&flag));
+        let trigger = Arc::clone(&flag);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            trigger.store(true, Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        prepare_request_context(&mut ctx, 1).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancel flag must interrupt the autocompact summarizer call (took {:?})",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
@@ -3432,38 +3753,59 @@ mod tests {
         ctx.set_output_format(person_schema());
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let done = run_agent_loop(&mut ctx, tx).await.expect("must stop cleanly without Err/panic");
-        assert_eq!(done.turns, MAX_STRUCT_RETRIES);
+        let err = run_agent_loop(&mut ctx, tx)
+            .await
+            .expect_err("exhausted structured-output retry budget must fail, not finish ok");
+        assert_eq!(err.turn, MAX_STRUCT_RETRIES);
+        assert!(err.message.contains("structured output"), "{}", err.message);
+        assert!(err.message.contains("validation failed"), "{}", err.message);
         assert_eq!(provider.seen().len(), MAX_STRUCT_RETRIES as usize);
         assert!(ctx.structured_output.is_none());
         // Last message in history is still a tool_result paired with the last tool_use.
         assert_eq!(ctx.messages.last().map(|m| m.kind()), Some("user"));
         let events = drain_events(&mut rx);
-        assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::TurnDone(_))).count(), 1);
-        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })));
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("structured output"))),
+            "{events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, AgentEvent::TurnDone(_))),
+            "a failed structured-output run must not emit TurnDone (Web done.ok stays false)"
+        );
     }
 
     #[tokio::test]
     async fn structured_end_turn_reminders_respect_budget_and_max_turns() {
-        // Prose forever with ample max_turns: 1 initial + MAX_END_TURN_REMINDERS reminders.
+        // Prose forever with ample max_turns: 1 initial + MAX_END_TURN_REMINDERS reminders,
+        // then the retry budget is exhausted and the run fails instead of returning success.
         let provider = ScriptedProvider::new(vec![end_turn_text("prose"); 10]);
         let mut ctx = test_ctx(provider.clone(), 20);
         ctx.set_output_format(person_schema());
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
-        assert_eq!(done.turns, 1 + MAX_END_TURN_REMINDERS);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let err = run_agent_loop(&mut ctx, tx).await.unwrap_err();
+        assert_eq!(err.turn, 1 + MAX_END_TURN_REMINDERS);
+        assert!(err.message.contains("structured output"), "{}", err.message);
+        assert!(err.message.contains("reminder budget exhausted"), "{}", err.message);
         assert_eq!(provider.seen().len(), (1 + MAX_END_TURN_REMINDERS) as usize);
         assert!(ctx.structured_output.is_none());
+        let events = drain_events(&mut rx);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Error { .. })));
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::TurnDone(_))));
 
-        // Small max_turns=2 caps the loop at 2 turns without returning a max_turns error.
+        // Small max_turns=2 caps the loop at 2 turns and reports a failure (no valid result).
         let provider2 = ScriptedProvider::new(vec![end_turn_text("prose"); 10]);
         let mut ctx2 = test_ctx(provider2.clone(), 2);
         ctx2.set_output_format(person_schema());
-        let (tx2, _rx2) = mpsc::unbounded_channel();
-        let done2 = run_agent_loop(&mut ctx2, tx2).await.unwrap();
-        assert_eq!(done2.turns, 2);
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let err2 = run_agent_loop(&mut ctx2, tx2).await.unwrap_err();
+        assert_eq!(err2.turn, 2);
+        assert!(err2.message.contains("max_turns (2)"), "{}", err2.message);
+        assert!(err2.message.contains("structured output"), "{}", err2.message);
         assert_eq!(provider2.seen().len(), 2);
         assert!(ctx2.structured_output.is_none());
+        let events2 = drain_events(&mut rx2);
+        assert!(events2.iter().any(|e| matches!(e, AgentEvent::Error { .. })));
+        assert!(!events2.iter().any(|e| matches!(e, AgentEvent::TurnDone(_))));
     }
 
     #[tokio::test]

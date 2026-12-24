@@ -13,6 +13,11 @@
 //! * the command runs in the skill's working directory via `bash -lc <command>` on Unix (or
 //!   `cmd /C <command>` on Windows) with sensitive environment variables stripped (same
 //!   filter as the `bash` tool), a 30s timeout and process-group kill on timeout;
+//! * argument placeholders inside the command (`$ARGUMENTS`, `${ARGUMENTS}`, `$1`..`$9`) are
+//!   replaced with shell-single-quoted literal values (so user arguments can never inject
+//!   shell syntax); the expanded args are also exported as `OXSY_ARGUMENTS` and
+//!   `OXSY_ARG_1`..`OXSY_ARG_9` for commands that need to quote them themselves (for example
+//!   `!`printf '%s' "$OXSY_ARGUMENTS"` `);
 //! * stdout replaces the fragment with trailing newlines trimmed; a failing command (non-zero
 //!   exit, timeout, spawn failure) is replaced by a `[shell command failed: ...]` marker
 //!   (with a short stderr summary) and never aborts the rest of the expansion;
@@ -20,8 +25,10 @@
 //!   inside a command is treated as a literal backtick rather than the closing delimiter.
 //!
 //! [`expand_slash_command`] resolves a user-typed `/name args` invocation against a
-//! [`SkillRegistry`] and expands the matching user-invocable skill to
-//! `# Skill: <name>\n\n<expanded>` (the same shape as the inline `skill` tool).
+//! [`SkillRegistry`] and expands the matching user-invocable inline skill to
+//! `# Skill: <name>\n\n<expanded>` (the same shape as the inline `skill` tool). Fork skills
+//! (`context: fork`) are never expanded inline by a slash command: a notice tells the caller
+//! to invoke them through the `skill` tool, which runs the forked subagent path.
 
 use crate::core::context::AgentContext;
 use crate::skills::definition::{SkillContext, SkillDefinition};
@@ -129,6 +136,12 @@ pub async fn expand_slash_command(
         && let Some(skill) = skills.get(name)
         && skill.user_invocable
     {
+        if skill.context == SkillContext::Fork {
+            // A slash command cannot run a forked skill inline: return a clear notice so the
+            // caller (model or user) invokes it through the `skill` tool, which executes the
+            // fork subagent path.
+            return Some(fork_slash_notice(skill, args));
+        }
         let args = (!args.is_empty()).then_some(args);
         let mut expanded = expand_skill_with_shell(skill, args, cwd).await;
         if skill.context == SkillContext::Inline
@@ -142,6 +155,24 @@ pub async fn expand_slash_command(
         return crate::mcp::slash::try_expand(input).await;
     }
     None
+}
+
+/// Notice returned instead of an inline expansion when a slash command names a
+/// `context: fork` skill. It is sent as the user message so the model invokes the `skill`
+/// tool (which spawns the forked subagent) rather than executing the skill body inline.
+fn fork_slash_notice(skill: &SkillDefinition, args: &str) -> String {
+    let trimmed = args.trim();
+    let args_fragment = if trimmed.is_empty() {
+        String::new()
+    } else {
+        let quoted = serde_json::to_string(trimmed).unwrap_or_else(|_| "\"\"".to_string());
+        format!(", \"args\": {quoted}")
+    };
+    format!(
+        "The `/{}` slash command cannot run this skill inline because `{}` declares `context: fork`. \
+Use the `skill` tool to invoke it instead: call `skill` with {{\"name\": \"{}\"{args_fragment}}} so it runs in an isolated forked subagent.",
+        skill.name, skill.name, skill.name
+    )
 }
 
 /// Parse `/name [args]` into `(name, args)` (leading whitespace allowed; the name must be
@@ -228,6 +259,79 @@ fn expand_arguments(body: &str, args: Option<&str>) -> String {
         i += 1;
     }
 
+    out
+}
+
+/// Single-quote `value` for a POSIX shell (or `cmd`-compatible simple literal): the result
+/// is always one literal word, with embedded single quotes escaped as `'\''`.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Expand `$ARGUMENTS` / `${ARGUMENTS}` / `$1`..`$9` / `${1}`..`${9}` inside an embedded shell
+/// command to shell-single-quoted literal argument values. Unlike [`expand_arguments`], this
+/// never pastes raw user input into the command line, so arguments cannot inject shell syntax.
+fn expand_shell_command_arguments(command: &str, args: Option<&str>) -> String {
+    let raw_args = args.unwrap_or("").trim();
+    let positional = split_arguments(raw_args);
+    let chars: Vec<char> = command.chars().collect();
+    let mut out = String::with_capacity(command.len() + raw_args.len() + 8);
+    let mut i = 0;
+
+    while i < chars.len() {
+        if chars[i] != '$' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if chars.get(i + 1) == Some(&'{') {
+            if let Some(end_rel) = chars[i + 2..].iter().position(|&ch| ch == '}') {
+                let inner: String = chars[i + 2..i + 2 + end_rel].iter().collect();
+                let inner = inner.trim();
+                if inner == "ARGUMENTS" {
+                    out.push_str(&shell_quote(raw_args));
+                    i = i + 2 + end_rel + 1;
+                    continue;
+                }
+                if let Ok(index) = inner.parse::<usize>() {
+                    if (1..=9).contains(&index) {
+                        out.push_str(&shell_quote(&positional_arg(&positional, index)));
+                        i = i + 2 + end_rel + 1;
+                        continue;
+                    }
+                }
+            }
+            out.push('$');
+            i += 1;
+            continue;
+        }
+        const KEYWORD: &str = "ARGUMENTS";
+        let keyword_start = i + 1;
+        if chars.len() >= keyword_start + KEYWORD.len() {
+            let matches_keyword = KEYWORD
+                .chars()
+                .enumerate()
+                .all(|(offset, expected)| chars[keyword_start + offset] == expected);
+            let at_boundary = chars
+                .get(keyword_start + KEYWORD.len())
+                .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || *ch == '_'));
+            if matches_keyword && at_boundary {
+                out.push_str(&shell_quote(raw_args));
+                i = keyword_start + KEYWORD.len();
+                continue;
+            }
+        }
+        if let Some(next) = chars.get(i + 1)
+            && let Some(digit) = next.to_digit(10)
+            && (1..=9).contains(&digit)
+        {
+            out.push_str(&shell_quote(&positional_arg(&positional, digit as usize)));
+            i += 2;
+            continue;
+        }
+        out.push('$');
+        i += 1;
+    }
     out
 }
 
@@ -339,7 +443,8 @@ async fn expand_text_with_shell(
             out.push_str(&expand_arguments(&pending, args));
             pending.clear();
             if !command.is_empty() {
-                out.push_str(&run_shell_embedding(command, cwd, timeout).await);
+                let command = expand_shell_command_arguments(command, args);
+                out.push_str(&run_shell_embedding(&command, cwd, timeout, args).await);
             }
             i = close + 1;
             last_embed_end = Some(i);
@@ -400,7 +505,13 @@ fn is_nested_backtick_open(chars: &[char], index: usize) -> bool {
     let Some(&next) = chars.get(index + 1) else {
         return false;
     };
-    if next.is_whitespace() || next == '`' {
+    // A backtick followed by whitespace, another backtick, or closing/punctuation that cannot
+    // start a command (e.g. the closing delimiter of `!`echo "$VAR"`|...`) is never a nested
+    // command-substitution opener.
+    if next.is_whitespace()
+        || next == '`'
+        || matches!(next, '|' | '&' | ';' | ',' | '.' | ')' | ']' | '}' | '!' | '?')
+    {
         return false;
     }
     match index.checked_sub(1).map(|prev| chars[prev]) {
@@ -521,8 +632,13 @@ fn next_line_start(chars: &[char], start: usize) -> Option<usize> {
 // Shell execution
 // ---------------------------------------------------------------------------
 
-async fn run_shell_embedding(command: &str, cwd: &Path, timeout: Duration) -> String {
-    match run_embedded_shell(command, cwd, timeout).await {
+async fn run_shell_embedding(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    args: Option<&str>,
+) -> String {
+    match run_embedded_shell_with_args(command, cwd, timeout, args).await {
         Ok(stdout) => stdout,
         Err(marker) => marker,
     }
@@ -530,12 +646,22 @@ async fn run_shell_embedding(command: &str, cwd: &Path, timeout: Duration) -> St
 
 /// Run `command` in `cwd` and return its stdout (trailing newlines trimmed), or an error
 /// marker string (`[shell command failed: ...]`) on non-zero exit / timeout / spawn failure.
+#[cfg(test)]
 async fn run_embedded_shell(
     command: &str,
     cwd: &Path,
     timeout: Duration,
 ) -> Result<String, String> {
-    let mut cmd = shell_command(command, cwd);
+    run_embedded_shell_with_args(command, cwd, timeout, None).await
+}
+
+async fn run_embedded_shell_with_args(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    args: Option<&str>,
+) -> Result<String, String> {
+    let mut cmd = shell_command(command, cwd, args);
     let mut child = cmd.spawn().map_err(|err| format!("[shell command failed: {err}]"))?;
     let mut stdout_pipe = child.stdout.take().expect("embedded shell stdout is piped");
     let mut stderr_pipe = child.stderr.take().expect("embedded shell stderr is piped");
@@ -586,8 +712,9 @@ async fn run_embedded_shell(
 }
 
 /// Build the platform shell command (`bash -lc` on Unix with its own process group, `cmd /C`
-/// on Windows), wired to piped stdio with the shared sensitive-env filter applied.
-fn shell_command(command: &str, cwd: &Path) -> tokio::process::Command {
+/// on Windows), wired to piped stdio with the shared sensitive-env filter applied. The
+/// expanded skill arguments are exported as `OXSY_ARGUMENTS` and `OXSY_ARG_1`..`OXSY_ARG_9`.
+fn shell_command(command: &str, cwd: &Path, args: Option<&str>) -> tokio::process::Command {
     #[cfg(unix)]
     let mut cmd = {
         let mut cmd = tokio::process::Command::new("bash");
@@ -601,11 +728,20 @@ fn shell_command(command: &str, cwd: &Path) -> tokio::process::Command {
         cmd.arg("/C").arg(command);
         cmd
     };
+    let raw_args = args.unwrap_or("").trim();
+    let positional = split_arguments(raw_args);
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::tools::bash::apply_env_filter(&mut cmd);
+    // Set the skill argument variables after the shared env filter (which clears the child
+    // environment and re-adds only non-sensitive parent vars).
+    cmd.env("OXSY_ARGUMENTS", raw_args);
+    for index in 1..=9 {
+        let value = positional.get(index - 1).map(String::as_str).unwrap_or("");
+        cmd.env(format!("OXSY_ARG_{index}"), value);
+    }
     cmd
 }
 
@@ -879,6 +1015,31 @@ api[!`printenv ANTHROPIC_API_KEY || true`]",
         assert!(expanded.ends_with("api[]"), "ANTHROPIC_API_KEY must not leak: {expanded}");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_embed_expands_arguments_as_shell_quoted_literals() {
+        let dir = TempDir::new("embed-args");
+        let skill = skill_with("A: !`printf '%s' $ARGUMENTS`\nB: !`printf '%s' $2`");
+        let expanded = expand_skill_with_shell(&skill, Some("hello world; touch pwned \"x\" 'y'"), dir.path()).await;
+        assert!(
+            expanded.contains("A: hello world; touch pwned \"x\" 'y'"),
+            "arguments must arrive as one literal word: {expanded}"
+        );
+        assert!(!dir.path().join("pwned").exists(), "shell metacharacters in args must not execute");
+        assert!(expanded.contains("B: "), "{expanded}");
+
+        // Positional argument with spaces stays one literal word.
+        let pos = skill_with("P: !`printf '%s' $2`");
+        let expanded = expand_skill_with_shell(&pos, Some("one \"two three\" four"), dir.path()).await;
+        assert_eq!(expanded, "P: two three");
+
+        // Environment variables expose the raw arguments for explicit quoting.
+        let env_skill = skill_with("E: !`printf '%s' \"$OXSY_ARGUMENTS\"`|F: !`printf '%s' \"$OXSY_ARG_2\"`");
+        let expanded = expand_skill_with_shell(&env_skill, Some("first \"two three\""), dir.path()).await;
+        assert!(expanded.contains("E: first \"two three\""), "{expanded}");
+        assert!(expanded.contains("F: two three"), "{expanded}");
+    }
+
     // ---------- slash invocation ----------
 
     #[tokio::test]
@@ -913,6 +1074,25 @@ api[!`printenv ANTHROPIC_API_KEY || true`]",
         assert!(expand_slash_command(&registry, dir.path(), "/unknown x").await.is_none());
         assert!(expand_slash_command(&registry, dir.path(), "plain text").await.is_none());
         assert!(expand_slash_command(&registry, dir.path(), "/helloX").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn slash_invocation_does_not_inline_fork_skills_and_points_to_the_skill_tool() {
+        let dir = TempDir::new("slash-fork");
+        let mut forked = skill_with("SECRET FORK BODY $ARGUMENTS !`echo SHOULD-NOT-RUN`");
+        forked.name = "forky".into();
+        forked.context = SkillContext::Fork;
+        let registry = SkillRegistry::from_skills(vec![forked]);
+
+        let message = expand_slash_command(&registry, dir.path(), "/forky alpha beta")
+            .await
+            .expect("fork slash invocation returns a notice");
+        assert!(message.contains("`skill` tool"), "{message}");
+        assert!(message.contains("context: fork"), "{message}");
+        assert!(message.contains("forky"), "{message}");
+        assert!(message.contains("alpha beta"), "args are preserved for the skill tool call: {message}");
+        assert!(!message.contains("SECRET FORK BODY"), "fork body must not be inlined: {message}");
+        assert!(!message.contains("SHOULD-NOT-RUN"), "fork shell embeds must not run: {message}");
     }
 
     // ---------- effort normalization & application ----------

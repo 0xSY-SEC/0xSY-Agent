@@ -8,6 +8,20 @@ import { collapseWhitespace, isRecord, mergeText, nextId, stringifyCompact } fro
 const IMAGE_MEDIA_TYPE_RE = /^image\/(png|jpe?g|webp|gif)$/i;
 const BASE64_RE = /^[A-Za-z0-9+/=\r\n]+$/;
 
+/** Prompt the backend injects to auto-continue an interrupted run (never a real user message). */
+export const CONTINUE_PROMPT_TEXT = "请继续完成刚才未完成的任务。";
+
+/** True when `text` is the backend's auto-continue prompt (trimmed equality). */
+export function isContinuePromptText(text: string): boolean {
+  return typeof text === "string" && text.trim() === CONTINUE_PROMPT_TEXT;
+}
+
+/** Strip bookkeeping blocks and drop the auto-continue prompt from user-visible text. */
+function visibleUserText(text: string): string {
+  const cleaned = stripTaskNotifications(text);
+  return isContinuePromptText(cleaned) ? "" : cleaned;
+}
+
 function isImageBlock(block: Record<string, unknown>): boolean {
   return block.type === "image" || block.type === "image_url";
 }
@@ -189,7 +203,7 @@ export function historyToTimeline(messages: RawMessage[]): TimelineItem[] {
     if (role === "user") {
       if (typeof content === "string") {
         // `<task-notification>` / `<subagent-message>` blocks are backend bookkeeping, never user-visible bubbles.
-        appendUserItem(stripTaskNotifications(content), [], i);
+        appendUserItem(visibleUserText(content), [], i);
         continue;
       }
       if (!Array.isArray(content)) continue;
@@ -197,13 +211,13 @@ export function historyToTimeline(messages: RawMessage[]): TimelineItem[] {
       const images: string[] = [];
       for (const block of content) {
         if (typeof block === "string") {
-          const cleaned = stripTaskNotifications(block);
+          const cleaned = visibleUserText(block);
           if (cleaned.trim()) textParts.push(cleaned);
           continue;
         }
         if (!isRecord(block)) continue;
         if (block.type === "text" && typeof block.text === "string") {
-          const cleaned = stripTaskNotifications(block.text);
+          const cleaned = visibleUserText(block.text);
           if (cleaned.trim()) textParts.push(cleaned);
         } else if (isImageBlock(block)) {
           const src = imageBlockToSrc(block);
@@ -259,15 +273,15 @@ export function historyToTimeline(messages: RawMessage[]): TimelineItem[] {
 export function rawMessageText(message: RawMessage | undefined): string {
   if (!isRecord(message)) return "";
   const content = message.content;
-  if (typeof content === "string") return stripTaskNotifications(content).trim();
+  if (typeof content === "string") return visibleUserText(content).trim();
   if (!Array.isArray(content)) return "";
   const parts: string[] = [];
   for (const block of content) {
     if (typeof block === "string") {
-      const cleaned = stripTaskNotifications(block);
+      const cleaned = visibleUserText(block);
       if (cleaned.trim()) parts.push(cleaned);
     } else if (isRecord(block) && block.type === "text" && typeof block.text === "string") {
-      const cleaned = stripTaskNotifications(block.text);
+      const cleaned = visibleUserText(block.text);
       if (cleaned.trim()) parts.push(cleaned);
     }
   }
@@ -300,11 +314,11 @@ function isToolResultOnlyUserMessage(message: RawMessage): boolean {
         hasToolResult = true;
         continue;
       }
-      if (block.type === "text" && typeof block.text === "string" && stripTaskNotifications(block.text).trim()) {
+      if (block.type === "text" && typeof block.text === "string" && visibleUserText(block.text).trim()) {
         return false;
       }
       if (isImageBlock(block)) return false;
-    } else if (typeof block === "string" && stripTaskNotifications(block).trim()) {
+    } else if (typeof block === "string" && visibleUserText(block).trim()) {
       return false;
     }
   }
@@ -314,13 +328,13 @@ function isToolResultOnlyUserMessage(message: RawMessage): boolean {
 /** User message whose visible text (after stripping bookkeeping blocks) is empty. */
 function hasNoUserVisibleText(message: RawMessage): boolean {
   if (message.role !== "user") return false;
-  if (typeof message.content === "string") return !stripTaskNotifications(message.content).trim();
+  if (typeof message.content === "string") return !visibleUserText(message.content).trim();
   if (!Array.isArray(message.content)) return true;
   for (const block of message.content) {
     if (typeof block === "string") {
-      if (stripTaskNotifications(block).trim()) return false;
+      if (visibleUserText(block).trim()) return false;
     } else if (isRecord(block)) {
-      if (block.type === "text" && typeof block.text === "string" && stripTaskNotifications(block.text).trim()) {
+      if (block.type === "text" && typeof block.text === "string" && visibleUserText(block.text).trim()) {
         return false;
       }
       if (isImageBlock(block)) return false;

@@ -31,8 +31,10 @@ use crate::agents::definition::{
 };
 use std::path::{Path, PathBuf};
 
-/// How a skill is executed. `Fork` is parsed for forward compatibility but currently runs
-/// inline like [`SkillContext::Inline`].
+/// How a skill is executed. `Fork` runs the skill body in an isolated synchronous subagent
+/// through the `skill` tool's fork path (`crate::tools::skill::SkillTool::call_fork`);
+/// slash `/name` invocations do not execute fork skills inline (the caller is told to use
+/// the `skill` tool instead).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SkillContext {
     #[default]
@@ -81,9 +83,11 @@ pub struct SkillDefinition {
     pub disable_model_invocation: bool,
     /// Whether users may invoke the skill with `/<name>` (default true).
     pub user_invocable: bool,
-    /// Execution context (`inline` by default; `fork` is currently treated as inline).
+    /// Execution context (`inline` by default; `fork` runs the skill in a subagent via the
+    /// `skill` tool).
     pub context: SkillContext,
-    /// Agent type used when `context: fork` (reserved for the fork runtime).
+    /// Agent type used when `context: fork` (name looked up in the agent registry, falling
+    /// back to `general-purpose`).
     pub agent: Option<String>,
     /// Conditional activation path globs (frontmatter `paths`).
     pub paths: Vec<String>,

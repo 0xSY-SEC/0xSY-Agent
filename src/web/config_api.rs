@@ -21,6 +21,7 @@
 
 use crate::config::{Config, normalize_reasoning_effort};
 use crate::permissions::PermissionMode;
+use crate::providers::ModelCatalogEntry;
 use crate::web::WebState;
 use axum::body::Bytes;
 use axum::extract::{Extension, State};
@@ -33,6 +34,10 @@ use std::sync::Arc;
 
 /// JSON key for the backup LLM model chain array (matches `Config` and `FileSettings`).
 const EXTRA_MODELS_KEY: &str = "llm_fallback_models";
+
+/// Serializes read-modify-write updates of the user settings file so concurrent `PUT /api/config`
+/// requests cannot lose each other's keys.
+static SETTINGS_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Whitelist of settings keys accepted by `PUT /api/config` and written to `settings.json`
 /// (every key matches its `FileSettings` field name). `cwd` is read-only and intentionally absent.
@@ -401,6 +406,9 @@ pub fn write_user_settings(
     patch: &Map<String, Value>,
 ) -> Result<(), String> {
     let clean = validate_patch(patch)?;
+    let _guard = SETTINGS_IO_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if clean.is_empty() && settings_path.exists() {
         return Ok(());
     }
@@ -557,6 +565,59 @@ const RESTART_REQUIRED_KEYS: [&str; 8] = [
     "browser_block_private",
 ];
 
+/// Whether the effective value of a restart-required key actually changed between `old` and
+/// `new` (project/env overrides or a no-op patch leave the effective config unchanged).
+fn restart_required_key_changed(key: &str, old: &Config, new: &Config) -> bool {
+    match key {
+        "max_tokens" => old.max_tokens != new.max_tokens,
+        "llm_max_retries" => old.llm_max_retries != new.llm_max_retries,
+        "llm_retry_base_ms" => old.llm_retry_base_ms != new.llm_retry_base_ms,
+        "llm_retry_max_ms" => old.llm_retry_max_ms != new.llm_retry_max_ms,
+        EXTRA_MODELS_KEY => old.llm_fallback_models != new.llm_fallback_models,
+        "browser_headless" => old.browser_headless != new.browser_headless,
+        "browser_idle_timeout_ms" => old.browser_idle_timeout_ms != new.browser_idle_timeout_ms,
+        "browser_block_private" => old.browser_block_private != new.browser_block_private,
+        _ => false,
+    }
+}
+
+/// Whether `model` is acceptable for `PUT /api/config`: an empty (offline) catalog accepts any
+/// model; otherwise the model must be in the catalog (tolerating the `openai/` routing prefix
+/// and catalog entries that carry it) or match the current configured / fallback models.
+fn strip_openai_prefix(value: &str) -> &str {
+    let trimmed = value.trim();
+    trimmed.strip_prefix("openai/").unwrap_or(trimmed)
+}
+
+fn model_allowed(catalog: &[ModelCatalogEntry], cfg: &Config, model: &str) -> bool {
+    if catalog.is_empty() {
+        return true;
+    }
+    let model = model.trim();
+    if model.is_empty() {
+        return false;
+    }
+    let key = strip_openai_prefix(model);
+    if model == cfg.model || key == strip_openai_prefix(&cfg.model) {
+        return true;
+    }
+    if cfg
+        .llm_fallback_models
+        .iter()
+        .any(|candidate| {
+            candidate.trim() == model || strip_openai_prefix(candidate) == key
+        })
+    {
+        return true;
+    }
+    catalog.iter().any(|entry| {
+        entry.id == model
+            || entry.id == key
+            || strip_openai_prefix(&entry.id) == key
+            || strip_openai_prefix(&entry.id) == model
+    })
+}
+
 async fn get_config(
     State(state): State<Arc<WebState>>,
     Extension(settings_path): Extension<PathBuf>,
@@ -567,8 +628,10 @@ async fn get_config(
 }
 
 /// Apply a runtime config change to idle slot contexts immediately. Busy slots (context held
-/// by the supervisor) are synchronized at the start of their next run.
-async fn apply_runtime_config_to_slots(state: &Arc<WebState>) {
+/// by the supervisor) are synchronized at the start of their next run. Returns one error
+/// message per slot whose hot reload failed (e.g. the new model's provider could not be built;
+/// that slot keeps its previous model/provider pair).
+async fn apply_runtime_config_to_slots(state: &Arc<WebState>) -> Vec<String> {
     let slots: Vec<Arc<super::SessionSlot>> = {
         state
             .sessions
@@ -578,6 +641,7 @@ async fn apply_runtime_config_to_slots(state: &Arc<WebState>) {
             .cloned()
             .collect()
     };
+    let mut errors = Vec::new();
     for slot in slots {
         if slot.is_deleted() {
             continue;
@@ -587,9 +651,14 @@ async fn apply_runtime_config_to_slots(state: &Arc<WebState>) {
             if slot.is_deleted() {
                 continue;
             }
-            super::runner::sync_ctx_with_runtime_config(state, &slot, ctx);
+            if let Err(err) =
+                super::runner::sync_ctx_with_runtime_config_checked(state, &slot, ctx)
+            {
+                errors.push(err);
+            }
         }
     }
+    errors
 }
 
 async fn put_config(
@@ -609,25 +678,46 @@ async fn put_config(
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
     let before = state.config_snapshot();
+    // Effective configuration before this patch (project/env layers may override user settings).
+    let before_effective = effective_config(&before, &settings_path);
+    if let Some(model) = clean.get("model").and_then(Value::as_str)
+        && !model_allowed(&state.models, &before_effective, model)
+    {
+        return json_error(StatusCode::BAD_REQUEST, format!("unknown model `{model}`"));
+    }
     if !clean.is_empty() {
         if let Err(msg) = write_user_settings(&settings_path, &clean) {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, msg);
         }
     }
     let cfg = effective_config(&before, &settings_path);
-    let changed = cfg != before;
+    let changed = cfg != before_effective;
+    let mut runtime_errors = Vec::new();
     if changed {
         state.set_config(cfg.clone());
-        apply_runtime_config_to_slots(&state).await;
+        runtime_errors = apply_runtime_config_to_slots(&state).await;
     }
+    let runtime_updated = changed && runtime_errors.is_empty();
     let mut out = serde_json::to_value(ConfigJson::from_config(&cfg)).unwrap_or_else(|_| json!({}));
     if let Some(m) = out.as_object_mut() {
         m.insert("saved".to_string(), Value::Bool(true));
-        m.insert("runtime_updated".to_string(), Value::Bool(changed));
+        m.insert("runtime_updated".to_string(), Value::Bool(runtime_updated));
+        if !runtime_errors.is_empty() {
+            m.insert(
+                "runtime_error".to_string(),
+                Value::String(runtime_errors.join("; ")),
+            );
+            m.insert("runtime_errors".to_string(), json!(runtime_errors));
+        }
+        // Only report keys whose effective value actually changed (project/env layer or a
+        // no-op patch may leave the effective config unchanged).
         let restart_required: Vec<&str> = clean
             .keys()
             .map(String::as_str)
-            .filter(|key| RESTART_REQUIRED_KEYS.contains(key))
+            .filter(|key| {
+                RESTART_REQUIRED_KEYS.contains(key)
+                    && restart_required_key_changed(key, &before_effective, &cfg)
+            })
             .collect();
         if !restart_required.is_empty() {
             m.insert("restart_required".to_string(), json!(restart_required));
@@ -641,6 +731,7 @@ mod tests {
     use super::*;
     use crate::agents::testing::{ScriptedProvider, TempDir};
     use crate::mcp::McpManager;
+    use crate::providers::{LlmError, LlmFactory, LlmProvider};
     use crate::tools::ToolRegistry;
     use axum::body::Body;
     use axum::http::{Request, header};
@@ -1070,5 +1161,218 @@ mod tests {
         assert_eq!(gv["model"], pv["model"]);
         assert_eq!(gv["max_turns"], pv["max_turns"]);
         assert_eq!(gv["memory_auto_extract"], pv["memory_auto_extract"]);
+    }
+
+    fn model_entry(id: &str) -> ModelCatalogEntry {
+        ModelCatalogEntry {
+            id: id.to_string(),
+            provider: String::new(),
+            display_name: id.to_string(),
+            reasoning_levels: vec!["none".into()],
+        }
+    }
+
+    #[tokio::test]
+    async fn put_config_validates_model_against_catalog_and_allows_known_forms() {
+        let dir = TempDir::new("cfg-model-catalog");
+        let settings_path = dir.path().join("home").join("settings.json");
+        let state = Arc::new(
+            WebState::new(
+                base_config(&dir),
+                Arc::new(ScriptedProvider::new(vec![])),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(McpManager::empty()),
+                None,
+            )
+            .with_models(vec![
+                model_entry("catalog/model-a"),
+                model_entry("model-b"),
+            ]),
+        );
+        let app = router_with_path(settings_path.clone()).with_state(Arc::clone(&state));
+
+        // Unknown model -> 400, nothing persisted.
+        let (st, v) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            br#"{"model":"not-in-catalog"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("unknown model"), "{v}");
+        assert!(!settings_path.exists(), "invalid model must not be saved");
+        assert_eq!(state.config_snapshot().model, "runtime-model");
+
+        // The current configured model remains accepted even if absent from the catalog.
+        let (st, v) = req(&app, "PUT", "/api/config", br#"{"model":"runtime-model"}"#).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["model"], "runtime-model");
+
+        // Catalog model -> 200 and persisted.
+        let (st, v) = req(&app, "PUT", "/api/config", br#"{"model":"model-b"}"#).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["model"], "model-b");
+        assert_eq!(state.config_snapshot().model, "model-b");
+
+        // Prefixed catalog form (`openai/model-b`) is accepted.
+        let (st, v) = req(&app, "PUT", "/api/config", br#"{"model":"openai/model-b"}"#).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["model"], "openai/model-b");
+
+        // Offline (empty catalog) accepts arbitrary models.
+        let offline_dir = TempDir::new("cfg-model-offline");
+        let offline_path = offline_dir.path().join("settings.json");
+        let offline_app = make_app(&offline_dir, offline_path);
+        let (st, v) = req(&offline_app, "PUT", "/api/config", br#"{"model":"anything/at-all"}"#).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["model"], "anything/at-all");
+    }
+
+    #[tokio::test]
+    async fn put_config_model_provider_failure_keeps_old_ctx_model_and_reports_error() {
+        let dir = TempDir::new("cfg-hot-failure");
+        let settings_path = dir.path().join("home").join("settings.json");
+        let primary: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let factory: LlmFactory = Arc::new(|model: &str| {
+            Err(LlmError::new(format!("provider unavailable for {model}")))
+        });
+        let state = Arc::new(
+            WebState::new(
+                base_config(&dir),
+                Arc::clone(&primary),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(McpManager::empty()),
+                None,
+            )
+            .with_llm_factory(factory),
+        );
+        let app = router_with_path(settings_path.clone()).with_state(Arc::clone(&state));
+
+        // Build an idle slot context using the current runtime model.
+        let slot = state.slot("cfg-hot-session");
+        let ctx = super::super::runner::build_context(&state, "cfg-hot-session", &slot).unwrap();
+        assert_eq!(ctx.model, "runtime-model");
+        *slot.ctx.lock().await = Some(ctx);
+
+        let (st, v) = req(&app, "PUT", "/api/config", br#"{"model":"bad-model"}"#).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["saved"], true);
+        assert_eq!(v["model"], "bad-model", "saved effective config is still reported");
+        assert_eq!(v["runtime_updated"], false, "failed hot reload must not claim runtime_updated: {v}");
+        assert!(
+            v["runtime_error"].as_str().is_some_and(|e| e.contains("bad-model")),
+            "expected runtime_error: {v}"
+        );
+
+        // The slot keeps its old model/provider pair consistent.
+        {
+            let guard = slot.ctx.lock().await;
+            let ctx = guard.as_ref().expect("context still stored");
+            assert_eq!(ctx.model, "runtime-model", "failed hot reload must not change ctx.model");
+            assert!(
+                Arc::ptr_eq(&ctx.llm, &primary),
+                "failed hot reload must keep the old provider"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn put_config_reports_restart_required_only_for_changed_effective_values() {
+        let dir = TempDir::new("cfg-restart-required");
+        let settings_path = dir.path().join("home").join("settings.json");
+        let app = make_app(&dir, settings_path.clone());
+
+        // Effective change -> reported.
+        let (st, v) = req(&app, "PUT", "/api/config", br#"{"max_tokens":4096}"#).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["restart_required"], json!(["max_tokens"]));
+
+        // Same value again -> effective config unchanged, no restart_required.
+        let (st, v) = req(&app, "PUT", "/api/config", br#"{"max_tokens":4096}"#).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert!(v.get("restart_required").is_none(), "no-op patch: {v}");
+
+        // Mixed patch: only keys with a real effective change are listed.
+        let (st, v) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            br#"{"max_tokens":4096,"browser_headless":false,"max_turns":12}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["restart_required"], json!(["browser_headless"]));
+        assert_eq!(v["runtime_updated"], true);
+
+        // Project settings override max_tokens -> a differing user value has no effective
+        // change and must not be reported as restart_required.
+        let dir2 = TempDir::new("cfg-restart-project");
+        let project_settings = dir2.path().join(".0xsy").join("settings.json");
+        std::fs::create_dir_all(project_settings.parent().unwrap()).unwrap();
+        std::fs::write(&project_settings, br#"{"max_tokens":2048}"#).unwrap();
+        let user_path = dir2.path().join("home").join("settings.json");
+        let project_app = make_app(&dir2, user_path);
+        let (st, before) = req(&project_app, "GET", "/api/config", b"").await;
+        assert_eq!(st, StatusCode::OK, "{before}");
+        assert_eq!(before["max_tokens"], 2048);
+        let (st, v) = req(&project_app, "PUT", "/api/config", br#"{"max_tokens":8000}"#).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["max_tokens"], 2048, "project layer still wins");
+        assert!(
+            v.get("restart_required").is_none(),
+            "effective max_tokens did not change: {v}"
+        );
+    }
+
+    #[test]
+    fn write_user_settings_serializes_concurrent_read_modify_writes() {
+        let dir = TempDir::new("cfg-concurrent-write");
+        let path = dir.path().join("home").join("settings.json");
+        let mut keys: Vec<String> = WHITELIST_KEYS.iter().map(|k| k.to_string()).collect();
+        keys.sort();
+        // Seed with an existing custom key that must be preserved under concurrency.
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, br#"{"custom":"keep-me"}"#).unwrap();
+
+        let path = PathBuf::from(&path);
+        std::thread::scope(|scope| {
+            for key in &keys {
+                let path = path.clone();
+                let key = key.clone();
+                scope.spawn(move || {
+                    let mut patch = Map::new();
+                    let value = match key.as_str() {
+                        "model" => json!("concurrent-model"),
+                        "permission_mode" => json!("plan"),
+                        "reasoning_effort" => json!("high"),
+                        "max_turns" => json!(9),
+                        "max_tokens" => json!(2048),
+                        "auto_compact" | "microcompact" | "memory_auto_extract"
+                        | "memory_auto_consolidate" | "browser_headless"
+                        | "browser_block_private" => json!(true),
+                        "auto_compact_threshold_tokens" => json!(50_000),
+                        "bash_timeout_ms" => json!(5_000),
+                        "browser_idle_timeout_ms" => json!(1_000),
+                        "llm_max_retries" => json!(2),
+                        "llm_retry_base_ms" => json!(250),
+                        "llm_retry_max_ms" => json!(3_000),
+                        EXTRA_MODELS_KEY => json!(["backup-a"]),
+                        other => panic!("unhandled whitelist key {other}"),
+                    };
+                    patch.insert(key, value);
+                    write_user_settings(&path, &patch).unwrap();
+                });
+            }
+        });
+
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["custom"], "keep-me");
+        for key in &keys {
+            assert!(
+                raw.get(key).is_some(),
+                "concurrent write lost key `{key}`: {raw}"
+            );
+        }
     }
 }

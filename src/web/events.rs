@@ -7,11 +7,25 @@
 
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
 /// Number of events retained for replay (`?since=`); older events are evicted.
 pub const DEFAULT_EVENT_CAPACITY: usize = 4096;
+
+/// Server process epoch (`<pid>-<start_ms>`), generated once per process and shared by every
+/// session/SSE stream so clients can detect a server restart / sequence reset.
+pub fn process_epoch() -> &'static str {
+    static EPOCH: OnceLock<String> = OnceLock::new();
+    EPOCH.get_or_init(|| {
+        let start_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis())
+            .unwrap_or(0);
+        format!("{}-{}", std::process::id(), start_ms)
+    })
+}
 
 struct EventLog {
     /// Sequence number assigned to the next published event (starts at 1).
@@ -89,6 +103,29 @@ impl SessionEvents {
     /// Number of events currently retained in the ring buffer.
     pub fn len(&self) -> usize {
         self.lock().buffer.len()
+    }
+
+    /// Snapshot the highest assigned sequence together with the buffered events with
+    /// `seq > since` (`None` replays nothing) under one lock, so the reported `last_seq`
+    /// and replay set are consistent.
+    pub fn snapshot_since(&self, since: Option<u64>) -> (u64, Vec<Value>) {
+        let log = self.lock();
+        let last_seq = log.next_seq.saturating_sub(1);
+        let events = match since {
+            Some(since) => log
+                .buffer
+                .iter()
+                .filter(|value| event_seq(value).is_some_and(|seq| seq > since))
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        };
+        (last_seq, events)
+    }
+
+    /// Number of active broadcast subscribers (live SSE streams).
+    pub fn subscriber_count(&self) -> usize {
+        self.tx.receiver_count()
     }
 
     /// Whether no events have been published yet.
@@ -190,5 +227,46 @@ mod tests {
             Err(RecvError::Lagged(skipped)) => assert!(skipped >= 1, "skipped {skipped}"),
             other => panic!("expected Lagged, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn snapshot_since_returns_consistent_last_seq_and_replay() {
+        let events = SessionEvents::new(8);
+        assert_eq!(events.snapshot_since(None), (0, vec![]));
+        events.publish(json!({"type": "a"}));
+        events.publish(json!({"type": "b"}));
+        events.publish(json!({"type": "c"}));
+
+        let (last_seq, replay) = events.snapshot_since(Some(1));
+        assert_eq!(last_seq, 3);
+        let seqs: Vec<u64> = replay.iter().map(|v| v["seq"].as_u64().unwrap()).collect();
+        assert_eq!(seqs, vec![2, 3]);
+
+        let (last_seq, live_only) = events.snapshot_since(None);
+        assert_eq!(last_seq, 3);
+        assert!(live_only.is_empty());
+    }
+
+    #[test]
+    fn process_epoch_is_stable_non_empty_and_identifies_the_process() {
+        let first = process_epoch();
+        let second = process_epoch();
+        assert_eq!(first, second, "epoch is generated once per process");
+        assert!(first.starts_with(&std::process::id().to_string()), "{first}");
+        assert!(first.len() > std::process::id().to_string().len(), "{first}");
+    }
+
+    #[test]
+    fn subscriber_count_tracks_live_receivers() {
+        let events = SessionEvents::new(4);
+        assert_eq!(events.subscriber_count(), 0);
+        let rx = events.subscribe();
+        assert_eq!(events.subscriber_count(), 1);
+        let rx2 = events.subscribe();
+        assert_eq!(events.subscriber_count(), 2);
+        drop(rx2);
+        assert_eq!(events.subscriber_count(), 1);
+        drop(rx);
+        assert_eq!(events.subscriber_count(), 0);
     }
 }

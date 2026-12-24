@@ -104,6 +104,7 @@ export function McpServerCard({ server, busyAction = null, onReconnect, onToggle
   );
 
   const busy = busyAction !== null;
+  const reconnectDisabled = !server.enabled || server.status === "disabled";
 
   const flashCopied = (kind: "target" | "prompt", key?: string) => {
     if (kind === "target") setCopiedTarget(true);
@@ -184,8 +185,10 @@ export function McpServerCard({ server, busyAction = null, onReconnect, onToggle
             type="button"
             variant="outline"
             size="sm"
-            disabled={busy}
+            disabled={busy || reconnectDisabled}
             onClick={() => onReconnect(server.name)}
+            title={reconnectDisabled ? "服务器已禁用，请先启用后再重连" : "重新连接 MCP 服务器"}
+            aria-label={reconnectDisabled ? `重连 ${server.name}（请先启用）` : `重连 ${server.name}`}
             className="min-w-[4.5rem]"
           >
             {busyAction === "reconnect" ? <Loader2 className="animate-spin" /> : <RefreshCw />}

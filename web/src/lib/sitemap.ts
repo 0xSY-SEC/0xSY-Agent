@@ -792,12 +792,13 @@ export async function fetchSitemapDetail(nodeId: string, signal?: AbortSignal): 
 }
 
 export function clearSitemap(
-  params: { browser_instance?: string; site?: string } = {},
+  params: { browser_instance?: string; site?: string; project_id?: string } = {},
   signal?: AbortSignal,
 ): Promise<{ ok: boolean; cleared: number }> {
   const body: Record<string, string> = {};
   if (params.browser_instance) body.browser_instance = params.browser_instance;
   if (params.site) body.site = params.site;
+  if (params.project_id) body.project_id = params.project_id;
   return requestJson<{ ok: boolean; cleared: number }>("/api/sitemap/clear", {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -831,9 +832,7 @@ export function subscribeSitemapStream(callbacks: {
 }): () => void {
   if (typeof EventSource === "undefined") return () => {};
   const es = new EventSource("/api/sitemap/stream");
-  es.onopen = () => callbacks.onOpen?.();
-  es.onerror = (ev) => callbacks.onError?.(ev);
-  es.onmessage = (ev) => {
+  const handleMessage = (ev: MessageEvent<string>) => {
     try {
       const parsed: unknown = JSON.parse(String(ev.data ?? ""));
       if (!isRecord(parsed) || parsed.type !== "sitemap") return;
@@ -845,7 +844,18 @@ export function subscribeSitemapStream(callbacks: {
       // Ignore non-JSON keepalive frames.
     }
   };
-  return () => es.close();
+  es.onopen = () => callbacks.onOpen?.();
+  es.onerror = (ev) => callbacks.onError?.(ev);
+  es.onmessage = handleMessage;
+  // Tolerate servers that emit named `event: sitemap` frames in addition to unnamed ones.
+  es.addEventListener("sitemap", handleMessage as EventListener);
+  return () => {
+    es.onopen = null;
+    es.onerror = null;
+    es.onmessage = null;
+    es.removeEventListener("sitemap", handleMessage as EventListener);
+    es.close();
+  };
 }
 
 export interface SitemapDragPayload {

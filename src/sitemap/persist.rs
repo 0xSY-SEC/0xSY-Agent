@@ -2,7 +2,7 @@
 
 use crate::sitemap::index::{EndpointRecord, ScriptRecord};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -14,6 +14,10 @@ pub struct PersistSite {
     /// Owning project ids accumulated across visits (`#[serde(default)]` for old snapshots).
     #[serde(default)]
     pub project_ids: BTreeSet<String>,
+    /// Session id → project ids seen together in traffic. Used to reject cross-project session
+    /// scopes; `#[serde(default)]` keeps old snapshots loadable (falls back to set membership).
+    #[serde(default)]
+    pub session_projects: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
     pub owners: BTreeSet<String>,
     #[serde(default)]

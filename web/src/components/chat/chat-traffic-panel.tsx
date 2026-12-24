@@ -35,6 +35,8 @@ import {
 import { cn, errorMessage } from "@/lib/utils";
 import { groupVulnsByTraffic } from "@/lib/vulns";
 
+const DETAIL_CACHE_MAX = 50;
+
 export interface ChatTrafficPanelProps {
   sessionId: string | null;
   entries: TrafficSummary[];
@@ -111,54 +113,102 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
   const detailAbortRef = React.useRef<AbortController | null>(null);
   const detailSeqRef = React.useRef(0);
   const detailCacheRef = React.useRef<Map<number, TrafficDetail>>(new Map());
+  const replaySeqRef = React.useRef(0);
+
+  const cacheDetail = React.useCallback((data: TrafficDetail) => {
+    detailCacheRef.current.delete(data.id);
+    detailCacheRef.current.set(data.id, data);
+    while (detailCacheRef.current.size > DETAIL_CACHE_MAX) {
+      const oldest = detailCacheRef.current.keys().next().value;
+      if (oldest === undefined) break;
+      detailCacheRef.current.delete(oldest);
+    }
+  }, []);
+
+  /** Cancel any in-flight detail fetch and clear selection / replay state (e.g. on session switch). */
+  const resetSelection = React.useCallback(() => {
+    detailSeqRef.current += 1;
+    detailAbortRef.current?.abort();
+    detailAbortRef.current = null;
+    replaySeqRef.current += 1;
+    setSelectedId(null);
+    setDetail(null);
+    setDetailLoading(false);
+    setDetailError(null);
+    setReplaying(false);
+    setReplayInfo(null);
+    setTab("request");
+  }, []);
+
+  // Switching chat sessions must not leave the previous session's selected detail / replay state.
+  const prevSessionIdRef = React.useRef(sessionId);
+  React.useEffect(() => {
+    if (prevSessionIdRef.current === sessionId) return;
+    prevSessionIdRef.current = sessionId;
+    detailCacheRef.current.clear();
+    resetSelection();
+  }, [sessionId, resetSelection]);
 
   const { items: vulnItems } = useTrafficVulns();
   const vulnsByTraffic = React.useMemo(() => groupVulnsByTraffic(vulnItems), [vulnItems]);
   const selectedVulns = selectedId !== null ? vulnsByTraffic.get(selectedId) : undefined;
 
-  const loadDetail = React.useCallback(async (id: number, silent: boolean) => {
-    detailAbortRef.current?.abort();
-    const controller = new AbortController();
-    detailAbortRef.current = controller;
-    const seq = ++detailSeqRef.current;
-    if (!silent) {
-      setDetailLoading(true);
-      setDetailError(null);
-    }
-    try {
-      const data = await fetchTrafficDetail(id, controller.signal);
-      if (seq !== detailSeqRef.current || controller.signal.aborted) return;
-      detailCacheRef.current.delete(id);
-      detailCacheRef.current.set(id, data);
-      setDetail(data);
-      setDetailError(null);
-    } catch (error) {
-      if (controller.signal.aborted || seq !== detailSeqRef.current) return;
+  const loadDetail = React.useCallback(
+    async (id: number, silent: boolean) => {
+      detailAbortRef.current?.abort();
+      const controller = new AbortController();
+      detailAbortRef.current = controller;
+      const seq = ++detailSeqRef.current;
       if (!silent) {
-        setDetail(null);
-        setDetailError(errorMessage(error));
+        setDetailLoading(true);
+        setDetailError(null);
       }
-    } finally {
-      if (seq === detailSeqRef.current && !controller.signal.aborted) setDetailLoading(false);
-    }
-  }, []);
+      try {
+        const data = await fetchTrafficDetail(id, controller.signal);
+        if (seq !== detailSeqRef.current || controller.signal.aborted) return;
+        cacheDetail(data);
+        setDetail(data);
+        setDetailError(null);
+      } catch (error) {
+        if (controller.signal.aborted || seq !== detailSeqRef.current) return;
+        if (!silent) {
+          setDetail(null);
+          setDetailError(errorMessage(error));
+        }
+      } finally {
+        if (seq === detailSeqRef.current && !controller.signal.aborted) setDetailLoading(false);
+      }
+    },
+    [cacheDetail],
+  );
 
   React.useEffect(() => {
-    return () => detailAbortRef.current?.abort();
+    return () => {
+      detailSeqRef.current += 1;
+      detailAbortRef.current?.abort();
+    };
   }, []);
 
   // If the traffic list is cleared (e.g. SSE clear), clear the selection.
   React.useEffect(() => {
     if (selectedId !== null && entries.length === 0) {
-      setSelectedId(null);
-      setDetail(null);
+      resetSelection();
     }
-  }, [entries, selectedId]);
+  }, [entries, selectedId, resetSelection]);
 
   const selectedSummary = React.useMemo(
     () => (selectedId !== null ? (entries.find((e) => e.id === selectedId) ?? null) : null),
     [entries, selectedId],
   );
+
+  // If the selected row falls out of the current scope/filter, drop the stale detail pane.
+  React.useEffect(() => {
+    if (selectedId === null) return;
+    const scoped = scope === "all" || !sessionId ? entries : entries.filter((e) => e.session_id === sessionId);
+    if (scoped.some((e) => e.id === selectedId)) return;
+    if (entries.length === 0) return;
+    resetSelection();
+  }, [entries, selectedId, sessionId, scope, resetSelection]);
   const prevSelectedKeyRef = React.useRef<string | null>(null);
   const selectedSignal = selectedSummary
     ? `${selectedSummary.id}:${selectedSummary.status}:${selectedSummary.size}:${selectedSummary.body_bytes ?? ""}:${selectedSummary.wire_bytes ?? ""}:${selectedSummary.duration_ms}:${selectedSummary.state}`
@@ -177,33 +227,43 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
   }, [selectedId, selectedSignal, loadDetail]);
 
   const handleSelectRow = (id: number) => {
+    replaySeqRef.current += 1;
+    setReplaying(false);
     setSelectedId(id);
     setReplayInfo(null);
     setTab("request");
+    setDetailError(null);
     const cached = detailCacheRef.current.get(id);
-    if (cached) setDetail(cached);
-    else setDetail(null);
+    if (cached) {
+      cacheDetail(cached);
+      setDetail(cached);
+    } else {
+      setDetail(null);
+    }
     void loadDetail(id, Boolean(cached));
   };
 
   const handleReplay = async () => {
     if (!detail || replaying || detail.request?.body_unavailable || detail.request?.body_partial) return;
+    const token = ++replaySeqRef.current;
     setReplaying(true);
     setReplayInfo(null);
     try {
       const res = await replayTraffic({ id: detail.id, via: "reqwest" });
+      if (token !== replaySeqRef.current) return;
       const ms = res.response.duration_ms !== null ? `${Math.round(res.response.duration_ms)} ms` : "—";
       const text = `重放 ${res.response.status} ${res.response.status_text || ""} · ${ms}`.trim();
       setReplayInfo({ ok: true, text, entryId: res.entry_id });
       toast.success("重放完成", { description: `状态码 ${res.response.status}，耗时 ${ms}，已加入流量列表` });
     } catch (error) {
+      if (token !== replaySeqRef.current) return;
       const status = error instanceof ApiError ? error.status : 0;
       const text =
         status > 0 ? `重放失败（HTTP ${status}）：${errorMessage(error)}` : `重放失败：${errorMessage(error)}`;
       setReplayInfo({ ok: false, text });
       toast.error("重放失败", { description: errorMessage(error) });
     } finally {
-      setReplaying(false);
+      if (token === replaySeqRef.current) setReplaying(false);
     }
   };
 
@@ -519,11 +579,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
                 type="button"
                 variant="ghost"
                 size="icon-xs"
-                onClick={() => {
-                  setSelectedId(null);
-                  setDetail(null);
-                  detailSeqRef.current += 1;
-                }}
+                onClick={resetSelection}
                 aria-label="收起请求详情"
                 title="收起详情"
                 data-testid="chat-traffic-detail-close"

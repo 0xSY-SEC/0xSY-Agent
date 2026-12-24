@@ -265,6 +265,20 @@ function SitemapPanelInner(props: SitemapPanelProps) {
     if (!sessionId && scope === "session") setScope("all");
   }, [sessionId, scope]);
 
+  // Project scope changes (dropdown or sidebar active project) invalidate the browser instance
+  // filter and transient selection — browsers belong to the previous project scope.
+  const prevFilterProjectIdRef = React.useRef<string | null>(filterProjectId);
+  React.useEffect(() => {
+    if (prevFilterProjectIdRef.current === filterProjectId) return;
+    prevFilterProjectIdRef.current = filterProjectId;
+    setBrowserFilter("");
+    setTreeSiteSel("");
+    setDetailNodeId(null);
+    setSelectedNodeIds([]);
+    setExtraNodes({});
+    setTreeRefreshKey((k) => k + 1);
+  }, [filterProjectId]);
+
   React.useEffect(() => {
     const timer = window.setTimeout(() => setQuery(searchInput.trim()), 300);
     return () => window.clearTimeout(timer);
@@ -421,7 +435,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
           }
         }
 
-        const autoKey = `${activeSessionId ?? "all"}::${browserFilter}`;
+        const autoKey = `${activeSessionId ?? "all"}::${browserFilter}::${filterProjectId ?? "all"}`;
         if (autoExpandKeyRef.current !== autoKey) {
           autoExpandKeyRef.current = autoKey;
           const nextExpanded: Record<string, boolean> = {};
@@ -1031,10 +1045,17 @@ function SitemapPanelInner(props: SitemapPanelProps) {
 
   const handleClear = async () => {
     if (clearBusy) return;
-    if (!window.confirm("确定清空当前路线图的索引数据吗？不会删除原始抓包记录。")) return;
+    const scopedProjectId = filterProjectId ?? undefined;
+    const confirmText = scopedProjectId
+      ? "确定清空当前项目的路线图索引数据吗？不会删除原始抓包记录，其它项目数据不受影响。"
+      : "确定清空全部项目的路线图索引数据吗？不会删除原始抓包记录。";
+    if (!window.confirm(confirmText)) return;
     setClearBusy(true);
     try {
-      const res = await clearSitemap(browserFilter ? { browser_instance: browserFilter } : {});
+      const params: { browser_instance?: string; project_id?: string } = {};
+      if (browserFilter) params.browser_instance = browserFilter;
+      if (scopedProjectId) params.project_id = scopedProjectId;
+      const res = await clearSitemap(params);
       childrenByParentRef.current = {};
       childMetaRef.current = {};
       setChildrenByParent({});
@@ -1164,6 +1185,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
             onChange={(value) => {
               setProjectFilter(value);
               // Scope changed: reset lazy tree caches so sites/children refetch under the new project.
+              setBrowserFilter("");
               setTreeRefreshKey((k) => k + 1);
               setTreeSiteSel("");
               setDetailNodeId(null);

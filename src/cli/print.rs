@@ -139,9 +139,14 @@ mod tests {
 
         let provider = Arc::new(ScriptedProvider::new(vec![end_turn_reply("ZEBRA-42")]));
         let mut resumed = test_ctx(&dir, provider.clone());
-        resumed.session_id = restored_id;
+        resumed = resumed.with_session_id(restored_id);
         resumed.session_dir = sessions.clone();
         resumed.messages = messages;
+        assert_eq!(
+            resumed.tool_ctx.session_id.as_deref(),
+            Some(resumed.session_id.as_str()),
+            "resumed session id must reach tool_ctx"
+        );
         let code = run_print(resumed, "What is my favorite token?".into()).await;
         assert_eq!(code, ExitCode::SUCCESS);
 
@@ -165,5 +170,43 @@ mod tests {
         assert!(transcript.contains("ZEBRA-42"), "{transcript}");
         let index = std::fs::read_to_string(sessions.join("index.json")).unwrap();
         assert!(index.contains(&session_id), "{index}");
+    }
+
+    #[tokio::test]
+    async fn cli_run_records_usage_in_the_session_ledger() {
+        let dir = TempDir::new("usage-print");
+        let sessions = dir.path().join("sessions");
+        let provider = Arc::new(ScriptedProvider::new(vec![end_turn_reply("ok")]));
+        let mut ctx = test_ctx(&dir, provider);
+        ctx.session_dir = sessions.clone();
+        let session_id = ctx.session_id.clone();
+        // Mirrors the CLI entry point (`main.rs`): attach the ledger under the session dir.
+        ctx.usage_store = Some(crate::usage::UsageStore::open(crate::usage::usage_file_path(
+            &ctx.session_dir,
+        )));
+        ctx.agent_type = Some("main".to_string());
+        ctx.run_id = None;
+
+        let code = run_print(ctx, "hello".into()).await;
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        // The usage writer flushes on drop in the background; poll briefly for the record.
+        let usage_path = crate::usage::usage_file_path(&sessions);
+        let mut records = Vec::new();
+        for _ in 0..50 {
+            records = crate::usage::UsageStore::open(usage_path.clone())
+                .query_all(&crate::usage::UsageFilter::default());
+            if !records.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(records.len(), 1, "{records:?}");
+        let record = &records[0];
+        assert_eq!(record.source, crate::usage::UsageSource::ChatMain);
+        assert_eq!(record.session_id.as_deref(), Some(session_id.as_str()));
+        assert_eq!(record.agent_id.as_deref(), Some("main"));
+        assert_eq!(record.agent_type.as_deref(), Some("main"));
+        assert!(record.input_tokens > 0 && record.output_tokens > 0);
     }
 }

@@ -260,7 +260,7 @@ export function BackgroundTasksSection({
   onRequestClose,
 }: BackgroundTasksSectionProps) {
   const { activeChatSessionId } = useAppStore();
-  const [urlSessionId, setUrlSessionId] = React.useState<string | null>(null);
+  const [urlSessionId, setUrlSessionId] = React.useState<string | null>(() => readUrlSessionId());
   const [bashTasks, setBashTasks] = React.useState<TaskItem[]>([]);
   const [unsupported, setUnsupported] = React.useState(false);
   const [localTask, setLocalTask] = React.useState<TaskItem | null>(null);
@@ -269,20 +269,29 @@ export function BackgroundTasksSection({
   const propSessionId = sessionId?.trim() ? sessionId : null;
   const effectiveSessionId = propSessionId || activeChatSessionId || urlSessionId;
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: urlSessionId is a deliberate trigger when the URL session changes (popstate)
   React.useEffect(() => {
     if (!open) return;
+    const syncedUrlSessionId = readUrlSessionId();
+    setUrlSessionId(syncedUrlSessionId);
+    const targetSessionId = propSessionId || activeChatSessionId || syncedUrlSessionId;
+    if (!targetSessionId) {
+      // Draft / no session: never surface global unowned Bash tasks in the chat popover.
+      setBashTasks([]);
+      return;
+    }
+
     let disposed = false;
     let inFlight = false;
     let controller: AbortController | null = null;
-
-    setUrlSessionId(readUrlSessionId());
 
     const load = async () => {
       if (inFlight || disposed) return;
       inFlight = true;
       controller = new AbortController();
       try {
-        const list = await fetchTasks({ kind: "bash" }, controller.signal);
+        // Server-side session scope: only this conversation's background Bash tasks.
+        const list = await fetchTasks({ kind: "bash", session_id: targetSessionId }, controller.signal);
         if (disposed) return;
         setBashTasks(list);
         setUnsupported(false);
@@ -297,7 +306,7 @@ export function BackgroundTasksSection({
 
     void load();
     const intervalId = window.setInterval(() => {
-      setUrlSessionId(readUrlSessionId());
+      if (disposed) return;
       if (document.visibilityState === "hidden") return;
       void load();
     }, 3000);
@@ -310,11 +319,9 @@ export function BackgroundTasksSection({
       window.removeEventListener("popstate", handlePopState);
       controller?.abort();
     };
-  }, [open]);
+  }, [open, propSessionId, activeChatSessionId, urlSessionId]);
 
-  const sessionBashTasks = bashTasks.filter((task) =>
-    effectiveSessionId ? task.session_id === effectiveSessionId : !task.session_id,
-  );
+  const sessionBashTasks = effectiveSessionId ? bashTasks.filter((task) => task.session_id === effectiveSessionId) : [];
   const hasRunning = sessionBashTasks.some((task) => isTaskActive(task.status));
   const now = useTicker(Boolean(open && hasRunning));
 

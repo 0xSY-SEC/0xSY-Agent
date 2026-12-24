@@ -859,10 +859,39 @@ mod tests {
         );
         assert_eq!(default_ctx.session_dir, crate::session::default_session_dir());
 
-        // `with_session_id` pins an existing id (resume).
+        // `with_session_id` pins an existing id (resume) for both the context and its
+        // tool context / execution environment.
         let resumed = one.with_session_id("existing-session");
         assert_eq!(resumed.session_id, "existing-session");
         assert_eq!(resumed.session_dir, session_dir);
+        assert_eq!(
+            resumed.tool_ctx.session_id.as_deref(),
+            Some("existing-session"),
+            "with_session_id must overwrite the initial tool_ctx.session_id"
+        );
+        assert_eq!(
+            resumed.execution_env().tool_ctx.session_id.as_deref(),
+            Some("existing-session"),
+            "execution_env must expose the resumed session id to tools"
+        );
+    }
+
+    #[test]
+    fn cancel_flag_flows_into_parent_snapshot_and_tool_context() {
+        let dir = TempDir::new("cancel-flow");
+        let mut ctx = AgentContext::from_config(
+            &cfg_for(dir.path()),
+            Arc::new(NoopProvider),
+            Arc::new(ToolRegistry::new()),
+        );
+        assert!(ctx.execution_env().tool_ctx.cancel_flag().is_none());
+        let flag = Arc::new(AtomicBool::new(false));
+        ctx.cancel_flag = Some(Arc::clone(&flag));
+        let env = ctx.execution_env();
+        let got = env.tool_ctx.cancel_flag().expect("cancel flag exposed to tools");
+        assert!(Arc::ptr_eq(&got, &flag));
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(env.tool_ctx.cancel_flag().unwrap().load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

@@ -294,6 +294,13 @@ export ANTHROPIC_API_KEY="你的 API Key"
 export ANTHROPIC_BASE_URL="你的 Anthropic 兼容网关地址"   # 例如 http://127.0.0.1:3425
 export OXSY_MODEL="你的模型 ID"
 
+# 可选：OpenAI 通道使用独立凭证（不会回退 Anthropic 配置）
+export OPENAI_API_KEY="你的 OpenAI Key"
+export OPENAI_BASE_URL="https://api.openai.com/v1"
+
+# 可选：允许跨源访问 Web API 的完整 Origin 白名单（逗号分隔；默认只允许同源）
+export OXSY_CORS_ORIGINS="https://your-console.example.com"
+
 # 如需浏览器访问本机/局域网靶场（默认开启私网拦截防 SSRF）：
 export OXSY_BROWSER_BLOCK_PRIVATE=0
 
@@ -488,7 +495,7 @@ cd ..
 ## 测试与验收
 
 ```bash
-# 1. Rust 全量单元与集成测试（当前主干 922 lib + 3 bin = 925 测试全绿，全部离线 mock 不依赖外网）
+# 1. Rust 全量单元与集成测试（当前主干 1030 lib + 3 bin = 1033 测试全绿，全部离线 mock 不依赖外网）
 cargo test
 
 # 2. Sidecar Python 冒烟测试（Linux/WSL，需先 uv sync）

@@ -94,8 +94,10 @@ function EnvRow({
 }
 
 export function OverviewPage() {
-  const { meta, sessions, loading, error, refreshAll } = useAppStore();
+  const { meta, sessions, loading, sessionsLoading, error, refreshAll, activeProject } = useAppStore();
 
+  // Cover both the initial app load and project switches (sessions are cleared while switching).
+  const sessionListLoading = loading || sessionsLoading;
   const tools = meta?.tools ?? [];
   const skills = meta?.skills ?? [];
   const agents = meta?.agents ?? [];
@@ -104,6 +106,7 @@ export function OverviewPage() {
   const totalMessages = sessions.reduce((sum, s) => sum + s.message_count, 0);
   const categories = Array.from(new Set(tools.map((t) => toolVisual(t.name).category))).slice(0, 4);
   const metaUnavailable = !loading && !meta;
+  const scopeLabel = activeProject?.name ?? (loading ? "加载中…" : "未选择");
   const serviceBadge = loading ? (
     <Badge variant="outline" className="gap-1.5 font-normal text-muted-foreground">
       <span className="size-1.5 rounded-full bg-muted-foreground/50" />
@@ -125,8 +128,21 @@ export function OverviewPage() {
     <PageContainer className="max-w-7xl">
       <PageHeader
         title="概览"
-        description="0xSY Agent 控制台 · 环境状态与最近会话一览"
-        badge={serviceBadge}
+        description="当前项目范围内的环境状态与最近会话一览"
+        badge={
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge
+              variant="outline"
+              className="gap-1.5 font-normal text-muted-foreground"
+              title="侧栏当前选中的项目；切换项目后概览会话会随之更新"
+              data-testid="overview-project-scope"
+            >
+              <span className="size-1.5 rounded-full bg-primary/70" aria-hidden="true" />
+              当前项目：{scopeLabel}
+            </Badge>
+            {serviceBadge}
+          </div>
+        }
         actions={
           <Button asChild>
             <AppLink href="/chat">
@@ -141,16 +157,18 @@ export function OverviewPage() {
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <StatCard
-          label="会话数"
+          label="会话数（当前项目）"
           icon={MessageSquare}
-          loading={loading}
+          loading={sessionListLoading}
           value={sessions.length}
           hint={
-            metaUnavailable
-              ? "后端未连接，暂无数据"
-              : latest
-                ? `最近更新 ${formatRelativeTime(latest.updated_at)} · 共 ${totalMessages} 条消息`
-                : "暂无会话记录"
+            sessionListLoading
+              ? "正在加载当前项目会话…"
+              : metaUnavailable
+                ? "后端未连接，暂无数据"
+                : latest
+                  ? `最近更新 ${formatRelativeTime(latest.updated_at)} · 共 ${totalMessages} 条消息`
+                  : "当前项目暂无会话记录"
           }
         />
         <StatCard
@@ -198,7 +216,9 @@ export function OverviewPage() {
         <Card className="gap-0 overflow-hidden py-0 lg:col-span-2">
           <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
             <CardTitle className="text-base">最近会话</CardTitle>
-            <CardDescription>点击任意会话继续对话</CardDescription>
+            <CardDescription>
+              当前项目{activeProject ? `「${activeProject.name}」` : "（未选择）"}· 点击任意会话继续对话
+            </CardDescription>
             <CardAction>
               <Button variant="outline" size="sm" asChild>
                 <AppLink href="/chat">
@@ -209,8 +229,8 @@ export function OverviewPage() {
             </CardAction>
           </CardHeader>
           <CardContent className="px-0">
-            {loading ? (
-              <div className="space-y-4 p-5">
+            {sessionListLoading ? (
+              <div className="space-y-4 p-5" data-testid="overview-sessions-loading">
                 {[0, 1, 2, 3].map((index) => (
                   <div key={index} className="flex items-center gap-3">
                     <Skeleton className="size-8 shrink-0 rounded-lg" />
@@ -228,9 +248,13 @@ export function OverviewPage() {
                   <EmptyMedia variant="icon">
                     <MessageSquare />
                   </EmptyMedia>
-                  <EmptyTitle>还没有会话</EmptyTitle>
+                  <EmptyTitle>当前项目还没有会话</EmptyTitle>
                   <EmptyDescription>
-                    {error ? "后端未连接，暂时无法读取会话列表。" : "开始第一段对话，会话会出现在这里。"}
+                    {error
+                      ? "后端未连接，暂时无法读取会话列表。"
+                      : activeProject
+                        ? `在「${activeProject.name}」中开始第一段对话，会话会出现在这里。`
+                        : "选择或创建一个项目后开始第一段对话，会话会出现在这里。"}
                   </EmptyDescription>
                 </EmptyHeader>
                 <EmptyContent className="items-center">

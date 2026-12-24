@@ -3,7 +3,6 @@
 import { FolderKanban, Loader2, MessageSquare, Plus, SunMoon } from "lucide-react";
 import { useTheme } from "next-themes";
 import * as React from "react";
-import { toast } from "sonner";
 import { useAppNavigate } from "@/components/app-link";
 import { useAppStore } from "@/components/app-store";
 import { ProjectBadge } from "@/components/projects/project-badge";
@@ -17,7 +16,7 @@ import {
   CommandSeparator,
   CommandShortcut,
 } from "@/components/ui/command";
-import { createProjectSession, type SessionSearchResult, searchSessions } from "@/lib/api";
+import { type SessionSearchResult, searchSessions } from "@/lib/api";
 import { formatRelativeTime } from "@/lib/format";
 import { NAV_ITEMS } from "@/lib/nav";
 import { errorMessage, isAbortError } from "@/lib/utils";
@@ -115,17 +114,13 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
     [activeProjectId, go, setActiveProject],
   );
 
-  const startNewChat = React.useCallback(async () => {
+  // Draft-style new chat: open /chat in draft mode (the ChatPage creates the session on first send).
+  const startNewChat = React.useCallback(() => {
     if (!activeProjectId) {
       go("/projects");
       return;
     }
-    try {
-      const created = await createProjectSession(activeProjectId);
-      go(`/chat?${new URLSearchParams({ project: activeProjectId, session: created.id }).toString()}`);
-    } catch (err) {
-      toast.error("新建对话失败", { description: errorMessage(err) });
-    }
+    go(`/chat?${new URLSearchParams({ project: activeProjectId }).toString()}`);
   }, [activeProjectId, go]);
 
   const activeProjectBadge = projectInfo(activeProjectId, activeProject?.name);
@@ -146,7 +141,7 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
           <CommandItem
             value="新建对话 new chat 创建"
             keywords={["new", "chat", "创建"]}
-            onSelect={() => void startNewChat()}
+            onSelect={() => startNewChat()}
             data-testid="command-new-chat"
           >
             <MessageSquare />

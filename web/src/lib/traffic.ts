@@ -90,6 +90,12 @@ export interface TrafficStreamEvent {
 export interface TrafficListResponse {
   entries: TrafficSummary[];
   next: number;
+  /** Full match count before `limit` (newer backends). */
+  total?: number;
+  /** True when matching entries were omitted by `limit` (newer backends). */
+  hasMore?: boolean;
+  /** Number of matching entries omitted by `limit` (newer backends). */
+  skipped?: number;
 }
 
 export interface TrafficListParams {
@@ -104,6 +110,8 @@ export interface TrafficListParams {
   session_id?: string | null;
   /** Exact project scope; omit for all projects. */
   project_id?: string | null;
+  /** Select entries without project ownership (`?unassigned=true`; takes precedence over project_id). */
+  unassigned?: boolean;
   /** Exact caller / agent owner filter. */
   owner?: string | null;
   signal?: AbortSignal;
@@ -252,7 +260,12 @@ export async function fetchTraffic(params: TrafficListParams = {}): Promise<Traf
   if (params.host?.trim()) search.set("host", params.host.trim());
   if (params.q?.trim()) search.set("q", params.q.trim());
   if (params.session_id?.trim()) search.set("session_id", params.session_id.trim());
-  if (params.project_id?.trim()) search.set("project_id", params.project_id.trim());
+  const projectId = params.project_id?.trim();
+  if (params.unassigned || projectId === "unassigned") {
+    search.set("unassigned", "true");
+  } else if (projectId) {
+    search.set("project_id", projectId);
+  }
   if (params.owner?.trim()) search.set("owner", params.owner.trim());
   const query = search.toString();
   const path = query ? `/api/traffic?${query}` : "/api/traffic";
@@ -270,7 +283,17 @@ export async function fetchTraffic(params: TrafficListParams = {}): Promise<Traf
   }
   entries.sort((a, b) => b.id - a.id);
   const next = nullableNumber(record.next) ?? (entries.length > 0 ? entries[0].id : 0);
-  return { entries, next };
+  const total = nullableNumber(record.total);
+  const skipped = nullableNumber(record.skipped);
+  const hasMoreRaw = record.has_more ?? record.hasMore;
+  const hasMore = typeof hasMoreRaw === "boolean" ? hasMoreRaw : skipped !== null ? skipped > 0 : undefined;
+  return {
+    entries,
+    next,
+    ...(total !== null ? { total } : {}),
+    ...(skipped !== null ? { skipped } : {}),
+    ...(hasMore !== undefined ? { hasMore } : {}),
+  };
 }
 
 /** GET /api/traffic/{id} — throws ApiError(404) for unknown ids. */
@@ -306,6 +329,8 @@ export interface TrafficReplayRequest {
   url?: string;
   headers?: Record<string, string>;
   body?: string | null;
+  /** Encoding of an explicit `body` string (`"text"` default; `"base64"` decodes to raw bytes). */
+  body_encoding?: TrafficBodyEncoding;
   follow_redirects?: boolean;
   timeout_ms?: number;
   insecure_tls?: boolean;
@@ -392,6 +417,8 @@ export interface TrafficHarDownloadParams {
   sessionId?: string | null;
   /** Project scope for the export; omit for all projects. */
   projectId?: string | null;
+  /** Export only entries without project ownership (`?unassigned=true`; takes precedence over projectId). */
+  unassigned?: boolean;
   owner?: string | null;
   method?: string | null;
   /** Exact numeric HTTP status code only (`2xx`/`failed` classes are client-side). */
@@ -403,7 +430,8 @@ export interface TrafficHarDownloadParams {
 /**
  * Download URL for HAR export (`/api/traffic/export.har`, `Content-Disposition: attachment`).
  * Accepts either a legacy session id string or a filter params object; only clean values are
- * forwarded as query parameters (`session_id`, `project_id`, `owner`, `method`, `status`, `host`, `q`).
+ * forwarded as query parameters (`session_id`, `project_id`, `unassigned`, `owner`, `method`,
+ * `status`, `host`, `q`).
  */
 export function trafficHarDownloadUrl(opts?: TrafficHarDownloadParams | string | null): string {
   const search = new URLSearchParams();
@@ -414,7 +442,11 @@ export function trafficHarDownloadUrl(opts?: TrafficHarDownloadParams | string |
     const sid = opts.sessionId?.trim();
     if (sid) search.set("session_id", sid);
     const projectId = opts.projectId?.trim();
-    if (projectId) search.set("project_id", projectId);
+    if (opts.unassigned || projectId === "unassigned") {
+      search.set("unassigned", "true");
+    } else if (projectId) {
+      search.set("project_id", projectId);
+    }
     const owner = opts.owner?.trim();
     if (owner) search.set("owner", owner);
     const method = opts.method?.trim();
@@ -525,11 +557,28 @@ export function openTrafficStream(handlers: TrafficStreamHandlers): () => void {
 /** Client-side retention cap so very long captures stay responsive. */
 export const MAX_TRAFFIC_ENTRIES = 2000;
 
-/** Merge (upsert by id) summaries into the canonical newest-first list, capped at MAX_TRAFFIC_ENTRIES. */
+/**
+ * Merge (upsert by id) summaries into the canonical newest-first list, capped at
+ * MAX_TRAFFIC_ENTRIES. Use for incremental SSE events only — snapshots / resyncs must use
+ * {@link replaceTrafficSummaries} so deleted or out-of-scope records are not kept.
+ */
 export function upsertTrafficSummaries(prev: TrafficSummary[], incoming: TrafficSummary[]): TrafficSummary[] {
   if (incoming.length === 0) return prev;
   const map = new Map<number, TrafficSummary>();
   for (const entry of prev) map.set(entry.id, entry);
+  for (const entry of incoming) map.set(entry.id, entry);
+  const list = Array.from(map.values()).sort((a, b) => b.id - a.id);
+  return list.length > MAX_TRAFFIC_ENTRIES ? list.slice(0, MAX_TRAFFIC_ENTRIES) : list;
+}
+
+/**
+ * Replace the list with a server snapshot (deduped by id, newest first, capped). Unlike
+ * {@link upsertTrafficSummaries}, records absent from `incoming` are dropped so a resync or
+ * scope switch never accumulates a union of old and new data.
+ */
+export function replaceTrafficSummaries(incoming: TrafficSummary[]): TrafficSummary[] {
+  if (incoming.length === 0) return [];
+  const map = new Map<number, TrafficSummary>();
   for (const entry of incoming) map.set(entry.id, entry);
   const list = Array.from(map.values()).sort((a, b) => b.id - a.id);
   return list.length > MAX_TRAFFIC_ENTRIES ? list.slice(0, MAX_TRAFFIC_ENTRIES) : list;
@@ -689,6 +738,21 @@ function binaryStringToBytes(binary: string): Uint8Array<ArrayBuffer> {
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   return bytes;
+}
+
+/**
+ * Normalize a base64 body for `POST /api/traffic/replay` (`body_encoding: "base64"`): ignores
+ * whitespace, tolerates missing padding and returns canonical padded base64, or `null` for
+ * invalid input. Empty input returns `""`.
+ */
+export function normalizeBase64ForSend(input: string): string | null {
+  const clean = input.replace(/\s+/g, "");
+  if (!clean) return "";
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) return null;
+  const padIndex = clean.indexOf("=");
+  const data = padIndex === -1 ? clean : clean.slice(0, padIndex);
+  if (data.length % 4 === 1) return null;
+  return data + "=".repeat((4 - (data.length % 4)) % 4);
 }
 
 export function trafficBodyToBytes(body: TrafficMessageBody): Uint8Array<ArrayBuffer> {

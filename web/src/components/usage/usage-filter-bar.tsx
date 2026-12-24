@@ -1,6 +1,6 @@
 "use client";
 
-import { Search, X } from "lucide-react";
+import { CircleAlert, Loader2, RefreshCw, Search, X } from "lucide-react";
 import { useAppStore } from "@/components/app-store";
 import {
   PROJECT_FILTER_ALL,
@@ -13,6 +13,7 @@ import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, Sele
 import { shortModelName } from "@/lib/format";
 import { findProjectById, projectColorHex } from "@/lib/projects";
 import { USAGE_RANGE_OPTIONS, type UsageFilterProject, type UsageRange, usageSourceLabel } from "@/lib/usage";
+import { cn } from "@/lib/utils";
 
 export interface UsageFilterBarProps {
   range: UsageRange;
@@ -21,6 +22,8 @@ export interface UsageFilterBarProps {
   customTo: string;
   onCustomFromChange: (value: string) => void;
   onCustomToChange: (value: string) => void;
+  /** Non-null when the custom range is inverted (start after end); blocks queries in the page. */
+  customRangeError?: string | null;
   projectToken: string;
   onProjectTokenChange: (value: string) => void;
   projectOptions: UsageFilterProject[];
@@ -32,6 +35,11 @@ export interface UsageFilterBarProps {
   sources: string[];
   keywordInput: string;
   onKeywordInputChange: (value: string) => void;
+  /** True once `/api/usage/filters` has loaded, so the keyword can be resolved safely. */
+  keywordReady?: boolean;
+  filtersError?: string | null;
+  filtersLoading?: boolean;
+  onRetryFilters?: () => void;
   showReset: boolean;
   onReset: () => void;
 }
@@ -43,6 +51,7 @@ export function UsageFilterBar({
   customTo,
   onCustomFromChange,
   onCustomToChange,
+  customRangeError = null,
   projectToken,
   onProjectTokenChange,
   projectOptions,
@@ -54,10 +63,20 @@ export function UsageFilterBar({
   sources,
   keywordInput,
   onKeywordInputChange,
+  keywordReady = true,
+  filtersError = null,
+  filtersLoading = false,
+  onRetryFilters,
   showReset,
   onReset,
 }: UsageFilterBarProps) {
   const { projects } = useAppStore();
+  const keywordDisabled = !keywordReady;
+  const keywordPlaceholder = keywordDisabled
+    ? filtersLoading
+      ? "正在加载筛选项…"
+      : "筛选项不可用，暂无法按关键词筛选"
+    : "会话 ID / Agent ID（精确匹配）";
   const effectiveProjectToken =
     projectToken !== PROJECT_FILTER_ALL &&
     projectToken !== PROJECT_FILTER_UNASSIGNED &&
@@ -97,8 +116,12 @@ export function UsageFilterBar({
             value={customFrom}
             onChange={(event) => onCustomFromChange(event.target.value)}
             aria-label="自定义开始时间"
+            aria-invalid={Boolean(customRangeError)}
             data-testid="usage-custom-from"
-            className="h-8 w-[186px] text-xs"
+            className={cn(
+              "h-8 w-[186px] text-xs",
+              customRangeError && "border-destructive focus-visible:ring-destructive/30",
+            )}
           />
           <span className="text-xs text-muted-foreground">至</span>
           <Input
@@ -106,9 +129,24 @@ export function UsageFilterBar({
             value={customTo}
             onChange={(event) => onCustomToChange(event.target.value)}
             aria-label="自定义结束时间"
+            aria-invalid={Boolean(customRangeError)}
+            title="留空表示截至当前时间"
             data-testid="usage-custom-to"
-            className="h-8 w-[186px] text-xs"
+            className={cn(
+              "h-8 w-[186px] text-xs",
+              customRangeError && "border-destructive focus-visible:ring-destructive/30",
+            )}
           />
+          {customTo ? null : (
+            <span className="text-[11px] text-muted-foreground" data-testid="usage-custom-to-open">
+              留空 = 至今
+            </span>
+          )}
+          {customRangeError ? (
+            <span role="alert" className="text-xs text-destructive" data-testid="usage-custom-range-error">
+              {customRangeError}
+            </span>
+          ) : null}
         </div>
       ) : null}
 
@@ -188,7 +226,11 @@ export function UsageFilterBar({
 
       <div
         className="relative min-w-[190px] flex-1 sm:max-w-[260px]"
-        title="输入完整 session_id、agent_id 或 agent_type（精确匹配）：已知 Agent ID 按 Agent 过滤，已知 Agent 类型按类型过滤，其余按会话过滤"
+        title={
+          keywordDisabled
+            ? "筛选项尚未加载成功，暂无法安全解析关键词；请重试加载筛选项"
+            : "输入完整 session_id、agent_id 或 agent_type（精确匹配）：已知 Agent ID 按 Agent 过滤，已知 Agent 类型按类型过滤，其余按会话过滤"
+        }
       >
         <Search
           className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
@@ -197,12 +239,14 @@ export function UsageFilterBar({
         <Input
           value={keywordInput}
           onChange={(event) => onKeywordInputChange(event.target.value)}
-          placeholder="会话 ID / Agent ID（精确匹配）"
+          placeholder={keywordPlaceholder}
           aria-label="按会话 ID 或 Agent ID 筛选"
+          aria-describedby={filtersError ? "usage-filters-error" : undefined}
+          disabled={keywordDisabled}
           data-testid="usage-keyword-input"
           className="h-8 pr-7 pl-8 text-xs"
         />
-        {keywordInput ? (
+        {keywordInput && !keywordDisabled ? (
           <button
             type="button"
             onClick={() => onKeywordInputChange("")}
@@ -226,6 +270,39 @@ export function UsageFilterBar({
         >
           重置筛选
         </Button>
+      ) : null}
+
+      {filtersError ? (
+        <div
+          id="usage-filters-error"
+          role="alert"
+          data-testid="usage-filters-error"
+          className="flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <CircleAlert className="size-3.5 shrink-0" aria-hidden="true" />
+            <span className="min-w-0">
+              筛选项加载失败：{filtersError}
+              {keywordReady
+                ? "；关键词仍按上次加载的筛选项解析，其余筛选不受影响。"
+                : "；关键词筛选已暂时停用（不会猜测 session_id），其余筛选仍可用。"}
+            </span>
+          </span>
+          {onRetryFilters ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={onRetryFilters}
+              disabled={filtersLoading}
+              data-testid="usage-filters-retry"
+              className="h-6 shrink-0"
+            >
+              {filtersLoading ? <Loader2 className="size-3 animate-spin" /> : <RefreshCw className="size-3" />}
+              重试加载筛选项
+            </Button>
+          ) : null}
+        </div>
       ) : null}
     </div>
   );

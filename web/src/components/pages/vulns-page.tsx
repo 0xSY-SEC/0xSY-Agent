@@ -8,6 +8,7 @@ import { useAppStore } from "@/components/app-store";
 import { CopyIconButton } from "@/components/chat/tool-call-card";
 import { ErrorState, PageContainer, PageHeader } from "@/components/page-chrome";
 import {
+  isUnassignedFilter,
   PROJECT_FILTER_ACTIVE,
   ProjectFilter,
   ProjectTag,
@@ -80,6 +81,25 @@ const VERDICT_OPTIONS: { value: VerdictFilter; label: string }[] = [
 const SEARCH_DEBOUNCE_MS = 280;
 const SSE_RELOAD_DEBOUNCE_MS = 350;
 const LIVE_TOAST_GRACE_MS = 1200;
+
+/**
+ * Client-side project scope mirror for `vulnMatchesFilters`: `"unassigned"` for the «未归属»
+ * view, a concrete project id for active/pinned scopes, or `undefined` for «全部».
+ */
+function vulnProjectParam(projectToken: string, activeProjectId: string | null): string | undefined {
+  if (isUnassignedFilter(projectToken)) return "unassigned";
+  return resolveProjectFilterId(projectToken, activeProjectId) ?? undefined;
+}
+
+/** Server query params for `/api/vulns` (backend accepts `unassigned=true`). */
+function vulnProjectListQuery(
+  projectToken: string,
+  activeProjectId: string | null,
+): { project_id?: string; unassigned?: boolean } {
+  if (isUnassignedFilter(projectToken)) return { unassigned: true };
+  const projectId = resolveProjectFilterId(projectToken, activeProjectId) ?? undefined;
+  return projectId ? { project_id: projectId } : {};
+}
 
 function StatTile({
   label,
@@ -200,6 +220,24 @@ export function VulnsPage() {
     q: debouncedQuery,
   };
 
+  const itemsRef = React.useRef<VulnRecord[]>([]);
+  itemsRef.current = items;
+  const totalRef = React.useRef(0);
+  totalRef.current = total;
+  /** Ids whose delete already adjusted `total` (dedupes local delete + SSE delete). */
+  const deletedIdsRef = React.useRef<Set<number>>(new Set());
+
+  const matchesCurrentFilters = React.useCallback((item: VulnRecord) => {
+    const f = filtersRef.current;
+    return vulnMatchesFilters(item, {
+      session_id: f.session,
+      project_id: vulnProjectParam(f.project, f.activeProjectId),
+      category: f.category,
+      verdict: f.verdict,
+      q: f.q,
+    });
+  }, []);
+
   const fetchSeqRef = React.useRef(0);
   const fetchAbortRef = React.useRef<AbortController | null>(null);
   const loadListRef = React.useRef<(opts?: { manual?: boolean }) => Promise<void>>(async () => {});
@@ -217,13 +255,16 @@ export function VulnsPage() {
         verdict: f.verdict !== "all" ? f.verdict : undefined,
         category: f.category !== "all" ? f.category : undefined,
         session_id: f.session !== "all" ? f.session : undefined,
-        project_id: resolveProjectFilterId(f.project, f.activeProjectId) ?? undefined,
+        ...vulnProjectListQuery(f.project, f.activeProjectId),
         q: f.q || undefined,
         limit: VULN_RECENT_LIMIT,
         offset: 0,
         signal: controller.signal,
       });
       if (seq !== fetchSeqRef.current || controller.signal.aborted) return;
+      itemsRef.current = data.items;
+      totalRef.current = data.total;
+      deletedIdsRef.current.clear();
       setItems(data.items);
       setTotal(data.total);
       setCounts(data.counts);
@@ -320,8 +361,13 @@ export function VulnsPage() {
     const applyEvent = (event: VulnStreamEvent) => {
       if (disposed) return;
       if (event.action === "clear") {
+        deletedIdsRef.current.clear();
+        itemsRef.current = [];
+        totalRef.current = 0;
         setItems([]);
         setTotal(0);
+        setCounts(emptyVulnCounts());
+        setCategories({});
         setSelectedId(null);
         setSelectedSnapshot(null);
         setDetailOpen(false);
@@ -330,8 +376,12 @@ export function VulnsPage() {
       }
       if (event.action === "delete" && event.id !== undefined) {
         const deletedId = event.id;
+        const wasVisible = itemsRef.current.some((item) => item.id === deletedId);
         setItems((prev) => removeVulnRecord(prev, deletedId));
-        setTotal((prev) => Math.max(0, prev - 1));
+        if (wasVisible && !deletedIdsRef.current.has(deletedId)) {
+          deletedIdsRef.current.add(deletedId);
+          setTotal((prev) => Math.max(0, prev - 1));
+        }
         if (selectedIdRef.current === deletedId) {
           setSelectedId(null);
           setSelectedSnapshot(null);
@@ -342,15 +392,16 @@ export function VulnsPage() {
       }
       if ((event.action === "new" || event.action === "update") && event.item) {
         const item = event.item;
-        const f = filtersRef.current;
-        const matches = vulnMatchesFilters(item, {
-          session_id: f.session,
-          project_id: resolveProjectFilterId(f.project, f.activeProjectId),
-          category: f.category,
-          verdict: f.verdict,
-          q: f.q,
-        });
+        const matches = matchesCurrentFilters(item);
+        const wasVisible = itemsRef.current.some((existing) => existing.id === item.id);
         setItems((prev) => (matches ? upsertVulnRecords(prev, [item]) : removeVulnRecord(prev, item.id)));
+        if (matches && !wasVisible) {
+          // Only bump the total when the loaded page is not truncated (otherwise an item beyond
+          // the limit may already be counted; the debounced refetch reconciles anyway).
+          if (totalRef.current <= itemsRef.current.length) setTotal((prev) => prev + 1);
+        } else if (!matches && wasVisible) {
+          setTotal((prev) => Math.max(0, prev - 1));
+        }
         const sid = item.session_id?.trim();
         if (sid) {
           setSessionOptions((prev) => (prev.includes(sid) ? prev : [...prev, sid].sort()));
@@ -387,7 +438,7 @@ export function VulnsPage() {
       if (reloadTimer !== null) window.clearTimeout(reloadTimer);
       disposeStream();
     };
-  }, []);
+  }, [matchesCurrentFilters]);
 
   React.useEffect(() => {
     return () => {
@@ -443,18 +494,24 @@ export function VulnsPage() {
     async (nextVerdict: VulnVerdict) => {
       if (!selectedRecord || verdictSaving !== null || selectedRecord.verdict === nextVerdict) return;
       const target = selectedRecord;
+      const optimistic: VulnRecord = { ...target, verdict: nextVerdict };
+      const wasVisible = itemsRef.current.some((item) => item.id === target.id);
+      const willVisible = matchesCurrentFilters(optimistic);
+      const totalDelta =
+        willVisible && !wasVisible && totalRef.current <= itemsRef.current.length
+          ? 1
+          : !willVisible && wasVisible
+            ? -1
+            : 0;
       setVerdictSaving(nextVerdict);
+      // Optimistic update; reconciled by the PATCH response + SSE + refetch, rolled back on failure.
+      setSelectedSnapshot(optimistic);
+      setItems((prev) => (willVisible ? upsertVulnRecords(prev, [optimistic]) : removeVulnRecord(prev, optimistic.id)));
+      if (totalDelta !== 0) setTotal((prev) => Math.max(0, prev + totalDelta));
       try {
         const updated = await patchVuln(target.id, { verdict: nextVerdict });
         const record: VulnRecord = updated ?? { ...target, verdict: nextVerdict, updated_at: Date.now() };
-        const f = filtersRef.current;
-        const matches = vulnMatchesFilters(record, {
-          session_id: f.session,
-          project_id: resolveProjectFilterId(f.project, f.activeProjectId),
-          category: f.category,
-          verdict: f.verdict,
-          q: f.q,
-        });
+        const matches = matchesCurrentFilters(record);
         setSelectedSnapshot(record);
         setItems((prev) => (matches ? upsertVulnRecords(prev, [record]) : removeVulnRecord(prev, record.id)));
         toast.success("已更新漏洞结论", {
@@ -462,12 +519,19 @@ export function VulnsPage() {
         });
         void loadListRef.current();
       } catch (error) {
+        // Roll back the optimistic verdict and re-sync facets from the server.
+        setSelectedSnapshot((prev) => (prev && prev.id === target.id && prev.verdict === nextVerdict ? target : prev));
+        setItems((prev) =>
+          matchesCurrentFilters(target) ? upsertVulnRecords(prev, [target]) : removeVulnRecord(prev, target.id),
+        );
+        if (totalDelta !== 0) setTotal((prev) => Math.max(0, prev - totalDelta));
         toast.error("更新结论失败", { description: errorMessage(error) });
+        void loadListRef.current();
       } finally {
         setVerdictSaving(null);
       }
     },
-    [selectedRecord, verdictSaving],
+    [selectedRecord, verdictSaving, matchesCurrentFilters],
   );
 
   const handleConfirmDelete = React.useCallback(async () => {
@@ -476,8 +540,12 @@ export function VulnsPage() {
     setDeleting(true);
     try {
       await deleteVuln(target.id);
+      const wasVisible = itemsRef.current.some((item) => item.id === target.id);
       setItems((prev) => removeVulnRecord(prev, target.id));
-      setTotal((prev) => Math.max(0, prev - 1));
+      if (wasVisible && !deletedIdsRef.current.has(target.id)) {
+        deletedIdsRef.current.add(target.id);
+        setTotal((prev) => Math.max(0, prev - 1));
+      }
       setDeleteDialogOpen(false);
       setDetailOpen(false);
       setSelectedId(null);
@@ -642,6 +710,7 @@ export function VulnsPage() {
               <ProjectFilter
                 value={projectFilter}
                 onChange={setProjectFilter}
+                includeUnassigned
                 testId="vulns-project-filter"
                 triggerClassName="w-[180px]"
               />

@@ -144,16 +144,35 @@ fn parse_input(input: &Value) -> Result<ParsedAgentInput, String> {
         .filter(|value| !value.is_empty())
         .unwrap_or(GENERAL_PURPOSE_AGENT)
         .to_string();
-    let model = field("model").filter(|value| !value.is_empty()).map(str::to_string);
-    let effort = match field("effort").filter(|value| !value.is_empty()) {
-        None => None,
-        Some(raw) => Some(
-            crate::skills::expansion::parse_effort(raw).ok_or_else(|| {
-                format!(
-                    "agent: invalid `effort` value `{raw}` (expected one of none, low, medium, high, xhigh, max)"
-                )
-            })?,
-        ),
+    // `model` / `effort` must be strings when present: silently ignoring a non-string or
+    // empty value would hide a malformed tool call (for example `model: 123`).
+    let model = match input.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("agent: `model` must be a non-empty string".to_string());
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => return Err("agent: `model` must be a string".to_string()),
+    };
+    let effort = match input.get("effort") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("agent: `effort` must be a non-empty string".to_string());
+            }
+            Some(
+                crate::skills::expansion::parse_effort(trimmed).ok_or_else(|| {
+                    format!(
+                        "agent: invalid `effort` value `{trimmed}` (expected one of none, low, medium, high, xhigh, max)"
+                    )
+                })?,
+            )
+        }
+        Some(_) => return Err("agent: `effort` must be a string".to_string()),
     };
     let run_in_background = match input.get("run_in_background") {
         None | Some(Value::Null) => None,
@@ -255,7 +274,9 @@ impl Tool for SpawnAgentTool {
             .as_ref()
             .ok_or_else(|| ToolError::new("agent: no active parent agent context"))?;
         if parent.agent_depth >= 1 {
-            return Err(ToolError::new("nested agents are disabled"));
+            return Err(ToolError::new(
+                "agent: nested agents are disabled — fork/child agents (agent_depth >= 1) must execute the task directly and cannot call the `agent` tool",
+            ));
         }
         let def = parent.agents.get(&parsed.subagent_type).cloned().ok_or_else(|| {
             ToolError::new(format!(
@@ -1797,9 +1818,20 @@ mod tests {
         let parent_t1 = &seen[0];
         let child_t1 = &seen[1];
 
-        // System prompt is byte-for-byte identical and the tool array is the parent's exact
+        // The fork inherits the parent prompt as its prefix (static cache prefix untouched)
+        // and appends a dynamic role-override section; the tool array is the parent's exact
         // pool (including `agent`, kept for cache consistency).
-        assert_eq!(child_t1.system, parent_t1.system);
+        assert!(
+            child_t1.system.starts_with(&parent_t1.system),
+            "fork prompt must keep the parent prompt as a prefix"
+        );
+        assert!(
+            child_t1.system.contains("# Fork subagent execution role"),
+            "fork prompt must include the role override: {}",
+            child_t1.system
+        );
+        assert!(child_t1.system.contains("does NOT apply to you"), "{}", child_t1.system);
+        assert!(child_t1.system.contains("Do NOT call the `agent` tool"), "{}", child_t1.system);
         assert_eq!(child_t1.tool_names, parent_t1.tool_names);
         assert!(child_t1.tool_names.contains(&"agent".to_string()));
         assert!(child_t1.tool_names.contains(&"bash".to_string()));
@@ -2386,14 +2418,43 @@ mod tests {
 
         for absent in [
             json!({"description": "d", "prompt": "p"}),
-            json!({"description": "d", "prompt": "p", "effort": ""}),
             json!({"description": "d", "prompt": "p", "effort": null}),
+            json!({"description": "d", "prompt": "p", "model": null}),
         ] {
             assert_eq!(parse_input(&absent).unwrap().effort, None);
         }
 
+        // Non-string or empty `model` / `effort` values are rejected instead of silently
+        // ignored.
+        for bad in [
+            json!({"description": "d", "prompt": "p", "effort": ""}),
+            json!({"description": "d", "prompt": "p", "effort": "  "}),
+            json!({"description": "d", "prompt": "p", "effort": 3}),
+            json!({"description": "d", "prompt": "p", "model": ""}),
+            json!({"description": "d", "prompt": "p", "model": 42}),
+            json!({"description": "d", "prompt": "p", "model": ["m"]}),
+        ] {
+            let err = parse_input(&bad).unwrap_err();
+            assert!(err.contains("must be"), "{bad} -> {err}");
+        }
+
         let err = parse_input(&json!({"description": "d", "prompt": "p", "effort": "warp"})).unwrap_err();
         assert!(err.contains("effort") && err.contains("warp"), "{err}");
+
+        // validate_input surfaces the same errors before hooks/permissions run.
+        let dir = TempDir::new("bad-model-effort");
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let ctx = parent_with_agent_tool(provider, &dir, &dir.path().join("transcripts"));
+        let tool_ctx = tool_ctx_for(&ctx);
+        let tool = SpawnAgentTool::new();
+        let err = tool
+            .validate_input(&json!({"description": "d", "prompt": "p", "model": 123}), &tool_ctx)
+            .unwrap_err();
+        assert!(err.contains("`model` must be a string"), "{err}");
+        let err = tool
+            .validate_input(&json!({"description": "d", "prompt": "p", "effort": 123}), &tool_ctx)
+            .unwrap_err();
+        assert!(err.contains("`effort` must be a string"), "{err}");
     }
 
     #[tokio::test]

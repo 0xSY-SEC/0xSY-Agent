@@ -102,7 +102,20 @@ impl Tool for GlobTool {
     }
 
     fn permission_subject(&self, input: &serde_json::Value) -> Option<String> {
-        input.get("pattern").and_then(serde_json::Value::as_str).map(str::to_string)
+        let pattern = input.get("pattern").and_then(serde_json::Value::as_str)?.trim();
+        if pattern.is_empty() {
+            return None;
+        }
+        let raw_path = input
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .unwrap_or(".");
+        Some(format!(
+            "{pattern}\n{}",
+            crate::permissions::normalize_permission_subject_path(raw_path)
+        ))
     }
 
     async fn call(&self, input: serde_json::Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
@@ -301,5 +314,20 @@ mod tests {
         assert!(tool.is_read_only(&input));
         assert!(tool.is_concurrency_safe(&input));
         assert_eq!(tool.name(), "glob");
+    }
+
+    #[test]
+    fn permission_subject_includes_pattern_and_path() {
+        let tool = GlobTool::new();
+        let subject = tool
+            .permission_subject(&json!({"pattern": "**/*.rs", "path": "./src"}))
+            .unwrap();
+        assert!(subject.starts_with("**/*.rs\n"), "{subject}");
+        assert!(subject.ends_with("\nsrc"), "{subject}");
+        assert_eq!(
+            tool.permission_subject(&json!({"pattern": "*.md"})),
+            Some("*.md\n.".to_string())
+        );
+        assert_eq!(tool.permission_subject(&json!({"pattern": "   "})), None);
     }
 }

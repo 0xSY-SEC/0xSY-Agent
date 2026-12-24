@@ -42,6 +42,7 @@ import {
   abortSession,
   continueSession,
   createProjectSession,
+  deleteSession,
   forkSession,
   getSession,
   getSessionTasks,
@@ -61,9 +62,9 @@ import {
   type PendingAttachment,
   revokePendingAttachmentPreview,
 } from "@/lib/attachments";
-import { type BrowserStatus, getBrowserStatus } from "@/lib/browser";
+import { type BrowserStatus, browserStatusForSession, getBrowserStatus } from "@/lib/browser";
 import { formatElapsed, formatTokens } from "@/lib/format";
-import { historyToTimeline, resolveMessageIndex } from "@/lib/history";
+import { historyToTimeline, isContinuePromptText, resolveMessageIndex } from "@/lib/history";
 import {
   buildSitemapDropMarkdown,
   parseSitemapDragPayload,
@@ -75,7 +76,7 @@ import { registerSitemapChatHandoff, sitemapUiActions, useSitemapUi } from "@/li
 import { initialRunState, type RetryNotice, retryNoticeFromEvent, runReducer, type SendIntent } from "@/lib/stream";
 import { buildSubagentEntries, extractTaskNotifications, isAsyncAgentResult, type SubagentEntry } from "@/lib/subagent";
 import type { AgentTask, SessionSummary, SseEvent, TaskNotification, TimelineItem, UserItem } from "@/lib/types";
-import { cn, errorMessage } from "@/lib/utils";
+import { cn, errorMessage, isRecord } from "@/lib/utils";
 import { ChatComposer } from "./chat-composer";
 import { ChatEmpty } from "./chat-empty";
 import { ChatTrafficPanel } from "./chat-traffic-panel";
@@ -119,6 +120,43 @@ const AUTO_CONTINUE_COUNTDOWN_SECONDS = 8;
 
 /** Max auto-continue attempts allowed for the same interruption before staying manual. */
 const AUTO_CONTINUE_MAX_ATTEMPTS = 2;
+
+/** Client-side preflight ceiling below the backend's ~2MB request-body/content limit. */
+const MAX_MESSAGE_BYTES = 1.5 * 1024 * 1024;
+const LENGTH_ERROR_RE =
+  /length limit exceeded|payload too large|content too large|request entity too large|message too long|too many bytes|exceeds? (?:the )?(?:max(?:imum)? )?(?:message )?length|内容过长|消息.{0,6}过长|超过.{0,6}(?:长度|限制)/i;
+
+function utf8ByteLength(text: string): number {
+  if (!text) return 0;
+  try {
+    return new TextEncoder().encode(text).length;
+  } catch {
+    return text.length * 3;
+  }
+}
+
+/** Map backend send failures (400/413, especially `length limit exceeded`) to readable Chinese. */
+function describeSendError(error: unknown): { title: string; message: string } {
+  const status = error instanceof ApiError ? error.status : 0;
+  const raw = errorMessage(error);
+  if (status === 413 || LENGTH_ERROR_RE.test(raw)) {
+    return {
+      title: "消息内容过长",
+      message: "消息内容过长，请精简后再发送（单条消息上限约 2MB）",
+    };
+  }
+  if (status === 400 && raw && !/[\u4e00-\u9fff]/.test(raw)) {
+    return { title: "请求无效", message: "请求无效，请检查消息内容后重试" };
+  }
+  return { title: status === 400 ? "请求无效" : "发送失败", message: raw };
+}
+
+/** Prefer a `client_id` echoed in the POST /messages response; fall back to the locally sent id. */
+function acceptedClientId(result: unknown, fallback: string): string {
+  if (!isRecord(result)) return fallback;
+  const echoed = result.client_id;
+  return typeof echoed === "string" && echoed.trim() ? echoed.trim() : fallback;
+}
 
 function newClientId(): string {
   try {
@@ -206,6 +244,8 @@ export function ChatPage() {
     selectedModel,
     selectedModelInfo,
     selectedEffort,
+    modelExplicit,
+    effortExplicit,
     pendingChatFiles,
     clearPendingChatFiles,
     pendingChatDraft,
@@ -512,6 +552,11 @@ export function ChatPage() {
         return;
       }
 
+      if (event.type === "user_message" && typeof event.text === "string" && isContinuePromptText(event.text)) {
+        // Auto-continue bookkeeping prompt — never a user bubble nor run activity.
+        return;
+      }
+
       if (event.type === "run_start") {
         setRetryNotice(null);
         setInterrupted(null);
@@ -718,6 +763,7 @@ export function ChatPage() {
       try {
         const detail = await getSession(id);
         if (seq !== loadSeqRef.current) return;
+        const detailRunning = detail.running === true;
         const items: TimelineItem[] = historyToTimeline(detail.messages);
         syncKnownToolIds(items);
         dispatch({ type: "reset", items });
@@ -730,6 +776,17 @@ export function ChatPage() {
             : undefined,
         );
         setInterrupted(detail.interrupted ? { reason: detail.interrupted_reason ?? null, at: Date.now() } : null);
+        // Session snapshot may already be mid-run (e.g. switched back while a long run is active):
+        // restore running state immediately instead of waiting for the next live event.
+        if (detailRunning) {
+          runningRef.current = true;
+          stoppingRef.current = false;
+          setRunning(true);
+          setStopping(false);
+          setRunStartedAt((prev) => prev ?? Date.now());
+          setRunningSessionId(id);
+          setInterrupted(null);
+        }
         // Adopt the session's project (legacy `/chat/?session=<id>` deep links without `?project=`).
         const detailProjectId = detail.project_id ?? null;
         if (detailProjectId) {
@@ -778,6 +835,7 @@ export function ChatPage() {
       setActiveChatSessionId,
       setActiveProject,
       setOpenMobile,
+      setRunningSessionId,
     ],
   );
 
@@ -954,6 +1012,14 @@ export function ChatPage() {
         toast.error("请先创建或选择项目", { description: "会话需要归属于某个项目，才能开始新对话" });
         return false;
       }
+      // Preflight the backend's ~2MB message cap BEFORE creating a session or clearing the input.
+      const textBytes = utf8ByteLength(text);
+      if (textBytes > MAX_MESSAGE_BYTES) {
+        toast.error("消息内容过长", {
+          description: `消息约 ${(textBytes / (1024 * 1024)).toFixed(1)} MB，超过单条消息上限（约 2MB），请精简后再发送`,
+        });
+        return false;
+      }
 
       // An explicit user send resets auto-continue tracking and the manual-stop guard.
       userStopRef.current = null;
@@ -969,11 +1035,61 @@ export function ChatPage() {
       const mode = intent === "queue" ? "queue" : intent === "interrupt" ? "interrupt" : undefined;
       const clientId = newClientId();
       const seq = sendSeqRef.current;
+      // Only forward model/reasoning overrides when the user explicitly picked them; otherwise
+      // omit both so the backend applies the current global settings (which may have changed).
+      const explicitModel = modelExplicit ? selectedModel.trim() || undefined : undefined;
+      const explicitEffort = effortExplicit ? selectedEffort.trim() || undefined : undefined;
 
       postingRef.current = true;
       setPosting(true);
       setLoadError(null);
       setOpenMobile(false);
+
+      /** Session created on demand for this send; rolled back if the first message fails. */
+      let createdSessionId: string | null = null;
+
+      const restoreSentInput = () => {
+        if (!text || inputRef.current.trim()) return;
+        inputRef.current = text;
+        setInput(text);
+      };
+
+      const restorePendingAttachments = (snapshot: PendingAttachment[]) => {
+        if (snapshot.length === 0) return;
+        const seen = new Set<string>();
+        const unique = snapshot.filter((item) => {
+          if (seen.has(item.localId)) return false;
+          seen.add(item.localId);
+          return true;
+        });
+        const rebuilt = unique.map((item) => {
+          const next = buildPendingAttachment(item.file);
+          return item.status === "error" ? { ...next, status: "error" as const, error: item.error } : next;
+        });
+        commitPending(rebuilt);
+      };
+
+      /** Delete a session created for this failed send and return the UI to the draft. */
+      const discardCreatedSession = async (restore?: () => void): Promise<boolean> => {
+        const created = createdSessionId;
+        if (!created) return false;
+        createdSessionId = null;
+        resetToDraft();
+        restore?.();
+        try {
+          await deleteSession(created);
+        } catch {
+          // Best-effort cleanup — never block the composer on a failed rollback DELETE.
+        }
+        void refreshSessions();
+        return true;
+      };
+
+      const abandonCreatedSessionQuietly = () => {
+        const created = createdSessionId;
+        createdSessionId = null;
+        if (created) void deleteSession(created).catch(() => {});
+      };
 
       const ensureTargetSessionId = async (): Promise<string | null> => {
         if (options?.sessionId) return options.sessionId;
@@ -983,19 +1099,26 @@ export function ChatPage() {
         const projectId = activeProjectIdRef.current;
         if (!projectId) throw new ApiError(400, "请先创建或选择项目，再开始对话");
         const created = await createProjectSession(projectId);
-        if (sendSeqRef.current !== seq) return null;
+        if (sendSeqRef.current !== seq) {
+          // Session switched / composer reset while creating — discard the orphan.
+          if (created.id) void deleteSession(created.id).catch(() => {});
+          return null;
+        }
         if (!created.id) throw new ApiError(0, "后端未返回会话 ID");
-        return adoptCreatedSession({
+        const adoptedId = adoptCreatedSession({
           id: created.id,
           title: created.title || "新对话",
           updated_at: Math.floor(Date.now() / 1000),
           message_count: 0,
           project_id: created.project_id || projectId,
         });
+        createdSessionId = adoptedId;
+        return adoptedId;
       };
 
       // Pure text (no attachments): preserve the immediate optimistic-bubble flow.
       if (items.length === 0) {
+        inputRef.current = "";
         setInput("");
         resetScroll();
         dispatch({ type: "send", text, clientId, intent });
@@ -1003,28 +1126,37 @@ export function ChatPage() {
         let sessionId = options?.sessionId ?? activeIdRef.current;
         try {
           if (!sessionId) sessionId = await ensureTargetSessionId();
-          if (!sessionId || sendSeqRef.current !== seq) return false;
+          if (!sessionId || sendSeqRef.current !== seq) {
+            if (sendSeqRef.current !== seq) abandonCreatedSessionQuietly();
+            return false;
+          }
           const result = await postMessage(sessionId, {
             content: text,
-            model: selectedModel || undefined,
-            reasoning_effort: selectedEffort || undefined,
+            model: explicitModel,
+            reasoning_effort: explicitEffort,
             mode,
             client_id: clientId,
           });
           if (sendSeqRef.current !== seq) return false;
-          dispatch({ type: "accepted", clientId, accepted: result.accepted });
+          // Message landed — the session now has content and must be kept.
+          createdSessionId = null;
+          dispatch({ type: "accepted", clientId: acceptedClientId(result, clientId), accepted: result.accepted });
           // The session meta now has transcript content and will appear in the project session list.
           void refreshSessions();
           return true;
         } catch (error) {
-          if (sendSeqRef.current !== seq) return false;
-          const message = errorMessage(error);
-          dispatch({ type: "fail", message, clientId });
-          if (error instanceof ApiError && error.status === 400) {
-            toast.error("请求无效", { description: message });
-          } else {
-            toast.error(sessionId ? "发送失败" : "创建对话失败", { description: message });
+          if (sendSeqRef.current !== seq) {
+            abandonCreatedSessionQuietly();
+            return false;
           }
+          const info = describeSendError(error);
+          if (await discardCreatedSession(restoreSentInput)) {
+            toast.error(info.title, { description: info.message });
+            return false;
+          }
+          dispatch({ type: "fail", message: info.message, clientId });
+          const fallbackTitle = sessionId ? "发送失败" : "创建对话失败";
+          toast.error(info.title === "发送失败" ? fallbackTitle : info.title, { description: info.message });
           return false;
         } finally {
           if (sendSeqRef.current === seq) {
@@ -1036,9 +1168,14 @@ export function ChatPage() {
 
       // Attachments flow: upload raw bytes first (keeping text + cards on failure), then post.
       let optimisticAdded = false;
+      let targetSessionId = options?.sessionId ?? activeIdRef.current;
       try {
         const sessionId = await ensureTargetSessionId();
-        if (!sessionId || sendSeqRef.current !== seq) return false;
+        if (!sessionId || sendSeqRef.current !== seq) {
+          if (sendSeqRef.current !== seq) abandonCreatedSessionQuietly();
+          return false;
+        }
+        targetSessionId = sessionId;
 
         const sentIds = new Set(items.map((it) => it.localId));
         commitPending(
@@ -1058,7 +1195,10 @@ export function ChatPage() {
             }
           }),
         );
-        if (sendSeqRef.current !== seq) return false;
+        if (sendSeqRef.current !== seq) {
+          abandonCreatedSessionQuietly();
+          return false;
+        }
 
         // Cache successful uploads on still-present cards so retrying never re-uploads them.
         const byLocal = new Map(uploadResults.map((r) => [r.localId, r]));
@@ -1075,6 +1215,11 @@ export function ChatPage() {
         if (failed.length > 0) {
           const firstFailed = failed[0];
           const detailMsg = firstFailed && !firstFailed.ok ? firstFailed.error : "请移除失败的附件后重试";
+          if (createdSessionId) {
+            // Uploads failed before the first message could be sent — don't leave an empty session.
+            const pendingSnapshot = pendingRef.current.slice();
+            await discardCreatedSession(() => restorePendingAttachments(pendingSnapshot));
+          }
           toast.error("附件上传失败", { description: detailMsg });
           return false;
         }
@@ -1095,13 +1240,19 @@ export function ChatPage() {
           .filter((it) => isImageFile(it.file) && it.file.size <= MAX_OPTIMISTIC_IMAGE_BYTES)
           .map((it) => fileToDataUrl(it.file).catch(() => it.previewUrl || ""));
         const resolvedImages = await Promise.all(imagePromises);
-        if (sendSeqRef.current !== seq) return false;
+        if (sendSeqRef.current !== seq) {
+          abandonCreatedSessionQuietly();
+          return false;
+        }
         const optimisticImages = resolvedImages.filter((src) => Boolean(src));
 
         // Clear sent cards (revoke their object URLs now that data URLs are ready) + unchanged input.
         for (const p of pendingRef.current) if (sentIds.has(p.localId)) revokePendingAttachmentPreview(p);
         commitPending(pendingRef.current.filter((p) => !sentIds.has(p.localId)));
-        setInput((prev) => (prev.trim() === text ? "" : prev));
+        if (inputRef.current.trim() === text) {
+          inputRef.current = "";
+          setInput("");
+        }
         resetScroll();
         dispatch({
           type: "send",
@@ -1114,25 +1265,37 @@ export function ChatPage() {
 
         const result = await postMessage(sessionId, {
           content: text,
-          model: selectedModel || undefined,
-          reasoning_effort: selectedEffort || undefined,
+          model: explicitModel,
+          reasoning_effort: explicitEffort,
           mode,
           client_id: clientId,
           attachments: messageAttachments,
         });
         if (sendSeqRef.current !== seq) return false;
-        dispatch({ type: "accepted", clientId, accepted: result.accepted });
+        createdSessionId = null;
+        dispatch({ type: "accepted", clientId: acceptedClientId(result, clientId), accepted: result.accepted });
         void refreshSessions();
         return true;
       } catch (error) {
-        if (sendSeqRef.current !== seq) return false;
-        const message = errorMessage(error);
-        if (optimisticAdded) dispatch({ type: "fail", message, clientId });
-        if (error instanceof ApiError && error.status === 400) {
-          toast.error("请求无效", { description: message });
-        } else {
-          toast.error("发送失败", { description: message });
+        if (sendSeqRef.current !== seq) {
+          abandonCreatedSessionQuietly();
+          return false;
         }
+        const info = describeSendError(error);
+        const remainingPending = pendingRef.current.slice();
+        if (
+          await discardCreatedSession(() => {
+            restorePendingAttachments([...items, ...remainingPending]);
+            restoreSentInput();
+          })
+        ) {
+          toast.error(info.title, { description: info.message });
+          return false;
+        }
+        if (optimisticAdded) dispatch({ type: "fail", message: info.message, clientId });
+        toast.error(info.title === "发送失败" ? (targetSessionId ? "发送失败" : "创建对话失败") : info.title, {
+          description: info.message,
+        });
         return false;
       } finally {
         if (sendSeqRef.current === seq) {
@@ -1141,7 +1304,18 @@ export function ChatPage() {
         }
       }
     },
-    [adoptCreatedSession, commitPending, refreshSessions, resetScroll, setOpenMobile, selectedModel, selectedEffort],
+    [
+      adoptCreatedSession,
+      commitPending,
+      refreshSessions,
+      resetScroll,
+      resetToDraft,
+      setOpenMobile,
+      selectedModel,
+      selectedEffort,
+      modelExplicit,
+      effortExplicit,
+    ],
   );
 
   const continueRun = React.useCallback(async (auto: boolean) => {
@@ -1598,20 +1772,28 @@ export function ChatPage() {
     };
   }, [hasBrowserTool]);
 
+  // The status endpoint is global; narrow it to instances owned by the currently open session so
+  // the header chip never reflects another conversation's browser.
+  const sessionBrowserProjectId = activeSession?.project_id ?? activeProjectId;
+  const scopedBrowserStatus = React.useMemo(
+    () => browserStatusForSession(browserStatus, activeId, sessionBrowserProjectId),
+    [browserStatus, activeId, sessionBrowserProjectId],
+  );
+
   const browserChip = React.useMemo(() => {
-    if (!browserStatus?.running) return null;
-    const normalizedTitle = normalizeBrowserPageTitle(browserStatus.title);
-    const placeholderTitle = Boolean(browserStatus.title && !normalizedTitle);
+    if (!scopedBrowserStatus?.running) return null;
+    const normalizedTitle = normalizeBrowserPageTitle(scopedBrowserStatus.title);
+    const placeholderTitle = Boolean(scopedBrowserStatus.title && !normalizedTitle);
     const titleLabel = normalizedTitle ?? (placeholderTitle ? BLANK_BROWSER_PAGE_TITLE : "");
     let label = titleLabel || "运行中";
-    if (browserStatus.url) {
+    if (scopedBrowserStatus.url) {
       try {
-        label = new URL(browserStatus.url).host || browserStatus.url;
+        label = new URL(scopedBrowserStatus.url).host || scopedBrowserStatus.url;
       } catch {
-        label = browserStatus.url;
+        label = scopedBrowserStatus.url;
       }
     }
-    const tooltip = `${[titleLabel, browserStatus.url].filter(Boolean).join("\n") || "浏览器正在运行"}\n点击查看 / 接管实时画面`;
+    const tooltip = `${[titleLabel, scopedBrowserStatus.url].filter(Boolean).join("\n") || "浏览器正在运行"}\n点击查看 / 接管实时画面`;
     return (
       <button
         type="button"
@@ -1631,7 +1813,7 @@ export function ChatPage() {
         </Badge>
       </button>
     );
-  }, [browserStatus]);
+  }, [scopedBrowserStatus]);
 
   // Refresh the header chip once when the live-view drawer closes (human takeover may have started Chrome).
   const prevBrowserViewOpenRef = React.useRef(false);

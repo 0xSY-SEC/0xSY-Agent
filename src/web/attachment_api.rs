@@ -1,24 +1,23 @@
 //! Attachment HTTP endpoints:
 //! - `POST /api/sessions/{id}/attachments?filename=<name>&media_type=<mime>` — raw body upload;
-//! - `GET /api/attachments/{session_id}/{file_id}` — inline download with stored MIME;
+//! - `GET /api/attachments/{session_id}/{file_id}` — download (inline for raster images only;
+//!   everything else is forced to `attachment` + `application/octet-stream`);
 //! - `GET /api/sessions/{id}/attachments` — list a session's attachments.
 
 use crate::attachments::{self, MAX_ATTACHMENT_BYTES};
 use crate::session;
+use crate::session_meta;
 use crate::web::WebState;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
-
-/// Upper bound enforced by axum's body buffering layer (slightly above the 20 MiB handler cap so
-/// oversized uploads reach our handler and receive a JSON 413).
-const AXUM_BODY_LIMIT: usize = 25 * 1024 * 1024;
 
 /// Attachment routes (`Arc<WebState>` is supplied by the caller / merged into the app router).
 pub fn router() -> Router<Arc<WebState>> {
@@ -28,7 +27,8 @@ pub fn router() -> Router<Arc<WebState>> {
             post(upload).get(list_session_attachments),
         )
         .route("/api/attachments/{session_id}/{file_id}", get(download))
-        .layer(DefaultBodyLimit::max(AXUM_BODY_LIMIT))
+        // Align the request body limit with the business limit (`MAX_ATTACHMENT_BYTES`).
+        .layer(DefaultBodyLimit::max(MAX_ATTACHMENT_BYTES))
 }
 
 #[derive(Debug, Deserialize)]
@@ -41,14 +41,55 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
+/// A session exists when either its metadata file or its transcript is present.
+fn session_exists(state: &WebState, session_id: &str) -> bool {
+    if session_meta::meta_path(&state.session_dir, session_id).is_file() {
+        return true;
+    }
+    session::transcript_path(&state.session_dir, session_id)
+        .map(|path| path.is_file())
+        .unwrap_or(false)
+}
+
+/// ASCII-only filename fallback for the classic `filename="..."` disposition parameter.
+fn ascii_filename(filename: &str) -> String {
+    let cleaned: String = filename
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| if c.is_ascii() && c != '"' && c != '\\' { c } else { '_' })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "attachment".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
 async fn upload(
+    State(state): State<Arc<WebState>>,
     Path(session_id): Path<String>,
     Query(q): Query<UploadQuery>,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     if let Err(e) = session::validate_session_id(&session_id) {
         return json_error(StatusCode::BAD_REQUEST, e.to_string());
     }
+    if !session_exists(&state, &session_id) {
+        return json_error(StatusCode::NOT_FOUND, "session not found");
+    }
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) => {
+            let status = rejection.status();
+            let message = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                "attachment too large (max 20MB)".to_string()
+            } else {
+                rejection.body_text()
+            };
+            return json_error(status, message);
+        }
+    };
     let Some(raw_name) = q
         .filename
         .as_deref()
@@ -66,6 +107,9 @@ async fn upload(
             "attachment too large (max 20MB)",
         );
     }
+    if attachments::is_dangerous_upload(raw_name, q.media_type.as_deref()) {
+        return json_error(StatusCode::BAD_REQUEST, "attachment type not allowed");
+    }
     match attachments::store_attachment(
         &attachments::attachments_root(),
         &session_id,
@@ -73,10 +117,17 @@ async fn upload(
         q.media_type.as_deref(),
         &body,
     ) {
-        Ok((meta, path)) => {
-            (StatusCode::OK, Json(attachments::meta_json(&meta, &path))).into_response()
+        Ok((meta, _path)) => (StatusCode::OK, Json(attachments::meta_json(&meta))).into_response(),
+        Err(e) => {
+            let status = if e == "attachment type not allowed" {
+                StatusCode::BAD_REQUEST
+            } else if e.starts_with("attachment too large") {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            json_error(status, e)
         }
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -98,18 +149,48 @@ async fn download(Path((session_id, file_id)): Path<(String, String)>) -> Respon
         }
         Ok(Some((bytes, media_type, filename))) => {
             let mut headers = HeaderMap::new();
-            let ct = HeaderValue::from_str(&media_type)
-                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-            let cd = format!(
-                "inline; filename*=UTF-8''{}",
-                attachments::percent_encode_filename(&filename)
-            );
-            let cd_val = HeaderValue::from_str(&cd).unwrap_or_else(|_| HeaderValue::from_static("inline"));
-            headers.insert(header::CONTENT_TYPE, ct);
-            headers.insert(header::CONTENT_DISPOSITION, cd_val);
+            let inline_mime = if attachments::is_dangerous_upload(&filename, Some(&media_type)) {
+                None
+            } else {
+                attachments::inline_image_media_type(&media_type)
+            };
+            let (content_type, disposition) = match inline_mime {
+                Some(mime) => {
+                    let cd = format!(
+                        "inline; filename*=UTF-8''{}",
+                        attachments::percent_encode_filename(&filename)
+                    );
+                    let cd_val = HeaderValue::from_str(&cd)
+                        .unwrap_or_else(|_| HeaderValue::from_static("inline"));
+                    (HeaderValue::from_static(mime), cd_val)
+                }
+                None => {
+                    let cd = format!(
+                        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+                        ascii_filename(&filename),
+                        attachments::percent_encode_filename(&filename)
+                    );
+                    let cd_val = HeaderValue::from_str(&cd)
+                        .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
+                    (
+                        HeaderValue::from_static("application/octet-stream"),
+                        cd_val,
+                    )
+                }
+            };
+            headers.insert(header::CONTENT_TYPE, content_type);
+            headers.insert(header::CONTENT_DISPOSITION, disposition);
             headers.insert(
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("private, max-age=3600"),
+            );
+            headers.insert(
+                HeaderName::from_static("x-content-type-options"),
+                HeaderValue::from_static("nosniff"),
+            );
+            headers.insert(
+                HeaderName::from_static("content-security-policy"),
+                HeaderValue::from_static("sandbox; default-src 'none'"),
             );
             (StatusCode::OK, headers, bytes).into_response()
         }
@@ -124,7 +205,7 @@ async fn list_session_attachments(Path(session_id): Path<String>) -> Response {
         Ok(items) => {
             let list: Vec<serde_json::Value> = items
                 .iter()
-                .map(|(m, p)| attachments::meta_json(m, p))
+                .map(|(m, _p)| attachments::meta_json(m))
                 .collect();
             (StatusCode::OK, Json(json!({ "attachments": list }))).into_response()
         }
@@ -172,6 +253,18 @@ mod tests {
         router().with_state(state)
     }
 
+    /// Create session metadata under the test state's session dir so uploads pass the
+    /// "session exists" check.
+    fn seed_session(dir: &TempDir, id: &str) {
+        let session_dir = dir.path().join("sessions");
+        let meta = crate::session_meta::SessionMeta::fresh(
+            id,
+            "attachment test",
+            dir.path().to_string_lossy(),
+        );
+        crate::session_meta::save(&session_dir, &meta).unwrap();
+    }
+
     fn tiny_png() -> Vec<u8> {
         vec![
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
@@ -211,6 +304,7 @@ mod tests {
         let tmp = TempDir::new("att-api");
         let app = make_app(&tmp);
         let sid = format!("w1bc-att-{}", Uuid::new_v4().simple());
+        seed_session(&tmp, &sid);
         let sdir = attachments::session_dir_in(&attachments::attachments_root(), &sid);
         let _cleanup = SessionCleanup(sdir.clone());
 
@@ -228,16 +322,17 @@ mod tests {
         assert_eq!(up["media_type"], "image/png");
         assert_eq!(up["size"], serde_json::json!(png.len()));
         assert_eq!(up["filename"], "evil 图.png");
+        assert!(up.get("path").is_none(), "response must not expose local paths: {up}");
+        assert!(
+            !String::from_utf8_lossy(&body).contains("attachments"),
+            "response must not leak attachment root path: {}",
+            String::from_utf8_lossy(&body)
+        );
         let id = up["id"].as_str().unwrap().to_string();
         assert!(Uuid::parse_str(&id).is_ok());
-        let stored_path = PathBuf::from(up["path"].as_str().unwrap());
-        assert_eq!(stored_path.parent().unwrap(), sdir.canonicalize().unwrap());
-        assert_eq!(
-            stored_path.file_name().unwrap().to_string_lossy().to_string(),
-            id.as_str()
-        );
 
-        // Exact storage contract on disk.
+        // Exact storage contract on disk (data file is the bare UUID under the session dir).
+        assert!(sdir.join(&id).is_file());
         assert_eq!(std::fs::read(sdir.join(&id)).unwrap(), png);
         let meta_val: serde_json::Value = serde_json::from_slice(
             &std::fs::read(sdir.join(format!("{id}.json"))).unwrap(),
@@ -248,7 +343,7 @@ mod tests {
         assert_eq!(meta_val["kind"], "image");
         assert_eq!(meta_val["filename"], "evil 图.png");
 
-        // Download returns exact bytes, MIME, inline disposition, cache header.
+        // Download returns exact bytes, MIME, inline disposition, sandbox/nosniff, cache header.
         let dl_uri = format!("/api/attachments/{sid}/{id}");
         let (st, headers, bytes) = call(&app, "GET", &dl_uri, Vec::new()).await;
         assert_eq!(st, StatusCode::OK);
@@ -268,6 +363,14 @@ mod tests {
             headers.get(header::CACHE_CONTROL).unwrap().to_str().unwrap(),
             "private, max-age=3600"
         );
+        assert_eq!(
+            headers.get("x-content-type-options").unwrap().to_str().unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            headers.get("content-security-policy").unwrap().to_str().unwrap(),
+            "sandbox; default-src 'none'"
+        );
 
         // Second file: text, inferred media_type and kind=file.
         let uri2 = format!("/api/sessions/{sid}/attachments?filename=notes.txt");
@@ -276,9 +379,39 @@ mod tests {
         let up2 = body_json(&body2);
         assert_eq!(up2["kind"], "file");
         assert_eq!(up2["media_type"], "text/plain");
+        assert!(up2.get("path").is_none());
         let id2 = up2["id"].as_str().unwrap().to_string();
 
-        // List contains both.
+        // Non-raster attachments are forced to download + octet-stream with nosniff/CSP.
+        let (st, headers, bytes) = call(
+            &app,
+            "GET",
+            &format!("/api/attachments/{sid}/{id2}"),
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(bytes, b"hello attach");
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+            "application/octet-stream"
+        );
+        let cd = headers
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(cd.starts_with("attachment; filename=\"notes.txt\""), "{cd}");
+        assert_eq!(
+            headers.get("x-content-type-options").unwrap().to_str().unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            headers.get("content-security-policy").unwrap().to_str().unwrap(),
+            "sandbox; default-src 'none'"
+        );
+
+        // List contains both, without any local path field.
         let (st, _, list_body) =
             call(&app, "GET", &format!("/api/sessions/{sid}/attachments"), Vec::new()).await;
         assert_eq!(st, StatusCode::OK);
@@ -288,9 +421,11 @@ mod tests {
         let ids: Vec<&str> = arr.iter().filter_map(|v| v["id"].as_str()).collect();
         assert!(ids.contains(&id.as_str()) && ids.contains(&id2.as_str()));
         for item in arr {
-            for key in ["id", "filename", "path", "media_type", "kind", "size"] {
+            for key in ["id", "filename", "media_type", "kind", "size"] {
                 assert!(item.get(key).is_some(), "missing {key} in {item}");
             }
+            assert!(item.get("path").is_none(), "list must not expose paths: {item}");
+            assert_eq!(item.as_object().unwrap().len(), 5, "unexpected keys: {item}");
         }
 
         // Invalid session id / file id -> 400; missing -> 404.
@@ -352,6 +487,7 @@ mod tests {
         let tmp = TempDir::new("att-api-big");
         let app = make_app(&tmp);
         let sid = format!("w1bc-att-big-{}", Uuid::new_v4().simple());
+        seed_session(&tmp, &sid);
         let sdir = attachments::session_dir_in(&attachments::attachments_root(), &sid);
         let _cleanup = SessionCleanup(sdir.clone());
 
@@ -374,5 +510,170 @@ mod tests {
             !sdir.exists() || std::fs::read_dir(&sdir).unwrap().next().is_none(),
             "oversized upload must not write files"
         );
+    }
+
+    #[tokio::test]
+    async fn upload_requires_existing_session_and_rejects_dangerous_types() {
+        let tmp = TempDir::new("att-api-sec");
+        let app = make_app(&tmp);
+        let sid = format!("w1bc-att-sec-{}", Uuid::new_v4().simple());
+        let sdir = attachments::session_dir_in(&attachments::attachments_root(), &sid);
+        let _cleanup = SessionCleanup(sdir.clone());
+
+        // Unknown session -> 404 JSON and no files written.
+        let (st, _, body) = call(
+            &app,
+            "POST",
+            &format!("/api/sessions/{sid}/attachments?filename=note.txt"),
+            b"hi".to_vec(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(body_json(&body)["error"], "session not found");
+        assert!(!sdir.exists());
+
+        // Now the session exists: obvious active/executable types are rejected.
+        seed_session(&tmp, &sid);
+        for (name, mime) in [
+            ("page.html", ""),
+            ("page.htm", ""),
+            ("logo.svg", ""),
+            ("script.js", ""),
+            ("payload", "text/html"),
+            ("vector", "image/svg+xml"),
+        ] {
+            let mut uri = format!("/api/sessions/{sid}/attachments?filename={name}");
+            if !mime.is_empty() {
+                uri.push_str(&format!("&media_type={}", attachments::percent_encode_filename(mime)));
+            }
+            let (st, _, body) = call(&app, "POST", &uri, b"<html>evil</html>".to_vec()).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{name}/{mime}: {}", String::from_utf8_lossy(&body));
+            assert_eq!(body_json(&body)["error"], "attachment type not allowed");
+        }
+        assert!(
+            !sdir.exists() || std::fs::read_dir(&sdir).unwrap().next().is_none(),
+            "rejected uploads must not write files"
+        );
+
+        // Safe upload still works and never exposes a server-side path.
+        let (st, _, body) = call(
+            &app,
+            "POST",
+            &format!("/api/sessions/{sid}/attachments?filename=ok.png"),
+            tiny_png(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let up = body_json(&body);
+        assert!(up.get("path").is_none(), "{up}");
+        assert!(!String::from_utf8_lossy(&body).contains("attachments"), "{}", String::from_utf8_lossy(&body));
+    }
+
+    #[tokio::test]
+    async fn raster_images_are_inline_legacy_active_types_force_attachment() {
+        let tmp = TempDir::new("att-api-inline");
+        let app = make_app(&tmp);
+        let sid = format!("w1bc-att-inl-{}", Uuid::new_v4().simple());
+        seed_session(&tmp, &sid);
+        let sdir = attachments::session_dir_in(&attachments::attachments_root(), &sid);
+        let _cleanup = SessionCleanup(sdir.clone());
+
+        // All four raster image types are allowed inline with their canonical MIME type.
+        for (name, expected_mime, bytes) in [
+            ("a.png", "image/png", tiny_png()),
+            ("b.jpg", "image/jpeg", vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]),
+            ("c.gif", "image/gif", b"GIF89a".to_vec()),
+            ("d.webp", "image/webp", b"RIFF....WEBP".to_vec()),
+        ] {
+            let (st, _, body) = call(
+                &app,
+                "POST",
+                &format!("/api/sessions/{sid}/attachments?filename={name}"),
+                bytes.clone(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{name}: {}", String::from_utf8_lossy(&body));
+            let id = body_json(&body)["id"].as_str().unwrap().to_string();
+            let (st, headers, got) =
+                call(&app, "GET", &format!("/api/attachments/{sid}/{id}"), Vec::new()).await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(got, bytes);
+            assert_eq!(
+                headers.get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+                expected_mime
+            );
+            let cd = headers
+                .get(header::CONTENT_DISPOSITION)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(cd.starts_with("inline; filename*=UTF-8''"), "{cd}");
+            assert_eq!(
+                headers.get("x-content-type-options").unwrap().to_str().unwrap(),
+                "nosniff"
+            );
+            assert_eq!(
+                headers.get("content-security-policy").unwrap().to_str().unwrap(),
+                "sandbox; default-src 'none'"
+            );
+        }
+
+        // Legacy/pre-existing active content on disk (HTML + SVG) is never served inline,
+        // even if its stored media_type claims an image type.
+        std::fs::create_dir_all(&sdir).unwrap();
+        for (id, name, mime, bytes) in [
+            (
+                "legacyhtml0001",
+                "evil.html",
+                "text/html",
+                b"<html><script>alert(1)</script></html>".as_slice(),
+            ),
+            (
+                "legacysvg0001",
+                "evil.svg",
+                "image/svg+xml",
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>".as_slice(),
+            ),
+            (
+                "legacysvg0002",
+                "sneaky.png",
+                "image/svg+xml",
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".as_slice(),
+            ),
+        ] {
+            std::fs::write(sdir.join(id), bytes).unwrap();
+            let meta = json!({
+                "id": id,
+                "filename": name,
+                "media_type": mime,
+                "kind": "file",
+                "size": bytes.len(),
+            });
+            std::fs::write(sdir.join(format!("{id}.json")), serde_json::to_vec(&meta).unwrap())
+                .unwrap();
+            let (st, headers, got) =
+                call(&app, "GET", &format!("/api/attachments/{sid}/{id}"), Vec::new()).await;
+            assert_eq!(st, StatusCode::OK, "{name}");
+            assert_eq!(got, bytes);
+            assert_eq!(
+                headers.get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+                "application/octet-stream",
+                "{name}"
+            );
+            let cd = headers
+                .get(header::CONTENT_DISPOSITION)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(cd.starts_with(&format!("attachment; filename=\"{name}\"")), "{cd}");
+            assert_eq!(
+                headers.get("x-content-type-options").unwrap().to_str().unwrap(),
+                "nosniff"
+            );
+            assert_eq!(
+                headers.get("content-security-policy").unwrap().to_str().unwrap(),
+                "sandbox; default-src 'none'"
+            );
+        }
     }
 }

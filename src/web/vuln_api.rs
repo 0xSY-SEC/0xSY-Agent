@@ -1,6 +1,6 @@
 //! HTTP + SSE routes for vulnerability/finding annotations (`/api/vulns*`).
 //!
-//! * `GET /api/vulns` — filtered, newest-first list (`?session_id&traffic_id&category&verdict&q&project_id&offset&limit`).
+//! * `GET /api/vulns` — filtered, newest-first list (`?session_id&traffic_id&category&verdict&q&project_id&unassigned&offset&limit`).
 //!   `limit` defaults to 200 and is clamped to `1..=500`; invalid numeric/known-enum params -> 400
 //!   `{"error":"..."}`. Response:
 //!   `{"ok":true,"items":[...],"total":N,"offset":0,"limit":200,"counts":{...},"categories":{...}}`
@@ -8,7 +8,10 @@
 //!   `counts`/`categories` are facet counts: `counts` (by verdict) is computed with the
 //!   `verdict` filter dropped, and `categories` (all 11 canonical keys, including zeros) with
 //!   the `category` filter dropped — both keep every other filter (`session_id`, `project_id`,
-//!   `traffic_id`, `q`) and ignore `offset`/`limit`.
+//!   `unassigned`, `traffic_id`, `q`) and ignore `offset`/`limit`.
+//!   `unassigned` accepts `true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off` (invalid -> 400); when
+//!   true it selects records with `project_id = null` and takes precedence over `project_id`
+//!   (matching `/api/usage/*`).
 //! * `GET /api/vulns/stream` — SSE (`data:` frames, unnamed events): initial
 //!   `{"type":"vulns","action":"hello","counts":{...}}`, then `new`/`update`/`delete`/`clear`.
 //! * `GET /api/vulns/{id}` — record or 404; non-numeric id -> 400.
@@ -18,15 +21,18 @@
 //!   manual traffic_id). Optional `project_id` (validated; falls back to traffic project →
 //!   session project → default project); returns `{"ok":true,"item":{...},"updated":bool}`.
 //! * `PATCH /api/vulns/{id}` — partial update (`verdict`, `confidence`, `param`, `payload`,
-//!   `note`, `related_traffic_ids`, `category`); null clears optional text fields; returns the
-//!   updated record or 404.
+//!   `note`, `related_traffic_ids`, `category`, `project_id`); null clears optional text fields;
+//!   returns the updated record or 404. A `category` change that collides with another record
+//!   for the same primary `traffic_id` -> 409 `{"error":...,"code":"category_conflict"}`;
+//!   changing `category` on a manual (synthetic traffic_id) record -> 409
+//!   `{"error":...,"code":"manual_category_locked"}`.
 //! * `DELETE /api/vulns/{id}` — `{"ok":true,"deleted":bool}`.
 //! * `DELETE /api/vulns` — clears all records, returns `{"ok":true}`.
 
 use super::WebState;
 use crate::vulns::{
-    NewVuln, TrafficSnapshot, VulnFilter, VulnPatch, VulnStreamEvent, manual_traffic_id,
-    validate_category, validate_confidence, validate_verdict,
+    NewVuln, TrafficSnapshot, VulnFilter, VulnPatch, VulnStreamEvent, VulnUpdateError,
+    manual_traffic_id, validate_category, validate_confidence, validate_verdict,
 };
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -60,6 +66,28 @@ pub(super) fn router() -> Router<Arc<WebState>> {
 
 fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+fn json_error_code(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({ "error": message.into(), "code": code })),
+    )
+        .into_response()
+}
+
+/// Parse an optional boolean query param using the same accepted spellings as `/api/usage/*`.
+fn parse_query_bool(query: &HashMap<String, String>, key: &str) -> Result<bool, String> {
+    match query.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Ok(false),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(format!(
+                "invalid `{key}` `{raw}` (expected `true` or `false`)"
+            )),
+        },
+    }
 }
 
 fn clean_str(query: &HashMap<String, String>, key: &str) -> Option<String> {
@@ -211,9 +239,14 @@ async fn list_vulns(
         },
         None => None,
     };
+    let unassigned = match parse_query_bool(&query, "unassigned") {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
     let filter = VulnFilter {
         session_id: clean_str(&query, "session_id"),
         project_id: clean_str(&query, "project_id"),
+        unassigned,
         traffic_id,
         category,
         verdict,
@@ -278,7 +311,12 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
         let payload = parse_optional_string(&obj, "payload")?;
         let note = parse_optional_string(&obj, "note")?;
         let related_traffic_ids = parse_related_ids(&obj, "related_traffic_ids")?.unwrap_or_default();
-        let session_id = parse_optional_string(&obj, "session_id")?;
+        let session_id = parse_optional_string(&obj, "session_id")?.map(|s| s.trim().to_string());
+        if let Some(raw_sid) = session_id.as_deref()
+            && crate::session::validate_session_id(raw_sid).is_err()
+        {
+            return Err(format!("invalid `session_id` `{raw_sid}`"));
+        }
         let owner = parse_optional_string(&obj, "owner")?;
         let author = parse_optional_string(&obj, "author")?;
         let project_id = parse_optional_string(&obj, "project_id")?;
@@ -491,7 +529,19 @@ async fn patch_vuln(
     match store.update(id, patch) {
         Ok(Some(item)) => Json(item).into_response(),
         Ok(None) => json_error(StatusCode::NOT_FOUND, "vuln record not found"),
-        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(err) => match err {
+            VulnUpdateError::Invalid(msg) => json_error(StatusCode::BAD_REQUEST, msg),
+            VulnUpdateError::CategoryConflict { .. } => json_error_code(
+                StatusCode::CONFLICT,
+                err.code().unwrap_or("category_conflict"),
+                err.to_string(),
+            ),
+            VulnUpdateError::ManualCategoryLocked => json_error_code(
+                StatusCode::CONFLICT,
+                err.code().unwrap_or("manual_category_locked"),
+                err.to_string(),
+            ),
+        },
     }
 }
 
@@ -1238,6 +1288,154 @@ mod tests {
         assert_eq!(body_json(&body), json!({"ok": true}));
         let (_, _, body) = send(&app, get("/api/vulns")).await;
         assert_eq!(body_json(&body)["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn patch_category_conflict_manual_lock_and_unassigned_filter() {
+        let dir = TempDir::new("vuln-api-patch-guards");
+        let state = make_state(&dir);
+        let default_project = state.projects.default_project_id().unwrap();
+        let t1 = feed_traffic(&state.traffic, "k1", "POST", "https://alpha.test/login", "sess-1", "main");
+        let app = router(state.clone());
+
+        // Two categories on the same traffic entry.
+        let (st, _, body) = send(
+            &app,
+            json_req("POST", "/api/vulns", json!({"traffic_id": t1, "category": "sqli", "verdict": "confirmed"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let sqli_id = body_json(&body)["item"]["id"].as_u64().unwrap();
+        let (st, _, body) = send(
+            &app,
+            json_req("POST", "/api/vulns", json!({"traffic_id": t1, "category": "xss", "verdict": "suspected"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let xss_id = body_json(&body)["item"]["id"].as_u64().unwrap();
+
+        // PATCH category that would collide with the existing (t1, xss) record -> 409.
+        let (st, _, body) = send(
+            &app,
+            json_req("PATCH", &format!("/api/vulns/{sqli_id}"), json!({"category": "xss"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        let err = body_json(&body);
+        assert_eq!(err["code"], "category_conflict");
+        assert!(err["error"].as_str().unwrap().contains(&format!("id {xss_id}")), "{err}");
+        let (_, _, body) = send(&app, get(&format!("/api/vulns/{sqli_id}"))).await;
+        assert_eq!(body_json(&body)["category"], "sqli");
+        let (_, _, body) = send(&app, get("/api/vulns")).await;
+        assert_eq!(body_json(&body)["total"], 2, "conflict left no duplicate record");
+
+        // A free category still works for captured-traffic records.
+        let (st, _, body) = send(
+            &app,
+            json_req("PATCH", &format!("/api/vulns/{sqli_id}"), json!({"category": "ssrf"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body_json(&body)["category"], "ssrf");
+
+        // Manual (URL mode) record: category change is locked, other edits remain allowed.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({"url": "https://manual.test/api/item?id=1", "category": "sqli", "verdict": "suspected", "param": "id"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let manual_id = body_json(&body)["item"]["id"].as_u64().unwrap();
+        let (st, _, body) = send(
+            &app,
+            json_req("PATCH", &format!("/api/vulns/{manual_id}"), json!({"category": "xss"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body_json(&body)["code"], "manual_category_locked");
+        let (_, _, body) = send(&app, get(&format!("/api/vulns/{manual_id}"))).await;
+        assert_eq!(body_json(&body)["category"], "sqli");
+        let (st, _, body) = send(
+            &app,
+            json_req("PATCH", &format!("/api/vulns/{manual_id}"), json!({"verdict": "confirmed"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body_json(&body)["verdict"], "confirmed");
+
+        // Invalid session_id format rejected on create.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({"url": "https://manual.test/bad-session", "category": "xss", "verdict": "suspected", "session_id": "../escape"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body_json(&body)["error"].as_str().unwrap().contains("session_id"));
+
+        // Create another manual record, then detach it from its project -> unassigned bucket.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({"url": "https://manual.test/unassigned", "category": "xss", "verdict": "suspected"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let unassigned_id = body_json(&body)["item"]["id"].as_u64().unwrap();
+        assert_eq!(body_json(&body)["item"]["project_id"], default_project);
+        let (st, _, body) = send(
+            &app,
+            json_req("PATCH", &format!("/api/vulns/{unassigned_id}"), json!({"project_id": null})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body_json(&body)["project_id"], Value::Null);
+
+        // `unassigned=true` selects only records without a project; facets follow the same scope.
+        let (st, _, body) = send(&app, get("/api/vulns?unassigned=true")).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let v = body_json(&body);
+        assert_eq!(v["total"], 1);
+        assert_eq!(v["items"].as_array().unwrap().len(), 1);
+        assert_eq!(v["items"][0]["id"], unassigned_id);
+        assert_eq!(v["counts"]["total"], 1);
+        assert_eq!(v["counts"]["suspected"], 1);
+        assert_eq!(v["counts"]["confirmed"], 0);
+        assert_eq!(v["categories"]["xss"], 1);
+        assert_eq!(v["categories"]["sqli"], 0);
+
+        // `unassigned=true` takes precedence over project_id (matches usage API).
+        let (st, _, body) = send(
+            &app,
+            get(&format!("/api/vulns?unassigned=true&project_id={default_project}")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body_json(&body)["total"], 1);
+        assert_eq!(body_json(&body)["items"][0]["id"], unassigned_id);
+
+        // Explicit false / all projects keeps every record.
+        let (_, _, body) = send(&app, get("/api/vulns?unassigned=false")).await;
+        assert_eq!(body_json(&body)["total"], 4);
+        let (_, _, body) = send(&app, get("/api/vulns?unassigned=1")).await;
+        assert_eq!(body_json(&body)["total"], 1);
+        let (_, _, body) = send(&app, get(&format!("/api/vulns?project_id={default_project}"))).await;
+        assert_eq!(body_json(&body)["total"], 3, "assigned records only");
+
+        // Invalid boolean -> 400.
+        let (st, _, body) = send(&app, get("/api/vulns?unassigned=maybe")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body_json(&body)["error"].as_str().unwrap().contains("unassigned"));
     }
 
     #[tokio::test]

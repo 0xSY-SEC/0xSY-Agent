@@ -20,6 +20,8 @@ use std::time::Duration;
 
 /// Default maximum wait for `block=true` when the model does not pass `timeout_ms`.
 pub const DEFAULT_TASK_OUTPUT_TIMEOUT_MS: u64 = 600_000;
+/// Upper bound for `block=true` waits (clamped from the model-supplied `timeout_ms`).
+pub const MAX_TASK_OUTPUT_TIMEOUT_MS: u64 = 600_000;
 /// Default number of bytes returned per incremental read of a Bash task log.
 pub const DEFAULT_BASH_LIMIT_BYTES: u64 = 32_768;
 /// Smallest accepted `limit_bytes` value.
@@ -86,7 +88,9 @@ fn parse_input(input: &Value) -> Result<ParsedTaskOutput, String> {
         None | Some(Value::Null) => DEFAULT_TASK_OUTPUT_TIMEOUT_MS,
         Some(value) => value
             .as_u64()
-            .ok_or_else(|| "task_output: `timeout_ms` must be a non-negative integer".to_string())?,
+            .ok_or_else(|| "task_output: `timeout_ms` must be a non-negative integer".to_string())?
+            // Clamp huge values so deadline arithmetic can never overflow / panic.
+            .min(MAX_TASK_OUTPUT_TIMEOUT_MS),
     };
     let offset = match input.get("offset") {
         None | Some(Value::Null) => 0,
@@ -240,19 +244,39 @@ pub(crate) async fn read_bash_log(
     limit_bytes: u64,
     block: bool,
     timeout_ms: u64,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> BashLogSlice {
     let limit = limit_bytes.clamp(MIN_BASH_LIMIT_BYTES, MAX_BASH_LIMIT_BYTES);
     let current = registry.get(&task.id).unwrap_or_else(|| task.clone());
     let mut out = read_bash_log_once(&current, offset, limit);
     if block && out.text.is_empty() && !out.status.is_terminal() {
         let max_wait = Duration::from_millis(timeout_ms.min(MAX_BASH_BLOCK_WAIT_MS));
-        let deadline = tokio::time::Instant::now() + max_wait;
+        // `checked_add` guards against absurd caller timeouts (also clamped by parse_input).
+        let deadline = tokio::time::Instant::now()
+            .checked_add(max_wait)
+            .unwrap_or_else(tokio::time::Instant::now);
         loop {
+            if cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+            {
+                break;
+            }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
+            let sleep = remaining.min(Duration::from_millis(100));
+            match cancel.clone() {
+                Some(flag) => {
+                    tokio::select! {
+                        biased;
+                        _ = crate::providers::llm::wait_for_cancel(flag) => break,
+                        _ = tokio::time::sleep(sleep) => {}
+                    }
+                }
+                None => tokio::time::sleep(sleep).await,
+            }
             let Some(latest) = registry.get(&task.id) else { break };
             let chunk = read_bash_log_once(&latest, offset, limit);
             let finished = !chunk.text.is_empty()
@@ -318,6 +342,7 @@ impl Tool for TaskOutputTool {
                 parsed.limit_bytes,
                 parsed.block,
                 parsed.timeout_ms,
+                ctx.cancel_flag(),
             )
             .await;
             let body = if slice.text.is_empty() {
@@ -355,12 +380,32 @@ impl Tool for TaskOutputTool {
         }
 
         let state = if parsed.block {
-            registry
-                .wait_for_terminal(&parsed.task_id, Duration::from_millis(parsed.timeout_ms))
-                .await
-                .ok_or_else(|| {
-                    ToolError::new(format!("task_output: unknown task id `{}`", parsed.task_id))
-                })?
+            if initial.status.is_terminal() {
+                initial.clone()
+            } else {
+                let wait = registry
+                    .wait_for_terminal(&parsed.task_id, Duration::from_millis(parsed.timeout_ms));
+                match ctx.cancel_flag() {
+                    Some(flag) => {
+                        tokio::select! {
+                            biased;
+                            _ = crate::providers::llm::wait_for_cancel(flag) => {
+                                return Ok(ToolResult::error(format!(
+                                    "task_output: cancelled while waiting for task `{}`",
+                                    parsed.task_id
+                                ))
+                                .with_summary(format!("task {} → cancelled wait", parsed.task_id)));
+                            }
+                            state = wait => state.ok_or_else(|| {
+                                ToolError::new(format!("task_output: unknown task id `{}`", parsed.task_id))
+                            })?,
+                        }
+                    }
+                    None => wait.await.ok_or_else(|| {
+                        ToolError::new(format!("task_output: unknown task id `{}`", parsed.task_id))
+                    })?,
+                }
+            }
         } else {
             registry.get(&parsed.task_id).ok_or_else(|| {
                 ToolError::new(format!("task_output: unknown task id `{}`", parsed.task_id))
@@ -547,6 +592,58 @@ mod tests {
         assert!(result.content.contains("Status: running"), "{}", result.content);
         assert!(result.content.contains("Running for: "), "{}", result.content);
         assert!(result.content.contains("Pending messages: 0"), "{}", result.content);
+    }
+
+    #[test]
+    fn timeout_ms_is_clamped_to_a_safe_upper_bound() {
+        let parsed = parse_input(&serde_json::json!({
+            "task_id": "a1",
+            "timeout_ms": u64::MAX
+        }))
+        .unwrap();
+        assert_eq!(parsed.timeout_ms, MAX_TASK_OUTPUT_TIMEOUT_MS);
+        assert_eq!(MAX_TASK_OUTPUT_TIMEOUT_MS, 600_000);
+        let parsed = parse_input(&serde_json::json!({"task_id": "a1", "timeout_ms": 4_000})).unwrap();
+        assert_eq!(parsed.timeout_ms, 4_000, "values below the cap are kept");
+        let parsed = parse_input(&serde_json::json!({"task_id": "a1"})).unwrap();
+        assert_eq!(parsed.timeout_ms, DEFAULT_TASK_OUTPUT_TIMEOUT_MS);
+    }
+
+    #[tokio::test]
+    async fn blocking_wait_is_interrupted_by_the_cancel_flag() {
+        use crate::agents::runtime::ParentAgentState;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tool = TaskOutputTool::new();
+        let (mut ctx, registry) = ctx_with_registry();
+        registry.register(running_task("a6", "never finishes"));
+        let flag = Arc::new(AtomicBool::new(false));
+        let temp = crate::agents::testing::TempDir::new("task-output-cancel");
+        let provider: Arc<dyn crate::providers::LlmProvider> =
+            Arc::new(crate::agents::testing::ScriptedProvider::new(Vec::new()));
+        let mut parent = crate::agents::testing::parent_context(
+            provider,
+            crate::tools::registry::ToolRegistry::new(),
+            temp.path(),
+            crate::agents::registry::AgentRegistry::with_user_dir(temp.path(), None),
+        );
+        parent.cancel_flag = Some(Arc::clone(&flag));
+        ctx.parent_agent = Some(Arc::new(ParentAgentState::from_context(&parent)));
+        let trigger = Arc::clone(&flag);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            trigger.store(true, Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        let result = tool
+            .call(
+                serde_json::json!({"task_id": "a6", "block": true, "timeout_ms": 60_000}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "cancel must interrupt the wait promptly");
+        assert!(result.is_error);
+        assert!(result.content.contains("cancelled while waiting"), "{}", result.content);
     }
 
     #[test]

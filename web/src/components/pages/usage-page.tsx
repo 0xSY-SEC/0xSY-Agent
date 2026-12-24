@@ -18,6 +18,7 @@ import { UsageTrendChart } from "@/components/usage/usage-trend-chart";
 import { useUsage } from "@/hooks/use-usage";
 import { formatDateTime } from "@/lib/format";
 import {
+  customTimeRangeError,
   downloadUsageCsv,
   resolveUsageQuery,
   USAGE_PAGE_SIZE,
@@ -35,7 +36,7 @@ function toDateTimeLocal(ms: number): string {
 }
 
 export function UsagePage() {
-  const { projects: storeProjects } = useAppStore();
+  const { projects: storeProjects, sessions: storeSessions } = useAppStore();
 
   const [range, setRange] = React.useState<UsageRange>("7d");
   const [customFrom, setCustomFrom] = React.useState("");
@@ -84,38 +85,59 @@ export function UsagePage() {
     [range, customFrom, customTo, projectId, unassigned, modelFilter, sourceFilter, keyword],
   );
 
-  const { overview, records, filters, loading, recordsLoading, refreshing, error, lastUpdatedAt, refresh } = useUsage({
+  const customRangeError = range === "custom" ? customTimeRangeError(customFrom, customTo) : null;
+
+  const {
+    overview,
+    records,
+    filters,
+    loading,
+    recordsLoading,
+    refreshing,
+    error,
+    recordsError,
+    filtersError,
+    filtersLoading,
+    retryFilters,
+    lastUpdatedAt,
+    refresh,
+  } = useUsage({
     input: queryInput,
     offset,
     limit: USAGE_PAGE_SIZE,
+    enabled: customRangeError === null,
+    onOffsetRollback: setOffset,
   });
 
+  // Current project names come from the store, then /api/usage/filters; the overview row's name
+  // is only a fallback for deleted projects. This keeps filter options and tables consistent.
   const projectOptions = React.useMemo<UsageFilterProject[]>(() => {
-    const out: UsageFilterProject[] = [];
-    const seen = new Set<string>();
-    for (const project of filters?.projects ?? []) {
-      if (!seen.has(project.id)) {
-        seen.add(project.id);
-        out.push(project);
-      }
+    const byId = new Map<string, UsageFilterProject>();
+    const add = (id: string | null | undefined, name: string | null | undefined) => {
+      const key = (id ?? "").trim();
+      if (!key || byId.has(key)) return;
+      byId.set(key, { id: key, name: (name ?? "").trim() || key });
+    };
+    for (const project of storeProjects) add(project.id, project.name);
+    for (const project of filters?.projects ?? []) add(project.id, project.name);
+    for (const row of overview?.by_project ?? []) add(row.project_id, row.project_name);
+    if (projectId) add(projectId, null);
+    return Array.from(byId.values());
+  }, [storeProjects, filters, overview, projectId]);
+
+  const projectNames = React.useMemo(
+    () => new Map(projectOptions.map((project) => [project.id, project.name])),
+    [projectOptions],
+  );
+
+  const sessionTitles = React.useMemo(() => {
+    const map = new Map<string, string>();
+    for (const session of storeSessions) {
+      const title = session.title.trim();
+      if (session.id && title) map.set(session.id, title);
     }
-    for (const project of storeProjects) {
-      if (!seen.has(project.id)) {
-        seen.add(project.id);
-        out.push({ id: project.id, name: project.name });
-      }
-    }
-    for (const row of overview?.by_project ?? []) {
-      if (row.project_id && !seen.has(row.project_id)) {
-        seen.add(row.project_id);
-        out.push({ id: row.project_id, name: row.project_name || row.project_id });
-      }
-    }
-    if (projectId && !seen.has(projectId)) {
-      out.push({ id: projectId, name: projectId });
-    }
-    return out;
-  }, [filters, storeProjects, overview, projectId]);
+    return map;
+  }, [storeSessions]);
 
   const modelOptions = React.useMemo(() => {
     const out: string[] = [];
@@ -146,7 +168,7 @@ export function UsagePage() {
       const start = new Date(now);
       const fromMs = new Date(start.getFullYear(), start.getMonth(), start.getDate() - 6).getTime();
       setCustomFrom((current) => (current ? current : toDateTimeLocal(fromMs)));
-      setCustomTo((current) => (current ? current : toDateTimeLocal(now)));
+      // Keep `customTo` empty by default so it means "up to now" instead of freezing at the click minute.
     }
   }, []);
 
@@ -196,45 +218,59 @@ export function UsagePage() {
     keyword !== "";
 
   const handleExport = React.useCallback(async () => {
+    if (customRangeError) {
+      toast.error("无法导出 CSV", { description: customRangeError });
+      return;
+    }
     setExporting(true);
     try {
-      const apiQuery = resolveUsageQuery(queryInput, filters?.agents ?? [], Date.now());
+      const apiQuery = resolveUsageQuery(queryInput, filters?.agents ?? [], Date.now(), {
+        agentsKnown: filters !== null,
+      });
       await downloadUsageCsv(apiQuery);
     } catch (err) {
       toast.error("导出 CSV 失败", { description: errorMessage(err) });
     } finally {
       if (mountedRef.current) setExporting(false);
     }
-  }, [queryInput, filters]);
+  }, [queryInput, filters, customRangeError]);
 
   const initialError = !loading && !overview && Boolean(error);
-  const isEmpty = !loading && !error && overview !== null && overview.totals.calls === 0 && (records?.total ?? 0) === 0;
+  const isEmpty =
+    !loading &&
+    !error &&
+    !recordsError &&
+    overview !== null &&
+    overview.totals.calls === 0 &&
+    records !== null &&
+    records.total === 0;
 
-  const statusBadge = error ? (
-    <Badge variant="outline" className="gap-1.5 border-amber-500/30 font-normal text-amber-600 dark:text-amber-400">
-      <span className="size-1.5 rounded-full bg-amber-500" />
-      连接异常
-    </Badge>
-  ) : (
-    <Badge
-      variant="outline"
-      className="gap-1.5 font-normal text-muted-foreground"
-      title={
-        lastUpdatedAt
-          ? `最后更新：${formatDateTime(lastUpdatedAt)} · 每 15 秒自动刷新（页面可见时）`
-          : "每 15 秒自动刷新（页面可见时）"
-      }
-    >
-      <span
-        className={cn("size-1.5 rounded-full", loading ? "bg-muted-foreground/50" : "animate-pulse bg-emerald-500")}
-      />
-      {loading
-        ? "正在加载"
-        : lastUpdatedAt
-          ? `更新于 ${new Date(lastUpdatedAt).toLocaleTimeString("zh-CN", { hour12: false })}`
-          : "自动同步中"}
-    </Badge>
-  );
+  const statusBadge =
+    error || recordsError ? (
+      <Badge variant="outline" className="gap-1.5 border-amber-500/30 font-normal text-amber-600 dark:text-amber-400">
+        <span className="size-1.5 rounded-full bg-amber-500" />
+        连接异常
+      </Badge>
+    ) : (
+      <Badge
+        variant="outline"
+        className="gap-1.5 font-normal text-muted-foreground"
+        title={
+          lastUpdatedAt
+            ? `最后更新：${formatDateTime(lastUpdatedAt)} · 每 15 秒自动刷新（页面可见时）`
+            : "每 15 秒自动刷新（页面可见时）"
+        }
+      >
+        <span
+          className={cn("size-1.5 rounded-full", loading ? "bg-muted-foreground/50" : "animate-pulse bg-emerald-500")}
+        />
+        {loading
+          ? "正在加载"
+          : lastUpdatedAt
+            ? `更新于 ${new Date(lastUpdatedAt).toLocaleTimeString("zh-CN", { hour12: false })}`
+            : "自动同步中"}
+      </Badge>
+    );
 
   return (
     <PageContainer className="max-w-7xl" data-testid="usage-page">
@@ -260,7 +296,8 @@ export function UsagePage() {
               variant="outline"
               size="sm"
               onClick={() => void handleExport()}
-              disabled={exporting}
+              disabled={exporting || customRangeError !== null}
+              title={customRangeError ?? "导出当前筛选条件下的调用明细为 CSV"}
               data-testid="usage-export-btn"
             >
               {exporting ? <Loader2 className="animate-spin" /> : <Download />}
@@ -277,6 +314,7 @@ export function UsagePage() {
         customTo={customTo}
         onCustomFromChange={handleCustomFromChange}
         onCustomToChange={handleCustomToChange}
+        customRangeError={customRangeError}
         projectToken={projectToken}
         onProjectTokenChange={handleProjectTokenChange}
         projectOptions={projectOptions}
@@ -288,6 +326,10 @@ export function UsagePage() {
         sources={sourceOptions}
         keywordInput={keywordInput}
         onKeywordInputChange={setKeywordInput}
+        keywordReady={filters !== null}
+        filtersError={filtersError}
+        filtersLoading={filtersLoading}
+        onRetryFilters={retryFilters}
         showReset={hasNonDefaultFilters}
         onReset={handleReset}
       />
@@ -351,11 +393,20 @@ export function UsagePage() {
 
           <UsageKpiCards totals={overview?.totals ?? null} loading={loading} />
           <UsageTrendChart days={overview?.by_day ?? []} loading={loading} />
-          <UsageBreakdown overview={overview} loading={loading} />
+          <UsageBreakdown
+            overview={overview}
+            loading={loading}
+            projectNames={projectNames}
+            sessionTitles={sessionTitles}
+          />
           <UsageRecordsTable
             records={records}
             loading={loading}
             recordsLoading={recordsLoading}
+            error={recordsError}
+            onRetry={refresh}
+            projectNames={projectNames}
+            sessionTitles={sessionTitles}
             offset={offset}
             limit={USAGE_PAGE_SIZE}
             onOffsetChange={setOffset}

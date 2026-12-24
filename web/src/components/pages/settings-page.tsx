@@ -13,9 +13,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Kbd } from "@/components/ui/kbd";
 import { Skeleton } from "@/components/ui/skeleton";
-import { ApiError, getMeta } from "@/lib/api";
+import { ApiError } from "@/lib/api";
 import { type AppConfig, getConfig } from "@/lib/config-api";
-import type { Meta } from "@/lib/types";
 import { cn, errorMessage } from "@/lib/utils";
 
 function InfoRow({ label, children }: { label: string; children: React.ReactNode }) {
@@ -84,7 +83,7 @@ export function SettingsPage() {
   const [configVersion, setConfigVersion] = React.useState(0);
   const [loadingConfig, setLoadingConfig] = React.useState(true);
   const [configError, setConfigError] = React.useState<{ status: number; message: string } | null>(null);
-  const [metaData, setMetaData] = React.useState<Meta | null>(null);
+  const [formDirty, setFormDirty] = React.useState(false);
 
   React.useEffect(() => {
     setMounted(true);
@@ -93,7 +92,10 @@ export function SettingsPage() {
   const loadConfig = React.useCallback(async () => {
     setLoadingConfig(true);
     setConfigError(null);
-    const [configResult, metaResult] = await Promise.allSettled([getConfig(), getMeta()]);
+    setFormDirty(false);
+    // Refresh the shared store meta alongside the editable config so sidebar/overview/chat pick
+    // up the current model + reasoning effort after a reload (or save).
+    const [configResult] = await Promise.allSettled([getConfig(), store.refreshMeta()]);
     if (configResult.status === "fulfilled") {
       setConfig(configResult.value);
       setConfigVersion((value) => value + 1);
@@ -106,21 +108,25 @@ export function SettingsPage() {
         message: errorMessage(reason),
       });
     }
-    if (metaResult.status === "fulfilled") {
-      setMetaData(metaResult.value);
-    }
     setLoadingConfig(false);
-  }, []);
+  }, [store.refreshMeta]);
 
   React.useEffect(() => {
     void loadConfig();
   }, [loadConfig]);
 
-  const meta = metaData ?? store.meta;
+  const handleReload = React.useCallback(() => {
+    if (formDirty && !window.confirm("当前有未保存的配置更改，重新加载将丢弃这些更改。确定继续吗？")) {
+      return;
+    }
+    void loadConfig();
+  }, [formDirty, loadConfig]);
+
+  const meta = store.meta;
   const modelOptions = React.useMemo(() => {
-    const list = metaData?.models.map((item) => item.id) ?? store.meta?.models.map((item) => item.id) ?? [];
+    const list = store.meta?.models.map((item) => item.id) ?? [];
     return Array.from(new Set(list));
-  }, [metaData, store.meta]);
+  }, [store.meta]);
 
   return (
     <PageContainer>
@@ -128,7 +134,7 @@ export function SettingsPage() {
         title="设置"
         description="调整模型、权限、上下文压缩、Shell 与浏览器等运行参数，以及控制台外观。"
         actions={
-          <Button type="button" variant="outline" size="sm" onClick={() => void loadConfig()} disabled={loadingConfig}>
+          <Button type="button" variant="outline" size="sm" onClick={handleReload} disabled={loadingConfig}>
             <RefreshCw className={loadingConfig ? "animate-spin" : undefined} />
             重新加载配置
           </Button>
@@ -152,7 +158,7 @@ export function SettingsPage() {
                 <p className="text-xs text-muted-foreground">下方仍可查看只读环境信息。</p>
               </div>
             </div>
-            <Button type="button" variant="outline" size="sm" onClick={() => void loadConfig()}>
+            <Button type="button" variant="outline" size="sm" onClick={handleReload}>
               <RefreshCw />
               重试
             </Button>
@@ -160,7 +166,17 @@ export function SettingsPage() {
         </Card>
       ) : null}
 
-      {config ? <ConfigForm key={configVersion} initialConfig={config} modelOptions={modelOptions} /> : null}
+      {config ? (
+        <ConfigForm
+          key={configVersion}
+          initialConfig={config}
+          modelOptions={modelOptions}
+          onDirtyChange={setFormDirty}
+          onSaved={async () => {
+            await store.refreshMeta();
+          }}
+        />
+      ) : null}
 
       {/* 只读环境与原有偏好信息 */}
       <div className="grid grid-cols-1 gap-4 pt-2 lg:grid-cols-3 lg:gap-5">

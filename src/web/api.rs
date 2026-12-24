@@ -55,6 +55,17 @@ use tokio_stream::wrappers::ReceiverStream;
 pub const DEFAULT_TITLE: &str = "新对话";
 /// Maximum number of characters in a session title.
 const MAX_TITLE_CHARS: usize = 80;
+/// Maximum number of characters accepted in a `POST /messages` `content` string (kept below
+/// axum's 2 MiB default body limit so oversized payloads get a readable Chinese 413 instead of
+/// the extractor's English rejection).
+const MAX_MESSAGE_CONTENT_CHARS: usize = 2_000_000;
+
+fn message_too_long_error() -> Response {
+    json_error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!("消息内容过长（上限 {MAX_MESSAGE_CONTENT_CHARS} 字符）"),
+    )
+}
 
 /// Routes for the `/api` surface (state is attached by [`super::router`]).
 pub fn router() -> Router<Arc<WebState>> {
@@ -167,6 +178,32 @@ pub(crate) fn load_transcript_values(path: &FsPath) -> Result<Option<Vec<Value>>
         messages.push(value);
     }
     Ok(Some(messages))
+}
+
+/// Lenient transcript loader for session list/detail: malformed lines are skipped and
+/// reported through the returned `corrupt` flag instead of failing the whole session.
+/// I/O errors other than `NotFound` still surface as `Err`.
+fn load_transcript_values_lenient(
+    path: &FsPath,
+) -> Result<Option<(Vec<Value>, bool)>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("cannot read transcript {}: {err}", path.display())),
+    };
+    let mut messages = Vec::new();
+    let mut corrupt = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(line) {
+            Ok(value) if value.is_object() => messages.push(value),
+            _ => corrupt = true,
+        }
+    }
+    Ok(Some((messages, corrupt)))
 }
 
 /// Tags wrapping synthetic user-role messages that must never be treated as real user text
@@ -317,6 +354,7 @@ fn session_summary(
     custom_title: bool,
     project_id: Option<&str>,
     project_name: Option<&str>,
+    corrupt: bool,
 ) -> Value {
     json!({
         "id": id,
@@ -326,6 +364,7 @@ fn session_summary(
         "custom_title": custom_title,
         "project_id": project_id,
         "project_name": project_name,
+        "corrupt": corrupt,
     })
 }
 
@@ -370,7 +409,7 @@ async fn list_sessions(
         }
     }
 
-    let mut sessions: Vec<(String, String, u64, usize, bool, Option<String>)> = Vec::new();
+    let mut sessions: Vec<(String, String, u64, usize, bool, Option<String>, bool)> = Vec::new();
     for id in &ids {
         let transcript_path = match session::transcript_path(&state.session_dir, id) {
             Ok(path) => path,
@@ -381,9 +420,13 @@ async fn list_sessions(
         if !has_transcript && meta.is_none() {
             continue;
         }
+        let mut corrupt = false;
         let messages = if has_transcript {
-            match load_transcript_values(&transcript_path) {
-                Ok(Some(messages)) => messages,
+            match load_transcript_values_lenient(&transcript_path) {
+                Ok(Some((messages, transcript_corrupt))) => {
+                    corrupt = transcript_corrupt;
+                    messages
+                }
                 Ok(None) => {
                     if meta.is_none() {
                         continue;
@@ -391,7 +434,7 @@ async fn list_sessions(
                     Vec::new()
                 }
                 Err(err) => {
-                    tracing::debug!(path = %transcript_path.display(), %err, "skipping corrupt session file");
+                    tracing::debug!(path = %transcript_path.display(), %err, "skipping unreadable session file");
                     continue;
                 }
             }
@@ -435,13 +478,14 @@ async fn list_sessions(
             messages.len(),
             custom_title,
             effective_project_id,
+            corrupt,
         ));
     }
 
     sessions.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
     let rows: Vec<Value> = sessions
         .iter()
-        .map(|(id, title, updated_at, count, custom_title, project_id)| {
+        .map(|(id, title, updated_at, count, custom_title, project_id, corrupt)| {
             let project_name = state.project_name(project_id.as_deref());
             session_summary(
                 id,
@@ -451,6 +495,7 @@ async fn list_sessions(
                 *custom_title,
                 project_id.as_deref(),
                 project_name.as_deref(),
+                *corrupt,
             )
         })
         .collect();
@@ -524,6 +569,21 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
     let mut compact_threshold = state.config_snapshot().auto_compact_threshold_tokens;
     let mut ctx_output_schema: Option<Value> = None;
     let mut ctx_structured_output: Option<Value> = None;
+    // Read the existing slot only (never create one from a GET); `running` lets clients
+    // initialize the stop button when switching back to an active session.
+    let running = slot
+        .as_ref()
+        .is_some_and(|slot| slot.running.load(Ordering::SeqCst));
+    let has_pending = match &slot {
+        Some(slot) => {
+            let coord = slot.coord.lock().await;
+            !coord.interrupts.is_empty()
+                || !slot.inbox.lock().await.is_empty()
+                || super::runner::has_pending_rich(slot)
+                || slot.tasks.has_pending_model_messages()
+        }
+        None => false,
+    };
     if let Some(slot) = &slot {
         let guard = slot.ctx.lock().await;
         if let Some(ctx) = guard.as_ref() {
@@ -534,8 +594,8 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
         }
     }
 
-    match load_transcript_values(&path) {
-        Ok(Some(messages)) => {
+    match load_transcript_values_lenient(&path) {
+        Ok(Some((messages, corrupt))) => {
             let title = match &meta {
                 Some(m) if !m.title.trim().is_empty() => m.title.clone(),
                 _ => extract_title(&messages),
@@ -564,7 +624,10 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
             } else {
                 Value::Null
             };
-            Json(json!({
+            if corrupt {
+                tracing::warn!(session_id = %id, path = %path.display(), "session transcript is corrupt; serving recovered messages");
+            }
+            let mut body = json!({
                 "id": id,
                 "title": title,
                 "updated_at": updated_at,
@@ -578,8 +641,15 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
                 "interrupted_reason": interrupted_reason,
                 "output_schema": ctx_output_schema,
                 "structured_output": ctx_structured_output,
-            }))
-            .into_response()
+                "running": running,
+                "has_pending": has_pending,
+                "corrupt": corrupt,
+                "transcript_corrupt": corrupt,
+            });
+            if corrupt {
+                body["warning"] = json!("会话记录部分损坏，已跳过无法解析的行");
+            }
+            Json(body).into_response()
         }
         Ok(None) => {
             // A session created via `POST /api/projects/{id}/sessions` has only a
@@ -615,6 +685,10 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
                 "interrupted_reason": Value::Null,
                 "output_schema": Value::Null,
                 "structured_output": Value::Null,
+                "running": running,
+                "has_pending": has_pending,
+                "corrupt": false,
+                "transcript_corrupt": false,
             }))
             .into_response()
         }
@@ -812,9 +886,15 @@ async fn post_message(
     let Json(body) = match payload {
         Ok(json) => json,
         Err(rejection) => {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                return message_too_long_error();
+            }
             return json_error(StatusCode::BAD_REQUEST, rejection.body_text());
         }
     };
+    if body.content.chars().count() > MAX_MESSAGE_CONTENT_CHARS {
+        return message_too_long_error();
+    }
     if body.content.trim().is_empty()
         && body.attachments.as_ref().is_none_or(|items| items.is_empty())
     {
@@ -940,8 +1020,17 @@ async fn post_message(
         // A run (or the supervisor's transition between runs) owns the session.
         if let Some(message) = rich_message {
             // Rich messages with attachments run as their own next user turn after the
-            // current run finishes (never flattened into the string inbox).
-            push_pending_rich(&slot, message, client_id, body.mode.as_deref().unwrap_or("queue"));
+            // current run finishes (never flattened into the string inbox). `mode:"interrupt"`
+            // cancels the current turn just like a plain-text interrupt; the supervisor then
+            // starts the pending rich message as its next run (`trigger:"interrupt"`).
+            let rich_mode = match mode {
+                MessageMode::Interrupt => "interrupt",
+                MessageMode::Queue => "queue",
+            };
+            push_pending_rich(&slot, message, client_id, rich_mode);
+            if mode == MessageMode::Interrupt {
+                slot.cancel.store(true, Ordering::SeqCst);
+            }
             if let Some(model) = requested_model {
                 coord.pending_model = Some(model);
             }
@@ -951,8 +1040,13 @@ async fn post_message(
             drop(coord);
             return Json(json!({ "accepted": "queued", "session_id": id })).into_response();
         }
-        let skills = SkillRegistry::new(&state.cwd);
-        let expanded = expand_slash_command(&skills, &state.cwd, &content)
+        // Slash expansion must use the session's effective working directory (project cwd),
+        // matching the idle run path; the global configured cwd may lack the session's
+        // project skills.
+        let meta = session_meta::load(&state.session_dir, &id);
+        let effective_cwd = state.effective_session_cwd(meta.as_ref());
+        let skills = SkillRegistry::new(&effective_cwd);
+        let expanded = expand_slash_command(&skills, &effective_cwd, &content)
             .await
             .unwrap_or(content);
         match mode {
@@ -1397,10 +1491,29 @@ fn sse_event_frame(value: &Value) -> Option<(u64, Event)> {
     Some((seq, event))
 }
 
-/// Session-level event stream. `?since=<seq>` first replays buffered events with `seq > since`
-/// (in order), then streams live events; without `since` only live events are sent. Every
-/// frame carries `id: <seq>`. A lagging broadcast receiver closes the stream so the client
-/// reconnects with `since=<lastSeq>`.
+/// Whether `id` refers to an existing session: a persisted transcript or metadata file, or an
+/// already-running in-memory slot. Used to reject forged ids without creating a slot.
+fn session_exists(state: &WebState, id: &str) -> bool {
+    let has_transcript = session::transcript_path(&state.session_dir, id)
+        .ok()
+        .is_some_and(|path| path.is_file());
+    if has_transcript || session_meta::load(&state.session_dir, id).is_some() {
+        return true;
+    }
+    let sessions = state
+        .sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    sessions.get(id).is_some_and(|slot| !slot.is_deleted())
+}
+
+/// Session-level event stream. Every connection starts with a `hello` frame carrying the
+/// server process `epoch` and known `last_seq` (plus `reset: true` when the client's `since`
+/// is ahead of the server's log or its `epoch` query differs, indicating a restart). With
+/// `?since=<seq>` buffered events with `seq > since` are replayed before live events; without
+/// `since` only live events follow the hello frame. Every event frame carries `id: <seq>`.
+/// A lagging broadcast receiver recovers from the ring buffer; a dropped client closes the
+/// forwarder promptly via [`mpsc::Sender::closed`].
 async fn session_events(
     State(state): State<Arc<WebState>>,
     Path(id): Path<String>,
@@ -1421,15 +1534,32 @@ async fn session_events(
             }
         },
     };
+    if !session_exists(&state, &id) {
+        return json_error(StatusCode::NOT_FOUND, "session not found");
+    }
     // Creating the slot also kicks off its task watcher (initial `tasks` snapshot).
     let slot = state.slot(&id);
     // Subscribe before reading the replay snapshot; dedupe by sequence below.
     let mut rx = slot.events.subscribe();
-    let replay = match since {
-        Some(seq) => slot.events.replay_since(seq),
-        None => Vec::new(),
-    };
+    let (server_last_seq, replay) = slot.events.snapshot_since(since);
+    let epoch = super::events::process_epoch();
+    let client_epoch = query
+        .get("epoch")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty());
+    let reset = since.is_some_and(|seq| seq > server_last_seq)
+        || client_epoch.is_some_and(|client| client != epoch);
+    let mut hello = json!({
+        "type": "hello",
+        "epoch": epoch,
+        "last_seq": server_last_seq,
+    });
+    if reset {
+        hello["reset"] = json!(true);
+    }
     let (out_tx, out_rx) = mpsc::channel::<Result<Event, Infallible>>(256);
+    // Queue the hello frame first so clients always see it before any replay/live event.
+    let _ = out_tx.try_send(Ok(Event::default().data(hello.to_string())));
     let events_log = std::sync::Arc::clone(&slot.events);
     tokio::spawn(async move {
         // Emit the replay in order, then skip live events already covered by it; brand-new
@@ -1451,31 +1581,36 @@ async fn session_events(
             }
         }
         loop {
-            match rx.recv().await {
-                Ok(value) => {
-                    if let Some(item) = emit(value, &mut last_seq)
-                        && out_tx.send(item).await.is_err()
-                    {
-                        return;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    // Recover missed events from the persistent session ring buffer instead of
-                    // dropping the SSE connection (e.g. when many subagents stream concurrently
-                    // or a browser tab was throttled in the background). `emit` deduplicates any
-                    // events already covered by `last_seq` and skips backlog items still inside
-                    // `rx` that were just replayed. `replay_since` and broadcast share capacity,
-                    // so events newer than last_seq cannot be lost in both buffers at once.
-                    tracing::debug!(session_id = %id, skipped, "session event subscriber lagged; recovering from ring buffer");
-                    for value in events_log.replay_since(last_seq) {
+            tokio::select! {
+                biased;
+                // Client disconnected: stop promptly even when no events are arriving.
+                _ = out_tx.closed() => return,
+                result = rx.recv() => match result {
+                    Ok(value) => {
                         if let Some(item) = emit(value, &mut last_seq)
                             && out_tx.send(item).await.is_err()
                         {
                             return;
                         }
                     }
-                }
-                Err(broadcast::error::RecvError::Closed) => return,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        // Recover missed events from the persistent session ring buffer instead of
+                        // dropping the SSE connection (e.g. when many subagents stream concurrently
+                        // or a browser tab was throttled in the background). `emit` deduplicates any
+                        // events already covered by `last_seq` and skips backlog items still inside
+                        // `rx` that were just replayed. `replay_since` and broadcast share capacity,
+                        // so events newer than last_seq cannot be lost in both buffers at once.
+                        tracing::debug!(session_id = %id, skipped, "session event subscriber lagged; recovering from ring buffer");
+                        for value in events_log.replay_since(last_seq) {
+                            if let Some(item) = emit(value, &mut last_seq)
+                                && out_tx.send(item).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
             }
         }
     });
@@ -1629,4 +1764,509 @@ async fn agent_transcript(
         "messages": messages,
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::testing::{ScriptedProvider, ScriptedReply, TempDir, end_turn_reply};
+    use crate::config::Config;
+    use crate::mcp::McpManager;
+    use crate::providers::{
+        LlmError, LlmProvider, LlmTurnRequest, LlmTurnResponse, TextCallback, ThinkingCallback,
+    };
+    use crate::tools::ToolRegistry;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    fn test_config(dir: &TempDir) -> Config {
+        Config {
+            model: "test-model".into(),
+            cwd: dir.path().to_path_buf(),
+            session_dir: Some(dir.path().join("sessions")),
+            wait_background_on_end: false,
+            traffic_persist: false,
+            ..Config::default()
+        }
+    }
+
+    fn state_with(
+        dir: &TempDir,
+        provider: Arc<dyn LlmProvider>,
+    ) -> Arc<WebState> {
+        Arc::new(WebState::new(
+            test_config(dir),
+            provider,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        ))
+    }
+
+    /// Scripted provider that blocks once on its first call (to hold a session active) and
+    /// serves subsequent calls immediately.
+    struct BlockingProvider {
+        inner: ScriptedProvider,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        calls: AtomicUsize,
+    }
+
+    impl BlockingProvider {
+        fn new(replies: Vec<ScriptedReply>) -> Self {
+            Self {
+                inner: ScriptedProvider::new(replies),
+                started: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::new(tokio::sync::Notify::new()),
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for BlockingProvider {
+        async fn stream_turn<'a>(
+            &'a self,
+            req: LlmTurnRequest<'a>,
+            on_text: TextCallback<'a>,
+            on_thinking: ThinkingCallback<'a>,
+        ) -> Result<LlmTurnResponse, LlmError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.stream_turn(req, on_text, on_thinking).await
+        }
+    }
+
+    fn write_session_meta(state: &WebState, id: &str, cwd: Option<&std::path::Path>) -> String {
+        let cwd = cwd
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| state.cwd.to_string_lossy().into_owned());
+        let meta = session_meta::SessionMeta::fresh(id, "测试会话", cwd)
+            .with_project_id(state.projects.default_project_id());
+        session_meta::save(&state.session_dir, &meta).unwrap();
+        id.to_string()
+    }
+
+    fn get_request(uri: &str) -> Request<Body> {
+        Request::builder().uri(uri).body(Body::empty()).unwrap()
+    }
+
+    fn post_json_request(uri: &str, body: Value) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    }
+
+    async fn send(app: &Router, request: Request<Body>) -> (StatusCode, String) {
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn send_json(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
+        let (status, body) = send(app, request).await;
+        let value = serde_json::from_str(&body)
+            .unwrap_or_else(|err| panic!("expected JSON body, got {err}: {body}"));
+        (status, value)
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if condition() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_for_done_count(state: &Arc<WebState>, id: &str, count: usize) -> Vec<Value> {
+        let ok = wait_until(
+            || {
+                state
+                    .slot(id)
+                    .events
+                    .replay_since(0)
+                    .iter()
+                    .filter(|event| event["type"] == "done")
+                    .count()
+                    >= count
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+        let log = state.slot(id).events.replay_since(0);
+        assert!(ok, "timed out waiting for {count} done events: {log:?}");
+        log
+    }
+
+    struct AttachmentCleanup(PathBuf);
+    impl Drop for AttachmentCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn rich_interrupt_cancels_current_run_and_starts_attachment_turn_next() {
+        let dir = TempDir::new("api-rich-interrupt");
+        let provider = Arc::new(BlockingProvider::new(vec![
+            end_turn_reply("cancelled reply"),
+            end_turn_reply("rich reply"),
+            end_turn_reply("unused title reply"),
+        ]));
+        let state = state_with(&dir, provider.clone());
+        let app = crate::web::router(Arc::clone(&state));
+        let id = write_session_meta(&state, "rich-int-sess", None);
+
+        let att_dir = session_meta::attachments_root_dir().join(&id);
+        std::fs::create_dir_all(&att_dir).unwrap();
+        let _cleanup = AttachmentCleanup(att_dir.clone());
+        std::fs::write(att_dir.join("att1"), b"hello attachment").unwrap();
+
+        // Start a run that blocks inside the provider.
+        let (status, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "long initial task"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["accepted"], "started");
+        tokio::time::timeout(Duration::from_secs(5), provider.started.notified())
+            .await
+            .expect("initial run never reached provider");
+
+        // Attachment + mode interrupt while busy: queued as a rich interrupt AND cancels the
+        // current run just like a plain-text interrupt.
+        let (status, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{id}/messages"),
+                json!({
+                    "content": "look at this",
+                    "mode": "interrupt",
+                    "client_id": "rich-int-1",
+                    "attachments": [{
+                        "id": "att1",
+                        "filename": "note.txt",
+                        "media_type": "text/plain"
+                    }]
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["accepted"], "queued", "{body}");
+        assert!(
+            state.slot(&id).cancel.load(Ordering::SeqCst),
+            "rich interrupt must set the current run's cancel flag"
+        );
+        provider.release.notify_one();
+
+        let log = wait_for_done_count(&state, &id, 2).await;
+        let dones: Vec<&Value> = log.iter().filter(|e| e["type"] == "done").collect();
+        assert_eq!(dones[0]["cancelled"], true, "{log:?}");
+        assert_eq!(dones[1]["ok"], true, "{log:?}");
+        let starts: Vec<&Value> = log
+            .iter()
+            .filter(|e| e["type"] == "run_start")
+            .collect();
+        assert_eq!(starts.len(), 2, "{log:?}");
+        assert_eq!(starts[0]["trigger"], "user");
+        assert_eq!(starts[1]["trigger"], "interrupt");
+        assert_eq!(starts[1]["client_id"], "rich-int-1");
+
+        let seen = provider.inner.seen();
+        assert!(seen.len() >= 2, "expected initial + rich interrupt runs: {}", seen.len());
+        let second = seen[1].messages.to_string();
+        assert!(second.contains("look at this"), "{second}");
+        assert!(second.contains("[附件] note.txt"), "{second}");
+        assert!(
+            !second.contains("long initial task"),
+            "interrupt must replace the cancelled prompt: {second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_detail_reports_running_without_creating_slots() {
+        let dir = TempDir::new("api-session-running");
+        let provider = Arc::new(BlockingProvider::new(vec![
+            end_turn_reply("reply"),
+            end_turn_reply("unused title reply"),
+        ]));
+        let state = state_with(&dir, provider.clone());
+        let app = crate::web::router(Arc::clone(&state));
+        let id = write_session_meta(&state, "run-detail-sess", None);
+        let meta_only = write_session_meta(&state, "meta-only-sess", None);
+
+        // Detail of a meta-only session must not create a runtime slot.
+        let (status, detail) = send_json(
+            &app,
+            get_request(&format!("/api/sessions/{meta_only}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["running"], false);
+        assert!(
+            !state
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&meta_only),
+            "GET session detail must not create a slot"
+        );
+
+        let (status, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "start running"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        tokio::time::timeout(Duration::from_secs(5), provider.started.notified())
+            .await
+            .expect("run never reached provider");
+
+        let (status, detail) =
+            send_json(&app, get_request(&format!("/api/sessions/{id}"))).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["running"], true, "running session detail: {detail}");
+
+        provider.release.notify_one();
+        wait_for_done_count(&state, &id, 1).await;
+        let (status, detail) =
+            send_json(&app, get_request(&format!("/api/sessions/{id}"))).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["running"], false, "idle session detail: {detail}");
+    }
+
+    #[tokio::test]
+    async fn message_content_over_limit_returns_chinese_413() {
+        let dir = TempDir::new("api-content-limit");
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let state = state_with(&dir, provider);
+        let app = crate::web::router(Arc::clone(&state));
+        let id = write_session_meta(&state, "limit-sess", None);
+        let expected_error = format!("消息内容过长（上限 {MAX_MESSAGE_CONTENT_CHARS} 字符）");
+
+        // Just over the character limit (body still below axum's 2 MiB default).
+        let content = "a".repeat(MAX_MESSAGE_CONTENT_CHARS + 1);
+        let (status, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": content}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+        assert_eq!(body, json!({"error": expected_error}));
+
+        // Far over the limit (> 2 MiB body): the body-limit extractor rejection is mapped to
+        // the same readable Chinese error instead of the English axum rejection text.
+        let huge = "b".repeat(2_200_000);
+        let (status, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": huge}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+        assert_eq!(body, json!({"error": expected_error}));
+
+        assert!(
+            !state
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&id),
+            "oversized messages must be rejected before creating a slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_branch_slash_expansion_uses_session_effective_cwd() {
+        let dir = TempDir::new("api-queue-slash");
+        let project_cwd = dir.path().join("project-a");
+        let skill_dir = project_cwd.join(".0xsy").join("skills").join("greet");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: greet\ndescription: project greet skill\n---\nHello from project skill: $ARGUMENTS\n",
+        )
+        .unwrap();
+
+        let provider = Arc::new(BlockingProvider::new(vec![
+            end_turn_reply("first reply"),
+            end_turn_reply("skill reply"),
+            end_turn_reply("unused title reply"),
+        ]));
+        let state = state_with(&dir, provider.clone());
+        let app = crate::web::router(Arc::clone(&state));
+        let id = write_session_meta(&state, "queue-slash-sess", Some(&project_cwd));
+
+        let (status, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "long initial task"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        tokio::time::timeout(Duration::from_secs(5), provider.started.notified())
+            .await
+            .expect("initial run never reached provider");
+
+        let (status, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "/greet world"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["accepted"], "queued", "{body}");
+        provider.release.notify_one();
+
+        wait_for_done_count(&state, &id, 2).await;
+        let seen = provider.inner.seen();
+        assert!(seen.len() >= 2, "expected initial + queued run: {}", seen.len());
+        let queued_request = seen[1].messages.to_string();
+        assert!(
+            queued_request.contains("Hello from project skill: world"),
+            "queued slash command must expand using the session project cwd: {queued_request}"
+        );
+        assert!(
+            !queued_request.contains("/greet world"),
+            "raw slash command should have been expanded: {queued_request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_transcript_detail_degrades_to_recovered_messages_with_marker() {
+        let dir = TempDir::new("api-corrupt-detail");
+        let state = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])));
+        let app = crate::web::router(Arc::clone(&state));
+        let id = write_session_meta(&state, "corrupt-detail-sess", None);
+        let path = session::transcript_path(&state.session_dir, &id).unwrap();
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"role\":\"user\",\"content\":\"recoverable prompt\"}\n",
+                "{not valid json\n",
+                "{\"role\":\"assistant\",\"content\":\"recoverable reply\"}\n"
+            ),
+        )
+        .unwrap();
+
+        let (status, detail) =
+            send_json(&app, get_request(&format!("/api/sessions/{id}"))).await;
+        assert_eq!(status, StatusCode::OK, "corrupt transcript must degrade, not 500: {detail}");
+        assert_eq!(detail["corrupt"], true);
+        assert_eq!(detail["transcript_corrupt"], true);
+        assert!(detail["warning"].is_string(), "{detail}");
+        assert_eq!(
+            detail["messages"].as_array().unwrap().len(),
+            2,
+            "valid lines are recovered: {detail}"
+        );
+        assert_eq!(detail["title"], "测试会话");
+
+        // A fully corrupt transcript without metadata still answers 200 with empty messages.
+        let all_corrupt = "all-corrupt-sess";
+        std::fs::write(
+            session::transcript_path(&state.session_dir, all_corrupt).unwrap(),
+            "{broken\nstill broken\n",
+        )
+        .unwrap();
+        let (status, detail) =
+            send_json(&app, get_request(&format!("/api/sessions/{all_corrupt}"))).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["corrupt"], true);
+        assert_eq!(detail["messages"], json!([]));
+        assert_eq!(detail["title"], DEFAULT_TITLE);
+    }
+
+    #[tokio::test]
+    async fn continue_while_active_does_not_publish_synthetic_user_message() {
+        let dir = TempDir::new("api-continue-active");
+        let provider = Arc::new(BlockingProvider::new(vec![
+            end_turn_reply("first reply"),
+            end_turn_reply("continued reply"),
+            end_turn_reply("unused title reply"),
+        ]));
+        let state = state_with(&dir, provider.clone());
+        let app = crate::web::router(Arc::clone(&state));
+        let id = write_session_meta(&state, "continue-active-sess", None);
+
+        let (status, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "first question"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        tokio::time::timeout(Duration::from_secs(5), provider.started.notified())
+            .await
+            .expect("initial run never reached provider");
+
+        // POST /continue while the session is active queues the synthetic continue prompt.
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/sessions/{id}/continue"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = send_json(&app, request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+        provider.release.notify_one();
+
+        let log = wait_for_done_count(&state, &id, 2).await;
+        assert!(
+            log.iter()
+                .any(|e| e["type"] == "run_start" && e["trigger"] == "continuation"),
+            "continue must drive a continuation run: {log:?}"
+        );
+        assert!(
+            !log.iter().any(|e| {
+                e["type"] == "user_message"
+                    && e["text"]
+                        .as_str()
+                        .is_some_and(|text| text.trim() == session_meta::CONTINUE_PROMPT)
+            }),
+            "CONTINUE_PROMPT must not be published as a user_message event: {log:?}"
+        );
+        let seen = provider.inner.seen();
+        assert_eq!(seen.len(), 2, "initial + continuation run: {seen:?}");
+        assert!(
+            seen[1].messages.to_string().contains(session_meta::CONTINUE_PROMPT),
+            "continuation turn should still receive the synthetic prompt"
+        );
+    }
 }

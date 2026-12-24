@@ -747,6 +747,7 @@ async fn session_list_orders_by_updated_at_and_skips_corrupt_or_invalid_files() 
     let now = SystemTime::now();
     set_modified(&sessions.join("older.jsonl"), now - Duration::from_secs(3600));
     set_modified(&sessions.join("newer.jsonl"), now - Duration::from_secs(60));
+    set_modified(&sessions.join("corrupt.jsonl"), now - Duration::from_secs(7200));
 
     let app = router(state);
     let (status, _, body) = send(app, get_request("/api/sessions")).await;
@@ -754,11 +755,15 @@ async fn session_list_orders_by_updated_at_and_skips_corrupt_or_invalid_files() 
     let json: Value = serde_json::from_str(&body).unwrap();
     let list = json["sessions"].as_array().unwrap();
     let ids: Vec<&str> = list.iter().filter_map(|session| session["id"].as_str()).collect();
-    assert_eq!(ids, vec!["newer", "older"], "{body}");
+    assert_eq!(ids, vec!["newer", "older", "corrupt"], "{body}");
     assert_eq!(list[0]["title"], "Newer title");
     assert_eq!(list[0]["message_count"], 2);
     assert_eq!(list[1]["title"], "Older title");
     assert_eq!(list[1]["message_count"], 1);
+    // A corrupt transcript no longer drops the whole session from the list: it is shown
+    // with recovered (zero) messages and a corrupt marker instead of breaking the listing.
+    assert_eq!(list[2]["message_count"], 0);
+    assert_eq!(list[2]["corrupt"], true);
     let newer_ts = list[0]["updated_at"].as_u64().unwrap();
     let older_ts = list[1]["updated_at"].as_u64().unwrap();
     assert!(newer_ts > older_ts, "{newer_ts} vs {older_ts}");
@@ -1048,7 +1053,7 @@ fn event_to_json_maps_every_agent_event_variant() {
 }
 
 #[tokio::test]
-async fn api_sets_permissive_cors_headers_and_answers_preflight() {
+async fn cross_origin_protection_rejects_unknown_origins_and_allows_same_origin() {
     let dir = TempDir::new("web-cors");
     let state = state_with(
         &dir,
@@ -1056,12 +1061,140 @@ async fn api_sets_permissive_cors_headers_and_answers_preflight() {
         Arc::new(ScriptedProvider::new(vec![])),
         ToolRegistry::new(),
     );
-    let app = router(state);
+    let app = router_with_cors_origins(state, vec![]);
 
-    // Simple cross-origin GET gets the wildcard header.
+    // No Origin header (curl / tests / same-origin navigation): allowed, no CORS headers.
+    let request = Request::builder()
+        .uri("/api/meta")
+        .header("host", "127.0.0.1:18080")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers().get("access-control-allow-origin").is_none());
+
+    // Same-origin GET: Origin matches Host (localhost/127.0.0.1 equivalent on the same port).
+    for (origin, host) in [
+        ("http://localhost:18080", "localhost:18080"),
+        ("http://127.0.0.1:18080", "127.0.0.1:18080"),
+        ("http://127.0.0.1:18080", "localhost:18080"),
+        ("http://localhost:18080", "127.0.0.1:18080"),
+    ] {
+        let request = Request::builder()
+            .uri("/api/meta")
+            .header("origin", origin)
+            .header("host", host)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{origin} vs {host}");
+        assert!(response.headers().get("access-control-allow-origin").is_none());
+    }
+
+    // Same-origin POST is allowed.
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/projects")
+        .header("content-type", "application/json")
+        .header("origin", "http://localhost:18080")
+        .header("host", "localhost:18080")
+        .body(Body::from(r#"{"name":"same-origin"}"#))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Unknown cross-origin read/write/delete methods are rejected with 403 JSON and no ACAO.
+    for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+        let request = Request::builder()
+            .method(method)
+            .uri("/api/meta")
+            .header("origin", "http://evil.example")
+            .header("host", "127.0.0.1:18080")
+            .body(Body::from("{}"))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method}");
+        assert!(response.headers().get("access-control-allow-origin").is_none());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["error"],
+            "cross-origin request rejected"
+        );
+    }
+
+    // Unknown-origin preflight is rejected and gets no permissive headers.
+    let request = Request::builder()
+        .method("OPTIONS")
+        .uri("/api/sessions/some-id/messages")
+        .header("origin", "http://evil.example")
+        .header("host", "127.0.0.1:18080")
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-headers", "content-type")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(response.headers().get("access-control-allow-origin").is_none());
+
+    // `Sec-Fetch-Site: cross-site` without Origin is rejected too.
+    let request = Request::builder()
+        .uri("/api/meta")
+        .header("sec-fetch-site", "cross-site")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(request).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // SSE endpoints follow the same rules: evil Origin rejected, same-origin streams pass.
+    let request = Request::builder()
+        .uri("/api/sessions/ghost/events")
+        .header("origin", "http://evil.example")
+        .header("host", "localhost:18080")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(request).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let request = Request::builder()
+        .uri("/api/sessions/ghost/events")
+        .header("origin", "http://localhost:18080")
+        .header("host", "127.0.0.1:18080")
+        .header("sec-fetch-site", "same-origin")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_ne!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "same-origin SSE must pass the CORS guard"
+    );
+}
+
+#[tokio::test]
+async fn cors_whitelist_allows_configured_origin_only() {
+    let dir = TempDir::new("web-cors-whitelist");
+    let state = state_with(
+        &dir,
+        test_config(&dir),
+        Arc::new(ScriptedProvider::new(vec![])),
+        ToolRegistry::new(),
+    );
+    let app = router_with_cors_origins(
+        state,
+        vec![
+            "http://localhost:3000".to_string(),
+            "https://dev.example.test".to_string(),
+        ],
+    );
+
+    // Whitelisted GET gets ACAO + Vary: Origin.
     let request = Request::builder()
         .uri("/api/meta")
         .header("origin", "http://localhost:3000")
+        .header("host", "127.0.0.1:18080")
         .body(Body::empty())
         .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
@@ -1071,10 +1204,18 @@ async fn api_sets_permissive_cors_headers_and_answers_preflight() {
             .headers()
             .get("access-control-allow-origin")
             .and_then(|value| value.to_str().ok()),
-        Some("*")
+        Some("http://localhost:3000")
+    );
+    assert!(
+        response
+            .headers()
+            .get("vary")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .contains("Origin")
     );
 
-    // JSON POSTs from `next dev` trigger a preflight.
+    // Whitelisted preflight succeeds with allowed methods/headers.
     let request = Request::builder()
         .method("OPTIONS")
         .uri("/api/sessions/some-id/messages")
@@ -1083,15 +1224,96 @@ async fn api_sets_permissive_cors_headers_and_answers_preflight() {
         .header("access-control-request-headers", "content-type")
         .body(Body::empty())
         .unwrap();
-    let response = app.oneshot(request).await.unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
     assert!(response.status().is_success(), "preflight status {}", response.status());
     assert_eq!(
         response
             .headers()
             .get("access-control-allow-origin")
             .and_then(|value| value.to_str().ok()),
-        Some("*")
+        Some("http://localhost:3000")
     );
+    assert!(
+        response
+            .headers()
+            .get("access-control-allow-methods")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .contains("POST")
+    );
+    assert!(
+        response
+            .headers()
+            .get("access-control-allow-headers")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .contains("content-type")
+    );
+
+    // Whitelisted POST is allowed and gets ACAO.
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/projects")
+        .header("content-type", "application/json")
+        .header("origin", "http://localhost:3000")
+        .body(Body::from(r#"{"name":"from-dev"}"#))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|value| value.to_str().ok()),
+        Some("http://localhost:3000")
+    );
+
+    // Non-whitelisted origin is still rejected even when a whitelist is configured.
+    let request = Request::builder()
+        .uri("/api/meta")
+        .header("origin", "http://evil.example")
+        .header("host", "127.0.0.1:18080")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(response.headers().get("access-control-allow-origin").is_none());
+}
+
+#[test]
+fn cors_origin_parsing_and_host_matching_rules() {
+    let origin = super::parse_origin("http://LOCALHOST:18080").unwrap();
+    assert_eq!(origin.host, "localhost");
+    assert_eq!(origin.port, 18080);
+    assert!(super::parse_origin("http://evil.example/path").is_none());
+    assert!(super::parse_origin("null").is_none());
+    assert!(super::parse_origin("javascript:alert(1)").is_none());
+    assert_eq!(super::parse_origin("https://example.com").unwrap().port, 443);
+
+    assert!(super::origin_matches_host(
+        &origin,
+        Some("127.0.0.1:18080")
+    ));
+    assert!(!super::origin_matches_host(&origin, Some("127.0.0.1:9090")));
+    assert!(!super::origin_matches_host(
+        &origin,
+        Some("evil.example:18080")
+    ));
+    let default_http = super::parse_origin("http://example.com").unwrap();
+    assert!(super::origin_matches_host(&default_http, Some("example.com")));
+    assert!(!super::origin_matches_host(
+        &default_http,
+        Some("example.com:8080")
+    ));
+
+    let allowed = super::parse_allowed_origins(&[
+        "http://localhost:3000".into(),
+        "http://localhost:3000".into(),
+        "not-an-origin".into(),
+        "https://dev.example.test".into(),
+    ]);
+    assert_eq!(allowed.len(), 2);
+    assert!(allowed.contains(&super::parse_origin("http://LOCALHOST:3000").unwrap()));
 }
 
 #[tokio::test]
@@ -1109,6 +1331,54 @@ async fn root_without_frontend_serves_helpful_text() {
     assert!(content_type.unwrap_or_default().starts_with("text/plain"));
     assert!(body.contains("frontend not built"), "{body}");
     assert!(body.contains("npm run build:static"), "{body}");
+}
+
+#[tokio::test]
+async fn bare_api_paths_return_json_404_with_and_without_frontend() {
+    // Without static frontend.
+    let dir = TempDir::new("web-api-404");
+    let state = state_with(
+        &dir,
+        test_config(&dir),
+        Arc::new(ScriptedProvider::new(vec![])),
+        ToolRegistry::new(),
+    );
+    let app = router(state);
+    for uri in ["/api", "/api/", "/api?x=1", "/api/nonexistent"] {
+        let (status, content_type, body) = send(app.clone(), get_request(uri)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        assert!(
+            content_type.unwrap_or_default().contains("application/json"),
+            "{uri}: expected JSON content-type, got {body}"
+        );
+        assert_eq!(body_json(&body)["error"], "not found", "{uri}");
+    }
+
+    // With a static SPA directory: `/api` and `/api/` must still be JSON 404, never index.html.
+    let static_dir = dir.path().join("out");
+    std::fs::create_dir_all(&static_dir).unwrap();
+    std::fs::write(static_dir.join("index.html"), "<html>INDEX</html>").unwrap();
+    let state = Arc::new(WebState::new(
+        test_config(&dir),
+        Arc::new(ScriptedProvider::new(vec![])),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(McpManager::empty()),
+        Some(static_dir),
+    ));
+    let app = router(state);
+    for uri in ["/api", "/api/", "/api?x=1", "/api/nonexistent"] {
+        let (status, content_type, body) = send(app.clone(), get_request(uri)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        assert!(
+            content_type.unwrap_or_default().contains("application/json"),
+            "{uri}: expected JSON content-type, got {body}"
+        );
+        assert!(!body.contains("INDEX"), "{uri} must not fall back to SPA: {body}");
+        assert_eq!(body_json(&body)["error"], "not found", "{uri}");
+    }
+    let (status, _, body) = send(app, get_request("/sessions/abc")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("INDEX"), "SPA fallback still works: {body}");
 }
 
 #[tokio::test]
@@ -2747,9 +3017,34 @@ async fn session_events_endpoint_replays_since_and_streams_live_only_without_sin
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].is_string());
 
-    // Opening the stream for a missing session creates the slot; the watcher publishes an
-    // initial `tasks` snapshot (with seq 1) which is replayed with `since=0`.
+    // Unknown session (no meta, no transcript, no slot) -> 404 and no slot is created.
+    let (status, _, body) =
+        send(app.clone(), get_request("/api/sessions/ev-missing/events?since=0")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].is_string());
+    assert!(
+        !state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key("ev-missing"),
+        "SSE must not create a slot for an unknown session"
+    );
+
+    // Opening the stream for an existing session: the first frame is always `hello` (process
+    // epoch + known last_seq), followed by the watcher's initial `tasks` snapshot replay.
+    let _fresh_slot = state.slot("ev-fresh");
     let mut fresh = SseReader::open(&app, "/api/sessions/ev-fresh/events?since=0").await;
+    let (hello_id, hello) = fresh.next_event().await;
+    assert_eq!(hello["type"], "hello", "{hello}");
+    assert_eq!(hello_id, None, "hello frame has no SSE id");
+    let epoch = hello["epoch"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .expect("hello carries a non-empty epoch")
+        .to_string();
+    assert!(hello["last_seq"].is_u64(), "{hello}");
+    assert!(hello.get("reset").is_none(), "since=0 is never ahead: {hello}");
     let (frame_id, initial) = fresh.next_event().await;
     assert_eq!(initial["type"], "tasks");
     assert_eq!(initial["tasks"], json!([]));
@@ -2776,6 +3071,12 @@ async fn session_events_endpoint_replays_since_and_streams_live_only_without_sin
     // `?since=<target>` replays buffered events with seq > since in order, then streams live.
     let mut reader =
         SseReader::open(&app, &format!("/api/sessions/{id}/events?since={target}")).await;
+    let (hello_id, hello) = reader.next_event().await;
+    assert_eq!(hello["type"], "hello", "{hello}");
+    assert_eq!(hello_id, None);
+    assert_eq!(hello["epoch"], epoch.as_str(), "epoch is shared across streams");
+    assert!(hello["last_seq"].as_u64().unwrap() >= target);
+    assert!(hello.get("reset").is_none(), "existing since must not reset: {hello}");
     let frames = reader.next_events(3).await;
     for (index, (frame_id, data)) in frames.iter().enumerate() {
         let expected_seq = target + 1 + index as u64;
@@ -2795,11 +3096,15 @@ async fn session_events_endpoint_replays_since_and_streams_live_only_without_sin
     assert_eq!(frame_id.as_deref(), Some(live_seq.to_string().as_str()));
     drop(reader);
 
-    // Without `since`: live events only, no replay of buffered history.
+    // Without `since`: hello then live events only, no replay of buffered history.
     let mut live = SseReader::open(&app, &format!("/api/sessions/{id}/events")).await;
+    let (_, live_hello) = live.next_event().await;
+    assert_eq!(live_hello["type"], "hello", "{live_hello}");
+    assert_eq!(live_hello["epoch"], epoch.as_str());
+    assert!(live_hello["last_seq"].as_u64().unwrap() >= live_seq);
     let live_seq5 = slot.events.publish(json!({"type": "probe", "n": 5}));
     let (frame_id, data) = live.next_event().await;
-    assert_eq!(data["n"], 5, "first frame must be the new live event, not a replay: {data:?}");
+    assert_eq!(data["n"], 5, "first frame after hello must be the new live event, not a replay: {data:?}");
     assert_eq!(data["seq"], live_seq5);
     assert_eq!(frame_id.as_deref(), Some(live_seq5.to_string().as_str()));
     let live_seq6 = slot.events.publish(json!({"type": "probe", "n": 6}));
@@ -2808,13 +3113,47 @@ async fn session_events_endpoint_replays_since_and_streams_live_only_without_sin
     assert_eq!(data["seq"], live_seq6);
     drop(live);
 
-    // `?since=<last>` with nothing newer streams only future live events.
+    // `?since=<last>` with nothing newer streams hello then future live events.
     let mut tail =
         SseReader::open(&app, &format!("/api/sessions/{id}/events?since={live_seq6}")).await;
+    let (_, tail_hello) = tail.next_event().await;
+    assert_eq!(tail_hello["type"], "hello");
+    assert!(tail_hello.get("reset").is_none(), "{tail_hello}");
     let live_seq7 = slot.events.publish(json!({"type": "probe", "n": 7}));
     let (_, data) = tail.next_event().await;
     assert_eq!(data["n"], 7);
     assert_eq!(data["seq"], live_seq7);
+    drop(tail);
+
+    // `since` ahead of the server log (e.g. after restart/epoch change) -> hello `reset: true`,
+    // and subsequent live events are still delivered.
+    let mut ahead = SseReader::open(
+        &app,
+        &format!("/api/sessions/{id}/events?since={}", live_seq7 + 100),
+    )
+    .await;
+    let (_, ahead_hello) = ahead.next_event().await;
+    assert_eq!(ahead_hello["type"], "hello");
+    assert_eq!(ahead_hello["reset"], true, "ahead since must request reset: {ahead_hello}");
+    assert_eq!(ahead_hello["epoch"], epoch.as_str());
+    let live_seq8 = slot.events.publish(json!({"type": "probe", "n": 8}));
+    let (_, data) = ahead.next_event().await;
+    assert_eq!(data["n"], 8);
+    assert_eq!(data["seq"], live_seq8);
+    drop(ahead);
+
+    // A different client epoch also yields `reset: true`.
+    let mut stale_epoch =
+        SseReader::open(&app, &format!("/api/sessions/{id}/events?since=0&epoch=old-server")).await;
+    let (_, stale_hello) = stale_epoch.next_event().await;
+    assert_eq!(stale_hello["type"], "hello");
+    assert_eq!(stale_hello["reset"], true, "{stale_hello}");
+    drop(stale_epoch);
+
+    // Dropping the client closes the forwarder and releases its broadcast subscription even
+    // when no further events are published.
+    let ok = wait_until(|| slot.events.subscriber_count() == 0, Duration::from_secs(2)).await;
+    assert!(ok, "SSE forwarder did not exit after client disconnect (subscribers: {})", slot.events.subscriber_count());
 }
 
 #[tokio::test]
@@ -3806,8 +4145,28 @@ async fn project_delete_detaches_or_purges_scoped_data() {
     assert_eq!(body_json(&body)["total"], 1, "B vuln purged");
 }
 
+fn legacy_new_vuln(traffic_id: u64, session_id: Option<&str>, category: &str) -> crate::vulns::NewVuln {
+    crate::vulns::NewVuln {
+        traffic_id,
+        related_traffic_ids: Vec::new(),
+        session_id: session_id.map(str::to_string),
+        project_id: None,
+        owner: None,
+        category: category.to_string(),
+        verdict: "confirmed".to_string(),
+        confidence: None,
+        param: None,
+        payload: None,
+        note: None,
+        url: None,
+        method: None,
+        path: None,
+        author: None,
+    }
+}
+
 #[tokio::test]
-async fn startup_backfills_legacy_data_projects() {
+async fn startup_backfills_legacy_data_projects_once_and_preserves_detached_nulls() {
     let dir = TempDir::new("web-migrate-data");
     let session_dir = dir.path().join("sessions");
     std::fs::create_dir_all(&session_dir).unwrap();
@@ -3826,41 +4185,158 @@ async fn startup_backfills_legacy_data_projects() {
     let default_id = state.projects.default_project_id().unwrap();
     let meta = crate::session_meta::load(&session_dir, "legacy-sess").unwrap();
     assert_eq!(meta.project_id.as_deref(), Some(default_id.as_str()));
+    assert!(super::project_data_migrated(&session_dir));
 
-    // Legacy vuln/traffic records with no project_id but a known session id.
-    let vuln_path = dir.path().join("vulns.jsonl");
-    std::fs::write(
-        &vuln_path,
-        format!(
-            "{}\n",
-            json!({"id": 1, "traffic_id": 5, "category": "sqli", "verdict": "confirmed", "session_id": "legacy-sess"})
+    // Simulate a first upgrade with legacy data already present: clear the one-time marker
+    // and feed legacy records (session-attributed, orphan-session, and no-session).
+    std::fs::remove_file(session_dir.join(super::PROJECT_DATA_MIGRATION_FILE)).unwrap();
+    let vuln_store = state.browser_pool.vuln_store();
+    let snapshot = crate::vulns::TrafficSnapshot::default();
+    let (v_session, _) = vuln_store
+        .add_or_update(legacy_new_vuln(5, Some("legacy-sess"), "sqli"), snapshot.clone())
+        .unwrap();
+    let (v_orphan, _) = vuln_store
+        .add_or_update(legacy_new_vuln(6, Some("ghost-session"), "xss"), snapshot.clone())
+        .unwrap();
+    let (v_no_session, _) = vuln_store
+        .add_or_update(legacy_new_vuln(7, None, "csrf"), snapshot.clone())
+        .unwrap();
+    assert!(vuln_store.get(v_session.id).unwrap().project_id.is_none());
+
+    feed_tagged_traffic(&state, "legacy-sess-t", "https://legacy.test/1", Some("legacy-sess"), None);
+    feed_tagged_traffic(&state, "legacy-ghost-t", "https://legacy.test/2", Some("ghost-session"), None);
+    feed_tagged_traffic(&state, "legacy-none-t", "https://legacy.test/3", None, None);
+
+    state.migrate_project_data();
+    assert!(super::project_data_migrated(&session_dir));
+
+    // Session → its project; missing session → unattributed; no-session legacy → default once.
+    assert_eq!(
+        vuln_store.get(v_session.id).unwrap().project_id.as_deref(),
+        Some(default_id.as_str())
+    );
+    assert!(vuln_store.get(v_orphan.id).unwrap().project_id.is_none());
+    assert_eq!(
+        vuln_store.get(v_no_session.id).unwrap().project_id.as_deref(),
+        Some(default_id.as_str())
+    );
+    let entries = state
+        .traffic
+        .query(&crate::traffic::TrafficFilter { limit: 1000, ..Default::default() });
+    let project_of = |key: &str| {
+        entries
+            .iter()
+            .find(|e| e.key == key)
+            .unwrap()
+            .project_id
+            .clone()
+    };
+    assert_eq!(project_of("legacy-sess-t").as_deref(), Some(default_id.as_str()));
+    assert!(project_of("legacy-ghost-t").is_none());
+    assert_eq!(project_of("legacy-none-t").as_deref(), Some(default_id.as_str()));
+
+    // After the marker exists, null records are never backfilled again (not even when their
+    // session belongs to a project): null now means intentionally detached/unattributed.
+    feed_tagged_traffic(&state, "after-migrate-t", "https://legacy.test/4", Some("legacy-sess"), None);
+    let (v_after, _) = vuln_store
+        .add_or_update(legacy_new_vuln(8, Some("legacy-sess"), "other"), snapshot)
+        .unwrap();
+    state.migrate_project_data();
+    let entries = state
+        .traffic
+        .query(&crate::traffic::TrafficFilter { limit: 1000, ..Default::default() });
+    assert!(
+        entries
+            .iter()
+            .find(|e| e.key == "after-migrate-t")
+            .unwrap()
+            .project_id
+            .is_none(),
+        "null project after migration must stay null"
+    );
+    assert!(vuln_store.get(v_after.id).unwrap().project_id.is_none());
+}
+
+#[tokio::test]
+async fn detached_project_data_stays_unattributed_after_restart() {
+    let dir = TempDir::new("web-detach-restart");
+    let session_dir = dir.path().join("sessions");
+    let mut config = test_config(&dir);
+    config.session_dir = Some(session_dir.clone());
+    let state = state_with(&dir, config.clone(), Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+    let app = router(Arc::clone(&state));
+    let project_id = create_named_project(&app, "Temp Project").await;
+    let traffic_id = feed_tagged_traffic(
+        &state,
+        "detach-t",
+        "https://detach.test/",
+        None,
+        Some(&project_id),
+    );
+    let (st, _, body) = send(
+        app.clone(),
+        post_json_request(
+            "/api/vulns",
+            json!({"traffic_id": traffic_id, "category": "sqli", "verdict": "confirmed", "project_id": project_id}),
         ),
     )
-    .unwrap();
-    let legacy_vulns = crate::vulns::VulnStore::new(Some(vuln_path.clone()));
-    assert!(legacy_vulns.get(1).unwrap().project_id.is_none());
-    assert_eq!(
-        legacy_vulns.migrate_projects(|record| {
-            record
-                .session_id
-                .as_deref()
-                .and_then(|sid| state.projects.project_for_session(&state.session_dir, sid))
-                .or_else(|| state.projects.default_project_id())
-        }),
-        1
-    );
-    assert_eq!(legacy_vulns.get(1).unwrap().project_id.as_deref(), Some(default_id.as_str()));
-    // Idempotent across restarts.
-    assert_eq!(legacy_vulns.migrate_projects(|_| Some("other".to_string())), 0);
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let vuln_id = body_json(&body)["item"]["id"].as_u64().unwrap();
 
-    // A fresh in-memory traffic entry with no project is backfilled on demand; a second run
-    // does nothing (idempotent).
-    feed_tagged_traffic(&state, "fresh", "https://fresh.test/", Some("legacy-sess"), None);
-    state.migrate_project_data();
-    let entries = state.traffic.query(&crate::traffic::TrafficFilter { limit: 1000, ..Default::default() });
-    let fresh = entries.iter().find(|e| e.key == "fresh").unwrap();
-    assert_eq!(fresh.project_id.as_deref(), Some(default_id.as_str()));
-    state.migrate_project_data();
-    let entries = state.traffic.query(&crate::traffic::TrafficFilter { limit: 1000, ..Default::default() });
-    assert_eq!(entries.iter().find(|e| e.key == "fresh").unwrap().project_id.as_deref(), Some(default_id.as_str()));
+    // Project delete detaches its data: project_id becomes null.
+    let (st, _, body) = send(
+        app.clone(),
+        delete_request(&format!("/api/projects/{project_id}")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(state.browser_pool.vuln_store().get(vuln_id).unwrap().project_id.is_none());
+    let entries = state
+        .traffic
+        .query(&crate::traffic::TrafficFilter { limit: 1000, ..Default::default() });
+    assert!(entries.iter().find(|e| e.key == "detach-t").unwrap().project_id.is_none());
+    assert!(super::project_data_migrated(&session_dir));
+
+    // Restart on the same session directory: the migration marker prevents the startup
+    // backfill from re-attaching detached nulls to the default project.
+    let restarted = state_with(&dir, config, Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+    let default_id = restarted.projects.default_project_id().unwrap();
+    assert!(super::project_data_migrated(&restarted.session_dir));
+    std::fs::create_dir_all(&restarted.session_dir).unwrap();
+    let legacy_meta = crate::session_meta::SessionMeta::fresh(
+        "legacy-sess",
+        "legacy",
+        dir.path().to_string_lossy(),
+    )
+    .with_project_id(Some(default_id.clone()));
+    crate::session_meta::save(&restarted.session_dir, &legacy_meta).unwrap();
+
+    // Seed the restarted stores with null-project records (as if loaded from disk after detach).
+    feed_tagged_traffic(
+        &restarted,
+        "detach-t",
+        "https://detach.test/",
+        Some("legacy-sess"),
+        None,
+    );
+    let (vuln, _) = restarted
+        .browser_pool
+        .vuln_store()
+        .add_or_update(
+            legacy_new_vuln(5, Some("legacy-sess"), "sqli"),
+            crate::vulns::TrafficSnapshot::default(),
+        )
+        .unwrap();
+    restarted.migrate_project_data();
+    let entries = restarted
+        .traffic
+        .query(&crate::traffic::TrafficFilter { limit: 1000, ..Default::default() });
+    let row = entries.iter().find(|e| e.key == "detach-t").unwrap();
+    assert!(row.project_id.is_none(), "detached traffic must stay unattributed after restart");
+    assert!(
+        restarted.browser_pool.vuln_store().get(vuln.id).unwrap().project_id.is_none(),
+        "detached vuln must stay unattributed after restart"
+    );
+    assert_eq!(restarted.traffic.count_by_project(&default_id), 0);
 }

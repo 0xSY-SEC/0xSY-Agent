@@ -24,6 +24,9 @@ export interface ProjectDeleteDialogProps {
   onDeleted?: (project: ProjectSummary) => void;
 }
 
+/** Backend 409 message when one of the project's sessions is still running (`force` cannot override). */
+const RUNNING_CONFLICT_PATTERN = /session is already running/i;
+
 /**
  * Delete-project confirmation. Non-empty projects (or a 409 response from the backend) require an
  * explicit second confirmation that sends `force=true`; related vulns/traffic/sites are detached
@@ -63,9 +66,15 @@ export function ProjectDeleteDialog({ open, onOpenChange, project, onDeleted }: 
       onDeleted?.(project);
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        // Backend reports remaining sessions/tasks: reveal the force confirmation instead of failing silently.
-        setForce(true);
-        setError("项目仍有会话或运行中的任务，需要二次确认为强制删除（force=true）。请确认后再次点击删除。");
+        const message = errorMessage(err);
+        if (RUNNING_CONFLICT_PATTERN.test(message)) {
+          // A running session blocks deletion regardless of force — do NOT treat it as a force confirmation.
+          setError(`有会话运行中，请先停止会话后再删除项目。（${message}）`);
+        } else {
+          // Backend reports a non-empty project: reveal the force confirmation instead of failing silently.
+          setForce(true);
+          setError(`项目非空，需要二次确认为强制删除（force=true）；请确认后再次点击删除。（${message}）`);
+        }
         void refreshProjects();
       } else {
         setError(errorMessage(err));
@@ -89,7 +98,7 @@ export function ProjectDeleteDialog({ open, onOpenChange, project, onDeleted }: 
           <DialogDescription>确定要删除项目「{project.name}」吗？此操作不可恢复。</DialogDescription>
         </DialogHeader>
 
-        {project.is_default && sessionCount === 0 && relatedCount === 0 ? (
+        {project.is_default && !needsForce && sessionCount === 0 && relatedCount === 0 ? (
           <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
             <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
             <span>这是默认项目；删除后如果没有其他项目，侧栏将提示先创建项目再开始对话。</span>
@@ -98,7 +107,11 @@ export function ProjectDeleteDialog({ open, onOpenChange, project, onDeleted }: 
           <div className="space-y-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-200">
             <p className="flex items-start gap-2 font-medium">
               <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-              <span>该项目包含 {sessionCount} 个会话，删除将同时强制删除这些会话及其附件（force=true）。</span>
+              <span>
+                {sessionCount > 0
+                  ? `该项目包含 ${sessionCount} 个会话，删除将同时强制删除这些会话及其附件（force=true）。`
+                  : "后端报告该项目非空，强制删除将同时清理其会话与附件（force=true）。"}
+              </span>
             </p>
             <p className="pl-6 text-amber-700/90 dark:text-amber-200/80">
               会话记录、附件与后台任务也会一并清理；请确认后再继续。
@@ -140,7 +153,7 @@ export function ProjectDeleteDialog({ open, onOpenChange, project, onDeleted }: 
             data-testid="project-delete-confirm"
           >
             {submitting ? <Loader2 className="animate-spin" /> : null}
-            {needsForce ? `强制删除项目及 ${sessionCount} 个会话` : "确认删除"}
+            {needsForce ? (sessionCount > 0 ? `强制删除项目及 ${sessionCount} 个会话` : "强制删除项目") : "确认删除"}
           </Button>
         </DialogFooter>
       </DialogContent>

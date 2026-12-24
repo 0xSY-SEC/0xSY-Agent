@@ -417,7 +417,11 @@ impl ProjectStore {
         Ok(Some(project))
     }
 
-    /// Create a new non-default project.
+    /// Create a new project.
+    ///
+    /// When the store currently has no default project (including an empty list after all
+    /// projects were deleted, or a legacy list that lost its default), the first project
+    /// created automatically becomes the default so any non-empty list always has exactly one.
     pub fn create(&self, input: &ProjectInput) -> Result<Project, ProjectError> {
         let name = validate_name(&input.name)?;
         let description = validate_description(input.description.as_deref().unwrap_or(""))?;
@@ -429,6 +433,7 @@ impl ProjectStore {
         let cwd = validate_cwd(raw_cwd)?;
         let _guard = self.lock_write();
         let mut projects = self.projects.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let has_default = projects.iter().any(|project| project.is_default);
         let now = now_unix_ms();
         let project = Project {
             id: uuid::Uuid::new_v4().to_string(),
@@ -436,7 +441,7 @@ impl ProjectStore {
             description,
             color,
             cwd,
-            is_default: false,
+            is_default: !has_default,
             created_at_ms: now,
             updated_at_ms: now,
         };
@@ -856,20 +861,57 @@ mod tests {
         let reopened = ProjectStore::open(&session_dir);
         assert!(reopened.list().is_empty());
         assert!(reopened.ensure_initialized_opt(dir.path()).unwrap().is_none());
+
+        // Creating the first project on the emptied list makes it the default.
+        let fresh = reopened.create(&input("首个项目", &other_dir)).unwrap();
+        assert!(fresh.is_default, "first project after deleting all must become default");
+        assert_eq!(reopened.default_project_id().as_deref(), Some(fresh.id.as_str()));
+        assert_eq!(reopened.list().len(), 1);
+
+        // Restart: the default already exists, so startup does not add another project.
+        let reopened_again = ProjectStore::open(&session_dir);
+        let ensured = reopened_again.ensure_initialized_opt(dir.path()).unwrap();
+        assert_eq!(ensured.map(|project| project.id), Some(fresh.id.clone()));
+        assert_eq!(reopened_again.list().len(), 1);
+        assert!(reopened_again.list()[0].is_default);
     }
 
     #[test]
-    fn ensure_initialized_adds_default_when_missing_without_touching_existing() {
+    fn ensure_initialized_adds_default_when_existing_file_has_no_default() {
         let dir = TempDir::new("projects-no-default");
-        let (session_dir, store) = make_store(&dir);
-        let created = store.create(&input("custom", dir.path())).unwrap();
-        assert!(!created.is_default);
+        let (session_dir, _store) = make_store(&dir);
+        // Simulate a persisted list with projects but no default flag.
+        let existing = Project {
+            id: "legacy-project-id".into(),
+            name: "custom".into(),
+            description: String::new(),
+            color: None,
+            cwd: dir.path().to_string_lossy().into_owned(),
+            is_default: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let file = ProjectFile {
+            version: PROJECTS_FILE_VERSION,
+            projects: vec![existing.clone()],
+        };
+        std::fs::write(
+            session_dir.join(PROJECTS_FILE_NAME),
+            serde_json::to_vec_pretty(&file).unwrap(),
+        )
+        .unwrap();
+
+        let store = ProjectStore::open(&session_dir);
         let default = store.ensure_initialized(dir.path()).unwrap();
         assert!(default.is_default);
-        assert_ne!(default.id, created.id);
+        assert_ne!(default.id, existing.id);
         assert_eq!(store.list().len(), 2);
-        assert!(store.get(&created.id).is_some());
-        assert!(session_dir.join(PROJECTS_FILE_NAME).exists());
+        assert_eq!(store.get(&existing.id).unwrap(), existing, "existing project untouched");
+        assert_eq!(store.default_project_id().as_deref(), Some(default.id.as_str()));
+
+        // Idempotent: a second ensure returns the same default without adding projects.
+        assert_eq!(store.ensure_initialized(dir.path()).unwrap().id, default.id);
+        assert_eq!(store.list().len(), 2);
     }
 
     #[test]

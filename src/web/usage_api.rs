@@ -18,15 +18,27 @@
 //! (`chat.main` / `chat.subagent` / `memory.extract` / `memory.consolidate` /
 //! `title.auto` / `context.compact` / `other`). Invalid numeric, boolean or source values
 //! return `400 {"ok":false,"error":"..."}`.
+//!
+//! Live names: when a record's project / session still exists, overview rows (`by_project`,
+//! `by_session`), filter project options and record items show its current project name /
+//! session title (a non-empty session title that is not the default `新对话`); when it no
+//! longer exists they fall back to the name snapshot stored in the ledger record, and to
+//! `null` when neither exists. CSV export applies the same current-name preference.
+//!
+//! Every record item in `GET /api/usage/records` additionally exposes `project_exists: bool`
+//! and `session_exists: bool` (derived, not persisted on [`UsageRecord`]) so the UI can
+//! disable links to deleted projects / sessions.
 
 use super::WebState;
-use crate::usage::{UsageFilter, UsageSource};
+use crate::session;
+use crate::session_meta;
+use crate::usage::{UsageFilter, UsageOverview, UsageRecord, UsageSource};
 use axum::extract::{Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -123,6 +135,135 @@ fn parse_filter(query: &HashMap<String, String>) -> Result<UsageFilter, String> 
     })
 }
 
+/// Derived existence / current-title info for one session id.
+#[derive(Debug, Default)]
+struct ResolvedSession {
+    exists: bool,
+    /// Current display title when the session meta exists with a non-empty title that is not
+    /// the placeholder `新对话`; `None` means "keep the ledger snapshot".
+    title: Option<String>,
+}
+
+/// Per-request snapshot of current project names / session titles and existence. The usage
+/// ledger only knows the name snapshots recorded at call time; the web layer overlays live
+/// names here without mutating persisted records.
+struct CurrentNames {
+    /// project id → current name (`None` when the project no longer exists).
+    projects: HashMap<String, Option<String>>,
+    sessions: HashMap<String, ResolvedSession>,
+}
+
+impl CurrentNames {
+    fn resolve<'a>(
+        state: &WebState,
+        project_ids: impl IntoIterator<Item = &'a str>,
+        session_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let mut projects = HashMap::new();
+        for id in project_ids {
+            let id = id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            projects
+                .entry(id.to_string())
+                .or_insert_with(|| state.projects.get(id).map(|project| project.name));
+        }
+        let mut sessions = HashMap::new();
+        for id in session_ids {
+            let id = id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            sessions.entry(id.to_string()).or_insert_with(|| {
+                if session::validate_session_id(id).is_err() {
+                    return ResolvedSession::default();
+                }
+                let meta_exists = session_meta::meta_path(&state.session_dir, id).is_file();
+                let transcript_exists = session::transcript_path(&state.session_dir, id)
+                    .map(|path| path.is_file())
+                    .unwrap_or(false);
+                let title = session_meta::load(&state.session_dir, id)
+                    .map(|meta| meta.title.trim().to_string())
+                    .filter(|title| !title.is_empty() && title != session_meta::DEFAULT_TITLE);
+                ResolvedSession {
+                    exists: meta_exists || transcript_exists,
+                    title,
+                }
+            });
+        }
+        Self { projects, sessions }
+    }
+
+    /// Current project name when the project still exists (`None` → keep ledger snapshot).
+    fn project_name(&self, project_id: Option<&str>) -> Option<String> {
+        let id = non_blank_id(project_id)?;
+        self.projects.get(id).cloned().flatten()
+    }
+
+    /// Current session title when the session meta still carries a real title.
+    fn session_title(&self, session_id: Option<&str>) -> Option<String> {
+        let id = non_blank_id(session_id)?;
+        self.sessions.get(id).and_then(|session| session.title.clone())
+    }
+
+    fn project_exists(&self, project_id: Option<&str>) -> bool {
+        let Some(id) = non_blank_id(project_id) else {
+            return false;
+        };
+        self.projects.get(id).is_some_and(|name| name.is_some())
+    }
+
+    fn session_exists(&self, session_id: Option<&str>) -> bool {
+        let Some(id) = non_blank_id(session_id) else {
+            return false;
+        };
+        self.sessions.get(id).is_some_and(|session| session.exists)
+    }
+
+    /// Overlay current project / session names onto an overview response.
+    fn apply_overview(&self, overview: &mut UsageOverview) {
+        for project in &mut overview.by_project {
+            if let Some(name) = self.project_name(project.project_id.as_deref()) {
+                project.project_name = Some(name);
+            }
+        }
+        for session in &mut overview.by_session {
+            if let Some(title) = self.session_title(session.session_id.as_deref()) {
+                session.session_title = Some(title);
+            }
+        }
+    }
+}
+
+fn non_blank_id(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|id| !id.is_empty())
+}
+
+/// Serialize one ledger record for the API: keep every persisted field, overlay current
+/// project / session names when they still exist, and attach derived `session_exists` /
+/// `project_exists` flags (never persisted on [`UsageRecord`]).
+fn record_json_with_current_names(record: &UsageRecord, names: &CurrentNames) -> Value {
+    let mut value = serde_json::to_value(record).unwrap_or(Value::Null);
+    if let Some(object) = value.as_object_mut() {
+        if let Some(name) = names.project_name(record.project_id.as_deref()) {
+            object.insert("project_name".to_string(), Value::String(name));
+        }
+        if let Some(title) = names.session_title(record.session_id.as_deref()) {
+            object.insert("session_title".to_string(), Value::String(title));
+        }
+        object.insert(
+            "session_exists".to_string(),
+            Value::Bool(names.session_exists(record.session_id.as_deref())),
+        );
+        object.insert(
+            "project_exists".to_string(),
+            Value::Bool(names.project_exists(record.project_id.as_deref())),
+        );
+    }
+    value
+}
+
 async fn usage_overview(
     State(state): State<Arc<WebState>>,
     Query(query): Query<HashMap<String, String>>,
@@ -131,7 +272,19 @@ async fn usage_overview(
         Ok(filter) => filter,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
-    let overview = state.usage.overview(&filter);
+    let mut overview = state.usage.overview(&filter);
+    let names = CurrentNames::resolve(
+        &state,
+        overview
+            .by_project
+            .iter()
+            .filter_map(|project| project.project_id.as_deref()),
+        overview
+            .by_session
+            .iter()
+            .filter_map(|session| session.session_id.as_deref()),
+    );
+    names.apply_overview(&mut overview);
     Json(json!({
         "ok": true,
         "totals": overview.totals,
@@ -176,9 +329,25 @@ async fn usage_records(
         },
     };
     let result = state.usage.query(&filter, offset, limit);
+    let names = CurrentNames::resolve(
+        &state,
+        result
+            .items
+            .iter()
+            .filter_map(|record| record.project_id.as_deref()),
+        result
+            .items
+            .iter()
+            .filter_map(|record| record.session_id.as_deref()),
+    );
+    let items: Vec<Value> = result
+        .items
+        .iter()
+        .map(|record| record_json_with_current_names(record, &names))
+        .collect();
     Json(json!({
         "ok": true,
-        "items": result.items,
+        "items": items,
         "total": result.total,
         "offset": result.offset,
         "limit": result.limit,
@@ -187,7 +356,17 @@ async fn usage_records(
 }
 
 async fn usage_filters(State(state): State<Arc<WebState>>) -> Response {
-    let options = state.usage.filters();
+    let mut options = state.usage.filters();
+    let names = CurrentNames::resolve(
+        &state,
+        options.projects.iter().map(|project| project.id.as_str()),
+        std::iter::empty(),
+    );
+    for project in &mut options.projects {
+        if let Some(name) = names.project_name(Some(project.id.as_str())) {
+            project.name = name;
+        }
+    }
     Json(json!({
         "ok": true,
         "projects": options.projects,
@@ -206,7 +385,19 @@ async fn export_usage_csv(
         Ok(filter) => filter,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
-    let csv = state.usage.export_csv(&filter);
+    let all = state.usage.query_all(&filter);
+    let names = CurrentNames::resolve(
+        &state,
+        all.iter()
+            .filter_map(|record| record.project_id.as_deref()),
+        all.iter()
+            .filter_map(|record| record.session_id.as_deref()),
+    );
+    let csv = state.usage.export_csv_with(
+        &filter,
+        |record| names.project_name(record.project_id.as_deref()),
+        |record| names.session_title(record.session_id.as_deref()),
+    );
     let mut response = (StatusCode::OK, csv).into_response();
     let headers = response.headers_mut();
     headers.insert(
@@ -459,7 +650,7 @@ mod tests {
             header_str(&headers, header::CONTENT_DISPOSITION),
             "attachment; filename=\"usage.csv\""
         );
-        assert_eq!(body, format!("{CSV_HEADER}\r\n"));
+        assert_eq!(body, format!("\u{feff}{CSV_HEADER}\r\n"));
     }
 
     #[tokio::test]
@@ -819,6 +1010,7 @@ mod tests {
             header_str(&headers, header::CONTENT_DISPOSITION),
             "attachment; filename=\"usage.csv\""
         );
+        let body = body.strip_prefix('\u{feff}').expect("CSV export starts with a UTF-8 BOM").to_string();
         let lines: Vec<&str> = body.split("\r\n").collect();
         assert_eq!(lines[0], CSV_HEADER, "first line is the CSV header");
         assert_eq!(lines.last(), Some(&""), "CRLF terminated rows");
@@ -863,5 +1055,225 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body.split("\r\n").filter(|line| !line.is_empty()).count(), 2);
         assert!(body.contains("agent-1,explore,chat.subagent,model-b"));
+    }
+
+    #[tokio::test]
+    async fn overview_filters_records_and_csv_prefer_current_names_and_fall_back_to_snapshots() {
+        let dir = TempDir::new("usage-api-current-names");
+        let state = make_state(&dir);
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let project = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Current Project".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd.clone()),
+            })
+            .unwrap();
+        let project_id = project.id.clone();
+
+        let session_id = "live-session-1";
+        let meta = crate::session_meta::SessionMeta::fresh(session_id, "Current Session", cwd.clone())
+            .with_project_id(Some(project_id.clone()));
+        crate::session_meta::save(&state.session_dir, &meta).unwrap();
+
+        // The persisted record carries stale name snapshots.
+        let usage_meta = crate::usage::UsageMeta {
+            store: Arc::clone(&state.usage),
+            source: UsageSource::ChatMain,
+            actor_id: None,
+            project_id: Some(project_id.clone()),
+            project_name: Some("Old Project".into()),
+            session_id: Some(session_id.into()),
+            session_title: Some("Old Session".into()),
+            run_id: Some("run-1".into()),
+            agent_id: Some("main".into()),
+            agent_type: Some("main".into()),
+            parent_agent_id: None,
+            task_id: None,
+            turn: Some(1),
+            requested_model: "model-a".into(),
+            provider_hint: None,
+        };
+        state.usage.record(
+            &usage_meta,
+            "model-a",
+            "anthropic",
+            &crate::core::events::UsageTotals {
+                input_tokens: 100,
+                output_tokens: 50,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            },
+        );
+        // A transcript-only session (no meta) still counts as existing and keeps its snapshot.
+        crate::session::save_session(
+            &state.session_dir,
+            "transcript-only",
+            &[anthropic::types::messages::MessageParam::user("hello")],
+        )
+        .unwrap();
+        let mut transcript_meta = usage_meta.clone();
+        transcript_meta.project_id = Some(project_id.clone());
+        transcript_meta.project_name = Some("Old Project".into());
+        transcript_meta.session_id = Some("transcript-only".into());
+        transcript_meta.session_title = Some("Transcript Snapshot".into());
+        state.usage.record(
+            &transcript_meta,
+            "model-a",
+            "anthropic",
+            &crate::core::events::UsageTotals {
+                input_tokens: 1,
+                output_tokens: 1,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            },
+        );
+
+        let app = crate::web::router(Arc::clone(&state));
+
+        // 1) Live project + session: current names override snapshots everywhere.
+        let (status, _, body) = send(&app, get("/api/usage/overview")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let value = body_json(&body);
+        assert_eq!(value["by_project"][0]["project_name"], "Current Project");
+        let sessions = value["by_session"].as_array().unwrap();
+        let live_session = sessions.iter().find(|s| s["session_id"] == session_id).unwrap();
+        assert_eq!(live_session["session_title"], "Current Session");
+        let transcript_session = sessions.iter().find(|s| s["session_id"] == "transcript-only").unwrap();
+        assert_eq!(transcript_session["session_title"], "Transcript Snapshot");
+
+        let (status, _, body) = send(&app, get("/api/usage/filters")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let value = body_json(&body);
+        assert_eq!(value["projects"], json!([{"id": project_id, "name": "Current Project"}]));
+
+        let (status, _, body) = send(&app, get("/api/usage/records")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let value = body_json(&body);
+        let live = value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] != json!(null) && item["session_id"] == session_id)
+            .unwrap();
+        assert_eq!(live["project_name"], "Current Project");
+        assert_eq!(live["session_title"], "Current Session");
+        assert_eq!(live["project_exists"], true);
+        assert_eq!(live["session_exists"], true);
+        let transcript_only = value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["session_id"] == "transcript-only")
+            .unwrap();
+        assert_eq!(transcript_only["session_title"], "Transcript Snapshot");
+        assert_eq!(transcript_only["session_exists"], true);
+        assert_eq!(transcript_only["project_exists"], true);
+
+        // The persisted UsageRecord itself has no derived existence fields.
+        let persisted: Value = serde_json::to_value(&state.usage.query(&UsageFilter::default(), 0, 10).items[0]).unwrap();
+        assert!(persisted.get("session_exists").is_none());
+        assert!(persisted.get("project_exists").is_none());
+
+        let (status, _, body) = send(&app, get("/api/usage/export.csv")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.starts_with('\u{feff}'));
+        assert!(body.contains("Current Project"), "{body}");
+        assert!(body.contains("Current Session"), "{body}");
+
+        // 2) Renaming the project / session is reflected immediately.
+        state
+            .projects
+            .update(
+                &project_id,
+                &crate::projects::ProjectPatch {
+                    name: Some("Renamed Project".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut renamed_meta = crate::session_meta::load(&state.session_dir, session_id).unwrap();
+        renamed_meta.title = "Renamed Session".into();
+        crate::session_meta::save(&state.session_dir, &renamed_meta).unwrap();
+
+        let (_, _, body) = send(&app, get("/api/usage/overview")).await;
+        let value = body_json(&body);
+        assert_eq!(value["by_project"][0]["project_name"], "Renamed Project");
+        let live = value["by_session"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["session_id"] == session_id)
+            .unwrap();
+        assert_eq!(live["session_title"], "Renamed Session");
+        let (_, _, body) = send(&app, get("/api/usage/filters")).await;
+        assert_eq!(body_json(&body)["projects"][0]["name"], "Renamed Project");
+        let (_, _, body) = send(&app, get("/api/usage/records")).await;
+        let value = body_json(&body);
+        let live = value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["session_id"] == session_id)
+            .unwrap();
+        assert_eq!(live["project_name"], "Renamed Project");
+        assert_eq!(live["session_title"], "Renamed Session");
+
+        // 3) Deleting the session meta: title falls back to snapshot, session_exists=false,
+        //    while the project is still live.
+        std::fs::remove_file(crate::session_meta::meta_path(&state.session_dir, session_id)).unwrap();
+        let (_, _, body) = send(&app, get("/api/usage/records")).await;
+        let value = body_json(&body);
+        let live = value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["session_id"] == session_id)
+            .unwrap();
+        assert_eq!(live["session_title"], "Old Session", "deleted session falls back to snapshot");
+        assert_eq!(live["session_exists"], false);
+        assert_eq!(live["project_exists"], true);
+        assert_eq!(live["project_name"], "Renamed Project");
+
+        // 4) Deleting the project: project name falls back to snapshot, project_exists=false.
+        //    Remove the other session too so only deleted targets remain.
+        std::fs::remove_file(crate::session::transcript_path(&state.session_dir, "transcript-only").unwrap()).unwrap();
+        state.projects.delete(&project_id).unwrap();
+        let (status, _, body) = send(&app, get("/api/usage/overview")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let value = body_json(&body);
+        assert_eq!(value["by_project"][0]["project_name"], "Old Project");
+        let live = value["by_session"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["session_id"] == session_id)
+            .unwrap();
+        assert_eq!(live["session_title"], "Old Session");
+
+        let (_, _, body) = send(&app, get("/api/usage/filters")).await;
+        let value = body_json(&body);
+        assert!(
+            value["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|project| project["name"] == "Old Project"),
+            "{value}"
+        );
+
+        let (_, _, body) = send(&app, get("/api/usage/records")).await;
+        let value = body_json(&body);
+        for item in value["items"].as_array().unwrap() {
+            assert_eq!(item["project_name"], "Old Project", "{item}");
+            assert_eq!(item["project_exists"], false, "{item}");
+            assert_eq!(item["session_exists"], false, "{item}");
+        }
+        let (_, _, body) = send(&app, get("/api/usage/export.csv")).await;
+        assert!(body.starts_with('\u{feff}'));
+        assert!(body.contains("Old Project"), "{body}");
+        assert!(body.contains("Old Session"), "{body}");
     }
 }

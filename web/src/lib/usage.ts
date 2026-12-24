@@ -27,6 +27,8 @@ export interface UsageModelRow extends UsageTotals {
 export interface UsageProjectRow extends UsageTotals {
   project_id: string | null;
   project_name: string;
+  /** Optional backend hint: false when the project was deleted (name falls back to snapshot). */
+  project_exists?: boolean;
   last_ts_ms: number;
 }
 
@@ -34,6 +36,9 @@ export interface UsageSessionRow extends UsageTotals {
   session_id: string | null;
   session_title: string;
   project_id: string | null;
+  /** Optional backend hints (absent on older backends). */
+  session_exists?: boolean;
+  project_exists?: boolean;
   models: string[];
   last_ts_ms: number;
 }
@@ -44,6 +49,8 @@ export interface UsageAgentRow extends UsageTotals {
   parent_agent_id: string | null;
   session_id: string | null;
   project_id: string | null;
+  session_exists?: boolean;
+  project_exists?: boolean;
   models: string[];
   last_ts_ms: number;
 }
@@ -70,6 +77,9 @@ export interface UsageOverview {
   by_agent: UsageAgentRow[];
   by_source: UsageSourceRow[];
   by_day: UsageDayRow[];
+  /** Total group counts before the backend's Top-100 cap (optional on older backends). */
+  by_session_total?: number;
+  by_agent_total?: number;
 }
 
 export interface UsageRecord {
@@ -90,6 +100,9 @@ export interface UsageRecord {
   model: string;
   requested_model: string | null;
   provider: string | null;
+  /** Optional backend hints: false when the linked session/project was deleted. */
+  session_exists?: boolean;
+  project_exists?: boolean;
   input_tokens: number;
   output_tokens: number;
   cache_read_input_tokens: number;
@@ -246,11 +259,31 @@ export function usageChatHref(projectId: string | null | undefined, sessionId: s
   return query ? `/chat/?${query}` : "/chat/";
 }
 
-/** True when the effective model differs from the requested one (fallback fallback happened). */
-export function isFallbackModel(record: Pick<UsageRecord, "model" | "requested_model">): boolean {
+function stripModelPrefix(value: string, prefix: string): string {
+  const normalized = `${prefix.trim().replace(/\/+$/, "")}/`;
+  if (normalized.length <= 1) return value;
+  if (value.toLowerCase().startsWith(normalized.toLowerCase())) return value.slice(normalized.length);
+  return value;
+}
+
+/**
+ * Compare requested vs. effective model ids, ignoring the benign `openai/` (or matching provider)
+ * routing prefix difference. Only genuinely different models count as a fallback.
+ */
+export function isFallbackModel(
+  record: Pick<UsageRecord, "model" | "requested_model"> & { provider?: string | null },
+): boolean {
   const requested = (record.requested_model ?? "").trim();
   const model = (record.model ?? "").trim();
-  return Boolean(requested && model && requested !== model);
+  if (!requested || !model || requested === model) return false;
+  const provider = (record.provider ?? "").trim();
+  let a = stripModelPrefix(requested, "openai");
+  let b = stripModelPrefix(model, "openai");
+  if (provider) {
+    a = stripModelPrefix(a, provider);
+    b = stripModelPrefix(b, provider);
+  }
+  return a !== b;
 }
 
 // ---------------------------------------------------------------------------
@@ -299,17 +332,41 @@ export interface UsageApiQuery {
   source?: string;
 }
 
-function startOfLocalDay(nowMs: number, daysBack: number): number {
-  const d = new Date(nowMs);
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate() - daysBack).getTime();
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+/** Fixed UTC+8 offset: aligns preset ranges with the backend's `by_day` buckets. */
+export const USAGE_TZ_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+/** Start of the UTC+8 calendar day `daysBack` days before `nowMs` (epoch ms). */
+function startOfUsageDay(nowMs: number, daysBack: number): number {
+  const shifted = nowMs + USAGE_TZ_OFFSET_MS;
+  const dayIndex = Math.floor(shifted / MS_PER_DAY) - daysBack;
+  return dayIndex * MS_PER_DAY - USAGE_TZ_OFFSET_MS;
 }
 
-/** Parse a `datetime-local` string as a local timestamp (ms). */
+/**
+ * Parse a `datetime-local` string as a local timestamp (ms), truncated to the start of the chosen
+ * minute. Used for range starts (and comparison); range ends add 59,999 ms via
+ * {@link customTimeToEndMs} so the whole final minute is included (backend `to` is inclusive).
+ */
 export function customTimeToMs(value?: string | null): number | undefined {
   const raw = (value ?? "").trim();
   if (!raw) return undefined;
   const parsed = new Date(raw).getTime();
   return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/** End of the chosen `datetime-local` minute (+59,999 ms) for an inclusive upper bound. */
+export function customTimeToEndMs(value?: string | null): number | undefined {
+  const start = customTimeToMs(value);
+  return start === undefined ? undefined : start + 59_999;
+}
+
+/** Non-null error message when a custom range has start later than end (never silently swapped). */
+export function customTimeRangeError(fromValue?: string | null, toValue?: string | null): string | null {
+  const from = customTimeToMs(fromValue);
+  const to = customTimeToMs(toValue);
+  if (from === undefined || to === undefined) return null;
+  return from > to ? "开始时间不能晚于结束时间" : null;
 }
 
 interface KeywordFilter {
@@ -321,47 +378,57 @@ interface KeywordFilter {
 /**
  * Resolve the keyword box: exact known agent id → `agent_id`, known agent type → `agent_type`,
  * anything else → `session_id` (the backend only offers exact-match filters here).
+ * While filter options are unknown (`agentsKnown === false`) the keyword is ignored rather than
+ * guessed as a session id; it starts applying once `/api/usage/filters` succeeds.
  */
-function resolveKeywordFilter(keywordRaw: string | null | undefined, agents: UsageFilterAgent[]): KeywordFilter {
+function resolveKeywordFilter(
+  keywordRaw: string | null | undefined,
+  agents: UsageFilterAgent[],
+  agentsKnown = true,
+): KeywordFilter {
   const keyword = (keywordRaw ?? "").trim();
-  if (!keyword) return {};
+  if (!keyword || !agentsKnown) return {};
   if (agents.some((agent) => agent.id === keyword)) return { agent_id: keyword };
   if (agents.some((agent) => agent.type && agent.type === keyword)) return { agent_type: keyword };
   return { session_id: keyword };
 }
 
+export interface ResolveUsageQueryOptions {
+  /** False when `/api/usage/filters` has not loaded yet: keyword is withheld instead of guessed. */
+  agentsKnown?: boolean;
+}
+
 /**
  * Resolve UI filter state into backend query params.
- * - 今日 / 近 7 天 / 近 30 天 use local calendar-day boundaries (inclusive of today).
- * - Keyword: an exact match against a known agent id filters by `agent_id`, otherwise `session_id`.
+ * - 今日 / 近 7 天 / 近 30 天 use UTC+8 calendar-day boundaries (inclusive of today), matching
+ *   the backend's UTC+8 `by_day` buckets.
+ * - Custom ranges keep local wall-clock times; `to` is expanded to the end of its selected minute.
+ * - Keyword: an exact match against a known agent id filters by `agent_id`, a known agent type by
+ *   `agent_type`, otherwise `session_id` (only when filter options are known).
  */
 export function resolveUsageQuery(
   input: UsageQueryInput,
   agents: UsageFilterAgent[] = [],
   nowMs: number = Date.now(),
+  options?: ResolveUsageQueryOptions,
 ): UsageApiQuery {
   const query: UsageApiQuery = {};
 
   switch (input.range) {
     case "today":
-      query.from = startOfLocalDay(nowMs, 0);
+      query.from = startOfUsageDay(nowMs, 0);
       break;
     case "7d":
-      query.from = startOfLocalDay(nowMs, 6);
+      query.from = startOfUsageDay(nowMs, 6);
       break;
     case "30d":
-      query.from = startOfLocalDay(nowMs, 29);
+      query.from = startOfUsageDay(nowMs, 29);
       break;
     case "custom": {
-      const fromRaw = customTimeToMs(input.customFrom);
-      const toRaw = customTimeToMs(input.customTo);
-      if (fromRaw !== undefined && toRaw !== undefined && fromRaw > toRaw) {
-        query.from = toRaw;
-        query.to = fromRaw;
-      } else {
-        if (fromRaw !== undefined) query.from = fromRaw;
-        if (toRaw !== undefined) query.to = toRaw;
-      }
+      const fromMs = customTimeToMs(input.customFrom);
+      const toEndMs = customTimeToEndMs(input.customTo);
+      if (fromMs !== undefined) query.from = fromMs;
+      if (toEndMs !== undefined) query.to = toEndMs;
       break;
     }
     default:
@@ -374,7 +441,7 @@ export function resolveUsageQuery(
     query.project_id = input.projectId;
   }
 
-  Object.assign(query, resolveKeywordFilter(input.keyword, agents));
+  Object.assign(query, resolveKeywordFilter(input.keyword, agents, options?.agentsKnown ?? true));
 
   if (input.model) query.model = input.model;
   if (input.source) query.source = input.source;
@@ -385,8 +452,12 @@ export function resolveUsageQuery(
  * Stable identity of the resolved filter set (excludes time-relative `from`/`to`, which would
  * change every render). Used to decide when to reload overview + records vs. only pagination.
  */
-export function usageQuerySignature(input: UsageQueryInput, agents: UsageFilterAgent[] = []): string {
-  const keywordFilter = resolveKeywordFilter(input.keyword, agents);
+export function usageQuerySignature(
+  input: UsageQueryInput,
+  agents: UsageFilterAgent[] = [],
+  agentsKnown = true,
+): string {
+  const keywordFilter = resolveKeywordFilter(input.keyword, agents, agentsKnown);
   let keywordKey = "";
   if (keywordFilter.agent_id) keywordKey = `agent:${keywordFilter.agent_id}`;
   else if (keywordFilter.agent_type) keywordKey = `agent_type:${keywordFilter.agent_type}`;
@@ -508,6 +579,15 @@ function recordList(value: unknown): Record<string, unknown>[] {
   return Array.isArray(value) ? value.filter(isRecord) : [];
 }
 
+function optionalBool(source: Record<string, unknown>, key: string): boolean | undefined {
+  return typeof source[key] === "boolean" ? (source[key] as boolean) : undefined;
+}
+
+function optionalNonNegativeInt(source: Record<string, unknown>, key: string): number | undefined {
+  const value = finiteNumber(source[key]);
+  return value !== undefined && value >= 0 ? Math.round(value) : undefined;
+}
+
 function normalizeOverview(raw: unknown): UsageOverview {
   const data = isRecord(raw) ? raw : {};
 
@@ -518,32 +598,48 @@ function normalizeOverview(raw: unknown): UsageOverview {
     last_ts_ms: timestampMs(entry.last_ts_ms),
   }));
 
-  const byProject: UsageProjectRow[] = recordList(data.by_project).map((entry) => ({
-    project_id: nullableStr(entry.project_id),
-    project_name: str(entry.project_name),
-    ...tokenFields(entry),
-    last_ts_ms: timestampMs(entry.last_ts_ms),
-  }));
+  const byProject: UsageProjectRow[] = recordList(data.by_project).map((entry) => {
+    const projectExists = optionalBool(entry, "project_exists");
+    return {
+      project_id: nullableStr(entry.project_id),
+      project_name: str(entry.project_name),
+      ...(projectExists !== undefined ? { project_exists: projectExists } : {}),
+      ...tokenFields(entry),
+      last_ts_ms: timestampMs(entry.last_ts_ms),
+    };
+  });
 
-  const bySession: UsageSessionRow[] = recordList(data.by_session).map((entry) => ({
-    session_id: nullableStr(entry.session_id),
-    session_title: str(entry.session_title),
-    project_id: nullableStr(entry.project_id),
-    ...tokenFields(entry),
-    models: stringList(entry.models),
-    last_ts_ms: timestampMs(entry.last_ts_ms),
-  }));
+  const bySession: UsageSessionRow[] = recordList(data.by_session).map((entry) => {
+    const sessionExists = optionalBool(entry, "session_exists");
+    const projectExists = optionalBool(entry, "project_exists");
+    return {
+      session_id: nullableStr(entry.session_id),
+      session_title: str(entry.session_title),
+      project_id: nullableStr(entry.project_id),
+      ...(sessionExists !== undefined ? { session_exists: sessionExists } : {}),
+      ...(projectExists !== undefined ? { project_exists: projectExists } : {}),
+      ...tokenFields(entry),
+      models: stringList(entry.models),
+      last_ts_ms: timestampMs(entry.last_ts_ms),
+    };
+  });
 
-  const byAgent: UsageAgentRow[] = recordList(data.by_agent).map((entry) => ({
-    agent_id: str(entry.agent_id) || "unknown",
-    agent_type: str(entry.agent_type),
-    parent_agent_id: nullableStr(entry.parent_agent_id),
-    session_id: nullableStr(entry.session_id),
-    project_id: nullableStr(entry.project_id),
-    ...tokenFields(entry),
-    models: stringList(entry.models),
-    last_ts_ms: timestampMs(entry.last_ts_ms),
-  }));
+  const byAgent: UsageAgentRow[] = recordList(data.by_agent).map((entry) => {
+    const sessionExists = optionalBool(entry, "session_exists");
+    const projectExists = optionalBool(entry, "project_exists");
+    return {
+      agent_id: str(entry.agent_id) || "unknown",
+      agent_type: str(entry.agent_type),
+      parent_agent_id: nullableStr(entry.parent_agent_id),
+      session_id: nullableStr(entry.session_id),
+      project_id: nullableStr(entry.project_id),
+      ...(sessionExists !== undefined ? { session_exists: sessionExists } : {}),
+      ...(projectExists !== undefined ? { project_exists: projectExists } : {}),
+      ...tokenFields(entry),
+      models: stringList(entry.models),
+      last_ts_ms: timestampMs(entry.last_ts_ms),
+    };
+  });
 
   const bySource: UsageSourceRow[] = recordList(data.by_source).map((entry) => ({
     source: str(entry.source) || "other",
@@ -571,6 +667,9 @@ function normalizeOverview(raw: unknown): UsageOverview {
     .filter((entry) => entry.day !== "")
     .sort((a, b) => a.day.localeCompare(b.day));
 
+  const sessionTotal = optionalNonNegativeInt(data, "by_session_total");
+  const agentTotal = optionalNonNegativeInt(data, "by_agent_total");
+
   return {
     totals: tokenFields(isRecord(data.totals) ? data.totals : {}),
     by_model: byModel,
@@ -579,6 +678,8 @@ function normalizeOverview(raw: unknown): UsageOverview {
     by_agent: byAgent,
     by_source: bySource,
     by_day: byDay,
+    ...(sessionTotal !== undefined ? { by_session_total: sessionTotal } : {}),
+    ...(agentTotal !== undefined ? { by_agent_total: agentTotal } : {}),
   };
 }
 
@@ -587,6 +688,8 @@ function normalizeRecord(raw: unknown): UsageRecord | null {
   const id = str(raw.id);
   if (!id) return null;
   const turnRaw = finiteNumber(raw.turn);
+  const sessionExists = optionalBool(raw, "session_exists");
+  const projectExists = optionalBool(raw, "project_exists");
   return {
     id,
     ts_ms: timestampMs(raw.ts_ms),
@@ -605,6 +708,8 @@ function normalizeRecord(raw: unknown): UsageRecord | null {
     model: str(raw.model) || str(raw.requested_model) || "未知模型",
     requested_model: nullableStr(raw.requested_model),
     provider: nullableStr(raw.provider),
+    ...(sessionExists !== undefined ? { session_exists: sessionExists } : {}),
+    ...(projectExists !== undefined ? { project_exists: projectExists } : {}),
     input_tokens: count(raw.input_tokens),
     output_tokens: count(raw.output_tokens),
     cache_read_input_tokens: count(raw.cache_read_input_tokens),

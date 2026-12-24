@@ -52,7 +52,7 @@ you do not implement work yourself or execute tasks directly. You have no file, 
     }
     if has_tool(tool_names, TOOL_TASK_OUTPUT) {
         tool_lines.push(format!(
-            "- `{TOOL_TASK_OUTPUT}`: read a worker's current output/status (set `block: true` to wait for completion)."
+            "- `{TOOL_TASK_OUTPUT}`: read a worker's current output/status. Use `block: false` for a quick status check; do NOT use long `block: true` waits — end your turn and wait for `<task-notification>`. Reserve a short `block: true` wait with a small `timeout_ms` for when the user explicitly asks you to wait."
         ));
     }
     if has_tool(tool_names, TOOL_TASK_STOP) {
@@ -99,6 +99,14 @@ mod tests {
             assert!(prompt.contains(&format!("`{tool}`")), "missing `{tool}` in {prompt}");
         }
         assert!(prompt.contains("# Available tools"), "{prompt}");
+        // task_output guidance is consistent with "do not block": block:false for status,
+        // no long blocking waits.
+        assert!(prompt.contains("`block: false`"), "{prompt}");
+        assert!(prompt.contains("do NOT use long `block: true` waits"), "{prompt}");
+        assert!(
+            !prompt.contains("set `block: true` to wait for completion"),
+            "stale blocking-wait guidance must be gone: {prompt}"
+        );
     }
 
     #[test]

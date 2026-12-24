@@ -201,13 +201,21 @@ async fn main() -> ExitCode {
         apply_instructions(&mcp, &mut ctx.system_prompt);
     }
 
-    // Restore a persisted session: keep the same session id so the resumed conversation
-    // continues to append to the same transcript.
+    // Restore a persisted session: keep the same session id (including `tool_ctx.session_id`
+    // so tools and subagents stay scoped to it) so the resumed conversation continues to
+    // append to the same transcript.
     if let Some((session_id, messages)) = restored {
-        ctx.session_id = session_id;
+        ctx = ctx.with_session_id(session_id);
         ctx.messages = messages;
         eprintln!("resumed session {} ({} messages)", ctx.session_id, ctx.messages.len());
     }
+
+    // Attach the CLI usage ledger (`<session_dir>/usage/usage.jsonl`) for both headless `-p`
+    // and the REPL. Subagents inherit the store through the derived context.
+    let usage_path = oxsy_agent::usage::usage_file_path(&ctx.session_dir);
+    ctx.usage_store = Some(oxsy_agent::usage::UsageStore::open(usage_path));
+    ctx.agent_type = Some("main".to_string());
+    ctx.run_id = None;
 
     match cli.prompt {
         Some(prompt) => print::run_print(ctx, prompt).await,

@@ -563,6 +563,9 @@ async fn pool_max_instances_limit_and_pre_sweep_and_tool_error() {
         )
         .with_browser_pool(pool.clone()),
     );
+    // Browser HTTP endpoints require the referenced chat session to exist.
+    std::fs::create_dir_all(root.join("sessions")).unwrap();
+    std::fs::write(root.join("sessions").join("s9.jsonl"), "").unwrap();
     let app = crate::web::router(state);
     let req = axum::http::Request::builder()
         .method("POST").uri("/api/browser/takeover")

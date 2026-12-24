@@ -75,6 +75,12 @@ pub const DEFAULT_WAIT_BACKGROUND_ON_END: bool = true;
 /// Default number of LLM request retries after the first failed attempt (`0` disables
 /// retries; overridable through settings or `OXSY_LLM_MAX_RETRIES`).
 pub const DEFAULT_LLM_MAX_RETRIES: usize = 4;
+/// Upper bound accepted for `llm_max_retries` (settings / `OXSY_LLM_MAX_RETRIES`).
+pub const MAX_LLM_MAX_RETRIES: usize = 20;
+/// Minimum accepted `max_result_size_chars` (settings / `OXSY_MAX_RESULT_CHARS`).
+pub const MIN_MAX_RESULT_SIZE_CHARS: usize = 1_000;
+/// Minimum accepted `auto_compact_threshold_tokens` (settings / `OXSY_AUTO_COMPACT_THRESHOLD`).
+pub const MIN_AUTO_COMPACT_THRESHOLD_TOKENS: usize = 1_000;
 /// Base exponential backoff delay in milliseconds before the first retry.
 pub const DEFAULT_LLM_RETRY_BASE_MS: u64 = 500;
 /// Maximum exponential backoff delay in milliseconds (before jitter).
@@ -156,6 +162,12 @@ pub struct FetchFileSettings {
 #[serde(default)]
 pub struct FileSettings {
     pub model: Option<String>,
+    /// OpenAI-compatible endpoint base URL (settings `openai_base_url`; `OPENAI_BASE_URL` wins).
+    /// Independent of the Anthropic `base_url` / `ANTHROPIC_BASE_URL` channel.
+    pub openai_base_url: Option<String>,
+    /// OpenAI API key (settings `openai_api_key`; `OPENAI_API_KEY` wins).
+    /// Independent of the Anthropic `api_key` / `ANTHROPIC_API_KEY` channel.
+    pub openai_api_key: Option<String>,
     /// Reasoning effort level (`none` / `low` / `medium` / `high` / `xhigh` / `max`).
     pub reasoning_effort: Option<String>,
     pub max_turns: Option<u32>,
@@ -422,6 +434,12 @@ pub struct Config {
     pub base_url: Option<String>,
     /// API key. `None` lets the SDK fall back to its own credential resolution.
     pub api_key: Option<String>,
+    /// OpenAI-compatible endpoint base URL (`OPENAI_BASE_URL` or settings `openai_base_url`).
+    /// Never derived from `base_url` / `ANTHROPIC_*`.
+    pub openai_base_url: Option<String>,
+    /// OpenAI API key (`OPENAI_API_KEY` or settings `openai_api_key`).
+    /// Never derived from `api_key` / `ANTHROPIC_*`.
+    pub openai_api_key: Option<String>,
     /// Working directory for the agent and its tools.
     pub cwd: PathBuf,
     /// Search provider routing order (empty = automatic tiered chain).
@@ -527,6 +545,8 @@ impl Default for Config {
             fetch_remote_fallback: DEFAULT_FETCH_REMOTE_FALLBACK,
             base_url: None,
             api_key: None,
+            openai_base_url: None,
+            openai_api_key: None,
             cwd: PathBuf::from("."),
         }
     }
@@ -663,6 +683,18 @@ impl Config {
         };
 
         for layer in [user, project].into_iter().flatten() {
+            if let Some(url) = &layer.openai_base_url {
+                let trimmed = url.trim();
+                if !trimmed.is_empty() {
+                    cfg.openai_base_url = Some(trimmed.to_string());
+                }
+            }
+            if let Some(key) = &layer.openai_api_key {
+                let trimmed = key.trim();
+                if !trimmed.is_empty() {
+                    cfg.openai_api_key = Some(trimmed.to_string());
+                }
+            }
             if let Some(nested) = &layer.search {
                 if let Some(v) = &nested.priority {
                     cfg.search_priority = v.clone();
@@ -797,15 +829,24 @@ impl Config {
                 }
             }
             if let Some(max_turns) = layer.max_turns {
+                validate_setting_min("max_turns", max_turns, 1, "a positive integer")?;
                 cfg.max_turns = max_turns;
             }
             if let Some(ms) = layer.bash_timeout_ms {
+                validate_setting_min("bash_timeout_ms", ms, 1, "a positive integer (milliseconds)")?;
                 cfg.bash_timeout_ms = ms;
             }
             if let Some(chars) = layer.max_result_size_chars {
+                validate_setting_min(
+                    "max_result_size_chars",
+                    chars,
+                    MIN_MAX_RESULT_SIZE_CHARS,
+                    "an integer >= 1000 (characters)",
+                )?;
                 cfg.max_result_size_chars = chars;
             }
             if let Some(max_tokens) = layer.max_tokens {
+                validate_setting_min("max_tokens", max_tokens, 1, "a positive integer")?;
                 cfg.max_tokens = max_tokens;
             }
             if let Some(auto_compact) = layer.auto_compact {
@@ -815,15 +856,24 @@ impl Config {
                 cfg.microcompact = microcompact;
             }
             if let Some(threshold) = layer.auto_compact_threshold_tokens {
+                validate_setting_min(
+                    "auto_compact_threshold_tokens",
+                    threshold,
+                    MIN_AUTO_COMPACT_THRESHOLD_TOKENS,
+                    "an integer >= 1000 (tokens)",
+                )?;
                 cfg.auto_compact_threshold_tokens = threshold;
             }
             if let Some(keep) = layer.microcompact_keep_tool_results {
+                // `usize` already enforces >= 0.
                 cfg.microcompact_keep_tool_results = keep;
             }
             if let Some(budget) = layer.skill_listing_char_budget {
+                // `usize` already enforces >= 0.
                 cfg.skill_listing_char_budget = budget;
             }
             if let Some(timeout) = layer.async_task_wait_timeout_ms {
+                // `u64` already enforces >= 0.
                 cfg.async_task_wait_timeout_ms = timeout;
             }
             if let Some(value) = layer.agent_background_default {
@@ -833,6 +883,13 @@ impl Config {
                 cfg.wait_background_on_end = value;
             }
             if let Some(value) = layer.llm_max_retries {
+                validate_setting_range(
+                    "llm_max_retries",
+                    value,
+                    0,
+                    MAX_LLM_MAX_RETRIES,
+                    "an integer between 0 and 20",
+                )?;
                 cfg.llm_max_retries = value;
             }
             if let Some(value) = layer.llm_retry_base_ms {
@@ -875,6 +932,12 @@ impl Config {
                 cfg.mcp_servers.insert(name.clone(), server);
             }
             if let Some(timeout_ms) = layer.mcp_timeout_ms {
+                validate_setting_min(
+                    "mcp_timeout_ms",
+                    timeout_ms,
+                    1,
+                    "a positive integer (milliseconds)",
+                )?;
                 cfg.mcp_timeout_ms = timeout_ms;
             }
             if let Some(keep) = layer.tool_output_keep_files {
@@ -1056,16 +1119,40 @@ impl Config {
             };
             cfg.reasoning_effort = Some(level.to_string());
         }
-        if let Some(value) = parse_env(&env, "OXSY_MAX_TURNS", "a non-negative integer")? {
+        if let Some(value) = parse_env_range(
+            &env,
+            "OXSY_MAX_TURNS",
+            1,
+            u32::MAX,
+            "a positive integer",
+        )? {
             cfg.max_turns = value;
         }
-        if let Some(value) = parse_env(&env, "OXSY_BASH_TIMEOUT_MS", "a positive integer (milliseconds)")? {
+        if let Some(value) = parse_env_range(
+            &env,
+            "OXSY_BASH_TIMEOUT_MS",
+            1,
+            u64::MAX,
+            "a positive integer (milliseconds)",
+        )? {
             cfg.bash_timeout_ms = value;
         }
-        if let Some(value) = parse_env(&env, "OXSY_MAX_RESULT_CHARS", "a non-negative integer")? {
+        if let Some(value) = parse_env_range(
+            &env,
+            "OXSY_MAX_RESULT_CHARS",
+            MIN_MAX_RESULT_SIZE_CHARS,
+            usize::MAX,
+            "an integer >= 1000 (characters)",
+        )? {
             cfg.max_result_size_chars = value;
         }
-        if let Some(value) = parse_env(&env, "OXSY_MAX_TOKENS", "a positive integer")? {
+        if let Some(value) = parse_env_range(
+            &env,
+            "OXSY_MAX_TOKENS",
+            1,
+            i64::MAX,
+            "a positive integer",
+        )? {
             cfg.max_tokens = value;
         }
         if let Some(value) = parse_env_bool(&env, "OXSY_AUTO_COMPACT")? {
@@ -1074,26 +1161,38 @@ impl Config {
         if let Some(value) = parse_env_bool(&env, "OXSY_MICROCOMPACT")? {
             cfg.microcompact = value;
         }
-        if let Some(value) = parse_env(
+        if let Some(value) = parse_env_range(
             &env,
             "OXSY_AUTO_COMPACT_THRESHOLD",
-            "a non-negative integer (tokens)",
+            MIN_AUTO_COMPACT_THRESHOLD_TOKENS,
+            usize::MAX,
+            "an integer >= 1000 (tokens)",
         )? {
             cfg.auto_compact_threshold_tokens = value;
         }
-        if let Some(value) = parse_env(&env, "OXSY_MICROCOMPACT_KEEP", "a non-negative integer")? {
+        if let Some(value) = parse_env_range(
+            &env,
+            "OXSY_MICROCOMPACT_KEEP",
+            0,
+            usize::MAX,
+            "a non-negative integer",
+        )? {
             cfg.microcompact_keep_tool_results = value;
         }
-        if let Some(value) = parse_env(
+        if let Some(value) = parse_env_range(
             &env,
             "OXSY_SKILL_LISTING_BUDGET",
+            0,
+            usize::MAX,
             "a non-negative integer (characters)",
         )? {
             cfg.skill_listing_char_budget = value;
         }
-        if let Some(value) = parse_env(
+        if let Some(value) = parse_env_range(
             &env,
             "OXSY_ASYNC_TASK_WAIT_TIMEOUT_MS",
+            0,
+            u64::MAX,
             "a non-negative integer (milliseconds)",
         )? {
             cfg.async_task_wait_timeout_ms = value;
@@ -1104,7 +1203,13 @@ impl Config {
         if let Some(value) = parse_env_bool(&env, "OXSY_WAIT_BACKGROUND_ON_END")? {
             cfg.wait_background_on_end = value;
         }
-        if let Some(value) = parse_env(&env, "OXSY_LLM_MAX_RETRIES", "a non-negative integer")? {
+        if let Some(value) = parse_env_range(
+            &env,
+            "OXSY_LLM_MAX_RETRIES",
+            0,
+            MAX_LLM_MAX_RETRIES,
+            "an integer between 0 and 20",
+        )? {
             cfg.llm_max_retries = value;
         }
         if let Some(value) = parse_env(
@@ -1294,6 +1399,14 @@ impl Config {
         // standard SDK variable and is honored as well.
         cfg.base_url = env_str("OXSY_BASE_URL").or_else(|| env_str("ANTHROPIC_BASE_URL"));
         cfg.api_key = env_str("ANTHROPIC_API_KEY");
+        // OpenAI credentials / endpoint are a separate channel and never fall back to the
+        // Anthropic values above (`OPENAI_*` env wins over `openai_*` settings).
+        if let Some(url) = env_str("OPENAI_BASE_URL") {
+            cfg.openai_base_url = Some(url);
+        }
+        if let Some(key) = env_str("OPENAI_API_KEY") {
+            cfg.openai_api_key = Some(key);
+        }
 
         if let Some(raw) = env("OXSY_SEARCH_PRIORITY") {
             let list = parse_csv_list(&raw);
@@ -1386,6 +1499,57 @@ where
         .parse::<T>()
         .map(Some)
         .map_err(|_| ConfigError::InvalidEnv { name, value: raw, expected })
+}
+
+fn validate_setting_min<T: PartialOrd + Copy + fmt::Display>(
+    key: &'static str,
+    value: T,
+    min: T,
+    expected: &'static str,
+) -> Result<(), ConfigError> {
+    if value < min {
+        return Err(ConfigError::InvalidSetting { key, value: value.to_string(), expected });
+    }
+    Ok(())
+}
+
+fn validate_setting_range<T: PartialOrd + Copy + fmt::Display>(
+    key: &'static str,
+    value: T,
+    min: T,
+    max: T,
+    expected: &'static str,
+) -> Result<(), ConfigError> {
+    if value < min || value > max {
+        return Err(ConfigError::InvalidSetting { key, value: value.to_string(), expected });
+    }
+    Ok(())
+}
+
+/// Parse an environment variable as an integer within `min..=max`. Blank values are unset.
+fn parse_env_range<T, F>(
+    env: &F,
+    name: &'static str,
+    min: T,
+    max: T,
+    expected: &'static str,
+) -> Result<Option<T>, ConfigError>
+where
+    T: FromStr + PartialOrd + Copy + fmt::Display,
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(raw) = env(name) else { return Ok(None) };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = trimmed
+        .parse::<T>()
+        .map_err(|_| ConfigError::InvalidEnv { name, value: raw.clone(), expected })?;
+    if parsed < min || parsed > max {
+        return Err(ConfigError::InvalidEnv { name, value: raw, expected });
+    }
+    Ok(Some(parsed))
 }
 
 fn parse_csv_list(raw: &str) -> Vec<String> {
@@ -1523,6 +1687,8 @@ mod tests {
         assert!(cfg.hooks_enabled);
         assert_eq!(cfg.base_url, None);
         assert_eq!(cfg.api_key, None);
+        assert_eq!(cfg.openai_base_url, None);
+        assert_eq!(cfg.openai_api_key, None);
         assert_eq!(cfg.cwd, Path::new("/tmp/proj"));
     }
 
@@ -2239,5 +2405,176 @@ mod tests {
         assert_eq!(parsed.llm_fallback_models, Some(vec!["a".to_string(), "b".to_string()]));
         assert_eq!(parsed.llm_retry_mid_stream, Some(true));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn openai_settings_and_anthropic_credentials_stay_isolated() {
+        let user = FileSettings {
+            openai_base_url: Some(" http://user-openai/v1 ".into()),
+            openai_api_key: Some(" sk-user-openai ".into()),
+            ..FileSettings::default()
+        };
+        let project = FileSettings {
+            openai_base_url: Some("http://project-openai/v1".into()),
+            openai_api_key: None,
+            ..FileSettings::default()
+        };
+        let anthropic_env = |name: &str| match name {
+            "ANTHROPIC_BASE_URL" => Some("http://anthropic/v1".into()),
+            "ANTHROPIC_API_KEY" => Some(" sk-anthropic ".into()),
+            _ => None,
+        };
+        let cfg = Config::resolve(Path::new("/tmp/proj"), Some(&user), Some(&project), anthropic_env)
+            .unwrap();
+        assert_eq!(cfg.base_url.as_deref(), Some("http://anthropic/v1"));
+        assert_eq!(cfg.api_key.as_deref(), Some("sk-anthropic"));
+        assert_eq!(cfg.openai_base_url.as_deref(), Some("http://project-openai/v1"));
+        assert_eq!(cfg.openai_api_key.as_deref(), Some("sk-user-openai"));
+
+        // OPENAI_* env overrides OpenAI settings and does not touch the Anthropic channel.
+        let openai_env = |name: &str| match name {
+            "OPENAI_BASE_URL" => Some(" http://env-openai/v1 ".into()),
+            "OPENAI_API_KEY" => Some(" sk-env-openai ".into()),
+            _ => None,
+        };
+        let cfg = Config::resolve(Path::new("/tmp/proj"), Some(&user), Some(&project), openai_env)
+            .unwrap();
+        assert_eq!(cfg.openai_base_url.as_deref(), Some("http://env-openai/v1"));
+        assert_eq!(cfg.openai_api_key.as_deref(), Some("sk-env-openai"));
+        assert_eq!(cfg.base_url, None, "ANTHROPIC_BASE_URL must not come from OPENAI_BASE_URL");
+        assert_eq!(cfg.api_key, None, "ANTHROPIC_API_KEY must not come from OPENAI_API_KEY");
+
+        // Only ANTHROPIC_* env: OpenAI fields stay unset (never inherit Anthropic credentials).
+        let only_anthropic = |name: &str| {
+            (name == "ANTHROPIC_API_KEY").then(|| "sk-ant-only".to_string())
+        };
+        let cfg = Config::resolve(Path::new("/tmp"), None, None, only_anthropic).unwrap();
+        assert_eq!(cfg.api_key.as_deref(), Some("sk-ant-only"));
+        assert_eq!(cfg.openai_api_key, None);
+        assert_eq!(cfg.openai_base_url, None);
+
+        // Both channels set together stay separate.
+        let both = |name: &str| match name {
+            "OXSY_BASE_URL" => Some("http://oxsy-anth/v1".into()),
+            "ANTHROPIC_API_KEY" => Some("sk-ant-both".into()),
+            "OPENAI_BASE_URL" => Some("http://openai-both/v1".into()),
+            "OPENAI_API_KEY" => Some("sk-openai-both".into()),
+            _ => None,
+        };
+        let cfg = Config::resolve(Path::new("/tmp"), None, None, both).unwrap();
+        assert_eq!(cfg.base_url.as_deref(), Some("http://oxsy-anth/v1"));
+        assert_eq!(cfg.api_key.as_deref(), Some("sk-ant-both"));
+        assert_eq!(cfg.openai_base_url.as_deref(), Some("http://openai-both/v1"));
+        assert_eq!(cfg.openai_api_key.as_deref(), Some("sk-openai-both"));
+
+        // OpenAI-specific JSON keys parse from a settings file.
+        let parsed: FileSettings = serde_json::from_str(
+            r#"{"openai_base_url":"http://json-openai/v1","openai_api_key":"sk-json"}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.openai_base_url.as_deref(), Some("http://json-openai/v1"));
+        assert_eq!(parsed.openai_api_key.as_deref(), Some("sk-json"));
+    }
+
+    #[test]
+    fn numeric_settings_and_env_values_are_range_checked() {
+        let setting_cases: Vec<(&str, serde_json::Value, &str)> = vec![
+            ("max_turns=0", serde_json::json!({"max_turns": 0}), "max_turns"),
+            ("bash_timeout_ms=0", serde_json::json!({"bash_timeout_ms": 0}), "bash_timeout_ms"),
+            ("max_tokens=0", serde_json::json!({"max_tokens": 0}), "max_tokens"),
+            ("max_tokens<0", serde_json::json!({"max_tokens": -10}), "max_tokens"),
+            (
+                "max_result_size_chars=999",
+                serde_json::json!({"max_result_size_chars": 999}),
+                "max_result_size_chars",
+            ),
+            (
+                "auto_compact_threshold_tokens=999",
+                serde_json::json!({"auto_compact_threshold_tokens": 999}),
+                "auto_compact_threshold_tokens",
+            ),
+            ("llm_max_retries=21", serde_json::json!({"llm_max_retries": 21}), "llm_max_retries"),
+            ("mcp_timeout_ms=0", serde_json::json!({"mcp_timeout_ms": 0}), "mcp_timeout_ms"),
+        ];
+        for (label, value, expected_key) in setting_cases {
+            let layer: FileSettings =
+                serde_json::from_value(value).unwrap_or_else(|err| panic!("{label}: {err}"));
+            let err = Config::resolve(Path::new("/tmp"), None, Some(&layer), no_env).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains(expected_key), "{label}: {msg}");
+            assert!(matches!(err, ConfigError::InvalidSetting { .. }), "{label}: {err}");
+        }
+
+        // Boundary values are accepted.
+        let boundary: FileSettings = serde_json::from_value(serde_json::json!({
+            "max_turns": 1,
+            "bash_timeout_ms": 1,
+            "max_tokens": 1,
+            "max_result_size_chars": 1000,
+            "auto_compact_threshold_tokens": 1000,
+            "llm_max_retries": 20,
+            "microcompact_keep_tool_results": 0,
+            "skill_listing_char_budget": 0,
+            "async_task_wait_timeout_ms": 0,
+            "mcp_timeout_ms": 1
+        }))
+        .unwrap();
+        let cfg = Config::resolve(Path::new("/tmp"), None, Some(&boundary), no_env).unwrap();
+        assert_eq!(cfg.max_turns, 1);
+        assert_eq!(cfg.bash_timeout_ms, 1);
+        assert_eq!(cfg.max_tokens, 1);
+        assert_eq!(cfg.max_result_size_chars, 1_000);
+        assert_eq!(cfg.auto_compact_threshold_tokens, 1_000);
+        assert_eq!(cfg.llm_max_retries, 20);
+        assert_eq!(cfg.microcompact_keep_tool_results, 0);
+        assert_eq!(cfg.skill_listing_char_budget, 0);
+        assert_eq!(cfg.async_task_wait_timeout_ms, 0);
+        assert_eq!(cfg.mcp_timeout_ms, 1);
+
+        let env_cases = [
+            ("OXSY_MAX_TURNS", "0"),
+            ("OXSY_BASH_TIMEOUT_MS", "0"),
+            ("OXSY_MAX_TOKENS", "0"),
+            ("OXSY_MAX_TOKENS", "-5"),
+            ("OXSY_MAX_RESULT_CHARS", "999"),
+            ("OXSY_AUTO_COMPACT_THRESHOLD", "999"),
+            ("OXSY_LLM_MAX_RETRIES", "21"),
+            ("OXSY_MICROCOMPACT_KEEP", "-1"),
+            ("OXSY_SKILL_LISTING_BUDGET", "-1"),
+            ("OXSY_ASYNC_TASK_WAIT_TIMEOUT_MS", "-1"),
+            ("OXSY_MAX_TURNS", "many"),
+            ("OXSY_LLM_MAX_RETRIES", "many"),
+        ];
+        for (name, value) in env_cases {
+            let env = |key: &str| (key == name).then(|| value.to_string());
+            let err = Config::resolve(Path::new("/tmp"), None, None, env).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains(name), "{name}={value}: {msg}");
+            assert!(matches!(err, ConfigError::InvalidEnv { .. }), "{name}={value}: {err}");
+        }
+
+        // Valid env boundary values are accepted.
+        let env = |name: &str| match name {
+            "OXSY_MAX_TURNS" => Some("1".to_string()),
+            "OXSY_BASH_TIMEOUT_MS" => Some("1".to_string()),
+            "OXSY_MAX_TOKENS" => Some("1".to_string()),
+            "OXSY_MAX_RESULT_CHARS" => Some("1000".to_string()),
+            "OXSY_AUTO_COMPACT_THRESHOLD" => Some("1000".to_string()),
+            "OXSY_LLM_MAX_RETRIES" => Some("20".to_string()),
+            "OXSY_MICROCOMPACT_KEEP" => Some("0".to_string()),
+            "OXSY_SKILL_LISTING_BUDGET" => Some("0".to_string()),
+            "OXSY_ASYNC_TASK_WAIT_TIMEOUT_MS" => Some("0".to_string()),
+            _ => None,
+        };
+        let cfg = Config::resolve(Path::new("/tmp"), None, None, env).unwrap();
+        assert_eq!(cfg.max_turns, 1);
+        assert_eq!(cfg.bash_timeout_ms, 1);
+        assert_eq!(cfg.max_tokens, 1);
+        assert_eq!(cfg.max_result_size_chars, 1_000);
+        assert_eq!(cfg.auto_compact_threshold_tokens, 1_000);
+        assert_eq!(cfg.llm_max_retries, 20);
+        assert_eq!(cfg.microcompact_keep_tool_results, 0);
+        assert_eq!(cfg.skill_listing_char_budget, 0);
+        assert_eq!(cfg.async_task_wait_timeout_ms, 0);
     }
 }

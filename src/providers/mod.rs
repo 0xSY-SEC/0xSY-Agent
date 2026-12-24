@@ -217,10 +217,42 @@ mod tests {
 
     #[tokio::test]
     async fn build_client_and_hybrid_factory_construct_both_provider_kinds() {
+        let _env_guard = crate::mcp::integration_tests::OXSY_HOME_ENV_LOCK.lock().await;
+        struct RestoreOpenAiEnv {
+            base_url: Option<String>,
+            api_key: Option<String>,
+        }
+        impl Drop for RestoreOpenAiEnv {
+            fn drop(&mut self) {
+                // SAFETY: guarded by OXSY_HOME_ENV_LOCK and restores prior values.
+                unsafe {
+                    match &self.base_url {
+                        Some(v) => std::env::set_var("OPENAI_BASE_URL", v),
+                        None => std::env::remove_var("OPENAI_BASE_URL"),
+                    }
+                    match &self.api_key {
+                        Some(v) => std::env::set_var("OPENAI_API_KEY", v),
+                        None => std::env::remove_var("OPENAI_API_KEY"),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreOpenAiEnv {
+            base_url: std::env::var("OPENAI_BASE_URL").ok(),
+            api_key: std::env::var("OPENAI_API_KEY").ok(),
+        };
+        // SAFETY: guarded by OXSY_HOME_ENV_LOCK above; restored on drop.
+        unsafe {
+            std::env::remove_var("OPENAI_BASE_URL");
+            std::env::remove_var("OPENAI_API_KEY");
+        }
+
         let cfg = Config {
             model: "claude-test".into(),
-            base_url: Some("http://127.0.0.1:9".into()),
+            base_url: Some("http://127.0.0.1:1".into()),
             api_key: Some("offline-test-key".into()),
+            openai_base_url: Some("http://127.0.0.1:9".into()),
+            openai_api_key: Some("sk-openai-offline-test".into()),
             ..Config::default()
         };
         assert_eq!(resolve_provider_kind("claude-test", None), ProviderKind::Anthropic);
@@ -247,9 +279,14 @@ mod tests {
                 &mut |_| {},
             )
             .await;
-        // It must reach (and fail to connect to) 127.0.0.1:9 as an OpenAI HTTP call, not
-        // fail client construction; error message comes from reqwest transport.
-        assert!(result.is_err());
+        // It must reach (and fail to connect to) the OpenAI-specific 127.0.0.1:9 endpoint as an
+        // OpenAI HTTP call, not the Anthropic 127.0.0.1:1 base_url.
+        let err = match result {
+            Ok(_) => panic!("offline OpenAI endpoint must fail to connect"),
+            Err(err) => err,
+        };
+        assert!(err.message.contains("127.0.0.1:9"), "{}", err.message);
+        assert!(!err.message.contains("127.0.0.1:1"), "{}", err.message);
 
         let anthropic_override = factory("claude-other-model");
         assert!(anthropic_override.is_ok());

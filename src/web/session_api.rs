@@ -24,7 +24,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -87,6 +87,14 @@ async fn rename_session(
             StatusCode::BAD_REQUEST,
             format!("title must be at most {} characters", session_meta::MAX_RENAME_CHARS),
         );
+    }
+
+    let meta_exists = session_meta::meta_path(&state.session_dir, &id).is_file();
+    let transcript_exists = session::transcript_path(&state.session_dir, &id)
+        .map(|path| path.is_file())
+        .unwrap_or(false);
+    if !meta_exists && !transcript_exists {
+        return json_error(StatusCode::NOT_FOUND, "session not found");
     }
 
     let fallback_messages = session::load_session_tolerant(&state.session_dir, &id).unwrap_or_default();
@@ -174,6 +182,19 @@ fn find_in_text(hay: &str, needle_lower: &str) -> Option<(usize, usize)> {
     first_char_pos.map(|pos| (pos, count))
 }
 
+/// Maximum candidates scanned per search request after project filtering and newest-first
+/// sorting. Keeps a single search bounded on very large session directories while ensuring
+/// project filtering happens before any truncation.
+const MAX_SEARCH_SCAN: usize = 2000;
+
+struct SearchCandidate {
+    id: String,
+    meta: Option<SessionMeta>,
+    transcript_path: Option<PathBuf>,
+    effective_project_id: Option<String>,
+    updated_at: u64,
+}
+
 async fn search_sessions(
     State(state): State<Arc<WebState>>,
     Query(query): Query<HashMap<String, String>>,
@@ -196,71 +217,128 @@ async fn search_sessions(
     let needle_lower = q.to_lowercase();
     let needle_chars = q.chars().count();
 
+    // All file I/O (directory scan, meta loads, transcript reads) runs on the blocking pool.
+    let task_state = Arc::clone(&state);
+    let outcome = tokio::task::spawn_blocking(move || {
+        search_sessions_blocking(
+            &task_state,
+            &needle_lower,
+            needle_chars,
+            limit,
+            project_filter.as_deref(),
+        )
+    })
+    .await;
+    match outcome {
+        Ok(Ok(results)) => Json(json!({ "results": results })).into_response(),
+        Ok(Err(err)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("session search task failed: {err}"),
+        ),
+    }
+}
+
+fn search_sessions_blocking(
+    state: &WebState,
+    needle_lower: &str,
+    needle_chars: usize,
+    limit: usize,
+    project_filter: Option<&str>,
+) -> Result<Vec<Value>, String> {
     let read_dir = match std::fs::read_dir(&state.session_dir) {
         Ok(read_dir) => read_dir,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Json(json!({ "results": [] })).into_response();
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("cannot read session directory: {err}"),
-            );
+            return Err(format!("cannot read session directory: {err}"));
         }
     };
 
-    let mut files: Vec<(PathBuf, String, u64)> = Vec::new();
+    // Candidate ids are the union of transcript-backed (`<id>.jsonl`) and meta-only
+    // (`<id>.meta.json`) sessions so both kinds are searchable.
+    let mut ids: BTreeSet<String> = BTreeSet::new();
     for entry in read_dir.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some(session::SESSION_TRANSCRIPT_EXT) {
-            continue;
-        }
-        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        let id = name
+            .strip_suffix(".meta.json")
+            .or_else(|| name.strip_suffix(&format!(".{}", session::SESSION_TRANSCRIPT_EXT)));
+        let Some(id) = id else {
             continue;
         };
-        if session::validate_session_id(id).is_err() {
-            continue;
+        if session::validate_session_id(id).is_ok() {
+            ids.insert(id.to_string());
         }
-        let mtime = mtime_secs(&path);
-        let id = id.to_string();
-        files.push((path, id, mtime));
     }
-    files.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
-    files.truncate(200);
 
-    let mut results: Vec<Value> = Vec::new();
-    for (path, id, mtime) in files {
-        if results.len() >= limit {
-            break;
-        }
+    // Apply the project filter *before* sorting/truncation, then order newest-first exactly
+    // like `GET /api/sessions` (`updated_at` = max(meta.updated_at, file mtime), tie id asc).
+    let mut candidates: Vec<SearchCandidate> = Vec::new();
+    for id in ids {
         let meta = session_meta::load(&state.session_dir, &id);
         let effective_project_id = state.session_project_id(meta.as_ref());
-        if let Some(filter) = project_filter.as_deref() {
+        if let Some(filter) = project_filter {
             if effective_project_id.as_deref() != Some(filter) {
                 continue;
             }
         }
-        // Read line by line, skipping malformed JSON lines instead of dropping the session.
-        let Ok(raw_text) = std::fs::read_to_string(&path) else {
+        let transcript = session::transcript_path(&state.session_dir, &id)
+            .ok()
+            .filter(|path| path.is_file());
+        let meta_file = session_meta::meta_path(&state.session_dir, &id);
+        if transcript.is_none() && meta.is_none() {
             continue;
+        }
+        let mtime = transcript
+            .as_deref()
+            .map(mtime_secs)
+            .unwrap_or(0)
+            .max(mtime_secs(&meta_file));
+        let updated_at = match &meta {
+            Some(meta) if meta.updated_at_ms > 0 => (meta.updated_at_ms / 1000).max(mtime),
+            _ => mtime,
         };
-        let raw_messages: Vec<Value> = raw_text
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .collect();
-        let title = match &meta {
+        candidates.push(SearchCandidate {
+            id,
+            meta,
+            transcript_path: transcript,
+            effective_project_id,
+            updated_at,
+        });
+    }
+    candidates.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+
+    let mut results: Vec<Value> = Vec::new();
+    for candidate in candidates.into_iter().take(MAX_SEARCH_SCAN) {
+        if results.len() >= limit {
+            break;
+        }
+        // Meta-only sessions (created but no message sent) have no transcript yet; they are
+        // still matched by their meta title.
+        let raw_messages: Vec<Value> = match &candidate.transcript_path {
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(raw_text) => raw_text
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .collect(),
+                Err(err) if candidate.meta.is_some() => {
+                    tracing::debug!(%err, path = %path.display(), "cannot read session transcript during search");
+                    Vec::new()
+                }
+                Err(_) => continue,
+            },
+            None if candidate.meta.is_some() => Vec::new(),
+            None => continue,
+        };
+        let title = match &candidate.meta {
             Some(m) if !m.title.trim().is_empty() => m.title.clone(),
             _ => extract_title(&raw_messages),
-        };
-        let updated_at = match &meta {
-            Some(m) if m.updated_at_ms > 0 => (m.updated_at_ms / 1000).max(mtime),
-            _ => mtime,
         };
 
         let mut match_count = 0usize;
         let mut title_match: Option<usize> = None;
-        if let Some((char_pos, count)) = find_in_text(&title, &needle_lower) {
+        if let Some((char_pos, count)) = find_in_text(&title, needle_lower) {
             match_count += count;
             title_match = Some(char_pos);
         }
@@ -276,7 +354,7 @@ async fn search_sessions(
             if text.is_empty() {
                 continue;
             }
-            if let Some((char_pos, count)) = find_in_text(&text, &needle_lower) {
+            if let Some((char_pos, count)) = find_in_text(&text, needle_lower) {
                 match_count += count;
                 if body_snippet.is_none() {
                     body_snippet = Some(make_snippet(&text, char_pos, needle_chars));
@@ -291,19 +369,18 @@ async fn search_sessions(
             let char_pos = title_match.unwrap_or(0);
             make_snippet(&title, char_pos, needle_chars)
         });
-        let project_name = state.project_name(effective_project_id.as_deref());
+        let project_name = state.project_name(candidate.effective_project_id.as_deref());
         results.push(json!({
-            "id": id,
+            "id": candidate.id,
             "title": title,
             "snippet": snippet,
-            "updated_at": updated_at,
+            "updated_at": candidate.updated_at,
             "match_count": match_count,
-            "project_id": effective_project_id,
+            "project_id": candidate.effective_project_id,
             "project_name": project_name,
         }));
     }
-
-    Json(json!({ "results": results })).into_response()
+    Ok(results)
 }
 
 // ---------------------------------------------------------------------------
@@ -371,8 +448,9 @@ async fn fork_session(
         let visible = visible_messages_for_text(&fallback);
         session_meta::load_or_derive(&state.session_dir, &id, &visible)
     });
-    let custom_title = body.title.is_some();
-    let title: String = match body.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let custom = body.title.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let custom_title = custom.is_some();
+    let title: String = match custom {
         Some(custom) => custom.chars().take(session_meta::MAX_TITLE_CHARS).collect(),
         None => format!("{} (分支)", orig_meta.title)
             .chars()
@@ -1761,5 +1839,259 @@ mod tests {
         let title = row["title"].as_str().unwrap();
         assert!(title.contains("Real user question"), "{title}");
         assert!(!title.contains("system-reminder"), "{title}");
+    }
+
+    #[tokio::test]
+    async fn rename_missing_session_returns_404_and_allows_meta_only_and_transcript_only() {
+        let dir = TempDir::new("rename-existence");
+        let state = state_with(
+            test_config(&dir),
+            Arc::new(ScriptedProvider::new(vec![])),
+            ToolRegistry::new(),
+        );
+        let app = app_for(&state);
+
+        let (st, body) = send(
+            &app,
+            post_req("/api/sessions/no-such-session/rename", json!({"title": "新标题"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "session not found");
+        assert!(!session_meta::meta_path(&state.session_dir, "no-such-session").exists());
+        assert!(!session::transcript_path(&state.session_dir, "no-such-session").unwrap().exists());
+
+        // Meta-only session (created without any message) can be renamed.
+        let meta_only = create_session(&app).await;
+        let (st, body) = send(
+            &app,
+            post_req(&format!("/api/sessions/{meta_only}/rename"), json!({"title": "元数据会话"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let meta = session_meta::load(&state.session_dir, &meta_only).unwrap();
+        assert_eq!(meta.title, "元数据会话");
+        assert!(meta.custom_title);
+
+        // Transcript-only session (legacy, no meta file) can be renamed and gains meta.
+        let transcript_only = "legacy-transcript-only";
+        session::save_session(
+            &state.session_dir,
+            transcript_only,
+            &[MessageParam::user("hello")],
+        )
+        .unwrap();
+        assert!(!session_meta::meta_path(&state.session_dir, transcript_only).exists());
+        let (st, body) = send(
+            &app,
+            post_req(
+                &format!("/api/sessions/{transcript_only}/rename"),
+                json!({"title": "旧会话"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let meta = session_meta::load(&state.session_dir, transcript_only).unwrap();
+        assert_eq!(meta.title, "旧会话");
+        assert!(meta.custom_title);
+    }
+
+    #[tokio::test]
+    async fn fork_blank_title_is_treated_as_not_provided() {
+        let dir = TempDir::new("fork-blank-title");
+        let state = state_with(
+            test_config(&dir),
+            Arc::new(ScriptedProvider::new(vec![])),
+            ToolRegistry::new(),
+        );
+        let app = app_for(&state);
+        let orig = "fork-blank-orig";
+        session::save_session(
+            &state.session_dir,
+            orig,
+            &[MessageParam::user("第一轮问题"), MessageParam::assistant("回答")],
+        )
+        .unwrap();
+
+        for blank in [json!(""), json!("   "), json!("\t\n")] {
+            let (st, body) = send(
+                &app,
+                post_req(
+                    &format!("/api/sessions/{orig}/fork"),
+                    json!({"message_index": 1, "title": blank}),
+                ),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{blank}: {body}");
+            assert_eq!(body["title"], "第一轮问题 (分支)", "{blank}");
+            let new_id = body["session_id"].as_str().unwrap();
+            let meta = session_meta::load(&state.session_dir, new_id).unwrap();
+            assert!(!meta.custom_title, "blank title must not lock custom_title: {blank}");
+        }
+
+        // A non-blank title still locks custom_title (trimmed).
+        let (st, body) = send(
+            &app,
+            post_req(
+                &format!("/api/sessions/{orig}/fork"),
+                json!({"message_index": 1, "title": "  指定标题  "}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["title"], "指定标题");
+        let new_id = body["session_id"].as_str().unwrap();
+        let meta = session_meta::load(&state.session_dir, new_id).unwrap();
+        assert!(meta.custom_title);
+        assert_eq!(meta.title, "指定标题");
+    }
+
+    #[tokio::test]
+    async fn search_finds_old_project_session_beyond_200_candidates_and_meta_only_titles() {
+        let dir = TempDir::new("search-truncation");
+        let state = state_with(
+            test_config(&dir),
+            Arc::new(ScriptedProvider::new(vec![])),
+            ToolRegistry::new(),
+        );
+        let app = app_for(&state);
+
+        let old_project = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Old Project".into(),
+                description: None,
+                color: None,
+                cwd: Some(dir.path().to_string_lossy().into_owned()),
+            })
+            .unwrap();
+        let old_id = "zz-old-project-session";
+        session::save_session(
+            &state.session_dir,
+            old_id,
+            &[MessageParam::user("needle in old project session")],
+        )
+        .unwrap();
+        let mut old_meta = session_meta::SessionMeta::fresh(
+            old_id,
+            "旧项目会话",
+            dir.path().to_string_lossy().into_owned(),
+        )
+        .with_project_id(Some(old_project.id.clone()));
+        old_meta.updated_at_ms = 1_000;
+        session_meta::save(&state.session_dir, &old_meta).unwrap();
+
+        // 205 newer transcript-only sessions under the default project.
+        let default_id = state.projects.default_project_id().unwrap();
+        for i in 0..205 {
+            let id = format!("bulk-{i:03}");
+            session::save_session(
+                &state.session_dir,
+                &id,
+                &[MessageParam::user(format!("needle bulk session {i}"))],
+            )
+            .unwrap();
+        }
+
+        // Project filter is applied before any truncation: the old project session is found
+        // even though 205 newer sessions exist.
+        let (st, body) = send(
+            &app,
+            get_req(&format!(
+                "/api/sessions/search?q=needle&project_id={}&limit=10",
+                old_project.id
+            )),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1, "old project session must survive: {body}");
+        assert_eq!(results[0]["id"], old_id);
+        assert_eq!(results[0]["title"], "旧项目会话");
+        assert_eq!(results[0]["project_id"], old_project.id);
+        assert_eq!(results[0]["project_name"], "Old Project");
+        assert!(results[0]["snippet"].as_str().unwrap().contains("needle"));
+
+        // Default-project filter excludes the old-project session but still fills the limit,
+        // ordered newest-first by `updated_at`.
+        let (st, body) = send(
+            &app,
+            get_req(&format!(
+                "/api/sessions/search?q=needle&project_id={default_id}&limit=100"
+            )),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 100, "limit filled from default project candidates");
+        assert!(
+            results
+                .iter()
+                .all(|row| row["project_id"] == default_id.as_str() && row["id"] != old_id),
+            "{body}"
+        );
+        assert!(
+            results.windows(2).all(|pair| {
+                pair[0]["updated_at"].as_u64() >= pair[1]["updated_at"].as_u64()
+            }),
+            "sorted newest-first"
+        );
+
+        // Meta-only session (no transcript) is searchable by its title.
+        let meta_only_id = "meta-only-title";
+        session_meta::save(
+            &state.session_dir,
+            &session_meta::SessionMeta::fresh(
+                meta_only_id,
+                "孤立的独特标题 MetaOnlyTitle",
+                dir.path().to_string_lossy().into_owned(),
+            )
+            .with_project_id(Some(old_project.id.clone())),
+        )
+        .unwrap();
+        let (st, body) = send(&app, get_req("/api/sessions/search?q=MetaOnlyTitle")).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1, "{body}");
+        assert_eq!(results[0]["id"], meta_only_id);
+        assert_eq!(results[0]["title"], "孤立的独特标题 MetaOnlyTitle");
+        assert_eq!(results[0]["project_id"], old_project.id);
+        assert_eq!(results[0]["project_name"], "Old Project");
+        assert!(results[0]["snippet"].as_str().unwrap().contains("MetaOnlyTitle"));
+
+        // Meta-only sessions respect the project filter (and default-project fallback).
+        let (st, body) = send(
+            &app,
+            get_req(&format!(
+                "/api/sessions/search?q=MetaOnlyTitle&project_id={default_id}"
+            )),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["results"], json!([]));
+
+        let default_meta_id = "meta-only-default";
+        session_meta::save(
+            &state.session_dir,
+            &session_meta::SessionMeta::fresh(
+                default_meta_id,
+                "默认项目里的 MetaOnlyDefault",
+                dir.path().to_string_lossy().into_owned(),
+            ),
+        )
+        .unwrap();
+        let (st, body) = send(
+            &app,
+            get_req(&format!(
+                "/api/sessions/search?q=MetaOnlyDefault&project_id={default_id}"
+            )),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1, "{body}");
+        assert_eq!(results[0]["id"], default_meta_id);
+        assert_eq!(results[0]["project_id"], default_id);
+        assert_eq!(results[0]["project_name"], "默认项目");
     }
 }

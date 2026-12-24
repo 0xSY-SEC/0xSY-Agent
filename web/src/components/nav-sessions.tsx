@@ -33,14 +33,7 @@ import {
   SidebarMenuItem,
   SidebarMenuSkeleton,
 } from "@/components/ui/sidebar";
-import {
-  ApiError,
-  createProjectSession,
-  deleteSession,
-  renameSession,
-  type SessionSearchResult,
-  searchSessions,
-} from "@/lib/api";
+import { ApiError, deleteSession, renameSession, type SessionSearchResult, searchSessions } from "@/lib/api";
 import { formatRelativeTime } from "@/lib/format";
 import { normalizePathname } from "@/lib/nav";
 import { cn, errorMessage, isAbortError } from "@/lib/utils";
@@ -121,7 +114,6 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
       : [];
     return scoped.slice(0, MAX_SESSIONS);
   }, [sessions, activeProjectId]);
-  const [creatingChat, setCreatingChat] = React.useState(false);
 
   const sessionHref = React.useCallback(
     (sessionId: string, projectId?: string | null) => {
@@ -133,25 +125,15 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
     [activeProjectId],
   );
 
-  const handleNewChat = React.useCallback(async () => {
-    if (creatingChat) return;
+  // Draft-style new chat: open /chat in draft mode (no session is created until the first send).
+  const handleNewChat = React.useCallback(() => {
+    onNavigate?.();
     if (!activeProjectId) {
-      onNavigate?.();
       navigate("/projects");
       return;
     }
-    setCreatingChat(true);
-    try {
-      const created = await createProjectSession(activeProjectId);
-      onNavigate?.();
-      navigate(`/chat?${new URLSearchParams({ project: activeProjectId, session: created.id }).toString()}`);
-      void refreshSessions();
-    } catch (err) {
-      toast.error("新建对话失败", { description: errorMessage(err) });
-    } finally {
-      setCreatingChat(false);
-    }
-  }, [activeProjectId, creatingChat, navigate, onNavigate, refreshSessions]);
+    navigate(`/chat?${new URLSearchParams({ project: activeProjectId }).toString()}`);
+  }, [activeProjectId, navigate, onNavigate]);
 
   const [query, setQuery] = React.useState("");
   const [searchResults, setSearchResults] = React.useState<SessionSearchResult[]>([]);
@@ -296,13 +278,12 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
           {activeProjectId ? (
             <button
               type="button"
-              onClick={() => void handleNewChat()}
-              disabled={creatingChat}
+              onClick={handleNewChat}
               title="在当前项目中新建对话"
               aria-label="新建对话"
               data-testid="nav-sessions-new-chat-action"
             >
-              {creatingChat ? <Loader2 className="animate-spin" /> : <SquarePen />}
+              <SquarePen />
             </button>
           ) : (
             <AppLink href="/projects" onClick={onNavigate} title="先创建项目" aria-label="先创建项目">
@@ -318,11 +299,10 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                   type="button"
                   isActive={draftActive}
                   tooltip={activeProject ? `在「${activeProject.name}」中新建对话` : "新建对话"}
-                  disabled={creatingChat}
-                  onClick={() => void handleNewChat()}
+                  onClick={handleNewChat}
                   data-testid="nav-sessions-new-chat"
                 >
-                  {creatingChat ? <Loader2 className="animate-spin" /> : <SquarePen />}
+                  <SquarePen />
                   <span>新建对话</span>
                 </SidebarMenuButton>
               </SidebarMenuItem>
@@ -524,7 +504,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
               value={renameValue}
               onChange={(e) => setRenameValue(e.target.value)}
               autoFocus
-              maxLength={120}
+              maxLength={200}
               placeholder="会话标题"
               aria-label="会话标题"
               data-testid="rename-session-input"

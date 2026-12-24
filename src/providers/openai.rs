@@ -6,9 +6,10 @@
 //! [`super::llm::LlmClient`], so `agent_loop`, compaction and subagents consume it unchanged.
 
 use super::llm::{
-    LlmError, LlmProvider, LlmRetryConfig, LlmRetryNotice, LlmTurnRequest, LlmTurnResponse,
-    MAX_RETRY_AFTER_MS, RETRY_PHASE_FALLBACK, RETRY_PHASE_RETRY, RetrySleepFn, TextCallback,
-    ThinkingCallback,
+    CANCELLED_REQUEST_ERROR, LlmError, LlmProvider, LlmRetryConfig, LlmRetryNotice, LlmTurnRequest,
+    LlmTurnResponse, MAX_RETRY_AFTER_MS, RETRY_PHASE_FALLBACK, RETRY_PHASE_RETRY, ReplayGuard,
+    RetrySleepFn, TextCallback, ThinkingCallback, is_cancel_requested, sleep_with_cancel,
+    wait_for_cancel,
 };
 use crate::config::Config;
 use crate::prompts::SystemPrompt;
@@ -16,8 +17,8 @@ use anthropic::types::messages::{Message, MessageParam, ToolUnion};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Model id prefix that routes a model to OpenAI (stripped before calling OpenAI).
@@ -705,7 +706,7 @@ impl StreamAccumulator {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| format!("call_{index}"));
+                .unwrap_or_else(|| synthesized_tool_call_id(*index));
             let raw_name = call.name.trim();
             let name = if raw_name.is_empty() {
                 "invalid_tool_call".to_string()
@@ -724,8 +725,18 @@ impl StreamAccumulator {
             let input: Value = if raw_args.is_empty() {
                 json!({})
             } else {
-                match serde_json::from_str(raw_args) {
-                    Ok(parsed) => parsed,
+                match serde_json::from_str::<Value>(raw_args) {
+                    Ok(parsed @ Value::Object(_)) => parsed,
+                    Ok(other) => {
+                        malformed_tool_calls.entry(id.clone()).or_insert_with(|| {
+                            format!(
+                                "malformed JSON arguments for tool `{name}` (id `{id}`): expected a JSON object but got {}; raw arguments: {}",
+                                json_value_kind(&other),
+                                truncate_for_error(raw_args)
+                            )
+                        });
+                        json!({})
+                    }
                     Err(err) => {
                         malformed_tool_calls.entry(id.clone()).or_insert_with(|| {
                             format!(
@@ -740,18 +751,29 @@ impl StreamAccumulator {
             blocks.push(json!({"type": "tool_use", "id": id, "name": name, "input": input}));
         }
 
-        let stop_reason_str = if !self.tool_calls.is_empty() {
-            "tool_use"
-        } else {
-            match self.finish_reason.as_deref() {
-                Some("length") => "max_tokens",
-                Some("tool_calls") | Some("function_call") => "tool_use",
-                Some("content_filter") | Some("refusal") => "refusal",
-                Some("model_context_window_exceeded")
-                | Some("context_length_exceeded")
-                | Some("context_exceeded")
-                | Some("prompt_too_long") => "model_context_window_exceeded",
-                _ => "end_turn",
+        // Decide the stop reason from finish_reason FIRST. A truncated/filtered/context-overflow
+        // response may still contain partial tool_calls; those must not be presented as a normal
+        // tool_use turn (the agent loop discards/refuses them instead of executing them).
+        let stop_reason_str = match self.finish_reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some("length") => "max_tokens",
+            Some("content_filter") | Some("refusal") => "refusal",
+            Some("model_context_window_exceeded")
+            | Some("context_length_exceeded")
+            | Some("context_exceeded")
+            | Some("prompt_too_long") => "model_context_window_exceeded",
+            Some("tool_calls") | Some("function_call") => "tool_use",
+            Some("stop") | Some("stop_sequence") | Some("end_turn") => "end_turn",
+            Some(_) => {
+                if self.tool_calls.is_empty() {
+                    "end_turn"
+                } else {
+                    "tool_use"
+                }
+            }
+            None => {
+                return Err(LlmError::new(
+                    "OpenAI response is incomplete: missing finish_reason (truncated stream)",
+                ));
             }
         };
         let cache_read = self.cache_read_tokens.min(self.prompt_tokens).max(0);
@@ -788,6 +810,25 @@ fn default_message_id() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("msg_openai_{nanos}_{n}")
+}
+
+/// Synthesize a tool-call id when the upstream stream omitted one. The global counter makes ids
+/// unique across turns as well as within one response (bare `call_{index}` repeats every turn).
+fn synthesized_tool_call_id(index: u64) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("call_{index}_{n}")
+}
+
+fn json_value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 fn truncate_for_error(text: &str) -> String {
@@ -945,8 +986,8 @@ fn pseudo_random_fraction() -> f64 {
 // ---------------------------------------------------------------------------
 
 /// Streaming OpenAI-compatible Chat Completions client bound to one model (with retries and
-/// fallback models). The effective model is sticky across calls once a fallback succeeds,
-/// mirroring [`super::llm::LlmClient`].
+/// fallback models). The configured model is never overwritten by a per-turn fallback or by an
+/// upstream response, so a shared client cannot leak one session's fallback into another.
 pub struct OpenAiClient {
     http: reqwest::Client,
     /// Base URL without trailing `/` (endpoint path is derived per `chat_completions_url`).
@@ -1087,12 +1128,34 @@ impl OpenAiClient {
         self.max_tokens
     }
 
-    /// Stream one model turn with retries, backoff and model fallback.
+    /// Stream one model turn with retries, backoff and model fallbacks.
     pub async fn stream_turn(
         &self,
         req: LlmTurnRequest<'_>,
         on_text: TextCallback<'_>,
         on_thinking: ThinkingCallback<'_>,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        self.stream_turn_inner(req, on_text, on_thinking, None).await
+    }
+
+    /// Cancellable variant of [`OpenAiClient::stream_turn`]: checks `cancel` before attempts,
+    /// between stream chunks and while sleeping between retries.
+    pub async fn stream_turn_cancellable(
+        &self,
+        req: LlmTurnRequest<'_>,
+        on_text: TextCallback<'_>,
+        on_thinking: ThinkingCallback<'_>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        self.stream_turn_inner(req, on_text, on_thinking, cancel).await
+    }
+
+    async fn stream_turn_inner(
+        &self,
+        req: LlmTurnRequest<'_>,
+        on_text: TextCallback<'_>,
+        on_thinking: ThinkingCallback<'_>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<LlmTurnResponse, LlmError> {
         let LlmTurnRequest { system, messages, tools, reasoning_effort, mut on_retry } = req;
         let current = self.current_model();
@@ -1105,8 +1168,12 @@ impl OpenAiClient {
         }
         let fallback_count = model_chain.len().saturating_sub(1);
         let mut last_error = LlmError::new("OpenAI LLM request failed without an attempt");
+        let replay = ReplayGuard::new();
 
         for (model_index, model) in model_chain.iter().enumerate() {
+            if is_cancel_requested(cancel.as_ref()) {
+                return Err(LlmError::new(CANCELLED_REQUEST_ERROR));
+            }
             if model_index > 0 {
                 let notice = LlmRetryNotice {
                     attempt: model_index as u32,
@@ -1131,17 +1198,38 @@ impl OpenAiClient {
             let mut retries_done: u32 = 0;
             let mut empty_completion_retried = false;
             loop {
-                let outcome = self
-                    .attempt_stream(
+                if is_cancel_requested(cancel.as_ref()) {
+                    return Err(LlmError::new(CANCELLED_REQUEST_ERROR));
+                }
+                let outcome = {
+                    replay.begin_attempt();
+                    let mut guarded_text = |delta: &str| {
+                        let forwarded = replay.accept_text(delta);
+                        if !forwarded.is_empty() {
+                            on_text(&forwarded);
+                        }
+                    };
+                    let mut guarded_thinking = |delta: &str| {
+                        let forwarded = replay.accept_thinking(delta);
+                        if !forwarded.is_empty() {
+                            on_thinking(&forwarded);
+                        }
+                    };
+                    self.attempt_stream(
                         model,
                         system,
                         messages,
                         &tools,
                         reasoning_effort,
-                        &mut *on_text,
-                        &mut *on_thinking,
+                        &mut guarded_text,
+                        &mut guarded_thinking,
+                        cancel.as_ref(),
                     )
-                    .await;
+                    .await
+                };
+                if is_cancel_requested(cancel.as_ref()) {
+                    return Err(LlmError::new(CANCELLED_REQUEST_ERROR));
+                }
                 match outcome {
                     Ok(response) => {
                         if !empty_completion_retried
@@ -1166,15 +1254,14 @@ impl OpenAiClient {
                             }
                             continue;
                         }
-                        if model_index > 0 {
-                            *self
-                                .model
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner()) = model.clone();
-                        }
+                        // Never write a fallback model (or upstream response metadata) back
+                        // into `self.model`; the client may be shared across Web sessions.
                         return Ok(response);
                     }
                     Err(failure) => {
+                        if is_cancel_requested(cancel.as_ref()) {
+                            return Err(LlmError::new(CANCELLED_REQUEST_ERROR));
+                        }
                         if !failure.retryable {
                             return Err(LlmError::new(failure.reason));
                         }
@@ -1213,8 +1300,8 @@ impl OpenAiClient {
                         if let Some(callback) = on_retry.as_deref_mut() {
                             callback(&notice);
                         }
-                        if delay_ms > 0 {
-                            (self.sleep)(delay_ms).await;
+                        if !sleep_with_cancel(&self.sleep, delay_ms, cancel.as_ref()).await {
+                            return Err(LlmError::new(CANCELLED_REQUEST_ERROR));
                         }
                     }
                 }
@@ -1232,7 +1319,11 @@ impl OpenAiClient {
         reasoning_effort: Option<&str>,
         on_text: TextCallback<'_>,
         on_thinking: ThinkingCallback<'_>,
+        cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<LlmTurnResponse, AttemptFailure> {
+        if is_cancel_requested(cancel) {
+            return Err(cancelled_failure(StreamProgress::default()));
+        }
         let url = self.endpoint_url();
         let body = build_chat_request_body(
             model,
@@ -1253,12 +1344,26 @@ impl OpenAiClient {
             request = request.bearer_auth(key);
         }
 
-        let mut response = request.send().await.map_err(|err| AttemptFailure {
+        let send_result = match cancel {
+            Some(flag) => {
+                tokio::select! {
+                    result = request.send() => result,
+                    _ = wait_for_cancel(Arc::clone(flag)) => {
+                        return Err(cancelled_failure(StreamProgress::default()));
+                    }
+                }
+            }
+            None => request.send().await,
+        };
+        let mut response = send_result.map_err(|err| AttemptFailure {
             reason: format!("OpenAI request could not be sent: {err}"),
             retryable: is_retryable_send_error(&err),
             retry_after_ms: None,
             progress: StreamProgress::default(),
         })?;
+        if is_cancel_requested(cancel) {
+            return Err(cancelled_failure(StreamProgress::default()));
+        }
 
         let status = response.status();
         if !status.is_success() {
@@ -1298,11 +1403,11 @@ impl OpenAiClient {
 
         if content_type.contains("application/json") && !content_type.contains("event-stream") {
             return self
-                .consume_json_response(&mut response, model, on_text, on_thinking)
+                .consume_json_response(&mut response, model, on_text, on_thinking, cancel)
                 .await;
         }
 
-        self.consume_sse_response(&mut response, model, on_text, on_thinking).await
+        self.consume_sse_response(&mut response, model, on_text, on_thinking, cancel).await
     }
 
     async fn consume_json_response(
@@ -1311,10 +1416,23 @@ impl OpenAiClient {
         model: &str,
         on_text: TextCallback<'_>,
         on_thinking: ThinkingCallback<'_>,
+        cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<LlmTurnResponse, AttemptFailure> {
         let mut bytes = Vec::new();
         loop {
-            match response.chunk().await {
+            if is_cancel_requested(cancel) {
+                return Err(cancelled_failure(StreamProgress::default()));
+            }
+            let chunk = match cancel {
+                Some(flag) => tokio::select! {
+                    result = response.chunk() => result,
+                    _ = wait_for_cancel(Arc::clone(flag)) => {
+                        return Err(cancelled_failure(StreamProgress::default()));
+                    }
+                },
+                None => response.chunk().await,
+            };
+            match chunk {
                 Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
                 Ok(None) => break,
                 Err(err) => {
@@ -1334,9 +1452,10 @@ impl OpenAiClient {
             progress: StreamProgress::default(),
         })?;
         parse_non_streaming_value(&value, model, &mut *on_text, &mut *on_thinking).map_err(|reason| {
+            let retryable = reason.contains("missing finish_reason");
             AttemptFailure {
                 reason,
-                retryable: false,
+                retryable,
                 retry_after_ms: None,
                 progress: StreamProgress::default(),
             }
@@ -1349,23 +1468,31 @@ impl OpenAiClient {
         model: &str,
         on_text: TextCallback<'_>,
         on_thinking: ThinkingCallback<'_>,
+        cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<LlmTurnResponse, AttemptFailure> {
         let mut decoder = SseDecoder::new();
         let mut acc = StreamAccumulator::new(model);
         let mut progress = StreamProgress::default();
 
         loop {
-            let chunk = match response.chunk().await {
+            if is_cancel_requested(cancel) {
+                return Err(cancelled_failure(progress));
+            }
+            let chunk = match cancel {
+                Some(flag) => tokio::select! {
+                    result = response.chunk() => result,
+                    _ = wait_for_cancel(Arc::clone(flag)) => {
+                        return Err(cancelled_failure(progress));
+                    }
+                },
+                None => response.chunk().await,
+            };
+            let chunk = match chunk {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => {
                     for data in decoder.finish() {
                         match acc.apply_data(&data, &mut *on_text, &mut *on_thinking, &mut progress) {
-                            Ok(true) => return acc.into_turn_response().map_err(|err| AttemptFailure {
-                                reason: err.message,
-                                retryable: false,
-                                retry_after_ms: None,
-                                progress,
-                            }),
+                            Ok(true) => return finish_sse_accumulator(acc, progress),
                             Ok(false) => {}
                             Err(reason) => {
                                 return Err(AttemptFailure {
@@ -1377,12 +1504,7 @@ impl OpenAiClient {
                             }
                         }
                     }
-                    return acc.into_turn_response().map_err(|err| AttemptFailure {
-                        reason: err.message,
-                        retryable: false,
-                        retry_after_ms: None,
-                        progress,
-                    });
+                    return finish_sse_accumulator(acc, progress);
                 }
                 Err(err) => {
                     return Err(AttemptFailure {
@@ -1395,15 +1517,11 @@ impl OpenAiClient {
             };
 
             for data in decoder.push(&chunk) {
+                if is_cancel_requested(cancel) {
+                    return Err(cancelled_failure(progress));
+                }
                 match acc.apply_data(&data, &mut *on_text, &mut *on_thinking, &mut progress) {
-                    Ok(true) => {
-                        return acc.into_turn_response().map_err(|err| AttemptFailure {
-                            reason: err.message,
-                            retryable: false,
-                            retry_after_ms: None,
-                            progress,
-                        });
-                    }
+                    Ok(true) => return finish_sse_accumulator(acc, progress),
                     Ok(false) => {}
                     Err(reason) => {
                         return Err(AttemptFailure {
@@ -1419,6 +1537,30 @@ impl OpenAiClient {
     }
 }
 
+fn cancelled_failure(progress: StreamProgress) -> AttemptFailure {
+    AttemptFailure {
+        reason: CANCELLED_REQUEST_ERROR.to_string(),
+        retryable: false,
+        retry_after_ms: None,
+        progress,
+    }
+}
+
+/// Build the turn response from a finished SSE accumulator. A stream that ended without any
+/// `finish_reason` is treated as truncated (retryable) rather than accepted as `end_turn`.
+fn finish_sse_accumulator(
+    acc: StreamAccumulator,
+    progress: StreamProgress,
+) -> Result<LlmTurnResponse, AttemptFailure> {
+    let missing_finish_reason = acc.finish_reason.is_none();
+    acc.into_turn_response().map_err(|err| AttemptFailure {
+        reason: err.message,
+        retryable: missing_finish_reason,
+        retry_after_ms: None,
+        progress,
+    })
+}
+
 #[async_trait]
 impl LlmProvider for OpenAiClient {
     async fn stream_turn<'a>(
@@ -1428,6 +1570,16 @@ impl LlmProvider for OpenAiClient {
         on_thinking: ThinkingCallback<'a>,
     ) -> Result<LlmTurnResponse, LlmError> {
         OpenAiClient::stream_turn(self, req, on_text, on_thinking).await
+    }
+
+    async fn stream_turn_cancellable<'a>(
+        &'a self,
+        req: LlmTurnRequest<'a>,
+        on_text: TextCallback<'a>,
+        on_thinking: ThinkingCallback<'a>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        OpenAiClient::stream_turn_cancellable(self, req, on_text, on_thinking, cancel).await
     }
 }
 
@@ -1736,11 +1888,35 @@ mod tests {
         assert_eq!(tools.len(), 3);
         assert_eq!(tools[0].name, "first");
         assert_eq!(tools[0].input, json!({"a": 1}));
-        assert_eq!(tools[1].id, "call_1", "missing id synthesized from index");
+        assert!(tools[1].id.starts_with("call_1_"), "missing id synthesized from index: {}", tools[1].id);
         assert_eq!(tools[1].name, "second");
         assert_eq!(tools[1].input, json!({"b": 2}));
         assert_eq!(tools[2].name, "third");
         assert_eq!(tools[2].input, json!({}), "empty arguments default to {{}}");
+
+        // Missing ids stay unique across turns as well as within one response.
+        let mut next_turn = StreamAccumulator::new("m");
+        let mut p_next = StreamProgress::default();
+        next_turn
+            .apply_data(
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"second","arguments":"{}"}}]}}]}"#,
+                &mut on_text,
+                &mut on_thinking,
+                &mut p_next,
+            )
+            .unwrap();
+        next_turn
+            .apply_data(
+                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+                &mut on_text,
+                &mut on_thinking,
+                &mut p_next,
+            )
+            .unwrap();
+        let next_resp = next_turn.into_turn_response().unwrap();
+        let next_id = next_resp.message.tool_uses().next().unwrap().id.clone();
+        assert!(next_id.starts_with("call_1_"), "{next_id}");
+        assert_ne!(next_id, tools[1].id, "synthesized ids must be unique across turns");
 
         // Invalid JSON arguments are recovered as a normal tool_use block with an empty
         // object plus an entry in `malformed_tool_calls` (the loop returns an error result).
@@ -1748,6 +1924,13 @@ mod tests {
         let mut p2 = StreamProgress::default();
         bad.apply_data(
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"f","arguments":"{bad"}}]}}]}"#,
+            &mut on_text,
+            &mut on_thinking,
+            &mut p2,
+        )
+        .unwrap();
+        bad.apply_data(
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
             &mut on_text,
             &mut on_thinking,
             &mut p2,
@@ -1761,12 +1944,49 @@ mod tests {
         assert_eq!(bad_tools[0].name, "f");
         assert_eq!(bad_tools[0].input, json!({}));
 
+        // Legal JSON that is not an object (array/string/number/bool/null) is also malformed.
+        for (raw, kind) in [("[1,2]", "array"), ("\"text\"", "string"), ("42", "number"), ("true", "boolean"), ("null", "null")] {
+            let mut nonobj = StreamAccumulator::new("m");
+            let mut p_nonobj = StreamProgress::default();
+            nonobj
+                .apply_data(
+                    &format!(r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"n","function":{{"name":"f","arguments":{}}}}}]}}}}]}}"#, json!(raw)),
+                    &mut on_text,
+                    &mut on_thinking,
+                    &mut p_nonobj,
+                )
+                .unwrap();
+            nonobj
+                .apply_data(
+                    r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+                    &mut on_text,
+                    &mut on_thinking,
+                    &mut p_nonobj,
+                )
+                .unwrap();
+            let resp = nonobj.into_turn_response().expect("non-object args must not fail the turn");
+            let msg = &resp.malformed_tool_calls["n"];
+            assert!(msg.contains("malformed JSON arguments"), "{kind}: {msg}");
+            assert!(msg.contains("JSON object"), "{kind}: {msg}");
+            assert!(msg.contains(kind), "{kind}: {msg}");
+            let tool = resp.message.tool_uses().next().unwrap();
+            assert_eq!(tool.input, json!({}), "{kind}");
+        }
+
         // An empty tool name is also recovered with a safe placeholder name and error entry.
         let mut empty_name = StreamAccumulator::new("m");
         let mut p2b = StreamProgress::default();
         empty_name
             .apply_data(
                 r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"y","function":{"name":"","arguments":"{}"}}]}}]}"#,
+                &mut on_text,
+                &mut on_thinking,
+                &mut p2b,
+            )
+            .unwrap();
+        empty_name
+            .apply_data(
+                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
                 &mut on_text,
                 &mut on_thinking,
                 &mut p2b,
@@ -2162,6 +2382,11 @@ mod tests {
         assert_eq!(resp.message.usage.output_tokens, 7);
         assert!(notices.is_empty());
         assert!(delays.lock().unwrap().is_empty());
+        assert_eq!(
+            client.model(),
+            "mock-main",
+            "upstream response model field must not overwrite the client model"
+        );
 
         let reqs = server.requests.lock().unwrap();
         assert_eq!(reqs.len(), 1);
@@ -2320,7 +2545,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_fallback_switches_model_and_sticks_and_strips_prefix() {
+    async fn http_fallback_switches_model_per_turn_without_polluting_client_model() {
         let server = spawn_mock_server(|_index, body| {
             let model = body.get("model").and_then(Value::as_str).unwrap_or("");
             match model {
@@ -2360,7 +2585,10 @@ mod tests {
         );
         assert_eq!(notices[0].model, "bad-model");
         assert_eq!(notices[1].model, "good-model");
-        assert_eq!(client.model(), "good-model", "client effective model sticks to fallback");
+        // The fallback is per-turn; the shared client (and its model) stays at the configured value,
+        // and the upstream response `model` field ("mock-model" in the SSE chunks) does not
+        // overwrite the client model either.
+        assert_eq!(client.model(), "bad-model");
 
         {
             let reqs = server.requests.lock().unwrap();
@@ -2370,16 +2598,22 @@ mod tests {
             assert_eq!(reqs[2].body["model"], "good-model");
         }
 
-        // Next request goes directly to good-model without new notices.
+        // Next request on the same shared client starts from bad-model again (same retry +
+        // fallback sequence), proving the first session's fallback did not leak.
         let messages2 = vec![MessageParam::user("turn 2")];
         let (result2, text2, _t2, notices2) = run_turn(&client, &messages2, Vec::new(), None).await;
         assert!(result2.is_ok());
         assert_eq!(text2, "MOCK_OK");
-        assert!(notices2.is_empty());
+        assert_eq!(notices2.len(), 2, "{notices2:?}");
+        assert_eq!(notices2[0].model, "bad-model");
+        assert_eq!(notices2[1].model, "good-model");
+        assert_eq!(client.model(), "bad-model");
         {
             let reqs = server.requests.lock().unwrap();
-            assert_eq!(reqs.len(), 4);
-            assert_eq!(reqs[3].body["model"], "good-model");
+            assert_eq!(reqs.len(), 6);
+            assert_eq!(reqs[3].body["model"], "bad-model");
+            assert_eq!(reqs[4].body["model"], "bad-model");
+            assert_eq!(reqs[5].body["model"], "good-model");
         }
 
         // Unprefixed fallback model id is sent verbatim to the OpenAI endpoint.
@@ -2683,5 +2917,212 @@ mod tests {
         let tool = response.message.tool_uses().next().expect("tool_use block");
         assert_eq!(tool.name, "bash");
         assert_eq!(tool.input, json!({}));
+    }
+
+    #[test]
+    fn finish_reason_takes_precedence_over_tool_calls() {
+        for (finish_reason, expected) in [
+            ("length", StopReason::MaxTokens),
+            ("content_filter", StopReason::Refusal),
+            ("refusal", StopReason::Refusal),
+            ("model_context_window_exceeded", StopReason::ModelContextWindowExceeded),
+            ("context_length_exceeded", StopReason::ModelContextWindowExceeded),
+            ("prompt_too_long", StopReason::ModelContextWindowExceeded),
+        ] {
+            let mut acc = StreamAccumulator::new("m");
+            let mut progress = StreamProgress::default();
+            let mut on_text = |_s: &str| {};
+            let mut on_thinking = |_s: &str| {};
+            acc.apply_data(
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_partial","function":{"name":"bash","arguments":"{\"command\":"}}]}}]}"#,
+                &mut on_text,
+                &mut on_thinking,
+                &mut progress,
+            )
+            .unwrap();
+            acc.apply_data(
+                &json!({"choices":[{"delta":{},"finish_reason":finish_reason}]}).to_string(),
+                &mut on_text,
+                &mut on_thinking,
+                &mut progress,
+            )
+            .unwrap();
+            let resp = acc.into_turn_response().unwrap();
+            assert_eq!(resp.stop_reason, Some(expected.clone()), "finish_reason={finish_reason}");
+        }
+
+        // Non-streaming fallback uses the same precedence.
+        let value = json!({
+            "id": "chatcmpl-ns-length",
+            "model": "m",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{"id": "call_x", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":"}}]
+                },
+                "finish_reason": "length"
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+        });
+        let mut on_text = |_s: &str| {};
+        let mut on_thinking = |_s: &str| {};
+        let resp = parse_non_streaming_value(&value, "m", &mut on_text, &mut on_thinking).unwrap();
+        assert_eq!(resp.stop_reason, Some(StopReason::MaxTokens));
+    }
+
+    #[tokio::test]
+    async fn http_missing_finish_reason_is_not_accepted_as_end_turn() {
+        // Clean EOF (Content-Length matches) but the stream omitted finish_reason and [DONE].
+        let mut s = String::new();
+        s.push_str(&sse_data(json!({
+            "choices": [{"index": 0, "delta": {"content": "partial"}, "finish_reason": null}]
+        })));
+        let server = spawn_mock_server(move |_idx, _b| MockResponse::sse(s.clone())).await;
+        let (sleep, _delays) = instant_sleep();
+        let client = test_openai_client(&server, "openai/mock-main", "k", 0, vec![], sleep);
+        let messages = vec![MessageParam::user("hi")];
+        let (result, text, _thinking, _notices) =
+            run_turn(&client, &messages, Vec::new(), None).await;
+        let err = match result {
+            Ok(resp) => panic!("truncated stream must not be accepted: stop={:?}", resp.stop_reason),
+            Err(err) => err,
+        };
+        assert!(err.message.contains("finish_reason"), "{}", err.message);
+        assert!(err.message.contains("truncated"), "{}", err.message);
+        assert_eq!(text, "partial", "streamed text still reached the caller");
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+
+        // Same for a stream with only a partial tool call and no finish_reason: never ToolUse.
+        let mut tool_s = String::new();
+        tool_s.push_str(&sse_data(json!({
+            "choices": [{
+                "index": 0,
+                "delta": {"tool_calls": [{"index": 0, "id": "call_t", "function": {"name": "bash", "arguments": "{\"command\":"}}]},
+                "finish_reason": null
+            }]
+        })));
+        let server = spawn_mock_server(move |_idx, _b| MockResponse::sse(tool_s.clone())).await;
+        let (sleep, _delays) = instant_sleep();
+        let client = test_openai_client(&server, "openai/mock-main", "k", 0, vec![], sleep);
+        let (result, _text, _thinking, _notices) =
+            run_turn(&client, &messages, Vec::new(), None).await;
+        let err = match result {
+            Ok(_) => panic!("partial tool stream without finish_reason must fail"),
+            Err(err) => err,
+        };
+        assert!(err.message.contains("finish_reason"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn http_finish_reason_without_done_marker_is_still_accepted() {
+        // Gateways often omit `[DONE]` but still report finish_reason: keep accepting those.
+        let mut s = text_sse_string(&["complete"], 2, 1);
+        s = s.replace("data: [DONE]\n\n", "");
+        let server = spawn_mock_server(move |_idx, _b| MockResponse::sse(s.clone())).await;
+        let (sleep, _delays) = instant_sleep();
+        let client = test_openai_client(&server, "openai/mock-main", "k", 0, vec![], sleep);
+        let messages = vec![MessageParam::user("hi")];
+        let (result, text, _thinking, _notices) =
+            run_turn(&client, &messages, Vec::new(), None).await;
+        let resp = result.expect("finish_reason is authoritative even without [DONE]");
+        assert_eq!(resp.stop_reason, Some(StopReason::EndTurn));
+        assert_eq!(text, "complete");
+    }
+
+    #[tokio::test]
+    async fn http_mid_stream_retry_does_not_re_emit_already_sent_prefix() {
+        let partial = sse_data(json!({
+            "choices": [{"index": 0, "delta": {"content": "partial"}, "finish_reason": null}]
+        }));
+        let server = spawn_mock_server(move |index, _body| {
+            if index == 0 {
+                MockResponse::sse(partial.clone()).truncated()
+            } else {
+                MockResponse::sse(text_sse_string(&["partial", " recovered"], 1, 1))
+            }
+        })
+        .await;
+        let (sleep, _d) = instant_sleep();
+        let mut retry = LlmRetryConfig::default();
+        retry.max_retries = 2;
+        retry.retry_mid_stream = true;
+        let client = OpenAiClient::new(
+            server.base_url.clone(),
+            Some("k".to_string()),
+            "m".to_string(),
+            1024,
+            retry,
+        )
+        .unwrap()
+        .with_sleep(sleep);
+        let messages = vec![MessageParam::user("hi")];
+        let (result, text, _thinking, notices) = run_turn(&client, &messages, Vec::new(), None).await;
+        let resp = result.expect("mid-stream retry should recover");
+        assert_eq!(resp.message.text(), "partial recovered");
+        assert_eq!(text, "partial recovered", "already-sent prefix must not be duplicated");
+        assert_eq!(notices.len(), 1);
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn http_cancellation_during_retry_backoff_returns_promptly() {
+        let server = spawn_mock_server(|_idx, _b| {
+            MockResponse::json(500, json!({"error": {"message": "internal failure"}}))
+        })
+        .await;
+        let mut retry = LlmRetryConfig::default();
+        retry.max_retries = 3;
+        retry.retry_base_ms = 10_000;
+        retry.retry_max_ms = 10_000;
+        let client = OpenAiClient::new(
+            server.base_url.clone(),
+            Some("k".to_string()),
+            "m".to_string(),
+            1024,
+            retry,
+        )
+        .unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let flag = Arc::clone(&flag);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                flag.store(true, Ordering::SeqCst);
+            })
+        };
+        let system = SystemPrompt::from_text("sys");
+        let messages = vec![MessageParam::user("hi")];
+        let mut text = String::new();
+        let mut on_text = |delta: &str| text.push_str(delta);
+        let mut on_thinking = |_delta: &str| {};
+        let started = SystemTime::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.stream_turn_cancellable(
+                LlmTurnRequest {
+                    system: &system,
+                    messages: &messages,
+                    tools: Vec::new(),
+                    reasoning_effort: None,
+                    on_retry: None,
+                },
+                &mut on_text,
+                &mut on_thinking,
+                Some(Arc::clone(&flag)),
+            ),
+        )
+        .await
+        .expect("backoff must observe cancellation instead of sleeping 10s");
+        setter.abort();
+        let err = match result {
+            Ok(_) => panic!("cancelled request must fail"),
+            Err(err) => err,
+        };
+        assert!(err.message.contains("cancelled"), "{}", err.message);
+        assert!(started.elapsed().unwrap() < Duration::from_secs(1));
+        assert!(text.is_empty());
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
     }
 }

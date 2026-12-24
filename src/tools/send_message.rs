@@ -9,9 +9,9 @@
 //!   registered under the same id and the runner is spawned again.
 //! * **Unknown** id — an error result.
 
-use crate::agents::runtime::resume_async_subagent;
+use crate::agents::runtime::{ResumeError, resume_async_subagent};
 use crate::prompts::TOOL_SEND_MESSAGE;
-use crate::tasks::TaskRegistry;
+use crate::tasks::{PushMessageOutcome, TaskKind, TaskRegistry};
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
 use crate::tools::util::input_schema_for;
 use async_trait::async_trait;
@@ -99,36 +99,85 @@ impl Tool for SendMessageTool {
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
         let parsed = parse_input(&input).map_err(ToolError::new)?;
         let registry = registry(ctx)?;
+        // Fork children inherit the parent's exact tool array (for prompt-cache identity) and
+        // therefore also see this tool; only the root/main agent may steer background tasks.
+        if ctx.caller_id.as_deref().is_some_and(|caller| caller != "main") {
+            return Err(ToolError::new(
+                "send_message: only the main agent can message background agents",
+            ));
+        }
         let Some(task) = registry.get(&parsed.to) else {
             return Err(ToolError::new(format!(
                 "send_message: unknown agent/task `{}`",
                 parsed.to
             )));
         };
-
-        if !task.status.is_terminal() {
-            registry.push_message(&parsed.to, parsed.message).await.ok_or_else(|| {
-                ToolError::new(format!("send_message: unknown agent/task `{}`", parsed.to))
-            })?;
-            return Ok(ToolResult::ok(format!(
-                "Message queued for delivery to {} at its next tool round.",
+        // Background shell commands have no agent inbox to drain: never queue into them and
+        // never treat one as a resumable subagent.
+        if task.kind != TaskKind::Agent {
+            return Err(ToolError::new(format!(
+                "send_message: `{}` is a background command, not a subagent; only background agents can be messaged or resumed",
                 parsed.to
-            ))
-            .with_summary(format!("message queued for {}", parsed.to)));
+            )));
+        }
+
+        // Queue into the running agent. `push_message_active` records the message atomically
+        // against the task status: `Terminal` means the run finished (or is finishing) and the
+        // message must resume the agent instead of vanishing into a dead inbox.
+        match registry
+            .push_message_active(&parsed.to, parsed.message.clone())
+            .await
+        {
+            PushMessageOutcome::Queued(_) => {
+                return Ok(ToolResult::ok(format!(
+                    "Message queued for delivery to {} at its next tool round.",
+                    parsed.to
+                ))
+                .with_summary(format!("message queued for {}", parsed.to)));
+            }
+            PushMessageOutcome::Unknown => {
+                return Err(ToolError::new(format!(
+                    "send_message: unknown agent/task `{}`",
+                    parsed.to
+                )));
+            }
+            PushMessageOutcome::Terminal => {}
         }
 
         // Terminal task: resume it in the background from its persisted transcript.
         let parent = ctx.parent_agent.as_ref().ok_or_else(|| {
             ToolError::new("send_message: no active parent agent context to resume the agent")
         })?;
-        let status = task.status.as_str();
-        resume_async_subagent(parent, &parsed.to, &task.output_file, &parsed.message)
-            .map_err(ToolError::new)?;
-        Ok(ToolResult::ok(format!(
-            "Agent {} was stopped ({status}); resumed it in the background with your message.",
-            parsed.to
-        ))
-        .with_summary(format!("agent {} resumed in background", parsed.to)))
+        let status = registry
+            .get(&parsed.to)
+            .map(|task| task.status)
+            .unwrap_or(task.status);
+        match resume_async_subagent(parent, &parsed.to, &task.output_file, &parsed.message) {
+            Ok(_) => Ok(ToolResult::ok(format!(
+                "Agent {} was stopped ({status}); resumed it in the background with your message.",
+                parsed.to
+            ))
+            .with_summary(format!("agent {} resumed in background", parsed.to))),
+            Err(ResumeError::Busy(busy)) => {
+                // A concurrent send_message already resumed it; queue into that fresh run so
+                // the message is still delivered (and never spawn a second runner).
+                match registry
+                    .push_message_active(&parsed.to, parsed.message.clone())
+                    .await
+                {
+                    PushMessageOutcome::Queued(_) => Ok(ToolResult::ok(format!(
+                        "Agent {} is already running ({}); message queued for its next tool round.",
+                        parsed.to, busy.status
+                    ))
+                    .with_summary(format!("message queued for {}", parsed.to))),
+                    _ => Err(ToolError::new(format!(
+                        "send_message: agent `{}` is still finishing its previous run; retry shortly",
+                        parsed.to
+                    ))),
+                }
+            }
+            Err(err @ ResumeError::Failed(_)) => Err(ToolError::new(err.message())),
+        }
     }
 }
 
@@ -239,5 +288,83 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.message.contains("no active parent agent context"), "{}", err.message);
+    }
+    #[tokio::test]
+    async fn background_bash_tasks_are_rejected_and_never_queued() {
+        let tool = SendMessageTool::new();
+        let (ctx, registry) = ctx_with_registry();
+        let mut task = TaskState::new_bash(
+            "b1",
+            "sleep 10",
+            std::env::temp_dir(),
+            "background command",
+            std::env::temp_dir().join("b1.log"),
+        );
+        task.status = TaskStatus::Running;
+        registry.register(task);
+
+        let err = tool
+            .call(serde_json::json!({"to": "b1", "message": "hi"}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("background command"), "{}", err.message);
+        assert!(
+            registry.get("b1").unwrap().pending_messages.is_empty(),
+            "a bash task must never get a message queued into a never-drained inbox"
+        );
+
+        // Terminal bash tasks cannot be resumed as subagents either.
+        registry.complete("b1", "done");
+        let err = tool
+            .call(serde_json::json!({"to": "b1", "message": "hi"}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("background command"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn fork_child_callers_cannot_message_background_agents() {
+        let tool = SendMessageTool::new();
+        let (mut ctx, registry) = ctx_with_registry();
+        // Fork children inherit the parent's exact tool array but run with their own caller id.
+        ctx.caller_id = Some("aforkchild".to_string());
+        let mut task = running_task("a2");
+        task.inbox = Some(Arc::new(tokio::sync::Mutex::new(Vec::new())));
+        registry.register(task);
+
+        let err = tool
+            .call(serde_json::json!({"to": "a2", "message": "hi"}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("only the main agent"), "{}", err.message);
+        assert!(registry.get("a2").unwrap().pending_messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn terminal_task_without_metadata_reports_the_resume_error() {
+        let tool = SendMessageTool::new();
+        let (ctx, registry) = ctx_with_registry();
+        let mut task = running_task("a3");
+        task.status = TaskStatus::Completed;
+        // Point at a transcript that does not exist: resume must fail loudly, not silently.
+        task.output_file = std::env::temp_dir().join("oxsy-missing-agent-transcript.jsonl");
+        registry.register(task);
+        let parent = crate::agents::testing::parent_context(
+            std::sync::Arc::new(crate::agents::testing::ScriptedProvider::new(Vec::new())),
+            crate::tools::registry::ToolRegistry::new(),
+            std::path::Path::new("."),
+            crate::agents::registry::AgentRegistry::with_user_dir(std::path::Path::new("."), None),
+        );
+        let ctx_with_parent = ToolContext {
+            parent_agent: Some(std::sync::Arc::new(
+                crate::agents::runtime::ParentAgentState::from_context(&parent),
+            )),
+            ..ctx
+        };
+        let err = tool
+            .call(serde_json::json!({"to": "a3", "message": "resume"}), &ctx_with_parent)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("cannot read agent metadata"), "{}", err.message);
     }
 }

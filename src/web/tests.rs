@@ -641,13 +641,29 @@ fn title_extraction_handles_string_block_tool_result_and_truncation() {
     ];
     assert_eq!(super::api::extract_title(&messages), "Fix the parser");
 
-    // Injected model-only notifications / subagent messages are skipped for the title.
+    // Injected model-only notifications / subagent messages / system reminders / the
+    // synthetic continue prompt are skipped for the title.
     let messages = vec![
         json!({"role": "user", "content": "<task-notification>done</task-notification>"}),
         json!({"role": "user", "content": "<subagent-message>progress</subagent-message>"}),
+        json!({"role": "user", "content": "<system-reminder>\nRepeated identical tool call detected\n</system-reminder>"}),
+        json!({"role": "user", "content": "请继续完成刚才未完成的任务。"}),
         json!({"role": "user", "content": "Real title"}),
     ];
     assert_eq!(super::api::extract_title(&messages), "Real title");
+
+    // A mixed message keeps only user-visible text; block-form reminders are skipped.
+    let messages = vec![
+        json!({"role": "user", "content": [
+            {"type": "text", "text": "<system-reminder>meta only</system-reminder>"},
+            {"type": "text", "text": "Visible Title"}
+        ]}),
+    ];
+    assert_eq!(super::api::extract_title(&messages), "Visible Title");
+    let messages = vec![
+        json!({"role": "user", "content": "<system-reminder>meta</system-reminder>\n\n  Real\nTitle  "}),
+    ];
+    assert_eq!(super::api::extract_title(&messages), "Real Title");
 
     // Block-form title with newlines collapses to one line.
     let messages = vec![json!({"role": "user", "content": [{"type": "text", "text": "  Block\nTitle  "}]})];
@@ -2988,4 +3004,458 @@ async fn memory_auto_extraction_runs_after_successful_main_turn() {
     let requests = provider.extraction.seen();
     assert_eq!(requests.len(), 1, "one background extraction request expected");
     assert!(requests[0].tool_names.is_empty(), "memory extraction uses no tools");
+}
+
+#[test]
+fn visible_messages_for_text_filters_system_reminders_and_synthetic_messages() {
+    use anthropic::types::messages::MessageParam;
+    let messages = vec![
+        MessageParam::user("<system-reminder>\nwarning\n</system-reminder>"),
+        MessageParam::user("<task-notification>\n<task-id>t1</task-id>\n</task-notification>"),
+        MessageParam::user("<subagent-message>progress</subagent-message>"),
+        MessageParam::user(crate::session_meta::CONTINUE_PROMPT),
+        MessageParam::user("<system-reminder>meta</system-reminder>\nreal prompt"),
+        MessageParam::assistant("reply"),
+    ];
+    let visible = super::api::visible_messages_for_text(&messages);
+    assert_eq!(
+        crate::session_meta::count_user_text_messages(&visible),
+        1,
+        "only the real prompt counts: {visible:?}"
+    );
+    assert_eq!(crate::session_meta::title_from_messages(&visible), "real prompt");
+}
+
+#[tokio::test]
+async fn put_config_hot_reloads_runtime_fields_for_existing_and_new_sessions() {
+    let dir = TempDir::new("web-config-hot");
+    let settings_path = dir.path().join("home").join("settings.json");
+    let primary = Arc::new(ScriptedProvider::new(vec![
+        end_turn_reply("reply before config"),
+        end_turn_reply("unused title reply"),
+    ]));
+    let secondary = Arc::new(ScriptedProvider::new(vec![
+        end_turn_reply("reply after config"),
+        end_turn_reply("reply new session"),
+        end_turn_reply("unused title reply 1"),
+        end_turn_reply("unused title reply 2"),
+    ]));
+    let factory_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let calls_clone = Arc::clone(&factory_calls);
+    let secondary_llm: Arc<dyn LlmProvider> = secondary.clone();
+    let factory: LlmFactory = Arc::new(move |model: &str| {
+        calls_clone.lock().unwrap().push(model.to_string());
+        Ok(Arc::clone(&secondary_llm))
+    });
+    let state = Arc::new(
+        WebState::new(
+            test_config(&dir),
+            primary.clone(),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        )
+        .with_llm_factory(factory),
+    );
+    let app = axum::Router::new()
+        .merge(super::config_api::router_with_path(settings_path))
+        .merge(super::session_api::router())
+        .merge(super::api::router())
+        .with_state(Arc::clone(&state));
+    let id = create_session(&app).await;
+
+    let events = post_message(&app, &state, &id, "before config").await;
+    assert_eq!(last_done(&events)["ok"], true);
+    assert_eq!(primary.seen().len(), 1);
+    {
+        let slot = state.slot(&id);
+        let guard = slot.ctx.lock().await;
+        let ctx = guard.as_ref().expect("context stored after run");
+        assert_eq!(ctx.model, "test-model");
+        assert_eq!(ctx.max_turns, 50);
+        assert!(!ctx.memory_auto_extract);
+        assert!(ctx.compact.auto_compact);
+    }
+
+    let patch = json!({
+        "model": "hot-model",
+        "max_turns": 7,
+        "permission_mode": "plan",
+        "reasoning_effort": "high",
+        "memory_auto_extract": true,
+        "memory_auto_consolidate": true,
+        "auto_compact": false,
+        "microcompact": false,
+        "auto_compact_threshold_tokens": 42000,
+        "bash_timeout_ms": 4321
+    });
+    let (st, _, body) = send(
+        app.clone(),
+        Request::builder()
+            .method("PUT")
+            .uri("/api/config")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&patch).unwrap()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let put: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(put["saved"], true);
+    assert_eq!(put["runtime_updated"], true);
+    assert_eq!(put["model"], "hot-model");
+    assert_eq!(put["max_turns"], 7);
+    assert_eq!(put["permission_mode"], "plan");
+    assert_eq!(put["reasoning_effort"], "high");
+    assert_eq!(put["memory_auto_extract"], true);
+    assert_eq!(put["memory_auto_consolidate"], true);
+    assert_eq!(put["auto_compact"], false);
+    assert_eq!(put["auto_compact_threshold_tokens"], 42000);
+    assert_eq!(put["bash_timeout_ms"], 4321);
+
+    // GET reflects the same effective values, and the in-process runtime snapshot agrees.
+    let (st, _, body) = send(app.clone(), get_request("/api/config")).await;
+    assert_eq!(st, StatusCode::OK);
+    let got: Value = serde_json::from_str(&body).unwrap();
+    for key in [
+        "model",
+        "max_turns",
+        "permission_mode",
+        "reasoning_effort",
+        "memory_auto_extract",
+        "memory_auto_consolidate",
+        "auto_compact",
+        "microcompact",
+        "auto_compact_threshold_tokens",
+        "bash_timeout_ms",
+    ] {
+        assert_eq!(got[key], put[key], "GET/PUT mismatch for {key}");
+    }
+    let snapshot = state.config_snapshot();
+    assert_eq!(snapshot.model, "hot-model");
+    assert_eq!(snapshot.max_turns, 7);
+    assert_eq!(snapshot.permission_mode, crate::permissions::PermissionMode::Plan);
+    assert!(snapshot.memory_auto_extract && snapshot.memory_auto_consolidate);
+
+    // New session meta endpoint also sees the hot-reloaded model/permission.
+    let (st, _, body) = send(app.clone(), get_request("/api/meta")).await;
+    assert_eq!(st, StatusCode::OK);
+    let meta: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(meta["model"], "hot-model");
+    assert_eq!(meta["permission_mode"], "plan");
+
+    // The next run of the existing session uses the new runtime fields (model switch goes
+    // through the injected provider factory; toggles/budgets apply to the reused context).
+    let events = post_message(&app, &state, &id, "after config").await;
+    assert_eq!(last_done(&events)["ok"], true);
+    {
+        let slot = state.slot(&id);
+        let guard = slot.ctx.lock().await;
+        let ctx = guard.as_ref().expect("context stored after second run");
+        assert_eq!(ctx.model, "hot-model");
+        assert_eq!(ctx.max_turns, 7);
+        assert_eq!(ctx.reasoning_effort.as_deref(), Some("high"));
+        assert!(ctx.memory_auto_extract);
+        assert!(ctx.memory_auto_consolidate);
+        assert!(!ctx.compact.auto_compact);
+        assert!(!ctx.compact.microcompact);
+        assert_eq!(ctx.compact.auto_compact_threshold_tokens, 42000);
+        assert_eq!(ctx.tool_ctx.bash_timeout_ms, 4321);
+        assert_eq!(ctx.permissions.mode(), crate::permissions::PermissionMode::Plan);
+    }
+    let seen_secondary = secondary.seen();
+    assert!(
+        seen_secondary
+            .iter()
+            .any(|req| req.messages.to_string().contains("after config")),
+        "existing session's next run should use the hot-reloaded provider/model"
+    );
+    assert_eq!(primary.seen().len(), 1, "startup provider no longer used after model hot reload");
+
+    // A brand-new session also builds from the hot-reloaded runtime config.
+    let new_id = create_session(&app).await;
+    let events = post_message(&app, &state, &new_id, "brand new session").await;
+    assert_eq!(last_done(&events)["ok"], true);
+    let seen_secondary = secondary.seen();
+    assert!(
+        seen_secondary
+            .iter()
+            .any(|req| req.messages.to_string().contains("brand new session")),
+        "new session should use the hot-reloaded provider/model"
+    );
+    {
+        let slot = state.slot(&new_id);
+        let guard = slot.ctx.lock().await;
+        let ctx = guard.as_ref().expect("new session context stored");
+        assert_eq!(ctx.model, "hot-model");
+        assert_eq!(ctx.max_turns, 7);
+        assert!(ctx.memory_auto_extract && ctx.memory_auto_consolidate);
+        assert_eq!(ctx.permissions.mode(), crate::permissions::PermissionMode::Plan);
+    }
+    let calls = factory_calls.lock().unwrap().clone();
+    assert!(!calls.is_empty());
+    assert!(calls.iter().all(|m| m == "hot-model"), "factory calls: {calls:?}");
+}
+
+#[tokio::test]
+async fn rich_queue_does_not_starve_interrupt() {
+    use anthropic::types::messages::MessageParam;
+    let dir = TempDir::new("web-rich-interrupt-order");
+    let provider = Arc::new(BlockingProvider::new(vec![
+        end_turn_reply("cancelled reply"),
+        end_turn_reply("interrupt reply"),
+        end_turn_reply("rich reply"),
+        end_turn_reply("unused title reply"),
+    ]));
+    let state = state_with(
+        &dir,
+        test_config(&dir),
+        provider.clone(),
+        ToolRegistry::new(),
+    );
+    let app = router(state.clone());
+    let id = create_session(&app).await;
+    let before = state.slot(&id).events.last_seq();
+
+    let (status, _, body) = send(
+        app.clone(),
+        post_json_request(
+            &format!("/api/sessions/{id}/messages"),
+            json!({"content": "long initial task"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    tokio::time::timeout(Duration::from_secs(5), provider.started.notified())
+        .await
+        .expect("initial run never reached provider");
+
+    // Queue a rich message first, then send an interrupt: the interrupt must win even though
+    // the rich queue is non-empty.
+    let slot = state.slot(&id);
+    super::runner::push_pending_rich(
+        &slot,
+        MessageParam::user("queued rich follow-up"),
+        Some("rich-1".to_string()),
+        "queue",
+    );
+    post_queued(
+        &app,
+        &id,
+        json!({"content": "interrupt now", "mode": "interrupt", "client_id": "int-1"}),
+    )
+    .await;
+    assert!(slot.cancel.load(std::sync::atomic::Ordering::SeqCst));
+    provider.release.notify_one();
+
+    let log = wait_for_event_log(&state, &id, |log| {
+        log.iter().filter(|event| event["type"] == "done").count() >= 3
+    })
+    .await;
+    let events: Vec<Value> = log
+        .into_iter()
+        .filter(|event| event_seq(event) > before)
+        .collect();
+    let starts: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "run_start")
+        .collect();
+    assert_eq!(starts.len(), 3, "{events:?}");
+    assert_eq!(starts[0]["trigger"], "user");
+    assert_eq!(starts[1]["trigger"], "interrupt", "interrupt must preempt the rich queue");
+    assert_eq!(starts[1]["client_id"], "int-1");
+    assert_eq!(starts[2]["trigger"], "user");
+    assert_eq!(starts[2]["client_id"], "rich-1");
+
+    let seen = provider.inner.seen();
+    assert_eq!(seen.len(), 3, "cancelled initial + interrupt + rich runs");
+    assert!(
+        seen[1].messages.to_string().contains("interrupt now"),
+        "interrupt run prompt: {}",
+        seen[1].messages
+    );
+    assert!(
+        seen[2].messages.to_string().contains("queued rich follow-up"),
+        "rich run prompt: {}",
+        seen[2].messages
+    );
+}
+
+#[tokio::test]
+async fn delete_idle_session_stops_background_tasks_clears_attachments_and_prevents_wake() {
+    use anthropic::types::messages::MessageParam;
+    let _oxsy_home_lock = crate::mcp::integration_tests::OXSY_HOME_ENV_LOCK.lock().await;
+    let prev_home = std::env::var_os("OXSY_HOME");
+    let dir = TempDir::new("web-delete-idle");
+    unsafe { std::env::set_var("OXSY_HOME", dir.path()) };
+    struct HomeRestore(Option<std::ffi::OsString>);
+    impl Drop for HomeRestore {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("OXSY_HOME", v),
+                    None => std::env::remove_var("OXSY_HOME"),
+                }
+            }
+        }
+    }
+    let _restore = HomeRestore(prev_home);
+
+    let state = state_with(
+        &dir,
+        test_config(&dir),
+        Arc::new(ScriptedProvider::new(vec![])),
+        ToolRegistry::new(),
+    );
+    let app = router(state.clone());
+    let id = create_session(&app).await;
+    session::save_session(
+        &state.session_dir,
+        &id,
+        &[MessageParam::user("hi"), MessageParam::assistant("ok")],
+    )
+    .unwrap();
+    let meta = crate::session_meta::SessionMeta::fresh(
+        &id,
+        "Delete me",
+        dir.path().to_string_lossy().into_owned(),
+    );
+    crate::session_meta::save(&state.session_dir, &meta).unwrap();
+    let att_dir = crate::session_meta::attachments_root_dir().join(&id);
+    std::fs::create_dir_all(&att_dir).unwrap();
+    std::fs::write(att_dir.join("att-1"), b"secret attachment bytes").unwrap();
+
+    let slot = state.slot(&id);
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut task = TaskState::new_agent(
+        "a-delete-bg",
+        "background task",
+        "explore",
+        "test-model",
+        dir.path().join("agents").join("a-delete-bg.jsonl"),
+    );
+    task.status = TaskStatus::Running;
+    task.cancel_flag = Some(Arc::clone(&cancel_flag));
+    task.session_id = Some(id.clone());
+    slot.tasks.register(task);
+    slot.inbox.lock().await.push("queued inbox".into());
+    slot.queued_meta
+        .lock()
+        .unwrap()
+        .push_back(super::QueuedMeta {
+            content: "queued inbox".into(),
+            client_id: Some("q-1".into()),
+        });
+    slot.coord.lock().await.interrupts.push_back(super::InterruptMessage {
+        content: "pending interrupt".into(),
+        model: None,
+        reasoning_effort: None,
+        client_id: None,
+    });
+    super::runner::push_pending_rich(
+        &slot,
+        MessageParam::user("queued rich"),
+        Some("r-1".into()),
+        "queue",
+    );
+    assert!(!slot.is_busy(), "idle main run with active background task");
+    // Let the task watcher publish its initial/registration snapshots before capturing seq.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let seq_before = slot.events.last_seq();
+
+    let (status, _, body) = send(app.clone(), delete_request(&format!("/api/sessions/{id}"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"ok": true})
+    );
+    assert!(slot.is_deleted());
+    assert!(
+        !state.sessions.lock().unwrap().contains_key(&id),
+        "slot removed from session map"
+    );
+    assert!(cancel_flag.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        slot.tasks.get("a-delete-bg").unwrap().status,
+        TaskStatus::Killed
+    );
+    assert!(slot.inbox.lock().await.is_empty());
+    assert!(slot.queued_meta.lock().unwrap().is_empty());
+    assert!(slot.coord.lock().await.interrupts.is_empty());
+    assert!(
+        !state.session_dir.join(format!("{id}.jsonl")).exists(),
+        "transcript removed"
+    );
+    assert!(
+        !crate::session_meta::meta_path(&state.session_dir, &id).exists(),
+        "meta removed"
+    );
+    assert!(!att_dir.exists(), "attachments cleaned up");
+
+    // Late background activity/wake attempts must not republish events, reinsert the slot,
+    // or recreate the orphan transcript.
+    slot.tasks
+        .push_parent_message("<subagent-message>late</subagent-message>".into());
+    super::runner::wake_if_idle(&slot, &id);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!state.sessions.lock().unwrap().contains_key(&id));
+    assert_eq!(slot.events.last_seq(), seq_before, "no events after deletion");
+    assert!(
+        !state.session_dir.join(format!("{id}.jsonl")).exists(),
+        "no orphan transcript recreated"
+    );
+}
+
+#[tokio::test]
+async fn delete_running_session_returns_409_and_keeps_run_alive() {
+    let dir = TempDir::new("web-delete-busy");
+    let provider = Arc::new(BlockingProvider::new(vec![
+        end_turn_reply("still running reply"),
+        end_turn_reply("unused title reply"),
+    ]));
+    let state = state_with(
+        &dir,
+        test_config(&dir),
+        provider.clone(),
+        ToolRegistry::new(),
+    );
+    let app = router(state.clone());
+    let id = create_session(&app).await;
+    let before = state.slot(&id).events.last_seq();
+    let (status, _, body) = send(
+        app.clone(),
+        post_json_request(
+            &format!("/api/sessions/{id}/messages"),
+            json!({"content": "run while deleting"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    tokio::time::timeout(Duration::from_secs(5), provider.started.notified())
+        .await
+        .expect("run never reached provider");
+
+    let (status, _, body) = send(app.clone(), delete_request(&format!("/api/sessions/{id}"))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let err: Value = serde_json::from_str(&body).unwrap();
+    assert!(err["error"].is_string());
+    assert!(state.sessions.lock().unwrap().contains_key(&id));
+    assert!(!state.slot(&id).is_deleted());
+
+    provider.release.notify_one();
+    let log = wait_for_event_log(&state, &id, |log| {
+        log.iter()
+            .any(|event| event["type"] == "done" && event_seq(event) > before)
+    })
+    .await;
+    let done = log
+        .iter()
+        .rev()
+        .find(|event| event["type"] == "done")
+        .unwrap();
+    assert_eq!(done["ok"], true, "running main run must not be killed by DELETE: {log:?}");
+    assert!(
+        state.session_dir.join(format!("{id}.jsonl")).exists(),
+        "transcript kept for rejected delete"
+    );
 }

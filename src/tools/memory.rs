@@ -255,14 +255,8 @@ impl MemoryTool {
         let user_dir = memory::user_memory_dir();
         let project_dir = memory::project_memory_dir(&ctx.cwd);
         let candidates: Vec<(Scope, PathBuf)> = match parsed.scope {
-            Some(Scope::User) => vec![
-                (Scope::User, user_dir),
-                (Scope::Project, project_dir),
-            ],
-            Some(Scope::Project) => vec![
-                (Scope::Project, project_dir),
-                (Scope::User, user_dir),
-            ],
+            Some(Scope::User) => vec![(Scope::User, user_dir)],
+            Some(Scope::Project) => vec![(Scope::Project, project_dir)],
             None => vec![
                 (Scope::Project, project_dir),
                 (Scope::User, user_dir),
@@ -288,10 +282,20 @@ impl MemoryTool {
                 .with_summary(format!("memory read {slug} → failed"))),
             };
         }
-        Ok(ToolResult::error(format!(
-            "memory: no memory named \"{slug}\" found in user or project memory"
-        ))
-        .with_summary(format!("memory read {slug} → not found")))
+        let (message, summary) = match parsed.scope {
+            Some(scope) => (
+                format!(
+                    "memory: no memory named \"{slug}\" found in {} memory",
+                    scope.as_str()
+                ),
+                format!("memory read {slug} ({} → not found)", scope.as_str()),
+            ),
+            None => (
+                format!("memory: no memory named \"{slug}\" found in user or project memory"),
+                format!("memory read {slug} → not found"),
+            ),
+        };
+        Ok(ToolResult::error(message).with_summary(summary))
     }
 
     fn delete(&self, parsed: ParsedInput, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
@@ -1057,6 +1061,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(project_read.content, "project body");
+
+        // An explicit scope never falls back to the other scope.
+        for (name, scope, body) in [
+            ("only-user", "user", "only user body"),
+            ("only-project", "project", "only project body"),
+        ] {
+            let result = tool
+                .call(
+                    json!({
+                        "action": "write",
+                        "name": name,
+                        "title": name,
+                        "description": "desc",
+                        "scope": scope,
+                        "content": body
+                    }),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(!result.is_error, "{}", result.content);
+        }
+        let wrong_user = tool
+            .call(json!({"action": "read", "filename": "only-project", "scope": "user"}), &ctx)
+            .await
+            .unwrap();
+        assert!(wrong_user.is_error, "explicit user scope must not read project: {}", wrong_user.content);
+        assert!(wrong_user.content.contains("found in user memory"), "{}", wrong_user.content);
+        assert!(!wrong_user.content.contains("only project body"), "{}", wrong_user.content);
+        let wrong_project = tool
+            .call(json!({"action": "read", "filename": "only-user", "scope": "project"}), &ctx)
+            .await
+            .unwrap();
+        assert!(wrong_project.is_error, "explicit project scope must not read user: {}", wrong_project.content);
+        assert!(wrong_project.content.contains("found in project memory"), "{}", wrong_project.content);
+        assert!(!wrong_project.content.contains("only user body"), "{}", wrong_project.content);
 
         let list = tool.call(json!({"action": "list"}), &ctx).await.unwrap();
         assert!(list.content.contains("[project] Shared"), "{}", list.content);

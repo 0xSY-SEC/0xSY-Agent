@@ -13,16 +13,22 @@ import type {
 import { collapseWhitespace, isRecord } from "./utils";
 
 export interface ParsedAgentResult {
-  /** Result content with the trailing `agentId:` / `<usage>` trailer removed. */
+  /** Result content with the trailing `agentId:` / `<usage>` / worktree trailer removed. */
   body: string;
   durationMs?: number;
   agentId?: string;
   turns?: number;
+  /** Kept worktree path reported by `isolation: worktree` subagents. */
+  worktreePath?: string;
+  /** Kept worktree branch reported by `isolation: worktree` subagents. */
+  worktreeBranch?: string;
 }
 
 /**
- * Parse the synchronous `agent` tool result trailer:
+ * Parse the subagent result trailer. Synchronous runs append:
  *   "<final report>\n\nagentId: <id>\n<usage>turns: N, input_tokens: ..., output_tokens: ..., duration_ms: N</usage>"
+ * and worktree-isolated runs append `worktreePath:` / `worktreeBranch:` lines after `<usage>`
+ * (background agents may report only the worktree block with their final text).
  */
 export function parseAgentResult(content: string | undefined | null): ParsedAgentResult {
   if (typeof content !== "string" || !content) return { body: "" };
@@ -34,26 +40,46 @@ export function parseAgentResult(content: string | undefined | null): ParsedAgen
   const turnsMatch = /turns:\s*(\d+)/i.exec(usage);
   const durationMs = durationMatch ? Number(durationMatch[1]) : undefined;
   const turns = turnsMatch ? Number(turnsMatch[1]) : undefined;
+  const worktreePathMatch = /(?:^|\r?\n)[ \t]*worktreePath:[ \t]*([^\r\n]+?)[ \t]*(?=\r?\n|$)/i.exec(content);
+  const worktreeBranchMatch = /(?:^|\r?\n)[ \t]*worktreeBranch:[ \t]*([^\r\n]+?)[ \t]*(?=\r?\n|$)/i.exec(content);
 
   let body = content;
-  const trailer = /\n*(?:agentId:\s*[^\n]*\s*\n*)?<usage>[\s\S]*?<\/usage>\s*$/i.exec(body);
-  if (trailer) {
-    body = body.slice(0, trailer.index);
-  } else {
-    body = body.replace(/\n*agentId:\s*[^\n]*\s*$/i, "");
+  // Peel known trailer segments off the end in any order; `<usage>` and worktree lines can
+  // follow each other, and a bare `agentId:` trailer is possible too.
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = body
+      .replace(/(?:^|\r?\n)[ \t]*<usage>[\s\S]*?<\/usage>\s*$/i, "")
+      .replace(/(?:^|\r?\n)[ \t]*agentId:[^\r\n]*\s*$/i, "")
+      .replace(/(?:^|\r?\n)[ \t]*worktreePath:[^\r\n]*\s*$/i, "")
+      .replace(/(?:^|\r?\n)[ \t]*worktreeBranch:[^\r\n]*\s*$/i, "");
+    if (next === body) break;
+    body = next;
   }
 
+  const worktreePath = worktreePathMatch?.[1]?.trim();
+  const worktreeBranch = worktreeBranchMatch?.[1]?.trim();
   return {
     body: body.trim(),
     durationMs: Number.isFinite(durationMs) ? durationMs : undefined,
     agentId: idMatch?.[1],
     turns: Number.isFinite(turns) ? turns : undefined,
+    ...(worktreePath ? { worktreePath } : {}),
+    ...(worktreeBranch ? { worktreeBranch } : {}),
   };
 }
 
 /** True for tool items representing an `agent` tool call (live placeholder, history, or with children). */
 export function isAgentTool(tool: ToolItem): boolean {
-  return (tool.name || "").toLowerCase() === "agent" || Boolean(tool.children);
+  const name = (tool.name || "").toLowerCase();
+  if (name === "bash" || name === "shell") return false;
+  return name === "agent" || Boolean(tool.children);
+}
+
+/** True for background-task records that are subagents (`kind: "agent"`); Bash tasks are not subagents. */
+export function isAgentTask(task: Pick<AgentTask, "kind"> | null | undefined): boolean {
+  if (!task) return false;
+  const kind = typeof task.kind === "string" ? task.kind.trim().toLowerCase() : "";
+  return kind === "" || kind === "agent";
 }
 
 /** Agent type/name: child `agent_name` first, then input `subagent_type`, then "agent". */
@@ -378,8 +404,32 @@ function durationForSyncTool(tool: ToolItem, parsed: ParsedAgentResult | null): 
 }
 
 /**
+ * Final report text to show in the subagent sheet. Background agents first return an
+ * "Async agent launched successfully." payload; their real report arrives through the
+ * terminal `<task-notification>` (or the persisted task record), so never surface the
+ * launch text as a result.
+ */
+export function subagentResultText(entry: {
+  async: boolean;
+  isError: boolean;
+  tool?: ToolItem;
+  notification?: TaskNotification;
+  result?: string;
+}): string | undefined {
+  const content = typeof entry.tool?.content === "string" && entry.tool.content ? entry.tool.content : undefined;
+  if (!entry.async) return content ?? entry.result;
+  // Background agent: the launch payload is never the result; use the terminal notification
+  // report (or an already-resolved final result) instead.
+  if (!entry.isError && isAsyncAgentResult(content)) {
+    return entry.notification?.result ?? (entry.result && entry.result !== content ? entry.result : undefined);
+  }
+  return content ?? entry.result;
+}
+
+/**
  * Build the unified list of subagents in the current conversation:
  * timeline `agent` tool calls merged with tasks API records and `<task-notification>` history data.
+ * Bash background tasks (`kind: "bash"`) are never subagents and are ignored here.
  */
 export function buildSubagentEntries({
   items,
@@ -387,7 +437,9 @@ export function buildSubagentEntries({
   notifications = [],
 }: BuildSubagentEntriesOptions): SubagentEntry[] {
   const tools = collectSubagentTools(items);
-  const taskList = (Array.isArray(tasks) ? tasks : []).filter((task) => task && typeof task.id === "string" && task.id);
+  const taskList = (Array.isArray(tasks) ? tasks : []).filter(
+    (task) => task && typeof task.id === "string" && task.id && isAgentTask(task),
+  );
   const notificationByTaskId = new Map<string, TaskNotification>();
   for (const notification of notifications) {
     if (notification?.taskId) notificationByTaskId.set(notification.taskId, notification);
@@ -420,7 +472,11 @@ export function buildSubagentEntries({
     if (task) usedTaskIds.add(task.id);
     if (!agentId && task) agentId = task.id;
 
+    // A background task record / terminal notification implies async execution even when the
+    // launching payload has already been replaced by the final report (history restore).
     const notification = agentId ? notificationByTaskId.get(agentId) : undefined;
+    const asyncAgent = async || Boolean(task) || Boolean(notification);
+
     if (!description && task?.description) description = collapseWhitespace(task.description);
     let agentType = baseType;
     if (agentType === "agent" && typeof task?.agent_type === "string" && task.agent_type.trim()) {
@@ -431,7 +487,7 @@ export function buildSubagentEntries({
     let durationMs: number | undefined;
     let startedAt: number | undefined;
 
-    if (async) {
+    if (asyncAgent) {
       if (task) status = mapSubagentStatus(task.status);
       else if (notification) status = mapSubagentStatus(notification.status);
       else if (isError) status = "failed";
@@ -452,7 +508,7 @@ export function buildSubagentEntries({
       agentId,
       agentType,
       description,
-      async,
+      async: asyncAgent,
       status,
       startedAt,
       durationMs,
@@ -462,7 +518,7 @@ export function buildSubagentEntries({
       task,
       notification,
       isHistory: !tool.live,
-      result: content,
+      result: subagentResultText({ async: asyncAgent, isError, tool, notification }),
       isError,
       turns: task?.turns ?? parsed?.turns ?? notification?.turns,
     });
@@ -487,6 +543,7 @@ export function buildSubagentEntries({
       notification,
       isHistory: true,
       isError: status === "failed" || status === "killed",
+      result: notification?.result,
       turns: task.turns ?? notification?.turns,
     });
   }

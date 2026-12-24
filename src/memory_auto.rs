@@ -24,7 +24,7 @@ use crate::memory;
 use crate::prompts::SystemPrompt;
 use crate::providers::{LlmError, LlmProvider, LlmTurnRequest};
 use anthropic::types::messages::{
-    ContentBlockParam, MessageContentParam, MessageParam,
+    ContentBlockParam, MessageContentParam, MessageParam, ToolResultBlockParamContent,
 };
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -109,6 +109,8 @@ pub struct ApplySummary {
     pub saved: usize,
     pub deleted: usize,
     pub skipped: usize,
+    /// Failed save/delete operations; non-zero means the plan was not fully applied.
+    pub failed: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -202,15 +204,7 @@ fn plain_user_text(message: &MessageParam) -> Option<String> {
         }
         _ => return None,
     };
-    let trimmed = text.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with("<task-notification>")
-        || trimmed.starts_with("<subagent-message>")
-        || trimmed == crate::session_meta::CONTINUE_PROMPT
-    {
-        return None;
-    }
-    Some(text)
+    crate::session_meta::clean_user_visible_text(&text)
 }
 
 fn is_substantive_prompt(text: &str) -> bool {
@@ -226,7 +220,36 @@ fn is_substantive_prompt(text: &str) -> bool {
     words >= 3 || cjk >= 4
 }
 
+fn failed_tool_result_ids(messages: &[MessageParam]) -> HashSet<String> {
+    let mut failed = HashSet::new();
+    for message in messages {
+        if message.kind() != "user" {
+            continue;
+        }
+        let Some(content) = message.content() else { continue };
+        let MessageContentParam::Blocks(blocks) = &*content else {
+            continue;
+        };
+        for block in blocks {
+            let ContentBlockParam::ToolResult(result) = block else {
+                continue;
+            };
+            let flagged = result.is_error.unwrap_or(false);
+            let error_marker = matches!(
+                &result.content,
+                Some(ToolResultBlockParamContent::Text(text))
+                    if text.trim_start().starts_with("<tool_use_error>")
+            );
+            if flagged || error_marker {
+                failed.insert(result.tool_use_id.clone());
+            }
+        }
+    }
+    failed
+}
+
 fn has_direct_memory_write(messages: &[MessageParam]) -> bool {
+    let failed_ids = failed_tool_result_ids(messages);
     for message in messages {
         if message.kind() != "assistant" {
             continue;
@@ -249,7 +272,9 @@ fn has_direct_memory_write(messages: &[MessageParam]) -> bool {
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            if matches!(action.as_str(), "write" | "delete") {
+            if matches!(action.as_str(), "write" | "delete")
+                && !failed_ids.contains(&tool_use.id)
+            {
                 return true;
             }
         }
@@ -399,97 +424,95 @@ pub fn parse_memory_plan(raw: &str, max_saves: usize, max_deletes: usize) -> Opt
     }
     let value: serde_json::Value =
         serde_json::from_str(&trimmed[start..=end]).ok()?;
+    let object = value.as_object()?;
+    let memory_items = object.get("memories")?.as_array()?;
+    let delete_items = object
+        .get("delete")
+        .or_else(|| object.get("deletes"))?
+        .as_array()?;
     let mut plan = MemoryPlan::default();
     let mut seen_saves: HashMap<String, usize> = HashMap::new();
 
-    if let Some(items) = value.get("memories").and_then(serde_json::Value::as_array) {
-        for item in items {
-            if plan.saves.len() >= max_saves {
-                break;
-            }
-            let Some(object) = item.as_object() else {
+    for item in memory_items {
+        if plan.saves.len() >= max_saves {
+            break;
+        }
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let Some(content) = object
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let content = take_chars(content, MAX_MEMORY_CONTENT_CHARS);
+        let title = object
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let raw_name = object
+            .get("name")
+            .or_else(|| object.get("slug"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let slug = if raw_name.is_empty() {
+            let Some(slug) = slugify_title(title) else {
                 continue;
             };
-            let Some(content) = object
-                .get("content")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            else {
-                continue;
-            };
-            let content = take_chars(content, MAX_MEMORY_CONTENT_CHARS);
-            let title = object
-                .get("title")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            let raw_name = object
-                .get("name")
-                .or_else(|| object.get("slug"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            let slug = if raw_name.is_empty() {
-                let Some(slug) = slugify_title(title) else {
-                    continue;
-                };
-                slug
-            } else {
-                match memory::normalize_slug(raw_name) {
-                    Ok(slug) => slug,
-                    Err(_) => {
-                        let Some(slug) = slugify_title(title).or_else(|| slugify_title(raw_name))
-                        else {
-                            continue;
-                        };
-                        slug
-                    }
+            slug
+        } else {
+            match memory::normalize_slug(raw_name) {
+                Ok(slug) => slug,
+                Err(_) => {
+                    let Some(slug) = slugify_title(title).or_else(|| slugify_title(raw_name))
+                    else {
+                        continue;
+                    };
+                    slug
                 }
-            };
-            let description = object
-                .get("description")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .map(|value| take_chars(value, MAX_MEMORY_DESCRIPTION_CHARS))
-                .unwrap_or_default();
-            let title = take_chars(title, MAX_MEMORY_TITLE_CHARS);
-            let memory_type = normalize_memory_type(
-                object.get("type").and_then(serde_json::Value::as_str),
-            );
-            let planned = PlannedMemory {
-                slug: slug.clone(),
-                title,
-                description,
-                memory_type,
-                content,
-            };
-            if let Some(index) = seen_saves.get(&slug) {
-                plan.saves[*index] = planned;
-            } else {
-                seen_saves.insert(slug, plan.saves.len());
-                plan.saves.push(planned);
             }
+        };
+        let description = object
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .map(|value| take_chars(value, MAX_MEMORY_DESCRIPTION_CHARS))
+            .unwrap_or_default();
+        let title = take_chars(title, MAX_MEMORY_TITLE_CHARS);
+        let memory_type = normalize_memory_type(
+            object.get("type").and_then(serde_json::Value::as_str),
+        );
+        let planned = PlannedMemory {
+            slug: slug.clone(),
+            title,
+            description,
+            memory_type,
+            content,
+        };
+        if let Some(index) = seen_saves.get(&slug) {
+            plan.saves[*index] = planned;
+        } else {
+            seen_saves.insert(slug, plan.saves.len());
+            plan.saves.push(planned);
         }
     }
 
-    if let Some(items) = value
-        .get("delete")
-        .or_else(|| value.get("deletes"))
-        .and_then(serde_json::Value::as_array)
-    {
-        let mut seen_deletes = HashSet::new();
-        for item in items {
-            if plan.deletes.len() >= max_deletes {
-                break;
-            }
-            let Some(raw) = item.as_str() else { continue };
-            let Ok(slug) = memory::normalize_slug(raw) else {
-                continue;
-            };
-            if seen_deletes.insert(slug.clone()) {
-                plan.deletes.push(slug);
-            }
+    let mut seen_deletes = HashSet::new();
+    for item in delete_items {
+        if plan.deletes.len() >= max_deletes {
+            break;
+        }
+        let Some(raw) = item.as_str() else { continue };
+        let Ok(slug) = memory::normalize_slug(raw) else {
+            continue;
+        };
+        if seen_deletes.insert(slug.clone()) {
+            plan.deletes.push(slug);
         }
     }
     Some(plan)
@@ -512,9 +535,25 @@ fn existing_project_map(dir: &Path) -> HashMap<String, memory::MemoryEntry> {
 /// Apply a validated plan to `<project memory>/`. Existing values are compared before saving
 /// so repeated extraction does not rewrite unchanged files.
 fn apply_plan(dir: &Path, plan: &MemoryPlan, origin_session_id: &str) -> ApplySummary {
+    memory::with_memory_dir_lock(dir, || {
+        apply_plan_locked(dir, plan, origin_session_id, false).unwrap_or_default()
+    })
+}
+
+/// Apply a plan while holding the memory-directory lock. Any save failure skips every delete
+/// so a partially failed plan can never erase the existing memories. When `protect_non_empty`
+/// is set (dream consolidation), the delete phase also verifies from the actual directory
+/// contents that at least one memory will remain.
+fn apply_plan_locked(
+    dir: &Path,
+    plan: &MemoryPlan,
+    origin_session_id: &str,
+    protect_non_empty: bool,
+) -> Result<ApplySummary, String> {
     let existing = existing_project_map(dir);
     let mut summary = ApplySummary::default();
     let mut saved_slugs = HashSet::new();
+    let mut save_failed = false;
     for save in &plan.saves {
         if let Some(current) = existing.get(&save.slug) {
             let same = current.body.trim() == save.content.trim()
@@ -528,7 +567,7 @@ fn apply_plan(dir: &Path, plan: &MemoryPlan, origin_session_id: &str) -> ApplySu
                 continue;
             }
         }
-        match memory::save_memory_with_origin(
+        match memory::save_memory_with_origin_locked(
             dir,
             &save.slug,
             &save.title,
@@ -542,26 +581,63 @@ fn apply_plan(dir: &Path, plan: &MemoryPlan, origin_session_id: &str) -> ApplySu
                 saved_slugs.insert(save.slug.clone());
             }
             Err(err) => {
+                summary.failed += 1;
                 summary.skipped += 1;
+                save_failed = true;
                 tracing::debug!(slug = %save.slug, %err, "memory automation could not save memory");
             }
         }
     }
+
+    let mut candidate_deletes: Vec<String> = Vec::new();
+    let mut seen_deletes = HashSet::new();
     for slug in &plan.deletes {
         if saved_slugs.contains(slug) || !existing.contains_key(slug) {
             summary.skipped += 1;
             continue;
         }
-        match memory::delete_memory(dir, slug) {
+        if !seen_deletes.insert(slug.clone()) {
+            summary.skipped += 1;
+            continue;
+        }
+        candidate_deletes.push(slug.clone());
+    }
+
+    if save_failed {
+        summary.skipped += candidate_deletes.len();
+        tracing::warn!(
+            skipped_deletes = candidate_deletes.len(),
+            "memory plan had save failures; skipping all deletes to preserve existing memories"
+        );
+        return Ok(summary);
+    }
+
+    if protect_non_empty {
+        let current_count = memory::project_memory_count(dir);
+        let deletable_count = candidate_deletes
+            .iter()
+            .filter(|slug| dir.join(format!("{slug}.md")).is_file())
+            .count();
+        if current_count == 0 || current_count <= deletable_count {
+            return Err(
+                "memory consolidation attempted to delete every memory without retaining a replacement; skipped"
+                    .to_string(),
+            );
+        }
+    }
+
+    for slug in &candidate_deletes {
+        match memory::delete_memory_locked(dir, slug) {
             Ok(true) => summary.deleted += 1,
             Ok(false) => summary.skipped += 1,
             Err(err) => {
+                summary.failed += 1;
                 summary.skipped += 1;
                 tracing::debug!(%slug, %err, "memory automation could not delete memory");
             }
         }
     }
-    summary
+    Ok(summary)
 }
 
 async fn call_memory_model(
@@ -671,19 +747,31 @@ async fn consolidate_locked(
     let raw = call_memory_model(llm, CONSOLIDATION_SYSTEM_PROMPT, prompt).await?;
     let plan = parse_memory_plan(&raw, MAX_SAVES_CONSOLIDATE, MAX_DELETES_CONSOLIDATE)
         .ok_or_else(|| "memory consolidation returned invalid JSON".to_string())?;
-    // Safety: never let a malformed/over-eager consolidation wipe every existing memory.
-    if plan.saves.is_empty() && !plan.deletes.is_empty() && plan.deletes.len() >= existing_count {
-        return Err(
-            "memory consolidation attempted to delete every memory without saving a replacement; skipped"
-                .to_string(),
-        );
-    }
-    let summary = apply_plan(&dir, &plan, session_id);
-    std::fs::create_dir_all(&dir)
-        .map_err(|err| format!("cannot create memory dir: {err}"))?;
-    memory::atomic_write(&consolidation_stamp_path(&dir), &format!("{}\n", now_ms()))
-        .map_err(|err| format!("cannot write consolidation stamp: {err}"))?;
-    Ok(summary)
+    // Apply and stamp under the shared memory-directory lock. The guard inside
+    // `apply_plan_locked` uses the actual post-save directory contents and skips all deletes
+    // if any save failed; the stamp is only written after a fully successful pass that left
+    // at least one memory behind.
+    memory::with_memory_dir_lock(&dir, || -> Result<ApplySummary, String> {
+        let summary = apply_plan_locked(&dir, &plan, session_id, true)?;
+        if summary.failed > 0 {
+            return Err(format!(
+                "memory consolidation had {} failed operation(s); skipped deletes and did not update the consolidation stamp",
+                summary.failed
+            ));
+        }
+        let retained = memory::project_memory_count(&dir);
+        if retained == 0 {
+            return Err(
+                "memory consolidation left no memories; consolidation stamp not updated"
+                    .to_string(),
+            );
+        }
+        std::fs::create_dir_all(&dir)
+            .map_err(|err| format!("cannot create memory dir: {err}"))?;
+        memory::atomic_write(&consolidation_stamp_path(&dir), &format!("{}\n", now_ms()))
+            .map_err(|err| format!("cannot write consolidation stamp: {err}"))?;
+        Ok(summary)
+    })
 }
 
 async fn run_job(job: ExtractionJob) {
@@ -1103,5 +1191,133 @@ mod tests {
             "second fact",
         )
         .unwrap();
+    }
+
+    fn tool_result_message(id: &str, is_error: bool, content: &str) -> MessageParam {
+        let message = json!({
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": id,
+                "content": content,
+                "is_error": is_error
+            }]
+        });
+        serde_json::from_value(message).unwrap()
+    }
+
+    #[test]
+    fn parse_plan_rejects_objects_missing_required_arrays() {
+        assert!(parse_memory_plan("{}", 8, 4).is_none());
+        assert!(parse_memory_plan(r#"{"memories":[]}"#, 8, 4).is_none());
+        assert!(parse_memory_plan(r#"{"delete":[]}"#, 8, 4).is_none());
+        assert!(parse_memory_plan(r#"{"memories":{},"delete":[]}"#, 8, 4).is_none());
+        assert!(parse_memory_plan(r#"{"memories":[],"delete":"none"}"#, 8, 4).is_none());
+        assert_eq!(
+            parse_memory_plan(r#"{"memories":[],"delete":[]}"#, 8, 4),
+            Some(MemoryPlan::default())
+        );
+    }
+
+    #[test]
+    fn synthetic_system_reminders_are_not_treated_as_user_prompts() {
+        let reminder = MessageParam::user(
+            "<system-reminder>\nRepeated identical tool call detected: `bash` was called 3 consecutive times with the same arguments.\n</system-reminder>",
+        );
+        assert!(plain_user_text(&reminder).is_none());
+        assert!(plain_user_text(&user("<task-notification>done</task-notification>")).is_none());
+        assert!(plain_user_text(&user("<subagent-message>progress</subagent-message>")).is_none());
+        assert!(
+            plain_user_text(&user(crate::session_meta::CONTINUE_PROMPT)).is_none()
+        );
+        let mixed = MessageParam::user(
+            "Please remember that I prefer concise Chinese reports.\n<system-reminder>\nThe date has changed. Today's date is now 2026-12-22.\n</system-reminder>",
+        );
+        assert_eq!(
+            plain_user_text(&mixed).as_deref(),
+            Some("Please remember that I prefer concise Chinese reports.")
+        );
+        let reminder_turn = vec![assistant("earlier"), reminder, assistant("ack")];
+        assert!(
+            analyze_turn(&reminder_turn, 1).is_none(),
+            "a reminder-only turn must not schedule extraction"
+        );
+    }
+
+    #[test]
+    fn failed_memory_write_tool_call_does_not_skip_extraction() {
+        let prompt = "Please remember that I prefer concise Chinese reports.";
+        let failed = vec![
+            user(prompt),
+            write_memory_via_tool("write"),
+            tool_result_message("toolu_mem", true, "memory: failed to save memory"),
+            assistant("Failed."),
+        ];
+        assert!(!analyze_turn(&failed, 0).unwrap().direct_write);
+        let succeeded = vec![
+            user(prompt),
+            write_memory_via_tool("write"),
+            tool_result_message("toolu_mem", false, "Saved memory"),
+            assistant("Saved."),
+        ];
+        assert!(analyze_turn(&succeeded, 0).unwrap().direct_write);
+    }
+
+    #[test]
+    fn apply_plan_save_failure_skips_all_deletes() {
+        let dir = TempDir::new("mem-auto-save-fail");
+        let memory_dir = memory::project_memory_dir(dir.path());
+        memory::save_memory(&memory_dir, "keep-me", "Keep", "keep desc", "project", "Keep body")
+            .unwrap();
+        // A directory at the target path makes the replacement save fail.
+        std::fs::create_dir_all(memory_dir.join("blocked-save.md")).unwrap();
+        let plan = MemoryPlan {
+            saves: vec![PlannedMemory {
+                slug: "blocked-save".into(),
+                title: "Blocked".into(),
+                description: "blocked desc".into(),
+                memory_type: "project".into(),
+                content: "new body".into(),
+            }],
+            deletes: vec!["keep-me".into()],
+        };
+        let summary = apply_plan(&memory_dir, &plan, "sess-fail");
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.deleted, 0);
+        assert!(
+            memory_dir.join("keep-me.md").is_file(),
+            "existing memories must survive when any save fails"
+        );
+        let index = std::fs::read_to_string(memory_dir.join("MEMORY.md")).unwrap();
+        assert!(index.contains("keep-me.md"), "{index}");
+    }
+
+    #[tokio::test]
+    async fn consolidation_save_failure_keeps_memories_and_skips_stamp() {
+        let dir = TempDir::new("mem-auto-dream-fail");
+        let memory_dir = memory::project_memory_dir(dir.path());
+        memory::save_memory(&memory_dir, "old-a", "Old A", "desc a", "reference", "body a")
+            .unwrap();
+        memory::save_memory(&memory_dir, "old-b", "Old B", "desc b", "reference", "body b")
+            .unwrap();
+        std::fs::create_dir_all(memory_dir.join("bad-save.md")).unwrap();
+        let reply = r#"{"memories":[{"name":"bad-save","title":"Bad","description":"bad","type":"reference","content":"new content"}],"delete":["old-a"]}"#;
+        let llm = Arc::new(ScriptedProvider::new(vec![end_turn_reply(reply)]));
+        let llm_dyn: Arc<dyn LlmProvider> = llm.clone();
+        let err = consolidate_locked(&llm_dyn, dir.path(), "sess-dream-fail", None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("failed"), "{err}");
+        assert!(
+            memory_dir.join("old-a.md").is_file(),
+            "a failed save must skip the plan's deletes"
+        );
+        assert!(memory_dir.join("old-b.md").is_file());
+        assert!(
+            !memory_dir.join(CONSOLIDATE_STAMP_FILE).exists(),
+            "stamp is only written after a fully successful consolidation"
+        );
+        let index = std::fs::read_to_string(memory_dir.join("MEMORY.md")).unwrap();
+        assert!(index.contains("old-a.md"), "{index}");
     }
 }

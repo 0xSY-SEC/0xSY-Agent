@@ -124,6 +124,10 @@ pub struct TaskState {
     pub cancel_flag: Option<Arc<AtomicBool>>,
     /// Inbox shared with the running agent loop (`send_message` pushes into it).
     pub inbox: Option<Arc<AsyncMutex<Vec<String>>>>,
+    /// Run token for the current (re)launch. Every fresh launch/resume bumps it, so a runner
+    /// that is still winding down can never complete/fail/kill or overwrite the files of a
+    /// newer run registered under the same task id.
+    pub generation: u64,
     /// Shell command line (Bash tasks only).
     pub command: Option<String>,
     /// Working directory the shell command runs in (Bash tasks only).
@@ -165,6 +169,7 @@ impl TaskState {
             duration_ms: 0,
             cancel_flag: None,
             inbox: None,
+            generation: 0,
             command: None,
             cwd: None,
             pid: None,
@@ -202,6 +207,7 @@ impl TaskState {
             duration_ms: 0,
             cancel_flag: None,
             inbox: None,
+            generation: 0,
             command: Some(command.into()),
             cwd: Some(cwd.into()),
             pid: None,
@@ -484,6 +490,47 @@ struct Inner {
     version: u64,
 }
 
+/// Outcome of [`TaskRegistry::push_message_active`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushMessageOutcome {
+    /// The message was recorded for the current run (count of pending messages).
+    Queued(usize),
+    /// The task is terminal (or its runner already finished): nothing was queued.
+    Terminal,
+    /// No task with this id exists.
+    Unknown,
+}
+
+/// Outcome of [`TaskRegistry::claim_run`].
+#[derive(Debug, Clone)]
+pub enum ClaimOutcome {
+    /// This caller now owns a fresh run of the task (generation assigned).
+    Claimed(TaskState),
+    /// Another run is still pending/running; nothing was changed.
+    Busy(TaskState),
+}
+
+/// Terminal status requested by a background runner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunTerminal {
+    Completed(String),
+    Failed(String),
+    Killed,
+}
+
+/// Outcome of [`TaskRegistry::finalize_agent_run`].
+#[derive(Debug, Clone)]
+pub enum FinalizeOutcome {
+    /// The terminal status was applied and (if first) the notification queued.
+    Applied(TaskState),
+    /// Messages were queued since the runner's last inbox drain; nothing was changed, so the
+    /// runner must deliver them and run another round instead of finishing.
+    NotDrained,
+    /// This run no longer owns the task (a newer generation claimed it) or it already
+    /// reached a terminal state. The runner must not touch the task or its files.
+    Superseded(Option<TaskState>),
+}
+
 /// Shared registry of background tasks, their notification queue and a change version.
 pub struct TaskRegistry {
     inner: Mutex<Inner>,
@@ -540,6 +587,103 @@ impl TaskRegistry {
             persist_bash_manifest(&task);
         }
         task
+    }
+
+    /// Atomically claim `task.id` for a new run (fresh launch or resume).
+    ///
+    /// The claim succeeds when the id is unknown or its current task is terminal; in both
+    /// cases the task is replaced with `task`, a fresh [`TaskState::generation`] run token is
+    /// assigned, the inbox/notification state is reset, and the claimed state (carrying the
+    /// generation) is returned. When another run is still pending/running the claim fails with
+    /// [`ClaimOutcome::Busy`], which is how concurrent `send_message` resumes are prevented
+    /// from spawning two runners for the same agent.
+    pub fn claim_run(&self, mut task: TaskState) -> ClaimOutcome {
+        let mut inner = self.lock();
+        let id = task.id.clone();
+        let generation = match inner.tasks.get(&id) {
+            Some(existing) if !existing.status.is_terminal() => {
+                return ClaimOutcome::Busy(existing.clone());
+            }
+            Some(existing) => existing.generation.wrapping_add(1).max(1),
+            None => 1,
+        };
+        task.generation = generation;
+        task.status = TaskStatus::Running;
+        task.notified = false;
+        task.end_time = None;
+        task.result = None;
+        task.error = None;
+        task.duration_ms = 0;
+        let registered = task.clone();
+        if let Some(existing) = inner.tasks.get_mut(&id) {
+            *existing = task;
+        } else {
+            inner.order.push(id.clone());
+            inner.tasks.insert(id, task);
+        }
+        self.bump(&mut inner);
+        drop(inner);
+        if registered.kind == TaskKind::Bash {
+            persist_bash_manifest(&registered);
+        }
+        ClaimOutcome::Claimed(registered)
+    }
+
+    /// Remove a task without emitting a notification (used for the transient entry a
+    /// synchronous subagent registers so `respond_to_parent` works during its run).
+    pub fn remove(&self, id: &str) -> Option<TaskState> {
+        let mut inner = self.lock();
+        let state = inner.tasks.remove(id)?;
+        inner.order.retain(|task_id| task_id != id);
+        self.bump(&mut inner);
+        Some(state)
+    }
+
+    /// Generation of the run currently registered for `id`, or `None` for an unknown id.
+    pub fn generation_of(&self, id: &str) -> Option<u64> {
+        self.lock().tasks.get(id).map(|task| task.generation)
+    }
+
+    /// Whether `generation` is still the registered run for `id`.
+    pub fn is_current_generation(&self, id: &str, generation: u64) -> bool {
+        self.generation_of(id) == Some(generation)
+    }
+
+    /// Run `f` while `generation` still owns `id`, with the registry lock held so a
+    /// concurrent [`TaskRegistry::claim_run`] (which also locks) cannot interleave. Returns
+    /// `None` when the run was superseded or the task is gone.
+    ///
+    /// Background runners persist their transcript through this so an old runner can never
+    /// overwrite the files of a newer run that claimed the same task id.
+    pub fn with_current_generation<R>(
+        &self,
+        id: &str,
+        generation: u64,
+        f: impl FnOnce(&TaskState) -> R,
+    ) -> Option<R> {
+        let inner = self.lock();
+        let state = inner.tasks.get(id)?;
+        if state.generation != generation {
+            return None;
+        }
+        Some(f(state))
+    }
+
+    /// Mutate a task only while `generation` still owns it. Used by background runners for
+    /// progress/usage bookkeeping so a superseded runner cannot touch a newer run's state.
+    pub fn update_if_generation<F>(&self, id: &str, generation: u64, f: F) -> Option<TaskState>
+    where
+        F: FnOnce(&mut TaskState),
+    {
+        let mut inner = self.lock();
+        let state = inner.tasks.get_mut(id)?;
+        if state.generation != generation {
+            return None;
+        }
+        f(state);
+        let updated = state.clone();
+        self.bump(&mut inner);
+        Some(updated)
     }
 
     /// Mutate a task's fields in place. Returns the updated state (or `None` for an unknown
@@ -699,6 +843,81 @@ impl TaskRegistry {
         Some(updated)
     }
 
+    /// Atomically finish one background run.
+    ///
+    /// The transition is guarded by `generation`: a runner that was superseded by a newer run
+    /// (or that already lost a `task_stop` race) gets [`FinalizeOutcome::Superseded`] and
+    /// cannot overwrite the newer run's status or emit a second notification. With
+    /// `require_drained`, the transition is refused while `send_message` has queued a message
+    /// the runner has not drained yet ([`FinalizeOutcome::NotDrained`]), closing the "message
+    /// arrived after the last end_turn" loss window: the caller delivers the queued messages
+    /// and runs another round, then finalizes.
+    pub fn finalize_agent_run(
+        &self,
+        id: &str,
+        generation: u64,
+        terminal: RunTerminal,
+        require_drained: bool,
+    ) -> FinalizeOutcome {
+        let mut inner = self.lock();
+        let updated = {
+            let Inner { tasks, notifications, version, .. } = &mut *inner;
+            let Some(state) = tasks.get_mut(id) else {
+                return FinalizeOutcome::Superseded(None);
+            };
+            if state.generation != generation || state.status.is_terminal() {
+                return FinalizeOutcome::Superseded(Some(state.clone()));
+            }
+            if require_drained {
+                let inbox_empty = state
+                    .inbox
+                    .as_ref()
+                    .map(|inbox| {
+                        inbox
+                            .try_lock()
+                            .map(|guard| guard.is_empty())
+                            // A concurrent push holds the inbox lock: treat as not drained.
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(true);
+                if !state.pending_messages.is_empty() || !inbox_empty {
+                    return FinalizeOutcome::NotDrained;
+                }
+            }
+            let now = now_ms();
+            match &terminal {
+                RunTerminal::Completed(result) => {
+                    state.status = TaskStatus::Completed;
+                    state.result = Some(result.clone());
+                }
+                RunTerminal::Failed(error) => {
+                    state.status = TaskStatus::Failed;
+                    state.error = Some(error.clone());
+                }
+                RunTerminal::Killed => {
+                    state.status = TaskStatus::Killed;
+                }
+            }
+            state.end_time.get_or_insert(now);
+            if state.duration_ms == 0 {
+                state.duration_ms = now.saturating_sub(state.start_time);
+            }
+            if !state.notified {
+                state.notified = true;
+                notifications.push(format_task_notification(state));
+            }
+            let updated = state.clone();
+            *version = version.wrapping_add(1);
+            self.version_tx.send_replace(*version);
+            updated
+        };
+        drop(inner);
+        if updated.kind == TaskKind::Bash {
+            persist_bash_manifest(&updated);
+        }
+        FinalizeOutcome::Applied(updated)
+    }
+
     /// Atomically flip `notified` from `false` to `true`. Returns `true` only for the first
     /// caller.
     pub fn mark_notified(&self, id: &str) -> bool {
@@ -788,24 +1007,47 @@ impl TaskRegistry {
             .collect()
     }
 
-    /// Queue `message` for delivery to task `id`: pushes into the task's shared inbox (when
-    /// present) and records it in `pending_messages`. Returns `None` for an unknown id.
-    pub async fn push_message(&self, id: &str, message: impl Into<String>) -> Option<usize> {
+    /// Queue `message` for delivery to the run currently owning task `id`.
+    ///
+    /// `pending_messages` is recorded under the registry lock *before* the shared inbox is
+    /// touched, so a runner that checks for queued messages during finalization (see
+    /// [`TaskRegistry::finalize_agent_run`]) either sees this message and keeps running, or
+    /// this call observes the terminal status and reports [`PushMessageOutcome::Terminal`] so
+    /// the caller can resume the agent instead of silently losing the message.
+    pub async fn push_message_active(
+        &self,
+        id: &str,
+        message: impl Into<String>,
+    ) -> PushMessageOutcome {
         let message = message.into();
-        let inbox = {
-            let inner = self.lock();
-            let state = inner.tasks.get(id)?;
-            state.inbox.clone()
+        let (count, inbox) = {
+            let mut inner = self.lock();
+            let Some(state) = inner.tasks.get_mut(id) else {
+                return PushMessageOutcome::Unknown;
+            };
+            if state.status.is_terminal() {
+                return PushMessageOutcome::Terminal;
+            }
+            state.pending_messages.push(message.clone());
+            let count = state.pending_messages.len();
+            let inbox = state.inbox.clone();
+            self.bump(&mut inner);
+            (count, inbox)
         };
         if let Some(inbox) = inbox {
-            inbox.lock().await.push(message.clone());
+            inbox.lock().await.push(message);
         }
-        let mut inner = self.lock();
-        let state = inner.tasks.get_mut(id)?;
-        state.pending_messages.push(message);
-        let count = state.pending_messages.len();
-        self.bump(&mut inner);
-        Some(count)
+        PushMessageOutcome::Queued(count)
+    }
+
+    /// Queue `message` for delivery to task `id`: pushes into the task's shared inbox (when
+    /// present) and records it in `pending_messages`. Returns `None` for an unknown or
+    /// already-terminal task.
+    pub async fn push_message(&self, id: &str, message: impl Into<String>) -> Option<usize> {
+        match self.push_message_active(id, message).await {
+            PushMessageOutcome::Queued(count) => Some(count),
+            PushMessageOutcome::Terminal | PushMessageOutcome::Unknown => None,
+        }
     }
 
     /// Clear a task's recorded pending messages (called by the agent loop after it drained
@@ -1176,6 +1418,154 @@ mod tests {
         let completed = registry.complete("a10", "ok").unwrap();
         assert!(completed.duration_ms >= 200, "duration computed from start_time: {}", completed.duration_ms);
         assert!(completed.elapsed_ms() >= 200);
+    }
+
+    // ---------- run generation token / atomic claim + finalize (P1 regression) ----------
+
+    fn claimable_task(id: &str) -> TaskState {
+        TaskState::new_agent(
+            id,
+            "resumable",
+            "general-purpose",
+            "test-model",
+            PathBuf::from(format!("/tmp/agents/{id}.jsonl")),
+        )
+    }
+
+    fn complete_run(registry: &TaskRegistry, id: &str, generation: u64, result: &str) -> FinalizeOutcome {
+        registry.finalize_agent_run(id, generation, RunTerminal::Completed(result.to_string()), true)
+    }
+
+    #[test]
+    fn claim_run_assigns_generations_and_rejects_a_second_runner_while_active() {
+        let registry = TaskRegistry::new();
+        let ClaimOutcome::Claimed(first) = registry.claim_run(claimable_task("a11")) else {
+            panic!("first claim must succeed");
+        };
+        assert_eq!(first.generation, 1);
+        assert_eq!(first.status, TaskStatus::Running);
+
+        // A concurrent resume of a still-running agent is refused (exactly one runner).
+        match registry.claim_run(claimable_task("a11")) {
+            ClaimOutcome::Busy(state) => assert_eq!(state.generation, 1),
+            other => panic!("expected Busy, got {other:?}"),
+        }
+
+        // After the run finishes, the next claim bumps the generation.
+        let FinalizeOutcome::Applied(done) = complete_run(&registry, "a11", 1, "done") else {
+            panic!("first run must finalize");
+        };
+        assert_eq!(done.status, TaskStatus::Completed);
+        let ClaimOutcome::Claimed(second) = registry.claim_run(claimable_task("a11")) else {
+            panic!("resume after terminal must succeed");
+        };
+        assert_eq!(second.generation, 2);
+        assert_eq!(second.status, TaskStatus::Running);
+        assert!(!second.notified, "a resumed run notifies again");
+        assert!(second.result.is_none() && second.end_time.is_none(), "fresh run state");
+    }
+
+    #[test]
+    fn superseded_runner_cannot_complete_fail_or_finalize_a_newer_run() {
+        let registry = TaskRegistry::new();
+        let ClaimOutcome::Claimed(run1) = registry.claim_run(claimable_task("a12")) else {
+            panic!("claim 1");
+        };
+        registry.finalize_agent_run("a12", run1.generation, RunTerminal::Completed("first".into()), true);
+        let _ = registry.drain_notifications();
+        let ClaimOutcome::Claimed(run2) = registry.claim_run(claimable_task("a12")) else {
+            panic!("claim 2");
+        };
+        assert_ne!(run1.generation, run2.generation);
+
+        // The old runner's late completion must not touch the new run's state.
+        match registry.finalize_agent_run("a12", run1.generation, RunTerminal::Completed("stale".into()), false) {
+            FinalizeOutcome::Superseded(_) => {}
+            other => panic!("stale runner must be superseded, got {other:?}"),
+        }
+        let state = registry.get("a12").unwrap();
+        assert_eq!(state.status, TaskStatus::Running, "new run untouched");
+        assert!(state.result.is_none());
+        assert_eq!(state.generation, run2.generation);
+        assert!(registry.drain_notifications().is_empty(), "no stale notification");
+
+        // Its `update_if_generation` progress writes and transcript-persist guard are dropped
+        // too, so an old runner can never overwrite the newer run's files.
+        assert!(registry.update_if_generation("a12", run1.generation, |task| task.turns = 9).is_none());
+        assert_eq!(registry.get("a12").unwrap().turns, 0);
+        assert!(registry.update_if_generation("a12", run2.generation, |task| task.turns = 3).is_some());
+        assert!(registry.with_current_generation("a12", run1.generation, |_| "stale").is_none());
+        assert_eq!(
+            registry.with_current_generation("a12", run2.generation, |task| task.turns),
+            Some(3)
+        );
+
+        // After a `task_stop` kill the runner cannot overwrite the terminal status either.
+        registry.kill("a12");
+        match registry.finalize_agent_run("a12", run2.generation, RunTerminal::Completed("late".into()), false) {
+            FinalizeOutcome::Superseded(Some(state)) => assert_eq!(state.status, TaskStatus::Killed),
+            other => panic!("killed run must stay killed, got {other:?}"),
+        }
+        assert_eq!(registry.get("a12").unwrap().status, TaskStatus::Killed);
+    }
+
+    #[tokio::test]
+    async fn finalize_refuses_until_queued_messages_are_drained() {
+        let registry = TaskRegistry::new();
+        let mut task = claimable_task("a13");
+        let inbox = Arc::new(AsyncMutex::new(Vec::new()));
+        task.inbox = Some(Arc::clone(&inbox));
+        let ClaimOutcome::Claimed(claimed) = registry.claim_run(task) else {
+            panic!("claim");
+        };
+
+        // A message reaches the inbox after the runner's last drain.
+        assert_eq!(
+            registry.push_message_active("a13", "one more thing").await,
+            PushMessageOutcome::Queued(1)
+        );
+        assert!(
+            matches!(
+                complete_run(&registry, "a13", claimed.generation, "early"),
+                FinalizeOutcome::NotDrained
+            ),
+            "completion must wait for the queued message to be delivered"
+        );
+        assert_eq!(registry.get("a13").unwrap().status, TaskStatus::Running);
+
+        // The runner drains the inbox + pending list, then completes.
+        let delivered: Vec<String> = { let mut guard = inbox.lock().await; std::mem::take(&mut *guard) };
+        assert_eq!(delivered, vec!["one more thing".to_string()]);
+        registry.clear_pending_messages("a13");
+        let FinalizeOutcome::Applied(done) = complete_run(&registry, "a13", claimed.generation, "late") else {
+            panic!("finalize after draining");
+        };
+        assert_eq!(done.status, TaskStatus::Completed);
+        assert_eq!(done.result.as_deref(), Some("late"));
+        assert_eq!(registry.drain_notifications().len(), 1);
+
+        // Once terminal, further messages report Terminal (so the caller resumes instead).
+        assert_eq!(
+            registry.push_message_active("a13", "too late").await,
+            PushMessageOutcome::Terminal
+        );
+        assert_eq!(registry.push_message_active("missing", "x").await, PushMessageOutcome::Unknown);
+    }
+
+    #[test]
+    fn remove_and_generation_helpers() {
+        let registry = TaskRegistry::new();
+        let ClaimOutcome::Claimed(claimed) = registry.claim_run(claimable_task("a14")) else {
+            panic!("claim");
+        };
+        assert_eq!(registry.generation_of("a14"), Some(claimed.generation));
+        assert!(registry.is_current_generation("a14", claimed.generation));
+        assert!(!registry.is_current_generation("a14", claimed.generation + 1));
+        assert!(registry.remove("a14").is_some());
+        assert!(registry.get("a14").is_none());
+        assert!(registry.list().is_empty(), "removed task leaves the order list");
+        assert!(registry.remove("a14").is_none());
+        assert!(!registry.is_current_generation("a14", claimed.generation));
     }
 
     #[test]

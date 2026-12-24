@@ -51,11 +51,12 @@ pub async fn run_repl(mut ctx: AgentContext) -> ExitCode {
             .await
             .unwrap_or_else(|| prompt.to_string());
 
-        // A failed previous round can leave the history ending on a user message (e.g. the
-        // tool_result message); drop trailing user messages so roles stay valid.
-        ctx.trim_trailing_user_messages();
-        let memory_turn_start = ctx.messages.len();
-        ctx.push_user_message(message);
+        // Begin the new turn safely: this repairs any dangling `tool_use` left by a failed
+        // round and merges the prompt into a trailing user message instead of dropping it.
+        ctx.begin_user_turn(message);
+        // Use the message that now carries this turn's prompt: if the prompt was merged into
+        // an existing trailing user message, `messages.len()` did not grow.
+        let memory_turn_start = ctx.messages.len().saturating_sub(1);
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let consumer = tokio::spawn(async move {

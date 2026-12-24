@@ -762,7 +762,9 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
         };
         items[index] = { ...prev, children: applyChildEvent(withMeta, inner) };
       } else {
-        // Child events can race ahead of the parent's tool_use_start — create the node by id now.
+        // Child frames may race the parent's `tool_use_start` inside the same run (parallel tool
+        // batches); create the node by id so early events are kept. The chat page already drops
+        // late frames for unknown parents while idle, so this placeholder is always run-scoped.
         const base = emptyChildren(agentName, agentId, now);
         items.push({
           kind: "tool",

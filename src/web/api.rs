@@ -21,8 +21,9 @@
 //!   yields `500 {"error": "invalid transcript line N: ..."}` rather than being skipped.
 
 use super::runner::{
-    apply_effort_override, apply_model_override, build_context, configure_ctx, push_pending_rich,
-    spawn_supervisor, user_run_spec,
+    apply_effort_override, apply_model_override, build_context, clear_pending_rich,
+    configure_ctx, push_pending_rich, spawn_supervisor, sync_ctx_with_runtime_config,
+    user_run_spec,
 };
 use super::{InterruptMessage, QueuedMeta, WebState};
 use crate::agents::AgentRegistry;
@@ -31,7 +32,7 @@ use crate::session;
 use crate::session_meta::{self, AttachmentInput};
 use crate::skills::{SkillRegistry, expand_slash_command};
 use crate::tasks::TaskState;
-use anthropic::types::messages::MessageParam;
+use anthropic::types::messages::{ContentBlockParam, MessageContentParam, MessageParam};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -121,8 +122,8 @@ async fn meta(State(state): State<Arc<WebState>>) -> Response {
         .map(|agent| json!({"name": agent.name, "description": agent.description}))
         .collect();
     let models = state.model_catalog();
-    let reasoning_effort = state
-        .config
+    let cfg = state.config_snapshot();
+    let reasoning_effort = cfg
         .reasoning_effort
         .clone()
         .unwrap_or_else(|| crate::config::DEFAULT_REASONING_EFFORT.to_string());
@@ -130,11 +131,11 @@ async fn meta(State(state): State<Arc<WebState>>) -> Response {
         "name": "0xSY Agent",
         "version": env!("CARGO_PKG_VERSION"),
         "cwd": state.cwd.display().to_string(),
-        "model": state.config.model.as_str(),
+        "model": cfg.model.as_str(),
         "reasoning_effort": reasoning_effort,
         "models": models,
-        "permission_mode": state.config.permission_mode.as_str(),
-        "coordinator_mode": state.config.coordinator_mode,
+        "permission_mode": cfg.permission_mode.as_str(),
+        "coordinator_mode": cfg.coordinator_mode,
         "tools": tools,
         "skills": skills,
         "agents": agents,
@@ -168,9 +169,96 @@ pub(crate) fn load_transcript_values(path: &FsPath) -> Result<Option<Vec<Value>>
     Ok(Some(messages))
 }
 
-/// Extract a short single-line title from the first user message that carries text.
-///
-/// Tool-result-only user messages are skipped. Falls back to [`DEFAULT_TITLE`].
+/// Tags wrapping synthetic user-role messages that must never be treated as real user text
+/// for titles, search snippets or auto-title scheduling.
+const SYNTHETIC_TAGS: [&str; 3] = ["system-reminder", "task-notification", "subagent-message"];
+
+fn strip_tagged_blocks(text: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(&open) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + open.len()..];
+        match after.find(&close) {
+            Some(end) => rest = &after[end + close.len()..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Strip synthetic `<system-reminder>`, `<task-notification>` and `<subagent-message>`
+/// blocks from user-role text. Returns `None` when nothing user-visible remains or the
+/// remaining text is the synthetic [`session_meta::CONTINUE_PROMPT`].
+pub(crate) fn user_visible_text(text: &str) -> Option<String> {
+    let mut cleaned = text.to_string();
+    for tag in SYNTHETIC_TAGS {
+        cleaned = strip_tagged_blocks(&cleaned, tag);
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == session_meta::CONTINUE_PROMPT {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn plain_user_text(message: &MessageParam) -> Option<String> {
+    if message.kind() != "user" {
+        return None;
+    }
+    let content = message.content()?;
+    match &*content {
+        MessageContentParam::Text(text) => Some(text.clone()),
+        MessageContentParam::Blocks(blocks) => {
+            let mut parts = Vec::new();
+            for block in blocks {
+                if let ContentBlockParam::Text(text) = block
+                    && !text.text.trim().is_empty()
+                {
+                    parts.push(text.text.as_str());
+                }
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join("\n"))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Copy of `messages` with synthetic user-role messages removed and reminder/notification
+/// blocks stripped from mixed user text; used for title counts/excerpts.
+pub(crate) fn visible_messages_for_text(messages: &[MessageParam]) -> Vec<MessageParam> {
+    let mut out = Vec::with_capacity(messages.len());
+    for message in messages {
+        match message.kind() {
+            "user" => {
+                let Some(raw) = plain_user_text(message) else {
+                    continue;
+                };
+                if let Some(visible) = user_visible_text(&raw) {
+                    out.push(MessageParam::user(visible));
+                }
+            }
+            "assistant" => out.push(message.clone()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Extract a short single-line title from the first user message that carries real visible
+/// text. Tool-result-only messages, `<system-reminder>` blocks, task notifications, subagent
+/// messages and the synthetic continue prompt are skipped. Falls back to [`DEFAULT_TITLE`].
 pub(crate) fn extract_title(messages: &[Value]) -> String {
     for message in messages {
         if message.get("role").and_then(Value::as_str) != Some("user") {
@@ -179,23 +267,25 @@ pub(crate) fn extract_title(messages: &[Value]) -> String {
         let Some(content) = message.get("content") else {
             continue;
         };
-        let text = match content {
-            Value::String(text) => Some(text.as_str()),
-            Value::Array(blocks) => blocks.iter().find_map(|block| {
-                if block.get("type").and_then(Value::as_str) == Some("text") {
-                    block.get("text").and_then(Value::as_str)
-                } else {
-                    None
-                }
-            }),
-            _ => None,
+        let candidates: Vec<&str> = match content {
+            Value::String(text) => vec![text.as_str()],
+            Value::Array(blocks) => blocks
+                .iter()
+                .filter_map(|block| {
+                    if block.get("type").and_then(Value::as_str) == Some("text") {
+                        block.get("text").and_then(Value::as_str)
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+            _ => Vec::new(),
         };
-        if let Some(text) = text {
-            let trimmed = text.trim_start();
-            if trimmed.starts_with("<task-notification>") || trimmed.starts_with("<subagent-message>") {
+        for raw in candidates {
+            let Some(visible) = user_visible_text(raw) else {
                 continue;
-            }
-            let title = normalize_title(text);
+            };
+            let title = normalize_title(&visible);
             if !title.is_empty() {
                 return title;
             }
@@ -336,7 +426,7 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
             .cloned()
     };
     let mut ctx_last_tokens: Option<usize> = None;
-    let mut compact_threshold = state.config.auto_compact_threshold_tokens;
+    let mut compact_threshold = state.config_snapshot().auto_compact_threshold_tokens;
     let mut ctx_output_schema: Option<Value> = None;
     let mut ctx_structured_output: Option<Value> = None;
     if let Some(slot) = &slot {
@@ -421,17 +511,81 @@ async fn delete_session(State(state): State<Arc<WebState>>, Path(id): Path<Strin
     if let Err(response) = validate_id(&id) {
         return response;
     }
-    {
+    let existing_slot = {
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .cloned()
+    };
+    if let Some(slot) = existing_slot {
+        // Serialize deletion with POST /messages, /continue and the supervisor. Only an
+        // active main run/supervisor blocks deletion with 409; background tasks are stopped
+        // below instead of leaking events/auto-continue into a deleted session.
+        let mut coord = slot.coord.lock().await;
+        if slot.is_busy() {
+            return json_error(StatusCode::CONFLICT, "session is already running");
+        }
+        slot.deleted.store(true, Ordering::SeqCst);
+        {
+            let mut sessions = state
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if sessions
+                .get(&id)
+                .is_some_and(|current| Arc::ptr_eq(current, &slot))
+            {
+                sessions.remove(&id);
+            }
+        }
+        slot.cancel.store(true, Ordering::SeqCst);
+        slot.inbox.lock().await.clear();
+        coord.interrupts.clear();
+        coord.pending_model = None;
+        coord.pending_effort = None;
+        slot.queued_meta
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        *slot
+            .pending_output_format
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        clear_pending_rich(&slot);
+        // Stop every active background task: set its cooperative cancel flag, terminate
+        // bash process trees, and mark the registry entry killed (dedup notifications).
+        for task_id in slot.tasks.active_ids() {
+            if let Some(task) = slot.tasks.get(&task_id) {
+                if let Some(flag) = &task.cancel_flag {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                if task.kind == crate::tasks::TaskKind::Bash {
+                    crate::tools::task_stop::stop_bash_task_process(&task).await;
+                }
+            }
+            let _ = slot.tasks.kill(&task_id);
+        }
+        // Drop any pending task/subagent notifications so nothing can auto-continue or emit
+        // a late message for the removed session.
+        let _ = slot.tasks.drain_notifications();
+        let _ = slot.tasks.drain_parent_messages();
+        drop(coord);
+        // Release any idle context held by the deleted slot; in-flight supervisors observe
+        // `deleted` and exit without publishing events or auto-continuing.
+        let _ = slot.ctx.lock().await.take();
+    } else {
         let mut sessions = state
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(slot) = sessions.get(&id)
-            && slot.is_busy()
+        if sessions
+            .get(&id)
+            .is_some_and(|slot| !slot.is_busy())
         {
-            return json_error(StatusCode::CONFLICT, "session is already running");
+            sessions.remove(&id);
         }
-        sessions.remove(&id);
     }
     let transcript = match session::transcript_path(&state.session_dir, &id) {
         Ok(path) => path,
@@ -441,20 +595,37 @@ async fn delete_session(State(state): State<Arc<WebState>>, Path(id): Path<Strin
         Ok(path) => path,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
     };
-    for path in [
-        transcript,
-        memory,
-        session_meta::meta_path(&state.session_dir, &id),
-    ] {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("cannot remove {}: {err}", path.display()),
-                );
+    {
+        let _guard = super::lock_meta_io();
+        for path in [
+            transcript,
+            memory,
+            session_meta::meta_path(&state.session_dir, &id),
+        ] {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("cannot remove {}: {err}", path.display()),
+                    );
+                }
             }
+        }
+    }
+    // Remove uploaded attachments for this session (best effort, never blocks deletion).
+    let attachments_dir = session_meta::attachments_root_dir().join(&id);
+    match std::fs::remove_dir_all(&attachments_dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            tracing::warn!(
+                session_id = %id,
+                path = %attachments_dir.display(),
+                %err,
+                "failed to remove session attachments"
+            );
         }
     }
     Json(json!({ "ok": true })).into_response()
@@ -554,10 +725,11 @@ async fn post_message(
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .map(str::to_string);
+    let runtime_cfg = state.config_snapshot();
     if let Some(model) = &requested_model
         && !state.models.is_empty()
         && !state.models.iter().any(|entry| entry.id == *model)
-        && *model != state.config.model
+        && *model != runtime_cfg.model
     {
         return json_error(StatusCode::BAD_REQUEST, format!("unknown model `{model}`"));
     }
@@ -598,6 +770,9 @@ async fn post_message(
     let client_id = body.client_id;
     // Serialize the idle/busy decision with the per-slot supervisor.
     let mut coord = slot.coord.lock().await;
+    if slot.is_deleted() {
+        return json_error(StatusCode::NOT_FOUND, "session not found");
+    }
     if slot.active.load(Ordering::SeqCst) {
         // A run (or the supervisor's transition between runs) owns the session.
         if let Some(message) = rich_message {
@@ -665,6 +840,9 @@ async fn post_message(
         },
     };
     configure_ctx(&state, &id, &slot, &mut ctx);
+    // Apply hot-reloaded runtime settings to a reused context before this run's explicit
+    // per-request overrides (which must win for this session).
+    sync_ctx_with_runtime_config(&state, &slot, &mut ctx);
     // Session overrides stay on the slot's in-memory context so subsequent turns keep them.
     apply_effort_override(&mut ctx, reasoning_effort);
     if let Some(model) = requested_model {
@@ -677,8 +855,7 @@ async fn post_message(
     }
     ensure_initial_meta_before_first_run(&state, &id, &content, rich_message.is_some());
     if let Some(message) = rich_message {
-        ctx.trim_trailing_user_messages();
-        ctx.messages.push(message);
+        ctx.begin_user_turn_param(message);
         let spec = user_run_spec(client_id);
         drop(coord);
         spawn_supervisor(
@@ -694,8 +871,7 @@ async fn post_message(
         Some(expanded) => expanded,
         None => content,
     };
-    ctx.trim_trailing_user_messages();
-    ctx.push_user_message(expanded);
+    ctx.begin_user_turn(expanded);
     let spec = user_run_spec(client_id);
     drop(coord);
     spawn_supervisor(
@@ -729,16 +905,22 @@ pub(crate) fn ensure_initial_meta_before_first_run(
         .and_then(|p| std::fs::read_to_string(p).ok())
         .is_some_and(|text| text.lines().any(|line| !line.trim().is_empty()));
     if !transcript_existed_nonempty {
-        let title = if has_attachments && first_text.trim().is_empty() {
+        let visible = user_visible_text(first_text).unwrap_or_default();
+        let title = if has_attachments && visible.trim().is_empty() {
             DEFAULT_TITLE.to_string()
         } else {
-            session_meta::title_from_text(first_text)
+            session_meta::title_from_text(&visible)
         };
         let meta = session_meta::SessionMeta::fresh(
             id,
             title,
             state.cwd.to_string_lossy().into_owned(),
         );
+        let _guard = super::lock_meta_io();
+        // Re-check under the lock so a concurrent rename/auto-title is never overwritten.
+        if session_meta::load(&state.session_dir, id).is_some() {
+            return;
+        }
         if let Err(err) = session_meta::save(&state.session_dir, &meta) {
             tracing::debug!(session_id = %id, %err, "failed to persist initial session meta");
         }

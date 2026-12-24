@@ -16,6 +16,8 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 /// Directory name under the user home / project `.0xsy` dir.
@@ -106,10 +108,20 @@ pub const AGENT_MEMORY_DIR_NAME: &str = "agent-memory";
 /// Directory name for custom-agent local-only persistent memory.
 pub const AGENT_MEMORY_LOCAL_DIR_NAME: &str = "agent-memory-local";
 
-/// Sanitize an agent name into a stable directory key (`[A-Za-z0-9_-]`, non-matching UTF-16
-/// code units replaced with `-`; empty names fall back to `unknown`).
+/// Sanitize an agent name into a stable directory key (`[A-Za-z0-9_-]`, non-matching characters
+/// replaced with `-`; empty names fall back to `unknown`). Names that need sanitization get a
+/// short deterministic hash suffix so distinct names such as `a b` and `a/b` cannot collide.
 pub fn agent_memory_key(agent_name: &str) -> String {
-    let key: String = agent_name
+    if agent_name.is_empty() {
+        return "unknown".to_string();
+    }
+    if agent_name
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        return agent_name.to_string();
+    }
+    let sanitized: String = agent_name
         .chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
@@ -119,8 +131,14 @@ pub fn agent_memory_key(agent_name: &str) -> String {
             }
         })
         .collect();
-    if key.is_empty() { "unknown".to_string() } else { key }
-}
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(agent_name.as_bytes());
+    let mut suffix = String::with_capacity(8);
+    for byte in digest.iter().take(4) {
+        use std::fmt::Write as _;
+        let _ = write!(suffix, "{byte:02x}");
+    }
+    format!("{sanitized}-{suffix}")}
 
 /// Resolve a custom agent's persistent memory directory:
 /// * `user`    → `<OXSY_HOME>/agent-memory/<agent-key>/`
@@ -229,12 +247,21 @@ pub fn normalize_slug(raw: &str) -> Result<String, String> {
 fn slug_from_filename(filename: &str) -> String {
     let trimmed = filename.trim();
     if let Some(stem) = trimmed.strip_suffix(".md") {
-        stem.to_string()
-    } else if trimmed.len() > 3 && trimmed[trimmed.len() - 3..].eq_ignore_ascii_case(".md") {
-        trimmed[..trimmed.len() - 3].to_string()
-    } else {
-        trimmed.to_string()
+        return stem.to_string();
     }
+    let path = Path::new(trimmed);
+    if is_markdown_extension(path) {
+        if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+            return stem.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn is_markdown_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
 /// Replace line breaks with spaces so a value fits on one index line.
@@ -392,8 +419,50 @@ pub fn render_memory_file_with_origin(
     }
 }
 
-/// Atomic file write: write `<file>.tmp-<pid>` next to `path` and rename it into place.
-/// Falls back to removing the destination first (Windows cannot rename over an existing file).
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static MEMORY_DIR_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn memory_dir_lock_map() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
+    MEMORY_DIR_LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn memory_dir_lock_key(dir: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(dir) {
+        return canonical;
+    }
+    if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) {
+        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+            return canonical_parent.join(name);
+        }
+    }
+    dir.to_path_buf()
+}
+
+fn memory_dir_lock(dir: &Path) -> Arc<Mutex<()>> {
+    let key = memory_dir_lock_key(dir);
+    let mut map = memory_dir_lock_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        map.entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+/// Run `f` while holding the process-local lock shared by every memory writer for `dir`
+/// (`MemoryTool`, `AgentMemoryTool`, `save_memory*`, `delete_memory`, `memory_auto`).
+///
+/// Re-entrant calls are not supported: callers already holding the lock must use the
+/// `*_locked` helpers.
+pub fn with_memory_dir_lock<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+    let lock = memory_dir_lock(dir);
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    f()
+}
+
+/// Atomic file write: write a uniquely named `<file>.tmp-<pid>-<counter>` sibling and rename
+/// it into place. Falls back to removing the destination first (Windows cannot rename over an
+/// existing file) and retries briefly so concurrent writers cannot leave the target missing.
 pub fn atomic_write(path: &Path, content: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -403,21 +472,29 @@ pub fn atomic_write(path: &Path, content: &str) -> io::Result<()> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
         .to_string_lossy()
         .into_owned();
-    let tmp = path.with_file_name(format!("{file_name}.tmp-{}", std::process::id()));
-    std::fs::write(&tmp, content)?;
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = std::fs::remove_file(path);
-            match std::fs::rename(&tmp, path) {
-                Ok(()) => Ok(()),
-                Err(err) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    Err(err)
+    let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        "{file_name}.tmp-{}-{counter}",
+        std::process::id()
+    ));
+    if let Err(err) = std::fs::write(&tmp, content) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 4 {
+                    let _ = std::fs::remove_file(path);
                 }
             }
         }
     }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| io::Error::other("atomic rename failed")))
 }
 
 /// Parse one `- [title](<slug>.md) — description` index line.
@@ -447,7 +524,17 @@ fn parse_index_line(line: &str) -> Option<(String, String, String)> {
 }
 
 fn read_index_text(dir: &Path) -> Option<String> {
-    std::fs::read_to_string(dir.join(MEMORY_INDEX_FILENAME)).ok()
+    read_index_text_result(dir).ok().flatten()
+}
+
+/// Read `MEMORY.md`, distinguishing a missing index (`Ok(None)`) from real IO/read errors so
+/// callers that rewrite the index never treat an unreadable old index as empty.
+fn read_index_text_result(dir: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(dir.join(MEMORY_INDEX_FILENAME)) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 fn index_line_matches(line: &str, slug: &str) -> bool {
@@ -470,13 +557,24 @@ fn clean_index_title(title: &str) -> String {
 ///
 /// Creates the directory and `MEMORY.md` (with a `# Memory Index` header) when missing,
 /// replaces an existing line pointing at `<slug>.md` in place (no duplicates), appends new
-/// entries, normalizes blank lines and writes atomically via `<file>.tmp-<pid>` + rename.
+/// entries, normalizes blank lines and writes atomically via a unique temp file + rename.
 /// Newlines in `description` and `title` are collapsed to spaces.
 pub fn upsert_index_entry(dir: &Path, title: &str, slug: &str, description: &str) -> io::Result<()> {
     validate_slug(slug).map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+    with_memory_dir_lock(dir, || upsert_index_entry_locked(dir, title, slug, description))
+}
+
+/// Like [`upsert_index_entry`], for callers already holding [`with_memory_dir_lock`].
+pub(crate) fn upsert_index_entry_locked(
+    dir: &Path,
+    title: &str,
+    slug: &str,
+    description: &str,
+) -> io::Result<()> {
+    validate_slug(slug).map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
     std::fs::create_dir_all(dir)?;
     let path = dir.join(MEMORY_INDEX_FILENAME);
-    let existing = read_index_text(dir).unwrap_or_default();
+    let existing = read_index_text_result(dir)?.unwrap_or_default();
     let title = clean_index_title(title);
     let description = one_line(description);
     let new_line = format!("- [{title}]({slug}.md) — {description}");
@@ -513,11 +611,15 @@ pub fn upsert_index_entry(dir: &Path, title: &str, slug: &str, description: &str
 /// Returns `Ok(false)` when the index file is missing or no line matched.
 pub fn remove_index_entry(dir: &Path, slug: &str) -> io::Result<bool> {
     validate_slug(slug).map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+    with_memory_dir_lock(dir, || remove_index_entry_locked(dir, slug))
+}
+
+/// Like [`remove_index_entry`], for callers already holding [`with_memory_dir_lock`].
+pub(crate) fn remove_index_entry_locked(dir: &Path, slug: &str) -> io::Result<bool> {
+    validate_slug(slug).map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
     let path = dir.join(MEMORY_INDEX_FILENAME);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err),
+    let Some(text) = read_index_text_result(dir)? else {
+        return Ok(false);
     };
     let mut kept: Vec<String> = Vec::new();
     let mut removed = false;
@@ -567,10 +669,11 @@ fn index_listing_lines(dir: &Path) -> Vec<String> {
 }
 
 fn is_memory_markdown(filename: &str) -> bool {
-    if filename.eq_ignore_ascii_case(MEMORY_INDEX_FILENAME) {
+    let trimmed = filename.trim();
+    if trimmed.eq_ignore_ascii_case(MEMORY_INDEX_FILENAME) {
         return false;
     }
-    filename.len() > 3 && filename[filename.len() - 3..].eq_ignore_ascii_case(".md")
+    is_markdown_extension(Path::new(trimmed))
 }
 
 fn scan_memory_dir(dir: &Path, scope: &str) -> Vec<MemoryEntry> {
@@ -845,6 +948,30 @@ pub fn save_memory_with_origin(
     origin_session_id: Option<&str>,
 ) -> io::Result<PathBuf> {
     validate_slug(slug).map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+    with_memory_dir_lock(dir, || {
+        save_memory_with_origin_locked(
+            dir,
+            slug,
+            title,
+            description,
+            memory_type,
+            content,
+            origin_session_id,
+        )
+    })
+}
+
+/// Like [`save_memory_with_origin`], for callers already holding [`with_memory_dir_lock`].
+pub(crate) fn save_memory_with_origin_locked(
+    dir: &Path,
+    slug: &str,
+    title: &str,
+    description: &str,
+    memory_type: &str,
+    content: &str,
+    origin_session_id: Option<&str>,
+) -> io::Result<PathBuf> {
+    validate_slug(slug).map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
     let description = if description.trim().is_empty() {
         description_from_body(content)
     } else {
@@ -869,7 +996,7 @@ pub fn save_memory_with_origin(
     );
     let path = dir.join(format!("{slug}.md"));
     atomic_write(&path, &text)?;
-    upsert_index_entry(dir, &title, slug, &description)?;
+    upsert_index_entry_locked(dir, &title, slug, &description)?;
     Ok(path)
 }
 
@@ -877,13 +1004,19 @@ pub fn save_memory_with_origin(
 /// was removed (false when the memory does not exist).
 pub fn delete_memory(dir: &Path, slug: &str) -> io::Result<bool> {
     validate_slug(slug).map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+    with_memory_dir_lock(dir, || delete_memory_locked(dir, slug))
+}
+
+/// Like [`delete_memory`], for callers already holding [`with_memory_dir_lock`].
+pub(crate) fn delete_memory_locked(dir: &Path, slug: &str) -> io::Result<bool> {
+    validate_slug(slug).map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
     let path = dir.join(format!("{slug}.md"));
     let existed = match std::fs::remove_file(&path) {
         Ok(()) => true,
         Err(err) if err.kind() == io::ErrorKind::NotFound => false,
         Err(err) => return Err(err),
     };
-    let index_changed = remove_index_entry(dir, slug)?;
+    let index_changed = remove_index_entry_locked(dir, slug)?;
     Ok(existed || index_changed)
 }
 
@@ -1351,5 +1484,127 @@ mod tests {
             "{:?}",
             empty.system_prompt.dynamic_sections()
         );
+    }
+
+    #[test]
+    fn non_ascii_filenames_do_not_panic_on_suffix_checks() {
+        assert_eq!(slug_from_filename("笔记-备忘"), "笔记-备忘");
+        assert_eq!(slug_from_filename("笔记.MD"), "笔记");
+        assert_eq!(slug_from_filename("笔记.md"), "笔记");
+        assert!(is_memory_markdown("笔记.md"));
+        assert!(is_memory_markdown("笔记.MD"));
+        assert!(!is_memory_markdown("笔记.txt"));
+        assert!(!is_memory_markdown("笔记-备忘"));
+        assert!(!is_memory_markdown("MEMORY.md"));
+
+        let tmp = TempDir::new("non-ascii-scan");
+        let dir = tmp.path();
+        std::fs::write(dir.join("笔记-备忘"), "stray file").unwrap();
+        std::fs::write(dir.join("真正的记忆.md"), "body").unwrap();
+        let entries = list_project_memories(dir);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].filename, "真正的记忆.md");
+        assert_eq!(entries[0].name, "真正的记忆");
+    }
+
+    #[test]
+    fn agent_memory_key_keeps_clean_names_and_disambiguates_sanitized_ones() {
+        assert_eq!(agent_memory_key("memo-worker_1"), "memo-worker_1");
+        assert_eq!(agent_memory_key(""), "unknown");
+        let space = agent_memory_key("a b");
+        let slash = agent_memory_key("a/b");
+        assert_ne!(space, slash, "distinct invalid names must not collide");
+        assert!(space.starts_with("a-b-"), "{space}");
+        assert!(slash.starts_with("a-b-"), "{slash}");
+        for key in [space, slash, agent_memory_key("记忆")] {
+            assert!(
+                key.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'),
+                "unsafe key {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_saves_preserve_every_index_entry() {
+        let tmp = TempDir::new("concurrent-save");
+        let dir = tmp.path().join("memory");
+        let slugs: Vec<String> = (0..12).map(|i| format!("fact-{i}")).collect();
+        std::thread::scope(|scope| {
+            for slug in &slugs {
+                let dir = dir.clone();
+                let slug = slug.clone();
+                scope.spawn(move || {
+                    for round in 0..6 {
+                        save_memory(
+                            &dir,
+                            &slug,
+                            &format!("Title {slug}"),
+                            &format!("Description {slug} round {round}"),
+                            "reference",
+                            &format!("Body {slug} round {round}"),
+                        )
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let index = std::fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+        assert!(index.starts_with("# Memory Index\n"), "{index}");
+        for slug in &slugs {
+            assert_eq!(
+                index.matches(&format!("]({slug}.md)")).count(),
+                1,
+                "missing/duplicated index entry for {slug}: {index}"
+            );
+        }
+        let entries = list_project_memories(&dir);
+        assert_eq!(entries.len(), slugs.len(), "{entries:?}");
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn concurrent_atomic_writes_use_unique_temp_files_and_leave_no_debris() {
+        let tmp = TempDir::new("atomic-concurrent");
+        let target = tmp.path().join("shared.txt");
+        let payloads: Vec<String> = (0..10)
+            .map(|i| format!("payload-{i}-{}", "x".repeat(64)))
+            .collect();
+        std::thread::scope(|scope| {
+            for payload in &payloads {
+                let target = target.clone();
+                scope.spawn(move || {
+                    for _ in 0..10 {
+                        atomic_write(&target, payload).unwrap();
+                    }
+                });
+            }
+        });
+        let final_text = std::fs::read_to_string(&target).unwrap();
+        assert!(payloads.contains(&final_text), "torn content: {final_text}");
+        let leftovers: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn upsert_and_remove_propagate_index_read_errors_instead_of_overwriting() {
+        let tmp = TempDir::new("index-read-error");
+        let dir = tmp.path();
+        let blocked = dir.join("MEMORY.md");
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(upsert_index_entry(dir, "Title", "slug", "desc").is_err());
+        assert!(blocked.is_dir(), "the unreadable path must not be replaced");
+        assert!(remove_index_entry(dir, "slug").is_err());
+        assert!(blocked.is_dir());
     }
 }

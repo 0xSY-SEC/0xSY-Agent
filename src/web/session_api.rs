@@ -8,9 +8,10 @@
 //! This router contains only brand-new paths and must be merged before `api::router()`
 //! (which ends with a `/api/{*rest}` fallback).
 
-use super::api::{extract_title, json_error, load_transcript_values};
+use super::api::{extract_title, json_error, load_transcript_values, visible_messages_for_text};
 use super::runner::{
-    build_context, configure_ctx, run_spec, spawn_supervisor, wake_if_idle,
+    build_context, configure_ctx, run_spec, spawn_supervisor, sync_ctx_with_runtime_config,
+    wake_if_idle,
 };
 use super::{QueuedMeta, WebState};
 use crate::session;
@@ -89,17 +90,24 @@ async fn rename_session(
     }
 
     let fallback_messages = session::load_session_tolerant(&state.session_dir, &id).unwrap_or_default();
-    let mut meta = session_meta::load_or_derive(&state.session_dir, &id, &fallback_messages);
-    meta.id = id.clone();
-    meta.title = title.to_string();
-    meta.custom_title = true;
-    if meta.cwd.is_empty() {
-        meta.cwd = state.cwd.to_string_lossy().into_owned();
-    }
-    meta.updated_at_ms = session_meta::now_unix_ms();
-    if let Err(err) = session_meta::save(&state.session_dir, &meta) {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
-    }
+    // Serialize the read-modify-write with auto-title persistence so a manual rename can
+    // never be clobbered by (or clobber) a concurrent background title update.
+    let meta = {
+        let _guard = super::lock_meta_io();
+        let mut meta =
+            session_meta::load_or_derive(&state.session_dir, &id, &fallback_messages);
+        meta.id = id.clone();
+        meta.title = title.to_string();
+        meta.custom_title = true;
+        if meta.cwd.is_empty() {
+            meta.cwd = state.cwd.to_string_lossy().into_owned();
+        }
+        meta.updated_at_ms = session_meta::now_unix_ms();
+        if let Err(err) = session_meta::save(&state.session_dir, &meta) {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+        }
+        meta
+    };
     Json(json!({
         "ok": true,
         "id": id,
@@ -238,7 +246,12 @@ async fn search_sessions(
 
         let mut body_snippet: Option<String> = None;
         for message in &raw_messages {
-            let text = session_meta::searchable_text_from_value(message);
+            let raw = session_meta::searchable_text_from_value(message);
+            let text = if message.get("role").and_then(Value::as_str) == Some("user") {
+                super::api::user_visible_text(&raw).unwrap_or_default()
+            } else {
+                raw
+            };
             if text.is_empty() {
                 continue;
             }
@@ -330,7 +343,10 @@ async fn fork_session(
     let prefix: Vec<anthropic::types::messages::MessageParam> = messages[..end].to_vec();
 
     let fallback = session::load_session_tolerant(&state.session_dir, &id).unwrap_or_default();
-    let orig_meta = session_meta::load_or_derive(&state.session_dir, &id, &fallback);
+    let orig_meta = session_meta::load(&state.session_dir, &id).unwrap_or_else(|| {
+        let visible = visible_messages_for_text(&fallback);
+        session_meta::load_or_derive(&state.session_dir, &id, &visible)
+    });
     let custom_title = body.title.is_some();
     let title: String = match body.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(custom) => custom.chars().take(session_meta::MAX_TITLE_CHARS).collect(),
@@ -397,6 +413,9 @@ async fn continue_session(
 
     let slot = state.slot(&id);
     let coord = slot.coord.lock().await;
+    if slot.is_deleted() {
+        return json_error(StatusCode::NOT_FOUND, "session not found");
+    }
     if slot.active.load(Ordering::SeqCst) {
         // Currently running: deliver the continuation prompt through the normal inbox so
         // the active loop drains it on its next round.
@@ -415,7 +434,8 @@ async fn continue_session(
 
     // Idle: restore context (from slot or built from config + disk transcript) with the
     // repaired message history and start a continuation run directly. Starting directly
-    // avoids trimming away trailing tool_result user messages via `trim_trailing_user_messages`.
+    // avoids the failed-round repair/merge that `AgentContext::begin_user_turn` performs for a
+    // new user prompt, which would otherwise wrap this repaired history.
     let existing = { slot.ctx.lock().await.take() };
     let mut ctx = match existing {
         Some(ctx) => ctx,
@@ -449,6 +469,7 @@ async fn continue_session(
         tracing::warn!(session_id = %id, %err, "failed to persist repaired transcript before continue");
     }
     configure_ctx(&state, &id, &slot, &mut ctx);
+    sync_ctx_with_runtime_config(&state, &slot, &mut ctx);
     slot.cancel.store(false, Ordering::SeqCst);
     slot.active.store(true, Ordering::SeqCst);
     slot.running.store(true, Ordering::SeqCst);
@@ -1478,5 +1499,146 @@ mod tests {
         assert!(crate::context::estimate_tokens(&ctx.messages) > 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn manual_rename_during_pending_auto_title_wins_and_publishes_no_auto_title() {
+        let dir = TempDir::new("rename-title-race");
+        // Call 0: conversation reply. Call 1: blocked background auto-title LLM call.
+        let provider = Arc::new(GatedProvider::new(
+            vec![
+                end_turn_reply("first answer"),
+                end_turn_reply("自动标题"),
+                end_turn_reply("unused"),
+            ],
+            1,
+        ));
+        let provider_llm: Arc<dyn LlmProvider> = provider.clone();
+        let state = state_with(test_config(&dir), provider_llm, ToolRegistry::new());
+        let app = app_for(&state);
+        let id = session::new_session_id();
+        let before = state.slot(&id).events.last_seq();
+
+        let (st, body) = send(
+            &app,
+            post_req(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "请帮我排查登录报错"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        wait_for_done(&state, &id, before).await;
+
+        // Auto-title debounces 600ms then blocks inside its LLM call.
+        tokio::time::timeout(Duration::from_secs(5), provider.started.notified())
+            .await
+            .expect("background title call never started");
+
+        let (st, body) = send(
+            &app,
+            post_req(
+                &format!("/api/sessions/{id}/rename"),
+                json!({"title": "我的手动标题"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["title"], "我的手动标题");
+
+        provider.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let meta = session_meta::load(&state.session_dir, &id).unwrap();
+        assert_eq!(meta.title, "我的手动标题", "manual rename must never be overwritten");
+        assert!(meta.custom_title);
+        assert!(
+            !state
+                .slot(&id)
+                .events
+                .replay_since(before)
+                .iter()
+                .any(|e| e["type"] == "session_meta" && e["title"] == "自动标题"),
+            "auto title must not publish over manual title"
+        );
+
+        // Removing the auto-title provider branch: no further title changes on GET/list.
+        let (st, detail) = send(&app, get_req(&format!("/api/sessions/{id}"))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(detail["title"], "我的手动标题");
+    }
+
+    #[tokio::test]
+    async fn search_and_list_ignore_system_reminders_and_synthetic_user_messages() {
+        let dir = TempDir::new("search-reminder-filter");
+        let state = state_with(
+            test_config(&dir),
+            Arc::new(ScriptedProvider::new(vec![])),
+            ToolRegistry::new(),
+        );
+        let app = app_for(&state);
+        let sid = "search-filter-s1";
+        let messages = vec![
+            MessageParam::user(
+                "<system-reminder>\nRepeated identical tool call detected: REMINDER_SECRET\n</system-reminder>",
+            ),
+            MessageParam::user(
+                "<task-notification>\n<task-id>TASK_SECRET</task-id>\n</task-notification>",
+            ),
+            MessageParam::user("<subagent-message>SUBAGENT_SECRET</subagent-message>"),
+            MessageParam::user(session_meta::CONTINUE_PROMPT),
+            MessageParam::user("Real user question with REAL_SECRET token"),
+            MessageParam::assistant("assistant answer"),
+        ];
+        session::save_session(&state.session_dir, sid, &messages).unwrap();
+
+        for needle in ["REMINDER_SECRET", "TASK_SECRET", "SUBAGENT_SECRET"] {
+            let (st, body) =
+                send(&app, get_req(&format!("/api/sessions/search?q={needle}"))).await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(
+                body["results"].as_array().unwrap().len(),
+                0,
+                "{needle} must not match: {body}"
+            );
+        }
+        // `请继续完成` (URL-encoded) is the synthetic continue prompt.
+        let (st, body) = send(
+            &app,
+            get_req("/api/sessions/search?q=%E8%AF%B7%E7%BB%A7%E7%BB%AD%E5%AE%8C%E6%88%90"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            body["results"].as_array().unwrap().len(),
+            0,
+            "continue prompt must not be searchable user content: {body}"
+        );
+
+        let (st, body) = send(&app, get_req("/api/sessions/search?q=REAL_SECRET")).await;
+        assert_eq!(st, StatusCode::OK);
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1, "{body}");
+        let title = results[0]["title"].as_str().unwrap();
+        assert!(title.contains("Real user question"), "{title}");
+        assert!(!title.contains("system-reminder"), "{title}");
+        assert!(
+            results[0]["snippet"].as_str().unwrap().contains("REAL_SECRET"),
+            "{}",
+            results[0]
+        );
+
+        // Session listing derives the fallback title from real user text, not the reminder.
+        let (st, list) = send(&app, get_req("/api/sessions")).await;
+        assert_eq!(st, StatusCode::OK);
+        let row = list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == sid)
+            .expect("session listed");
+        let title = row["title"].as_str().unwrap();
+        assert!(title.contains("Real user question"), "{title}");
+        assert!(!title.contains("system-reminder"), "{title}");
     }
 }

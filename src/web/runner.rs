@@ -19,11 +19,11 @@ use crate::core::{
 };
 use crate::mcp::apply_instructions;
 use crate::prompts::SystemPrompt;
-use crate::providers::LlmTurnRequest;
+use crate::providers::{LlmProvider, LlmTurnRequest};
 use crate::session::{self, SessionError};
 use crate::session_meta;
 use crate::skills::expand_slash_command;
-use anthropic::types::messages::MessageParam;
+use anthropic::types::messages::{MessageContentParam, MessageParam};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
@@ -31,18 +31,41 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+/// Pick the main provider for a context built from `cfg`: reuse the shared startup provider
+/// unless a hot-reloaded `model` now differs, in which case rebuild it through the injected
+/// factory (tests) or the config-driven router (production).
+fn main_llm_for_config(state: &WebState, cfg: &crate::config::Config) -> Arc<dyn LlmProvider> {
+    if cfg.model == state.startup_config.model {
+        return Arc::clone(&state.llm);
+    }
+    if let Some(factory) = &state.llm_factory {
+        match factory(&cfg.model) {
+            Ok(llm) => return llm,
+            Err(err) => {
+                tracing::warn!(%err, model = %cfg.model, "failed to build provider for hot-reloaded model; using startup provider");
+                return Arc::clone(&state.llm);
+            }
+        }
+    }
+    match crate::providers::routed_provider_for_model(cfg, &cfg.model) {
+        Ok(llm) => llm,
+        Err(err) => {
+            tracing::warn!(%err, model = %cfg.model, "failed to build provider for hot-reloaded model; using startup provider");
+            Arc::clone(&state.llm)
+        }
+    }
+}
+
 /// Build a fresh agent context for `session_id`, restoring any persisted transcript.
 pub(crate) fn build_context(
     state: &Arc<WebState>,
     session_id: &str,
     slot: &Arc<SessionSlot>,
 ) -> Result<AgentContext, String> {
-    let mut ctx = AgentContext::from_config(
-        &state.config,
-        Arc::clone(&state.llm),
-        Arc::clone(&state.tools),
-    );
-    if !state.config.coordinator_mode {
+    let cfg = state.config_snapshot();
+    let llm = main_llm_for_config(state, &cfg);
+    let mut ctx = AgentContext::from_config(&cfg, llm, Arc::clone(&state.tools));
+    if !cfg.coordinator_mode {
         apply_instructions(&state.mcp, &mut ctx.system_prompt);
     }
     // Tests / custom deployments can inject a provider factory (model switch overrides).
@@ -57,6 +80,7 @@ pub(crate) fn build_context(
         Err(err) => return Err(err.to_string()),
     }
     configure_ctx(state, session_id, slot, &mut ctx);
+    slot.record_config_seen(cfg);
     Ok(ctx)
 }
 
@@ -67,6 +91,7 @@ pub(crate) fn configure_ctx(
     slot: &SessionSlot,
     ctx: &mut AgentContext,
 ) {
+    let cfg = state.config_snapshot();
     ctx.session_id = session_id.to_string();
     ctx.tool_ctx.session_id = Some(session_id.to_string());
     ctx.session_dir = state.session_dir.clone();
@@ -74,8 +99,87 @@ pub(crate) fn configure_ctx(
     ctx.tasks = Arc::clone(&slot.tasks);
     ctx.tool_ctx.tasks = Some(Arc::clone(&slot.tasks));
     ctx.inbox = Some(Arc::clone(&slot.inbox));
-    ctx.agent_background_default = state.config.agent_background_default;
-    ctx.wait_background_on_end = state.config.wait_background_on_end;
+    ctx.agent_background_default = cfg.agent_background_default;
+    ctx.wait_background_on_end = cfg.wait_background_on_end;
+}
+
+/// Apply fields that changed between runtime config snapshots `old` and `new` to an existing
+/// context. Only changed fields are touched so per-session model/effort overrides persist.
+pub(crate) fn apply_config_diff_to_ctx(
+    state: &WebState,
+    ctx: &mut AgentContext,
+    old: &crate::config::Config,
+    new: &crate::config::Config,
+) {
+    if old.model != new.model {
+        // Rebuild the provider factory so the hot-reloaded model uses the new configuration.
+        if let Some(factory) = &state.llm_factory {
+            ctx.llm_factory = Some(Arc::clone(factory));
+        } else if ctx.llm_factory.is_some() {
+            ctx.llm_factory = Some(crate::providers::build_llm_factory_for_config(new));
+        }
+        if let Err(err) = apply_model_override(ctx, &new.model) {
+            tracing::warn!(%err, model = %new.model, "failed to apply hot-reloaded model; keeping current provider");
+            ctx.model = new.model.clone();
+        }
+    }
+    if old.reasoning_effort != new.reasoning_effort {
+        ctx.reasoning_effort = new.reasoning_effort.clone();
+    }
+    if old.max_turns != new.max_turns {
+        ctx.max_turns = new.max_turns;
+    }
+    if old.permission_mode != new.permission_mode || old.permissions != new.permissions {
+        ctx.permissions = Arc::new(crate::permissions::PermissionChecker::new(
+            new.permission_mode,
+            &new.permissions,
+        ));
+    }
+    if old.auto_compact != new.auto_compact
+        || old.microcompact != new.microcompact
+        || old.auto_compact_threshold_tokens != new.auto_compact_threshold_tokens
+        || old.microcompact_keep_tool_results != new.microcompact_keep_tool_results
+    {
+        ctx.compact = crate::context::CompactSettings::from_config(new);
+    }
+    if old.memory_auto_extract != new.memory_auto_extract {
+        ctx.memory_auto_extract = new.memory_auto_extract;
+    }
+    if old.memory_auto_consolidate != new.memory_auto_consolidate {
+        ctx.memory_auto_consolidate = new.memory_auto_consolidate;
+    }
+    if old.bash_timeout_ms != new.bash_timeout_ms {
+        ctx.tool_ctx.bash_timeout_ms = new.bash_timeout_ms;
+    }
+    if old.agent_background_default != new.agent_background_default {
+        ctx.agent_background_default = new.agent_background_default;
+    }
+    if old.wait_background_on_end != new.wait_background_on_end {
+        ctx.wait_background_on_end = new.wait_background_on_end;
+    }
+}
+
+/// Synchronize a reused context with the current runtime configuration. Hot reload is
+/// scoped to the fields handled by [`apply_config_diff_to_ctx`]; provider-only settings
+/// (`max_tokens`, retry knobs, `llm_fallback_models`) and browser settings require a restart.
+pub(crate) fn sync_ctx_with_runtime_config(
+    state: &WebState,
+    slot: &SessionSlot,
+    ctx: &mut AgentContext,
+) {
+    let current = state.config_snapshot();
+    let previous = slot
+        .config_seen
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if previous.as_ref() == Some(&current) {
+        return;
+    }
+    if let Some(old) = previous.as_ref() {
+        apply_config_diff_to_ctx(state, ctx, old, &current);
+    }
+    slot.record_config_seen(current);
 }
 
 /// Apply a model override to `ctx`, rebuilding the provider through `ctx.llm_factory` when
@@ -129,6 +233,9 @@ async fn take_pending_overrides(slot: &SessionSlot) -> (Option<String>, Option<S
 
 /// Publish the full task list as a `tasks` session event.
 pub(crate) fn publish_tasks_snapshot(slot: &SessionSlot) {
+    if slot.is_deleted() {
+        return;
+    }
     let tasks = tasks_to_json(&slot.tasks);
     slot.events.publish(json!({ "type": "tasks", "tasks": tasks }));
 }
@@ -137,6 +244,9 @@ pub(crate) fn publish_tasks_snapshot(slot: &SessionSlot) {
 /// by [`super::SessionEvents::publish`]). Inbox drain events become `user_message` events
 /// with `source: "queued"` and the correlated `client_id`.
 fn publish_agent_event(slot: &SessionSlot, run_id: &str, event: &AgentEvent) {
+    if slot.is_deleted() {
+        return;
+    }
     match event {
         AgentEvent::InboxMessage { text } => {
             let mut value = json!({
@@ -266,16 +376,27 @@ fn has_pending_rich(slot: &SessionSlot) -> bool {
     map.get(&slot_key(slot)).is_some_and(|q| !q.is_empty())
 }
 
+/// Drop every rich message still queued for `slot` (session deletion).
+pub(crate) fn clear_pending_rich(slot: &SessionSlot) {
+    let mut map = pending_rich_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.remove(&slot_key(slot));
+}
+
 /// Wake the supervisor from the task watcher when work is waiting and the slot is idle.
 /// Serialized with `POST /messages` and the supervisor's idle transition through `coord`.
 pub(crate) fn wake_if_idle(slot: &Arc<SessionSlot>, session_id: &str) {
+    if slot.is_deleted() {
+        return;
+    }
     let Some(state) = slot.state.get().and_then(Weak::upgrade) else { return };
     let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
     let slot = Arc::clone(slot);
     let session_id = session_id.to_string();
     handle.spawn(async move {
         let coord = slot.coord.lock().await;
-        if slot.active.load(Ordering::SeqCst) {
+        if slot.is_deleted() || slot.active.load(Ordering::SeqCst) {
             return;
         }
         let has_work = !coord.interrupts.is_empty()
@@ -322,6 +443,13 @@ async fn run_supervisor(
     mut first: Option<RunSpec>,
 ) {
     loop {
+        if slot.is_deleted() {
+            slot.running.store(false, Ordering::SeqCst);
+            slot.active.store(false, Ordering::SeqCst);
+            return;
+        }
+        // Apply any hot-reloaded runtime configuration to the context before this run.
+        sync_ctx_with_runtime_config(&state, &slot, &mut ctx);
         let is_initial = first.is_some();
         let spec: RunSpec = match first.take() {
             Some(spec) => {
@@ -333,16 +461,23 @@ async fn run_supervisor(
             None => {
                 let action = {
                     let mut coord = slot.coord.lock().await;
+                    if slot.is_deleted() {
+                        slot.running.store(false, Ordering::SeqCst);
+                        slot.active.store(false, Ordering::SeqCst);
+                        return;
+                    }
                     if ctx.max_turns == 0 {
                         // Never spin on a run that cannot make progress.
                         *slot.ctx.lock().await = Some(ctx);
                         slot.active.store(false, Ordering::SeqCst);
                         return;
                     }
-                    if let Some(rich) = pop_pending_rich(&slot) {
-                        NextAction::Rich(rich)
-                    } else if let Some(message) = coord.interrupts.pop_front() {
+                    // Interrupts take priority over queued rich messages so a long rich queue
+                    // can never starve a user interrupt.
+                    if let Some(message) = coord.interrupts.pop_front() {
                         NextAction::Interrupt(message)
+                    } else if let Some(rich) = pop_pending_rich(&slot) {
+                        NextAction::Rich(rich)
                     } else if !slot.inbox.lock().await.is_empty() {
                         NextAction::Continuation
                     } else if slot.tasks.has_pending_model_messages() {
@@ -360,8 +495,7 @@ async fn run_supervisor(
                 apply_overrides_logged(&mut ctx, pending_model, pending_effort);
                 match action {
                     NextAction::Rich(rich) => {
-                        ctx.trim_trailing_user_messages();
-                        ctx.messages.push(rich.message);
+                        ctx.begin_user_turn_param(rich.message);
                         slot.cancel.store(false, Ordering::SeqCst);
                         slot.running.store(true, Ordering::SeqCst);
                         RunSpec { trigger: rich.trigger, client_id: rich.client_id }
@@ -375,8 +509,9 @@ async fn run_supervisor(
                         let expanded = expand_slash_command(&ctx.skills, &ctx.cwd, &message.content)
                             .await
                             .unwrap_or(message.content);
-                        ctx.trim_trailing_user_messages();
-                        ctx.push_user_message(expanded);
+                        // Explicit interrupt: replace the cancelled turn (its prompt never
+                        // produced a kept reply) with the new instructions.
+                        ctx.replace_cancelled_turn(expanded);
                         // Clean cancel flag + running flag, then no further clears so an abort
                         // arriving after `run_start` is honored.
                         slot.cancel.store(false, Ordering::SeqCst);
@@ -385,16 +520,18 @@ async fn run_supervisor(
                     }
                     NextAction::Continuation => {
                         // The loop drains the main inbox (and any task notifications) at the
-                        // start of its first round.
-                        ctx.trim_trailing_user_messages();
+                        // start of its first round. Repair any failed-round history (dangling
+                        // tool_use) without injecting a prompt here.
+                        ctx.begin_user_turn_content(MessageContentParam::Blocks(Vec::new()));
                         slot.cancel.store(false, Ordering::SeqCst);
                         slot.running.store(true, Ordering::SeqCst);
                         RunSpec { trigger: "continuation", client_id: None }
                     }
                     NextAction::AutoContinue => {
                         // The loop injects pending `<task-notification>` user messages at the
-                        // start of its first round.
-                        ctx.trim_trailing_user_messages();
+                        // start of its first round. Repair any failed-round history without
+                        // injecting a prompt here.
+                        ctx.begin_user_turn_content(MessageContentParam::Blocks(Vec::new()));
                         slot.cancel.store(false, Ordering::SeqCst);
                         slot.running.store(true, Ordering::SeqCst);
                         RunSpec { trigger: "auto_continue", client_id: None }
@@ -495,7 +632,7 @@ async fn run_supervisor(
                             "ok": false,
                             "cancelled": false,
                             "context_tokens": Value::Null,
-                            "compact_threshold": state.config.auto_compact_threshold_tokens,
+                            "compact_threshold": state.config_snapshot().auto_compact_threshold_tokens,
                         }));
                         slot.active.store(false, Ordering::SeqCst);
                         return;
@@ -533,6 +670,9 @@ async fn run_supervisor(
         let late_run_id = run_id.clone();
         tokio::spawn(async move {
             while let Some(event) = ev_rx.recv().await {
+                if late_slot.is_deleted() {
+                    continue;
+                }
                 publish_agent_event(&late_slot, &late_run_id, &event);
             }
         });
@@ -552,30 +692,40 @@ fn maybe_schedule_auto_title(
     slot: &Arc<SessionSlot>,
     ctx: &AgentContext,
 ) {
-    if ctx.messages.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+    if ctx.messages.is_empty() || tokio::runtime::Handle::try_current().is_err() || slot.is_deleted() {
         return;
     }
-    let user_count = session_meta::count_user_text_messages(&ctx.messages);
+    // Filter synthetic user messages (`<system-reminder>`, task notifications, CONTINUE_PROMPT)
+    // before counting/deriving titles so an anomaly reminder never refreshes the title as if
+    // it were a new user turn.
+    let visible_messages = super::api::visible_messages_for_text(&ctx.messages);
+    let user_count = session_meta::count_user_text_messages(&visible_messages);
     if user_count == 0 {
         return;
     }
     let session_dir = state.session_dir.clone();
-    let mut meta = session_meta::load(&session_dir, session_id)
-        .unwrap_or_else(|| session_meta::load_or_derive(&session_dir, session_id, &ctx.messages));
-    if !session_meta::should_schedule_auto_title(&meta, user_count) {
-        return;
-    }
-    let excerpt = session_meta::conversation_excerpt(&ctx.messages, 1500);
+    let excerpt = session_meta::conversation_excerpt(&visible_messages, 1500);
     if excerpt.trim().is_empty() {
         return;
     }
-    meta.title_auto = true;
-    meta.title_user_messages = user_count;
-    if meta.cwd.is_empty() {
-        meta.cwd = ctx.cwd.to_string_lossy().into_owned();
-    }
-    if session_meta::save(&session_dir, &meta).is_err() {
-        return;
+    {
+        let _guard = super::lock_meta_io();
+        if slot.is_deleted() {
+            return;
+        }
+        let mut meta = session_meta::load(&session_dir, session_id)
+            .unwrap_or_else(|| session_meta::load_or_derive(&session_dir, session_id, &visible_messages));
+        if !session_meta::should_schedule_auto_title(&meta, user_count) {
+            return;
+        }
+        meta.title_auto = true;
+        meta.title_user_messages = user_count;
+        if meta.cwd.is_empty() {
+            meta.cwd = ctx.cwd.to_string_lossy().into_owned();
+        }
+        if session_meta::save(&session_dir, &meta).is_err() {
+            return;
+        }
     }
 
     let scheduled_count = user_count;
@@ -586,12 +736,18 @@ fn maybe_schedule_auto_title(
         // Brief debounce: never compete with a rapid follow-up turn on the session (or
         // with a user rename arriving right after the first reply).
         tokio::time::sleep(Duration::from_millis(600)).await;
-        if weak_slot.upgrade().is_some_and(|s| s.is_busy()) {
+        if weak_slot
+            .upgrade()
+            .is_none_or(|s| s.is_busy() || s.is_deleted())
+        {
             return;
         }
-        match session_meta::load(&session_dir, &session_id) {
-            Some(m) if !m.custom_title => {}
-            _ => return,
+        {
+            let _guard = super::lock_meta_io();
+            match session_meta::load(&session_dir, &session_id) {
+                Some(m) if !m.custom_title => {}
+                _ => return,
+            }
         }
         let system = SystemPrompt::from_text(
             "你是会话标题生成器。根据用户和助手的对话生成不超过 14 个字的简短标题，只输出标题文字本身。",
@@ -633,22 +789,33 @@ fn maybe_schedule_auto_title(
         if cleaned.is_empty() {
             return;
         }
-        let Some(mut latest) = session_meta::load(&session_dir, &session_id) else {
-            return;
-        };
-        // Never clobber a manual rename that happened while the title request was running.
-        if latest.custom_title {
-            return;
-        }
-        // A newer user turn already scheduled a fresher title request: let that one win.
-        if latest.title_user_messages != scheduled_count {
-            return;
-        }
-        latest.title = cleaned.clone();
-        if session_meta::save(&session_dir, &latest).is_err() {
-            return;
+        {
+            // Serialize the final read-modify-write with manual rename and other auto-title
+            // updates so a manual rename always wins and is never clobbered.
+            let _guard = super::lock_meta_io();
+            if weak_slot.upgrade().is_some_and(|s| s.is_deleted()) {
+                return;
+            }
+            let Some(mut latest) = session_meta::load(&session_dir, &session_id) else {
+                return;
+            };
+            // Never clobber a manual rename that happened while the title request was running.
+            if latest.custom_title {
+                return;
+            }
+            // A newer user turn already scheduled a fresher title request: let that one win.
+            if latest.title_user_messages != scheduled_count {
+                return;
+            }
+            latest.title = cleaned.clone();
+            if session_meta::save(&session_dir, &latest).is_err() {
+                return;
+            }
         }
         if let Some(slot) = weak_slot.upgrade() {
+            if slot.is_deleted() {
+                return;
+            }
             slot.events.publish(json!({
                 "type": "session_meta",
                 "session_id": session_id,

@@ -8,6 +8,7 @@ import {
   type ConfigDraft,
   draftFromConfig,
   isDraftDirty,
+  NUMERIC_FIELD_LIMITS,
   validateDraft,
 } from "@/components/settings/draft";
 import { NumberInputField, SwitchField } from "@/components/settings/fields";
@@ -27,6 +28,18 @@ const PERMISSION_OPTIONS = [
   { value: "plan", label: "plan（计划模式）" },
   { value: "dontAsk", label: "dontAsk（不询问）" },
 ] as const;
+
+/** Friendly names for backend `restart_required` keys (long-lived provider / browser pool). */
+const RESTART_REQUIRED_LABELS: Record<string, string> = {
+  max_tokens: "最大输出 Tokens",
+  llm_max_retries: "最大重试次数",
+  llm_retry_base_ms: "重试基础间隔",
+  llm_retry_max_ms: "重试最大间隔",
+  llm_fallback_models: "备用模型链",
+  browser_headless: "无头浏览器",
+  browser_idle_timeout_ms: "浏览器空闲回收超时",
+  browser_block_private: "内网地址拦截",
+};
 
 export interface ConfigFormProps {
   initialConfig: AppConfig;
@@ -77,7 +90,14 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved }: ConfigFormP
       const nextSnapshot: AppConfig = { ...snapshot, ...serverConfig };
       setSnapshot(nextSnapshot);
       setDraft(draftFromConfig(nextSnapshot));
-      toast.success("配置已保存", { description: "部分配置项将在新会话或下次请求时生效" });
+      const restart = serverConfig.restart_required ?? [];
+      const restartLabels = restart.map((key) => RESTART_REQUIRED_LABELS[key] ?? key);
+      toast.success("配置已保存", {
+        description:
+          restartLabels.length > 0
+            ? `已即时热更新到运行中的会话；${restartLabels.join("、")}需重启 oxsy web 后生效`
+            : "改动已即时热更新到运行中的会话",
+      });
       onSaved?.(nextSnapshot);
     } catch (error) {
       const message = errorMessage(error);
@@ -133,7 +153,7 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved }: ConfigFormP
               <p className="text-xs text-destructive">{errors.model}</p>
             ) : (
               <p className="text-xs text-muted-foreground">
-                支持从 /api/meta 模型目录下拉建议中选择，也可以自由输入模型 ID。
+                支持从 /api/meta 模型目录下拉建议中选择，也可以自由输入模型 ID。保存后对后续会话即时生效。
               </p>
             )}
           </div>
@@ -165,20 +185,21 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved }: ConfigFormP
               id="cfg-max-turns"
               label="最大轮数"
               monoFieldName="max_turns"
-              min={1}
+              min={NUMERIC_FIELD_LIMITS.max_turns.min}
+              max={NUMERIC_FIELD_LIMITS.max_turns.max}
               value={draft.max_turns}
               error={errors.max_turns}
-              hint="单次任务允许的最大工具调用轮数。"
+              hint="单次任务允许的最大工具调用轮数，整数 ≥ 1。"
               onChange={(value) => patchDraft("max_turns", value)}
             />
             <NumberInputField
               id="cfg-max-tokens"
               label="最大输出 Tokens"
               monoFieldName="max_tokens"
-              min={1}
+              min={NUMERIC_FIELD_LIMITS.max_tokens.min}
               value={draft.max_tokens}
               error={errors.max_tokens}
-              hint="单次模型回复的最大输出 token 数。"
+              hint="单次模型回复的最大输出 token 数，整数 ≥ 256；共享 provider 已创建，需重启服务生效。"
               onChange={(value) => patchDraft("max_tokens", value)}
             />
           </div>
@@ -198,7 +219,7 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved }: ConfigFormP
               onChange={(event) => patchDraft("llm_models_text", event.target.value)}
             />
             <p className="text-xs text-muted-foreground">
-              主模型失败时按顺序尝试的备用模型 ID 列表；多个模型用英文逗号分隔，留空表示不使用备用模型。
+              主模型失败时按顺序尝试的备用模型 ID 列表；多个模型用英文逗号分隔，留空表示不使用备用模型。需重启服务生效。
             </p>
           </div>
         </CardContent>
@@ -271,14 +292,14 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved }: ConfigFormP
           <SwitchField
             id="cfg-memory-auto-extract"
             label="长期记忆自动提取（memory_auto_extract）"
-            description="成功的主对话轮次结束后，后台调用同模型提取可复用事实并写入项目 .0xsy/memory（成功会话的新请求生效）。"
+            description="成功的主对话轮次结束后，后台调用同模型提取可复用事实并写入项目 .0xsy/memory。保存后热更新到运行中的会话，后续轮次即按新开关生效。"
             checked={draft.memory_auto_extract}
             onCheckedChange={(checked) => patchDraft("memory_auto_extract", checked)}
           />
           <SwitchField
             id="cfg-memory-auto-consolidate"
             label="长期记忆自动整理（memory_auto_consolidate）"
-            description="项目记忆达到数量门槛且距上次整理满 24 小时后，后台合并重复、清理过期事实并维护 MEMORY.md 索引。"
+            description="项目记忆达到数量门槛且距上次整理满 24 小时后，后台合并重复、清理过期事实并维护 MEMORY.md 索引。保存后热更新，后续轮次即按新开关生效。"
             checked={draft.memory_auto_consolidate}
             onCheckedChange={(checked) => patchDraft("memory_auto_consolidate", checked)}
           />
@@ -287,10 +308,10 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved }: ConfigFormP
               id="cfg-auto-compact-threshold"
               label="自动压缩阈值 Tokens"
               monoFieldName="auto_compact_threshold_tokens"
-              min={1}
+              min={NUMERIC_FIELD_LIMITS.auto_compact_threshold_tokens.min}
               value={draft.auto_compact_threshold_tokens}
               error={errors.auto_compact_threshold_tokens}
-              hint="上下文 token 占用达到该正整数阈值时触发自动压缩。"
+              hint="上下文 token 占用达到该阈值（整数 ≥ 1000）时触发自动压缩。"
               onChange={(value) => patchDraft("auto_compact_threshold_tokens", value)}
             />
           </div>
@@ -311,33 +332,33 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved }: ConfigFormP
             id="cfg-bash-timeout"
             label="Shell 命令超时（ms）"
             monoFieldName="bash_timeout_ms"
-            min={1}
+            min={NUMERIC_FIELD_LIMITS.bash_timeout_ms.min}
             value={draft.bash_timeout_ms}
             error={errors.bash_timeout_ms}
-            hint="单次 Bash 命令允许执行的最长时间（毫秒），正整数。"
+            hint="单次 Bash 命令允许执行的最长时间（毫秒），整数 ≥ 1000。"
             onChange={(value) => patchDraft("bash_timeout_ms", value)}
           />
           <NumberInputField
             id="cfg-browser-idle-timeout"
             label="浏览器空闲回收超时（ms）"
             monoFieldName="browser_idle_timeout_ms"
-            min={0}
+            min={NUMERIC_FIELD_LIMITS.browser_idle_timeout_ms.min}
             value={draft.browser_idle_timeout_ms}
             error={errors.browser_idle_timeout_ms}
-            hint="浏览器空闲多久后自动回收关闭（毫秒），0 表示禁用空闲回收。"
+            hint="浏览器空闲多久后自动回收关闭（毫秒），0 表示禁用空闲回收；对已启动实例需重启生效。"
             onChange={(value) => patchDraft("browser_idle_timeout_ms", value)}
           />
           <SwitchField
             id="cfg-browser-headless"
             label="无头浏览器（browser_headless）"
-            description="以无界面模式运行浏览器；对已启动的浏览器实例，将在下次重启实例时生效。"
+            description="以无界面模式运行浏览器；保存后新启动的浏览器实例生效，已运行的实例需重启浏览器。"
             checked={draft.browser_headless}
             onCheckedChange={(checked) => patchDraft("browser_headless", checked)}
           />
           <SwitchField
             id="cfg-browser-block-private"
             label="拦截内网地址（browser_block_private）"
-            description="拦截内网与回环段地址访问；云元数据地址始终拦截。"
+            description="拦截内网与回环段地址访问；云元数据地址始终拦截。保存后新启动的浏览器实例生效。"
             checked={draft.browser_block_private}
             onCheckedChange={(checked) => patchDraft("browser_block_private", checked)}
           />
@@ -358,30 +379,31 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved }: ConfigFormP
             id="cfg-llm-max-retries"
             label="最大重试次数"
             monoFieldName="llm_max_retries"
-            min={0}
+            min={NUMERIC_FIELD_LIMITS.llm_max_retries.min}
+            max={NUMERIC_FIELD_LIMITS.llm_max_retries.max}
             value={draft.llm_max_retries}
             error={errors.llm_max_retries}
-            hint="0 表示关闭自动重试。"
+            hint="0 表示关闭自动重试；范围 0 – 20，需重启服务生效。"
             onChange={(value) => patchDraft("llm_max_retries", value)}
           />
           <NumberInputField
             id="cfg-llm-retry-base"
             label="重试基础间隔（ms）"
             monoFieldName="llm_retry_base_ms"
-            min={0}
+            min={NUMERIC_FIELD_LIMITS.llm_retry_base_ms.min}
             value={draft.llm_retry_base_ms}
             error={errors.llm_retry_base_ms}
-            hint="首次重试前的基础等待毫秒数。"
+            hint="首次重试前的基础等待毫秒数，需重启服务生效。"
             onChange={(value) => patchDraft("llm_retry_base_ms", value)}
           />
           <NumberInputField
             id="cfg-llm-retry-max"
             label="重试最大间隔（ms）"
             monoFieldName="llm_retry_max_ms"
-            min={0}
+            min={NUMERIC_FIELD_LIMITS.llm_retry_max_ms.min}
             value={draft.llm_retry_max_ms}
             error={errors.llm_retry_max_ms}
-            hint="指数退避后的单次重试最大等待毫秒数。"
+            hint="指数退避后的单次重试最大等待毫秒数，需重启服务生效。"
             onChange={(value) => patchDraft("llm_retry_max_ms", value)}
           />
         </CardContent>

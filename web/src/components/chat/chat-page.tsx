@@ -83,14 +83,17 @@ import { ChatModelBadges } from "./model-selector";
 import { SubagentBar } from "./subagent-bar";
 import { SubagentSheet } from "./subagent-sheet";
 
-/** Run events that imply a run is active even if its `run_start` happened before we attached. */
+/**
+ * Run events that imply the MAIN run is active even if its `run_start` happened before we
+ * attached. `subagent_event` is deliberately absent: background subagents keep forwarding child
+ * events after their launching run ends, and those must never mark the main session running.
+ */
 const RUN_ACTIVITY_EVENT_TYPES = new Set<string>([
   "text_delta",
   "thinking_delta",
   "assistant_message",
   "tool_use_start",
   "tool_result",
-  "subagent_event",
   "turn_done",
   "user_message",
 ]);
@@ -289,6 +292,19 @@ export function ChatPage() {
   const postingRef = React.useRef(false);
   const stoppingTaskIdRef = React.useRef<string | null>(null);
   const currentRunIdRef = React.useRef<string | null>(null);
+  /**
+   * Ids of tool calls present in this session's timeline (history + live `tool_use_start`).
+   * `subagent_event` frames are matched against this set so a late child event never creates a
+   * phantom running subagent node, and buffered replays are not lost to stale render state.
+   */
+  const knownToolIdsRef = React.useRef<Set<string>>(new Set());
+
+  /** Rebuild the known-tool id set from a timeline (history load / session reset). */
+  const syncKnownToolIds = React.useCallback((items: TimelineItem[]) => {
+    const ids = new Set<string>();
+    for (const item of items) if (item.kind === "tool") ids.add(item.id);
+    knownToolIdsRef.current = ids;
+  }, []);
   const bufferingRef = React.useRef<{ sessionId: string; events: SseEvent[] } | null>(null);
   const loadSeqRef = React.useRef(0);
   const sendSeqRef = React.useRef(0);
@@ -400,6 +416,7 @@ export function ChatPage() {
     stoppingRef.current = false;
     postingRef.current = false;
     currentRunIdRef.current = null;
+    knownToolIdsRef.current = new Set();
     stoppingTaskIdRef.current = null;
     continuingRef.current = false;
     autoContinueInFlightRef.current = false;
@@ -483,6 +500,9 @@ export function ChatPage() {
         autoContinueStartedSigRef.current = null;
         userStopRef.current = null;
         currentRunIdRef.current = event.run_id ?? null;
+        // Note: `knownToolIdsRef` is intentionally NOT cleared — tool panels from earlier runs
+        // stay in the timeline, and their still-running background subagents keep forwarding
+        // child events into the new run.
         runningRef.current = true;
         setRunning(true);
         stoppingRef.current = false;
@@ -532,12 +552,18 @@ export function ChatPage() {
       }
 
       // Ignore late frames from a superseded run (e.g. after an interrupt started a new run).
-      if (runId && currentRunIdRef.current && runId !== currentRunIdRef.current) return;
-      if (runId && !currentRunIdRef.current) currentRunIdRef.current = runId; // attached mid-run
+      // `subagent_event` frames forwarded from background subagents are exempt: they may arrive
+      // after the run that launched them ended (or into a later run) and still belong to a
+      // live child, so their run_id alone must neither revive nor filter the main session.
+      const isSubagentEvent = event.type === "subagent_event";
+      if (!isSubagentEvent) {
+        if (runId && currentRunIdRef.current && runId !== currentRunIdRef.current) return;
+        if (runId && !currentRunIdRef.current) currentRunIdRef.current = runId; // attached mid-run
+      }
 
       if (RETRY_CLEAR_EVENT_TYPES.has(event.type)) setRetryNotice(null);
 
-      if (RUN_ACTIVITY_EVENT_TYPES.has(event.type)) {
+      if (RUN_ACTIVITY_EVENT_TYPES.has(event.type) && !isSubagentEvent) {
         setInterrupted(null);
         if (!runningRef.current) {
           runningRef.current = true;
@@ -547,6 +573,26 @@ export function ChatPage() {
           setStopping(false);
           if (sessionId) setRunningSessionId(sessionId);
         }
+      }
+
+      if (event.type === "subagent_event") {
+        // Background subagent still streaming: keep the interrupted banner cleared while its
+        // parent panel exists in the timeline, but never mark the main session as running.
+        const parentId =
+          typeof event.parent_tool_use_id === "string" && event.parent_tool_use_id ? event.parent_tool_use_id : "";
+        const known = Boolean(parentId) && knownToolIdsRef.current.has(parentId);
+        // Frames may race the parent's `tool_use_start` within the same run; adopt the id so the
+        // reducer can create the node. A frame for an unknown parent while the session is idle is
+        // late forwarding from a finished run and must not create a phantom running node.
+        if (!known) {
+          if (!parentId || !runningRef.current) return;
+          knownToolIdsRef.current.add(parentId);
+        }
+        setInterrupted(null);
+      }
+
+      if (event.type === "tool_use_start" && typeof event.id === "string" && event.id) {
+        knownToolIdsRef.current.add(event.id);
       }
 
       dispatch({ type: "event", event });
@@ -648,6 +694,7 @@ export function ChatPage() {
         const detail = await getSession(id);
         if (seq !== loadSeqRef.current) return;
         const items: TimelineItem[] = historyToTimeline(detail.messages);
+        syncKnownToolIds(items);
         dispatch({ type: "reset", items });
         setNotifications(extractTaskNotifications(detail.messages));
         setDetailTitle(detail.title);
@@ -691,6 +738,7 @@ export function ChatPage() {
       resetScroll,
       resetRunState,
       resetToDraft,
+      syncKnownToolIds,
       setActiveChatSessionId,
       setOpenMobile,
     ],
@@ -1759,6 +1807,7 @@ export function ChatPage() {
               ) : null}
               <SubagentBar
                 entries={subagents}
+                sessionId={activeId}
                 activeKey={subagentKey}
                 onSelect={setSubagentKey}
                 onStopTask={(entry) => void handleStopTask(entry)}

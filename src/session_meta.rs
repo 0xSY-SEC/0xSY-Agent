@@ -200,8 +200,17 @@ pub fn single_line_truncated(text: &str, max_chars: usize) -> String {
 }
 
 /// Derive a short title from a raw user prompt (fallback `"新对话"`).
+/// Synthetic `<system-reminder>` blocks and notification/continue-only payloads are ignored.
 pub fn title_from_text(text: &str) -> String {
-    let normalized = single_line_truncated(text, MAX_TITLE_CHARS);
+    let stripped = strip_system_reminder_blocks(text);
+    let visible = stripped.trim();
+    if visible.is_empty()
+        || visible == CONTINUE_PROMPT
+        || looks_like_task_notification(visible)
+    {
+        return DEFAULT_TITLE.to_string();
+    }
+    let normalized = single_line_truncated(visible, MAX_TITLE_CHARS);
     if normalized.is_empty() {
         DEFAULT_TITLE.to_string()
     } else {
@@ -209,38 +218,72 @@ pub fn title_from_text(text: &str) -> String {
     }
 }
 
+/// Remove `<system-reminder>...</system-reminder>` blocks (including an unclosed trailing
+/// block) injected by the runtime so synthetic reminders are never treated as user prompt.
+pub(crate) fn strip_system_reminder_blocks(text: &str) -> String {
+    const OPEN: &str = "<system-reminder>";
+    const CLOSE: &str = "</system-reminder>";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(OPEN) {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + OPEN.len()..];
+        if let Some(end) = after_open.find(CLOSE) {
+            rest = &after_open[end + CLOSE.len()..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Clean user-visible message text: strip synthetic `<system-reminder>` blocks, then drop
+/// empty text, task/subagent notifications and the synthetic continue prompt.
+pub(crate) fn clean_user_visible_text(text: &str) -> Option<String> {
+    let stripped = strip_system_reminder_blocks(text);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty()
+        || trimmed == CONTINUE_PROMPT
+        || looks_like_task_notification(trimmed)
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn looks_like_task_notification(text: &str) -> bool {
     let trimmed = text.trim_start();
-    trimmed.starts_with("<task-notification>") || trimmed.starts_with("<subagent-message>")
+    trimmed.starts_with("<task-notification>")
+        || trimmed.starts_with("<subagent-message>")
+        || trimmed.starts_with("<system-reminder>")
+}
+
+fn first_visible_user_text(message: &MessageParam) -> Option<String> {
+    let content = message.content()?;
+    match &*content {
+        MessageContentParam::Text(text) => clean_user_visible_text(text),
+        MessageContentParam::Blocks(blocks) => blocks.iter().find_map(|block| match block {
+            ContentBlockParam::Text(t) => clean_user_visible_text(&t.text),
+            _ => None,
+        }),
+        _ => None,
+    }
 }
 
 /// Extract the first real user text from `MessageParam`s as a one-line title of at most 80
-/// characters. Skips `tool_result`-only user messages, `<task-notification>` injections and
-/// non-text blocks (images/documents). Falls back to `"新对话"`.
+/// characters. Skips `tool_result`-only user messages, `<task-notification>` /
+/// `<subagent-message>` / `<system-reminder>` injections and non-text blocks
+/// (images/documents). Falls back to `"新对话"`.
 pub fn title_from_messages(messages: &[MessageParam]) -> String {
     for message in messages {
         if message.kind() != "user" {
             continue;
         }
-        let Some(content) = message.content() else {
-            continue;
-        };
-        let candidate: Option<&str> = match &*content {
-            MessageContentParam::Text(text) => Some(text.as_str()),
-            MessageContentParam::Blocks(blocks) => blocks.iter().find_map(|block| {
-                if let ContentBlockParam::Text(t) = block {
-                    Some(t.text.as_str())
-                } else {
-                    None
-                }
-            }),
-            _ => None,
-        };
-        if let Some(text) = candidate {
-            if looks_like_task_notification(text) || text.trim().is_empty() {
-                continue;
-            }
-            return title_from_text(text);
+        if let Some(text) = first_visible_user_text(message) {
+            return title_from_text(&text);
         }
     }
     DEFAULT_TITLE.to_string()
@@ -284,15 +327,17 @@ pub fn clean_generated_title(raw: &str) -> String {
 
 /// Count real user text turns for auto-title tracking: user-role messages carrying
 /// non-empty plain text, skipping pure `tool_result` messages, image-only blocks,
-/// `<task-notification>` injections and the synthetic [`CONTINUE_PROMPT`].
+/// `<task-notification>` / `<subagent-message>` injections, `<system-reminder>` blocks
+/// and the synthetic [`CONTINUE_PROMPT`].
 pub fn count_user_text_messages(messages: &[MessageParam]) -> usize {
     messages
         .iter()
-        .filter(|message| message.kind() == "user")
         .filter(|message| {
+            if message.kind() != "user" {
+                return false;
+            }
             let text = plain_text_of_message(message);
-            let text = text.trim();
-            !text.is_empty() && !looks_like_task_notification(text) && text != CONTINUE_PROMPT
+            clean_user_visible_text(&text).is_some()
         })
         .count()
 }
@@ -315,8 +360,8 @@ pub fn should_schedule_auto_title(meta: &SessionMeta, user_count: usize) -> bool
 }
 
 /// Build a short conversation excerpt (user + assistant plain text, skipping tool results,
-/// image base64, `<task-notification>` blocks and the synthetic [`CONTINUE_PROMPT`]) capped
-/// at `max_chars` characters.
+/// image base64, `<task-notification>` / `<subagent-message>` / `<system-reminder>` blocks
+/// and the synthetic [`CONTINUE_PROMPT`]) capped at `max_chars` characters.
 ///
 /// When the conversation does not fit, the tail is anchored at the latest real user turn
 /// (plus everything after it) so a later correction is never dropped; any remaining budget
@@ -333,10 +378,9 @@ pub fn conversation_excerpt(messages: &[MessageParam], max_chars: usize) -> Stri
             continue;
         }
         let text = plain_text_of_message(message);
-        let text = text.trim();
-        if text.is_empty() || looks_like_task_notification(text) || text == CONTINUE_PROMPT {
+        let Some(text) = clean_user_visible_text(&text) else {
             continue;
-        }
+        };
         let is_user = role == "user";
         let label = if is_user { "用户" } else { "助手" };
         entries.push((is_user, format!("{label}：{text}\n")));
@@ -403,8 +447,9 @@ fn plain_text_of_message(message: &MessageParam) -> String {
 // ---------------------------------------------------------------------------
 
 /// Extract searchable plain text from one raw `MessageParam` JSON object:
-/// * string `content` → the string itself;
-/// * `text` blocks → their `text` (never `source.data` / base64);
+/// * string `content` → the string itself (with synthetic `<system-reminder>` and
+///   notification/continue-only messages filtered out);
+/// * `text` blocks → their filtered `text` (never `source.data` / base64);
 /// * `tool_result` blocks → their text content truncated to 200 chars;
 /// * `image` / `document` / `thinking` / `tool_use` blocks → skipped entirely.
 pub fn searchable_text_from_value(value: &Value) -> String {
@@ -412,7 +457,7 @@ pub fn searchable_text_from_value(value: &Value) -> String {
         return String::new();
     };
     match content {
-        Value::String(text) => text.clone(),
+        Value::String(text) => clean_user_visible_text(text).unwrap_or_default(),
         Value::Array(blocks) => {
             let mut parts: Vec<String> = Vec::new();
             for block in blocks {
@@ -420,14 +465,15 @@ pub fn searchable_text_from_value(value: &Value) -> String {
                 match btype {
                     "text" => {
                         if let Some(t) = block.get("text").and_then(Value::as_str) {
-                            if !t.is_empty() {
-                                parts.push(t.to_string());
+                            if let Some(cleaned) = clean_user_visible_text(t) {
+                                parts.push(cleaned);
                             }
                         }
                     }
                     "tool_result" => {
                         let inner = tool_result_text(block.get("content"));
-                        let truncated: String = inner.chars().take(200).collect();
+                        let cleaned = strip_system_reminder_blocks(&inner);
+                        let truncated: String = cleaned.trim().chars().take(200).collect();
                         if !truncated.is_empty() {
                             parts.push(truncated);
                         }
@@ -950,6 +996,8 @@ mod tests {
         let messages = vec![
             MessageParam::user("<task-notification>task finished</task-notification>"),
             MessageParam::user("<subagent-message>child update</subagent-message>"),
+            MessageParam::user("<system-reminder>\nRepeated identical tool call detected.\n</system-reminder>"),
+            MessageParam::user(CONTINUE_PROMPT),
             MessageParam::user(MessageContentParam::Blocks(vec![tool_result])),
             MessageParam::assistant(MessageContentParam::Blocks(vec![tool_use])),
             MessageParam::user(MessageContentParam::Blocks(vec![
@@ -958,6 +1006,15 @@ mod tests {
             ])),
         ];
         assert_eq!(title_from_messages(&messages), "真正的用户问题");
+        let mixed = vec![MessageParam::user(
+            "真实问题<system-reminder>\nThe date has changed.\n</system-reminder>",
+        )];
+        assert_eq!(title_from_messages(&mixed), "真实问题");
+        assert_eq!(
+            title_from_text("<system-reminder>\nRepeated tool call\n</system-reminder>"),
+            DEFAULT_TITLE
+        );
+        assert_eq!(title_from_text("真实标题<system-reminder>\nnoise\n</system-reminder>"), "真实标题");
         assert_eq!(title_from_messages(&[]), "新对话");
         assert_eq!(title_from_messages(&[MessageParam::user("   \n ")]), "新对话");
         let long = "字".repeat(100);
@@ -975,6 +1032,7 @@ mod tests {
             MessageParam::assistant("回答"),
             MessageParam::user("<task-notification>task finished</task-notification>"),
             MessageParam::user("<subagent-message>child update</subagent-message>"),
+            MessageParam::user("<system-reminder>\nThe date has changed. Today's date is now 2026-12-22.\n</system-reminder>"),
             MessageParam::user(MessageContentParam::Blocks(vec![tool_result])),
             MessageParam::user(MessageContentParam::Blocks(vec![
                 serde_json::from_value(json!({
@@ -1038,6 +1096,7 @@ mod tests {
         let short = vec![
             MessageParam::user("<task-notification>x</task-notification>"),
             MessageParam::user("<subagent-message>child update</subagent-message>"),
+            MessageParam::user("<system-reminder>\nRepeated identical tool call detected.\n</system-reminder>"),
             MessageParam::user(CONTINUE_PROMPT),
             MessageParam::user("短问题"),
             MessageParam::assistant("短回答"),
@@ -1045,9 +1104,49 @@ mod tests {
         let short_excerpt = conversation_excerpt(&short, 1500);
         assert!(!short_excerpt.contains("task-notification"));
         assert!(!short_excerpt.contains("subagent-message"));
+        assert!(!short_excerpt.contains("system-reminder"));
+        assert!(!short_excerpt.contains("Repeated identical"));
         assert!(!short_excerpt.contains("请继续完成"));
         assert!(short_excerpt.contains("用户：短问题"));
         assert!(short_excerpt.contains("助手：短回答"));
+    }
+
+    #[test]
+    fn searchable_text_strips_system_reminders_and_drops_synthetic_messages() {
+        let reminder_only = json!({
+            "role": "user",
+            "content": "<system-reminder>\nRepeated identical tool call detected.\n</system-reminder>"
+        });
+        assert_eq!(searchable_text_from_value(&reminder_only), "");
+
+        let mixed = json!({
+            "role": "user",
+            "content": "请检查日志<system-reminder>\nThe date has changed.\n</system-reminder>"
+        });
+        let text = searchable_text_from_value(&mixed);
+        assert!(text.contains("请检查日志"), "{text}");
+        assert!(!text.contains("system-reminder"), "{text}");
+        assert!(!text.contains("date has changed"), "{text}");
+
+        let blocks = json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "<system-reminder>\nsynthetic\n</system-reminder>"},
+                {"type": "text", "text": "真实内容"},
+                {"type": "tool_result", "tool_use_id": "t1", "content": "工具结果<system-reminder>noise</system-reminder>"}
+            ]
+        });
+        let text = searchable_text_from_value(&blocks);
+        assert!(text.contains("真实内容"), "{text}");
+        assert!(text.contains("工具结果"), "{text}");
+        assert!(!text.contains("synthetic"), "{text}");
+        assert!(!text.contains("noise"), "{text}");
+
+        let notification = json!({
+            "role": "user",
+            "content": "<task-notification><task-id>t</task-id></task-notification>"
+        });
+        assert_eq!(searchable_text_from_value(&notification), "");
     }
 
     #[test]

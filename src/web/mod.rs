@@ -9,6 +9,8 @@
 //!   idle sessions start immediately); returns `{"accepted": "started" | "queued"}` JSON;
 //! * `POST /api/sessions/{id}/abort` — cooperatively cancel the current run;
 //! * `GET /api/sessions/{id}/events` — session-level SSE across runs (`?since=<seq>` replay);
+//!   deleting a session cancels its background tasks and drops queued work/attachments so
+//!   nothing auto-continues or emits events for a removed session;
 //! * `GET /api/sessions/{id}/tasks` — list the session slot's background tasks (visible while
 //!   a run is in progress and across turns);
 //! * `POST /api/sessions/{id}/tasks/{task_id}/stop` — stop one background task;
@@ -62,7 +64,7 @@ use clap::Args;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use tokio::sync::Mutex as AsyncMutex;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
@@ -94,8 +96,12 @@ pub struct WebArgs {
 
 /// Shared state for all HTTP handlers.
 pub struct WebState {
-    /// Effective runtime configuration (never exposed wholesale to clients).
-    pub config: Config,
+    /// Effective runtime configuration (never exposed wholesale to clients). Guarded by a
+    /// `RwLock` so `PUT /api/config` can hot-update whitelisted fields for subsequent runs.
+    pub config: RwLock<Config>,
+    /// Configuration resolved once at startup (used to decide whether the shared `llm`
+    /// provider still matches the runtime configuration after a hot model update).
+    pub(crate) startup_config: Config,
     /// Agent working directory.
     pub cwd: PathBuf,
     /// Resolved directory holding session transcripts.
@@ -139,6 +145,7 @@ impl WebState {
         mcp: Arc<McpManager>,
         static_dir: Option<PathBuf>,
     ) -> Self {
+        let startup_config = config.clone();
         let cwd = config.cwd.clone();
         let session_dir = config
             .session_dir
@@ -154,7 +161,8 @@ impl WebState {
         // Bind tool registry (and tool_output_dir) to this WebState's pool + traffic store.
         crate::browser::bind_pool_to_tools(&tools, &browser_pool);
         Self {
-            config,
+            config: RwLock::new(config),
+            startup_config,
             cwd,
             session_dir,
             llm,
@@ -214,11 +222,28 @@ impl WebState {
             .unwrap_or_else(default_transcript_dir)
     }
 
+    /// Copy of the current effective runtime configuration.
+    pub fn config_snapshot(&self) -> Config {
+        self.config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Replace the effective runtime configuration (used by `PUT /api/config`).
+    pub fn set_config(&self, config: Config) {
+        *self
+            .config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
+    }
+
     /// Catalog exposed by `GET /api/meta`: the fetched entries plus the configured model when
     /// the gateway catalog does not list it.
     pub fn model_catalog(&self) -> Vec<ModelCatalogEntry> {
         let mut entries = self.models.clone();
-        ensure_configured_model(&mut entries, &self.config.model);
+        let cfg = self.config_snapshot();
+        ensure_configured_model(&mut entries, &cfg.model);
         entries
     }
 
@@ -310,6 +335,22 @@ pub struct SessionSlot {
     state: OnceLock<Weak<WebState>>,
     /// Session id of this slot (set alongside `state`).
     session_id: OnceLock<String>,
+    /// Set when the session is being deleted: background watchers/supervisors/late event
+    /// forwarders must stop publishing or auto-continuing an orphan session.
+    pub(crate) deleted: AtomicBool,
+    /// Last runtime configuration applied to this slot's [`AgentContext`] (used to apply
+    /// hot config changes from `PUT /api/config` to reused contexts).
+    pub(crate) config_seen: Mutex<Option<Config>>,
+}
+
+/// Serializes web-side read-modify-write updates of session metadata files (manual rename,
+/// initial meta creation and background auto-title persistence) so an auto-title write can
+/// never clobber a manual rename and vice versa.
+pub(crate) fn lock_meta_io() -> std::sync::MutexGuard<'static, ()> {
+    static META_IO_LOCK: Mutex<()> = Mutex::new(());
+    META_IO_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Default for SessionSlot {
@@ -336,6 +377,8 @@ impl SessionSlot {
             watcher_started: AtomicBool::new(false),
             state: OnceLock::new(),
             session_id: OnceLock::new(),
+            deleted: AtomicBool::new(false),
+            config_seen: Mutex::new(None),
         }
     }
 
@@ -348,6 +391,19 @@ impl SessionSlot {
     /// Whether a run or the supervisor currently owns this slot.
     pub fn is_busy(&self) -> bool {
         self.running.load(Ordering::SeqCst) || self.active.load(Ordering::SeqCst)
+    }
+
+    /// Whether this slot has been removed by session deletion.
+    pub(crate) fn is_deleted(&self) -> bool {
+        self.deleted.load(Ordering::SeqCst)
+    }
+
+    /// Record that the slot's context was built from (or synchronized with) `config`.
+    pub(crate) fn record_config_seen(&self, config: Config) {
+        *self
+            .config_seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(config);
     }
 
     /// Next unique run id for this session (`r-1`, `r-2`, ...).
@@ -384,6 +440,9 @@ impl SessionSlot {
         let weak = Arc::downgrade(self);
         handle.spawn(async move {
             let Some(slot) = weak.upgrade() else { return };
+            if slot.is_deleted() {
+                return;
+            }
             let mut version_rx = slot.tasks.subscribe();
             runner::publish_tasks_snapshot(&slot);
             let session_id = slot.session_id.get().cloned().unwrap_or_default();
@@ -392,6 +451,9 @@ impl SessionSlot {
                 match version_rx.changed().await {
                     Ok(()) => {
                         let Some(slot) = weak.upgrade() else { break };
+                        if slot.is_deleted() {
+                            break;
+                        }
                         runner::publish_tasks_snapshot(&slot);
                         if slot.tasks.has_pending_model_messages() {
                             runner::wake_if_idle(&slot, &session_id);

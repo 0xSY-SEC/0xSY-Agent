@@ -23,14 +23,10 @@ export interface ConfigDraft {
   llm_models_text: string;
 }
 
-export const POSITIVE_INT_FIELDS = [
-  "max_turns",
-  "max_tokens",
-  "auto_compact_threshold_tokens",
-  "bash_timeout_ms",
-] as const;
+export const POSITIVE_INT_FIELDS = ["max_turns", "auto_compact_threshold_tokens", "bash_timeout_ms"] as const;
 
 export const NONNEG_INT_FIELDS = [
+  "max_tokens",
   "browser_idle_timeout_ms",
   "llm_max_retries",
   "llm_retry_base_ms",
@@ -40,6 +36,21 @@ export const NONNEG_INT_FIELDS = [
 export type PositiveIntKey = (typeof POSITIVE_INT_FIELDS)[number];
 export type NonNegIntKey = (typeof NONNEG_INT_FIELDS)[number];
 export type NumericFieldKey = PositiveIntKey | NonNegIntKey;
+
+/**
+ * Per-field integer range mirroring `PUT /api/config` (`src/web/config_api.rs`), so the form
+ * never offers a value the backend rejects with 400.
+ */
+export const NUMERIC_FIELD_LIMITS: Record<NumericFieldKey, { min: number; max?: number }> = {
+  max_turns: { min: 1, max: 4_294_967_295 },
+  max_tokens: { min: 256 },
+  auto_compact_threshold_tokens: { min: 1000 },
+  bash_timeout_ms: { min: 1000 },
+  browser_idle_timeout_ms: { min: 0 },
+  llm_max_retries: { min: 0, max: 20 },
+  llm_retry_base_ms: { min: 0 },
+  llm_retry_max_ms: { min: 0 },
+};
 
 export const NUMERIC_FIELD_LABELS: Record<NumericFieldKey, string> = {
   max_turns: "最大轮数",
@@ -82,20 +93,25 @@ export function parseModelsText(text: string): string[] {
     .filter((item) => item.length > 0);
 }
 
-export function parseStrictInt(raw: string, min: number): number | null {
+export function parseStrictInt(raw: string, min: number, max?: number): number | null {
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) return null;
   const value = Number(trimmed);
   if (!Number.isSafeInteger(value) || value < min) return null;
+  if (typeof max === "number" && value > max) return null;
   return value;
 }
 
-function minFor(key: NumericFieldKey): number {
-  return (POSITIVE_INT_FIELDS as readonly string[]).includes(key) ? 1 : 0;
+/** Parse a numeric field under its backend-mirroring range (`NUMERIC_FIELD_LIMITS`). */
+export function parseNumericField(key: NumericFieldKey, raw: string): number | null {
+  const limits = NUMERIC_FIELD_LIMITS[key];
+  return parseStrictInt(raw, limits.min, limits.max);
 }
 
+const NUMERIC_FIELDS: readonly NumericFieldKey[] = [...POSITIVE_INT_FIELDS, ...NONNEG_INT_FIELDS];
+
 function isNumericFieldDirty(key: NumericFieldKey, raw: string, base: number): boolean {
-  const parsed = parseStrictInt(raw, minFor(key));
+  const parsed = parseNumericField(key, raw);
   return parsed !== null ? parsed !== base : raw !== String(base);
 }
 
@@ -103,10 +119,7 @@ export function isDraftDirty(draft: ConfigDraft, snapshot: AppConfig): boolean {
   if (draft.model.trim() !== snapshot.model) return true;
   if (draft.reasoning_effort !== snapshot.reasoning_effort) return true;
   if (draft.permission_mode !== snapshot.permission_mode) return true;
-  for (const key of POSITIVE_INT_FIELDS) {
-    if (isNumericFieldDirty(key, draft[key], snapshot[key])) return true;
-  }
-  for (const key of NONNEG_INT_FIELDS) {
+  for (const key of NUMERIC_FIELDS) {
     if (isNumericFieldDirty(key, draft[key], snapshot[key])) return true;
   }
   if (draft.auto_compact !== snapshot.auto_compact) return true;
@@ -121,19 +134,27 @@ export function isDraftDirty(draft: ConfigDraft, snapshot: AppConfig): boolean {
   return false;
 }
 
+/** Human range hint for one numeric field, e.g. "≥ 1000" / "0 – 20". */
+export function numericRangeLabel(key: NumericFieldKey): string {
+  const { min, max } = NUMERIC_FIELD_LIMITS[key];
+  return typeof max === "number" ? `${min} – ${max}` : `≥ ${min}`;
+}
+
+function numericError(key: NumericFieldKey): string {
+  const { min, max } = NUMERIC_FIELD_LIMITS[key];
+  const range = typeof max === "number" ? `${min} 到 ${max}` : `不小于 ${min}`;
+  return `${NUMERIC_FIELD_LABELS[key]}需为整数，且${range}`;
+}
+
 /** Client-side validation: non-empty model and integer ranges for every numeric input. */
 export function validateDraft(draft: ConfigDraft): Partial<Record<string, string>> {
   const errors: Partial<Record<string, string>> = {};
   if (!draft.model.trim()) errors.model = "模型 ID 不能为空";
   for (const key of POSITIVE_INT_FIELDS) {
-    if (parseStrictInt(draft[key], 1) === null) {
-      errors[key] = `${NUMERIC_FIELD_LABELS[key]}需为正整数（大于 0）`;
-    }
+    if (parseNumericField(key, draft[key]) === null) errors[key] = numericError(key);
   }
   for (const key of NONNEG_INT_FIELDS) {
-    if (parseStrictInt(draft[key], 0) === null) {
-      errors[key] = `${NUMERIC_FIELD_LABELS[key]}需为非负整数（≥ 0）`;
-    }
+    if (parseNumericField(key, draft[key]) === null) errors[key] = numericError(key);
   }
   return errors;
 }
@@ -146,12 +167,8 @@ export function buildConfigPatch(draft: ConfigDraft, snapshot: AppConfig): Confi
   if (draft.reasoning_effort !== snapshot.reasoning_effort) patch.reasoning_effort = draft.reasoning_effort;
   if (draft.permission_mode !== snapshot.permission_mode) patch.permission_mode = draft.permission_mode;
 
-  for (const key of POSITIVE_INT_FIELDS) {
-    const value = parseStrictInt(draft[key], 1);
-    if (value !== null && value !== snapshot[key]) patch[key] = value;
-  }
-  for (const key of NONNEG_INT_FIELDS) {
-    const value = parseStrictInt(draft[key], 0);
+  for (const key of NUMERIC_FIELDS) {
+    const value = parseNumericField(key, draft[key]);
     if (value !== null && value !== snapshot[key]) patch[key] = value;
   }
 

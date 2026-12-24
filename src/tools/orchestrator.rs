@@ -702,6 +702,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pre_errors_skip_execution_and_return_paired_error_results() {
+        let dir = TempDir::new("orch-pre-errors");
+        let safe = Arc::new(FakeTool::new("safe", true, 0));
+        let mut registry = ToolRegistry::new();
+        register(&mut registry, &safe);
+        let registry = Arc::new(registry);
+        let env = env_for(&dir);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let calls = vec![
+            tool_use("ok", "safe", json!({"id": "ok"})),
+            tool_use("bad", "safe", json!({"id": "bad"})),
+        ];
+        let pre_errors = HashMap::from([(
+            "bad".to_string(),
+            "malformed JSON arguments for tool `safe` (id `bad`): expected a JSON object".to_string(),
+        )]);
+        let results =
+            execute_tool_uses_with_pre_errors(&calls, &registry, &env, 1, &tx, &pre_errors).await;
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].content_text(), "done ok");
+        assert_ne!(results[0].is_error, Some(true));
+        assert_eq!(results[1].is_error, Some(true));
+        assert!(results[1].content_text().contains("<tool_use_error>"));
+        assert!(results[1].content_text().contains("malformed JSON arguments"));
+        assert_eq!(safe.calls(), 1, "pre-error call must never reach the tool handler");
+        let events = drain(&mut rx);
+        assert_eq!(
+            events.iter().filter(|event| matches!(event, AgentEvent::ToolUseStart { .. })).count(),
+            2
+        );
+        let results_events: Vec<(String, bool)> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolResult { id, is_error, .. } => Some((id.clone(), *is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results_events.len(), 2, "{results_events:?}");
+        assert!(results_events.iter().any(|(id, is_error)| id == "ok" && !*is_error));
+        assert!(results_events.iter().any(|(id, is_error)| id == "bad" && *is_error));
+    }
+
+    #[tokio::test]
     async fn unknown_tool_in_a_batch_gets_an_error_result_without_breaking_others() {
         let dir = TempDir::new("orch-unknown");
         let safe = Arc::new(FakeTool::new("safe", true, 10));

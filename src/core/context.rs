@@ -14,7 +14,7 @@ use crate::providers::{LlmFactory, LlmProvider};
 use crate::skills::SkillRegistry;
 use crate::tasks::TaskRegistry;
 use crate::tools::{ToolContext, ToolExecutionEnv, ToolRegistry};
-use anthropic::types::messages::MessageParam;
+use anthropic::types::messages::{ContentBlockParam, MessageContentParam, MessageParam};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -369,15 +369,89 @@ impl AgentContext {
         self.structured_output.as_ref()
     }
 
-    /// Remove trailing user-role messages.
+    /// Begin a new user turn with a plain-text prompt, keeping the history legal for the
+    /// next Messages API request.
     ///
-    /// Used by the REPL before a new prompt: if the previous round failed mid-way (for
-    /// example after appending a `tool_result` user message), the history would otherwise
-    /// end with two user messages in a row, which the Messages API rejects.
-    pub fn trim_trailing_user_messages(&mut self) {
-        while matches!(self.messages.last().map(|m| m.kind()), Some("user")) {
+    /// This replaces the old destructive "trim trailing user messages" behavior, which could
+    /// both leave an unpaired assistant `tool_use` behind (a hard 400 from the API) and
+    /// silently delete the user's real prompt. The invariants it establishes are:
+    ///
+    /// * every assistant `tool_use` block is paired with a `tool_result` (a failed round that
+    ///   died between pushing the assistant message and pushing its results gets an
+    ///   `is_error` interruption placeholder from
+    ///   [`crate::session_meta::repair_dangling_tool_results`]);
+    /// * the history never ends with two separate user messages: the new prompt is *merged*
+    ///   into a trailing user message as extra text blocks, placed after any `tool_result`
+    ///   blocks so the block order stays valid. Both the old and the new prompt text survive.
+    pub fn begin_user_turn(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.apply_slash_skill_effort(&text);
+        self.begin_user_turn_content(MessageContentParam::Text(text));
+    }
+
+    /// [`AgentContext::begin_user_turn`] for a fully-built user message (for example a rich
+    /// message carrying image/text blocks). Only the message content is used; its role must be
+    /// `user`.
+    pub fn begin_user_turn_param(&mut self, message: MessageParam) {
+        let content = match message {
+            MessageParam::User(user) => user.content,
+            other => other
+                .content()
+                .map(|content| content.into_owned())
+                .unwrap_or_else(|| MessageContentParam::Text(String::new())),
+        };
+        self.begin_user_turn_content(content);
+    }
+
+    /// Begin a user turn for an explicit *interrupt*: the cancelled turn is replaced by the
+    /// new prompt.
+    ///
+    /// A web `mode: "interrupt"` message cancels the in-flight run and starts a fresh turn;
+    /// the cancelled turn's prompt (which the user chose to replace) is dropped. Only a
+    /// trailing plain-text prompt is removed — never a `tool_result`-carrying message, so no
+    /// assistant `tool_use` can be left unpaired. Every other history shape falls back to
+    /// [`AgentContext::begin_user_turn_content`], which merges/repairs instead of dropping.
+    pub fn replace_cancelled_turn(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.apply_slash_skill_effort(&text);
+        let trailing_plain_prompt = self.messages.last().is_some_and(|message| {
+            message.kind() == "user"
+                && crate::session_meta::user_message_has_text(message)
+                && !message
+                    .content()
+                    .as_deref()
+                    .is_some_and(crate::session_meta::content_has_tool_result)
+        });
+        if trailing_plain_prompt {
             self.messages.pop();
         }
+        self.begin_user_turn_content(MessageContentParam::Text(text));
+    }
+
+    /// [`AgentContext::begin_user_turn`] with explicit message content.
+    pub fn begin_user_turn_content(&mut self, content: MessageContentParam) {
+        // Complete any dangling `tool_use` blocks first: a failed round can leave the history
+        // ending in an assistant message whose tool calls never got results. Without this the
+        // next request is rejected by the API.
+        crate::session_meta::repair_dangling_tool_results(&mut self.messages);
+
+        // Continuation / auto-continue callers use this method only to repair history before
+        // the loop injects inbox or task-notification messages. An empty placeholder must not
+        // become an extra user message (and must never create two consecutive user messages).
+        if content_is_empty(&content) {
+            return;
+        }
+
+        // Merge into a trailing user message (never drop a real prompt). `repair_dangling`
+        // may have just appended an interruption `tool_result` user message; merging the new
+        // prompt into it keeps `tool_result` blocks first, which is the legal block order.
+        if let Some(last) = self.messages.last_mut()
+            && last.kind() == "user"
+        {
+            merge_user_content(last, content);
+            return;
+        }
+        self.messages.push(MessageParam::user(content));
     }
 
     /// The messages sent with the next model request: the user-context meta message first,
@@ -388,6 +462,61 @@ impl AgentContext {
         messages.push(self.user_context.meta_message());
         messages.extend(self.messages.iter().cloned());
         messages
+    }
+}
+
+/// Append `content` to an existing user message's content so the message stays valid: every
+/// `tool_result` block keeps its leading position and the new blocks are appended after it.
+fn content_is_empty(content: &MessageContentParam) -> bool {
+    match content {
+        MessageContentParam::Text(text) => text.trim().is_empty(),
+        MessageContentParam::Blocks(blocks) => blocks.is_empty(),
+        _ => true,
+    }
+}
+
+fn merge_user_content(message: &mut MessageParam, content: MessageContentParam) {
+    let MessageParam::User(user) = message else {
+        return;
+    };
+    let incoming: Vec<ContentBlockParam> = match content {
+        MessageContentParam::Text(text) => vec![ContentBlockParam::text(text)],
+        MessageContentParam::Blocks(blocks) => blocks,
+        // A provider shape this SDK version cannot model. Historically this arises only from
+        // replayed forward-compatible content, never from user prompts, so it is dropped.
+        _ => Vec::new(),
+    };
+    if incoming.is_empty() {
+        return;
+    }
+    match &mut user.content {
+        MessageContentParam::Blocks(blocks) => blocks.extend(incoming),
+        MessageContentParam::Text(existing) => {
+            // Text-only trailing user message (no tool_result): merge the text so the history
+            // never carries the same prompt as two consecutive user messages.
+            let joined = incoming
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlockParam::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if incoming.len() == 1 && !joined.is_empty() {
+                if existing.trim().is_empty() {
+                    *existing = joined;
+                } else {
+                    existing.push_str("\n\n");
+                    existing.push_str(&joined);
+                }
+            } else {
+                let mut blocks = vec![ContentBlockParam::text(std::mem::take(existing))];
+                blocks.extend(incoming);
+                user.content = MessageContentParam::Blocks(blocks);
+            }
+        }
+        // The trailing message itself is an unmodeled shape: fall back to the incoming content.
+        _ => user.content = MessageContentParam::Blocks(incoming),
     }
 }
 
@@ -891,5 +1020,197 @@ mod tests {
         ctx.skills = Arc::new(SkillRegistry::from_skills(vec![skill]));
         ctx.push_user_message("Please mention # Skill: fast inline");
         assert_eq!(ctx.reasoning_effort.as_deref(), Some("medium"));
+    }
+
+    // ---------- begin_user_turn keeps history legal (P1 regression) ----------
+
+    fn ctx_for_turn(dir: &TempDir) -> AgentContext {
+        AgentContext::from_config(
+            &cfg_for(dir.path()),
+            Arc::new(NoopProvider),
+            Arc::new(ToolRegistry::new()),
+        )
+    }
+
+    fn assistant_tool_use(id: &str) -> MessageParam {
+        use anthropic::types::messages::{TextBlockParam, ToolUseBlockParam};
+        let tool_use = ToolUseBlockParam::builder()
+            .id(id)
+            .name("bash")
+            .input(serde_json::json!({"command": "false"}))
+            .build();
+        MessageParam::assistant(MessageContentParam::Blocks(vec![
+            ContentBlockParam::Text(TextBlockParam::new("running a tool")),
+            ContentBlockParam::ToolUse(tool_use),
+        ]))
+    }
+
+    fn tool_result_ids(message: &MessageParam) -> Vec<String> {
+        let content = message.content();
+        let Some(MessageContentParam::Blocks(blocks)) = content.as_deref() else {
+            return Vec::new();
+        };
+        blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlockParam::ToolResult(result) => Some(result.tool_use_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn tool_use_ids(message: &MessageParam) -> Vec<String> {
+        let content = message.content();
+        let Some(MessageContentParam::Blocks(blocks)) = content.as_deref() else {
+            return Vec::new();
+        };
+        blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlockParam::ToolUse(tool_use) => Some(tool_use.id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn text_of(message: &MessageParam) -> String {
+        match message.content().as_deref() {
+            Some(MessageContentParam::Text(text)) => text.clone(),
+            Some(MessageContentParam::Blocks(blocks)) => blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlockParam::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(""),
+            _ => String::new(),
+        }
+    }
+
+    /// Asserts the API-visible invariants of a history: no two consecutive user messages and
+    /// every assistant `tool_use` paired with a `tool_result` on the immediately following
+    /// user message.
+    fn assert_history_legal(messages: &[MessageParam]) {
+        for window in messages.windows(2) {
+            assert!(
+                !(window[0].kind() == "user" && window[1].kind() == "user"),
+                "history has two consecutive user messages: {messages:?}"
+            );
+        }
+        for (index, message) in messages.iter().enumerate() {
+            let ids = tool_use_ids(message);
+            if ids.is_empty() {
+                continue;
+            }
+            let next = messages
+                .get(index + 1)
+                .unwrap_or_else(|| panic!("assistant tool_use without a following message: {message:?}"));
+            assert_eq!(next.kind(), "user", "tool_use must be followed by a tool_result user message");
+            let results = tool_result_ids(next);
+            for id in ids {
+                assert!(results.contains(&id), "tool_use {id} has no matching tool_result: {messages:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn begin_user_turn_pairs_dangling_tool_use_and_keeps_new_prompt() {
+        let dir = TempDir::new("turn-assistant-tool-use");
+        let mut ctx = ctx_for_turn(&dir);
+        ctx.push_user_message("do the thing");
+        // A failed round that pushed the assistant tool_use but never its tool_result.
+        ctx.messages.push(assistant_tool_use("toolu_1"));
+
+        ctx.begin_user_turn("second question");
+
+        assert_history_legal(&ctx.messages);
+        // assistant tool_use, then a user message carrying the interruption tool_result AND the
+        // new prompt (merged, not dropped).
+        assert_eq!(ctx.messages.len(), 3, "{:?}", ctx.messages);
+        assert_eq!(tool_use_ids(&ctx.messages[1]), vec!["toolu_1".to_string()]);
+        assert_eq!(tool_result_ids(&ctx.messages[2]), vec!["toolu_1".to_string()]);
+        assert_eq!(text_of(&ctx.messages[2]), "second question");
+    }
+
+    #[test]
+    fn begin_user_turn_after_trailing_tool_result_merges_into_one_legal_user_message() {
+        let dir = TempDir::new("turn-tool-result");
+        let mut ctx = ctx_for_turn(&dir);
+        ctx.push_user_message("run the tool");
+        ctx.messages.push(assistant_tool_use("toolu_2"));
+        let result_block = ContentBlockParam::ToolResult(
+            anthropic::types::messages::ToolResultBlockParam::new("toolu_2").content("exit 0"),
+        );
+        ctx.messages.push(MessageParam::user(MessageContentParam::Blocks(vec![result_block])));
+
+        ctx.begin_user_turn("follow-up");
+
+        assert_history_legal(&ctx.messages);
+        assert_eq!(ctx.messages.len(), 3, "no extra user message, tool_result kept: {:?}", ctx.messages);
+        assert_eq!(tool_result_ids(&ctx.messages[2]), vec!["toolu_2".to_string()]);
+        assert_eq!(text_of(&ctx.messages[2]), "follow-up");
+    }
+
+    #[test]
+    fn begin_user_turn_after_real_user_prompt_merges_without_dropping_text() {
+        let dir = TempDir::new("turn-real-user");
+        let mut ctx = ctx_for_turn(&dir);
+        ctx.push_user_message("hello");
+        ctx.messages.push(MessageParam::assistant(MessageContentParam::Text("hi there".into())));
+        // The previous turn died after appending the user's prompt but before any reply.
+        ctx.push_user_message("unanswered real prompt");
+
+        ctx.begin_user_turn("next prompt");
+
+        assert_history_legal(&ctx.messages);
+        assert_eq!(ctx.messages.len(), 3, "prompts merged, nothing dropped: {:?}", ctx.messages);
+        let merged = text_of(&ctx.messages[2]);
+        assert!(merged.contains("unanswered real prompt"), "{merged}");
+        assert!(merged.contains("next prompt"), "{merged}");
+    }
+
+    #[test]
+    fn begin_user_turn_with_empty_content_only_repairs_history() {
+        let dir = TempDir::new("turn-empty-content");
+        let mut ctx = ctx_for_turn(&dir);
+        ctx.push_user_message("hello");
+        ctx.messages.push(MessageParam::assistant(MessageContentParam::Text("hi there".into())));
+
+        // Continuation / auto-continue use an empty placeholder: it must not become a user
+        // message, otherwise the next inbox/notification injection creates two users in a row.
+        ctx.begin_user_turn_content(MessageContentParam::Blocks(Vec::new()));
+        assert_eq!(ctx.messages.len(), 2, "empty content must not append: {:?}", ctx.messages);
+        assert_history_legal(&ctx.messages);
+
+        // With a dangling tool_use, repair still runs, but still no extra empty user message.
+        ctx.messages.push(assistant_tool_use("toolu_empty"));
+        ctx.begin_user_turn_content(MessageContentParam::Blocks(Vec::new()));
+        assert_eq!(ctx.messages.len(), 4, "only the placeholder tool_result was added: {:?}", ctx.messages);
+        assert_history_legal(&ctx.messages);
+    }
+
+    #[test]
+    fn begin_user_turn_param_merges_rich_message_blocks() {
+        let dir = TempDir::new("turn-rich");
+        let mut ctx = ctx_for_turn(&dir);
+        ctx.push_user_message("first");
+        ctx.messages
+            .push(MessageParam::assistant(MessageContentParam::Text("reply".into())));
+        ctx.push_user_message("previous prompt");
+        // A rich user message (image + text) delivered as a prebuilt MessageParam.
+        let rich = serde_json::from_value::<MessageParam>(serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "look at this"},
+            ]
+        }))
+        .unwrap();
+        ctx.begin_user_turn_param(rich);
+
+        assert_history_legal(&ctx.messages);
+        let last = ctx.messages.last().unwrap();
+        assert!(text_of(last).contains("previous prompt"), "{:?}", ctx.messages);
+        assert!(text_of(last).contains("look at this"), "{:?}", ctx.messages);
     }
 }

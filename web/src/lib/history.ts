@@ -285,6 +285,11 @@ function rawThinkingText(message: RawMessage): string {
   return parts.join("\n").trim();
 }
 
+/**
+ * User message that carries no user-visible text (tool results only, or only backend bookkeeping
+ * blocks such as `<system-reminder>` / `<task-notification>`). Text is stripped before the
+ * emptiness check so a reminder-only message is never treated as a user prompt candidate.
+ */
 function isToolResultOnlyUserMessage(message: RawMessage): boolean {
   if (message.role !== "user" || !Array.isArray(message.content)) return false;
   let hasToolResult = false;
@@ -295,13 +300,33 @@ function isToolResultOnlyUserMessage(message: RawMessage): boolean {
         hasToolResult = true;
         continue;
       }
-      if (block.type === "text" && typeof block.text === "string" && block.text.trim()) return false;
+      if (block.type === "text" && typeof block.text === "string" && stripTaskNotifications(block.text).trim()) {
+        return false;
+      }
       if (isImageBlock(block)) return false;
-    } else if (typeof block === "string" && block.trim()) {
+    } else if (typeof block === "string" && stripTaskNotifications(block).trim()) {
       return false;
     }
   }
   return hasToolResult;
+}
+
+/** User message whose visible text (after stripping bookkeeping blocks) is empty. */
+function hasNoUserVisibleText(message: RawMessage): boolean {
+  if (message.role !== "user") return false;
+  if (typeof message.content === "string") return !stripTaskNotifications(message.content).trim();
+  if (!Array.isArray(message.content)) return true;
+  for (const block of message.content) {
+    if (typeof block === "string") {
+      if (stripTaskNotifications(block).trim()) return false;
+    } else if (isRecord(block)) {
+      if (block.type === "text" && typeof block.text === "string" && stripTaskNotifications(block.text).trim()) {
+        return false;
+      }
+      if (isImageBlock(block)) return false;
+    }
+  }
+  return true;
 }
 
 function messageHasToolUse(message: RawMessage, toolUseId: string): boolean {
@@ -348,7 +373,7 @@ export function resolveMessageIndex(item: TimelineItem, serverMessages: RawMessa
 
   const isCandidateSlot = (msg: RawMessage | undefined): msg is RawMessage => {
     if (!isRecord(msg) || msg.role !== role) return false;
-    if (role === "user" && isToolResultOnlyUserMessage(msg)) return false;
+    if (role === "user" && (isToolResultOnlyUserMessage(msg) || hasNoUserVisibleText(msg))) return false;
     return true;
   };
 

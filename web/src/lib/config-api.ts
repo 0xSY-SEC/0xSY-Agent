@@ -50,6 +50,19 @@ export const CONFIG_PATCH_KEYS = [
 export type ConfigPatchKey = (typeof CONFIG_PATCH_KEYS)[number];
 export type ConfigPatch = Partial<Pick<AppConfig, ConfigPatchKey>>;
 
+/**
+ * Effective configuration returned by `GET` / `PUT /api/config`. `saved`, `runtime_updated` and
+ * `restart_required` are extra response metadata (not user-editable settings): the backend
+ * reports which changed keys only take effect after `oxsy web` is restarted.
+ */
+export interface ConfigResponse extends AppConfig {
+  saved?: boolean;
+  /** True when the change was applied to the live runtime config immediately. */
+  runtime_updated?: boolean;
+  /** Whitelisted keys whose effect needs a backend restart (providers / browser pool). */
+  restart_required?: string[];
+}
+
 function str(value: unknown, fallbackValue: string): string {
   return typeof value === "string" ? value : fallbackValue;
 }
@@ -109,6 +122,21 @@ export function sanitizeConfigPatch(patch: ConfigPatch): ConfigPatch {
   return body as ConfigPatch;
 }
 
+/** Read the extra response metadata next to an effective config payload. */
+function configResponseFrom(raw: unknown): ConfigResponse {
+  const config = normalizeAppConfig(raw);
+  const data = isRecord(raw) ? raw : {};
+  const restart = Array.isArray(data.restart_required)
+    ? data.restart_required.filter((key): key is string => typeof key === "string" && key.trim() !== "")
+    : undefined;
+  return {
+    ...config,
+    ...(typeof data.saved === "boolean" ? { saved: data.saved } : {}),
+    ...(typeof data.runtime_updated === "boolean" ? { runtime_updated: data.runtime_updated } : {}),
+    ...(restart && restart.length > 0 ? { restart_required: restart } : {}),
+  };
+}
+
 async function request(path: string, init?: RequestInit): Promise<Response> {
   try {
     return await fetch(`/api${path}`, init);
@@ -145,21 +173,21 @@ async function readJson(res: Response): Promise<unknown> {
   }
 }
 
-export async function getConfig(signal?: AbortSignal): Promise<AppConfig> {
+export async function getConfig(signal?: AbortSignal): Promise<ConfigResponse> {
   const res = await request("/config", {
     headers: { Accept: "application/json" },
     cache: "no-store",
     signal,
   });
-  return normalizeAppConfig(await readJson(res));
+  return configResponseFrom(await readJson(res));
 }
 
-export async function updateConfig(patch: ConfigPatch, signal?: AbortSignal): Promise<AppConfig> {
+export async function updateConfig(patch: ConfigPatch, signal?: AbortSignal): Promise<ConfigResponse> {
   const res = await request("/config", {
     method: "PUT",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify(sanitizeConfigPatch(patch)),
     signal,
   });
-  return normalizeAppConfig(await readJson(res));
+  return configResponseFrom(await readJson(res));
 }

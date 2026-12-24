@@ -17,6 +17,7 @@ import {
   hasChildText,
   parseAgentResult,
   type SubagentEntry,
+  subagentResultText,
   subagentStatusLabel,
 } from "@/lib/subagent";
 import type { RawMessage, SubagentChildItem, SubagentChildren, TimelineItem, ToolItem } from "@/lib/types";
@@ -238,6 +239,16 @@ function ResultSection({ content, isError, note }: { content: string; isError: b
           {note}
         </p>
       ) : null}
+      {(parsed.worktreeBranch || parsed.worktreePath) && !isError ? (
+        <p
+          className="rounded-lg border border-dashed bg-muted/25 px-3 py-2 font-mono text-[11px] leading-relaxed break-all text-muted-foreground"
+          data-testid="subagent-worktree"
+        >
+          worktree {parsed.worktreeBranch ? `分支 ${parsed.worktreeBranch}` : ""}
+          {parsed.worktreeBranch && parsed.worktreePath ? " · " : ""}
+          {parsed.worktreePath ?? ""}
+        </p>
+      ) : null}
       {isError ? (
         <pre className="scrollbar-thin max-h-80 overflow-auto rounded-xl border border-destructive/30 bg-destructive/5 p-3 font-mono text-[11.5px] leading-relaxed break-words whitespace-pre-wrap text-destructive">
           {content}
@@ -301,7 +312,7 @@ export function SubagentSheet({
   const childItems = activeChildren?.items ?? EMPTY_CHILD_ITEMS;
   const hasLiveTimeline = childItems.length > 0;
   const activeStatus = activeEntry?.status;
-  const activeResult = activeEntry?.result;
+  const activeResult = activeEntry ? subagentResultText(activeEntry) : undefined;
   const hasResult = typeof activeResult === "string" && activeResult.length > 0;
   const isError = activeEntry ? activeEntry.status === "failed" || activeEntry.isError : false;
   const childCount = activeEntry ? getSubagentChildToolCount(activeChildren) : 0;
@@ -386,7 +397,8 @@ export function SubagentSheet({
     showLive &&
       activeEntry &&
       hasResult &&
-      (isError || (!activeEntry.async && activeChildren && !hasChildText(activeChildren))),
+      (isError ||
+        (activeEntry.async ? activeEntry.status !== "running" : activeChildren && !hasChildText(activeChildren))),
   );
   const transcriptLoading = Boolean(
     !showLive && activeEntry && agentId && (!transcriptForActive || transcriptForActive.status === "loading"),

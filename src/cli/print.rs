@@ -19,8 +19,7 @@ pub async fn run_print(mut ctx: AgentContext, prompt: String) -> ExitCode {
     let prompt = expand_slash_command(&ctx.skills, &ctx.cwd, &prompt)
         .await
         .unwrap_or(prompt);
-    ctx.trim_trailing_user_messages();
-    ctx.push_user_message(prompt);
+    ctx.begin_user_turn(prompt);
 
     let mut rx = spawn_agent_loop(ctx);
     let mut printer = EventPrinter::new();

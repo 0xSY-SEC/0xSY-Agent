@@ -10,6 +10,7 @@ interface NumberInputFieldProps {
   label: string;
   value: string;
   min: number;
+  max?: number;
   hint?: string;
   error?: string;
   monoFieldName?: string;
@@ -21,6 +22,7 @@ export function NumberInputField({
   label,
   value,
   min,
+  max,
   hint,
   error,
   monoFieldName,
@@ -37,6 +39,7 @@ export function NumberInputField({
         type="number"
         inputMode="numeric"
         min={min}
+        max={max}
         step={1}
         value={value}
         aria-invalid={Boolean(error)}

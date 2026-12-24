@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -183,6 +183,169 @@ fn default_retry_sleep() -> RetrySleepFn {
 /// ≥1024; the gateway accepts ≥512, so 1024 is used unless `max_tokens` leaves less room.
 pub const MIN_THINKING_BUDGET_TOKENS: i64 = 1024;
 
+/// Error message returned when an in-flight LLM request is cancelled through the cooperative
+/// cancellation token passed to [`LlmProvider::stream_turn_cancellable`].
+pub const CANCELLED_REQUEST_ERROR: &str = "LLM request cancelled";
+
+/// Whether `cancel` is present and set.
+pub(crate) fn is_cancel_requested(cancel: Option<&Arc<AtomicBool>>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+/// Sleep for `delay_ms` while polling `cancel` (about every 10ms) when a cancellation token is
+/// supplied. Returns `true` when the full delay elapsed and `false` when cancellation fired.
+pub(crate) async fn sleep_with_cancel(
+    sleep: &RetrySleepFn,
+    delay_ms: u64,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> bool {
+    if is_cancel_requested(cancel) {
+        return false;
+    }
+    if delay_ms == 0 {
+        return true;
+    }
+    let Some(flag) = cancel else {
+        (sleep)(delay_ms).await;
+        return true;
+    };
+    let sleep_future = (sleep)(delay_ms);
+    tokio::pin!(sleep_future);
+    tokio::select! {
+        _ = &mut sleep_future => !is_cancel_requested(cancel),
+        _ = wait_for_cancel(Arc::clone(flag)) => false,
+    }
+}
+
+/// Resolve once `flag` becomes `true`, polling at a small interval. Used to race retry/backoff
+/// waits and in-flight provider calls against the cooperative cancel flag.
+pub(crate) async fn wait_for_cancel(flag: Arc<AtomicBool>) {
+    loop {
+        if flag.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Prefix-deduplicating callback guard shared by retry attempts in one `stream_turn` call.
+///
+/// The first attempt forwards every delta immediately. If that attempt fails after emitting
+/// partial text/thinking and the provider retries (opt-in `retry_mid_stream`), the retried
+/// response often repeats the already-displayed prefix. This guard holds back deltas while they
+/// still match the text already forwarded to the caller and only emits the unseen suffix, so
+/// the frontend/CLI never receives duplicated deltas. Once a retry diverges from the sent text
+/// it falls back to forwarding every following delta.
+#[derive(Default)]
+struct ReplayState {
+    /// Cumulative text forwarded to the caller across attempts in this turn.
+    sent_text: String,
+    sent_thinking: String,
+    /// Snapshot of the sent text at the start of the current attempt; retry attempts compare
+    /// their output against this prefix to avoid re-emitting already-displayed deltas.
+    baseline_text: String,
+    baseline_thinking: String,
+    attempt_text: String,
+    attempt_thinking: String,
+    /// Once the current attempt moved past / diverged from the baseline, forward deltas 1:1.
+    text_diverged: bool,
+    thinking_diverged: bool,
+    started: bool,
+}
+
+pub(crate) struct ReplayGuard {
+    state: Mutex<ReplayState>,
+}
+
+impl ReplayGuard {
+    pub(crate) fn new() -> Self {
+        Self { state: Mutex::new(ReplayState::default()) }
+    }
+
+    /// Start a new provider attempt: freeze the already-sent text as the replay baseline.
+    pub(crate) fn begin_attempt(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ReplayState {
+            sent_text,
+            sent_thinking,
+            baseline_text,
+            baseline_thinking,
+            attempt_text,
+            attempt_thinking,
+            text_diverged,
+            thinking_diverged,
+            started,
+        } = &mut *state;
+        baseline_text.clear();
+        baseline_text.push_str(sent_text);
+        baseline_thinking.clear();
+        baseline_thinking.push_str(sent_thinking);
+        attempt_text.clear();
+        attempt_thinking.clear();
+        *text_diverged = false;
+        *thinking_diverged = false;
+        *started = true;
+    }
+
+    pub(crate) fn accept_text(&self, delta: &str) -> String {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        accept_replay_delta(delta, &mut state, false)
+    }
+
+    pub(crate) fn accept_thinking(&self, delta: &str) -> String {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        accept_replay_delta(delta, &mut state, true)
+    }
+}
+
+fn accept_replay_delta(delta: &str, state: &mut ReplayState, thinking: bool) -> String {
+    if delta.is_empty() {
+        return String::new();
+    }
+    let ReplayState {
+        sent_text,
+        sent_thinking,
+        baseline_text,
+        baseline_thinking,
+        attempt_text,
+        attempt_thinking,
+        text_diverged,
+        thinking_diverged,
+        started,
+    } = state;
+    if !*started {
+        // Defensive: callers normally call `begin_attempt` before streaming.
+        baseline_text.clone_from(sent_text);
+        baseline_thinking.clone_from(sent_thinking);
+        *started = true;
+    }
+    let (sent, baseline, attempt, diverged) = if thinking {
+        (sent_thinking, baseline_thinking, attempt_thinking, thinking_diverged)
+    } else {
+        (sent_text, baseline_text, attempt_text, text_diverged)
+    };
+    if *diverged {
+        sent.push_str(delta);
+        return delta.to_string();
+    }
+    attempt.push_str(delta);
+    // Still a prefix of what the caller already has: hold it back.
+    if baseline.starts_with(attempt.as_str()) {
+        return String::new();
+    }
+    let common_bytes: usize = baseline
+        .chars()
+        .zip(attempt.chars())
+        .take_while(|(left, right)| left == right)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum();
+    let suffix = attempt[common_bytes..].to_string();
+    *diverged = true;
+    sent.push_str(&suffix);
+    attempt.clear();
+    suffix
+}
+
 /// Abstraction over "stream one model turn". Implemented by [`LlmClient`] on top of the
 /// Anthropic SDK; tests substitute a scripted provider.
 #[async_trait]
@@ -193,6 +356,20 @@ pub trait LlmProvider: Send + Sync {
         on_text: TextCallback<'a>,
         on_thinking: ThinkingCallback<'a>,
     ) -> Result<LlmTurnResponse, LlmError>;
+
+    /// Like [`LlmProvider::stream_turn`], but observes the cooperative cancellation token while
+    /// retrying, backing off and streaming. Implementations that cannot observe it fall back to
+    /// the non-cancellable path (the agent loop also races the call against the flag).
+    async fn stream_turn_cancellable<'a>(
+        &'a self,
+        req: LlmTurnRequest<'a>,
+        on_text: TextCallback<'a>,
+        on_thinking: ThinkingCallback<'a>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        let _ = cancel;
+        self.stream_turn(req, on_text, on_thinking).await
+    }
 }
 
 /// Builds an [`LlmProvider`] bound to a different model id (used when a subagent overrides
@@ -201,11 +378,14 @@ pub trait LlmProvider: Send + Sync {
 pub type LlmFactory =
     Arc<dyn Fn(&str) -> Result<Arc<dyn LlmProvider>, LlmError> + Send + Sync>;
 
-/// Streaming Anthropic Messages API client bound to one model (with retry + model fallback).
+/// Streaming Anthropic Messages API client bound to one model (with retry + model
+/// fallbacks). Fallback models only apply to the turn that needed them: the shared client's
+/// configured model is never overwritten, so one session's fallback cannot leak into other
+/// sessions, title generation or memory extraction using the same client.
 pub struct LlmClient {
     client: Client,
-    /// Effective model: starts as the configured model and follows the last successful
-    /// fallback for this client's lifetime.
+    /// Configured/pinned model. Fallbacks are resolved per `stream_turn` call and never
+    /// written back here (the client is commonly shared across Web sessions).
     model: Mutex<String>,
     max_tokens: i64,
     retry: LlmRetryConfig,
@@ -283,12 +463,12 @@ impl LlmClient {
         &self.retry
     }
 
-    /// Current effective model (may have switched to a fallback earlier).
+    /// Current configured/pinned model. A per-turn fallback never mutates this value.
     pub fn model(&self) -> String {
         self.current_model()
     }
 
-    /// Alias for [`LlmClient::model`] showing the last effective model.
+    /// Alias for [`LlmClient::model`].
     pub fn last_model(&self) -> String {
         self.current_model()
     }
@@ -309,7 +489,7 @@ impl LlmClient {
         self.max_tokens
     }
 
-    /// Stream one model turn with retries, exponential backoff + jitter and model fallback.
+    /// Stream one model turn with retries, exponential backoff + jitter and model fallbacks.
     /// `on_text` / `on_thinking` are called synchronously for every non-empty text / thinking
     /// delta as it arrives, so callers can print in real time.
     pub async fn stream_turn(
@@ -317,6 +497,28 @@ impl LlmClient {
         req: LlmTurnRequest<'_>,
         on_text: TextCallback<'_>,
         on_thinking: ThinkingCallback<'_>,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        self.stream_turn_inner(req, on_text, on_thinking, None).await
+    }
+
+    /// Cancellable variant of [`LlmClient::stream_turn`]: the cooperative `cancel` flag is
+    /// checked before every attempt, between streaming events and during retry backoff.
+    pub async fn stream_turn_cancellable(
+        &self,
+        req: LlmTurnRequest<'_>,
+        on_text: TextCallback<'_>,
+        on_thinking: ThinkingCallback<'_>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        self.stream_turn_inner(req, on_text, on_thinking, cancel).await
+    }
+
+    async fn stream_turn_inner(
+        &self,
+        req: LlmTurnRequest<'_>,
+        on_text: TextCallback<'_>,
+        on_thinking: ThinkingCallback<'_>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<LlmTurnResponse, LlmError> {
         let LlmTurnRequest { system, messages, tools, reasoning_effort, mut on_retry } = req;
         let current = self.current_model();
@@ -329,8 +531,12 @@ impl LlmClient {
         }
         let fallback_count = model_chain.len().saturating_sub(1);
         let mut last_error = LlmError::new("LLM request failed without an attempt");
+        let replay = ReplayGuard::new();
 
         for (model_index, model) in model_chain.iter().enumerate() {
+            if is_cancel_requested(cancel.as_ref()) {
+                return Err(LlmError::new(CANCELLED_REQUEST_ERROR));
+            }
             if model_index > 0 {
                 let notice = LlmRetryNotice {
                     attempt: model_index as u32,
@@ -355,17 +561,38 @@ impl LlmClient {
             let mut retries_done: u32 = 0;
             let mut empty_completion_retried = false;
             loop {
-                let outcome = self
-                    .attempt_stream(
+                if is_cancel_requested(cancel.as_ref()) {
+                    return Err(LlmError::new(CANCELLED_REQUEST_ERROR));
+                }
+                let outcome = {
+                    replay.begin_attempt();
+                    let mut guarded_text = |delta: &str| {
+                        let forwarded = replay.accept_text(delta);
+                        if !forwarded.is_empty() {
+                            on_text(&forwarded);
+                        }
+                    };
+                    let mut guarded_thinking = |delta: &str| {
+                        let forwarded = replay.accept_thinking(delta);
+                        if !forwarded.is_empty() {
+                            on_thinking(&forwarded);
+                        }
+                    };
+                    self.attempt_stream(
                         model,
                         system,
                         messages,
                         &tools,
                         reasoning_effort,
-                        &mut *on_text,
-                        &mut *on_thinking,
+                        &mut guarded_text,
+                        &mut guarded_thinking,
+                        cancel.as_ref(),
                     )
-                    .await;
+                    .await
+                };
+                if is_cancel_requested(cancel.as_ref()) {
+                    return Err(LlmError::new(CANCELLED_REQUEST_ERROR));
+                }
                 match outcome {
                     Ok(response) => {
                         if !empty_completion_retried && is_generic_empty_completion(&response) {
@@ -388,15 +615,15 @@ impl LlmClient {
                             }
                             continue;
                         }
-                        if model_index > 0 {
-                            *self
-                                .model
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner()) = model.clone();
-                        }
+                        // Deliberately do NOT write the fallback model back into
+                        // `self.model`: this client may be shared by many Web sessions, and
+                        // the fallback is only the effective model for this turn.
                         return Ok(response);
                     }
                     Err(failure) => {
+                        if is_cancel_requested(cancel.as_ref()) {
+                            return Err(LlmError::new(CANCELLED_REQUEST_ERROR));
+                        }
                         // Non-retryable errors (400/401/403/404/422, ...) fail immediately.
                         if !failure.retryable {
                             return Err(LlmError::new(failure.reason));
@@ -438,8 +665,8 @@ impl LlmClient {
                         if let Some(callback) = on_retry.as_deref_mut() {
                             callback(&notice);
                         }
-                        if delay_ms > 0 {
-                            (self.sleep)(delay_ms).await;
+                        if !sleep_with_cancel(&self.sleep, delay_ms, cancel.as_ref()).await {
+                            return Err(LlmError::new(CANCELLED_REQUEST_ERROR));
                         }
                     }
                 }
@@ -459,7 +686,18 @@ impl LlmClient {
         reasoning_effort: Option<&str>,
         on_text: TextCallback<'_>,
         on_thinking: ThinkingCallback<'_>,
+        cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<LlmTurnResponse, AttemptFailure> {
+        let cancelled = || AttemptFailure {
+            reason: CANCELLED_REQUEST_ERROR.to_string(),
+            retryable: false,
+            retry_after_ms: None,
+            emitted_any_delta: false,
+            saw_tool_use: false,
+        };
+        if is_cancel_requested(cancel) {
+            return Err(cancelled());
+        }
         let params = build_message_params(
             model,
             self.max_tokens,
@@ -469,7 +707,24 @@ impl LlmClient {
             reasoning_effort,
         );
 
-        let mut stream = match self.client.messages().create_stream(params).accumulate().await {
+        let stream_result = match cancel {
+            Some(flag) => {
+                tokio::select! {
+                    result = self.client.messages().create_stream(params).accumulate() => result,
+                    _ = wait_for_cancel(Arc::clone(flag)) => {
+                        return Err(AttemptFailure {
+                            reason: CANCELLED_REQUEST_ERROR.to_string(),
+                            retryable: false,
+                            retry_after_ms: None,
+                            emitted_any_delta: false,
+                            saw_tool_use: false,
+                        });
+                    }
+                }
+            }
+            None => self.client.messages().create_stream(params).accumulate().await,
+        };
+        let mut stream = match stream_result {
             Ok(stream) => stream,
             Err(err) => return Err(classify_call_error(&err)),
         };
@@ -477,12 +732,47 @@ impl LlmClient {
         let mut emitted_any_delta = false;
         let mut saw_tool_use = false;
         loop {
-            let next = match stream.try_next().await {
+            if is_cancel_requested(cancel) {
+                return Err(AttemptFailure {
+                    reason: CANCELLED_REQUEST_ERROR.to_string(),
+                    retryable: false,
+                    retry_after_ms: None,
+                    emitted_any_delta,
+                    saw_tool_use,
+                });
+            }
+            let next_result = match cancel {
+                Some(flag) => {
+                    tokio::select! {
+                        result = stream.try_next() => result,
+                        _ = wait_for_cancel(Arc::clone(flag)) => {
+                            return Err(AttemptFailure {
+                                reason: CANCELLED_REQUEST_ERROR.to_string(),
+                                retryable: false,
+                                retry_after_ms: None,
+                                emitted_any_delta,
+                                saw_tool_use,
+                            });
+                        }
+                    }
+                }
+                None => stream.try_next().await,
+            };
+            let next = match next_result {
                 Ok(next) => next,
                 Err(err) => {
                     return Err(classify_stream_error(&err, emitted_any_delta, saw_tool_use));
                 }
             };
+            if is_cancel_requested(cancel) {
+                return Err(AttemptFailure {
+                    reason: CANCELLED_REQUEST_ERROR.to_string(),
+                    retryable: false,
+                    retry_after_ms: None,
+                    emitted_any_delta,
+                    saw_tool_use,
+                });
+            }
             let Some(event) = next else { break };
             match &event {
                 MessageStreamEvent::ContentBlockStart(start) => {
@@ -557,6 +847,18 @@ fn extract_malformed_tool_calls(message: &mut Message) -> HashMap<String, String
                 let preview: String = raw.chars().take(500).collect();
                 format!(
                     "malformed JSON arguments for tool `{}` (id `{}`); raw arguments: {preview}",
+                    tool_use.name, tool_use.id
+                )
+            });
+            tool_use.input = serde_json::json!({});
+        } else if !tool_use.input.is_object() {
+            // Legal JSON that is not an object (array/string/number/bool/null) cannot satisfy
+            // any tool input schema and must be replayed as `{}`; treat it like malformed JSON.
+            let raw = tool_use.input.to_string();
+            malformed.entry(tool_use.id.clone()).or_insert_with(|| {
+                let preview: String = raw.chars().take(500).collect();
+                format!(
+                    "malformed JSON arguments for tool `{}` (id `{}`): expected a JSON object; raw arguments: {preview}",
                     tool_use.name, tool_use.id
                 )
             });
@@ -701,6 +1003,16 @@ impl LlmProvider for LlmClient {
         on_thinking: ThinkingCallback<'a>,
     ) -> Result<LlmTurnResponse, LlmError> {
         LlmClient::stream_turn(self, req, on_text, on_thinking).await
+    }
+
+    async fn stream_turn_cancellable<'a>(
+        &'a self,
+        req: LlmTurnRequest<'a>,
+        on_text: TextCallback<'a>,
+        on_thinking: ThinkingCallback<'a>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        LlmClient::stream_turn_cancellable(self, req, on_text, on_thinking, cancel).await
     }
 }
 
@@ -1145,7 +1457,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exhausted_retries_switch_to_fallback_model_and_stick_for_later_requests() {
+    async fn exhausted_retries_switch_to_fallback_model_without_polluting_shared_client() {
         let server = spawn_mock_gateway(vec![
             MockReply::Json {
                 status: 500,
@@ -1175,11 +1487,12 @@ mod tests {
         let client = LlmClient::from_config_with_sleep(&cfg, sleep).unwrap();
 
         let (result, text, notices) = collect_stream(&client, "hi").await;
-        let response = result.expect("backup model should succeed");
+        let response = result.expect("fallback model should succeed");
         assert_eq!(text, "from backup");
         assert_eq!(response.message.text(), "from backup");
-        assert_eq!(client.model(), "backup-a");
-        assert_eq!(client.last_model(), "backup-a");
+        // The fallback is per-turn only: the shared client model stays at its configured value.
+        assert_eq!(client.model(), "primary-model");
+        assert_eq!(client.last_model(), "primary-model");
 
         let phases: Vec<&str> = notices.iter().map(|notice| notice.phase.as_str()).collect();
         assert_eq!(phases, vec!["retry", "retry", "fallback"], "{notices:?}");
@@ -1206,14 +1519,15 @@ mod tests {
         assert_eq!(requests[2]["model"], "primary-model");
         assert_eq!(requests[3]["model"], "backup-a");
 
-        // Once fallback succeeded, the next request starts on the fallback model.
+        // The next request on the same shared client starts from the configured model again.
         let (result2, text2, notices2) = collect_stream(&client, "again").await;
         assert!(result2.is_ok());
         assert_eq!(text2, "second call");
         assert!(notices2.is_empty(), "{notices2:?}");
+        assert_eq!(client.model(), "primary-model");
         let requests = server.requests.lock().unwrap().clone();
         assert_eq!(requests.len(), 5);
-        assert_eq!(requests[4]["model"], "backup-a");
+        assert_eq!(requests[4]["model"], "primary-model");
     }
 
     #[tokio::test]
@@ -1554,5 +1868,137 @@ mod tests {
         assert_eq!(tool.id, "call_bad");
         assert_eq!(tool.name, "bash");
         assert_eq!(tool.input, json!({}));
+    }
+
+    #[test]
+    fn malformed_non_object_tool_input_is_normalized_and_reported() {
+        let mut message: Message = serde_json::from_value(json!({
+            "id": "msg_nonobj", "type": "message", "role": "assistant", "model": "m",
+            "content": [{"type": "tool_use", "id": "call_nonobj", "name": "bash", "input": [1, 2]}],
+            "stop_reason": "tool_use", "stop_sequence": null,
+            "usage": {"input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+        }))
+        .unwrap();
+        let malformed = extract_malformed_tool_calls(&mut message);
+        assert!(malformed.contains_key("call_nonobj"), "{malformed:?}");
+        assert!(malformed["call_nonobj"].contains("malformed JSON arguments"), "{}", malformed["call_nonobj"]);
+        assert!(malformed["call_nonobj"].contains("JSON object"), "{}", malformed["call_nonobj"]);
+        let tool = message.tool_uses().next().expect("tool_use block");
+        assert_eq!(tool.input, json!({}));
+    }
+
+    #[tokio::test]
+    async fn mid_stream_retry_does_not_re_emit_already_sent_prefix() {
+        let mut partial = sse_text_reply(&["partial"]);
+        partial.truncate(3);
+        let server = spawn_mock_gateway(vec![
+            MockReply::Sse { events: partial, truncated: true },
+            MockReply::Sse { events: sse_text_reply(&["partial", " recovered"]), truncated: false },
+        ])
+        .await;
+        let mut cfg = retry_test_config(&server.base_url);
+        cfg.llm_retry_mid_stream = true;
+        let (sleep, _delays) = instant_sleep();
+        let client = LlmClient::from_config_with_sleep(&cfg, sleep).unwrap();
+        let (result, text, notices) = collect_stream(&client, "hi").await;
+        let response = result.expect("mid-stream retry should recover");
+        assert_eq!(response.message.text(), "partial recovered");
+        assert_eq!(text, "partial recovered", "already-sent prefix must not be duplicated");
+        assert_eq!(notices.len(), 1);
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_retry_backoff_returns_promptly() {
+        let server = spawn_mock_gateway(vec![MockReply::Json {
+            status: 500,
+            body: error_body("api_error", "boom"),
+            retry_after: None,
+        }])
+        .await;
+        let mut cfg = retry_test_config(&server.base_url);
+        cfg.llm_max_retries = 3;
+        cfg.llm_retry_base_ms = 10_000;
+        cfg.llm_retry_max_ms = 10_000;
+        let client = LlmClient::from_config(&cfg).unwrap();
+        let system = SystemPrompt::from_text("test system prompt");
+        let messages = vec![MessageParam::user("hi".to_string())];
+        let flag = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let flag = Arc::clone(&flag);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                flag.store(true, Ordering::SeqCst);
+            })
+        };
+        let mut text = String::new();
+        let mut thinking = String::new();
+        let mut on_text = |delta: &str| text.push_str(delta);
+        let mut on_thinking = |delta: &str| thinking.push_str(delta);
+        let started = SystemTime::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.stream_turn_cancellable(
+                LlmTurnRequest {
+                    system: &system,
+                    messages: &messages,
+                    tools: Vec::new(),
+                    reasoning_effort: None,
+                    on_retry: None,
+                },
+                &mut on_text,
+                &mut on_thinking,
+                Some(Arc::clone(&flag)),
+            ),
+        )
+        .await
+        .expect("backoff must observe cancellation instead of sleeping 10s");
+        setter.abort();
+        let err = match result {
+            Ok(_) => panic!("cancelled request must fail"),
+            Err(err) => err,
+        };
+        assert!(err.message.contains("cancelled"), "{}", err.message);
+        assert!(started.elapsed().unwrap() < Duration::from_secs(1));
+        assert!(text.is_empty() && thinking.is_empty());
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_first_attempt_makes_no_request() {
+        let server = spawn_mock_gateway(vec![MockReply::Sse {
+            events: sse_text_reply(&["should not run"]),
+            truncated: false,
+        }])
+        .await;
+        let cfg = retry_test_config(&server.base_url);
+        let (sleep, _delays) = instant_sleep();
+        let client = LlmClient::from_config_with_sleep(&cfg, sleep).unwrap();
+        let system = SystemPrompt::from_text("test system prompt");
+        let messages = vec![MessageParam::user("hi".to_string())];
+        let mut text = String::new();
+        let mut on_text = |delta: &str| text.push_str(delta);
+        let mut on_thinking = |_delta: &str| {};
+        let result = client
+            .stream_turn_cancellable(
+                LlmTurnRequest {
+                    system: &system,
+                    messages: &messages,
+                    tools: Vec::new(),
+                    reasoning_effort: None,
+                    on_retry: None,
+                },
+                &mut on_text,
+                &mut on_thinking,
+                Some(Arc::new(AtomicBool::new(true))),
+            )
+            .await;
+        let err = match result {
+            Ok(_) => panic!("pre-cancelled request must fail"),
+            Err(err) => err,
+        };
+        assert!(err.message.contains("cancelled"), "{}", err.message);
+        assert!(text.is_empty());
+        assert_eq!(server.requests.lock().unwrap().len(), 0);
     }
 }

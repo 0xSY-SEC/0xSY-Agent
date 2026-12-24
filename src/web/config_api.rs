@@ -1,10 +1,23 @@
-//! `GET /api/config` and `PUT /api/config` — read and persist user-facing settings safely.
+//! `GET /api/config` and `PUT /api/config` — read, hot-reload and persist user-facing settings.
 //!
-//! - `GET` overlays whitelisted fields from user `settings.json` onto `state.config` (so saved
-//!   changes show up immediately on subsequent GETs without mutating the shared `Arc<WebState>`).
+//! - Effective configuration follows [`Config::resolve`] precedence: environment variables >
+//!   project `<cwd>/.0xsy/settings.json` > user `<settings_path>` > untouched startup base
+//!   fields (never applying user settings over an already-merged env/project value).
+//! - `GET` returns that effective view from the current runtime configuration.
 //! - `PUT` accepts a partial JSON object patch; only whitelisted keys are validated and merged
 //!   into `settings.json` (atomically), preserving unrelated user settings such as `mcp_servers`,
 //!   hooks and custom keys. Secrets (`api_key`) and `base_url` are never accepted or returned.
+//!   After writing, the effective runtime config in [`WebState`] is updated and reused/next
+//!   session `AgentContext`s are synchronized so subsequent runs use the new values.
+//!
+//! Hot-reload limitation: whitelisted runtime fields (`model`, `reasoning_effort`,
+//! `permission_mode`, `max_turns`, compaction/memory toggles, `bash_timeout_ms`,
+//! `agent_background_default`/`wait_background_on_end`, etc.) take effect without restart.
+//! Provider-only fields (`max_tokens`, `llm_max_retries`, `llm_retry_base_ms`,
+//! `llm_retry_max_ms`, `llm_fallback_models`) and browser-process settings
+//! (`browser_headless`, `browser_idle_timeout_ms`, `browser_block_private`) are persisted and
+//! returned immediately but only fully apply to long-lived providers/pools after restart; the
+//! PUT response lists any such patched keys under `restart_required`.
 
 use crate::config::{Config, normalize_reasoning_effort};
 use crate::permissions::PermissionMode;
@@ -408,22 +421,175 @@ pub fn write_user_settings(
         .map_err(|e| format!("cannot write settings {}: {e}", settings_path.display()))
 }
 
-/// Effective config = `base` + whitelisted overrides from `settings_path` on disk.
+/// Parse one environment variable as a boolean (`true/false/1/0/yes/no/on/off`).
+fn env_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Collect whitelisted settings overrides supplied through environment variables, using the
+/// same names and precedence rules as [`Config::resolve`].
+pub(crate) fn env_settings_map<F>(env: F) -> Map<String, Value>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    fn get<F: Fn(&str) -> Option<String>>(env: &F, name: &str) -> Option<String> {
+        env(name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+    let mut map = Map::new();
+    if let Some(v) = get(&env, "OXSY_MODEL") {
+        map.insert("model".into(), json!(v));
+    }
+    if let Some(raw) = get(&env, "OXSY_PERMISSION_MODE") {
+        if let Ok(mode) = raw.parse::<PermissionMode>() {
+            map.insert("permission_mode".into(), json!(mode.as_str()));
+        }
+    }
+    if let Some(raw) = get(&env, "OXSY_REASONING_EFFORT") {
+        if let Some(level) = normalize_reasoning_effort(&raw) {
+            map.insert("reasoning_effort".into(), json!(level));
+        }
+    }
+    if let Some(v) = get(&env, "OXSY_MAX_TURNS").and_then(|r| r.parse::<u32>().ok()) {
+        map.insert("max_turns".into(), json!(v));
+    }
+    if let Some(v) = get(&env, "OXSY_MAX_TOKENS").and_then(|r| r.parse::<i64>().ok()) {
+        map.insert("max_tokens".into(), json!(v));
+    }
+    for (env_name, key) in [
+        ("OXSY_AUTO_COMPACT", "auto_compact"),
+        ("OXSY_MICROCOMPACT", "microcompact"),
+        ("OXSY_MEMORY_AUTO_EXTRACT", "memory_auto_extract"),
+        ("OXSY_MEMORY_AUTO_CONSOLIDATE", "memory_auto_consolidate"),
+        ("OXSY_BROWSER_HEADLESS", "browser_headless"),
+        ("OXSY_BROWSER_BLOCK_PRIVATE", "browser_block_private"),
+    ] {
+        if let Some(v) = get(&env, env_name).and_then(|raw| env_bool(&raw)) {
+            map.insert(key.into(), json!(v));
+        }
+    }
+    if let Some(v) = get(&env, "OXSY_AUTO_COMPACT_THRESHOLD")
+        .and_then(|r| r.parse::<usize>().ok())
+    {
+        map.insert("auto_compact_threshold_tokens".into(), json!(v));
+    }
+    if let Some(v) = get(&env, "OXSY_BASH_TIMEOUT_MS").and_then(|r| r.parse::<u64>().ok()) {
+        map.insert("bash_timeout_ms".into(), json!(v));
+    }
+    if let Some(v) = get(&env, "OXSY_BROWSER_IDLE_TIMEOUT_MS")
+        .and_then(|r| r.parse::<u64>().ok())
+    {
+        map.insert("browser_idle_timeout_ms".into(), json!(v));
+    }
+    if let Some(v) = get(&env, "OXSY_LLM_MAX_RETRIES").and_then(|r| r.parse::<usize>().ok()) {
+        map.insert("llm_max_retries".into(), json!(v));
+    }
+    if let Some(v) = get(&env, "OXSY_LLM_RETRY_BASE_MS").and_then(|r| r.parse::<u64>().ok()) {
+        map.insert("llm_retry_base_ms".into(), json!(v));
+    }
+    if let Some(v) = get(&env, "OXSY_LLM_RETRY_MAX_MS").and_then(|r| r.parse::<u64>().ok()) {
+        map.insert("llm_retry_max_ms".into(), json!(v));
+    }
+    if let Some(raw) = get(&env, crate::config::llm_fallback_models_env_name()) {
+        let models: Vec<String> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .collect();
+        map.insert(EXTRA_MODELS_KEY.into(), json!(models));
+    }
+    map
+}
+
+/// Effective runtime config = startup base + user settings + project settings + environment,
+/// matching [`Config::resolve`] precedence (env > project > user > base/startup).
+///
+/// `base` fields that are not overridden by any layer are preserved (so startup runtime
+/// values such as `wait_background_on_end = false` survive).
 pub fn effective_config(base: &Config, settings_path: &Path) -> Config {
+    effective_config_with_env(base, settings_path, |name| std::env::var(name).ok())
+}
+
+/// Pure/testable variant of [`effective_config`] with an injected environment lookup.
+pub(crate) fn effective_config_with_env<F>(
+    base: &Config,
+    settings_path: &Path,
+    env: F,
+) -> Config
+where
+    F: Fn(&str) -> Option<String>,
+{
     let mut cfg = base.clone();
+    // 1. User settings file (lowest file layer).
     if let Ok(Some(map)) = read_settings_object(settings_path) {
         apply_settings_map_to_config(&mut cfg, &map);
     }
+    // 2. Project settings `<cwd>/.0xsy/settings.json` override user settings.
+    let project_path = base.cwd.join(".0xsy").join("settings.json");
+    if project_path != settings_path {
+        if let Ok(Some(map)) = read_settings_object(&project_path) {
+            apply_settings_map_to_config(&mut cfg, &map);
+        }
+    }
+    // 3. Environment variables override settings files.
+    let env_map = env_settings_map(env);
+    apply_settings_map_to_config(&mut cfg, &env_map);
     cfg.cwd = base.cwd.clone();
     cfg
 }
+
+/// Fields whose effects live in long-lived shared resources (providers / browser pool) and
+/// therefore only fully apply after a restart; persisted and returned immediately.
+const RESTART_REQUIRED_KEYS: [&str; 8] = [
+    "max_tokens",
+    "llm_max_retries",
+    "llm_retry_base_ms",
+    "llm_retry_max_ms",
+    EXTRA_MODELS_KEY,
+    "browser_headless",
+    "browser_idle_timeout_ms",
+    "browser_block_private",
+];
 
 async fn get_config(
     State(state): State<Arc<WebState>>,
     Extension(settings_path): Extension<PathBuf>,
 ) -> Response {
-    let cfg = effective_config(&state.config, &settings_path);
+    let base = state.config_snapshot();
+    let cfg = effective_config(&base, &settings_path);
     (StatusCode::OK, Json(ConfigJson::from_config(&cfg))).into_response()
+}
+
+/// Apply a runtime config change to idle slot contexts immediately. Busy slots (context held
+/// by the supervisor) are synchronized at the start of their next run.
+async fn apply_runtime_config_to_slots(state: &Arc<WebState>) {
+    let slots: Vec<Arc<super::SessionSlot>> = {
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    };
+    for slot in slots {
+        if slot.is_deleted() {
+            continue;
+        }
+        let mut guard = slot.ctx.lock().await;
+        if let Some(ctx) = guard.as_mut() {
+            if slot.is_deleted() {
+                continue;
+            }
+            super::runner::sync_ctx_with_runtime_config(state, &slot, ctx);
+        }
+    }
 }
 
 async fn put_config(
@@ -442,15 +608,30 @@ async fn put_config(
         Ok(c) => c,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
+    let before = state.config_snapshot();
     if !clean.is_empty() {
         if let Err(msg) = write_user_settings(&settings_path, &clean) {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, msg);
         }
     }
-    let cfg = effective_config(&state.config, &settings_path);
+    let cfg = effective_config(&before, &settings_path);
+    let changed = cfg != before;
+    if changed {
+        state.set_config(cfg.clone());
+        apply_runtime_config_to_slots(&state).await;
+    }
     let mut out = serde_json::to_value(ConfigJson::from_config(&cfg)).unwrap_or_else(|_| json!({}));
     if let Some(m) = out.as_object_mut() {
         m.insert("saved".to_string(), Value::Bool(true));
+        m.insert("runtime_updated".to_string(), Value::Bool(changed));
+        let restart_required: Vec<&str> = clean
+            .keys()
+            .map(String::as_str)
+            .filter(|key| RESTART_REQUIRED_KEYS.contains(key))
+            .collect();
+        if !restart_required.is_empty() {
+            m.insert("restart_required".to_string(), json!(restart_required));
+        }
     }
     (StatusCode::OK, Json(out)).into_response()
 }
@@ -479,7 +660,10 @@ mod tests {
         }
     }
 
-    fn make_app(dir: &TempDir, settings_path: PathBuf) -> axum::Router {
+    fn make_app_state(
+        dir: &TempDir,
+        settings_path: PathBuf,
+    ) -> (axum::Router, Arc<WebState>) {
         let state = Arc::new(WebState::new(
             base_config(dir),
             Arc::new(ScriptedProvider::new(vec![])),
@@ -487,7 +671,12 @@ mod tests {
             Arc::new(McpManager::empty()),
             None,
         ));
-        router_with_path(settings_path).with_state(state)
+        let app = router_with_path(settings_path).with_state(Arc::clone(&state));
+        (app, state)
+    }
+
+    fn make_app(dir: &TempDir, settings_path: PathBuf) -> axum::Router {
+        make_app_state(dir, settings_path).0
     }
 
     async fn req(
@@ -757,5 +946,129 @@ mod tests {
         let (st, _) = req(&app2, "PUT", "/api/config", br#"{"max_turns":0}"#).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert!(!missing_path.exists());
+    }
+
+    #[test]
+    fn effective_config_precedence_matches_resolve_env_project_user_base() {
+        let dir = TempDir::new("cfg-priority");
+        let user_path = dir.path().join("home").join("settings.json");
+        std::fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &user_path,
+            json!({
+                "model": "user-model",
+                "max_turns": 9,
+                "permission_mode": "acceptEdits",
+                "auto_compact": false,
+                "memory_auto_consolidate": false,
+                "bash_timeout_ms": 5000
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let project_root = dir.path().join("proj");
+        let project_settings = project_root.join(".0xsy").join("settings.json");
+        std::fs::create_dir_all(project_settings.parent().unwrap()).unwrap();
+        std::fs::write(
+            &project_settings,
+            json!({
+                "model": "project-model",
+                "max_turns": 7,
+                "permission_mode": "plan",
+                "memory_auto_extract": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut base = base_config(&dir);
+        base.cwd = project_root.clone();
+        base.max_tokens = 4321;
+
+        let env_cfg = effective_config_with_env(&base, &user_path, |name| match name {
+            "OXSY_MODEL" => Some(" env-model ".to_string()),
+            "OXSY_MAX_TURNS" => Some("3".to_string()),
+            "OXSY_AUTO_COMPACT" => Some("true".to_string()),
+            "OXSY_MEMORY_AUTO_EXTRACT" => Some("yes".to_string()),
+            _ => None,
+        });
+        assert_eq!(env_cfg.model, "env-model", "env must beat project/user");
+        assert_eq!(env_cfg.max_turns, 3, "env must beat project/user");
+        assert!(env_cfg.auto_compact, "env beats user auto_compact=false");
+        assert!(env_cfg.memory_auto_extract, "env beats project false");
+        assert!(!env_cfg.memory_auto_consolidate, "user value applies");
+        assert_eq!(
+            env_cfg.permission_mode,
+            PermissionMode::Plan,
+            "project beats user permission_mode"
+        );
+        assert_eq!(env_cfg.bash_timeout_ms, 5000, "user key not in project/env");
+        assert_eq!(env_cfg.max_tokens, 4321, "untouched base field preserved");
+        assert_eq!(env_cfg.cwd, project_root);
+
+        let no_env = effective_config_with_env(&base, &user_path, |_| None);
+        assert_eq!(no_env.model, "project-model", "project beats user settings");
+        assert_eq!(no_env.max_turns, 7);
+        assert_eq!(no_env.permission_mode, PermissionMode::Plan);
+        assert!(!no_env.memory_auto_extract);
+        assert!(!no_env.memory_auto_consolidate);
+        assert!(!no_env.auto_compact);
+        assert_eq!(no_env.bash_timeout_ms, 5000);
+
+        // Without a project settings file user settings still override the base config.
+        let mut no_project_base = base.clone();
+        no_project_base.cwd = dir.path().join("no-project");
+        no_project_base.model = "base-model".into();
+        no_project_base.max_turns = 33;
+        let user_only = effective_config_with_env(&no_project_base, &user_path, |_| None);
+        assert_eq!(user_only.model, "user-model");
+        assert_eq!(user_only.max_turns, 9);
+        assert_eq!(user_only.permission_mode, PermissionMode::AcceptEdits);
+        assert!(!user_only.auto_compact);
+        assert_eq!(user_only.max_tokens, 4321);
+        assert_eq!(user_only.cwd, no_project_base.cwd);
+    }
+
+    #[tokio::test]
+    async fn put_config_respects_project_over_user_and_updates_runtime_state() {
+        let dir = TempDir::new("cfg-put-priority");
+        let project_settings = dir.path().join(".0xsy").join("settings.json");
+        std::fs::create_dir_all(project_settings.parent().unwrap()).unwrap();
+        std::fs::write(
+            &project_settings,
+            json!({"model": "project-model", "max_turns": 5}).to_string(),
+        )
+        .unwrap();
+        let user_path = dir.path().join("home").join("settings.json");
+        let (app, state) = make_app_state(&dir, user_path);
+
+        let patch = json!({
+            "model": "user-model",
+            "max_turns": 9,
+            "memory_auto_extract": true
+        });
+        let (st, pv) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            serde_json::to_string(&patch).unwrap().as_bytes(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{pv}");
+        assert_eq!(pv["saved"], true);
+        assert_eq!(pv["runtime_updated"], true);
+        assert_eq!(pv["model"], "project-model", "project overrides user PUT");
+        assert_eq!(pv["max_turns"], 5, "project max_turns wins");
+        assert_eq!(pv["memory_auto_extract"], true, "user-only key applied");
+
+        let snapshot = state.config_snapshot();
+        assert_eq!(snapshot.model, "project-model");
+        assert_eq!(snapshot.max_turns, 5);
+        assert!(snapshot.memory_auto_extract);
+
+        let (st, gv) = req(&app, "GET", "/api/config", b"").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(gv["model"], pv["model"]);
+        assert_eq!(gv["max_turns"], pv["max_turns"]);
+        assert_eq!(gv["memory_auto_extract"], pv["memory_auto_extract"]);
     }
 }

@@ -1,6 +1,6 @@
 "use client";
 
-import { Ellipsis, Loader2, MessageSquare, Pencil, Search, SquarePen, Trash2, X } from "lucide-react";
+import { Ellipsis, FolderKanban, Loader2, MessageSquare, Pencil, Search, SquarePen, Trash2, X } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
 import { AppLink, useAppNavigate } from "@/components/app-link";
@@ -33,7 +33,14 @@ import {
   SidebarMenuItem,
   SidebarMenuSkeleton,
 } from "@/components/ui/sidebar";
-import { ApiError, deleteSession, renameSession, type SessionSearchResult, searchSessions } from "@/lib/api";
+import {
+  ApiError,
+  createProjectSession,
+  deleteSession,
+  renameSession,
+  type SessionSearchResult,
+  searchSessions,
+} from "@/lib/api";
 import { formatRelativeTime } from "@/lib/format";
 import { normalizePathname } from "@/lib/nav";
 import { cn, errorMessage, isAbortError } from "@/lib/utils";
@@ -93,6 +100,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
   const {
     sessions,
     loading,
+    sessionsLoading,
     error,
     refreshSessions,
     updateSessionTitle,
@@ -100,12 +108,50 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
     setActiveChatSessionId,
     runningSessionId,
     setRunningSessionId,
+    activeProjectId,
+    activeProject,
   } = useAppStore();
   const navigate = useAppNavigate();
   const path = normalizePathname(pathname);
   const onChat = path === "/chat";
-  const draftActive = onChat && !activeChatSessionId;
-  const visible = React.useMemo(() => sessions.slice(0, MAX_SESSIONS), [sessions]);
+  const draftActive = onChat && !activeChatSessionId && Boolean(activeProjectId);
+  const visible = React.useMemo(() => {
+    const scoped = activeProjectId
+      ? sessions.filter((session) => !session.project_id || session.project_id === activeProjectId)
+      : [];
+    return scoped.slice(0, MAX_SESSIONS);
+  }, [sessions, activeProjectId]);
+  const [creatingChat, setCreatingChat] = React.useState(false);
+
+  const sessionHref = React.useCallback(
+    (sessionId: string, projectId?: string | null) => {
+      const pid = projectId ?? activeProjectId;
+      const query = new URLSearchParams({ session: sessionId });
+      if (pid) query.set("project", pid);
+      return `/chat?${query.toString()}`;
+    },
+    [activeProjectId],
+  );
+
+  const handleNewChat = React.useCallback(async () => {
+    if (creatingChat) return;
+    if (!activeProjectId) {
+      onNavigate?.();
+      navigate("/projects");
+      return;
+    }
+    setCreatingChat(true);
+    try {
+      const created = await createProjectSession(activeProjectId);
+      onNavigate?.();
+      navigate(`/chat?${new URLSearchParams({ project: activeProjectId, session: created.id }).toString()}`);
+      void refreshSessions();
+    } catch (err) {
+      toast.error("新建对话失败", { description: errorMessage(err) });
+    } finally {
+      setCreatingChat(false);
+    }
+  }, [activeProjectId, creatingChat, navigate, onNavigate, refreshSessions]);
 
   const [query, setQuery] = React.useState("");
   const [searchResults, setSearchResults] = React.useState<SessionSearchResult[]>([]);
@@ -118,13 +164,19 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
   const [renameValue, setRenameValue] = React.useState("");
   const [renaming, setRenaming] = React.useState(false);
 
-  const searching = query.trim().length > 0;
+  const searching = Boolean(activeProjectId) && query.trim().length > 0;
 
-  // Debounced full-text session search (250 ms, AbortController cancels stale requests).
+  // Switching projects resets the (project-scoped) search box.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: activeProjectId is the trigger for clearing the search query
+  React.useEffect(() => {
+    setQuery("");
+  }, [activeProjectId]);
+
+  // Debounced full-text session search scoped to the active project (250 ms, AbortController cancels stale).
   React.useEffect(() => {
     const q = query.trim();
     searchAbortRef.current?.abort();
-    if (!q) {
+    if (!q || !activeProjectId) {
       searchSeqRef.current += 1;
       setSearchResults([]);
       setSearchLoading(false);
@@ -137,7 +189,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
       const controller = new AbortController();
       searchAbortRef.current = controller;
       const seq = ++searchSeqRef.current;
-      searchSessions(q, 30, controller.signal)
+      searchSessions(q, 30, controller.signal, activeProjectId)
         .then((results) => {
           if (controller.signal.aborted || seq !== searchSeqRef.current) return;
           setSearchResults(results);
@@ -156,7 +208,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
       window.clearTimeout(timer);
       searchAbortRef.current?.abort();
     };
-  }, [query]);
+  }, [query, activeProjectId]);
 
   const openRename = React.useCallback((target: RenameTarget) => {
     setRenameTarget(target);
@@ -189,6 +241,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
   const handleDelete = React.useCallback(
     async (target: { id: string; title: string }) => {
       const sessionId = target.id;
+      const draftHref = activeProjectId ? `/chat?project=${encodeURIComponent(activeProjectId)}` : "/chat";
       if (runningSessionId === sessionId) {
         toast.error("无法删除会话", { description: "会话正在运行中，请先停止生成" });
         return;
@@ -200,7 +253,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
         if (activeChatSessionId === sessionId) {
           setActiveChatSessionId(null);
           setRunningSessionId((current) => (current === sessionId ? null : current));
-          navigate("/chat");
+          navigate(draftHref);
         }
         void refreshSessions();
       } catch (err) {
@@ -211,7 +264,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
           setSearchResults((prev) => prev.filter((r) => r.id !== sessionId));
           if (activeChatSessionId === sessionId) {
             setActiveChatSessionId(null);
-            navigate("/chat");
+            navigate(draftHref);
           }
         } else {
           toast.error("删除失败", { description: errorMessage(err) });
@@ -219,55 +272,99 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
         void refreshSessions();
       }
     },
-    [activeChatSessionId, navigate, refreshSessions, runningSessionId, setActiveChatSessionId, setRunningSessionId],
+    [
+      activeChatSessionId,
+      activeProjectId,
+      navigate,
+      refreshSessions,
+      runningSessionId,
+      setActiveChatSessionId,
+      setRunningSessionId,
+    ],
   );
+
+  const scopedTotal = activeProjectId
+    ? sessions.filter((session) => !session.project_id || session.project_id === activeProjectId).length
+    : 0;
+  const listBusy = loading || (Boolean(activeProjectId) && sessionsLoading && visible.length === 0);
 
   return (
     <>
       <SidebarGroup className="min-h-0">
         <SidebarGroupLabel>最近会话</SidebarGroupLabel>
         <SidebarGroupAction asChild>
-          <AppLink href="/chat" onClick={onNavigate} title="新建对话" aria-label="新建对话">
-            <SquarePen />
-          </AppLink>
+          {activeProjectId ? (
+            <button
+              type="button"
+              onClick={() => void handleNewChat()}
+              disabled={creatingChat}
+              title="在当前项目中新建对话"
+              aria-label="新建对话"
+              data-testid="nav-sessions-new-chat-action"
+            >
+              {creatingChat ? <Loader2 className="animate-spin" /> : <SquarePen />}
+            </button>
+          ) : (
+            <AppLink href="/projects" onClick={onNavigate} title="先创建项目" aria-label="先创建项目">
+              <FolderKanban />
+            </AppLink>
+          )}
         </SidebarGroupAction>
         <SidebarGroupContent>
           <SidebarMenu>
-            <SidebarMenuItem>
-              <SidebarMenuButton asChild isActive={draftActive} tooltip="新建对话">
-                <AppLink href="/chat" onClick={onNavigate}>
-                  <SquarePen />
+            {activeProjectId ? (
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  type="button"
+                  isActive={draftActive}
+                  tooltip={activeProject ? `在「${activeProject.name}」中新建对话` : "新建对话"}
+                  disabled={creatingChat}
+                  onClick={() => void handleNewChat()}
+                  data-testid="nav-sessions-new-chat"
+                >
+                  {creatingChat ? <Loader2 className="animate-spin" /> : <SquarePen />}
                   <span>新建对话</span>
-                </AppLink>
-              </SidebarMenuButton>
-            </SidebarMenuItem>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+            ) : (
+              <SidebarMenuItem>
+                <SidebarMenuButton asChild isActive={path === "/projects"} tooltip="先创建项目">
+                  <AppLink href="/projects" onClick={onNavigate}>
+                    <FolderKanban />
+                    <span>先创建项目</span>
+                  </AppLink>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+            )}
           </SidebarMenu>
 
-          <div className="px-1 pt-2 group-data-[collapsible=icon]:hidden">
-            <div className="relative">
-              <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索会话内容…"
-                aria-label="搜索会话内容"
-                data-testid="session-search-input"
-                className="h-8 bg-background/60 pr-7 pl-7 text-xs"
-              />
-              {query ? (
-                <button
-                  type="button"
-                  onClick={() => setQuery("")}
-                  aria-label="清除搜索"
-                  title="清除搜索"
-                  data-testid="session-search-clear"
-                  className="absolute top-1/2 right-1.5 flex size-5 -translate-y-1/2 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
-                >
-                  <X className="size-3.5" />
-                </button>
-              ) : null}
+          {activeProjectId ? (
+            <div className="px-1 pt-2 group-data-[collapsible=icon]:hidden">
+              <div className="relative">
+                <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="搜索当前项目会话…"
+                  aria-label="搜索会话内容"
+                  data-testid="session-search-input"
+                  className="h-8 bg-background/60 pr-7 pl-7 text-xs"
+                />
+                {query ? (
+                  <button
+                    type="button"
+                    onClick={() => setQuery("")}
+                    aria-label="清除搜索"
+                    title="清除搜索"
+                    data-testid="session-search-clear"
+                    className="absolute top-1/2 right-1.5 flex size-5 -translate-y-1/2 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                ) : null}
+              </div>
             </div>
-          </div>
+          ) : null}
 
           {searching ? (
             <div className="mt-1.5 pr-1 group-data-[collapsible=icon]:hidden" data-testid="session-search-results">
@@ -290,7 +387,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                     {searchResults.map((result) => {
                       const active = onChat && activeChatSessionId === result.id;
                       const isRunning = runningSessionId === result.id;
-                      const href = `/chat?session=${encodeURIComponent(result.id)}`;
+                      const href = sessionHref(result.id, result.project_id ?? activeProjectId);
                       return (
                         <SidebarMenuItem key={result.id} data-session-id={result.id}>
                           <AppLink
@@ -334,7 +431,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                 </div>
               )}
             </div>
-          ) : loading ? (
+          ) : listBusy ? (
             <SidebarMenu className="mt-1 gap-1">
               {[0, 1, 2].map((index) => (
                 <SidebarMenuItem key={index}>
@@ -342,9 +439,31 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                 </SidebarMenuItem>
               ))}
             </SidebarMenu>
+          ) : !activeProjectId ? (
+            <div
+              className="mt-1 space-y-2 px-2 py-3 text-xs leading-relaxed text-sidebar-foreground/60 group-data-[collapsible=icon]:hidden"
+              data-testid="sessions-no-project"
+            >
+              <p>请先创建或选择一个项目，会话将归属于当前项目。</p>
+              <AppLink
+                href="/projects"
+                onClick={onNavigate}
+                className="inline-flex items-center gap-1 font-medium text-sidebar-foreground underline-offset-4 hover:underline"
+              >
+                <FolderKanban className="size-3.5" />
+                前往项目管理
+              </AppLink>
+            </div>
           ) : visible.length === 0 ? (
-            <p className="px-2 py-3 text-xs leading-relaxed text-sidebar-foreground/60 group-data-[collapsible=icon]:hidden">
-              {error ? "后端未连接，暂无会话" : "暂无会话，开始一段新对话吧"}
+            <p
+              className="px-2 py-3 text-xs leading-relaxed text-sidebar-foreground/60 group-data-[collapsible=icon]:hidden"
+              data-testid="sessions-empty"
+            >
+              {error
+                ? "后端未连接，暂无会话"
+                : activeProject
+                  ? `「${activeProject.name}」暂无会话，点击「新建对话」开始`
+                  : "该项目暂无会话，点击「新建对话」开始"}
             </p>
           ) : (
             <>
@@ -353,7 +472,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                   {visible.map((session) => {
                     const active = onChat && activeChatSessionId === session.id;
                     const isRunning = runningSessionId === session.id;
-                    const href = `/chat?session=${encodeURIComponent(session.id)}`;
+                    const href = sessionHref(session.id, session.project_id ?? activeProjectId);
                     return (
                       <SidebarMenuItem key={session.id} data-testid="session-list-item" data-session-id={session.id}>
                         <SidebarMenuButton asChild isActive={active} tooltip={session.title} className="pr-8">
@@ -379,7 +498,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                   })}
                 </SidebarMenu>
               </div>
-              {sessions.length > MAX_SESSIONS ? (
+              {scopedTotal > MAX_SESSIONS ? (
                 <p className="px-2 pt-2 text-[11px] text-sidebar-foreground/50 group-data-[collapsible=icon]:hidden">
                   仅显示最近 {MAX_SESSIONS} 条会话
                 </p>

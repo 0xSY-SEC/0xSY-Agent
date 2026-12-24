@@ -4,6 +4,7 @@ import { Download, FileJson, Globe, Loader2, MousePointerClick, Repeat, X } from
 import * as React from "react";
 import { toast } from "sonner";
 import { CopyIconButton } from "@/components/chat/tool-call-card";
+import { ProjectTag } from "@/components/projects/project-filter";
 import { SendTrafficToAgentButton } from "@/components/traffic/send-to-agent-button";
 import { TrafficRepeaterPanel } from "@/components/traffic/traffic-repeater";
 import { TrafficVulnSection } from "@/components/traffic/traffic-vuln-section";
@@ -582,6 +583,7 @@ export function TrafficDetailPanel({
                 {detail.session_id}
               </span>
             ) : null}
+            <ProjectTag projectId={detail.project_id} className="h-5 px-1.5 text-[10px]" />
             {detail.owner ? (
               <Badge
                 variant="outline"
@@ -632,10 +634,10 @@ export function TrafficDetailPanel({
             {detail.session_id ? (
               <Button asChild variant="outline" size="xs" className="h-6 gap-1 px-2 text-[11px]">
                 <a
-                  href={trafficHarDownloadUrl({ sessionId: detail.session_id })}
+                  href={trafficHarDownloadUrl({ sessionId: detail.session_id, projectId: detail.project_id })}
                   download={`traffic-session-${detail.session_id.replace(/[^A-Za-z0-9._-]/g, "_")}.har`}
                   data-testid="traffic-export-har"
-                  title={`仅导出当前会话 HAR（session_id: ${detail.session_id}），不包含其它会话流量`}
+                  title={`仅导出当前会话 HAR（session_id: ${detail.session_id}${detail.project_id ? `，项目 ${detail.project_id}` : "（未归属）"}），不包含其它会话流量`}
                 >
                   <Download className="size-3" />
                   导出当前会话 HAR

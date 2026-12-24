@@ -219,7 +219,15 @@ impl Tool for BrowserTool {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                match pool.get_or_create_checked(session_id, browser_session).await {
+                let project_id = ctx
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match pool
+                    .get_or_create_checked_with_project(session_id, browser_session, project_id)
+                    .await
+                {
                     Ok(inst) => {
                         active_pool = Some(pool.clone());
                         (inst.manager.clone(), pool.policy_config())

@@ -72,7 +72,11 @@ pub async fn fetch_via_browser(url: &str, tool_ctx: &ToolContext) -> Option<Resu
         &tool_ctx.cwd,
         &tool_ctx.tool_output_dir,
     );
-    let inst = pool.get_or_create(tool_ctx.session_id.as_deref(), None);
+    let inst = pool.get_or_create_with_project(
+        tool_ctx.session_id.as_deref(),
+        None,
+        tool_ctx.project_id.as_deref(),
+    );
 
     if inst.manager.control_mode() == "human" {
         return Some(Err(

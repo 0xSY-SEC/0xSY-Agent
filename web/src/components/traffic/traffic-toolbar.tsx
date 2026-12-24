@@ -1,6 +1,12 @@
 "use client";
 
 import { Download, Loader2, Pause, Play, Search, Trash2 } from "lucide-react";
+import {
+  isProjectFilterAll,
+  PROJECT_FILTER_ACTIVE,
+  ProjectFilter,
+  resolveProjectFilterId,
+} from "@/components/projects/project-filter";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -27,6 +33,10 @@ export interface TrafficToolbarProps {
   statusFilter: TrafficStatusFilter;
   sessionFilter: string;
   sessionOptions: string[];
+  /** Project scope token (`active` / `all` / `unassigned` / `project:<id>`). */
+  projectFilter: string;
+  onProjectChange: (value: string) => void;
+  activeProjectId: string | null;
   ownerFilter: string;
   ownerOptions: string[];
   vulnFilter: TrafficVulnFilter;
@@ -56,6 +66,9 @@ export function TrafficToolbar({
   statusFilter,
   sessionFilter,
   sessionOptions,
+  projectFilter,
+  onProjectChange,
+  activeProjectId,
   ownerFilter,
   ownerOptions,
   vulnFilter,
@@ -78,16 +91,34 @@ export function TrafficToolbar({
   const liveLabel = paused ? "实时更新已暂停" : live ? "实时捕获中" : "实时连接未就绪";
   const hasSessionFilter = sessionFilter !== "all";
   const safeSessionSegment = sessionFilter.replace(/[^A-Za-z0-9._-]/g, "_");
-  const sessionHarUrl = hasSessionFilter ? trafficHarDownloadUrl({ sessionId: sessionFilter }) : "";
-  // Backend export supports session/owner/method/q; status class and hideStatic are client-only filters.
+  // Project scope for HAR export: a concrete project id is forwarded as `project_id`; «全部项目»
+  // (or «未归属», which the backend contract does not model) exports everything and relies on the
+  // client-side filter/未归属 chips instead of fabricating an unsupported query parameter.
+  const exportProjectId = resolveProjectFilterId(projectFilter, activeProjectId);
+  const projectAll = isProjectFilterAll(projectFilter, activeProjectId);
+  const sessionHarUrl = hasSessionFilter
+    ? trafficHarDownloadUrl({ sessionId: sessionFilter, projectId: exportProjectId })
+    : "";
+  // Backend export supports session/project/owner/method/q; status class and hideStatic are client-only filters.
   const filterHarUrl = trafficHarDownloadUrl({
     sessionId: hasSessionFilter ? sessionFilter : null,
+    projectId: exportProjectId,
     owner: ownerFilter !== "all" ? ownerFilter : null,
     method: methodFilter !== "all" ? methodFilter : null,
     q: query.trim() || null,
   });
-  const hasBackendFilter = hasSessionFilter || ownerFilter !== "all" || methodFilter !== "all" || query.trim() !== "";
+  const hasBackendFilter =
+    hasSessionFilter ||
+    projectFilter !== PROJECT_FILTER_ACTIVE ||
+    ownerFilter !== "all" ||
+    methodFilter !== "all" ||
+    query.trim() !== "";
   const filterHarFilename = hasBackendFilter ? "traffic-filtered.har" : "traffic.har";
+  const projectScopeHint = projectAll
+    ? "全部项目"
+    : exportProjectId
+      ? `项目 ${exportProjectId.slice(0, 8)}`
+      : "未归属（客户端）";
 
   return (
     <div className="shrink-0 space-y-2.5 border-b bg-background px-3 py-2.5 sm:px-4" data-testid="traffic-toolbar">
@@ -188,7 +219,7 @@ export function TrafficToolbar({
                 href={sessionHarUrl}
                 download={`traffic-session-${safeSessionSegment}.har`}
                 data-testid="traffic-export-har-session"
-                title={`仅导出当前会话（session_id: ${sessionFilter}）的 HAR，不包含其它会话流量`}
+                title={`仅导出当前会话（session_id: ${sessionFilter}）的 HAR，范围：${projectScopeHint}，不包含其它会话流量`}
               >
                 <Download className="size-3.5" />
                 导出当前会话 HAR
@@ -214,7 +245,7 @@ export function TrafficToolbar({
               href={filterHarUrl}
               download={filterHarFilename}
               data-testid="traffic-export-har-filter"
-              title={`按当前筛选导出 HAR（方法 / 会话 / 来源 / 搜索${hasBackendFilter ? "" : "；当前无筛选，等同全部流量"}）；搜索按 URL/Path 子串匹配，状态类别与隐藏静态资源仅在本页生效，不包含在导出中`}
+              title={`按当前筛选导出 HAR（项目 / 方法 / 会话 / 来源 / 搜索；项目范围：${projectScopeHint}${hasBackendFilter ? "" : "；当前无筛选，等同全部流量"}）；「未归属」与状态类别、隐藏静态资源仅在本页生效，不包含在导出中`}
             >
               <Download className="size-3.5" />
               导出当前筛选 HAR
@@ -238,6 +269,14 @@ export function TrafficToolbar({
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
+        <ProjectFilter
+          value={projectFilter}
+          onChange={onProjectChange}
+          includeUnassigned
+          testId="traffic-project-filter"
+          triggerClassName="w-[180px]"
+        />
+
         <div className="relative min-w-[160px] flex-1 sm:max-w-xs sm:flex-none sm:w-64">
           <Search
             className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"

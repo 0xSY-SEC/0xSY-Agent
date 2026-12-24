@@ -66,6 +66,8 @@ export interface SitemapNode {
   title: string;
   url: string | null;
   path: string | null;
+  /** Owning projects a site was visited in (`kind === "site"`); empty when unknown. */
+  project_ids?: string[];
   stats: SitemapNodeStats;
   browser: SitemapBrowserMeta | null;
   script: SitemapScriptMeta | null;
@@ -76,6 +78,8 @@ export interface SitemapOverviewSite {
   id: string;
   origin: string;
   host: string;
+  /** Projects this site was indexed under (new backend); absent on older payloads. */
+  project_ids?: string[];
   page_count: number;
   script_count: number;
   third_party_scripts: number;
@@ -123,6 +127,8 @@ export interface SitemapChildrenParams {
   browser_instance: string;
   site: string;
   script?: string;
+  /** Project scope; omit for all projects. */
+  project_id?: string | null;
   view?: "js" | "paths";
   offset?: number;
   limit?: number;
@@ -169,6 +175,8 @@ export interface SitemapTreeParams {
   site: string;
   prefix?: string;
   script?: string;
+  /** Project scope; omit for all projects. */
+  project_id?: string | null;
   q?: string;
   flat?: boolean;
   source?: SitemapTreeSource;
@@ -388,6 +396,7 @@ export function normalizeSitemapNode(raw: unknown): SitemapNode | null {
   if (!id) return null;
   const kindRaw = str(raw.kind, "endpoint") as SitemapNodeKind;
   const kind = NODE_KINDS.has(kindRaw) ? kindRaw : "endpoint";
+  const projectIds = strList(raw.project_ids);
   return {
     id,
     kind,
@@ -396,6 +405,7 @@ export function normalizeSitemapNode(raw: unknown): SitemapNode | null {
     title: str(raw.title),
     url: nullableStr(raw.url),
     path: nullableStr(raw.path),
+    ...(projectIds.length > 0 ? { project_ids: projectIds } : {}),
     stats: normalizeStats(raw.stats),
     browser: normalizeBrowserMeta(raw.browser),
     script: normalizeScriptMeta(raw.script),
@@ -456,11 +466,13 @@ export function overviewToTreeNodes(data: unknown): SitemapOverviewTree {
       const hiddenCount = num(s.hidden_count);
       const pageCount = num(s.page_count);
       const unauthorizedCount = num(s.unauthorized_count);
+      const siteProjectIds = strList(s.project_ids);
 
       const siteRecord: SitemapOverviewSite = {
         id,
         origin,
         host,
+        ...(siteProjectIds.length > 0 ? { project_ids: siteProjectIds } : {}),
         page_count: pageCount,
         script_count: scriptCount,
         third_party_scripts: num(s.third_party_scripts),
@@ -484,6 +496,7 @@ export function overviewToTreeNodes(data: unknown): SitemapOverviewTree {
         title: origin,
         url: origin || null,
         path: null,
+        ...(siteProjectIds.length > 0 ? { project_ids: siteProjectIds } : {}),
         stats: {
           scripts: scriptCount,
           endpoints: endpointCount,
@@ -545,10 +558,14 @@ export function overviewToTreeNodes(data: unknown): SitemapOverviewTree {
 }
 
 export function fetchSitemapOverview(
-  params: { session_id?: string | null; browser_instance?: string | null } = {},
+  params: { session_id?: string | null; browser_instance?: string | null; project_id?: string | null } = {},
   signal?: AbortSignal,
 ): Promise<SitemapOverviewResponse> {
-  const query = buildQuery({ session_id: params.session_id, browser_instance: params.browser_instance });
+  const query = buildQuery({
+    session_id: params.session_id,
+    browser_instance: params.browser_instance,
+    project_id: params.project_id,
+  });
   return requestJson<SitemapOverviewResponse>(`/api/sitemap/overview${query}`, {
     headers: { Accept: "application/json" },
     signal,
@@ -564,6 +581,7 @@ export async function fetchSitemapChildren(
     browser_instance: params.browser_instance,
     site: params.site,
     script: params.script,
+    project_id: params.project_id,
     view: params.view ?? "js",
     offset: params.offset ?? 0,
     limit: params.limit ?? 120,
@@ -691,6 +709,7 @@ export async function fetchSitemapTree(params: SitemapTreeParams, signal?: Abort
     site: params.site,
     prefix: params.prefix ?? "",
     script: params.script,
+    project_id: params.project_id,
     q: params.q?.trim() ? params.q.trim() : null,
     flat: params.flat ? "1" : "0",
     source: params.source ?? "all",

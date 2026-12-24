@@ -1,0 +1,1139 @@
+//! Project CRUD API and project-scoped session creation.
+//!
+//! * `GET /api/projects` — list projects with `session_count` (computed from session files),
+//!   `vuln_count` / `traffic_count` (real project-scoped aggregates), sorted by `is_default`
+//!   then `updated_at_ms`.
+//! * `POST /api/projects` — create a project (`cwd` defaults to the server cwd).
+//! * `GET /api/projects/{id}` — project detail.
+//! * `PATCH /api/projects/{id}` — update `name` / `description` / `color` / `cwd`;
+//!   existing sessions keep their own `SessionMeta.cwd`.
+//! * `DELETE /api/projects/{id}?force=&purge=` — any project (including the default) can be
+//!   deleted; a non-empty project returns 409 unless `force=true` (which refuses when any
+//!   session is running, otherwise reuses the regular session deletion path to clean
+//!   transcript / meta / attachments / background tasks). When the default project is deleted
+//!   while other projects remain, one remaining project is promoted to default; deleting the
+//!   last project leaves an intentionally empty list. Associated vulnerabilities / traffic /
+//!   site-map records are detached (`project_id` cleared → "unattributed") by default;
+//!   `purge=true` physically deletes them via the data stores.
+//! * `POST /api/projects/{id}/sessions` — create a session under a project: writes
+//!   `.meta.json` immediately (`project_id`, `cwd = project.cwd`, `title = "新对话"`,
+//!   timestamps) without creating a `.jsonl`, so the session appears in the list only after
+//!   the first message.
+
+use super::api::{delete_session_core, json_error, DEFAULT_TITLE};
+use super::WebState;
+use crate::projects::{Project, ProjectError, ProjectInput, ProjectPatch};
+use crate::session;
+use crate::session_meta::{self, SessionMeta};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+/// Routes owned by the project API (merged by [`super::router`] before `api`'s catch-all).
+pub fn router() -> Router<Arc<WebState>> {
+    Router::new()
+        .route("/api/projects", get(list_projects).post(create_project))
+        .route(
+            "/api/projects/{id}",
+            get(get_project).patch(update_project).delete(delete_project),
+        )
+        .route("/api/projects/{id}/sessions", axum::routing::post(create_project_session))
+}
+
+fn validate_project_id(id: &str) -> Result<(), Response> {
+    let valid = !id.is_empty()
+        && id.len() <= 200
+        && id != "."
+        && id != ".."
+        && id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
+    if valid {
+        Ok(())
+    } else {
+        Err(json_error(StatusCode::BAD_REQUEST, "invalid project id"))
+    }
+}
+
+pub(crate) fn project_error_response(err: ProjectError) -> Response {
+    let status = match &err {
+        ProjectError::Validation(_) => StatusCode::BAD_REQUEST,
+        ProjectError::NotFound(_) => StatusCode::NOT_FOUND,
+        ProjectError::Conflict(_) | ProjectError::DefaultProject(_) => StatusCode::CONFLICT,
+        ProjectError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    json_error(status, err.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateProjectRequest {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Null => Ok(Some(None)),
+        serde_json::Value::String(text) => Ok(Some(Some(text))),
+        other => Err(serde::de::Error::custom(format!(
+            "color must be a string or null, got {other}"
+        ))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateProjectRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    color: Option<Option<String>>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+/// JSON summary of a project with dynamic statistics.
+pub(crate) fn project_summary(state: &WebState, project: &Project) -> Value {
+    let session_count = project_session_ids(state, &project.id).len();
+    let vuln_count = state.browser_pool.vuln_store().count_by_project(&project.id);
+    let traffic_count = state.traffic.count_by_project(&project.id);
+    json!({
+        "id": project.id,
+        "name": project.name,
+        "description": project.description,
+        "color": project.color,
+        "cwd": project.cwd,
+        "is_default": project.is_default,
+        "created_at_ms": project.created_at_ms,
+        "updated_at_ms": project.updated_at_ms,
+        "session_count": session_count,
+        "vuln_count": vuln_count,
+        "traffic_count": traffic_count,
+    })
+}
+
+/// All session ids (transcript or meta-only) whose effective project is `project_id`.
+pub(crate) fn project_session_ids(state: &WebState, project_id: &str) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    if let Ok(read_dir) = std::fs::read_dir(&state.session_dir) {
+        for entry in read_dir.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let id = name
+                .strip_suffix(".meta.json")
+                .or_else(|| name.strip_suffix(".jsonl"));
+            let Some(id) = id else { continue };
+            if session::validate_session_id(id).is_err() {
+                continue;
+            }
+            ids.insert(id.to_string());
+        }
+    }
+    ids.into_iter()
+        .filter(|id| {
+            let meta = session_meta::load(&state.session_dir, id);
+            state.session_project_id(meta.as_ref()).as_deref() == Some(project_id)
+        })
+        .collect()
+}
+
+/// Create a session under `project`: validate inputs are already done by the caller, write the
+/// `.meta.json` immediately (no `.jsonl` yet) and return the meta.
+pub(crate) fn create_session_for_project(
+    state: &WebState,
+    project: &Project,
+) -> Result<SessionMeta, String> {
+    let id = session::new_session_id();
+    let cwd = if project.cwd.trim().is_empty() {
+        state.cwd.to_string_lossy().into_owned()
+    } else {
+        project.cwd.clone()
+    };
+    let meta = SessionMeta::fresh(id, DEFAULT_TITLE, cwd).with_project_id(Some(project.id.clone()));
+    let _guard = super::lock_meta_io();
+    session_meta::save(&state.session_dir, &meta)?;
+    Ok(meta)
+}
+
+async fn list_projects(State(state): State<Arc<WebState>>) -> Response {
+    let projects = state.projects.list();
+    let rows: Vec<Value> = projects
+        .iter()
+        .map(|project| project_summary(&state, project))
+        .collect();
+    Json(json!({ "projects": rows })).into_response()
+}
+
+async fn create_project(
+    State(state): State<Arc<WebState>>,
+    payload: Result<Json<CreateProjectRequest>, JsonRejection>,
+) -> Response {
+    let Json(body) = match payload {
+        Ok(json) => json,
+        Err(rejection) => return json_error(StatusCode::BAD_REQUEST, rejection.body_text()),
+    };
+    let cwd = body
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| state.cwd.to_string_lossy().into_owned());
+    let input = ProjectInput {
+        name: body.name,
+        description: body.description,
+        color: body.color,
+        cwd: Some(cwd),
+    };
+    match state.projects.create(&input) {
+        Ok(project) => {
+            Json(json!({ "ok": true, "project": project_summary(&state, &project) })).into_response()
+        }
+        Err(err) => project_error_response(err),
+    }
+}
+
+async fn get_project(State(state): State<Arc<WebState>>, Path(id): Path<String>) -> Response {
+    if let Err(response) = validate_project_id(&id) {
+        return response;
+    }
+    match state.projects.get(&id) {
+        Some(project) => Json(project_summary(&state, &project)).into_response(),
+        None => json_error(StatusCode::NOT_FOUND, format!("project not found: {id}")),
+    }
+}
+
+async fn update_project(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    payload: Result<Json<UpdateProjectRequest>, JsonRejection>,
+) -> Response {
+    if let Err(response) = validate_project_id(&id) {
+        return response;
+    }
+    let Json(body) = match payload {
+        Ok(json) => json,
+        Err(rejection) => return json_error(StatusCode::BAD_REQUEST, rejection.body_text()),
+    };
+    let patch = ProjectPatch {
+        name: body.name,
+        description: body.description,
+        color: body.color,
+        cwd: body.cwd,
+    };
+    match state.projects.update(&id, &patch) {
+        Ok(project) => {
+            Json(json!({ "ok": true, "project": project_summary(&state, &project) })).into_response()
+        }
+        Err(err) => project_error_response(err),
+    }
+}
+
+fn parse_bool_query(raw: Option<&String>) -> bool {
+    raw.map(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        )
+    })
+    .unwrap_or(false)
+}
+
+async fn delete_project(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(response) = validate_project_id(&id) {
+        return response;
+    }
+    if state.projects.get(&id).is_none() {
+        return json_error(StatusCode::NOT_FOUND, format!("project not found: {id}"));
+    }
+    let force = parse_bool_query(query.get("force"));
+    let purge = parse_bool_query(query.get("purge"));
+    let session_ids = project_session_ids(&state, &id);
+    if !session_ids.is_empty() && !force {
+        return json_error(
+            StatusCode::CONFLICT,
+            format!(
+                "project is not empty ({} session(s)); pass force=true to delete its sessions",
+                session_ids.len()
+            ),
+        );
+    }
+    if force && !session_ids.is_empty() {
+        // Refuse the whole operation when any session is running; no partial deletion.
+        let running: Vec<String> = {
+            let sessions = state
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            session_ids
+                .iter()
+                .filter(|session_id| {
+                    sessions
+                        .get(session_id.as_str())
+                        .is_some_and(|slot| slot.is_busy())
+                })
+                .cloned()
+                .collect()
+        };
+        if !running.is_empty() {
+            return json_error(
+                StatusCode::CONFLICT,
+                format!("session is already running: {}", running.join(", ")),
+            );
+        }
+        for session_id in &session_ids {
+            if let Err(response) = delete_session_core(&state, session_id).await {
+                return response;
+            }
+        }
+    }
+    // Associated vulnerabilities / traffic / site-map records: by default detach them from the
+    // project (move to "unattributed") so historical evidence is never silently destroyed.
+    // `purge=true` physically deletes them instead.
+    let detached = if purge {
+        let vulns = state.browser_pool.vuln_store().remove_by_project(&id);
+        let traffic = state.traffic.remove_by_project(&id);
+        let sites = state.browser_pool.sitemap_store().remove_by_project(&id);
+        json!({
+            "vulns": vulns,
+            "traffic": traffic,
+            "sites": sites,
+            "purged": true,
+        })
+    } else {
+        let vulns = state.browser_pool.vuln_store().clear_project(&id);
+        let traffic = state.traffic.clear_project(&id);
+        let sites = state.browser_pool.sitemap_store().clear_project(&id);
+        json!({
+            "vulns": vulns,
+            "traffic": traffic,
+            "sites": sites,
+            "purged": false,
+        })
+    };
+    match state.projects.delete(&id) {
+        Ok(()) => Json(json!({ "ok": true, "data": detached })).into_response(),
+        Err(err) => project_error_response(err),
+    }
+}
+
+async fn create_project_session(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(response) = validate_project_id(&id) {
+        return response;
+    }
+    let Some(project) = state.projects.get(&id) else {
+        return json_error(StatusCode::NOT_FOUND, format!("project not found: {id}"));
+    };
+    match create_session_for_project(&state, &project) {
+        Ok(meta) => Json(json!({
+            "ok": true,
+            "id": meta.id,
+            "title": meta.title,
+            "project_id": meta.project_id,
+            "cwd": meta.cwd,
+        }))
+        .into_response(),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::runtime::{ParentAgentState, derive_child_context};
+    use crate::agents::testing::{ScriptedProvider, TempDir, end_turn_reply};
+    use crate::config::Config;
+    use crate::mcp::McpManager;
+    use crate::tools::ToolRegistry;
+    use anthropic::types::messages::MessageParam;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use axum::Router;
+    use http_body_util::BodyExt;
+    use serde_json::{Value, json};
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    fn test_config(dir: &TempDir) -> Config {
+        Config {
+            model: "test-model".into(),
+            cwd: dir.path().to_path_buf(),
+            session_dir: Some(dir.path().join("sessions")),
+            wait_background_on_end: false,
+            traffic_persist: false,
+            ..Config::default()
+        }
+    }
+
+    fn state_with(
+        dir: &TempDir,
+        provider: Arc<dyn crate::providers::LlmProvider>,
+        tools: ToolRegistry,
+    ) -> Arc<WebState> {
+        Arc::new(WebState::new(
+            test_config(dir),
+            provider,
+            Arc::new(tools),
+            Arc::new(McpManager::empty()),
+            None,
+        ))
+    }
+
+    fn get(uri: &str) -> Request<Body> {
+        Request::builder().uri(uri).body(Body::empty()).unwrap()
+    }
+
+    fn post_empty(uri: &str) -> Request<Body> {
+        Request::builder().method("POST").uri(uri).body(Body::empty()).unwrap()
+    }
+
+    fn post_json(uri: &str, body: Value) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    }
+
+    fn patch_json(uri: &str, body: Value) -> Request<Body> {
+        Request::builder()
+            .method("PATCH")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    }
+
+    fn delete(uri: &str) -> Request<Body> {
+        Request::builder().method("DELETE").uri(uri).body(Body::empty()).unwrap()
+    }
+
+    async fn send(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let val: Value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes)}));
+        (status, val)
+    }
+
+    async fn create_project(app: &Router, name: &str, cwd: Option<&Path>) -> Value {
+        let mut body = json!({"name": name});
+        if let Some(cwd) = cwd {
+            body["cwd"] = json!(cwd.to_string_lossy());
+        }
+        let (st, res) = send(app, post_json("/api/projects", body)).await;
+        assert_eq!(st, StatusCode::OK, "{res}");
+        assert_eq!(res["ok"], true);
+        // Ensure strictly increasing `updated_at_ms` across successive creates so list ordering
+        // (default first, then updated_at desc) is deterministic even on a fast machine.
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        res["project"].clone()
+    }
+
+    async fn create_project_session(app: &Router, project_id: &str) -> Value {
+        let (st, res) = send(app, post_empty(&format!("/api/projects/{project_id}/sessions"))).await;
+        assert_eq!(st, StatusCode::OK, "{res}");
+        assert_eq!(res["ok"], true);
+        res
+    }
+
+    fn make_dir(dir: &TempDir, name: &str) -> PathBuf {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    async fn wait_for_done(state: &Arc<WebState>, id: &str, after_seq: u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let events = state.slot(id).events.replay_since(after_seq);
+            if events.iter().any(|e| e["type"] == "done") {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for done: {events:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn project_crud_orders_validates_and_enforces_delete_rules() {
+        let dir = TempDir::new("project-api-crud");
+        let other_dir = make_dir(&dir, "other-cwd");
+        let state = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+        let app = crate::web::router(Arc::clone(&state));
+
+        // Default project exists with stats placeholders.
+        let (st, list) = send(&app, get("/api/projects")).await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        let projects = list["projects"].as_array().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0]["name"], "默认项目");
+        assert_eq!(projects[0]["is_default"], true);
+        assert_eq!(projects[0]["cwd"], dir.path().display().to_string());
+        assert_eq!(projects[0]["session_count"], 0);
+        assert_eq!(projects[0]["vuln_count"], 0);
+        assert_eq!(projects[0]["traffic_count"], 0);
+        let default_id = projects[0]["id"].as_str().unwrap().to_string();
+
+        // Validation failures → 400.
+        for bad in [
+            json!({"name": "   "}),
+            json!({"name": "字".repeat(81)}),
+            json!({"name": "A", "description": "字".repeat(501)}),
+            json!({"name": "A", "color": "not a color"}),
+            json!({"name": "A", "cwd": "relative/path"}),
+            json!({"name": "A", "cwd": dir.path().join("missing").to_string_lossy()}),
+        ] {
+            let (st, body) = send(&app, post_json("/api/projects", bad.clone())).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        }
+
+        // Create with default cwd (server cwd) and explicit values.
+        let project_a = create_project(&app, "  项目 A  ", None).await;
+        let project_a_id = project_a["id"].as_str().unwrap().to_string();
+        assert_eq!(project_a["name"], "项目 A");
+        assert_eq!(project_a["is_default"], false);
+        assert_eq!(project_a["cwd"], dir.path().display().to_string());
+
+        let project_b = create_project(&app, "项目 B", Some(&other_dir)).await;
+        let project_b_id = project_b["id"].as_str().unwrap().to_string();
+        assert_eq!(project_b["cwd"], other_dir.display().to_string());
+
+        // List ordering: default first, then updated_at desc (B created after A).
+        let (st, list) = send(&app, get("/api/projects")).await;
+        assert_eq!(st, StatusCode::OK);
+        let ids: Vec<&str> = list["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec![default_id.as_str(), project_b_id.as_str(), project_a_id.as_str()]);
+
+        // Detail.
+        let (st, detail) = send(&app, get(&format!("/api/projects/{project_a_id}"))).await;
+        assert_eq!(st, StatusCode::OK, "{detail}");
+        assert_eq!(detail["id"], project_a_id);
+        assert_eq!(detail["session_count"], 0);
+        let (st, _) = send(&app, get("/api/projects/missing-id")).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _) = send(&app, get("/api/projects/bad%20id")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Create a session under A before changing A's cwd.
+        let session = create_project_session(&app, &project_a_id).await;
+        let session_id = session["id"].as_str().unwrap().to_string();
+        let meta_before = session_meta::load(&state.session_dir, &session_id).unwrap();
+        assert_eq!(meta_before.cwd, dir.path().display().to_string());
+        let (st, detail_with_session) = send(&app, get(&format!("/api/projects/{project_a_id}"))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(detail_with_session["session_count"], 1, "meta-only session counted");
+
+        // PATCH updates fields; existing session cwd is untouched, new sessions use new cwd.
+        let (st, patched) = send(
+            &app,
+            patch_json(
+                &format!("/api/projects/{project_a_id}"),
+                json!({"name": "项目 A2", "description": "desc", "color": "#3b82f6", "cwd": other_dir.to_string_lossy()}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+        assert_eq!(patched["project"]["name"], "项目 A2");
+        assert_eq!(patched["project"]["description"], "desc");
+        assert_eq!(patched["project"]["color"], "#3b82f6");
+        assert_eq!(patched["project"]["cwd"], other_dir.display().to_string());
+        assert_eq!(
+            session_meta::load(&state.session_dir, &session_id).unwrap().cwd,
+            dir.path().display().to_string()
+        );
+        let newer = create_project_session(&app, &project_a_id).await;
+        assert_eq!(newer["cwd"], other_dir.display().to_string());
+
+        // Clear color via explicit null.
+        let (st, cleared) = send(
+            &app,
+            patch_json(&format!("/api/projects/{project_a_id}"), json!({"color": null})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cleared}");
+        assert!(cleared["project"]["color"].is_null());
+
+        // PATCH validation failures.
+        let (st, _) = send(&app, patch_json(&format!("/api/projects/{project_a_id}"), json!({"cwd": "relative"}))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _) = send(&app, patch_json(&format!("/api/projects/{project_a_id}"), json!({"name": ""}))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _) = send(&app, patch_json("/api/projects/missing-id", json!({"name": "x"}))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // Default project can be deleted when empty; one remaining project becomes default.
+        let (st, body) = send(&app, delete(&format!("/api/projects/{default_id}"))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(state.projects.get(&default_id).is_none());
+        assert!(state.projects.list().iter().any(|project| project.is_default));
+
+        // Non-empty project returns 409 unless forced.
+        let (st, body) = send(&app, delete(&format!("/api/projects/{project_a_id}"))).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("not empty"), "{body}");
+
+        // Empty project deletes cleanly; purge param is accepted.
+        let (st, body) = send(&app, delete(&format!("/api/projects/{project_b_id}?purge=true"))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+        let (st, _) = send(&app, get(&format!("/api/projects/{project_b_id}"))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // Force refuses while a session is running and leaves everything intact.
+        state.slot(&session_id).running.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (st, body) = send(&app, delete(&format!("/api/projects/{project_a_id}?force=true"))).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("already running"), "{body}");
+        assert!(state.projects.get(&project_a_id).is_some());
+        assert!(session_meta::load(&state.session_dir, &session_id).is_some());
+        state.slot(&session_id).running.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // Force deletes its sessions (including meta-only ones) and the project itself.
+        let newer_id = newer["id"].as_str().unwrap().to_string();
+        session::save_session(&state.session_dir, &session_id, &[MessageParam::user("hi")]).unwrap();
+        let memory = session::memory_path(&state.session_dir, &session_id).unwrap();
+        std::fs::write(&memory, b"memory").unwrap();
+        let (st, body) = send(&app, delete(&format!("/api/projects/{project_a_id}?force=true"))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+        assert!(state.projects.get(&project_a_id).is_none());
+        assert!(!session_meta::meta_path(&state.session_dir, &session_id).exists());
+        assert!(!session::transcript_path(&state.session_dir, &session_id).unwrap().exists());
+        assert!(!memory.exists());
+        assert!(!session_meta::meta_path(&state.session_dir, &newer_id).exists());
+    }
+
+    #[tokio::test]
+    async fn project_session_creation_alias_list_filter_and_detail_fields() {
+        let dir = TempDir::new("project-api-sessions");
+        let dir_a = make_dir(&dir, "cwd-a");
+        let dir_b = make_dir(&dir, "cwd-b");
+        let state = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+        let app = crate::web::router(Arc::clone(&state));
+
+        let project_a = create_project(&app, "A", Some(&dir_a)).await;
+        let project_a_id = project_a["id"].as_str().unwrap().to_string();
+        let project_b = create_project(&app, "B", Some(&dir_b)).await;
+        let project_b_id = project_b["id"].as_str().unwrap().to_string();
+
+        // POST /api/projects/{id}/sessions: writes meta only, not listed yet.
+        let created = create_project_session(&app, &project_a_id).await;
+        let a1 = created["id"].as_str().unwrap().to_string();
+        assert_eq!(created["title"], "新对话");
+        assert_eq!(created["project_id"], project_a_id);
+        assert_eq!(created["cwd"], dir_a.display().to_string());
+        let meta = session_meta::load(&state.session_dir, &a1).unwrap();
+        assert_eq!(meta.project_id.as_deref(), Some(project_a_id.as_str()));
+        assert_eq!(meta.cwd, dir_a.display().to_string());
+        assert!(!meta.custom_title);
+        assert!(!meta.title_auto);
+        assert!(meta.created_at_ms > 0 && meta.updated_at_ms > 0);
+        assert!(!session::transcript_path(&state.session_dir, &a1).unwrap().exists());
+
+        let (st, list) = send(&app, get("/api/sessions")).await;
+        assert_eq!(st, StatusCode::OK);
+        let listed = list["sessions"].as_array().unwrap();
+        assert_eq!(listed.len(), 1, "meta-only session is listed immediately");
+        assert_eq!(listed[0]["id"], a1);
+        assert_eq!(listed[0]["message_count"], 0);
+        assert_eq!(listed[0]["project_id"], project_a_id);
+
+        // Detail works for a meta-only session and exposes project info + cwd.
+        let (st, detail) = send(&app, get(&format!("/api/sessions/{a1}"))).await;
+        assert_eq!(st, StatusCode::OK, "{detail}");
+        assert_eq!(detail["title"], "新对话");
+        assert_eq!(detail["project_id"], project_a_id);
+        assert_eq!(detail["project_name"], "A");
+        assert_eq!(detail["cwd"], dir_a.display().to_string());
+        assert_eq!(detail["messages"], json!([]));
+        assert_eq!(detail["interrupted"], false);
+        assert!(detail["updated_at"].as_u64().is_some());
+
+        // A valid-looking id with neither transcript nor meta is a genuine 404.
+        let (st, body) = send(&app, get("/api/sessions/really-missing-session")).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "session not found");
+
+        // Legacy POST /api/sessions requires project_id.
+        let (st, body) = send(&app, post_empty("/api/sessions")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "project_id is required; create a project first");
+        for bad in [json!({}), json!({"project_id": "  "})] {
+            let (st, body) = send(&app, post_json("/api/sessions", bad.clone())).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {body}");
+            assert_eq!(body["error"], "project_id is required; create a project first");
+        }
+        let (st, body) = send(&app, post_json("/api/sessions", json!({"project_id": "missing-project"}))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+
+        // Alias creates a session under the project with the same shape.
+        let (st, alias) = send(&app, post_json("/api/sessions", json!({"project_id": project_a_id}))).await;
+        assert_eq!(st, StatusCode::OK, "{alias}");
+        let a2 = alias["id"].as_str().unwrap().to_string();
+        assert_eq!(alias["ok"], true);
+        assert_eq!(alias["title"], "新对话");
+        assert_eq!(alias["project_id"], project_a_id);
+        assert_eq!(alias["cwd"], dir_a.display().to_string());
+
+        // Unknown project path → 404; invalid id → 400.
+        let (st, _) = send(&app, post_empty("/api/projects/no-such-project/sessions")).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _) = send(&app, post_empty("/api/projects/bad%20id/sessions")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Persist transcripts for two A sessions and one B session.
+        session::save_session(&state.session_dir, &a1, &[MessageParam::user("alpha one"), MessageParam::assistant("ok")]).unwrap();
+        session::save_session(&state.session_dir, &a2, &[MessageParam::user("alpha two"), MessageParam::assistant("ok")]).unwrap();
+        let b1_created = create_project_session(&app, &project_b_id).await;
+        let b1 = b1_created["id"].as_str().unwrap().to_string();
+        session::save_session(&state.session_dir, &b1, &[MessageParam::user("beta one"), MessageParam::assistant("ok")]).unwrap();
+
+        // Unfiltered list returns everything with project fields.
+        let (st, list) = send(&app, get("/api/sessions")).await;
+        assert_eq!(st, StatusCode::OK);
+        let rows = list["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            let id = row["id"].as_str().unwrap();
+            let (expected_id, expected_name) = if id == b1 {
+                (project_b_id.as_str(), "B")
+            } else {
+                (project_a_id.as_str(), "A")
+            };
+            assert_eq!(row["project_id"], expected_id, "{row}");
+            assert_eq!(row["project_name"], expected_name, "{row}");
+        }
+
+        // project_id filter.
+        let (st, filtered) = send(&app, get(&format!("/api/sessions?project_id={project_a_id}"))).await;
+        assert_eq!(st, StatusCode::OK);
+        let ids: Vec<&str> = filtered["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&a1.as_str()) && ids.contains(&a2.as_str()));
+        let (st, filtered_b) = send(&app, get(&format!("/api/sessions?project_id={project_b_id}"))).await;
+        assert_eq!(st, StatusCode::OK);
+        let ids_b: Vec<&str> = filtered_b["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids_b, vec![b1.as_str()]);
+        let (st, unknown) = send(&app, get("/api/sessions?project_id=nope")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(unknown["sessions"].as_array().unwrap().len(), 0);
+
+        // Detail fields.
+        let (st, detail) = send(&app, get(&format!("/api/sessions/{b1}"))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(detail["project_id"], project_b_id);
+        assert_eq!(detail["project_name"], "B");
+        assert_eq!(detail["cwd"], dir_b.display().to_string());
+        assert_eq!(detail["messages"].as_array().unwrap().len(), 2);
+
+        // Project stats: session_count counts real sessions (union of transcript/meta files).
+        let (st, list) = send(&app, get("/api/projects")).await;
+        assert_eq!(st, StatusCode::OK);
+        let projects = list["projects"].as_array().unwrap();
+        let a_row = projects.iter().find(|p| p["id"] == project_a_id.as_str()).unwrap();
+        let b_row = projects.iter().find(|p| p["id"] == project_b_id.as_str()).unwrap();
+        let default_row = projects.iter().find(|p| p["is_default"] == true).unwrap();
+        assert_eq!(a_row["session_count"], 2);
+        assert_eq!(b_row["session_count"], 1);
+        assert_eq!(default_row["session_count"], 0);
+        assert_eq!(a_row["vuln_count"], 0);
+        assert_eq!(a_row["traffic_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn post_message_requires_session_meta_and_supports_project_id_compat_body() {
+        let dir = TempDir::new("project-api-messages");
+        let dir_a = make_dir(&dir, "cwd-a");
+        let dir_b = make_dir(&dir, "cwd-b");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            end_turn_reply("reply one"),
+            end_turn_reply("reply two"),
+            end_turn_reply("unused title 1"),
+            end_turn_reply("unused title 2"),
+            end_turn_reply("unused title 3"),
+            end_turn_reply("unused title 4"),
+        ]));
+        let state = state_with(&dir, provider, ToolRegistry::new());
+        let app = crate::web::router(Arc::clone(&state));
+        let project_a = create_project(&app, "A", Some(&dir_a)).await;
+        let project_a_id = project_a["id"].as_str().unwrap().to_string();
+        let project_b = create_project(&app, "B", Some(&dir_b)).await;
+        let project_b_id = project_b["id"].as_str().unwrap().to_string();
+
+        // Unknown session without meta and without body project_id → 400.
+        let (st, body) = send(
+            &app,
+            post_json("/api/sessions/unknown-session/messages", json!({"content": "hello"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("project_id is required"), "{body}");
+
+        // Compatibility path: explicit body project_id creates meta with project cwd/project.
+        let compat_id = "compat-session";
+        let seq = state.slot(compat_id).events.last_seq();
+        let (st, body) = send(
+            &app,
+            post_json(
+                &format!("/api/sessions/{compat_id}/messages"),
+                json!({"content": "compat hello", "project_id": project_a_id}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["accepted"], "started");
+        wait_for_done(&state, compat_id, seq).await;
+        let compat_meta = session_meta::load(&state.session_dir, compat_id).unwrap();
+        assert_eq!(compat_meta.project_id.as_deref(), Some(project_a_id.as_str()));
+        assert_eq!(compat_meta.cwd, dir_a.display().to_string());
+        assert_eq!(compat_meta.title, "compat hello");
+
+        // Unknown body project_id → 404 before creating meta.
+        let (st, body) = send(
+            &app,
+            post_json(
+                "/api/sessions/no-project-msg/messages",
+                json!({"content": "hi", "project_id": "missing-project"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+        assert!(session_meta::load(&state.session_dir, "no-project-msg").is_none());
+
+        // Existing meta (created under B) keeps its project_id/cwd even if the body passes A.
+        let created = create_project_session(&app, &project_b_id).await;
+        let b_id = created["id"].as_str().unwrap().to_string();
+        let before_meta = session_meta::load(&state.session_dir, &b_id).unwrap();
+        let seq = state.slot(&b_id).events.last_seq();
+        let (st, body) = send(
+            &app,
+            post_json(
+                &format!("/api/sessions/{b_id}/messages"),
+                json!({"content": "existing meta", "project_id": project_a_id}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        wait_for_done(&state, &b_id, seq).await;
+        let after_meta = session_meta::load(&state.session_dir, &b_id).unwrap();
+        assert_eq!(after_meta.project_id.as_deref(), Some(project_b_id.as_str()));
+        assert_eq!(after_meta.cwd, dir_b.display().to_string());
+        assert_eq!(after_meta.created_at_ms, before_meta.created_at_ms);
+
+        // The completed sessions are listed with the right projects.
+        let (st, list) = send(&app, get("/api/sessions")).await;
+        assert_eq!(st, StatusCode::OK);
+        let rows = list["sessions"].as_array().unwrap();
+        let compat_row = rows.iter().find(|r| r["id"] == compat_id).unwrap();
+        assert_eq!(compat_row["project_id"], project_a_id);
+        let b_row = rows.iter().find(|r| r["id"] == b_id.as_str()).unwrap();
+        assert_eq!(b_row["project_id"], project_b_id);
+    }
+
+    #[tokio::test]
+    async fn fork_inherits_project_and_cwd_and_search_filters_by_project() {
+        let dir = TempDir::new("project-api-fork");
+        let dir_a = make_dir(&dir, "cwd-a");
+        let state = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+        let app = crate::web::router(Arc::clone(&state));
+        let project_a = create_project(&app, "A", Some(&dir_a)).await;
+        let project_a_id = project_a["id"].as_str().unwrap().to_string();
+        let project_b = create_project(&app, "B", None).await;
+        let project_b_id = project_b["id"].as_str().unwrap().to_string();
+
+        let orig = create_project_session(&app, &project_a_id).await;
+        let orig_id = orig["id"].as_str().unwrap().to_string();
+        session::save_session(
+            &state.session_dir,
+            &orig_id,
+            &[
+                MessageParam::user("find ZEBRA_TOKEN in project"),
+                MessageParam::assistant("found"),
+            ],
+        )
+        .unwrap();
+
+        // Search supports project_id filtering and returns project fields.
+        let (st, body) = send(
+            &app,
+            get(&format!("/api/sessions/search?q=ZEBRA_TOKEN&project_id={project_a_id}")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1, "{body}");
+        assert_eq!(results[0]["id"], orig_id);
+        assert_eq!(results[0]["project_id"], project_a_id);
+        assert_eq!(results[0]["project_name"], "A");
+        let (st, other) = send(
+            &app,
+            get(&format!("/api/sessions/search?q=ZEBRA_TOKEN&project_id={project_b_id}")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(other["results"].as_array().unwrap().len(), 0);
+        let (st, unfiltered) = send(&app, get("/api/sessions/search?q=ZEBRA_TOKEN")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(unfiltered["results"].as_array().unwrap().len(), 1);
+
+        // Fork inherits project_id and cwd.
+        let (st, forked) = send(
+            &app,
+            post_json(&format!("/api/sessions/{orig_id}/fork"), json!({"message_index": 1})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{forked}");
+        let fork_id = forked["session_id"].as_str().unwrap().to_string();
+        assert_eq!(forked["project_id"], project_a_id);
+        assert_eq!(forked["cwd"], dir_a.display().to_string());
+        let fork_meta = session_meta::load(&state.session_dir, &fork_id).unwrap();
+        assert_eq!(fork_meta.project_id.as_deref(), Some(project_a_id.as_str()));
+        assert_eq!(fork_meta.cwd, dir_a.display().to_string());
+        assert_eq!(fork_meta.forked_from.as_deref(), Some(orig_id.as_str()));
+
+        let (st, filtered) = send(&app, get(&format!("/api/sessions?project_id={project_a_id}"))).await;
+        assert_eq!(st, StatusCode::OK);
+        let ids: Vec<&str> = filtered["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&orig_id.as_str()) && ids.contains(&fork_id.as_str()), "{ids:?}");
+    }
+
+    #[tokio::test]
+    async fn build_context_uses_project_cwd_and_sets_tool_project_id() {
+        let dir = TempDir::new("project-api-context");
+        let dir_a = make_dir(&dir, "cwd-a");
+        let dir_b = make_dir(&dir, "cwd-b");
+        let state = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+        let app = crate::web::router(Arc::clone(&state));
+        let project_a = create_project(&app, "A", Some(&dir_a)).await;
+        let project_a_id = project_a["id"].as_str().unwrap().to_string();
+        let session = create_project_session(&app, &project_a_id).await;
+        let session_id = session["id"].as_str().unwrap().to_string();
+
+        let slot = state.slot(&session_id);
+        let ctx = super::super::runner::build_context(&state, &session_id, &slot).unwrap();
+        assert_eq!(ctx.cwd, dir_a);
+        assert_eq!(ctx.tool_ctx.cwd, dir_a);
+        assert_eq!(ctx.tool_ctx.project_id.as_deref(), Some(project_a_id.as_str()));
+        assert!(
+            ctx.system_prompt.render().contains(&dir_a.display().to_string()),
+            "system prompt carries project cwd: {}",
+            ctx.system_prompt.render()
+        );
+        assert_eq!(ctx.tool_ctx.session_id.as_deref(), Some(session_id.as_str()));
+        // Web-layer usage attribution: shared ledger + main agent type + project name.
+        assert!(ctx.usage_store.is_some(), "build_context wires the shared usage store");
+        assert_eq!(ctx.agent_type.as_deref(), Some("main"));
+        assert_eq!(ctx.project_name.as_deref(), Some("A"));
+        assert!(ctx.session_title.is_none(), "placeholder default title is not snapshotted");
+
+        // Tool execution environment keeps project_id/cwd; subagents inherit via clone.
+        let env = ctx.execution_env();
+        assert_eq!(env.tool_ctx.project_id.as_deref(), Some(project_a_id.as_str()));
+        assert_eq!(env.tool_ctx.cwd, dir_a);
+        let parent = ParentAgentState::from_context(&ctx);
+        let def = ctx.agents.get("general-purpose").expect("builtin general-purpose agent");
+        let child = derive_child_context(&parent, def, "do work", "agent-child");
+        assert_eq!(child.tool_ctx.project_id.as_deref(), Some(project_a_id.as_str()));
+        assert_eq!(child.tool_ctx.cwd, dir_a);
+        assert_eq!(child.cwd, dir_a);
+        assert_eq!(child.project_name.as_deref(), Some("A"));
+        assert!(child.session_title.is_none());
+
+        // Changing project cwd does not alter existing session meta or its context.
+        let (st, patched) = send(
+            &app,
+            patch_json(&format!("/api/projects/{project_a_id}"), json!({"cwd": dir_b.to_string_lossy()})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+        assert_eq!(
+            session_meta::load(&state.session_dir, &session_id).unwrap().cwd,
+            dir_a.display().to_string()
+        );
+        let ctx_existing = super::super::runner::build_context(&state, &session_id, &slot).unwrap();
+        assert_eq!(ctx_existing.cwd, dir_a, "meta.cwd wins over project.cwd");
+        assert_eq!(ctx_existing.tool_ctx.cwd, dir_a);
+        assert_eq!(ctx_existing.tool_ctx.project_id.as_deref(), Some(project_a_id.as_str()));
+
+        // New session under A uses the updated project cwd.
+        let newer = create_project_session(&app, &project_a_id).await;
+        let newer_id = newer["id"].as_str().unwrap().to_string();
+        let slot_new = state.slot(&newer_id);
+        let ctx_new = super::super::runner::build_context(&state, &newer_id, &slot_new).unwrap();
+        assert_eq!(ctx_new.cwd, dir_b);
+        assert_eq!(ctx_new.tool_ctx.cwd, dir_b);
+        assert_eq!(ctx_new.tool_ctx.project_id.as_deref(), Some(project_a_id.as_str()));
+
+        // Empty meta.cwd falls back to the owning project's cwd.
+        let mut meta = session_meta::load(&state.session_dir, &newer_id).unwrap();
+        meta.cwd.clear();
+        session_meta::save(&state.session_dir, &meta).unwrap();
+        let ctx_proj_cwd = super::super::runner::build_context(&state, &newer_id, &slot_new).unwrap();
+        assert_eq!(ctx_proj_cwd.cwd, dir_b, "project.cwd used when meta.cwd is empty");
+        assert_eq!(ctx_proj_cwd.tool_ctx.cwd, dir_b);
+
+        // configure_ctx on a reused context keeps its cwd and sets project id.
+        let mut reused = ctx_existing;
+        super::super::runner::configure_ctx(&state, &session_id, &slot, &mut reused);
+        assert_eq!(reused.cwd, dir_a);
+        assert_eq!(reused.tool_ctx.cwd, dir_a);
+        assert_eq!(reused.tool_ctx.project_id.as_deref(), Some(project_a_id.as_str()));
+        assert!(reused.usage_store.is_some());
+        assert_eq!(reused.agent_type.as_deref(), Some("main"));
+        assert_eq!(reused.project_name.as_deref(), Some("A"));
+
+        // A real session title is snapshotted on the next configure_ctx and inherited by
+        // derived subagent contexts.
+        let mut titled = session_meta::load(&state.session_dir, &session_id).unwrap();
+        titled.title = "项目 A 会话标题".into();
+        session_meta::save(&state.session_dir, &titled).unwrap();
+        super::super::runner::configure_ctx(&state, &session_id, &slot, &mut reused);
+        assert_eq!(reused.session_title.as_deref(), Some("项目 A 会话标题"));
+        let titled_parent = ParentAgentState::from_context(&reused);
+        let titled_child = derive_child_context(
+            &titled_parent,
+            reused.agents.get("general-purpose").expect("builtin general-purpose agent"),
+            "do work",
+            "agent-titled",
+        );
+        assert_eq!(titled_child.project_name.as_deref(), Some("A"));
+        assert_eq!(titled_child.session_title.as_deref(), Some("项目 A 会话标题"));
+    }
+
+    #[tokio::test]
+    async fn web_state_migrates_legacy_sessions_to_default_project() {
+        let dir = TempDir::new("project-api-migrate");
+        let session_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&session_dir).unwrap();
+
+        // 4 legacy sessions with old meta files (project_id absent), 4 with no meta at all.
+        let mut legacy_ids = Vec::new();
+        for index in 0..4 {
+            let id = format!("legacy-meta-{index}");
+            session::save_session(
+                &session_dir,
+                &id,
+                &[MessageParam::user(format!("legacy question {index}")), MessageParam::assistant("ok")],
+            )
+            .unwrap();
+            // Simulate a pre-project meta file (no project_id key at all).
+            let legacy_meta = json!({
+                "id": id,
+                "title": format!("Legacy {index}"),
+                "custom_title": index == 0,
+                "title_auto": true,
+                "title_user_messages": 0,
+                "cwd": "",
+                "created_at_ms": 1000,
+                "updated_at_ms": 2000,
+                "forked_from": null,
+            });
+            std::fs::write(
+                session_meta::meta_path(&session_dir, &id),
+                serde_json::to_vec_pretty(&legacy_meta).unwrap(),
+            )
+            .unwrap();
+            let parsed = session_meta::load(&session_dir, &id).unwrap();
+            assert!(parsed.project_id.is_none(), "old meta deserializes with project_id=None");
+            legacy_ids.push(id);
+        }
+        for index in 0..4 {
+            let id = format!("legacy-nometa-{index}");
+            session::save_session(
+                &session_dir,
+                &id,
+                &[MessageParam::user(format!("derive question {index}")), MessageParam::assistant("ok")],
+            )
+            .unwrap();
+            legacy_ids.push(id);
+        }
+
+        // Constructing WebState initializes the default project and migrates all 8 sessions.
+        let state = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+        let default_id = state
+            .projects
+            .default_project_id()
+            .expect("default project initialized");
+        assert_eq!(state.projects.list().len(), 1);
+        assert!(session_dir.join("projects.json").exists());
+
+        for id in &legacy_ids {
+            let meta = session_meta::load(&session_dir, id).expect("migrated meta exists");
+            assert_eq!(meta.project_id.as_deref(), Some(default_id.as_str()), "{id}");
+            assert_eq!(meta.cwd, dir.path().display().to_string(), "{id}");
+            assert!(session::transcript_path(&session_dir, id).unwrap().exists());
+        }
+        let first = session_meta::load(&session_dir, "legacy-meta-0").unwrap();
+        assert_eq!(first.title, "Legacy 0");
+        assert!(first.custom_title);
+        assert_eq!(first.created_at_ms, 1000, "existing timestamps preserved");
+        let derived = session_meta::load(&session_dir, "legacy-nometa-0").unwrap();
+        assert_eq!(derived.title, "derive question 0");
+        assert!(derived.title_auto);
+
+        // List exposes migrated sessions under the default project.
+        let app = crate::web::router(Arc::clone(&state));
+        let (st, filtered) = send(&app, get(&format!("/api/sessions?project_id={default_id}"))).await;
+        assert_eq!(st, StatusCode::OK, "{filtered}");
+        assert_eq!(filtered["sessions"].as_array().unwrap().len(), 8);
+        for row in filtered["sessions"].as_array().unwrap() {
+            assert_eq!(row["project_id"], default_id);
+            assert_eq!(row["project_name"], "默认项目");
+        }
+
+        // Migration is idempotent across restarts.
+        let state_again = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+        assert_eq!(state_again.projects.default_project_id().as_deref(), Some(default_id.as_str()));
+        for id in &legacy_ids {
+            let meta = session_meta::load(&session_dir, id).unwrap();
+            assert_eq!(meta.project_id.as_deref(), Some(default_id.as_str()), "{id}");
+            assert_eq!(meta.cwd, dir.path().display().to_string(), "{id}");
+        }
+        assert_eq!(session_meta::load(&session_dir, "legacy-meta-0").unwrap().created_at_ms, 1000);
+    }
+}

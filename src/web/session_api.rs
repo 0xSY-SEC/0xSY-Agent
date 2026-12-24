@@ -99,8 +99,19 @@ async fn rename_session(
         meta.id = id.clone();
         meta.title = title.to_string();
         meta.custom_title = true;
+        meta.title_auto = true;
+        let valid_project = meta
+            .project_id
+            .as_deref()
+            .is_some_and(|project_id| state.projects.get(project_id).is_some());
+        if !valid_project {
+            meta.project_id = state.session_project_id(Some(&meta));
+        }
         if meta.cwd.is_empty() {
-            meta.cwd = state.cwd.to_string_lossy().into_owned();
+            meta.cwd = state
+                .effective_session_cwd(Some(&meta))
+                .to_string_lossy()
+                .into_owned();
         }
         meta.updated_at_ms = session_meta::now_unix_ms();
         if let Err(err) = session_meta::save(&state.session_dir, &meta) {
@@ -177,6 +188,10 @@ async fn search_sessions(
         .filter(|n| *n > 0)
         .unwrap_or(30)
         .min(100);
+    let project_filter = query
+        .get("project_id")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
 
     let needle_lower = q.to_lowercase();
     let needle_chars = q.chars().count();
@@ -219,6 +234,12 @@ async fn search_sessions(
             break;
         }
         let meta = session_meta::load(&state.session_dir, &id);
+        let effective_project_id = state.session_project_id(meta.as_ref());
+        if let Some(filter) = project_filter.as_deref() {
+            if effective_project_id.as_deref() != Some(filter) {
+                continue;
+            }
+        }
         // Read line by line, skipping malformed JSON lines instead of dropping the session.
         let Ok(raw_text) = std::fs::read_to_string(&path) else {
             continue;
@@ -270,12 +291,15 @@ async fn search_sessions(
             let char_pos = title_match.unwrap_or(0);
             make_snippet(&title, char_pos, needle_chars)
         });
+        let project_name = state.project_name(effective_project_id.as_deref());
         results.push(json!({
             "id": id,
             "title": title,
             "snippet": snippet,
             "updated_at": updated_at,
             "match_count": match_count,
+            "project_id": effective_project_id,
+            "project_name": project_name,
         }));
     }
 
@@ -364,16 +388,26 @@ async fn fork_session(
     // cwd's `--continue` target from the original session.
 
     let now = session_meta::now_unix_ms();
+    let project_id = state.session_project_id(Some(&orig_meta));
+    let cwd = if orig_meta.cwd.trim().is_empty() {
+        state
+            .effective_session_cwd(Some(&orig_meta))
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        orig_meta.cwd.clone()
+    };
     let meta = SessionMeta {
         id: new_id.clone(),
         title: title.clone(),
         custom_title,
         title_auto: true,
         title_user_messages: session_meta::count_user_text_messages(&prefix),
-        cwd: orig_meta.cwd.clone(),
+        cwd,
         created_at_ms: now,
         updated_at_ms: now,
         forked_from: Some(id.clone()),
+        project_id,
     };
     if let Err(err) = session_meta::save(&state.session_dir, &meta) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
@@ -383,6 +417,8 @@ async fn fork_session(
         "session_id": new_id,
         "title": title,
         "copied_messages": prefix.len(),
+        "project_id": meta.project_id,
+        "cwd": meta.cwd,
     }))
     .into_response()
 }
@@ -556,9 +592,10 @@ mod tests {
     }
 
     fn app_for(state: &Arc<WebState>) -> Router {
-        // Mirror production merge order: session_api before api's `/api/{*rest}` catch-all.
+        // Mirror production merge order: management + project routes before api's catch-all.
         Router::new()
             .merge(super::router())
+            .merge(super::super::project_api::router())
             .merge(super::super::api::router())
             .with_state(Arc::clone(state))
     }
@@ -587,6 +624,16 @@ mod tests {
         let val: Value = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes)}));
         (status, val)
+    }
+
+    /// Create a session under the default project through the project API.
+    async fn create_session(app: &Router) -> String {
+        let (st, list) = send(app, get_req("/api/projects")).await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        let project_id = list["projects"][0]["id"].as_str().expect("default project id").to_string();
+        let (st, body) = send(app, post_empty(&format!("/api/projects/{project_id}/sessions"))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        body["id"].as_str().expect("session id").to_string()
     }
 
     async fn wait_until(mut cond: impl FnMut() -> bool, timeout: Duration) -> bool {
@@ -629,7 +676,7 @@ mod tests {
         ]));
         let state = state_with(test_config(&dir), provider.clone(), ToolRegistry::new());
         let app = app_for(&state);
-        let id = session::new_session_id();
+        let id = create_session(&app).await;
 
         // Invalid ids and invalid titles → 400.
         let (st, _) = send(&app, post_req("/api/sessions/bad%20id/rename", json!({"title":"x"}))).await;
@@ -736,7 +783,7 @@ mod tests {
         ]));
         let state = state_with(test_config(&dir), provider.clone(), ToolRegistry::new());
         let app = app_for(&state);
-        let id = session::new_session_id();
+        let id = create_session(&app).await;
 
         let before = state.slot(&id).events.last_seq();
         let (st, body) = send(
@@ -791,6 +838,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn web_run_records_usage_with_project_title_and_run_id_and_auto_title_usage() {
+        let dir = TempDir::new("web-usage-attribution");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            end_turn_reply("好的，已排查登录报错。"),
+            end_turn_reply("「登录报错排查」"),
+        ]));
+        let state = state_with(test_config(&dir), provider.clone(), ToolRegistry::new());
+        let app = app_for(&state);
+        let id = create_session(&app).await;
+
+        // Give the session a real title before the run so configure_ctx snapshots it.
+        let mut meta = session_meta::load(&state.session_dir, &id).unwrap();
+        meta.title = "登录报错排查".to_string();
+        session_meta::save(&state.session_dir, &meta).unwrap();
+        let project_id = meta.project_id.clone().expect("session belongs to a project");
+        let project_name = state.projects.get(&project_id).unwrap().name;
+
+        let before = state.slot(&id).events.last_seq();
+        let (st, body) = send(
+            &app,
+            post_req(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "登录报错 token 过期怎么修"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        wait_for_done(&state, &id, before).await;
+
+        // The background auto-title call records a `title.auto` usage entry after its debounce.
+        let title_recorded = wait_until(
+            || {
+                state
+                    .usage
+                    .query_all(&crate::usage::UsageFilter::default())
+                    .iter()
+                    .any(|record| record.source == crate::usage::UsageSource::TitleAuto)
+            },
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(title_recorded, "auto-title usage record was not written");
+
+        let records = state.usage.query_all(&crate::usage::UsageFilter::default());
+        let main = records
+            .iter()
+            .find(|record| record.source == crate::usage::UsageSource::ChatMain)
+            .expect("chat.main usage record");
+        assert_eq!(main.agent_id.as_deref(), Some("main"));
+        assert_eq!(main.agent_type.as_deref(), Some("main"));
+        assert_eq!(main.session_id.as_deref(), Some(id.as_str()));
+        assert_eq!(main.session_title.as_deref(), Some("登录报错排查"));
+        assert_eq!(main.run_id.as_deref(), Some("r-1"));
+        assert_eq!(main.project_id.as_deref(), Some(project_id.as_str()));
+        assert_eq!(main.project_name.as_deref(), Some(project_name.as_str()));
+
+        let title = records
+            .iter()
+            .find(|record| record.source == crate::usage::UsageSource::TitleAuto)
+            .expect("title.auto usage record");
+        assert_eq!(title.agent_id.as_deref(), Some("auto-title"));
+        assert_eq!(title.agent_type.as_deref(), Some("system"));
+        assert_eq!(title.session_id.as_deref(), Some(id.as_str()));
+        assert_eq!(title.session_title.as_deref(), Some("登录报错排查"));
+        assert_eq!(title.run_id.as_deref(), Some("r-1"));
+        assert_eq!(title.project_id.as_deref(), Some(project_id.as_str()));
+        assert_eq!(title.project_name.as_deref(), Some(project_name.as_str()));
+        assert_eq!(title.requested_model, "test-model");
+        assert_eq!(title.model, "test-model");
+        assert_eq!(title.turn, None);
+    }
+
+    #[tokio::test]
     async fn auto_title_refreshes_after_later_user_correction_and_skips_without_new_user_turn() {
         let dir = TempDir::new("auto-title-refresh");
         let provider = Arc::new(ScriptedProvider::new(vec![
@@ -821,6 +941,7 @@ mod tests {
             created_at_ms: now,
             updated_at_ms: now,
             forked_from: None,
+            project_id: state.projects.default_project_id(),
         };
         session_meta::save(&state.session_dir, &meta).unwrap();
 
@@ -1288,7 +1409,7 @@ mod tests {
         ]));
         let state = state_with(test_config(&dir), provider.clone(), ToolRegistry::new());
         let app = app_for(&state);
-        let id = session::new_session_id();
+        let id = create_session(&app).await;
         let (att_dir, img_bytes) = write_test_image(&id, "att-img-1");
 
         // Bad attachment ids → 400; missing file → 400; empty content without attachments → 400.
@@ -1369,7 +1490,7 @@ mod tests {
         let gated_llm: Arc<dyn LlmProvider> = gated.clone();
         let state2 = state_with(test_config(&dir), gated_llm, ToolRegistry::new());
         let app2 = app_for(&state2);
-        let sid2 = session::new_session_id();
+        let sid2 = create_session(&app2).await;
         let (att_dir2, _) = write_test_image(&sid2, "att-img-2");
 
         let seq0 = state2.slot(&sid2).events.last_seq();
@@ -1516,7 +1637,7 @@ mod tests {
         let provider_llm: Arc<dyn LlmProvider> = provider.clone();
         let state = state_with(test_config(&dir), provider_llm, ToolRegistry::new());
         let app = app_for(&state);
-        let id = session::new_session_id();
+        let id = create_session(&app).await;
         let before = state.slot(&id).events.last_seq();
 
         let (st, body) = send(

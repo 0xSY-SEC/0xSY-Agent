@@ -210,6 +210,7 @@ mod tests {
                 resource_type: None,
                 state: TrafficState::Complete,
                 session_id: None,
+                project_id: None,
                 instance_key: None,
                 source: "browser".into(),
                 owner: None,

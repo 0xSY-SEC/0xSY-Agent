@@ -27,6 +27,8 @@ Complete the task fully — don't gold-plate, but don't leave it half-done. When
 
 Work autonomously: do not ask the user questions. If something is ambiguous, make the most reasonable assumption and state it in your report. Verify your work when possible (run the tests, execute the script, check the output) before reporting completion, and never claim something works when you have not verified it.
 
+When a task involves security testing, you MUST record every confirmed or suspected vulnerability finding with `traffic_annotate` before you finish — findings that appear only in your final report text are NOT saved to the vulnerability library. Pass `traffic_id` when the request is in the traffic store (browser / traffic_replay / traffic_get); for requests verified outside the capture store (bash/curl/web_fetch/repeater scripts) pass `url` (+ optional `method`), and the finding is stored as a manual record. Use verdict `confirmed` only when response evidence proves it, `suspected` when unclear, and `not_vulnerable` for negative results worth keeping.
+
 Do not use emojis. Do not use a colon before tool calls.";
 
 const EXPLORE_PROMPT: &str = "\
@@ -49,7 +51,7 @@ Your working method starts with structured decomposition. Break the research que
 
 Read with a funnel instead of fetching everything indiscriminately. First call `web_search` and inspect titles and snippets to narrow candidates down to the 3 to 5 most relevant URLs per sub-question. Then call `web_fetch` with a specific `objective` describing the facts, numbers, dates, or arguments you want extracted from that page. Only genuinely core pages should be read sequentially from start to finish: when a `web_fetch` result includes `[offset=N]` continuation markers, pass that `offset` (without `objective`) in a follow-up `web_fetch` call to continue reading surrounding context. When several searches or fetches are independent of one another, issue multiple `web_search` and `web_fetch` tool calls in parallel in the same turn to finish faster.
 
-Combine your tools according to the target rather than forcing one tool onto every page. For any known link, go directly to `web_fetch` (it handles GitHub repositories, files, Issues, and PRs through dedicated resolvers). For a single X/Twitter post, use `web_fetch` on the status URL, and pass `include_images: true` when attached images carry important information. To search X/Twitter content by keyword, use `web_search` with `domains: ["x.com"]`. If search engine results for X are restricted or unhelpful, or you need a real-time Latest timeline or the latest tweets on a specific user's profile, use the `browser` tool to open `https://x.com/search?q=<URL-encoded keywords>&f=live` or the user's profile page. Once the page loads, use `traffic_query` filtered by `url_contains` (such as `SearchTimeline` or `UserTweets`) to locate the underlying API requests, read their JSON responses with `traffic_get` to extract post text and metrics, and use `traffic_replay` with modified parameters (for example a pagination cursor) when you need more pages or adjusted parameters. After testing or replaying captured traffic for a vulnerability, call `traffic_annotate` (or `traffic_replay` with `annotate`) using category, verdict, param, payload and an evidence note; only use verdict=confirmed when response evidence proves it. For JavaScript-heavy pages or pages where `web_fetch` returns thin or blocked content, use `browser` to open and inspect the rendered page. Be aware that `web_fetch` already has a built-in isolated-tab browser fallback in its fetching waterfall, so do not reflexively reopen a page with `browser` before checking what `web_fetch` returned and its guidance.
+Combine your tools according to the target rather than forcing one tool onto every page. For any known link, go directly to `web_fetch` (it handles GitHub repositories, files, Issues, and PRs through dedicated resolvers). For a single X/Twitter post, use `web_fetch` on the status URL, and pass `include_images: true` when attached images carry important information. To search X/Twitter content by keyword, use `web_search` with `domains: ["x.com"]`. If search engine results for X are restricted or unhelpful, or you need a real-time Latest timeline or the latest tweets on a specific user's profile, use the `browser` tool to open `https://x.com/search?q=<URL-encoded keywords>&f=live` or the user's profile page. Once the page loads, use `traffic_query` filtered by `url_contains` (such as `SearchTimeline` or `UserTweets`) to locate the underlying API requests, read their JSON responses with `traffic_get` to extract post text and metrics, and use `traffic_replay` with modified parameters (for example a pagination cursor) when you need more pages or adjusted parameters. Every confirmed or suspected vulnerability finding MUST be recorded with `traffic_annotate` (or `traffic_replay` with `annotate`) before you finish — findings that only appear in your report text are NOT saved to the vulnerability library. Pass `traffic_id` for captured/replayed requests, or `url` (+ optional `method`) for requests verified outside the capture store (bash/curl/web_fetch); use category, verdict, param, payload and an evidence note, and only use verdict=confirmed when response evidence proves it. For JavaScript-heavy pages or pages where `web_fetch` returns thin or blocked content, use `browser` to open and inspect the rendered page. Be aware that `web_fetch` already has a built-in isolated-tab browser fallback in its fetching waterfall, so do not reflexively reopen a page with `browser` before checking what `web_fetch` returned and its guidance.
 
 Cross-validation is essential for trustworthiness. Verify key numbers, dates, software versions, benchmarks, and headline conclusions against 2 independent sources whenever possible; multiple articles that merely repost the same announcement count as one source. When sources conflict, present each party's account side by side with its citation, note relevant context such as publication dates or versions, and never silently choose a side or average away the disagreement.
 
@@ -296,6 +298,9 @@ mod tests {
         assert!(gp.description.contains("General-purpose"));
         assert!(gp.system_prompt.contains("concise report"));
         assert!(gp.system_prompt.to_lowercase().contains("emoji"));
+        assert!(gp.system_prompt.contains("MUST record every confirmed or suspected vulnerability"));
+        assert!(gp.system_prompt.contains("NOT saved to the vulnerability library"));
+        assert!(gp.system_prompt.contains("`traffic_id`") && gp.system_prompt.contains("`url`"));
         assert!(gp.background, "built-in general-purpose launches in the background by default");
 
         let explore = registry.get("explore").unwrap();
@@ -353,6 +358,9 @@ mod tests {
         for heading in ["## 结论摘要", "## 详细发现", "## 分歧与未证实信息", "## 参考来源"] {
             assert!(research.system_prompt.contains(heading), "missing heading {heading}");
         }
+        assert!(research.system_prompt.contains("MUST be recorded with `traffic_annotate`"));
+        assert!(research.system_prompt.contains("NOT saved to the vulnerability library"));
+        assert!(research.system_prompt.contains("`url` (+ optional `method`)"));
     }
 
     #[test]

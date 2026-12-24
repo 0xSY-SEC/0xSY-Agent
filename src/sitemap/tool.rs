@@ -58,7 +58,7 @@ fn check_input(input: &Value) -> Result<(), String> {
             "invalid action {shown} (expected one of overview, list_groups, list_endpoints, list_scripts, endpoint_context)"
         ));
     }
-    for key in ["browser_instance", "session_id", "owner", "site", "script", "q", "path_prefix", "prefix"] {
+    for key in ["browser_instance", "session_id", "owner", "site", "script", "q", "path_prefix", "prefix", "project_id"] {
         if let Some(v) = input.get(key).filter(|v| !v.is_null())
             && !v.is_string()
         {
@@ -189,6 +189,7 @@ impl Tool for SiteMapTool {
                 },
                 "browser_instance": { "type": "string", "description": "Pool instance key or session id (optional)." },
                 "session_id": { "type": "string", "description": "Session id filter (defaults to caller session_id)." },
+                "project_id": { "type": "string", "description": "Project id filter (defaults to caller project_id)." },
                 "owner": { "type": "string", "description": "Owner filter: 'self' uses caller_id, or an explicit owner id." },
                 "site": { "type": "string", "description": "Site origin or host substring filter." },
                 "source": { "type": "string", "enum": ["all", "js_only", "requested_only"], "description": "Endpoint source filter (default all)." },
@@ -257,6 +258,20 @@ impl Tool for SiteMapTool {
         let bi_ref = bi.as_deref();
         let sid_ref = session_id.as_deref();
         let site_param = non_empty_str(&input, "site");
+        // Project scope: explicit input first, then the caller's project (unless the caller
+        // narrowed to an explicit browser_instance, mirroring the session_id behaviour).
+        let project_id = if bi.is_some() {
+            non_empty_str(&input, "project_id")
+        } else {
+            non_empty_str(&input, "project_id").or_else(|| {
+                ctx.project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+            })
+        };
+        let project_ref = project_id.as_deref();
 
         let owner_filter: Option<String> = match non_empty_str(&input, "owner") {
             Some(o) if o == "self" => ctx
@@ -313,6 +328,7 @@ impl Tool for SiteMapTool {
                     sort: non_empty_str(&input, "sort").unwrap_or_else(|| "count".to_string()),
                     offset,
                     limit,
+                    project_id: project_id.clone(),
                 };
                 match store.tree_json(Some(pool.as_ref()), &params) {
                     Ok(v) => Ok(ToolResult::ok(to_bounded_string(v, "entries"))),
@@ -320,7 +336,7 @@ impl Tool for SiteMapTool {
                 }
             }
             "overview" => {
-                let summaries = store.site_summaries(bi_ref, sid_ref, site_param.as_deref());
+                let summaries = store.site_summaries_filtered(bi_ref, sid_ref, site_param.as_deref(), project_ref);
                 let sites: Vec<Value> = summaries
                     .iter()
                     .map(|s| {
@@ -345,7 +361,7 @@ impl Tool for SiteMapTool {
                 Ok(ToolResult::ok(to_bounded_string(v, "sites")))
             }
             "list_endpoints" | "list_scripts" => {
-                let summaries = store.site_summaries(bi_ref, sid_ref, site_param.as_deref());
+                let summaries = store.site_summaries_filtered(bi_ref, sid_ref, site_param.as_deref(), project_ref);
                 if site_param.is_none() && summaries.len() > 1 {
                     let hint = "Multiple sites are in scope; call again with site='<host>' (see candidate_sites) to list its endpoints/scripts.";
                     let v = json!({
@@ -357,7 +373,7 @@ impl Tool for SiteMapTool {
                     return Ok(ToolResult::ok(to_bounded_string(v, "candidate_sites")));
                 }
 
-                let chosen_key = store.resolve_site_key(bi_ref, sid_ref, site_param.as_deref());
+                let chosen_key = store.resolve_site_key_filtered(bi_ref, sid_ref, site_param.as_deref(), project_ref);
                 let default_limit: u64 = if action == "list_scripts" { 50 } else { 60 };
                 let limit = input
                     .get("limit")
@@ -385,7 +401,7 @@ impl Tool for SiteMapTool {
                 };
 
                 let site_origin = store
-                    .site_summaries(bi_ref, sid_ref, None)
+                    .site_summaries_filtered(bi_ref, sid_ref, None, project_ref)
                     .into_iter()
                     .find(|s| s.site_key == chosen_key)
                     .map(|s| s.origin)
@@ -586,7 +602,7 @@ impl Tool for SiteMapTool {
                     .and_then(Value::as_u64)
                     .unwrap_or(60)
                     .clamp(1, 200) as usize;
-                let sites = store.site_summaries(bi_ref, sid_ref, site_param.as_deref());
+                let sites = store.site_summaries_filtered(bi_ref, sid_ref, site_param.as_deref(), project_ref);
                 let ep_queries: Vec<String> = input
                     .get("endpoints")
                     .and_then(Value::as_array)

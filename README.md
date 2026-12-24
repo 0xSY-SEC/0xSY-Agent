@@ -1,6 +1,6 @@
 # 0xSY-Agent
 
-> 一个用 **Rust** 原生实现的「主 Agent + 子 Agent」通用智能体平台：面向复杂任务编排与安全测试/渗透实战，内置 **多 Agent 隔离浏览器控制**、**Burp 风格抓包与重放**、**人机接管（HITL）**、**多模态工具结果**、**MCP（stdio + Streamable HTTP）**、**跨会话长期记忆** 、**多源联网搜索与网页抓取**、**浏览器 JS URL 路径路线图（AI 可读入口）** 与基于 **Next.js 16 + shadcn/ui** 的多模块控制台。
+> 一个用 **Rust** 原生实现的「主 Agent + 子 Agent」通用智能体平台：面向复杂任务编排与安全测试/渗透实战，内置 **多 Agent 隔离浏览器控制**、**Burp 风格抓包与重放**、**人机接管（HITL）**、**多模态工具结果**、**MCP（stdio + Streamable HTTP）**、**跨会话长期记忆** 、**多源联网搜索与网页抓取**、**浏览器 JS URL 路径路线图（AI 可读入口）**、**逐次 AI Token 用量账本与用量看板** 与基于 **Next.js 16 + shadcn/ui** 的多模块控制台。
 
 ![Rust](https://img.shields.io/badge/Rust-edition%202024-orange?logo=rust)
 ![axum](https://img.shields.io/badge/axum-0.8-blue)
@@ -55,6 +55,13 @@
 ---
 
 ## 核心特性
+
+### 项目化工作区（Project，先项目后对话）
+- **项目是一等容器**：会话必须归属项目，Web 端先在 `/projects/` 或侧栏 ProjectSwitcher 创建/选择项目，再在项目下新建对话；`POST /api/projects/{id}/sessions` 返回带 `project_id` 的会话，旧 `POST /api/sessions` 无 `project_id` 返回 400。
+- **项目工作目录**：每个项目有独立 `cwd`（默认服务启动目录），新会话继承该目录；Agent 文件工具、系统提示词环境和项目长期记忆 `.0xsy/memory` 跟随项目隔离；已有会话保留自己的 `meta.cwd`。
+- **项目数据筛选**：漏洞 `project_id`、流量 `project_id`、站点地图 `project_ids`、后台任务派生项目；`/vulns/`、`/traffic/`、`/tasks/`、路径图均支持「当前项目 / 全部项目 / 未归属 / 具体项目」筛选，HAR 导出按项目过滤。
+- **历史迁移与删除语义**：启动时会把无项目旧会话、旧漏洞/流量/站点地图幂等归入「默认项目」；非空项目默认 409，`force=true` 删除会话并将关联证据转「未归属」，`purge=true` 才物理删除项目数据。默认项目也可以删除：删除默认项目且还有其他项目时自动提升一个项目为默认；删掉最后一个项目后保持 0 项目（重启也不会自动重建），由用户新建项目。新建的 meta-only 会话立即出现在会话列表，项目卡片会话数与侧栏一致。
+- **项目 API**：`GET/POST /api/projects`、`GET/PATCH/DELETE /api/projects/{id}`、`GET /api/projects/{id}/overview`、项目统计（会话/漏洞/流量数）与项目化会话/漏洞/流量/任务/站点接口（详见开发设计文档 §16.22 与 `项目化改造方案.md`）。
 
 ### 1. 主 Agent + 子 Agent 原生编排
 - **一个循环，多个实例**：子 Agent 与主 Agent 共用同一套 `agent_loop` 与工具编排器，各自拥有独立的系统提示词、消息历史、工具池与权限上下文。内置 `general-purpose`、`explore` 与联网调研专用的 `research` 三种子 Agent 类型（`research` 内置 `web_search`/`web_fetch`/`browser`/流量工具白名单、无 shell 与写文件权限，默认后台运行，输出带引用的中文报告）。
@@ -111,9 +118,10 @@
 
 ### 6. 流量漏洞标注与漏洞库（AI 测试结论沉淀）
 - **AI 自己写标注**：新增第 20 个内置工具 `traffic_annotate`（以及 `traffic_replay` 可选 `annotate`/`annotate_target`），AI 在分析/重放/验证某条流量后，把漏洞类型（SQL 注入、XSS、SSRF、IDOR、认证绕过、命令注入、路径穿越、文件上传、信息泄露、CSRF、其他）、结论（已确认/可疑/未发现/跳过）、参数、Payload、证据说明写入；固定枚举 + 按 `(traffic_id, category)` upsert，`related_traffic_ids` 关联重放请求，`traffic_get`/`traffic_query` 也会返回已有标注避免重复测试；系统提示词与 `research` 子 Agent/`web-research` Skill 白名单已加引导（仅 `confirmed` 需证据）。
+- **无抓包记录也能入库（url 模式）**：`traffic_annotate` 的 `traffic_id` 改为可选，无 id 时传 `url`（可选 `method` 默认 GET、`path`）即可记录——主 Agent 只派发、子 Agent 用 bash/curl 测出的漏洞不进 `TrafficStore`，此前只能写在报告里；现在按 `method+url+category+param` FNV-1a 合成确定性 id（≥ `MANUAL_TRAFFIC_ID_BASE = 1_000_000_000_000`，< 2^53）幂等 upsert，`POST /api/vulns` 同样支持 url 模式；前端对手动记录显示「手动记录」而不是失效的抓包链接。提示词同步改为强制记录（只写报告不会入库），并要求主 Agent 派发安全测试时必须让子 Agent 记录。
 - **流量页即时可见**：流量表格请求路径后显示 `SQL 注入·确认`、`XSS·可疑` 等徽标（悬停看参数/Payload/说明），工具栏按结论/类型筛选（含“未测试”），详情抽屉新增「AI 测试记录」卡片（类型/结论/置信度/参数/Payload 复制/说明/作者/时间/关联流量跳转）；聊天内嵌流量面板同步显示。
 - **漏洞库页面 `/vulns/`**：侧栏新增「漏洞库」，实时 SSE 看板统计全部/已确认/可疑/未发现/跳过与各类型数量；支持结论/类型/会话/关键词筛选、详情抽屉查看完整证据与关联请求、改结论与删除；新标注到达实时刷新并轻提示。数据持久化在 `<OXSY_HOME>/vulns/vulns.jsonl`，清空流量不会删除漏洞库记录。
-- **REST / SSE**：`GET /api/vulns`（过滤+分页+counts/categories）、`POST/PATCH/DELETE /api/vulns/{id}`（手动/改结论/删除）、`GET /api/vulns/stream` 实时事件。
+- **REST / SSE**：`GET /api/vulns`（过滤+分页+counts/categories）、`POST/PATCH/DELETE /api/vulns/{id}`（手动/改结论/删除；`POST` 需 `traffic_id` 或 `url`）、`GET /api/vulns/stream` 实时事件。
 
 ---
 
@@ -149,6 +157,15 @@
 - **推理强度（effort）**：支持 `none` / `low` / `medium` / `high` / `xhigh` / `max`（与模型目录档位联动）；Skill frontmatter `effort`、Agent frontmatter `effort` 与 `agent` 工具 `effort` 参数分层覆盖。
 - **模型选择器来源渠道标注**：下拉按 `模型名 · 渠道名` 展示（如 `DeepSeek V4.1 Flash · DeepSeek 官方`、`MiniMax-M3.1-Flash · MiniMax (China)`、`DeepSeek1017 · Group`、`Kimi K3.2 Flash · OpenCode Go`），未知渠道自动美化 slug，副标题保留完整模型路由 ID，重名模型一目了然；`/api/meta` 的 `models[]` 附带 `provider` 渠道字段，触发器、顶部模型徽章与侧栏 tooltip 同步显示来源。
 - **JSON Schema 结构化输出**：通过 `POST /api/sessions/{id}/messages` 的 `output_schema` 字段开启，后端注入 `structured_output` 工具并用内置 Schema 校验器校验，不符合时回灌错误自动纠错（有限重试预算），最终返回干净 JSON。
+
+### 11. AI Token 用量监测（逐次调用账本 + `/usage/` 看板）
+- **统一的逐次记录层**：新增 `src/usage.rs`，按主对话、子 Agent、记忆提取、记忆整理、自动标题、上下文压缩（`chat.main` / `chat.subagent` / `memory.extract` / `memory.consolidate` / `title.auto` / `context.compact` / `other`）记录每次成功模型调用的输入、输出、缓存读/写与总 Token。
+- **只在 Provider 成功响应处记一次**：`LlmTurnRequest` 增加 `usage: Option<&UsageMeta>`，`LlmTurnResponse` 增加 `effective_model` / `provider`；Anthropic 与 OpenAI 通道在最终成功响应记录，模型兜底后记实际成功模型，失败与重试失败不产生记录。
+- **谁在消耗**：`AgentContext` 带 `usage_store` / `agent_type` / `run_id` / `project_name` / `session_title`；`agent_loop` 每轮构造 `UsageMeta`（主 Agent `main`，子 Agent 用定义名与 `parent_agent_id`），记忆提取/整理、自动标题与 `autocompact` 各自带来源。
+- **存储**：`<session_dir>/usage/usage.jsonl` append-only JSONL，启动加载并裁剪到最近 365 天 / 200,000 条；支持过滤、分页 `query`、聚合 `overview`（totals / 按模型 / 项目 / 会话 / Agent / 来源 / 按天，UTC+8）、`filters` 与 `export_csv`。
+- **REST**：`GET /api/usage/overview`、`GET /api/usage/records`（`offset`/`limit`，默认 50 最大 500）、`GET /api/usage/filters`、`GET /api/usage/export.csv`；统一支持 `from`/`to`/`project_id`/`unassigned`/`session_id`/`agent_id`/`agent_type`/`model`/`source` 过滤。
+- **页面 `/usage/`「AI 用量监测」**：KPI 卡片（总 Token、输入、输出、缓存读/写、调用次数、命中率）、纯 CSS 每日堆叠柱状图、按模型/项目/会话/Agent/来源 Tabs、调用明细分页、CSV 导出、时间/项目/模型/来源/会话筛选与页面可见时 15s 轮询；侧栏「用量」（Gauge）位于「任务」之后。不引入新图表依赖，静态导出 14 → **15** 个页面。
+- **本期未做**：按模型单价估算费用（方案 §8）与 `/api/usage/stream` 实时 SSE（方案 §5.5），看板走手动刷新 + 轮询。
 
 ---
 
@@ -221,7 +238,7 @@ flowchart TD
 | 17 | `web_search` | 多源联网搜索（Parallel/Exa/AnySearch 免 Key + Tavily/Brave/SearXNG 配 Key），支持 `domains`/`exclude_domains`/`site:`/`recency`/`mode(failover/merge)`，带熔断与域名防截胡 |
 | 18 | `web_fetch` | 网页抓取（GitHub/X/arXiv/公众号专用解析 + 本地正文提取 + BM25 `objective` 抽取 + `offset` 分页 + ETag 缓存 + jina 与浏览器池兜底），`include_images` 可附图给模型看 |
 | 19 | `site_map` | 路径路线图只读查询：`overview` 站点概览 / `list_groups`（按 `prefix` 目录聚合下钻，含 count/hidden/unauthorized/risk_counts）/ `list_endpoints`（`source="js_only"` 找仅在 JS 出现的隐藏接口，按 `script`/`q`/`status`/`path_prefix` 过滤分页）/ `list_scripts` / `endpoint_context`（来源 JS 代码片段）；24KB 输出上限，默认按会话隔离，显式 `browser_instance` 优先 |
-| 20 | `traffic_annotate` | 记录 AI 对某条抓包流量的安全测试结论：`traffic_id` + `category`（`sqli/xss/ssrf/idor/auth_bypass/cmd_injection/path_traversal/upload/info_leak/csrf/other`）+ `verdict`（`confirmed/suspected/not_vulnerable/skipped`），可带 `confidence/param/payload/note/related_traffic_ids`；按 `(traffic_id, category)` upsert 并持久化到 `<OXSY_HOME>/vulns/vulns.jsonl`，同时 `traffic_replay` 支持可选 `annotate` + `annotate_target`（original/replay/both），测试并重放后一步写入标注 |
+| 20 | `traffic_annotate` | 记录 AI 对某条请求的安全测试结论：`traffic_id`（可选）或 `url`（+ 可选 `method` 默认 GET、`path`，用于未进抓包的手动测试，合成确定性 id 幂等 upsert） + `category`（`sqli/xss/ssrf/idor/auth_bypass/cmd_injection/path_traversal/upload/info_leak/csrf/other`）+ `verdict`（`confirmed/suspected/not_vulnerable/skipped`），可带 `confidence/param/payload/note/related_traffic_ids`；按 `(traffic_id, category)` upsert 并持久化到 `<OXSY_HOME>/vulns/vulns.jsonl`，同时 `traffic_replay` 支持可选 `annotate` + `annotate_target`（original/replay/both），测试并重放后一步写入标注 |
 
 此外还有按需延迟加载的 **MCP 外部工具**（命名形如 `mcp__<server>__<tool>`，默认走 `tool_search` 发现）与内置/自定义 **斜杠命令 Skill**。
 
@@ -234,14 +251,16 @@ flowchart TD
 | 路由 | 模块 | 主要功能 |
 |---|---|---|
 | `/` | 概览 | 平台工作台入口与运行概况 |
-| `/chat/` | 对话 | Markdown/GFM 渲染、思维链时间线（按 run 隔离排序）、工具调用链、模型与推理档位选择、附件多模态、子 Agent 胶囊与对话抽屉、内嵌流量面板、`ContextMeter`、搜索/重命名/Fork/重试/中断恢复、可拖动「路径路线图」浮窗（浏览器→网站→JS→隐藏 URL 路径） |
-| `/traffic/` | 流量 | 全量抓包表格与实时 SSE、筛选、请求/响应查看、Repeater、复制 cURL/Python、导出 HAR、WS 帧、「发给 Agent 分析」；AI 漏洞标注 chips、结论/类型筛选与详情「AI 测试记录」 |
-| `/vulns/` | 漏洞库 | AI 写入的漏洞/测试结论实时看板：统计卡（已确认/可疑/未发现/跳过）、结论/类型/会话/搜索筛选、证据与 Payload 详情抽屉、关联流量跳转、实时 SSE 与删除/改结论 |
+| `/projects/` | 项目 | 项目管理与项目工作区：项目卡片/统计（会话数、漏洞数、流量数）、新建/编辑/删除（非空 force 确认）、进入项目后按项目工作目录与数据筛选 |
+| `/chat/` | 对话 | Markdown/GFM 渲染、思维链时间线（按 run 隔离排序）、工具调用链、模型与推理档位选择、附件多模态、子 Agent 胶囊与对话抽屉、内嵌流量面板、`ContextMeter`、搜索/重命名/Fork/重试/中断恢复、可拖动「路径路线图」浮窗（浏览器→网站→JS→隐藏 URL 路径）；顶部显示当前项目徽标，无项目时禁止新建对话 |
+| `/traffic/` | 流量 | 全量抓包表格与实时 SSE、项目筛选（当前/全部/未归属）、筛选、请求/响应查看、Repeater、复制 cURL/Python、按项目导出 HAR、WS 帧、「发给 Agent 分析」；AI 漏洞标注 chips、结论/类型筛选与详情「AI 测试记录」 |
+| `/vulns/` | 漏洞库 | AI 写入的漏洞/测试结论实时看板：项目筛选与项目徽标、统计卡（已确认/可疑/未发现/跳过）、结论/类型/会话/搜索筛选、证据与 Payload 详情抽屉、关联流量跳转、实时 SSE 与删除/改结论 |
 | `/agents/` | Agents | 查看内置与自定义子 Agent 定义（提示词、工具白名单、模型等） |
 | `/skills/` | 技能 | 查看可用 Skill 清单与说明 |
 | `/tools/` | 工具 | 查看当前注册的全部工具（含 MCP 动态工具）与 schema 说明 |
 | `/mcp/` | MCP | MCP 服务器管理：状态、延迟、错误、工具/Prompts 列表、重连、启用/禁用 |
 | `/tasks/` | 任务 | 跨会话子 Agent 与后台 Bash 任务看板、实时日志 tail 抽屉、进程停止 |
+| `/usage/` | 用量 | AI 用量监测：KPI 卡片（Token/缓存/调用次数/命中率）、每日堆叠趋势、按模型/项目/会话/Agent/来源分组、调用明细分页、CSV 导出与时间/项目/模型/来源筛选 |
 | `/settings/` | 设置 | 查看并编辑模型、推理、权限、压缩、Shell、浏览器与重试等运行参数（调 `/api/config`） |
 
 ---
@@ -428,6 +447,9 @@ cd ..
 ├── src/
 │   ├── main.rs                   # CLI 入口（交互 / -p / --continue / --resume / --coordinator / web）
 │   ├── config.rs                 # 三层 settings + env 合并配置（Config / FileSettings）
+│   ├── projects.rs               # Project 模型/ProjectStore、默认项目、旧会话迁移与项目统计
+│   ├── usage.rs                  # Token 用量账本：UsageRecord/UsageMeta/UsageStore（JSONL、过滤、聚合、CSV）
+│   ├── session_meta.rs           # 会话元数据（标题、cwd、project_id）、迁移与标题/摘要辅助
 │   ├── core/                     # Agent 主循环 (agent_loop)、AgentContext、事件定义、工具编排
 │   ├── tools/                    # 20 个内置工具实现、Tool trait、ToolRegistry、orchestrator
 │   ├── agents/                   # 子 Agent 定义解析、注册表与运行时（派生上下文、后台任务）
@@ -466,7 +488,7 @@ cd ..
 ## 测试与验收
 
 ```bash
-# 1. Rust 全量单元与集成测试（当前主干 860 lib + 3 bin = 863 测试全绿，全部离线 mock 不依赖外网）
+# 1. Rust 全量单元与集成测试（当前主干 922 lib + 3 bin = 925 测试全绿，全部离线 mock 不依赖外网）
 cargo test
 
 # 2. Sidecar Python 冒烟测试（Linux/WSL，需先 uv sync）
@@ -516,5 +538,6 @@ cd web && npm ci && npm run typecheck && npm run lint
 - [x] 后台 Bash 与 `/tasks/` 看板、附件多模态上传、会话搜索/Fork/恢复、MCP Streamable HTTP 与管理页、跨会话长期记忆
 - [x] 浏览器实时画面地址栏 / 前进后退刷新 / 标签页管理 / 空白页屏保说明（自动接管 + SSE 实时同步 URL）
 - [x] JS URL 路径路线图（浏览器→网站→JS→隐藏接口自动提取、5MB 大 JS 完整提取、可拖动 React Flow 工作台、`site_map` 第 19 工具、AI 操作轨迹图层）
+- [x] AI Token 用量监测（Provider 层逐次记录、按项目/会话/Agent/模型/来源聚合、`/usage/` 看板与 CSV 导出）
 - [ ] 路线图思维链完整图模式（`ThoughtNode` 思考气泡 / `AgentActionNode` / 推理连线 / 时间回放）、SourceMap 源码还原与路径字典导出
 - [ ] 浏览器/流量实战深度扩展（更多指纹与对抗场景适配、抓包规则引擎、自动化 payload 联动）

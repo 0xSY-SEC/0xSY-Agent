@@ -35,6 +35,11 @@ export interface TrafficSummary {
   state: TrafficState;
   /** Owning chat session id (E2 browser instance pool); null/absent for unscoped entries. */
   session_id?: string | null;
+  /**
+   * Owning project id. `null` = captured without a project (shown as 未归属 when viewing all
+   * projects); `undefined` = backend predates project ownership and omitted the field.
+   */
+  project_id?: string | null;
   /** Browser instance pool key. */
   instance_key?: string | null;
   /** `"browser"` (default) or `"repeater"`. */
@@ -97,6 +102,8 @@ export interface TrafficListParams {
   q?: string;
   /** Exact session_id filter. */
   session_id?: string | null;
+  /** Exact project scope; omit for all projects. */
+  project_id?: string | null;
   /** Exact caller / agent owner filter. */
   owner?: string | null;
   signal?: AbortSignal;
@@ -179,6 +186,7 @@ export function normalizeTrafficSummary(raw: unknown): TrafficSummary | null {
     resource_type: nullableString(raw.resource_type),
     state: normalizeState(raw.state, status),
     session_id: nullableString(raw.session_id),
+    project_id: typeof raw.project_id === "string" ? raw.project_id : raw.project_id === null ? null : undefined,
     instance_key: nullableString(raw.instance_key),
     source: typeof raw.source === "string" && raw.source ? raw.source : "browser",
     owner: nullableString(raw.owner),
@@ -244,6 +252,7 @@ export async function fetchTraffic(params: TrafficListParams = {}): Promise<Traf
   if (params.host?.trim()) search.set("host", params.host.trim());
   if (params.q?.trim()) search.set("q", params.q.trim());
   if (params.session_id?.trim()) search.set("session_id", params.session_id.trim());
+  if (params.project_id?.trim()) search.set("project_id", params.project_id.trim());
   if (params.owner?.trim()) search.set("owner", params.owner.trim());
   const query = search.toString();
   const path = query ? `/api/traffic?${query}` : "/api/traffic";
@@ -381,6 +390,8 @@ export async function fetchTrafficExport(
 
 export interface TrafficHarDownloadParams {
   sessionId?: string | null;
+  /** Project scope for the export; omit for all projects. */
+  projectId?: string | null;
   owner?: string | null;
   method?: string | null;
   /** Exact numeric HTTP status code only (`2xx`/`failed` classes are client-side). */
@@ -392,7 +403,7 @@ export interface TrafficHarDownloadParams {
 /**
  * Download URL for HAR export (`/api/traffic/export.har`, `Content-Disposition: attachment`).
  * Accepts either a legacy session id string or a filter params object; only clean values are
- * forwarded as query parameters (`session_id`, `owner`, `method`, `status`, `host`, `q`).
+ * forwarded as query parameters (`session_id`, `project_id`, `owner`, `method`, `status`, `host`, `q`).
  */
 export function trafficHarDownloadUrl(opts?: TrafficHarDownloadParams | string | null): string {
   const search = new URLSearchParams();
@@ -402,6 +413,8 @@ export function trafficHarDownloadUrl(opts?: TrafficHarDownloadParams | string |
   } else if (opts) {
     const sid = opts.sessionId?.trim();
     if (sid) search.set("session_id", sid);
+    const projectId = opts.projectId?.trim();
+    if (projectId) search.set("project_id", projectId);
     const owner = opts.owner?.trim();
     if (owner) search.set("owner", owner);
     const method = opts.method?.trim();

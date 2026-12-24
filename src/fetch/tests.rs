@@ -216,6 +216,7 @@ fn mock_site_ctx(base: &str) -> SiteContext {
 
 fn tool_ctx_in(dir: &Path) -> ToolContext {
     ToolContext {
+        project_id: None,
         cwd: dir.to_path_buf(),
         bash_timeout_ms: 1000,
         max_result_size_chars: 32_000,

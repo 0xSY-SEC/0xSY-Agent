@@ -124,6 +124,7 @@ async fn pool_isolation_sessions_and_browser_session_handles() {
     let mk_ctx = |sid: &str| ToolContext {
         caller_id: None,
         session_id: Some(sid.to_string()),
+        project_id: None,
         cwd: dir.path().to_path_buf(),
         bash_timeout_ms: 5_000,
         max_result_size_chars: 30_000,
@@ -288,6 +289,7 @@ async fn takeover_view_input_and_control_mode_enforcement() {
     let ctx = ToolContext {
         caller_id: None,
         session_id: Some("t1".to_string()),
+        project_id: None,
         cwd: dir.path().to_path_buf(),
         bash_timeout_ms: 5_000,
         max_result_size_chars: 30_000,
@@ -884,4 +886,50 @@ async fn traffic_ws_notifications_via_manager_and_jsonl_web_state_injection() {
     assert_eq!(d.frames.len(), 2, "WS frames persisted and restored");
     assert_eq!(ws_restored.session_id.as_deref(), Some("ws-sess"));
     assert!(reopened.get(1).is_some());
+}
+
+#[tokio::test]
+async fn browser_pool_and_view_action_attribute_traffic_to_project() {
+    let dir = TempDir::new("browser-project-tag");
+    let fake = FakeSidecar::new("browser-project-fake");
+    let state = make_pool_state(
+        &dir,
+        Some(&fake.config()),
+        BrowserPolicyConfig { block_private: false, ..Default::default() },
+        Arc::new(TrafficStore::new(TrafficConfig::default())),
+    );
+    let app = router(state.clone());
+
+    // Explicit project via the view action creates/retags the instance.
+    let (st, _, _) = send(
+        &app,
+        post_json(
+            "/api/browser/view/action",
+            json!({"action": "navigate", "session_id": "proj-sess", "url": "https://proj.test/", "project_id": "proj-1"}),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let inst = state.browser_pool.find(Some("proj-sess"), None).unwrap();
+    assert_eq!(inst.manager.project_id().as_deref(), Some("proj-1"));
+
+    // Sidecar traffic notifications for this instance inherit the project.
+    state.traffic.handle_notification_for_project(
+        &json!({"key": "p1", "phase": "request", "request": {"method": "GET", "url": "https://proj.test/x", "timestamp_ms": 1}}),
+        inst.session_id.as_deref(),
+        Some(&inst.key),
+        inst.manager.project_id().as_deref(),
+    );
+    let rows = state.traffic.query(&TrafficFilter { project_id: Some("proj-1".into()), ..Default::default() });
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].project_id.as_deref(), Some("proj-1"));
+
+    // Status exposes the instance project id.
+    let (_, _, body) = send(&app, get("/api/browser/status")).await;
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let inst_row = v["instances"].as_array().unwrap().iter().find(|i| i["key"] == inst.key.as_str()).unwrap();
+    assert_eq!(inst_row["project_id"], "proj-1");
+
+    inst.manager.stop().await;
 }

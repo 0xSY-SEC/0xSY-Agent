@@ -539,14 +539,28 @@ async fn browser_tool_via_agent_session_shares_web_state_manager_and_traffic() {
     );
     let app = router(state.clone());
 
-    // Create session.
+    // Create session under the default project.
     let res = app
         .clone()
-        .oneshot(Request::builder().method("POST").uri("/api/sessions").body(Body::empty()).unwrap())
+        .oneshot(get("/api/projects"))
         .await
         .unwrap();
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    let session: Value = serde_json::from_str(&String::from_utf8_lossy(&bytes)).unwrap();
+    let projects: Value = serde_json::from_slice(&bytes).unwrap();
+    let project_id = projects["projects"][0]["id"].as_str().unwrap().to_string();
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/projects/{project_id}/sessions"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let session: Value = serde_json::from_slice(&bytes).unwrap();
     let session_id = session["id"].as_str().unwrap().to_string();
 
     // Send prompt (JSON messages endpoint from P1).
@@ -595,6 +609,8 @@ async fn browser_tool_via_agent_session_shares_web_state_manager_and_traffic() {
         if let Some(entry) = tv["entries"].as_array().and_then(|a| a.first()) {
             assert_eq!(entry["url"], "http://127.0.0.1:45678/index.html");
             assert_eq!(entry["session_id"], session_id.as_str());
+            // Browser traffic is attributed to the session's project.
+            assert_eq!(entry["project_id"], project_id.as_str(), "{entry}");
             let id = entry["id"].as_u64().unwrap();
             let (st, _, db) = send(&app, get(&format!("/api/traffic/{id}"))).await;
             assert_eq!(st, StatusCode::OK);

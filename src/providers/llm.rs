@@ -8,7 +8,9 @@
 //! reasoning effort other than `none` is requested (`LlmTurnRequest::reasoning_effort`).
 
 use crate::config::{normalize_reasoning_effort, Config};
+use crate::core::events::UsageTotals;
 use crate::prompts::SystemPrompt;
+use crate::usage::UsageMeta;
 use anthropic::types::messages::{
     CacheControl, ContentBlock, ContentBlockDelta, EffortLevel, Message, MessageCreateParams,
     MessageCreateSystem, MessageParam, MessageStreamEvent, OutputConfig, StopReason,
@@ -41,6 +43,9 @@ pub struct LlmTurnRequest<'a> {
     pub reasoning_effort: Option<&'a str>,
     /// Optional callback invoked before each retry / model fallback (design doc §13.7).
     pub on_retry: Option<RetryCallback<'a>>,
+    /// Optional usage-tracking metadata. When `Some`, the provider records exactly one entry
+    /// in `meta.store` after this turn succeeds (Token 用量监测方案 §3.1). `None` is a no-op.
+    pub usage: Option<&'a UsageMeta>,
 }
 
 /// What one model turn produced.
@@ -54,6 +59,33 @@ pub struct LlmTurnResponse {
     /// block carries an empty object; the agent loop turns each entry into a model-visible
     /// error `tool_result` without executing the tool.
     pub malformed_tool_calls: HashMap<String, String>,
+    /// The model that actually produced this response (the successful attempt after any retry
+    /// or model fallback).
+    pub effective_model: String,
+    /// Provider family that produced this response: `"anthropic"` or `"openai"`.
+    pub provider: String,
+}
+
+/// Record one successful model turn into the usage ledger referenced by `meta`.
+///
+/// No-op when `meta` is `None`. Providers call this only from the unique success return of a
+/// turn (after retries / fallback / empty-completion retry), so each successful turn is recorded
+/// once and failed attempts are never recorded.
+pub(crate) fn record_success(
+    meta: Option<&UsageMeta>,
+    effective_model: &str,
+    provider: &str,
+    message: &Message,
+) {
+    let Some(meta) = meta else { return };
+    let usage = &message.usage;
+    let totals = UsageTotals {
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_read_input_tokens: usage.cache_read_input_tokens.unwrap_or(0),
+        cache_creation_input_tokens: usage.cache_creation_input_tokens.unwrap_or(0),
+    };
+    meta.store.record(meta, effective_model, provider, &totals);
 }
 
 /// Whether a provider response has no usable payload (no non-empty text/thinking/content
@@ -520,7 +552,7 @@ impl LlmClient {
         on_thinking: ThinkingCallback<'_>,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<LlmTurnResponse, LlmError> {
-        let LlmTurnRequest { system, messages, tools, reasoning_effort, mut on_retry } = req;
+        let LlmTurnRequest { system, messages, tools, reasoning_effort, mut on_retry, usage } = req;
         let current = self.current_model();
         let mut model_chain = vec![current];
         for candidate in &self.retry.fallback_models {
@@ -594,7 +626,7 @@ impl LlmClient {
                     return Err(LlmError::new(CANCELLED_REQUEST_ERROR));
                 }
                 match outcome {
-                    Ok(response) => {
+                    Ok(mut response) => {
                         if !empty_completion_retried && is_generic_empty_completion(&response) {
                             empty_completion_retried = true;
                             let notice = LlmRetryNotice {
@@ -618,6 +650,14 @@ impl LlmClient {
                         // Deliberately do NOT write the fallback model back into
                         // `self.model`: this client may be shared by many Web sessions, and
                         // the fallback is only the effective model for this turn.
+                        response.effective_model = model.clone();
+                        response.provider = "anthropic".to_string();
+                        record_success(
+                            usage,
+                            &response.effective_model,
+                            &response.provider,
+                            &response.message,
+                        );
                         return Ok(response);
                     }
                     Err(failure) => {
@@ -802,7 +842,13 @@ impl LlmClient {
             Ok(mut message) => {
                 let malformed_tool_calls = extract_malformed_tool_calls(&mut message);
                 let stop_reason = message.stop_reason.clone();
-                Ok(LlmTurnResponse { message, stop_reason, malformed_tool_calls })
+                Ok(LlmTurnResponse {
+                    message,
+                    stop_reason,
+                    malformed_tool_calls,
+                    effective_model: model.to_string(),
+                    provider: "anthropic".to_string(),
+                })
             }
             Err(err) => Err(classify_stream_error(&err, emitted_any_delta, saw_tool_use)),
         }
@@ -1371,6 +1417,7 @@ mod tests {
                 tools: Vec::new(),
                 reasoning_effort: None,
                 on_retry: Some(&mut on_retry),
+                usage: None,
             };
             client.stream_turn(req, &mut on_text, &mut on_thinking).await
         };
@@ -1818,6 +1865,8 @@ mod tests {
                 message,
                 stop_reason,
                 malformed_tool_calls: HashMap::new(),
+                effective_model: "mock-model".into(),
+                provider: "anthropic".into(),
             }
         };
         assert!(is_generic_empty_completion(&make("end_turn")));
@@ -1945,6 +1994,7 @@ mod tests {
                     tools: Vec::new(),
                     reasoning_effort: None,
                     on_retry: None,
+                    usage: None,
                 },
                 &mut on_text,
                 &mut on_thinking,
@@ -1987,6 +2037,7 @@ mod tests {
                     tools: Vec::new(),
                     reasoning_effort: None,
                     on_retry: None,
+                    usage: None,
                 },
                 &mut on_text,
                 &mut on_thinking,
@@ -2000,5 +2051,192 @@ mod tests {
         assert!(err.message.contains("cancelled"), "{}", err.message);
         assert!(text.is_empty());
         assert_eq!(server.requests.lock().unwrap().len(), 0);
+    }
+
+    fn test_usage_meta(store: &Arc<crate::usage::UsageStore>) -> crate::usage::UsageMeta {
+        crate::usage::UsageMeta {
+            store: Arc::clone(store),
+            source: crate::usage::UsageSource::ChatMain,
+            actor_id: None,
+            project_id: Some("proj-1".into()),
+            project_name: Some("Project One".into()),
+            session_id: Some("sess-1".into()),
+            session_title: Some("Session One".into()),
+            run_id: Some("run-7".into()),
+            agent_id: Some("main".into()),
+            agent_type: Some("main".into()),
+            parent_agent_id: None,
+            task_id: None,
+            turn: Some(2),
+            requested_model: "primary-model".into(),
+            provider_hint: Some("anthropic".into()),
+        }
+    }
+
+    async fn stream_with_usage(
+        client: &LlmClient,
+        usage: Option<&crate::usage::UsageMeta>,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        let system = SystemPrompt::from_text("test system prompt");
+        let messages = vec![MessageParam::user("hi".to_string())];
+        let mut on_text = |_delta: &str| {};
+        let mut on_thinking = |_delta: &str| {};
+        client
+            .stream_turn(
+                LlmTurnRequest {
+                    system: &system,
+                    messages: &messages,
+                    tools: Vec::new(),
+                    reasoning_effort: None,
+                    on_retry: None,
+                    usage,
+                },
+                &mut on_text,
+                &mut on_thinking,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn usage_meta_records_exactly_one_entry_on_success_and_none_is_noop() {
+        let server = spawn_mock_gateway(vec![MockReply::Sse {
+            events: sse_text_reply(&["Hello"]),
+            truncated: false,
+        }])
+        .await;
+        let cfg = retry_test_config(&server.base_url);
+        let (sleep, _) = instant_sleep();
+        let client = LlmClient::from_config_with_sleep(&cfg, sleep).unwrap();
+        let dir = crate::agents::testing::TempDir::new("llm-usage-record");
+        let store = crate::usage::UsageStore::open(dir.path().join("usage.jsonl"));
+        let meta = test_usage_meta(&store);
+
+        let response = stream_with_usage(&client, Some(&meta)).await.expect("turn succeeds");
+        assert_eq!(response.effective_model, "primary-model");
+        assert_eq!(response.provider, "anthropic");
+
+        let records = store.query_all(&crate::usage::UsageFilter::default());
+        assert_eq!(records.len(), 1, "exactly one record per successful turn");
+        let record = &records[0];
+        assert_eq!(record.source, crate::usage::UsageSource::ChatMain);
+        assert_eq!(record.model, "primary-model");
+        assert_eq!(record.requested_model, "primary-model");
+        assert_eq!(record.provider, "anthropic");
+        assert_eq!(record.project_id.as_deref(), Some("proj-1"));
+        assert_eq!(record.project_name.as_deref(), Some("Project One"));
+        assert_eq!(record.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(record.session_title.as_deref(), Some("Session One"));
+        assert_eq!(record.run_id.as_deref(), Some("run-7"));
+        assert_eq!(record.agent_id.as_deref(), Some("main"));
+        assert_eq!(record.agent_type.as_deref(), Some("main"));
+        assert_eq!(record.turn, Some(2));
+        assert_eq!(record.input_tokens, 10);
+        assert_eq!(record.output_tokens, 7);
+        assert_eq!(record.cache_read_input_tokens, 0);
+        assert_eq!(record.cache_creation_input_tokens, 0);
+        assert_eq!(record.total_tokens(), 17);
+
+        // `usage: None` leaves the store untouched.
+        let response = stream_with_usage(&client, None).await.expect("turn succeeds without usage");
+        assert_eq!(response.effective_model, "primary-model");
+        assert_eq!(response.provider, "anthropic");
+        assert_eq!(store.query_all(&crate::usage::UsageFilter::default()).len(), 1);
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn usage_records_effective_fallback_model_and_skips_failed_turns() {
+        let server = spawn_mock_gateway(vec![
+            MockReply::Json {
+                status: 500,
+                body: error_body("api_error", "internal error"),
+                retry_after: None,
+            },
+            MockReply::Sse { events: sse_text_reply(&["from backup"]), truncated: false },
+            MockReply::Json {
+                status: 400,
+                body: error_body("invalid_request_error", "bad request"),
+                retry_after: None,
+            },
+        ])
+        .await;
+        let mut cfg = retry_test_config(&server.base_url);
+        cfg.llm_max_retries = 0;
+        cfg.llm_fallback_models = vec!["backup-a".into()];
+        let (sleep, _) = instant_sleep();
+        let client = LlmClient::from_config_with_sleep(&cfg, sleep).unwrap();
+        let dir = crate::agents::testing::TempDir::new("llm-usage-fallback");
+        let store = crate::usage::UsageStore::open(dir.path().join("usage.jsonl"));
+        let meta = test_usage_meta(&store);
+
+        let response = stream_with_usage(&client, Some(&meta)).await.expect("fallback succeeds");
+        assert_eq!(response.effective_model, "backup-a");
+        assert_eq!(response.provider, "anthropic");
+        let records = store.query_all(&crate::usage::UsageFilter::default());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].model, "backup-a", "effective model after fallback");
+        assert_eq!(records[0].requested_model, "primary-model");
+        assert_eq!(records[0].provider, "anthropic");
+        assert_eq!(records[0].input_tokens, 10);
+        assert_eq!(records[0].output_tokens, 7);
+
+        // A failed turn (non-retryable 400) records nothing.
+        assert!(stream_with_usage(&client, Some(&meta)).await.is_err());
+        assert_eq!(store.query_all(&crate::usage::UsageFilter::default()).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn empty_completion_retry_records_only_the_successful_response() {
+        let server = spawn_mock_gateway(vec![
+            MockReply::Sse { events: sse_empty_reply(), truncated: false },
+            MockReply::Sse { events: sse_text_reply(&["recovered"]), truncated: false },
+        ])
+        .await;
+        let cfg = retry_test_config(&server.base_url);
+        let (sleep, _) = instant_sleep();
+        let client = LlmClient::from_config_with_sleep(&cfg, sleep).unwrap();
+        let dir = crate::agents::testing::TempDir::new("llm-usage-empty-retry");
+        let store = crate::usage::UsageStore::open(dir.path().join("usage.jsonl"));
+        let meta = test_usage_meta(&store);
+
+        let response = stream_with_usage(&client, Some(&meta)).await.expect("empty retry recovers");
+        assert_eq!(response.message.text(), "recovered");
+        let records = store.query_all(&crate::usage::UsageFilter::default());
+        assert_eq!(records.len(), 1, "the discarded empty completion is not recorded");
+        assert_eq!(records[0].output_tokens, 7, "usage comes from the successful retry");
+        assert_eq!(records[0].model, "primary-model");
+    }
+
+    #[test]
+    fn record_success_maps_usage_counters_including_cache() {
+        let dir = crate::agents::testing::TempDir::new("llm-usage-helper");
+        let store = crate::usage::UsageStore::open(dir.path().join("usage.jsonl"));
+        let meta = test_usage_meta(&store);
+        let message: Message = serde_json::from_value(json!({
+            "id": "msg_usage", "type": "message", "role": "assistant", "model": "mock-model",
+            "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "stop_sequence": null,
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "cache_read_input_tokens": 300,
+                "cache_creation_input_tokens": 40
+            }
+        }))
+        .unwrap();
+
+        record_success(Some(&meta), "effective-x", "openai", &message);
+        let records = store.query_all(&crate::usage::UsageFilter::default());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].model, "effective-x");
+        assert_eq!(records[0].provider, "openai");
+        assert_eq!(records[0].input_tokens, 100);
+        assert_eq!(records[0].output_tokens, 20);
+        assert_eq!(records[0].cache_read_input_tokens, 300);
+        assert_eq!(records[0].cache_creation_input_tokens, 40);
+        assert_eq!(records[0].total_tokens(), 460);
+        assert!((records[0].cache_hit_rate() - 300.0 / 440.0).abs() < 1e-12);
+
+        record_success(None, "ignored", "anthropic", &message);
+        assert_eq!(store.query_all(&crate::usage::UsageFilter::default()).len(), 1);
     }
 }

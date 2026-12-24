@@ -1,5 +1,7 @@
 import {
   Bot,
+  FolderKanban,
+  Gauge,
   LayoutDashboard,
   ListChecks,
   type LucideIcon,
@@ -21,6 +23,7 @@ export interface NavItem {
 
 export const NAV_ITEMS: NavItem[] = [
   { title: "概览", href: "/", icon: LayoutDashboard, description: "运行状态与近期会话" },
+  { title: "项目", href: "/projects", icon: FolderKanban, description: "项目容器、工作目录与数据归属" },
   { title: "对话", href: "/chat", icon: MessageSquare, description: "与 Agent 对话" },
   { title: "Agents", href: "/agents", icon: Bot, description: "可调度的子 Agent" },
   { title: "技能", href: "/skills", icon: Sparkles, description: "可复用的技能包" },
@@ -34,6 +37,7 @@ export const NAV_ITEMS: NavItem[] = [
   },
   { title: "MCP", href: "/mcp", icon: Plug, description: "MCP 服务器管理" },
   { title: "任务", href: "/tasks", icon: ListChecks, description: "后台任务" },
+  { title: "用量", href: "/usage", icon: Gauge, description: "AI 用量监测" },
   { title: "设置", href: "/settings", icon: Settings, description: "环境与偏好" },
 ];
 

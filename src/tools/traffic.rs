@@ -17,7 +17,7 @@ use crate::traffic::{
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
 use crate::vulns::{
     VULN_CATEGORY_KEYS, VULN_CONFIDENCES, VULN_VERDICT_KEYS, NewVuln, TrafficSnapshot, VulnFilter,
-    VulnRecord, validate_category, validate_confidence, validate_verdict,
+    VulnRecord, manual_traffic_id, validate_category, validate_confidence, validate_verdict,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
@@ -124,6 +124,7 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
                 .or_else(|| input.get("q").and_then(Value::as_str))
                 .map(str::to_string),
             session_id: input.get("session_id").and_then(Value::as_str).map(str::to_string),
+            project_id: input.get("project_id").and_then(Value::as_str).map(str::to_string),
             owner: input.get("owner").and_then(Value::as_str).map(str::to_string),
         };
         let mut entries = pool.traffic_store().query(&filter);
@@ -800,6 +801,15 @@ vulnerability annotation after a successful replay; `annotate_target` chooses or
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
         }
+        // Replay traffic is attributed to the calling agent's project (explicit input wins).
+        if parsed.project_id.is_none() {
+            parsed.project_id = ctx
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
         let annotation = match parse_replay_annotate(&input) {
             Ok(a) => a,
             Err(e) => return Ok(ToolResult::error(e)),
@@ -840,6 +850,10 @@ vulnerability annotation after a successful replay; `annotate_target` chooses or
                         traffic_id: primary,
                         related_traffic_ids: related,
                         session_id: ctx.session_id.clone(),
+                        project_id: ctx
+                            .project_id
+                            .clone()
+                            .or_else(|| snapshot.project_id.clone()),
                         owner: ctx.caller_id.clone(),
                         category: fields.category,
                         verdict: fields.verdict,
@@ -896,6 +910,20 @@ pub struct TrafficAnnotateTool {
     pool: Option<Arc<BrowserPool>>,
 }
 
+/// Extract the path component (`/path?query` trimmed of query/fragment) from a URL string.
+fn path_from_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let rest = trimmed.split_once("://").map(|(_, r)| r).unwrap_or(trimmed);
+    match rest.find('/') {
+        Some(idx) => {
+            let path = &rest[idx..];
+            let path = path.split(['?', '#']).next().unwrap_or(path);
+            if path.is_empty() { "/".to_string() } else { path.to_string() }
+        }
+        None => "/".to_string(),
+    }
+}
+
 impl TrafficAnnotateTool {
     pub fn new() -> Self {
         Self::default()
@@ -912,19 +940,27 @@ impl Tool for TrafficAnnotateTool {
     }
 
     fn description(&self) -> &str {
-        "Record a vulnerability finding or test result on a captured traffic entry. Call after \
-analyzing, replaying or verifying a request: give `traffic_id`, `category`, `verdict`, and evidence \
-(`param`, `payload`, `note`, optional `confidence`). Upserts per (traffic_id, category): annotating \
-the same traffic entry and category again updates the existing record and merges `related_traffic_ids`. \
-Use verdict `confirmed` only when response evidence proves the vulnerability, `not_vulnerable` when \
-tested with a negative result, and `suspected` when evidence is unclear."
+        "Record a vulnerability finding or test result in the vulnerability library. Every confirmed \
+or suspected finding must be recorded; findings that only appear in your final report are NOT saved \
+to the vulnerability library. Two modes: (1) when the request was captured in the traffic store \
+(browser / traffic_replay / traffic_get), pass `traffic_id`; (2) when you verified the finding \
+outside the capture store (bash/curl/web_fetch/repeater scripts), omit `traffic_id` and pass `url` \
+(optional `method`, default GET, and optional `path`); it is stored as a manual record with a \
+synthetic traffic_id. Always give `category`, `verdict` and evidence (`param`, `payload`, `note`, \
+optional `confidence`). Upserts per (traffic_id or url) + category: re-recording the same target and \
+category updates the existing record and merges `related_traffic_ids`. Use verdict `confirmed` only \
+when response evidence proves the vulnerability, `not_vulnerable` when tested with a negative result, \
+and `suspected` when evidence is unclear."
     }
 
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "traffic_id": { "type": "integer", "minimum": 0, "description": "Traffic entry id to annotate." },
+                "traffic_id": { "type": "integer", "minimum": 0, "description": "Traffic entry id to annotate (use when the request is in the traffic store)." },
+                "url": { "type": "string", "description": "Request URL for findings verified outside the traffic store (e.g. bash/curl/web_fetch). Omit traffic_id when using this." },
+                "method": { "type": "string", "description": "HTTP method for url mode (default GET)." },
+                "path": { "type": "string", "description": "URL path for url mode (optional; derived from url when omitted)." },
                 "category": { "type": "string", "enum": VULN_CATEGORY_KEYS, "description": "Vulnerability category." },
                 "verdict": { "type": "string", "enum": VULN_VERDICT_KEYS, "description": "Finding verdict." },
                 "confidence": { "type": "string", "enum": VULN_CONFIDENCES, "description": "Confidence level (optional)." },
@@ -933,7 +969,7 @@ tested with a negative result, and `suspected` when evidence is unclear."
                 "note": { "type": "string", "description": "Evidence / reasoning note (optional)." },
                 "related_traffic_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": "Related traffic entry ids (optional)." }
             },
-            "required": ["traffic_id", "category", "verdict"]
+            "required": ["category", "verdict"]
         })
     }
 
@@ -953,9 +989,36 @@ tested with a negative result, and `suspected` when evidence is unclear."
         let Some(obj) = input.as_object() else {
             return Err("traffic_annotate: input must be a JSON object".into());
         };
-        if obj.get("traffic_id").and_then(Value::as_u64).is_none() {
+        let mut has_traffic_id = false;
+        let mut has_url = false;
+        match obj.get("traffic_id") {
+            None | Some(Value::Null) => {}
+            Some(v) => {
+                v.as_u64().ok_or_else(|| {
+                    "traffic_annotate: `traffic_id` must be a non-negative integer".to_string()
+                })?;
+                has_traffic_id = true;
+            }
+        }
+        match obj.get("url") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) if !s.trim().is_empty() => has_url = true,
+            Some(Value::String(_)) => {
+                return Err("traffic_annotate: `url` must be a non-empty string".into());
+            }
+            Some(_) => return Err("traffic_annotate: `url` must be a string".into()),
+        }
+        for key in ["method", "path"] {
+            match obj.get(key) {
+                None | Some(Value::Null) => {}
+                Some(Value::String(_)) => {}
+                Some(_) => return Err(format!("traffic_annotate: `{key}` must be a string")),
+            }
+        }
+        if !has_traffic_id && !has_url {
             return Err(
-                "traffic_annotate: `traffic_id` is required and must be a non-negative integer"
+                "traffic_annotate: pass `traffic_id` for a captured traffic entry, or `url` \
+(with optional `method`) to record a finding verified outside the traffic store"
                     .into(),
             );
         }
@@ -973,41 +1036,106 @@ tested with a negative result, and `suspected` when evidence is unclear."
             Ok(f) => f,
             Err(e) => return Ok(ToolResult::error(e)),
         };
-        let traffic_id = obj.get("traffic_id").and_then(Value::as_u64).unwrap_or(0);
         let pool = pool_for(&self.pool, ctx);
-        let Some(detail) = pool.traffic_store().get(traffic_id) else {
-            return Ok(ToolResult::error(format!("traffic entry {traffic_id} not found"))
-                .with_summary(format!("traffic_annotate → traffic #{traffic_id} not found")));
-        };
-        let snapshot = TrafficSnapshot::from_detail(&detail);
-        let new = NewVuln {
-            traffic_id,
-            related_traffic_ids: fields.related_traffic_ids,
-            session_id: detail
-                .summary
-                .session_id
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| ctx.session_id.clone()),
-            owner: detail
-                .summary
-                .owner
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| ctx.caller_id.clone()),
-            category: fields.category,
-            verdict: fields.verdict,
-            confidence: fields.confidence,
-            param: fields.param,
-            payload: fields.payload,
-            note: fields.note,
-            url: Some(detail.summary.url.clone()),
-            method: Some(detail.summary.method.clone()),
-            path: Some(detail.summary.path.clone()),
-            author: ctx
-                .caller_id
-                .clone()
-                .or_else(|| Some("main".to_string())),
+        let (snapshot, new) = match obj.get("traffic_id").and_then(Value::as_u64) {
+            Some(traffic_id) => {
+                let Some(detail) = pool.traffic_store().get(traffic_id) else {
+                    return Ok(ToolResult::error(format!(
+                        "traffic entry {traffic_id} not found — omit traffic_id and pass url to \
+record a finding verified outside the traffic store"
+                    ))
+                    .with_summary(format!("traffic_annotate → traffic #{traffic_id} not found")));
+                };
+                let snapshot = TrafficSnapshot::from_detail(&detail);
+                let new = NewVuln {
+                    traffic_id,
+                    related_traffic_ids: fields.related_traffic_ids,
+                    session_id: detail
+                        .summary
+                        .session_id
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| ctx.session_id.clone()),
+                    project_id: detail
+                        .summary
+                        .project_id
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| ctx.project_id.clone()),
+                    owner: detail
+                        .summary
+                        .owner
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| ctx.caller_id.clone()),
+                    category: fields.category,
+                    verdict: fields.verdict,
+                    confidence: fields.confidence,
+                    param: fields.param,
+                    payload: fields.payload,
+                    note: fields.note,
+                    url: Some(detail.summary.url.clone()),
+                    method: Some(detail.summary.method.clone()),
+                    path: Some(detail.summary.path.clone()),
+                    author: ctx
+                        .caller_id
+                        .clone()
+                        .or_else(|| Some("main".to_string())),
+                };
+                (snapshot, new)
+            }
+            None => {
+                let url = obj
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let method = obj
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("GET")
+                    .to_ascii_uppercase();
+                let path = obj
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| path_from_url(&url));
+                let traffic_id =
+                    manual_traffic_id(&method, &url, &fields.category, fields.param.as_deref());
+                let snapshot = TrafficSnapshot {
+                    url: Some(url.clone()),
+                    method: Some(method.clone()),
+                    path: Some(path.clone()),
+                    session_id: ctx.session_id.clone(),
+                    project_id: ctx.project_id.clone(),
+                    owner: ctx.caller_id.clone(),
+                };
+                let new = NewVuln {
+                    traffic_id,
+                    related_traffic_ids: fields.related_traffic_ids,
+                    session_id: ctx.session_id.clone(),
+                    project_id: ctx.project_id.clone(),
+                    owner: ctx.caller_id.clone(),
+                    category: fields.category,
+                    verdict: fields.verdict,
+                    confidence: fields.confidence,
+                    param: fields.param,
+                    payload: fields.payload,
+                    note: fields.note,
+                    url: Some(url),
+                    method: Some(method),
+                    path: Some(path),
+                    author: ctx
+                        .caller_id
+                        .clone()
+                        .or_else(|| Some("main".to_string())),
+                };
+                (snapshot, new)
+            }
         };
         match pool.vuln_store().add_or_update(new, snapshot) {
             Ok((record, updated)) => {
@@ -1818,6 +1946,7 @@ mod tests {
         let mut ctx = dir.ctx();
         ctx.session_id = Some("agent-session-42".into());
         ctx.caller_id = Some("main".into());
+        ctx.project_id = Some("proj-replay".into());
         let tool = TrafficReplayTool::with_pool(pool);
 
         // URL-only replay inherits the calling agent's session id.
@@ -1835,6 +1964,9 @@ mod tests {
         let row = |id: u64| rows.iter().find(|r| r.id == id).unwrap();
         assert_eq!(row(1).session_id.as_deref(), Some("agent-session-42"));
         assert_eq!(row(2).session_id.as_deref(), Some("explicit-sess"));
+        // Replay entries carry the calling agent's project (no explicit project input).
+        assert_eq!(row(1).project_id.as_deref(), Some("proj-replay"));
+        assert_eq!(row(2).project_id.as_deref(), Some("proj-replay"));
     }
 
     #[test]
@@ -1845,7 +1977,10 @@ mod tests {
         assert!(!a.is_concurrency_safe(&json!({})));
         assert!(!a.should_defer());
         let schema = a.input_schema();
-        assert_eq!(schema["required"], json!(["traffic_id", "category", "verdict"]));
+        assert_eq!(schema["required"], json!(["category", "verdict"]));
+        assert!(schema["properties"].get("url").is_some());
+        assert!(schema["properties"].get("method").is_some());
+        assert!(schema["properties"].get("path").is_some());
         assert_eq!(schema["properties"]["category"]["enum"].as_array().unwrap().len(), 11);
         assert_eq!(
             schema["properties"]["verdict"]["enum"],
@@ -1857,9 +1992,17 @@ mod tests {
         let ctx = dir.ctx();
         let ok = json!({"traffic_id": 1, "category": "sqli", "verdict": "confirmed"});
         assert!(a.validate_input(&ok, &ctx).is_ok());
+        let ok_url = json!({"url": "https://a.test/x", "method": "post", "category": "sqli", "verdict": "suspected"});
+        assert!(a.validate_input(&ok_url, &ctx).is_ok());
         for bad in [
             json!({}),
+            json!({"category": "sqli", "verdict": "confirmed"}),
+            json!({"url": "   ", "category": "sqli", "verdict": "confirmed"}),
+            json!({"url": 5, "category": "sqli", "verdict": "confirmed"}),
+            json!({"url": "https://a.test/x", "method": 5, "category": "sqli", "verdict": "confirmed"}),
+            json!({"url": "https://a.test/x", "path": 5, "category": "sqli", "verdict": "confirmed"}),
             json!({"traffic_id": "1", "category": "sqli", "verdict": "confirmed"}),
+            json!({"traffic_id": -1, "url": "https://a.test/x", "category": "sqli", "verdict": "confirmed"}),
             json!({"traffic_id": 1, "category": "nope", "verdict": "confirmed"}),
             json!({"traffic_id": 1, "category": "sqli", "verdict": "nope"}),
             json!({"traffic_id": 1, "category": "sqli", "verdict": "confirmed", "confidence": "x"}),
@@ -1914,6 +2057,7 @@ mod tests {
         let mut ctx = dir.ctx();
         ctx.caller_id = Some("subagent-7".into());
         ctx.session_id = Some("ctx-sess".into());
+        ctx.project_id = Some("proj-ctx".into());
         let tool = TrafficAnnotateTool::with_pool(pool.clone());
 
         let res = tool
@@ -1948,6 +2092,8 @@ mod tests {
         assert_eq!(vuln["owner"], "main");
         assert_eq!(vuln["author"], "subagent-7");
         assert_eq!(vuln["related_traffic_ids"], json!([99]));
+        // Untagged traffic inherits the calling agent's project.
+        assert_eq!(vuln["project_id"], "proj-ctx");
 
         // Upsert same traffic + category -> update, preserve id and untouched fields.
         let res2 = tool
@@ -2004,6 +2150,124 @@ mod tests {
             .await
             .unwrap();
         assert!(invalid.is_error);
+        assert_eq!(pool.vuln_store().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn annotate_tool_url_mode_records_manual_finding_and_upserts() {
+        let (_store, pool) = make_pool(BrowserPolicyConfig::default());
+        let dir = TempDir::new("annotate-url-mode");
+        let mut ctx = dir.ctx();
+        ctx.caller_id = Some("subagent-curl".into());
+        ctx.session_id = Some("sess-curl".into());
+        ctx.project_id = Some("proj-curl".into());
+        let tool = TrafficAnnotateTool::with_pool(pool.clone());
+
+        let res = tool
+            .call(
+                json!({
+                    "url": "https://target.test/api/item?id=1",
+                    "method": "post",
+                    "category": "sqli",
+                    "verdict": "confirmed",
+                    "param": "id",
+                    "payload": "' OR 1=1--",
+                    "note": "curl proved error-based SQLi"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        let v: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["updated"], false);
+        let vuln = &v["vuln"];
+        let tid = vuln["traffic_id"].as_u64().unwrap();
+        assert!(crate::vulns::is_manual_traffic_id(tid), "synthetic id: {tid}");
+        assert_eq!(tid, crate::vulns::manual_traffic_id("POST", "https://target.test/api/item?id=1", "sqli", Some("id")));
+        assert_eq!(vuln["url"], "https://target.test/api/item?id=1");
+        assert_eq!(vuln["method"], "POST");
+        assert_eq!(vuln["path"], "/api/item");
+        assert_eq!(vuln["session_id"], "sess-curl");
+        assert_eq!(vuln["project_id"], "proj-curl");
+        assert_eq!(vuln["owner"], "subagent-curl");
+        assert_eq!(vuln["author"], "subagent-curl");
+        assert_eq!(pool.vuln_store().len(), 1);
+
+        // Same url+category+param -> upsert (updated=true, no new record).
+        let res2 = tool
+            .call(
+                json!({
+                    "url": "https://target.test/api/item?id=1",
+                    "method": "POST",
+                    "category": "sqli",
+                    "verdict": "confirmed",
+                    "param": "ID",
+                    "note": "re-verified"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res2.is_error, "{}", res2.content);
+        let v2: Value = serde_json::from_str(&res2.content).unwrap();
+        assert_eq!(v2["updated"], true);
+        assert_eq!(v2["vuln"]["id"], vuln["id"]);
+        assert_eq!(v2["vuln"]["note"], "re-verified");
+        assert_eq!(pool.vuln_store().len(), 1);
+
+        // Different url -> new record; default method GET and derived path.
+        let res3 = tool
+            .call(
+                json!({
+                    "url": "https://other.test/a/b?c=d",
+                    "category": "sqli",
+                    "verdict": "suspected"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let v3: Value = serde_json::from_str(&res3.content).unwrap();
+        assert_eq!(v3["updated"], false);
+        assert_eq!(v3["vuln"]["method"], "GET");
+        assert_eq!(v3["vuln"]["path"], "/a/b");
+        assert_ne!(v3["vuln"]["traffic_id"], vuln["traffic_id"]);
+        assert_eq!(pool.vuln_store().len(), 2);
+
+        // Explicit path overrides URL derivation.
+        let res4 = tool
+            .call(
+                json!({
+                    "url": "https://other.test/a/b?c=d",
+                    "path": "/custom/path",
+                    "category": "xss",
+                    "verdict": "not_vulnerable"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let v4: Value = serde_json::from_str(&res4.content).unwrap();
+        assert_eq!(v4["vuln"]["path"], "/custom/path");
+
+        // Missing both traffic_id and url -> validation error.
+        let missing = tool
+            .call(json!({"category": "sqli", "verdict": "confirmed"}), &ctx)
+            .await
+            .unwrap();
+        assert!(missing.is_error);
+        assert!(missing.content.contains("traffic_id") && missing.content.contains("url"), "{}", missing.content);
+
+        // Unknown traffic_id keeps original error plus url-mode hint.
+        let miss = tool
+            .call(json!({"traffic_id": 987654, "category": "sqli", "verdict": "confirmed"}), &ctx)
+            .await
+            .unwrap();
+        assert!(miss.is_error);
+        assert!(miss.content.contains("traffic entry 987654 not found"), "{}", miss.content);
+        assert!(miss.content.contains("url"), "{}", miss.content);
         assert_eq!(pool.vuln_store().len(), 3);
     }
 

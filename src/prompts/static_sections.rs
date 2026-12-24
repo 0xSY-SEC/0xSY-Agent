@@ -71,6 +71,7 @@ pub fn main_agent_role(tool_names: &[String]) -> Option<String> {
             "- Parallel fan-out: emit multiple `agent` tool calls in the same assistant message so independent tasks run concurrently. Split implementation by file ownership so concurrent workers never edit the same files; verification can run in parallel once changes exist.",
             "- Synthesize before specifying: read and reconcile worker findings yourself, decide the approach, and restate every fact and decision the next worker needs — never write \"based on your findings\" or point a worker at context it cannot see.",
             "- Continue vs spawn fresh: use `send_message` when a follow-up builds on the context a worker already has; start a fresh `agent` when the new task has little or no context overlap. Use `task_stop` to cancel work you no longer need.",
+            "- Security testing: when you dispatch a security-testing task, you MUST explicitly instruct the subagent in its prompt to record every confirmed or suspected vulnerability with `traffic_annotate` before it finishes (`traffic_id` for captured/replayed requests, `url` + optional `method` for bash/curl/web_fetch/other requests verified outside the traffic store). A finding that only appears in the subagent's report text is NOT saved to the vulnerability library.",
             "- Worker results arrive asynchronously as `<task-notification>` user messages. Running workers may also send mid-task `<subagent-message>` updates via `respond_to_parent`; treat those as progress reports or questions. When a reply is needed, message the worker with `send_message` to the `<agent-id>` shown in the update, then keep waiting for its final `<task-notification>`. Act on worker messages without treating workers as conversational partners. Verification must be performed by a worker that reports the real command and output; never claim you ran a command or verified something yourself. Relay the outcome to the user in your own words.",
             "- Do NOT block the session waiting for background workers: after launching them, end your turn with a short status/plan and let `<task-notification>` auto-continue the conversation. Never call `task_output` with a long `block: true` wait (e.g. timeout_ms=600000) to wait for workers; use `task_output` only with `block: false` for a quick status peek, or a short non-blocking check when the user explicitly asks you to wait.",
         ]
@@ -204,7 +205,7 @@ pub fn using_your_tools(tool_names: &[String]) -> String {
     }
     if has_tool(tool_names, "traffic_annotate") {
         lines.push(
-            "- After testing/replaying captured traffic for a vulnerability, call `traffic_annotate` (or `traffic_replay` with `annotate`) using `category`, `verdict`, `param`, `payload` and an evidence `note`; only use `verdict: \"confirmed\"` when response evidence proves it. Annotations upsert per traffic entry + category and appear in the vulnerability library; `traffic_get`/`traffic_query` return existing annotations so check them before retesting."
+            "- You MUST record every confirmed or suspected vulnerability finding with `traffic_annotate` (or `traffic_replay` with `annotate`) before you finish — findings that appear only in your report text are NOT saved to the vulnerability library. Pass `traffic_id` when the request is in the traffic store (browser / traffic_replay / traffic_get); for requests verified outside the capture store (bash/curl/web_fetch/repeater scripts) pass `url` (+ optional `method`), and the finding is stored as a manual record. Use `category`, `verdict`, `param`, `payload` and an evidence `note`; only use `verdict: \"confirmed\"` when response evidence proves it, `suspected` when unclear, `not_vulnerable` for negative results worth keeping. Annotations upsert per (traffic entry or url) + category and appear in the vulnerability library; `traffic_get`/`traffic_query` return existing annotations so check them before retesting."
                 .to_string(),
         );
     }
@@ -214,6 +215,23 @@ pub fn using_your_tools(tool_names: &[String]) -> String {
             .to_string(),
     );
     lines.join("\n")
+}
+
+/// Mandatory vulnerability-recording guidance for subagents whose tool pool includes
+/// `traffic_annotate`. Returns `None` when the tool is not available (e.g. `explore`).
+pub fn vulnerability_recording_guidance(tool_names: &[String]) -> Option<String> {
+    if !has_tool(tool_names, "traffic_annotate") {
+        return None;
+    }
+    Some(
+        [
+            "# Recording vulnerabilities",
+            "- You MUST call `traffic_annotate` for every confirmed or suspected vulnerability you find before you finish your task — a finding that only appears in your final report is NOT saved to the vulnerability library and will be lost.",
+            "- For requests captured in the traffic store (browser / traffic_replay / traffic_get), pass `traffic_id` (plus optional `related_traffic_ids`). For requests verified outside the capture store (bash/curl/web_fetch/repeater scripts), pass `url` and optional `method` (default GET) — the finding is stored as a manual record.",
+            "- Always include `category`, `verdict`, `param`, `payload` and an evidence `note`; use `verdict: \"confirmed\"` only when response evidence proves the vulnerability, `suspected` when evidence is unclear, and `not_vulnerable` for negative conclusions worth keeping. Re-annotating the same target and category upserts the existing record.",
+        ]
+        .join("\n"),
+    )
 }
 
 /// 6. Tone and style.
@@ -308,6 +326,8 @@ mod tests {
         assert!(role.contains("`block: false`"), "{role}");
         assert!(role.contains("# Doing tasks"));
         assert!(role.contains("<task-notification>"));
+        assert!(role.contains("traffic_annotate"), "{role}");
+        assert!(role.contains("NOT saved to the vulnerability library"), "{role}");
     }
 
     #[test]
@@ -319,9 +339,29 @@ mod tests {
             "traffic_annotate".into(),
         ]);
         assert!(with.contains("`traffic_annotate`"));
+        assert!(with.contains("MUST record every confirmed or suspected vulnerability"));
+        assert!(with.contains("NOT saved to the vulnerability library"));
         assert!(with.contains("verdict: \"confirmed\""));
         assert!(with.contains("evidence `note`"));
+        assert!(with.contains("`url` (+ optional `method`)"));
         let without = using_your_tools(&["traffic_query".into(), "traffic_get".into()]);
         assert!(!without.contains("`traffic_annotate`"));
+    }
+
+    #[test]
+    fn vulnerability_recording_guidance_only_for_tools_with_traffic_annotate() {
+        assert_eq!(vulnerability_recording_guidance(&["bash".into(), "read".into()]), None);
+        assert_eq!(vulnerability_recording_guidance(&[]), None);
+        let guidance = vulnerability_recording_guidance(&[
+            "bash".into(),
+            "traffic_annotate".into(),
+            "web_fetch".into(),
+        ])
+        .expect("guidance when traffic_annotate enabled");
+        assert!(guidance.contains("MUST call `traffic_annotate`"));
+        assert!(guidance.contains("NOT saved to the vulnerability library"));
+        assert!(guidance.contains("`traffic_id`"));
+        assert!(guidance.contains("`url`"));
+        assert!(guidance.contains("not_vulnerable"));
     }
 }

@@ -69,6 +69,7 @@ const PROMPT_PREVIEW_CHARS: usize = 200;
 ///
 /// Built from an [`AgentContext`] by [`ParentAgentState::from_context`] and carried inside
 /// [`ToolContext::parent_agent`] so the `agent` tool can reach the parent at call time.
+#[derive(Clone)]
 pub struct ParentAgentState {
     pub model: String,
     /// Reasoning effort inherited by derived child contexts.
@@ -108,6 +109,19 @@ pub struct ParentAgentState {
     pub system_prompt: SystemPrompt,
     /// Whether the parent runs in coordinator mode (forces every worker to launch async).
     pub coordinator_mode: bool,
+    /// Token usage store inherited by derived child contexts.
+    pub usage_store: Option<Arc<crate::usage::UsageStore>>,
+    /// Parent agent type for usage attribution (`"main"` for the root agent).
+    pub agent_type: Option<String>,
+    /// Web run id inherited by derived child contexts.
+    pub run_id: Option<String>,
+    /// Project display name inherited by derived child contexts (usage attribution).
+    pub project_name: Option<String>,
+    /// Session title inherited by derived child contexts (usage attribution).
+    pub session_title: Option<String>,
+    /// Parent agent's caller identity (`"main"` for the root agent, the agent id for a
+    /// subagent). Recorded as `parent_agent_id` on child usage entries.
+    pub caller_id: Option<String>,
 }
 
 impl ParentAgentState {
@@ -148,6 +162,12 @@ impl ParentAgentState {
             messages: ctx.messages.clone(),
             system_prompt: ctx.system_prompt.clone(),
             coordinator_mode: ctx.coordinator_mode,
+            usage_store: ctx.usage_store.clone(),
+            agent_type: ctx.agent_type.clone(),
+            run_id: ctx.run_id.clone(),
+            project_name: ctx.project_name.clone(),
+            session_title: ctx.session_title.clone(),
+            caller_id: Some(ctx.caller_id.clone()).filter(|id| !id.trim().is_empty()),
         }
     }
 }
@@ -547,7 +567,10 @@ fn derive_fresh_child_context(
 
     let mut tool_ctx = parent.tool_ctx.clone();
     tool_ctx.caller_id = Some(agent_id.to_string());
-    tool_ctx.parent_agent = None;
+    // Base child tool_ctx keeps the parent snapshot so the agent loop can attribute usage
+    // records to `parent_agent_id`; `execution_env` replaces it with the child's own snapshot
+    // for tool execution.
+    tool_ctx.parent_agent = Some(Arc::new(parent.clone()));
     tool_ctx.parent_tool_use_id = None;
     tool_ctx.subagent_event_tx = None;
     tool_ctx.cwd = cwd.clone();
@@ -592,13 +615,18 @@ fn derive_fresh_child_context(
         async_task_wait_timeout_ms: parent.async_task_wait_timeout_ms,
         agent_background_default: parent.agent_background_default,
         wait_background_on_end: parent.wait_background_on_end,
-        // Children never write main-session files (agent_depth >= 1), so they get their own
-        // fresh id while sharing the parent's session directory.
-        session_id: crate::session::new_session_id(),
+        // Children never write main-session files (agent_depth >= 1); they inherit the
+        // parent's session id so usage records and tool session scopes stay in one session.
+        session_id: parent.session_id.clone(),
         caller_id: agent_id.to_string(),
         session_dir: parent.session_dir.clone(),
         output_schema: None,
         structured_output: None,
+        usage_store: parent.usage_store.clone(),
+        agent_type: Some(def.name.clone()),
+        run_id: parent.run_id.clone(),
+        project_name: parent.project_name.clone(),
+        session_title: parent.session_title.clone(),
     }
 }
 
@@ -624,7 +652,9 @@ fn derive_fork_child_context(
 
     let mut tool_ctx = parent.tool_ctx.clone();
     tool_ctx.caller_id = Some(agent_id.to_string());
-    tool_ctx.parent_agent = None;
+    // Keep the parent snapshot on the base child tool_ctx for usage attribution
+    // (`parent_agent_id`); tool execution sees the child's own snapshot via `execution_env`.
+    tool_ctx.parent_agent = Some(Arc::new(parent.clone()));
     tool_ctx.parent_tool_use_id = None;
     tool_ctx.subagent_event_tx = None;
     tool_ctx.cwd = cwd.clone();
@@ -672,11 +702,17 @@ fn derive_fork_child_context(
         async_task_wait_timeout_ms: parent.async_task_wait_timeout_ms,
         agent_background_default: parent.agent_background_default,
         wait_background_on_end: parent.wait_background_on_end,
-        session_id: crate::session::new_session_id(),
+        // Inherit the parent session id (children never write main-session files).
+        session_id: parent.session_id.clone(),
         caller_id: agent_id.to_string(),
         session_dir: parent.session_dir.clone(),
         output_schema: None,
         structured_output: None,
+        usage_store: parent.usage_store.clone(),
+        agent_type: Some(def.name.clone()),
+        run_id: parent.run_id.clone(),
+        project_name: parent.project_name.clone(),
+        session_title: parent.session_title.clone(),
     }
 }
 
@@ -749,6 +785,9 @@ fn build_child_system_prompt(
         prompt.push_static(def.system_prompt.trim().to_string());
     }
     prompt.push_static(subagent_notes(&def.name));
+    if let Some(guidance) = prompts::vulnerability_recording_guidance(&tools.names()) {
+        prompt.push_static(guidance);
+    }
     prompt.push_dynamic(prompts::env_info(&EnvInfo {
         cwd,
         model: Some(model),
@@ -1805,6 +1844,8 @@ mod tests {
         assert!(rendered.contains("Today's date: "), "{rendered}");
         assert!(rendered.contains("Model: test-model"), "{rendered}");
         assert!(!rendered.contains("# Available skills"), "explore has no skill tool");
+        assert!(!rendered.contains("# Recording vulnerabilities"), "explore has no traffic_annotate: {rendered}");
+        assert!(!rendered.contains("`traffic_annotate`"), "{rendered}");
         // Parent state was not mutated.
         assert!(parent.messages.is_empty());
     }
@@ -1814,9 +1855,11 @@ mod tests {
         let dir = TempDir::new("gp-child");
         let scripted = Arc::new(ScriptedProvider::new(Vec::new()));
         let agents = AgentRegistry::with_user_dir(dir.path(), None);
+        let mut registry = fake_tool_registry();
+        registry.register(Arc::new(crate::tools::TrafficAnnotateTool::new()));
         let mut parent = parent_context(
             scripted.clone() as Arc<dyn LlmProvider>,
-            fake_tool_registry(),
+            registry,
             dir.path(),
             agents,
         );
@@ -1828,7 +1871,7 @@ mod tests {
         let def = parent.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
         let child = derive_child_context(&snap, &def, "do the task", "a456");
 
-        assert_eq!(tool_names(&child), vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "respond_to_parent"]);
+        assert_eq!(tool_names(&child), vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "traffic_annotate", "respond_to_parent"]);
         assert!(!tool_names(&child).contains(&"agent".to_string()));
         assert!(child.user_context.has_claude_md(), "general-purpose inherits CLAUDE.md");
         assert_eq!(child.user_context.claude_md.as_deref(), Some("PARENT RULES"));
@@ -1848,6 +1891,12 @@ mod tests {
         assert!(rendered.contains("general-purpose subagent"), "{rendered}");
         assert!(rendered.contains("# Available skills"), "{rendered}");
         assert!(rendered.contains("- commit:"), "{rendered}");
+        // Subagents with traffic_annotate get mandatory recording guidance (both modes).
+        assert!(rendered.contains("# Recording vulnerabilities"), "{rendered}");
+        assert!(rendered.contains("MUST call `traffic_annotate`"), "{rendered}");
+        assert!(rendered.contains("NOT saved to the vulnerability library"), "{rendered}");
+        assert!(rendered.contains("`traffic_id`") && rendered.contains("`url`"), "{rendered}");
+        assert!(rendered.contains("manual record"), "{rendered}");
     }
 
     #[test]
@@ -2095,6 +2144,63 @@ mod tests {
         assert!(metadata["prompt"].as_str().unwrap().starts_with("Find widgets"));
         // The parent context is untouched.
         assert_eq!(parent.messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn subagent_loop_records_usage_with_agent_type_and_parent() {
+        let dir = TempDir::new("subagent-usage");
+        let transcripts = dir.path().join("transcripts");
+        let store = crate::usage::UsageStore::open(dir.path().join("usage.jsonl"));
+        let scripted = Arc::new(ScriptedProvider::new(vec![end_turn_reply("child done")]));
+        let mut parent = parent_context(
+            scripted.clone() as Arc<dyn LlmProvider>,
+            fake_tool_registry(),
+            dir.path(),
+            AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        parent.usage_store = Some(Arc::clone(&store));
+        parent.agent_type = Some("main".into());
+        parent.run_id = Some("run-sub-1".into());
+        parent.session_id = "sess-sub-1".into();
+        parent.tool_ctx.session_id = Some("sess-sub-1".into());
+        parent.tool_ctx.project_id = Some("proj-sub-1".into());
+        parent.project_name = Some("Project Sub".into());
+        parent.session_title = Some("Session Sub".into());
+        let snap = snapshot(&parent);
+        let def = parent.agents.get(EXPLORE_AGENT).unwrap().clone();
+        let fresh_child = derive_child_context(&snap, &def, "inherit check", "a-inherit");
+        assert_eq!(fresh_child.project_name.as_deref(), Some("Project Sub"));
+        assert_eq!(fresh_child.session_title.as_deref(), Some("Session Sub"));
+
+        let outcome = run_subagent(
+            &snap,
+            &def,
+            "Find widgets",
+            SubagentOptions {
+                description: "find widgets".into(),
+                transcript_dir: Some(transcripts),
+                ..SubagentOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let records = store.query_all(&crate::usage::UsageFilter::default());
+        assert_eq!(records.len(), 1, "one record for the child's model turn");
+        let record = &records[0];
+        assert_eq!(record.source, crate::usage::UsageSource::ChatSubagent);
+        assert_eq!(record.agent_id.as_deref(), Some(outcome.agent_id.as_str()));
+        assert_eq!(record.agent_type.as_deref(), Some(EXPLORE_AGENT));
+        assert_eq!(record.parent_agent_id.as_deref(), Some("main"));
+        assert_eq!(record.project_id.as_deref(), Some("proj-sub-1"));
+        assert_eq!(record.project_name.as_deref(), Some("Project Sub"));
+        assert_eq!(record.session_id.as_deref(), Some("sess-sub-1"));
+        assert_eq!(record.session_title.as_deref(), Some("Session Sub"));
+        assert_eq!(record.run_id.as_deref(), Some("run-sub-1"));
+        assert_eq!(record.turn, Some(1));
+        assert_eq!(record.model, "test-model");
+        assert_eq!(record.requested_model, "test-model");
+        assert!(record.task_id.is_none(), "synchronous subagents have no task id");
     }
 
     #[tokio::test]
@@ -2352,6 +2458,8 @@ mod tests {
 
         // Explore has omit_claude_md: true, but fork still inherits the parent user context
         // so the cached request prefix matches.
+        parent.project_name = Some("Project Fork".into());
+        parent.session_title = Some("Session Fork".into());
         let snap = snapshot(&parent);
         let child = derive_child_context_for_run(
             &snap,
@@ -2365,6 +2473,8 @@ mod tests {
         );
         assert!(child.user_context.has_claude_md() == parent.user_context.has_claude_md());
         assert_eq!(child.user_context, parent.user_context);
+        assert_eq!(child.project_name.as_deref(), Some("Project Fork"));
+        assert_eq!(child.session_title.as_deref(), Some("Session Fork"));
     }
 
     // ---------- reasoning effort inheritance & overrides ----------

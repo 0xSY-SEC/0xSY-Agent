@@ -35,6 +35,48 @@ export interface Meta {
   models: ModelInfo[];
 }
 
+// ---------------------------------------------------------------------------
+// Projects (GET /api/projects)
+// ---------------------------------------------------------------------------
+
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  description: string;
+  /** UI color token (e.g. `blue`) or CSS hex color; null/absent falls back to the default color. */
+  color: string | null;
+  /** Default working directory for new sessions created in this project. */
+  cwd: string;
+  is_default: boolean;
+  created_at_ms: number;
+  updated_at_ms: number;
+  session_count: number;
+  vuln_count: number;
+  traffic_count: number;
+}
+
+export interface ProjectInput {
+  name: string;
+  description?: string;
+  color?: string;
+  cwd?: string;
+}
+
+export interface UpdateProjectInput {
+  name?: string;
+  description?: string;
+  color?: string;
+  cwd?: string;
+}
+
+/** Response of `POST /api/projects/{id}/sessions` (session meta created before the first message). */
+export interface CreatedProjectSession {
+  id: string;
+  title: string;
+  project_id: string;
+  cwd: string;
+}
+
 export interface SessionSummary {
   id: string;
   title: string;
@@ -42,6 +84,8 @@ export interface SessionSummary {
   updated_at: number;
   message_count: number;
   custom_title?: boolean;
+  project_id?: string | null;
+  project_name?: string | null;
 }
 
 /** A raw Anthropic MessageParam content block (we keep it open-ended on purpose). */
@@ -66,6 +110,9 @@ export interface SessionDetail {
   compact_threshold?: number;
   interrupted?: boolean;
   interrupted_reason?: string | null;
+  project_id?: string | null;
+  project_name?: string | null;
+  cwd?: string | null;
 }
 
 export interface Usage {

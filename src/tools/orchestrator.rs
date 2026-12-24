@@ -383,6 +383,7 @@ mod tests {
             tool_ctx: ToolContext {
                 caller_id: None,
                 session_id: None,
+                project_id: None,
                 cwd: dir.path().to_path_buf(),
                 bash_timeout_ms: 5_000,
                 max_result_size_chars: 30_000,

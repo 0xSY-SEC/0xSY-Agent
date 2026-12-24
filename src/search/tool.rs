@@ -315,6 +315,7 @@ mod tests {
 
     fn test_ctx(dir: &Path) -> ToolContext {
         ToolContext {
+            project_id: None,
             cwd: dir.to_path_buf(),
             bash_timeout_ms: 1_000,
             max_result_size_chars: 8_000,

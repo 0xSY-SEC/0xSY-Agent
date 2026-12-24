@@ -113,7 +113,19 @@ impl LlmProvider for ScriptedProvider {
                 let message: Message = serde_json::from_value(message)
                     .map_err(|e| LlmError::new(format!("bad scripted message: {e}")))?;
                 let stop_reason = message.stop_reason.clone();
-                Ok(LlmTurnResponse { message, stop_reason, malformed_tool_calls: Default::default() })
+                crate::providers::llm::record_success(
+                    req.usage,
+                    "test-model",
+                    "anthropic",
+                    &message,
+                );
+                Ok(LlmTurnResponse {
+                    message,
+                    stop_reason,
+                    malformed_tool_calls: Default::default(),
+                    effective_model: "test-model".into(),
+                    provider: "anthropic".into(),
+                })
             }
             ScriptedReply::MessageWithThinking { thinking, deltas, message } => {
                 for delta in &thinking {
@@ -125,7 +137,19 @@ impl LlmProvider for ScriptedProvider {
                 let message: Message = serde_json::from_value(message)
                     .map_err(|e| LlmError::new(format!("bad scripted message: {e}")))?;
                 let stop_reason = message.stop_reason.clone();
-                Ok(LlmTurnResponse { message, stop_reason, malformed_tool_calls: Default::default() })
+                crate::providers::llm::record_success(
+                    req.usage,
+                    "test-model",
+                    "anthropic",
+                    &message,
+                );
+                Ok(LlmTurnResponse {
+                    message,
+                    stop_reason,
+                    malformed_tool_calls: Default::default(),
+                    effective_model: "test-model".into(),
+                    provider: "anthropic".into(),
+                })
             }
         }
     }

@@ -14,6 +14,11 @@ import {
 
 export type VulnConnState = "connecting" | "connected" | "reconnecting";
 
+export interface UseTrafficVulnsOptions {
+  /** Project scope for the snapshot + live events; `null`/omitted keeps every project. */
+  projectId?: string | null;
+}
+
 export interface UseTrafficVulnsResult {
   items: VulnRecord[];
   connState: VulnConnState;
@@ -22,12 +27,23 @@ export interface UseTrafficVulnsResult {
   refresh: () => void;
 }
 
+/** Keep only live items that belong to the selected project (unknown ownership is kept). */
+function streamItemMatches(item: VulnRecord, projectId: string | null): boolean {
+  if (!projectId) return true;
+  return item.project_id === undefined || item.project_id === projectId;
+}
+
 /**
  * Shared vulnerability annotations for the traffic page / chat traffic panel:
- * initial `GET /api/vulns?limit=500` snapshot + `/api/vulns/stream` SSE subscription.
+ * initial `GET /api/vulns?limit=500[&project_id=]` snapshot + `/api/vulns/stream` SSE subscription.
  * Reconciled by id; reconnects resync the snapshot. Older backends (404) yield an empty list.
+ * The SSE connection is shared across projects; events are filtered client-side by `project_id`.
  */
-export function useTrafficVulns(): UseTrafficVulnsResult {
+export function useTrafficVulns(options?: UseTrafficVulnsOptions): UseTrafficVulnsResult {
+  const projectId = options?.projectId?.trim() || null;
+  const projectIdRef = React.useRef<string | null>(projectId);
+  projectIdRef.current = projectId;
+
   const [items, setItems] = React.useState<VulnRecord[]>([]);
   const [connState, setConnState] = React.useState<VulnConnState>("connecting");
   const [loading, setLoading] = React.useState(true);
@@ -40,9 +56,10 @@ export function useTrafficVulns(): UseTrafficVulnsResult {
     let sawError = false;
 
     const loadSnapshot = async (isResync: boolean) => {
+      const scope = projectIdRef.current;
       try {
-        const data = await fetchVulns({ limit: VULN_RECENT_LIMIT });
-        if (disposed) return;
+        const data = await fetchVulns({ limit: VULN_RECENT_LIMIT, project_id: scope ?? undefined });
+        if (disposed || projectIdRef.current !== scope) return;
         setItems((prev) => upsertVulnRecords(isResync ? prev : data.items, isResync ? data.items : prev));
         setError(null);
       } catch (err) {
@@ -67,7 +84,14 @@ export function useTrafficVulns(): UseTrafficVulnsResult {
         return;
       }
       if ((event.action === "new" || event.action === "update") && event.item) {
-        setItems((prev) => upsertVulnRecords(prev, [event.item as VulnRecord]));
+        const item = event.item as VulnRecord;
+        const scope = projectIdRef.current;
+        if (!streamItemMatches(item, scope)) {
+          // A record from another project changed; drop it if it was visible before.
+          setItems((prev) => removeVulnRecord(prev, item.id));
+          return;
+        }
+        setItems((prev) => upsertVulnRecords(prev, [item]));
       }
     };
 
@@ -94,6 +118,21 @@ export function useTrafficVulns(): UseTrafficVulnsResult {
       disposeStream();
     };
   }, []);
+
+  // Project scope changes: drop stale rows and refetch the snapshot for the new scope.
+  const firstProjectRunRef = React.useRef(true);
+  React.useEffect(() => {
+    // `projectId` is read through the ref inside the reload; reference it here so the effect reruns
+    // (and the snapshot is refetched) whenever the scope changes.
+    void projectId;
+    if (firstProjectRunRef.current) {
+      firstProjectRunRef.current = false;
+      return;
+    }
+    setLoading(true);
+    setItems([]);
+    void reloadRef.current(false);
+  }, [projectId]);
 
   const refresh = React.useCallback(() => {
     void reloadRef.current(false);

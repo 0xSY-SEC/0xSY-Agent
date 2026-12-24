@@ -195,6 +195,7 @@ mod tests {
         let ctx = ToolContext {
             caller_id: caller.map(str::to_string),
             session_id: Some("s1".into()),
+            project_id: None,
             cwd: PathBuf::from("."),
             bash_timeout_ms: 1_000,
             max_result_size_chars: 30_000,

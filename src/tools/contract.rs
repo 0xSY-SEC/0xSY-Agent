@@ -51,6 +51,9 @@ pub struct ToolContext {
     /// Session identifier of the calling session (web / CLI session id, inherited from the
     /// root session by subagents). Used by `browser` to pick its isolated pool instance.
     pub session_id: Option<String>,
+    /// Owning project id of the calling session (inherited from the root session by
+    /// subagents). Used by traffic / vulnerability tools to attribute data to a project.
+    pub project_id: Option<String>,
     /// Caller identity of the agent invoking the tool (`"main"` for the main agent, or the
     /// subagent's `agent_id`). Used as sidecar `owner` for tab-level isolation.
     pub caller_id: Option<String>,
@@ -232,6 +235,7 @@ mod tests {
         let ctx = ToolContext {
             caller_id: None,
             session_id: None,
+            project_id: None,
             cwd: std::path::PathBuf::from("."),
             bash_timeout_ms: 1_000,
             max_result_size_chars: 100,

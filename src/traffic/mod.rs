@@ -108,6 +108,9 @@ pub struct TrafficSummary {
     pub state: TrafficState,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Owning project id (`None` = unattributed, e.g. a manually opened browser tab).
+    #[serde(default)]
+    pub project_id: Option<String>,
     #[serde(default)]
     pub instance_key: Option<String>,
     #[serde(default = "default_traffic_source")]
@@ -217,6 +220,7 @@ pub struct TrafficFilter {
     pub host: Option<String>,
     pub q: Option<String>,
     pub session_id: Option<String>,
+    pub project_id: Option<String>,
     pub owner: Option<String>,
 }
 
@@ -230,6 +234,7 @@ impl Default for TrafficFilter {
             host: None,
             q: None,
             session_id: None,
+            project_id: None,
             owner: None,
         }
     }
@@ -539,6 +544,17 @@ impl TrafficStore {
         self.handle_notification_tagged(params, None, None)
     }
 
+    /// Like [`TrafficStore::handle_notification`] with an explicit owning project.
+    pub fn handle_notification_for_project(
+        &self,
+        params: &Value,
+        session_id: Option<&str>,
+        instance_key: Option<&str>,
+        project_id: Option<&str>,
+    ) -> bool {
+        self.ingest_http(params, session_id, instance_key, project_id)
+    }
+
     /// Ingest an HTTP `traffic` notification tagged with the pool instance's `session_id`
     /// and `instance_key` (pool key).
     pub fn handle_notification_tagged(
@@ -546,6 +562,16 @@ impl TrafficStore {
         params: &Value,
         session_id: Option<&str>,
         instance_key: Option<&str>,
+    ) -> bool {
+        self.ingest_http(params, session_id, instance_key, None)
+    }
+
+    fn ingest_http(
+        &self,
+        params: &Value,
+        session_id: Option<&str>,
+        instance_key: Option<&str>,
+        project_id: Option<&str>,
     ) -> bool {
         if !self.config.enabled {
             return false;
@@ -619,6 +645,7 @@ impl TrafficStore {
                 let (_, entry) = &mut guard.entries[idx];
                 apply_phase(entry, phase, params, &tcfg);
                 apply_tags(entry, session_id, instance_key);
+                apply_project_tag(entry, project_id);
                 apply_owner_tab_tags(entry, p_owner.as_deref(), p_tab_id.as_deref());
                 idx
             }
@@ -643,6 +670,7 @@ impl TrafficStore {
                         resource_type: None,
                         state: TrafficState::Pending,
                         session_id: session_id.map(str::to_string),
+                        project_id: project_id.map(str::to_string),
                         instance_key: instance_key.map(str::to_string),
                         source: "browser".to_string(),
                         owner: p_owner.clone(),
@@ -684,6 +712,27 @@ impl TrafficStore {
         params: &Value,
         session_id: Option<&str>,
         instance_key: Option<&str>,
+    ) -> bool {
+        self.ingest_ws(params, session_id, instance_key, None)
+    }
+
+    /// Like [`TrafficStore::handle_ws_notification`] with an explicit owning project.
+    pub fn handle_ws_notification_for_project(
+        &self,
+        params: &Value,
+        session_id: Option<&str>,
+        instance_key: Option<&str>,
+        project_id: Option<&str>,
+    ) -> bool {
+        self.ingest_ws(params, session_id, instance_key, project_id)
+    }
+
+    fn ingest_ws(
+        &self,
+        params: &Value,
+        session_id: Option<&str>,
+        instance_key: Option<&str>,
+        project_id: Option<&str>,
     ) -> bool {
         if !self.config.enabled || self.config.max_entries == 0 {
             return false;
@@ -769,6 +818,7 @@ impl TrafficStore {
                     }
                 }
                 apply_tags(entry, session_id, instance_key);
+                apply_project_tag(entry, project_id);
                 apply_owner_tab_tags(entry, p_owner.as_deref(), p_tab_id.as_deref());
                 idx
             }
@@ -800,6 +850,7 @@ impl TrafficStore {
                         resource_type: Some("WebSocket".to_string()),
                         state: TrafficState::Complete,
                         session_id: session_id.map(str::to_string),
+                        project_id: project_id.map(str::to_string),
                         instance_key: instance_key.map(str::to_string),
                         source: "browser".to_string(),
                         owner: p_owner.clone(),
@@ -850,6 +901,7 @@ impl TrafficStore {
         replayed_from: Option<u64>,
         session_id: Option<String>,
         instance_key: Option<String>,
+        project_id: Option<String>,
     ) -> TrafficSummary {
         let max_entries = self.config.max_entries;
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -892,6 +944,7 @@ impl TrafficStore {
                 resource_type: Some("Other".to_string()),
                 state: TrafficState::Complete,
                 session_id,
+                project_id,
                 instance_key,
                 source: "repeater".to_string(),
                 owner: None,
@@ -976,6 +1029,7 @@ impl TrafficStore {
         let host = filter.host.as_deref().filter(|h| !h.is_empty()).map(str::to_lowercase);
         let q = filter.q.as_deref().filter(|q| !q.is_empty()).map(str::to_lowercase);
         let sid = filter.session_id.as_deref().filter(|s| !s.is_empty());
+        let project = filter.project_id.as_deref().map(str::trim).filter(|p| !p.is_empty());
         let owner = filter.owner.as_deref().filter(|o| !o.is_empty());
 
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -1016,6 +1070,11 @@ impl TrafficStore {
             {
                 continue;
             }
+            if let Some(pid) = project
+                && s.project_id.as_deref() != Some(pid)
+            {
+                continue;
+            }
             if let Some(o) = owner
                 && s.owner.as_deref() != Some(o)
             {
@@ -1037,6 +1096,114 @@ impl TrafficStore {
             .iter()
             .find(|(entry_id, _)| *entry_id == id)
             .map(|(_, entry)| entry.to_detail())
+    }
+
+    /// Number of stored entries attributed to `project_id`.
+    pub fn count_by_project(&self, project_id: &str) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .entries
+            .iter()
+            .filter(|(_, e)| e.summary.project_id.as_deref() == Some(project_id))
+            .count()
+    }
+
+    /// Idempotent startup backfill: assign a project to every entry that has none using
+    /// `resolve` (receives the entry's `session_id`). Entries `resolve` leaves `None` stay
+    /// unattributed. Rewrites the JSONL snapshot when anything changed. Returns the count.
+    pub fn migrate_projects<F>(&self, resolve: F) -> usize
+    where
+        F: Fn(Option<&str>) -> Option<String>,
+    {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.entries.iter().all(|(_, e)| e.summary.project_id.is_some()) {
+            return 0;
+        }
+        let mut changed = 0usize;
+        let mut new_entries: VecDeque<(u64, StoredEntry)> = VecDeque::with_capacity(guard.entries.len());
+        // Drain and rebuild so we can persist the full snapshot after the pass.
+        while let Some((id, mut entry)) = guard.entries.pop_front() {
+            if entry.summary.project_id.is_none()
+                && let Some(project_id) = resolve(entry.summary.session_id.as_deref())
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+            {
+                entry.summary.project_id = Some(project_id);
+                changed += 1;
+            }
+            new_entries.push_back((id, entry));
+        }
+        guard.entries = new_entries;
+        if changed == 0 {
+            return 0;
+        }
+        Self::rewrite_snapshot(&mut guard, &self.persist_path);
+        changed
+    }
+
+    /// Detach every entry of `project_id` from it (`project_id = None`), keeping the entries.
+    /// Returns the number of entries detached.
+    pub fn clear_project(&self, project_id: &str) -> usize {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut changed = 0usize;
+        for (_, entry) in guard.entries.iter_mut() {
+            if entry.summary.project_id.as_deref() == Some(project_id) {
+                entry.summary.project_id = None;
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            Self::rewrite_snapshot(&mut guard, &self.persist_path);
+        }
+        changed
+    }
+
+    /// Physically delete every entry of `project_id` (`purge=true`). Returns removed count.
+    pub fn remove_by_project(&self, project_id: &str) -> usize {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let removed_keys: Vec<String> = guard
+            .entries
+            .iter()
+            .filter(|(_, e)| e.summary.project_id.as_deref() == Some(project_id))
+            .map(|(_, e)| e.summary.key.clone())
+            .collect();
+        if removed_keys.is_empty() {
+            return 0;
+        }
+        guard
+            .entries
+            .retain(|(_, e)| e.summary.project_id.as_deref() != Some(project_id));
+        for key in &removed_keys {
+            guard.by_key.remove(key);
+        }
+        Self::rewrite_snapshot(&mut guard, &self.persist_path);
+        removed_keys.len()
+    }
+
+    /// Rewrite the whole JSONL snapshot from the current in-memory entries (used after bulk
+    /// project mutations). Truncates and rewrites; reopens the append handle afterwards.
+    fn rewrite_snapshot(guard: &mut StoreInner, path: &Option<PathBuf>) {
+        guard.file = None;
+        let Some(path) = path else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::File::create(path) {
+            Ok(mut f) => {
+                for (_, entry) in &guard.entries {
+                    if let Ok(json) = serde_json::to_string(&entry.to_detail()) {
+                        let _ = f.write_all(json.as_bytes());
+                        let _ = f.write_all(b"\n");
+                    }
+                }
+                let _ = f.flush();
+            }
+            Err(err) => {
+                tracing::debug!(path = %path.display(), %err, "failed to rewrite traffic JSONL");
+                return;
+            }
+        }
+        guard.file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
     }
 }
 
@@ -1077,6 +1244,12 @@ fn apply_tags(entry: &mut StoredEntry, session_id: Option<&str>, instance_key: O
     }
     if let Some(k) = instance_key {
         entry.summary.instance_key = Some(k.to_string());
+    }
+}
+
+fn apply_project_tag(entry: &mut StoredEntry, project_id: Option<&str>) {
+    if let Some(p) = project_id.map(str::trim).filter(|p| !p.is_empty()) {
+        entry.summary.project_id = Some(p.to_string());
     }
 }
 
@@ -1439,8 +1612,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_data_and_blob_requests_are_ignored() {
-        assert!(is_inline_data_url("data:image/png;base64,AAAA"));
+    fn inline_data_and_blob_requests_are_ignored() {        assert!(is_inline_data_url("data:image/png;base64,AAAA"));
         assert!(is_inline_data_url("  DATA:text/plain,hi"));
         assert!(is_inline_data_url("blob:https://x.test/abc"));
         assert!(!is_inline_data_url("https://x.test/data:foo"));
@@ -2037,5 +2209,67 @@ mod tests {
             assert_eq!(row.size, 1500);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_id_tag_filter_migrate_and_project_mutations() {
+        let dir = std::env::temp_dir().join(format!("oxsy-traffic-proj-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("traffic.jsonl");
+        let store = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
+        store.handle_notification_for_project(&req("pa", "GET", "http://a.test/1", 1), Some("sess-a"), Some("inst"), Some("proj-a"));
+        store.handle_notification_for_project(&req("pb", "GET", "http://b.test/2", 2), Some("sess-b"), Some("inst"), Some("proj-b"));
+        store.handle_notification_tagged(&req("pn", "GET", "http://n.test/3", 3), Some("sess-c"), Some("inst"));
+
+        assert_eq!(store.count_by_project("proj-a"), 1);
+        assert_eq!(store.count_by_project("proj-b"), 1);
+        let by_a = store.query(&TrafficFilter { project_id: Some("proj-a".into()), ..Default::default() });
+        assert_eq!(by_a.len(), 1);
+        assert_eq!(by_a[0].key, "pa");
+        assert_eq!(by_a[0].project_id.as_deref(), Some("proj-a"));
+
+        // Migration backfills only the unattributed entry; idempotent afterwards.
+        let changed = store.migrate_projects(|session| match session {
+            Some("sess-c") => Some("proj-c".to_string()),
+            _ => Some("proj-default".to_string()),
+        });
+        assert_eq!(changed, 1);
+        assert_eq!(store.count_by_project("proj-c"), 1);
+        assert_eq!(store.migrate_projects(|_| Some("other".to_string())), 0);
+
+        // Persisted through a reload.
+        let reloaded = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
+        let rows = reloaded.query(&TrafficFilter { project_id: Some("proj-c".into()), ..Default::default() });
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, "pn");
+
+        // clear_project detaches entries (kept), remove_by_project deletes them.
+        assert_eq!(reloaded.clear_project("proj-a"), 1);
+        assert_eq!(reloaded.count_by_project("proj-a"), 0);
+        assert_eq!(reloaded.len(), 3, "detached entry kept");
+        let removed = reloaded.remove_by_project("proj-b");
+        assert_eq!(removed, 1);
+        assert_eq!(reloaded.len(), 2);
+        let persisted = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
+        assert_eq!(persisted.len(), 2, "purge persisted to JSONL");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_replay_and_ws_carry_project_id() {
+        let store = TrafficStore::new(TrafficConfig::default());
+        let body = |b: &str| build_body_for_limit(BTreeMap::new(), Some(b.to_string()), BodyEncoding::Text, false, false, false, 1024);
+        let summary = store.record_replay(
+            "GET", "http://rep.test/", body("req"), body("resp"), 4, 200, "OK".into(), None, 5.0, None,
+            Some("sess".into()), None, Some("proj-r".into()),
+        );
+        assert_eq!(summary.project_id.as_deref(), Some("proj-r"));
+        assert_eq!(store.get(summary.id).unwrap().summary.project_id.as_deref(), Some("proj-r"));
+
+        store.handle_ws_notification_for_project(
+            &json!({"socket_key":"w1","url":"wss://ws.test/","direction":"sent","opcode":1,"data":"hi","timestamp_ms":40}),
+            Some("sess"), Some("inst"), Some("proj-w"),
+        );
+        let ws = store.query(&TrafficFilter::default()).into_iter().find(|s| s.key.starts_with("ws:")).unwrap();
+        assert_eq!(ws.project_id.as_deref(), Some("proj-w"));
     }
 }

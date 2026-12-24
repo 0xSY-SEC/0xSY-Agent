@@ -23,6 +23,7 @@ use crate::providers::{LlmProvider, LlmTurnRequest};
 use crate::session::{self, SessionError};
 use crate::session_meta;
 use crate::skills::expand_slash_command;
+use crate::usage::{UsageMeta, UsageSource};
 use anthropic::types::messages::{MessageContentParam, MessageParam};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -57,14 +58,26 @@ fn main_llm_for_config(state: &WebState, cfg: &crate::config::Config) -> Arc<dyn
 }
 
 /// Build a fresh agent context for `session_id`, restoring any persisted transcript.
+///
+/// Effective working directory priority: `SessionMeta.cwd`, then the owning project's `cwd`,
+/// then the global configured cwd. The config clone handed to [`AgentContext::from_config`]
+/// carries the effective cwd so the system prompt, project memory, skills, agents and all
+/// tools follow the session's project.
 pub(crate) fn build_context(
     state: &Arc<WebState>,
     session_id: &str,
     slot: &Arc<SessionSlot>,
 ) -> Result<AgentContext, String> {
-    let cfg = state.config_snapshot();
+    let mut cfg = state.config_snapshot();
+    let meta = session_meta::load(&state.session_dir, session_id);
+    let effective_cwd = state.effective_session_cwd(meta.as_ref());
+    let project_id = state.session_project_id(meta.as_ref());
+    cfg.cwd = effective_cwd;
     let llm = main_llm_for_config(state, &cfg);
     let mut ctx = AgentContext::from_config(&cfg, llm, Arc::clone(&state.tools));
+    ctx.cwd = cfg.cwd.clone();
+    ctx.tool_ctx.cwd = cfg.cwd.clone();
+    ctx.tool_ctx.project_id = project_id;
     if !cfg.coordinator_mode {
         apply_instructions(&state.mcp, &mut ctx.system_prompt);
     }
@@ -94,6 +107,25 @@ pub(crate) fn configure_ctx(
     let cfg = state.config_snapshot();
     ctx.session_id = session_id.to_string();
     ctx.tool_ctx.session_id = Some(session_id.to_string());
+    // Usage attribution: every Web-layer run records into the shared ledger as the main
+    // agent; subagent contexts inherit these fields through `ParentAgentState`.
+    ctx.usage_store = Some(Arc::clone(&state.usage));
+    ctx.agent_type = Some("main".to_string());
+    let meta = session_meta::load(&state.session_dir, session_id);
+    ctx.tool_ctx.project_id = state.session_project_id(meta.as_ref());
+    ctx.project_name = ctx
+        .tool_ctx
+        .project_id
+        .as_deref()
+        .and_then(|id| state.projects.get(id))
+        .map(|project| project.name);
+    ctx.session_title = meta
+        .as_ref()
+        .map(|meta| meta.title.trim().to_string())
+        .filter(|title| !title.is_empty() && title != session_meta::DEFAULT_TITLE);
+    // Keep `ctx.cwd` and `ctx.tool_ctx.cwd` consistent (a reused slot context keeps the cwd
+    // it was built with; a fresh context already carries the effective project cwd).
+    ctx.tool_ctx.cwd = ctx.cwd.clone();
     ctx.session_dir = state.session_dir.clone();
     ctx.cancel_flag = Some(Arc::clone(&slot.cancel));
     ctx.tasks = Arc::clone(&slot.tasks);
@@ -555,6 +587,9 @@ async fn run_supervisor(
         slot.events.publish(run_start);
 
         configure_ctx(&state, &session_id, &slot, &mut ctx);
+        // Group every main/subagent model call of this run under one run id (subagents
+        // inherit it via `ParentAgentState`).
+        ctx.run_id = Some(run_id.clone());
         if let Some(pending) = slot
             .pending_output_format
             .lock()
@@ -661,7 +696,7 @@ async fn run_supervisor(
         // Background-task-only (`auto_continue`) runs inject no real user text, so they
         // must never refresh the auto title.
         if ok && !cancelled && spec.trigger != "auto_continue" {
-            maybe_schedule_auto_title(&state, &session_id, &slot, &ctx);
+            maybe_schedule_auto_title(&state, &session_id, &slot, &ctx, &run_id);
         }
         // Background subagents may still hold a clone of the run's event sender: keep
         // forwarding their remaining events (tagged with the launching run id) until they
@@ -691,6 +726,7 @@ fn maybe_schedule_auto_title(
     session_id: &str,
     slot: &Arc<SessionSlot>,
     ctx: &AgentContext,
+    run_id: &str,
 ) {
     if ctx.messages.is_empty() || tokio::runtime::Handle::try_current().is_err() || slot.is_deleted() {
         return;
@@ -730,6 +766,9 @@ fn maybe_schedule_auto_title(
 
     let scheduled_count = user_count;
     let llm = Arc::clone(&state.llm);
+    let requested_model = state.config_snapshot().model;
+    let run_id = run_id.to_string();
+    let state = Arc::clone(state);
     let weak_slot = Arc::downgrade(slot);
     let session_id = session_id.to_string();
     tokio::spawn(async move {
@@ -742,13 +781,39 @@ fn maybe_schedule_auto_title(
         {
             return;
         }
-        {
+        let meta = {
             let _guard = super::lock_meta_io();
             match session_meta::load(&session_dir, &session_id) {
-                Some(m) if !m.custom_title => {}
+                Some(m) if !m.custom_title => m,
                 _ => return,
             }
-        }
+        };
+        // Attribute the title call to the session's project/title snapshotted after the
+        // debounce so rename/project changes during the debounce are reflected.
+        let project_id = meta.project_id.clone();
+        let project_name = project_id
+            .as_deref()
+            .and_then(|pid| state.projects.get(pid))
+            .map(|project| project.name);
+        let session_title = Some(meta.title.trim().to_string())
+            .filter(|title| !title.is_empty() && title != session_meta::DEFAULT_TITLE);
+        let usage_meta = UsageMeta {
+            store: Arc::clone(&state.usage),
+            source: UsageSource::TitleAuto,
+            actor_id: None,
+            project_id,
+            project_name,
+            session_id: Some(session_id.clone()),
+            session_title,
+            run_id: Some(run_id.clone()),
+            agent_id: Some("auto-title".to_string()),
+            agent_type: Some("system".to_string()),
+            parent_agent_id: None,
+            task_id: None,
+            turn: None,
+            requested_model: requested_model.clone(),
+            provider_hint: None,
+        };
         let system = SystemPrompt::from_text(
             "你是会话标题生成器。根据用户和助手的对话生成不超过 14 个字的简短标题，只输出标题文字本身。",
         );
@@ -769,6 +834,7 @@ fn maybe_schedule_auto_title(
                     tools: Vec::new(),
                     reasoning_effort: Some("none"),
                     on_retry: None,
+                    usage: Some(&usage_meta),
                 },
                 &mut on_text,
                 &mut on_thinking,

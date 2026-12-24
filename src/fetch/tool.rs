@@ -191,6 +191,7 @@ mod tests {
 
     fn test_ctx() -> ToolContext {
         ToolContext {
+            project_id: None,
             cwd: std::env::temp_dir(),
             bash_timeout_ms: 1000,
             max_result_size_chars: 32_000,

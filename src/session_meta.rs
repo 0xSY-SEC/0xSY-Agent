@@ -63,6 +63,10 @@ pub struct SessionMeta {
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub forked_from: Option<String>,
+    /// Owning project id. Optional only for backward compatibility with pre-project meta
+    /// files; startup migration assigns legacy sessions to the default project.
+    #[serde(default)]
+    pub project_id: Option<String>,
 }
 
 impl Default for SessionMeta {
@@ -77,6 +81,7 @@ impl Default for SessionMeta {
             created_at_ms: 0,
             updated_at_ms: 0,
             forked_from: None,
+            project_id: None,
         }
     }
 }
@@ -96,7 +101,20 @@ impl SessionMeta {
             created_at_ms: now,
             updated_at_ms: now,
             forked_from: None,
+            project_id: None,
         }
+    }
+
+    /// Attach an owning project id (builder style) for a newly created session.
+    pub fn with_project_id(mut self, project_id: Option<String>) -> Self {
+        self.project_id = project_id;
+        self
+    }
+
+    /// Attach an owning project id from any string-like value.
+    pub fn in_project(mut self, project_id: impl Into<String>) -> Self {
+        self.project_id = Some(project_id.into());
+        self
     }
 }
 
@@ -190,6 +208,7 @@ pub fn load_or_derive(
         created_at_ms: now,
         updated_at_ms: now,
         forked_from: None,
+        project_id: None,
     }
 }
 

@@ -11,7 +11,7 @@
 
 use crate::traffic::{TrafficDetail, TrafficSummary, now_unix_ms};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
@@ -19,6 +19,36 @@ use tokio::sync::broadcast;
 
 /// Broadcast channel capacity for live vulnerability events.
 pub const VULN_EVENT_CHANNEL_CAP: usize = 256;
+
+/// Reserved traffic_id range for findings recorded without a captured traffic entry
+/// (e.g. verified with bash/curl). < 2^53 so it stays exact in JavaScript.
+pub const MANUAL_TRAFFIC_ID_BASE: u64 = 1_000_000_000_000;
+pub const MANUAL_TRAFFIC_ID_SPAN: u64 = 1_000_000_000_000;
+
+/// Whether `id` belongs to the reserved synthetic range for manual (non-captured) findings.
+pub fn is_manual_traffic_id(id: u64) -> bool {
+    id >= MANUAL_TRAFFIC_ID_BASE
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Deterministic synthetic traffic_id from `(method, url, category, param)` so re-recording the
+/// same finding upserts instead of creating duplicates. Always inside the reserved manual range.
+pub fn manual_traffic_id(method: &str, url: &str, category: &str, param: Option<&str>) -> u64 {
+    let method = method.trim().to_ascii_uppercase();
+    let url = url.trim();
+    let category = category.trim().to_ascii_lowercase();
+    let param = param.map(|p| p.trim().to_ascii_lowercase()).unwrap_or_default();
+    let key = format!("{method}\n{url}\n{category}\n{param}");
+    fnv1a64(key.as_bytes()) % MANUAL_TRAFFIC_ID_SPAN + MANUAL_TRAFFIC_ID_BASE
+}
 
 /// Canonical vulnerability categories and their display labels (fixed order).
 pub const VULN_CATEGORIES: &[(&str, &str)] = &[
@@ -157,6 +187,9 @@ pub struct VulnRecord {
     pub related_traffic_ids: Vec<u64>,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Owning project id (`None` = unattributed, e.g. manually created legacy records).
+    #[serde(default)]
+    pub project_id: Option<String>,
     #[serde(default)]
     pub owner: Option<String>,
     pub category: String,
@@ -191,6 +224,7 @@ pub struct NewVuln {
     pub traffic_id: u64,
     pub related_traffic_ids: Vec<u64>,
     pub session_id: Option<String>,
+    pub project_id: Option<String>,
     pub owner: Option<String>,
     pub category: String,
     pub verdict: String,
@@ -211,6 +245,7 @@ pub struct TrafficSnapshot {
     pub method: Option<String>,
     pub path: Option<String>,
     pub session_id: Option<String>,
+    pub project_id: Option<String>,
     pub owner: Option<String>,
 }
 
@@ -229,6 +264,12 @@ impl TrafficSnapshot {
             path: clean(&summary.path),
             session_id: summary
                 .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            project_id: summary
+                .project_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -258,6 +299,10 @@ pub struct VulnPatch {
     pub payload: Option<String>,
     pub note: Option<String>,
     pub related_traffic_ids: Option<Vec<u64>>,
+    /// Set a new owning project id (v1 UI does not send this; used for manual corrections).
+    pub project_id: Option<String>,
+    /// Reset `project_id` to `None` (record becomes unattributed).
+    pub clear_project: bool,
     /// Optional field names explicitly cleared (`confidence`, `param`, `payload`, `note`).
     pub clear: Vec<String>,
 }
@@ -266,6 +311,7 @@ pub struct VulnPatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VulnFilter {
     pub session_id: Option<String>,
+    pub project_id: Option<String>,
     pub traffic_id: Option<u64>,
     pub category: Option<String>,
     pub verdict: Option<String>,
@@ -278,6 +324,7 @@ impl Default for VulnFilter {
     fn default() -> Self {
         Self {
             session_id: None,
+            project_id: None,
             traffic_id: None,
             category: None,
             verdict: None,
@@ -373,6 +420,7 @@ fn record_search_text(record: &VulnRecord) -> String {
         &record.author,
         &record.owner,
         &record.session_id,
+        &record.project_id,
     ] {
         if let Some(v) = field {
             push(&mut parts, v);
@@ -392,6 +440,15 @@ fn matches_filter(record: &VulnRecord, filter: &VulnFilter) -> bool {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         && record.session_id.as_deref() != Some(sid)
+    {
+        return false;
+    }
+    if let Some(pid) = filter
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && record.project_id.as_deref() != Some(pid)
     {
         return false;
     }
@@ -608,6 +665,7 @@ impl VulnStore {
         let note = clean_opt(new.note.clone());
         let author = clean_opt(new.author.clone());
         let explicit_session = clean_opt(new.session_id.clone());
+        let explicit_project = clean_opt(new.project_id.clone());
         let explicit_owner = clean_opt(new.owner.clone());
         let explicit_url = clean_opt(new.url.clone());
         let explicit_method = clean_opt(new.method.clone());
@@ -643,6 +701,9 @@ impl VulnStore {
                 }
                 if record.session_id.is_none() {
                     record.session_id = explicit_session.or_else(|| snapshot.session_id.clone());
+                }
+                if record.project_id.is_none() {
+                    record.project_id = explicit_project.or_else(|| snapshot.project_id.clone());
                 }
                 if record.owner.is_none() {
                     record.owner = explicit_owner.or_else(|| snapshot.owner.clone());
@@ -681,6 +742,7 @@ impl VulnStore {
             traffic_id: new.traffic_id,
             related_traffic_ids: related,
             session_id: explicit_session.or_else(|| snapshot.session_id.clone()),
+            project_id: explicit_project.or_else(|| snapshot.project_id.clone()),
             owner: explicit_owner.or_else(|| snapshot.owner.clone()),
             category,
             category_label,
@@ -732,6 +794,8 @@ impl VulnStore {
             || patch.payload.is_some()
             || patch.note.is_some()
             || patch.related_traffic_ids.is_some()
+            || patch.project_id.is_some()
+            || patch.clear_project
             || clear("confidence")
             || clear("param")
             || clear("payload")
@@ -769,6 +833,11 @@ impl VulnStore {
         }
         if let Some(ids) = patch.related_traffic_ids {
             record.related_traffic_ids = clean_related(ids, record.traffic_id);
+        }
+        if patch.clear_project {
+            record.project_id = None;
+        } else if let Some(project_id) = clean_opt(patch.project_id.clone()) {
+            record.project_id = Some(project_id);
         }
         let now = now_unix_ms();
         record.updated_at = if now > record.updated_at {
@@ -905,6 +974,148 @@ impl VulnStore {
         sort_records(&mut list);
         list
     }
+
+    /// Number of records attributed to `project_id`.
+    pub fn count_by_project(&self, project_id: &str) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .records
+            .iter()
+            .filter(|r| r.project_id.as_deref() == Some(project_id))
+            .count()
+    }
+
+    /// Set `project_id` on every record matching `record_ids` (used by startup migration).
+    /// Returns the number of records changed; persists and emits an `update` per record.
+    pub fn assign_project<'a, I>(&self, record_ids: I, project_id: Option<&str>) -> usize
+    where
+        I: IntoIterator<Item = &'a u64>,
+    {
+        let wanted: HashSet<u64> = record_ids.into_iter().copied().collect();
+        if wanted.is_empty() {
+            return 0;
+        }
+        let project = project_id.map(str::to_string);
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut changed: Vec<VulnRecord> = Vec::new();
+        for record in guard.records.iter_mut() {
+            if wanted.contains(&record.id) && record.project_id != project {
+                record.project_id = project.clone();
+                changed.push(record.clone());
+            }
+        }
+        if changed.is_empty() {
+            return 0;
+        }
+        persist_records(&self.persist_path, &guard.records);
+        drop(guard);
+        for record in &changed {
+            self.emit("update", Some(record.clone()), Some(record.id));
+        }
+        changed.len()
+    }
+
+    /// Reassign a single record's project (`None` = leave unattributed). Returns the updated
+    /// record, or `Ok(None)` when the id is unknown.
+    pub fn set_project(&self, id: u64, project_id: Option<String>) -> Result<Option<VulnRecord>, String> {
+        let project = clean_opt(project_id);
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = guard.records.iter_mut().find(|r| r.id == id) else {
+            return Ok(None);
+        };
+        if record.project_id == project {
+            return Ok(Some(record.clone()));
+        }
+        record.project_id = project;
+        let now = now_unix_ms();
+        record.updated_at = if now > record.updated_at {
+            now
+        } else {
+            record.updated_at.saturating_add(1)
+        };
+        let updated = record.clone();
+        persist_records(&self.persist_path, &guard.records);
+        drop(guard);
+        self.emit("update", Some(updated.clone()), Some(updated.id));
+        Ok(Some(updated))
+    }
+
+    /// Detach every record of `project_id` from it (sets `project_id = None`), keeping the
+    /// records as "unattributed" evidence. Returns the number of records detached.
+    pub fn clear_project(&self, project_id: &str) -> usize {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut changed: Vec<VulnRecord> = Vec::new();
+        for record in guard.records.iter_mut() {
+            if record.project_id.as_deref() == Some(project_id) {
+                record.project_id = None;
+                changed.push(record.clone());
+            }
+        }
+        if changed.is_empty() {
+            return 0;
+        }
+        persist_records(&self.persist_path, &guard.records);
+        drop(guard);
+        for record in &changed {
+            self.emit("update", Some(record.clone()), Some(record.id));
+        }
+        changed.len()
+    }
+
+    /// Physically delete every record of `project_id` (`purge=true`). Returns removed count.
+    pub fn remove_by_project(&self, project_id: &str) -> usize {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let removed_ids: Vec<u64> = guard
+            .records
+            .iter()
+            .filter(|r| r.project_id.as_deref() == Some(project_id))
+            .map(|r| r.id)
+            .collect();
+        if removed_ids.is_empty() {
+            return 0;
+        }
+        let removed_set: HashSet<u64> = removed_ids.iter().copied().collect();
+        guard.records.retain(|r| !removed_set.contains(&r.id));
+        persist_records(&self.persist_path, &guard.records);
+        drop(guard);
+        for id in &removed_ids {
+            self.emit("delete", None, Some(*id));
+        }
+        removed_ids.len()
+    }
+
+    /// Idempotent startup backfill: assigns a project to every record that has none using
+    /// `resolve` (which receives the record's `session_id`). Records `resolve` leaves `None`
+    /// stay unattributed. Returns the number of records changed.
+    pub fn migrate_projects<F>(&self, resolve: F) -> usize
+    where
+        F: Fn(&VulnRecord) -> Option<String>,
+    {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.records.iter().all(|r| r.project_id.is_some()) {
+            return 0;
+        }
+        let mut changed: Vec<VulnRecord> = Vec::new();
+        for record in guard.records.iter_mut() {
+            if record.project_id.is_some() {
+                continue;
+            }
+            let Some(project_id) = resolve(record).filter(|p| !p.trim().is_empty()) else {
+                continue;
+            };
+            record.project_id = Some(project_id);
+            changed.push(record.clone());
+        }
+        if changed.is_empty() {
+            return 0;
+        }
+        persist_records(&self.persist_path, &guard.records);
+        drop(guard);
+        for record in &changed {
+            self.emit("update", Some(record.clone()), Some(record.id));
+        }
+        changed.len()
+    }
 }
 
 #[cfg(test)]
@@ -917,6 +1128,7 @@ mod tests {
             method: Some(method.to_string()),
             path: Some(path.to_string()),
             session_id: session.map(str::to_string),
+            project_id: None,
             owner: owner.map(str::to_string),
         }
     }
@@ -1325,8 +1537,135 @@ mod tests {
     }
 
     #[test]
+    fn manual_traffic_id_is_deterministic_bounded_and_distinct() {
+        let a = manual_traffic_id("get", " https://a.test/x?id=1 ", "SQLI", Some(" ID "));
+        let b = manual_traffic_id("GET", "https://a.test/x?id=1", "sqli", Some("id"));
+        assert_eq!(a, b, "normalized inputs hash identically");
+        assert!(is_manual_traffic_id(a));
+        assert!(a >= MANUAL_TRAFFIC_ID_BASE);
+        assert!(a < MANUAL_TRAFFIC_ID_BASE + MANUAL_TRAFFIC_ID_SPAN);
+        assert!(a < (1u64 << 53), "stays exact in JavaScript");
+        assert!(!is_manual_traffic_id(1));
+        assert!(!is_manual_traffic_id(MANUAL_TRAFFIC_ID_BASE - 1));
+
+        let different_url = manual_traffic_id("GET", "https://b.test/x", "sqli", Some("id"));
+        let different_cat = manual_traffic_id("GET", "https://a.test/x?id=1", "ssrf", Some("id"));
+        let different_param = manual_traffic_id("GET", "https://a.test/x?id=1", "sqli", Some("uid"));
+        let no_param = manual_traffic_id("GET", "https://a.test/x?id=1", "sqli", None);
+        let different_method = manual_traffic_id("POST", "https://a.test/x?id=1", "sqli", Some("id"));
+        for other in [different_url, different_cat, different_param, no_param, different_method] {
+            assert_ne!(a, other);
+            assert!(is_manual_traffic_id(other));
+        }
+    }
+
+    #[test]
     fn default_persist_path_ends_with_vulns_jsonl() {
         let path = default_vuln_persist_path();
         assert!(path.ends_with(Path::new("vulns").join("vulns.jsonl")), "{}", path.display());
+    }
+
+    #[test]
+    fn project_id_is_stored_filtered_and_persisted() {
+        let path = temp_path("project-filter");
+        let store = VulnStore::new(Some(path.clone()));
+        let snapshot = snap("https://a.test/", "GET", "/", Some("sess-1"), None);
+
+        let mut a = new_vuln(1, "sqli", "confirmed");
+        a.project_id = Some("proj-a".into());
+        let (ra, _) = store.add_or_update(a, snapshot.clone()).unwrap();
+        assert_eq!(ra.project_id.as_deref(), Some("proj-a"));
+
+        let mut b = new_vuln(2, "xss", "suspected");
+        b.project_id = Some("proj-b".into());
+        store.add_or_update(b, snapshot.clone()).unwrap();
+
+        // Explicit project_id wins over the snapshot project.
+        let (r3, _) = store
+            .add_or_update(
+                NewVuln {
+                    project_id: Some("proj-c".into()),
+                    ..new_vuln(3, "csrf", "skipped")
+                },
+                TrafficSnapshot { project_id: Some("proj-a".into()), ..snapshot.clone() },
+            )
+            .unwrap();
+        assert_eq!(r3.project_id.as_deref(), Some("proj-c"));
+
+        // Snapshot project fills a record without an explicit project.
+        let (r4, _) = store
+            .add_or_update(
+                new_vuln(4, "idor", "confirmed"),
+                TrafficSnapshot { project_id: Some("proj-a".into()), ..snapshot.clone() },
+            )
+            .unwrap();
+        assert_eq!(r4.project_id.as_deref(), Some("proj-a"));
+
+        let (items, total, _, cats) = store.list_with_categories(&VulnFilter {
+            project_id: Some("proj-a".into()),
+            ..Default::default()
+        });
+        assert_eq!(total, 2);
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|r| r.project_id.as_deref() == Some("proj-a")));
+        assert_eq!(cats["sqli"], 1);
+        assert_eq!(cats["idor"], 1);
+        assert_eq!(store.count_by_project("proj-a"), 2);
+        assert_eq!(store.count_by_project("proj-b"), 1);
+        assert_eq!(store.count_by_project("proj-c"), 1);
+
+        // Unfiltered keeps all records.
+        assert_eq!(store.list(&VulnFilter::default()).1, 4);
+
+        // Records with no project stay null.
+        let (r5, _) = store.add_or_update(new_vuln(5, "ssrf", "suspected"), snapshot).unwrap();
+        assert!(r5.project_id.is_none());
+
+        // Persistence round-trip keeps project ids.
+        let reloaded = VulnStore::new(Some(path.clone()));
+        assert_eq!(reloaded.get(ra.id).unwrap().project_id.as_deref(), Some("proj-a"));
+        assert!(reloaded.get(r5.id).unwrap().project_id.is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn project_migration_backfills_only_unattributed_and_is_idempotent() {
+        let path = temp_path("project-migrate");
+        let store = VulnStore::new(Some(path.clone()));
+        let snapshot = snap("https://m.test/", "GET", "/", None, None);
+        let mut keep = new_vuln(1, "sqli", "confirmed");
+        keep.session_id = Some("sess-known".into());
+        keep.project_id = Some("proj-keep".into());
+        store.add_or_update(keep, snapshot.clone()).unwrap();
+        let mut unknown = new_vuln(2, "xss", "suspected");
+        unknown.session_id = Some("sess-unknown".into());
+        store.add_or_update(unknown, snapshot.clone()).unwrap();
+        store.add_or_update(new_vuln(3, "csrf", "skipped"), snapshot).unwrap();
+
+        let default_for = |record: &VulnRecord| match record.session_id.as_deref() {
+            Some("sess-known") => Some("proj-from-session".to_string()),
+            _ => Some("proj-default".to_string()),
+        };
+        assert_eq!(store.migrate_projects(default_for), 2);
+        assert_eq!(store.get(1).unwrap().project_id.as_deref(), Some("proj-keep"));
+        assert_eq!(store.get(2).unwrap().project_id.as_deref(), Some("proj-default"));
+        assert_eq!(store.get(3).unwrap().project_id.as_deref(), Some("proj-default"));
+
+        // Idempotent: a second run changes nothing.
+        assert_eq!(store.migrate_projects(default_for), 0);
+
+        // Persisted through reload.
+        let reloaded = VulnStore::new(Some(path.clone()));
+        assert_eq!(reloaded.get(2).unwrap().project_id.as_deref(), Some("proj-default"));
+
+        // Detach vs purge semantics.
+        assert_eq!(reloaded.clear_project("proj-default"), 2);
+        assert!(reloaded.get(2).unwrap().project_id.is_none());
+        assert!(reloaded.get(3).unwrap().project_id.is_none());
+        assert_eq!(reloaded.remove_by_project("proj-default"), 0);
+        assert_eq!(reloaded.remove_by_project("proj-keep"), 1);
+        assert!(reloaded.get(1).is_none());
+        assert_eq!(reloaded.len(), 2);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

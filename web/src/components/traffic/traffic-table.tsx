@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import * as React from "react";
 import { AppLink } from "@/components/app-link";
+import { ProjectTag } from "@/components/projects/project-filter";
 import { VulnChips } from "@/components/traffic/vuln-chips";
 import { Button } from "@/components/ui/button";
 import {
@@ -46,6 +47,8 @@ export interface TrafficTableProps {
   resetKey?: string;
   /** Annotation records indexed by traffic id (`groupVulnsByTraffic`) for inline chips. */
   vulnsByTraffic?: Map<number, VulnRecord[]>;
+  /** Cross-project view: show a project (or 未归属) chip per row. */
+  showProjectTags?: boolean;
   onToggleSort: (key: TrafficSortKey) => void;
   onSelect: (id: number) => void;
   onResetFilters: () => void;
@@ -118,6 +121,7 @@ export function TrafficTable({
   sortDir,
   resetKey,
   vulnsByTraffic,
+  showProjectTags = false,
   onToggleSort,
   onSelect,
   onResetFilters,
@@ -280,6 +284,7 @@ export function TrafficTable({
                       data-testid={`traffic-row-${entry.id}`}
                       data-entry-id={entry.id}
                       data-owner={entry.owner ?? undefined}
+                      data-project-id={entry.project_id ?? undefined}
                       data-tab-id={entry.tab_id ?? undefined}
                       onClick={() => onSelect(entry.id)}
                       onKeyDown={(event) => {
@@ -335,6 +340,12 @@ export function TrafficTable({
                       </td>
                       <td className="border-b border-border/60 px-2 py-1.5" title={entry.url || entry.path}>
                         <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+                          {showProjectTags ? (
+                            <ProjectTag
+                              projectId={entry.project_id}
+                              className="h-5 max-w-[128px] shrink-0 px-1.5 text-[10px]"
+                            />
+                          ) : null}
                           {entry.source === "repeater" ? (
                             <span
                               className="inline-flex shrink-0 items-center rounded border border-amber-500/30 bg-amber-500/10 px-1 py-0.5 text-[10px] leading-none font-medium text-amber-700 dark:text-amber-300"

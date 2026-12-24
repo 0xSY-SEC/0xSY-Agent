@@ -4,8 +4,15 @@ import { ChevronRight, ExternalLink, Loader2, RefreshCw, Search, SearchX, Shield
 import * as React from "react";
 import { toast } from "sonner";
 import { AppLink } from "@/components/app-link";
+import { useAppStore } from "@/components/app-store";
 import { CopyIconButton } from "@/components/chat/tool-call-card";
 import { ErrorState, PageContainer, PageHeader } from "@/components/page-chrome";
+import {
+  PROJECT_FILTER_ACTIVE,
+  ProjectFilter,
+  ProjectTag,
+  resolveProjectFilterId,
+} from "@/components/projects/project-filter";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -30,6 +37,7 @@ import {
   deleteVuln,
   emptyVulnCounts,
   fetchVulns,
+  isManualTrafficId,
   openVulnStream,
   patchVuln,
   removeVulnRecord,
@@ -58,6 +66,9 @@ interface ListFilters {
   verdict: VerdictFilter;
   category: string;
   session: string;
+  /** Project scope token (`active` / `all` / `unassigned` / `project:<id>`). */
+  project: string;
+  activeProjectId: string | null;
   q: string;
 }
 
@@ -141,6 +152,7 @@ function filterChipClass(selected: boolean): string {
 }
 
 export function VulnsPage() {
+  const { activeProjectId } = useAppStore();
   const [items, setItems] = React.useState<VulnRecord[]>([]);
   const [total, setTotal] = React.useState(0);
   const [counts, setCounts] = React.useState<VulnCounts>(() => emptyVulnCounts());
@@ -155,6 +167,7 @@ export function VulnsPage() {
   const [verdictFilter, setVerdictFilter] = React.useState<VerdictFilter>("all");
   const [categoryFilter, setCategoryFilter] = React.useState("all");
   const [sessionFilter, setSessionFilter] = React.useState("all");
+  const [projectFilter, setProjectFilter] = React.useState(PROJECT_FILTER_ACTIVE);
   const [query, setQuery] = React.useState("");
   const [debouncedQuery, setDebouncedQuery] = React.useState("");
   const [sessionOptions, setSessionOptions] = React.useState<string[]>([]);
@@ -174,12 +187,16 @@ export function VulnsPage() {
     verdict: "all" as VerdictFilter,
     category: "all",
     session: "all",
+    project: PROJECT_FILTER_ACTIVE,
+    activeProjectId: null as string | null,
     q: "",
   });
   filtersRef.current = {
     verdict: verdictFilter,
     category: categoryFilter,
     session: sessionFilter,
+    project: projectFilter,
+    activeProjectId,
     q: debouncedQuery,
   };
 
@@ -200,6 +217,7 @@ export function VulnsPage() {
         verdict: f.verdict !== "all" ? f.verdict : undefined,
         category: f.category !== "all" ? f.category : undefined,
         session_id: f.session !== "all" ? f.session : undefined,
+        project_id: resolveProjectFilterId(f.project, f.activeProjectId) ?? undefined,
         q: f.q || undefined,
         limit: VULN_RECENT_LIMIT,
         offset: 0,
@@ -264,12 +282,23 @@ export function VulnsPage() {
       verdict: verdictFilter,
       category: categoryFilter,
       session: sessionFilter,
+      project: projectFilter,
+      activeProjectId,
       q: debouncedQuery,
     });
     return () => {
       fetchAbortRef.current?.abort();
     };
-  }, [urlInitialized, verdictFilter, categoryFilter, sessionFilter, debouncedQuery, loadList]);
+  }, [
+    urlInitialized,
+    verdictFilter,
+    categoryFilter,
+    sessionFilter,
+    projectFilter,
+    activeProjectId,
+    debouncedQuery,
+    loadList,
+  ]);
 
   // Live SSE subscription: optimistic list updates + debounced refetch to sync total / counts.
   React.useEffect(() => {
@@ -316,6 +345,7 @@ export function VulnsPage() {
         const f = filtersRef.current;
         const matches = vulnMatchesFilters(item, {
           session_id: f.session,
+          project_id: resolveProjectFilterId(f.project, f.activeProjectId),
           category: f.category,
           verdict: f.verdict,
           q: f.q,
@@ -370,6 +400,7 @@ export function VulnsPage() {
     verdictFilter !== "all" ||
     categoryFilter !== "all" ||
     sessionFilter !== "all" ||
+    projectFilter !== PROJECT_FILTER_ACTIVE ||
     query.trim() !== "" ||
     debouncedQuery !== "";
 
@@ -377,6 +408,7 @@ export function VulnsPage() {
     setVerdictFilter("all");
     setCategoryFilter("all");
     setSessionFilter("all");
+    setProjectFilter(PROJECT_FILTER_ACTIVE);
     setQuery("");
     setDebouncedQuery("");
   }, []);
@@ -418,6 +450,7 @@ export function VulnsPage() {
         const f = filtersRef.current;
         const matches = vulnMatchesFilters(record, {
           session_id: f.session,
+          project_id: resolveProjectFilterId(f.project, f.activeProjectId),
           category: f.category,
           verdict: f.verdict,
           q: f.q,
@@ -466,6 +499,12 @@ export function VulnsPage() {
     }
     return sessionOptions;
   }, [sessionOptions, sessionFilter]);
+
+  // Cross-project views (全部项目 / 未归属 / a pinned project, or no active project) render a
+  // project chip on every row; the single-active-project view stays compact.
+  const showProjectTags = projectFilter !== PROJECT_FILTER_ACTIVE || !activeProjectId;
+
+  const selectedProjectTag = selectedRecord ? <ProjectTag projectId={selectedRecord.project_id} /> : null;
 
   const connected = connState === "connected";
   const liveLabel = unsupported
@@ -595,6 +634,12 @@ export function VulnsPage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2" data-testid="vulns-filters">
+              <ProjectFilter
+                value={projectFilter}
+                onChange={setProjectFilter}
+                testId="vulns-project-filter"
+                triggerClassName="w-[180px]"
+              />
               <fieldset
                 className="m-0 inline-flex min-w-0 flex-wrap items-center rounded-lg border bg-muted/40 p-0.5"
                 aria-label="按漏洞结论筛选"
@@ -887,6 +932,7 @@ export function VulnsPage() {
                             data-testid={`vulns-row-${item.id}`}
                             data-category={item.category}
                             data-verdict={item.verdict}
+                            data-project-id={item.project_id ?? undefined}
                             onClick={() => openDetail(item)}
                             onKeyDown={(event) => {
                               if (event.target !== event.currentTarget) return;
@@ -908,8 +954,10 @@ export function VulnsPage() {
                                 {categoryText}
                               </span>
                               <div className="mt-1 font-mono text-[10px] text-muted-foreground">
-                                #{item.id} · traffic #{item.traffic_id}
+                                #{item.id} ·{" "}
+                                {isManualTrafficId(item.traffic_id) ? "手动记录" : `traffic #${item.traffic_id}`}
                               </div>
+                              {showProjectTags ? <ProjectTag projectId={item.project_id} className="mt-1" /> : null}
                             </TableCell>
                             <TableCell className="py-2.5 align-top">
                               <span
@@ -1075,6 +1123,7 @@ export function VulnsPage() {
                           置信度 {selectedRecord.confidence}
                         </span>
                       ) : null}
+                      {selectedProjectTag}
                     </div>
                     <SheetTitle className="text-base">
                       {selectedRecord.category_label || vulnCategoryLabel(selectedRecord.category)} · 漏洞记录 #
@@ -1103,6 +1152,13 @@ export function VulnsPage() {
               <div className="scrollbar-thin min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
                 <dl className="grid grid-cols-1 gap-3 rounded-lg border bg-muted/15 p-3 sm:grid-cols-2">
                   <DetailField label="作者">{selectedRecord.author || "AI"}</DetailField>
+                  <DetailField label="项目">
+                    {selectedRecord.project_id === undefined ? (
+                      <span className="text-muted-foreground">—</span>
+                    ) : (
+                      <ProjectTag projectId={selectedRecord.project_id} />
+                    )}
+                  </DetailField>
                   <DetailField label="会话">
                     {selectedRecord.session_id ? (
                       <AppLink
@@ -1206,8 +1262,16 @@ export function VulnsPage() {
                 <section className="space-y-1.5">
                   <h3 className="text-xs font-medium text-muted-foreground">关联流量</h3>
                   <div className="flex flex-wrap items-center gap-1.5" data-testid="vulns-detail-related">
-                    <span className="text-[11px] text-muted-foreground">主流量</span>
-                    <TrafficLinkButton id={selectedRecord.traffic_id} sessionId={selectedRecord.session_id} />
+                    {isManualTrafficId(selectedRecord.traffic_id) ? (
+                      <span className="text-[11px] text-muted-foreground" data-testid="vulns-detail-manual">
+                        手动记录 · 无关联抓包（由 curl/bash 等抓包库之外的测试记录）
+                      </span>
+                    ) : (
+                      <>
+                        <span className="text-[11px] text-muted-foreground">主流量</span>
+                        <TrafficLinkButton id={selectedRecord.traffic_id} sessionId={selectedRecord.session_id} />
+                      </>
+                    )}
                     {selectedRecord.related_traffic_ids.length > 0 ? (
                       <span className="ml-1 text-[11px] text-muted-foreground">关联</span>
                     ) : null}
@@ -1215,9 +1279,11 @@ export function VulnsPage() {
                       <TrafficLinkButton key={id} id={id} sessionId={selectedRecord.session_id} />
                     ))}
                   </div>
-                  <p className="text-[10px] leading-relaxed text-muted-foreground">
-                    在流量页按会话筛选查看请求详情；流量详情面板会展示本条 AI 测试标注。
-                  </p>
+                  {isManualTrafficId(selectedRecord.traffic_id) ? null : (
+                    <p className="text-[10px] leading-relaxed text-muted-foreground">
+                      在流量页按会话筛选查看请求详情；流量详情面板会展示本条 AI 测试标注。
+                    </p>
+                  )}
                 </section>
               </div>
 

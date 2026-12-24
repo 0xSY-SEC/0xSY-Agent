@@ -89,15 +89,34 @@ fn ingest_traffic(
     tag: Tag<'_>,
     ts: u64,
 ) -> u64 {
-    assert!(traffic.handle_notification_tagged(
+    ingest_traffic_project(traffic, key, method, url, rt, mime, status, body, tag, ts, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_traffic_project(
+    traffic: &TrafficStore,
+    key: &str,
+    method: &str,
+    url: &str,
+    rt: &str,
+    mime: &str,
+    status: u16,
+    body: &str,
+    tag: Tag<'_>,
+    ts: u64,
+    project_id: Option<&str>,
+) -> u64 {
+    assert!(traffic.handle_notification_for_project(
         &req_phase(key, method, url, "", ts, tag.tab, tag.owner),
         tag.sid,
         tag.inst,
+        project_id,
     ));
-    assert!(traffic.handle_notification_tagged(
+    assert!(traffic.handle_notification_for_project(
         &res_phase(key, status, rt, mime, body, tag.tab, tag.owner),
         tag.sid,
         tag.inst,
+        project_id,
     ));
     traffic_id_of(traffic, key)
 }
@@ -126,6 +145,7 @@ fn test_tool_ctx(session_id: Option<&str>, caller_id: Option<&str>, dir: &Path) 
     ToolContext {
         caller_id: caller_id.map(str::to_string),
         session_id: session_id.map(str::to_string),
+        project_id: None,
         cwd: dir.to_path_buf(),
         bash_timeout_ms: 5_000,
         max_result_size_chars: 30_000,
@@ -152,6 +172,7 @@ fn children_params(parent_kind: &str, inst: &str, site: &str) -> ChildrenParams 
         source: "all".to_string(),
         include_assets: false,
         hide_third_party: true,
+        project_id: None,
     }
 }
 
@@ -168,6 +189,7 @@ fn tree_params(inst: &str, site: &str) -> TreeParams {
         sort: "count".to_string(),
         offset: 0,
         limit: 100,
+        project_id: None,
     }
 }
 
@@ -2185,4 +2207,160 @@ async fn site_map_tool_list_groups_action() {
         .await
         .unwrap();
     assert!(bad.is_error);
+}
+
+#[test]
+fn sitemap_sites_accumulate_project_ids_and_filter() {
+    let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+    let store = mem_store(&traffic);
+    let tag = Tag { sid: Some("s1"), inst: Some("inst-p"), tab: Some("t"), owner: None };
+
+    // Site a.test visited from project A, then project B.
+    let id = ingest_traffic_project(
+        &traffic, "pa1", "GET", "https://a.test/", "Document", "text/html", 200,
+        "<html></html>", tag, 100, Some("proj-a"),
+    );
+    feed_detail(&store, &traffic, id);
+    let id2 = ingest_traffic_project(
+        &traffic, "pa2", "GET", "https://a.test/api/x", "XHR", "application/json", 200,
+        "{}", tag, 200, Some("proj-b"),
+    );
+    feed_detail(&store, &traffic, id2);
+
+    // Site b.test only in project B.
+    let id3 = ingest_traffic_project(
+        &traffic, "pb1", "GET", "https://b.test/", "Document", "text/html", 200,
+        "<html></html>", tag, 300, Some("proj-b"),
+    );
+    feed_detail(&store, &traffic, id3);
+
+    assert_eq!(store.count_by_project("proj-a"), 1);
+    assert_eq!(store.count_by_project("proj-b"), 2);
+
+    let all = store.site_summaries(None, None, None);
+    assert_eq!(all.len(), 2);
+
+    let a_sites = store.site_summaries_filtered(None, None, None, Some("proj-a"));
+    assert_eq!(a_sites.len(), 1);
+    assert_eq!(a_sites[0].origin, "https://a.test");
+
+    let b_sites = store.site_summaries_filtered(None, None, None, Some("proj-b"));
+    assert_eq!(b_sites.len(), 2);
+
+    let unknown = store.site_summaries_filtered(None, None, None, Some("proj-z"));
+    assert!(unknown.is_empty());
+
+    // resolve_site_key honors the project filter.
+    assert!(store
+        .resolve_site_key_filtered(Some("inst-p"), None, Some("a.test"), Some("proj-a"))
+        .is_some());
+    assert!(store
+        .resolve_site_key_filtered(Some("inst-p"), None, Some("b.test"), Some("proj-a"))
+        .is_none());
+
+    // children_json honors the project filter (site b.test is not in proj-a).
+    let mut p = children_params("site", "inst-p", "b.test");
+    p.project_id = Some("proj-a".to_string());
+    let ch = store.children_json(None, &p).unwrap();
+    assert_eq!(ch["total"], 0);
+
+    // overview_json_filtered hides instances that own no site in the project.
+    let pool = in_mem_pool(&traffic);
+    let ov_a = store.overview_json_filtered(&pool, None, None, None, Some("proj-a"));
+    let origins: Vec<&str> = ov_a["browsers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|b| b["sites"].as_array().unwrap())
+        .map(|s| s["origin"].as_str().unwrap())
+        .collect();
+    assert_eq!(origins, vec!["https://a.test"]);
+
+    // Detach (unattributed) and purge semantics.
+    assert_eq!(store.clear_project("proj-b"), 2);
+    assert_eq!(store.count_by_project("proj-b"), 0);
+    assert_eq!(store.count_by_project("proj-a"), 1, "shared site keeps proj-a");
+    // The shared a.test site lost proj-b but survives.
+    assert_eq!(store.site_summaries(None, None, None).len(), 2);
+
+    // Purge proj-a: the a.test site has only proj-a left -> removed; b.test is unattributed.
+    let removed = store.remove_by_project("proj-a");
+    assert!(removed >= 1);
+    let remaining = store.site_summaries(None, None, None);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].origin, "https://b.test");
+}
+
+#[test]
+fn sitemap_migration_backfills_from_sessions_and_is_idempotent() {
+    let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+    let store = mem_store(&traffic);
+    let tag = Tag { sid: Some("sess-known"), inst: Some("inst-m"), tab: None, owner: None };
+    let id = ingest_traffic_project(
+        &traffic, "m1", "GET", "https://m.test/", "Document", "text/html", 200,
+        "<html></html>", tag, 100, None,
+    );
+    feed_detail(&store, &traffic, id);
+    // Site exists with no project yet.
+    assert_eq!(store.count_by_project("proj-x"), 0);
+
+    let resolve = |session: Option<&str>| match session {
+        Some("sess-known") => Some("proj-x".to_string()),
+        _ => Some("proj-default".to_string()),
+    };
+    assert_eq!(store.migrate_projects(resolve), 1);
+    assert_eq!(store.count_by_project("proj-x"), 1);
+    // Idempotent.
+    assert_eq!(store.migrate_projects(resolve), 0);
+}
+
+#[tokio::test]
+async fn site_map_tool_filters_by_caller_and_explicit_project() {
+    let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+    let dir = TempDir::new("sitemap-tool-project");
+    let pool = Arc::new(BrowserPool::new(
+        BrowserManagerConfig::default(),
+        traffic.clone(),
+        dir.path().join("profiles"),
+        dir.path().join("screenshots"),
+    ));
+    let store = pool.sitemap_store();
+    let a = Tag { sid: Some("sess-A"), inst: Some("sess-A"), tab: None, owner: Some("main") };
+    let id = ingest_traffic_project(
+        &traffic, "a-doc", "GET", "https://a.test/home", "Document", "text/html", 200,
+        "<html>", a, 1000, Some("proj-tool"),
+    );
+    feed_detail(&store, &traffic, id);
+    let b = Tag { sid: Some("sess-B"), inst: Some("sess-B"), tab: None, owner: Some("main") };
+    let idb = ingest_traffic_project(
+        &traffic, "b-doc", "GET", "https://b.test/home", "Document", "text/html", 200,
+        "<html>", b, 2000, Some("proj-other"),
+    );
+    feed_detail(&store, &traffic, idb);
+
+    let tool = SiteMapTool::with_pool(pool.clone());
+
+    // Caller project restricts the site set even without an explicit browser_instance.
+    let mut ctx = test_tool_ctx(None, Some("main"), dir.path());
+    ctx.project_id = Some("proj-tool".to_string());
+    let ov = call_tool(&tool, json!({"action": "overview"}), &ctx).await;
+    let sites = ov["sites"].as_array().unwrap();
+    assert_eq!(sites.len(), 1, "{ov}");
+    assert_eq!(sites[0]["site"], "https://a.test");
+
+    // Explicit project input overrides the caller project.
+    let ov_other = call_tool(&tool, json!({"action": "overview", "project_id": "proj-other"}), &ctx).await;
+    let sites_other = ov_other["sites"].as_array().unwrap();
+    assert_eq!(sites_other.len(), 1, "{ov_other}");
+    assert_eq!(sites_other[0]["site"], "https://b.test");
+
+    // list_endpoints respects the project filter (b.test not in proj-tool).
+    let eps = call_tool(
+        &tool,
+        json!({"action": "list_endpoints", "site": "b.test", "project_id": "proj-tool"}),
+        &ctx,
+    )
+    .await;
+    // Different site -> empty; the tool returns total 0.
+    assert_eq!(eps["total"], 0, "{eps}");
 }

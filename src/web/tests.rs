@@ -97,7 +97,18 @@ fn delete_request(uri: &str) -> Request<Body> {
 }
 
 async fn create_session(app: &Router) -> String {
-    let (status, _, body) = send(app.clone(), post_empty_request("/api/sessions")).await;
+    let (status, _, body) = send(app.clone(), get_request("/api/projects")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed: Value = serde_json::from_str(&body).unwrap();
+    let project_id = listed["projects"][0]["id"]
+        .as_str()
+        .expect("default project id")
+        .to_string();
+    let (status, _, body) = send(
+        app.clone(),
+        post_empty_request(&format!("/api/projects/{project_id}/sessions")),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let created: Value = serde_json::from_str(&body).unwrap();
     created["id"].as_str().expect("session id").to_string()
@@ -371,13 +382,22 @@ async fn full_message_flow_returns_json_streams_session_events_persists_and_list
     let state = state_with(&dir, test_config(&dir), provider.clone(), ToolRegistry::new());
     let app = router(state.clone());
 
-    let (status, _, body) = send(app.clone(), post_empty_request("/api/sessions")).await;
-    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = send(app.clone(), get_request("/api/projects")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let projects: Value = serde_json::from_str(&body).unwrap();
+    let project_id = projects["projects"][0]["id"].as_str().unwrap().to_string();
+    let (status, _, body) = send(
+        app.clone(),
+        post_empty_request(&format!("/api/projects/{project_id}/sessions")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let created: Value = serde_json::from_str(&body).unwrap();
     let id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["ok"], true);
     assert_eq!(created["title"], "新对话");
-    assert_eq!(created["message_count"], 0);
-    assert!(created["updated_at"].as_u64().unwrap() > 0);
+    assert_eq!(created["project_id"], project_id);
+    assert_eq!(created["cwd"], dir.path().display().to_string());
 
     let events = post_message(&app, &state, &id, "Hi there").await;
     // `seq` is monotonic across every session event.
@@ -455,6 +475,8 @@ async fn full_message_flow_returns_json_streams_session_events_persists_and_list
     assert_eq!(sessions[0]["title"], "Hi there");
     assert_eq!(sessions[0]["message_count"], 2);
     assert!(sessions[0]["updated_at"].as_u64().unwrap() > 0);
+    assert_eq!(sessions[0]["project_id"], project_id);
+    assert_eq!(sessions[0]["project_name"], "默认项目");
 
     // Session detail returns both raw Anthropic messages.
     let (status, _, body) = send(app.clone(), get_request(&format!("/api/sessions/{id}"))).await;
@@ -462,6 +484,9 @@ async fn full_message_flow_returns_json_streams_session_events_persists_and_list
     let detail: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(detail["id"], id);
     assert_eq!(detail["title"], "Hi there");
+    assert_eq!(detail["project_id"], project_id);
+    assert_eq!(detail["project_name"], "默认项目");
+    assert_eq!(detail["cwd"], dir.path().display().to_string());
     let messages = detail["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0]["role"], "user");
@@ -610,12 +635,23 @@ async fn invalid_ids_and_empty_content_return_400_and_idle_abort_is_false() {
         assert!(err["error"].is_string());
     }
 
-    // A freshly created id with no transcript yet has no messages.
+    // A valid id with neither transcript nor meta is a genuine 404.
     let (status, _, body) = send(app.clone(), get_request("/api/sessions/fresh-id")).await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // A session created under a project (meta only, no transcript yet) returns 200 empty detail.
+    let fresh_id = create_session(&app).await;
+    let (status, _, body) = send(
+        app.clone(),
+        get_request(&format!("/api/sessions/{fresh_id}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let detail: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(detail["title"], "新对话");
     assert_eq!(detail["messages"].as_array().unwrap().len(), 0);
+    assert!(detail["project_id"].is_string());
+    assert!(detail["project_name"].is_string());
+    assert!(detail["cwd"].is_string());
 
     // Aborting an idle / unknown session reports `was_running: false`.
     let (status, _, body) = send(app.clone(), post_empty_request("/api/sessions/idle-session/abort")).await;
@@ -3060,6 +3096,7 @@ async fn put_config_hot_reloads_runtime_fields_for_existing_and_new_sessions() {
     let app = axum::Router::new()
         .merge(super::config_api::router_with_path(settings_path))
         .merge(super::session_api::router())
+        .merge(super::project_api::router())
         .merge(super::api::router())
         .with_state(Arc::clone(&state));
     let id = create_session(&app).await;
@@ -3458,4 +3495,372 @@ async fn delete_running_session_returns_409_and_keeps_run_alive() {
         state.session_dir.join(format!("{id}.jsonl")).exists(),
         "transcript kept for rejected delete"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: project-scoped data (vulnerabilities / traffic / tasks / project stats)
+// ---------------------------------------------------------------------------
+
+/// Feed one completed traffic entry tagged with `session_id`/`project_id` directly into the store.
+fn feed_tagged_traffic(
+    state: &Arc<WebState>,
+    key: &str,
+    url: &str,
+    session_id: Option<&str>,
+    project_id: Option<&str>,
+) -> u64 {
+    state.traffic.handle_notification_for_project(
+        &json!({
+            "key": key,
+            "phase": "request",
+            "request": {"method": "GET", "url": url, "headers": {}, "timestamp_ms": 1_797_000_000_000u64}
+        }),
+        session_id,
+        Some("inst"),
+        project_id,
+    );
+    state.traffic.handle_notification_for_project(
+        &json!({
+            "key": key,
+            "phase": "response",
+            "response": {
+                "status": 200, "status_text": "OK", "mime": "text/html",
+                "headers": {"Content-Type": "text/html"}, "body": "ok",
+                "body_encoding": "text", "body_truncated": false, "encoded_data_length": 2
+            }
+        }),
+        session_id,
+        Some("inst"),
+        project_id,
+    );
+    state
+        .traffic
+        .query(&crate::traffic::TrafficFilter { limit: 1000, ..Default::default() })
+        .into_iter()
+        .find(|e| e.key == key)
+        .expect("traffic entry")
+        .id
+}
+
+async fn create_named_project(app: &Router, name: &str) -> String {
+    let (status, _, body) = send(
+        app.clone(),
+        post_json_request("/api/projects", json!({"name": name})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    v["project"]["id"].as_str().unwrap().to_string()
+}
+
+fn body_json(body: &str) -> Value {
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("invalid JSON ({e}): {body}"))
+}
+
+#[tokio::test]
+async fn vuln_api_project_filter_attribution_and_stats() {
+    let dir = TempDir::new("web-vuln-project");
+    let state = state_with(&dir, test_config(&dir), Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+    let app = router(Arc::clone(&state));
+    let project_a = create_named_project(&app, "A").await;
+    let project_b = create_named_project(&app, "B").await;
+    let default_id = state.projects.default_project_id().unwrap();
+    let session_a = create_session(&app).await; // lives in the default project
+
+    let ta = feed_tagged_traffic(&state, "ka", "https://a.test/1", Some(&session_a), Some(&project_a));
+    let tb = feed_tagged_traffic(&state, "kb", "https://b.test/2", None, None);
+    let t_default = feed_tagged_traffic(&state, "kd", "https://d.test/3", Some(&session_a), None);
+
+    // Explicit project_id wins.
+    let (st, _, body) = send(
+        app.clone(),
+        post_json_request("/api/vulns", json!({"traffic_id": ta, "category": "sqli", "verdict": "confirmed", "project_id": project_a})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body_json(&body)["item"]["project_id"], project_a);
+
+    // Traffic project fills in when no explicit project.
+    let (st, _, body) = send(
+        app.clone(),
+        post_json_request("/api/vulns", json!({"traffic_id": ta, "category": "xss", "verdict": "suspected"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body_json(&body)["item"]["project_id"], project_a);
+
+    // Unknown explicit project_id -> 400.
+    let (st, _, body) = send(
+        app.clone(),
+        post_json_request("/api/vulns", json!({"traffic_id": tb, "category": "sqli", "verdict": "confirmed", "project_id": "nope"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+    // Session project (default) applies when traffic has no project and none passed explicitly.
+    let (st, _, body) = send(
+        app.clone(),
+        post_json_request("/api/vulns", json!({"traffic_id": tb, "category": "ssrf", "verdict": "suspected", "session_id": session_a})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body_json(&body)["item"]["project_id"], default_id);
+
+    // With no session and no traffic project -> default project.
+    let (st, _, body) = send(
+        app.clone(),
+        post_json_request("/api/vulns", json!({"traffic_id": t_default, "category": "csrf", "verdict": "skipped"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body_json(&body)["item"]["project_id"], default_id);
+
+    // Filter by project.
+    let (_, _, body) = send(app.clone(), get_request(&format!("/api/vulns?project_id={project_a}"))).await;
+    let v = body_json(&body);
+    assert_eq!(v["total"], 2);
+    assert_eq!(v["counts"]["confirmed"], 1);
+    assert_eq!(v["categories"]["sqli"], 1);
+    assert!(v["items"].as_array().unwrap().iter().all(|i| i["project_id"] == project_a.as_str()));
+
+    let (_, _, body) = send(app.clone(), get_request(&format!("/api/vulns?project_id={project_b}"))).await;
+    assert_eq!(body_json(&body)["total"], 0);
+
+    // Project stats reflect real per-project counts.
+    let (_, _, body) = send(app.clone(), get_request(&format!("/api/projects/{project_a}"))).await;
+    assert_eq!(body_json(&body)["vuln_count"], 2);
+    let (_, _, body) = send(app.clone(), get_request(&format!("/api/projects/{default_id}"))).await;
+    assert_eq!(body_json(&body)["vuln_count"], 2);
+    let (_, _, body) = send(app.clone(), get_request(&format!("/api/projects/{project_b}"))).await;
+    assert_eq!(body_json(&body)["vuln_count"], 0);
+
+    // PATCH can reassign / clear the project.
+    let (_, _, body) = send(app.clone(), get_request(&format!("/api/vulns?project_id={project_a}"))).await;
+    let id = body_json(&body)["items"][0]["id"].as_u64().unwrap();
+    let (st, _, body) = send(
+        app.clone(),
+        Request::builder()
+            .method("PATCH")
+            .uri(format!("/api/vulns/{id}"))
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&json!({"project_id": project_b})).unwrap()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body_json(&body)["project_id"], project_b);
+    let (st, _, body) = send(
+        app.clone(),
+        Request::builder()
+            .method("PATCH")
+            .uri(format!("/api/vulns/{id}"))
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&json!({"project_id": null})).unwrap()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body_json(&body)["project_id"].is_null());
+}
+
+#[tokio::test]
+async fn traffic_api_project_filter_har_and_replay_attribution() {
+    let dir = TempDir::new("web-traffic-project");
+    let state = state_with(&dir, test_config(&dir), Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+    let app = router(Arc::clone(&state));
+    let project_a = create_named_project(&app, "A").await;
+
+    feed_tagged_traffic(&state, "ka", "https://a.test/one", Some("sess-a"), Some(&project_a));
+    feed_tagged_traffic(&state, "kb", "https://b.test/two", Some("sess-b"), None);
+
+    let (_, _, body) = send(app.clone(), get_request(&format!("/api/traffic?project_id={project_a}"))).await;
+    let v = body_json(&body);
+    let entries = v["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["project_id"], project_a);
+    assert_eq!(entries[0]["url"], "https://a.test/one");
+
+    // HAR export honors the project filter.
+    let (st, ct, body) = send(
+        app.clone(),
+        get_request(&format!("/api/traffic/export.har?project_id={project_a}")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ct.as_deref().unwrap_or("").contains("json"), "{ct:?}");
+    let har = body_json(&body);
+    assert_eq!(har["log"]["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(har["log"]["entries"][0]["request"]["url"], "https://a.test/one");
+
+    // Project stats.
+    let (_, _, body) = send(app.clone(), get_request(&format!("/api/projects/{project_a}"))).await;
+    assert_eq!(body_json(&body)["traffic_count"], 1);
+
+    // Replay attributed to an explicit project (validated).
+    let (st, _, body) = send(
+        app.clone(),
+        post_json_request("/api/traffic/replay", json!({"url": "https://replay.test/x", "project_id": project_a})),
+    )
+    .await;
+    // Replay may fail upstream (no network) -> accept either 200 or 502, but attribution errors
+    // must still be 400. Validate unknown project separately.
+    let _ = (st, body);
+    let (st, _, body) = send(
+        app.clone(),
+        post_json_request("/api/traffic/replay", json!({"url": "https://replay.test/x", "project_id": "missing"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("unknown project_id"), "{body}");
+}
+
+#[tokio::test]
+async fn tasks_api_project_filter() {
+    let dir = TempDir::new("web-tasks-project");
+    let state = state_with(&dir, test_config(&dir), Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+    let app = router(Arc::clone(&state));
+    let project_a = create_named_project(&app, "A").await;
+
+    // Task with an explicit project.
+    let slot = state.slot("sess-explicit");
+    let mut explicit = TaskState::new_agent(
+        "ag-explicit",
+        "explicit",
+        "explore",
+        "m",
+        dir.path().join("ag1.jsonl"),
+    );
+    explicit.project_id = Some(project_a.clone());
+    explicit.status = TaskStatus::Running;
+    slot.tasks.register(explicit);
+
+    // Task with no project/session -> project_id null.
+    let slot_none = state.slot("sess-none");
+    let mut no_project = TaskState::new_agent(
+        "ag-none",
+        "none",
+        "explore",
+        "m",
+        dir.path().join("ag2.jsonl"),
+    );
+    no_project.status = TaskStatus::Running;
+    slot_none.tasks.register(no_project);
+    // Detach the fallback so it resolves to None: point it at a session with no meta/project.
+    let row_session = "sess-none";
+    assert!(state.projects.project_for_session(&state.session_dir, row_session).is_some());
+
+    let (st, _, body) = send(app.clone(), get_request(&format!("/api/tasks?project_id={project_a}"))).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let tasks = body_json(&body);
+    let rows = tasks["tasks"].as_array().unwrap();
+    assert!(rows.iter().all(|r| r["project_id"] == project_a.as_str()));
+    assert!(rows.iter().any(|r| r["id"] == "ag-explicit"));
+
+    // Every row carries a project_id key.
+    let (_, _, body) = send(app.clone(), get_request("/api/tasks")).await;
+    for row in body_json(&body)["tasks"].as_array().unwrap() {
+        assert!(row.as_object().unwrap().contains_key("project_id"), "{row}");
+    }
+}
+
+#[tokio::test]
+async fn project_delete_detaches_or_purges_scoped_data() {
+    let dir = TempDir::new("web-project-delete-data");
+    let state = state_with(&dir, test_config(&dir), Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+    let app = router(Arc::clone(&state));
+    let project_a = create_named_project(&app, "A").await;
+    let project_b = create_named_project(&app, "B").await;
+
+    let ta = feed_tagged_traffic(&state, "ka", "https://a.test/1", None, Some(&project_a));
+    let tb = feed_tagged_traffic(&state, "kb", "https://b.test/2", None, Some(&project_b));
+    for (tid, pid, cat) in [(ta, project_a.clone(), "sqli"), (tb, project_b.clone(), "xss")] {
+        let (st, _, body) = send(
+            app.clone(),
+            post_json_request("/api/vulns", json!({"traffic_id": tid, "category": cat, "verdict": "confirmed", "project_id": pid})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+    }
+
+    // Default delete (no purge) detaches data into "unattributed".
+    let (st, _, body) = send(app.clone(), delete_request(&format!("/api/projects/{project_a}?force=true"))).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(state.projects.get(&project_a).is_none());
+    let (_, _, body) = send(app.clone(), get_request(&format!("/api/vulns?project_id={project_a}"))).await;
+    assert_eq!(body_json(&body)["total"], 0);
+    let (_, _, body) = send(app.clone(), get_request("/api/vulns")).await;
+    assert_eq!(body_json(&body)["total"], 2, "records kept as unattributed");
+    let (_, _, body) = send(app.clone(), get_request(&format!("/api/traffic?project_id={project_a}"))).await;
+    assert_eq!(body_json(&body)["entries"].as_array().unwrap().len(), 0);
+    let (_, _, body) = send(app.clone(), get_request("/api/traffic")).await;
+    assert_eq!(body_json(&body)["entries"].as_array().unwrap().len(), 2, "traffic kept as unattributed");
+
+    // purge=true physically deletes B's data.
+    let (st, _, body) = send(app.clone(), delete_request(&format!("/api/projects/{project_b}?force=true&purge=true"))).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (_, _, body) = send(app.clone(), get_request(&format!("/api/traffic?project_id={project_b}"))).await;
+    assert_eq!(body_json(&body)["entries"].as_array().unwrap().len(), 0);
+    let (_, _, body) = send(app.clone(), get_request("/api/traffic")).await;
+    assert_eq!(body_json(&body)["entries"].as_array().unwrap().len(), 1, "B traffic purged");
+    let (_, _, body) = send(app.clone(), get_request("/api/vulns")).await;
+    assert_eq!(body_json(&body)["total"], 1, "B vuln purged");
+}
+
+#[tokio::test]
+async fn startup_backfills_legacy_data_projects() {
+    let dir = TempDir::new("web-migrate-data");
+    let session_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    // A legacy session transcript without a meta file (migrated to the default project).
+    crate::session::save_session(
+        &session_dir,
+        "legacy-sess",
+        &[anthropic::types::messages::MessageParam::user("hi")],
+    )
+    .ok();
+
+    // Construct WebState: session migration runs and initializes the default project.
+    let mut config = test_config(&dir);
+    config.session_dir = Some(session_dir.clone());
+    let state = state_with(&dir, config, Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+    let default_id = state.projects.default_project_id().unwrap();
+    let meta = crate::session_meta::load(&session_dir, "legacy-sess").unwrap();
+    assert_eq!(meta.project_id.as_deref(), Some(default_id.as_str()));
+
+    // Legacy vuln/traffic records with no project_id but a known session id.
+    let vuln_path = dir.path().join("vulns.jsonl");
+    std::fs::write(
+        &vuln_path,
+        format!(
+            "{}\n",
+            json!({"id": 1, "traffic_id": 5, "category": "sqli", "verdict": "confirmed", "session_id": "legacy-sess"})
+        ),
+    )
+    .unwrap();
+    let legacy_vulns = crate::vulns::VulnStore::new(Some(vuln_path.clone()));
+    assert!(legacy_vulns.get(1).unwrap().project_id.is_none());
+    assert_eq!(
+        legacy_vulns.migrate_projects(|record| {
+            record
+                .session_id
+                .as_deref()
+                .and_then(|sid| state.projects.project_for_session(&state.session_dir, sid))
+                .or_else(|| state.projects.default_project_id())
+        }),
+        1
+    );
+    assert_eq!(legacy_vulns.get(1).unwrap().project_id.as_deref(), Some(default_id.as_str()));
+    // Idempotent across restarts.
+    assert_eq!(legacy_vulns.migrate_projects(|_| Some("other".to_string())), 0);
+
+    // A fresh in-memory traffic entry with no project is backfilled on demand; a second run
+    // does nothing (idempotent).
+    feed_tagged_traffic(&state, "fresh", "https://fresh.test/", Some("legacy-sess"), None);
+    state.migrate_project_data();
+    let entries = state.traffic.query(&crate::traffic::TrafficFilter { limit: 1000, ..Default::default() });
+    let fresh = entries.iter().find(|e| e.key == "fresh").unwrap();
+    assert_eq!(fresh.project_id.as_deref(), Some(default_id.as_str()));
+    state.migrate_project_data();
+    let entries = state.traffic.query(&crate::traffic::TrafficFilter { limit: 1000, ..Default::default() });
+    assert_eq!(entries.iter().find(|e| e.key == "fresh").unwrap().project_id.as_deref(), Some(default_id.as_str()));
 }

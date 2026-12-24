@@ -1,10 +1,10 @@
 //! HTTP + SSE routes for network traffic (P3 + E5).
 //!
-//! * `GET /api/traffic` — newest-first summaries (`?since&limit&method&status&host&q&session_id`).
+//! * `GET /api/traffic` — newest-first summaries (`?since&limit&method&status&host&q&session_id&project_id`).
 //!   Invalid numeric query values -> `400 {"error":"..."}` (`status` is numeric HTTP status only).
 //!   `limit` defaults to 500, capped at 2000.
-//! * `GET /api/traffic/export.har` — HAR 1.2 download (`?session_id=` filter supported), with
-//!   `Content-Disposition: attachment; filename="traffic.har"`.
+//! * `GET /api/traffic/export.har` — HAR 1.2 download (`?session_id=&project_id=` filters
+//!   supported), with `Content-Disposition: attachment; filename="traffic.har"`.
 //! * `GET /api/traffic/{id}` — `TrafficDetail` (all Summary fields + `request` + `response` +
 //!   `error` + `frames` + `replayed_from`); non-numeric id -> 400, unknown id -> 404.
 //! * `GET /api/traffic/{id}/export?format=curl|python|har` — `200 {"format":...,"content":"..."}`
@@ -83,6 +83,7 @@ fn parse_traffic_filters(
         host: clean_str("host"),
         q: clean_str("q"),
         session_id: clean_str("session_id"),
+        project_id: clean_str("project_id"),
         owner: clean_str("owner"),
     })
 }
@@ -179,7 +180,7 @@ async fn replay_traffic(State(state): State<Arc<WebState>>, body: Bytes) -> Resp
             Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")),
         }
     };
-    let input = match replay::parse_replay_input(&value) {
+    let mut input = match replay::parse_replay_input(&value) {
         Ok(i) => i,
         Err(e) => {
             return json_error(
@@ -188,6 +189,28 @@ async fn replay_traffic(State(state): State<Arc<WebState>>, body: Bytes) -> Resp
             );
         }
     };
+    // Attribute the replay entry to an explicit `project_id`, else inherit the original entry's
+    // project (handled by the replay engine), else fall back to the replay session's project.
+    if input.project_id.is_none() {
+        let orig_project = input
+            .id
+            .and_then(|id| state.traffic.get(id))
+            .and_then(|d| d.summary.project_id);
+        if orig_project.is_none() {
+            input.project_id = input
+                .session_id
+                .as_deref()
+                .and_then(|sid| state.projects.project_for_session(&state.session_dir, sid));
+        }
+    }
+    if let Some(project_id) = input.project_id.as_deref()
+        && state.projects.get(project_id).is_none()
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown project_id `{project_id}`"),
+        );
+    }
     match replay::execute_replay(&state.browser_pool, &input).await {
         Ok(success) => Json(success.to_json()).into_response(),
         Err(e) => json_error(

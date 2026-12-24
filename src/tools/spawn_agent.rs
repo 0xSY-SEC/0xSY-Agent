@@ -48,7 +48,7 @@ for long web investigations). Set `context: \"fork\"` to have the subagent inher
 of this repository: if it leaves uncommitted changes the worktree and branch are kept and their path/branch are \
 returned in the result; otherwise they are cleaned up automatically. Subagent results are not shown to the user \
 directly — relay what matters in your own text. Call the `agent` tool multiple times in one message to run \
-independent subagents in parallel. Subagents cannot launch further subagents. The synchronous result ends with an \
+independent subagents in parallel. Subagents cannot launch further subagents. For security-testing tasks, the `prompt` MUST instruct the subagent to record every confirmed or suspected vulnerability with `traffic_annotate` before it finishes (`traffic_id` for captured/replayed requests, `url` + optional `method` for bash/curl/web_fetch requests); otherwise findings only exist in the report text and are NOT saved to the vulnerability library. The synchronous result ends with an \
 `agentId` and a `<usage>` line (turns, tokens, duration).";
 
 /// Input schema for the `agent` tool.
@@ -413,6 +413,11 @@ mod tests {
         let tool = SpawnAgentTool::new();
         let input = json!({"description": "x", "prompt": "y"});
         assert_eq!(tool.name(), "agent");
+        let description = tool.description();
+        assert!(description.contains("MUST instruct the subagent to record"), "{description}");
+        assert!(description.contains("`traffic_annotate`"), "{description}");
+        assert!(description.contains("`traffic_id`") && description.contains("`url`"), "{description}");
+        assert!(description.contains("NOT saved to the vulnerability library"), "{description}");
         assert!(tool.is_read_only(&input));
         assert!(tool.is_concurrency_safe(&input));
         let schema = tool.input_schema();
@@ -1066,7 +1071,13 @@ mod tests {
                 let message: Message =
                     serde_json::from_value(message_json(content, stop_reason)).unwrap();
                 let stop_reason = message.stop_reason.clone();
-                Ok(LlmTurnResponse { message, stop_reason, malformed_tool_calls: Default::default() })
+                Ok(LlmTurnResponse {
+                    message,
+                    stop_reason,
+                    malformed_tool_calls: Default::default(),
+                    effective_model: "test-model".into(),
+                    provider: "anthropic".into(),
+                })
             };
 
             // Parent's second turn: the tool results arrived -> finish.

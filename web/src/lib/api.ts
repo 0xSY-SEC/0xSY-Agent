@@ -11,11 +11,15 @@ import type {
   AgentTask,
   AgentTaskStatus,
   AgentTranscript,
+  CreatedProjectSession,
   Meta,
   ModelInfo,
+  ProjectInput,
+  ProjectSummary,
   SessionDetail,
   SessionSummary,
   SseEvent,
+  UpdateProjectInput,
 } from "./types";
 import { isAbortError, isRecord } from "./utils";
 
@@ -70,13 +74,46 @@ async function readJson<T>(res: Response): Promise<T> {
 function normalizeSession(raw: unknown): SessionSummary {
   const data = isRecord(raw) ? raw : {};
   const title = typeof data.title === "string" ? data.title.trim() : "";
+  const projectId = typeof data.project_id === "string" ? data.project_id.trim() : "";
+  const projectName = typeof data.project_name === "string" ? data.project_name.trim() : "";
   return {
     id: String(data.id ?? ""),
     title: title || "新对话",
     updated_at: Number(data.updated_at) || 0,
     message_count: Number(data.message_count) || 0,
     ...(typeof data.custom_title === "boolean" ? { custom_title: data.custom_title } : {}),
+    ...(projectId ? { project_id: projectId } : {}),
+    ...(projectName ? { project_name: projectName } : {}),
   };
+}
+
+function normalizeProject(raw: unknown): ProjectSummary | null {
+  if (!isRecord(raw)) return null;
+  const id = typeof raw.id === "string" ? raw.id.trim() : "";
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  if (!id || !name) return null;
+  const colorRaw = typeof raw.color === "string" ? raw.color.trim() : "";
+  return {
+    id,
+    name,
+    description: typeof raw.description === "string" ? raw.description : "",
+    color: colorRaw ? colorRaw : null,
+    cwd: typeof raw.cwd === "string" ? raw.cwd : "",
+    is_default: Boolean(raw.is_default),
+    created_at_ms: Number(raw.created_at_ms) || 0,
+    updated_at_ms: Number(raw.updated_at_ms) || 0,
+    session_count: Math.max(0, Math.round(Number(raw.session_count) || 0)),
+    vuln_count: Math.max(0, Math.round(Number(raw.vuln_count) || 0)),
+    traffic_count: Math.max(0, Math.round(Number(raw.traffic_count) || 0)),
+  };
+}
+
+/** Project mutations may respond `{ok, project}` or the bare project object. */
+function normalizeProjectResponse(raw: unknown): ProjectSummary {
+  const candidate = isRecord(raw) && isRecord(raw.project) ? raw.project : raw;
+  const project = normalizeProject(candidate);
+  if (!project) throw new ApiError(500, "后端未返回有效的项目数据");
+  return project;
 }
 
 function normalizeModelInfo(raw: unknown): ModelInfo | null {
@@ -130,15 +167,127 @@ export async function getMeta(): Promise<Meta> {
   };
 }
 
-export async function listSessions(): Promise<SessionSummary[]> {
-  const res = await request("/sessions", { headers: { Accept: "application/json" }, cache: "no-store" });
+// ---------------------------------------------------------------------------
+// Projects (GET/POST /api/projects, PATCH/DELETE /api/projects/{id})
+// ---------------------------------------------------------------------------
+
+export async function listProjects(): Promise<ProjectSummary[]> {
+  const res = await request("/projects", { headers: { Accept: "application/json" }, cache: "no-store" });
+  const data = await readJson<{ projects?: unknown[] } | unknown[]>(res);
+  const rawList = Array.isArray(data) ? data : Array.isArray(data?.projects) ? data.projects : [];
+  const projects: ProjectSummary[] = [];
+  for (const entry of rawList) {
+    const project = normalizeProject(entry);
+    if (project) projects.push(project);
+  }
+  return projects;
+}
+
+export async function getProject(id: string): Promise<ProjectSummary> {
+  const res = await request(`/projects/${encodeURIComponent(id)}`, {
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+  });
+  return normalizeProjectResponse(await readJson<unknown>(res));
+}
+
+function projectCreateBody(input: ProjectInput): Record<string, unknown> {
+  const body: Record<string, unknown> = { name: input.name.trim() };
+  if (input.description !== undefined) body.description = input.description;
+  const color = input.color?.trim();
+  if (color) body.color = color;
+  const cwd = input.cwd?.trim();
+  if (cwd) body.cwd = cwd;
+  return body;
+}
+
+function projectUpdateBody(input: UpdateProjectInput): Record<string, unknown> {
+  const body: Record<string, unknown> = {};
+  if (input.name !== undefined) body.name = input.name.trim();
+  if (input.description !== undefined) body.description = input.description;
+  const color = input.color?.trim();
+  if (color) body.color = color;
+  const cwd = input.cwd?.trim();
+  if (cwd) body.cwd = cwd;
+  return body;
+}
+
+export async function createProject(input: ProjectInput): Promise<ProjectSummary> {
+  const res = await request("/projects", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(projectCreateBody(input)),
+  });
+  return normalizeProjectResponse(await readJson<unknown>(res));
+}
+
+export async function updateProject(id: string, input: UpdateProjectInput): Promise<ProjectSummary> {
+  const res = await request(`/projects/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(projectUpdateBody(input)),
+  });
+  return normalizeProjectResponse(await readJson<unknown>(res));
+}
+
+export async function deleteProject(
+  id: string,
+  options?: { force?: boolean; purge?: boolean },
+): Promise<{ ok: boolean }> {
+  const params = new URLSearchParams();
+  if (options?.force) params.set("force", "true");
+  if (options?.purge) params.set("purge", "true");
+  const query = params.toString() ? `?${params.toString()}` : "";
+  const res = await request(`/projects/${encodeURIComponent(id)}${query}`, {
+    method: "DELETE",
+    headers: { Accept: "application/json" },
+  });
+  const data = await readJson<{ ok?: unknown }>(res);
+  return { ok: data.ok !== false };
+}
+
+/**
+ * Create a session meta inside a project (`POST /api/projects/{id}/sessions`).
+ * The session appears in `GET /api/sessions?project_id=` only after the first message.
+ */
+export async function createProjectSession(projectId: string): Promise<CreatedProjectSession> {
+  const res = await request(`/projects/${encodeURIComponent(projectId)}/sessions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: "{}",
+  });
+  const data = await readJson<{ ok?: unknown; id?: unknown; title?: unknown; project_id?: unknown; cwd?: unknown }>(
+    res,
+  );
+  const id = typeof data.id === "string" ? data.id.trim() : "";
+  if (!id) throw new ApiError(500, "后端未返回会话 ID");
+  return {
+    id,
+    title: typeof data.title === "string" && data.title.trim() ? data.title.trim() : "新对话",
+    project_id: typeof data.project_id === "string" && data.project_id ? data.project_id : projectId,
+    cwd: typeof data.cwd === "string" ? data.cwd : "",
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
+export async function listSessions(projectId?: string | null): Promise<SessionSummary[]> {
+  const query = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+  const res = await request(`/sessions${query}`, { headers: { Accept: "application/json" }, cache: "no-store" });
   const data = await readJson<{ sessions?: unknown[] } | unknown[]>(res);
   const list = Array.isArray(data) ? data : Array.isArray(data?.sessions) ? data.sessions : [];
   return list.map(normalizeSession).filter((s) => s.id !== "");
 }
 
-export async function createSession(): Promise<SessionSummary> {
-  const res = await request("/sessions", { method: "POST", headers: { Accept: "application/json" } });
+/** Legacy session creation (`POST /api/sessions`); requires a project id. Prefer `createProjectSession`. */
+export async function createSession(projectId: string): Promise<SessionSummary> {
+  const res = await request("/sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ project_id: projectId }),
+  });
   return normalizeSession(await readJson<unknown>(res));
 }
 
@@ -148,6 +297,9 @@ export async function getSession(id: string): Promise<SessionDetail> {
     cache: "no-store",
   });
   const data = await readJson<Partial<SessionDetail>>(res);
+  const projectId = typeof data.project_id === "string" ? data.project_id.trim() : "";
+  const projectName = typeof data.project_name === "string" ? data.project_name.trim() : "";
+  const cwd = typeof data.cwd === "string" ? data.cwd.trim() : "";
   return {
     id: String(data.id ?? id),
     title: typeof data.title === "string" ? data.title : "",
@@ -160,6 +312,9 @@ export async function getSession(id: string): Promise<SessionDetail> {
       : {}),
     interrupted: Boolean(data.interrupted),
     interrupted_reason: typeof data.interrupted_reason === "string" ? data.interrupted_reason : null,
+    ...(projectId ? { project_id: projectId } : {}),
+    ...(projectName ? { project_name: projectName } : {}),
+    ...(cwd ? { cwd } : {}),
   };
 }
 
@@ -364,11 +519,20 @@ export interface SessionSearchResult {
   snippet: string;
   updated_at: number;
   match_count: number;
+  project_id?: string | null;
+  project_name?: string | null;
 }
 
-export async function searchSessions(query: string, limit = 30, signal?: AbortSignal): Promise<SessionSearchResult[]> {
-  const params = `q=${encodeURIComponent(query)}&limit=${encodeURIComponent(String(limit))}`;
-  const res = await request(`/sessions/search?${params}`, {
+/** Full-text session search; omit `projectId` to search across all projects. */
+export async function searchSessions(
+  query: string,
+  limit = 30,
+  signal?: AbortSignal,
+  projectId?: string | null,
+): Promise<SessionSearchResult[]> {
+  const params = new URLSearchParams({ q: query, limit: String(limit) });
+  if (projectId) params.set("project_id", projectId);
+  const res = await request(`/sessions/search?${params.toString()}`, {
     headers: { Accept: "application/json" },
     cache: "no-store",
     signal,
@@ -380,12 +544,16 @@ export async function searchSessions(query: string, limit = 30, signal?: AbortSi
     if (!isRecord(entry)) continue;
     const id = typeof entry.id === "string" ? entry.id : "";
     if (!id) continue;
+    const projectIdValue = typeof entry.project_id === "string" ? entry.project_id.trim() : "";
+    const projectName = typeof entry.project_name === "string" ? entry.project_name.trim() : "";
     out.push({
       id,
       title: typeof entry.title === "string" && entry.title.trim() ? entry.title : "新对话",
       snippet: typeof entry.snippet === "string" ? entry.snippet : "",
       updated_at: Number(entry.updated_at) || 0,
       match_count: Math.max(1, Math.round(Number(entry.match_count) || 1)),
+      ...(projectIdValue ? { project_id: projectIdValue } : {}),
+      ...(projectName ? { project_name: projectName } : {}),
     });
   }
   return out;

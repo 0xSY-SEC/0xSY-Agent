@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import * as React from "react";
+import { ProjectTag } from "@/components/projects/project-filter";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
@@ -28,6 +29,8 @@ export interface TaskListTableProps {
   totalCount: number;
   stoppingIds: Record<string, boolean>;
   hasActiveFilters: boolean;
+  /** 全部项目 view: show the owning project (or 未归属) under the session column. */
+  showProjectTags?: boolean;
   onClearFilters: () => void;
   onOpenLog: (task: TaskItem) => void;
   onStopTask: (task: TaskItem) => void;
@@ -37,6 +40,7 @@ interface TaskRowProps {
   task: TaskItem;
   stopping: boolean;
   errorExpanded: boolean;
+  showProjectTag: boolean;
   onToggleError: (id: string) => void;
   onOpenLog: (task: TaskItem) => void;
   onStopTask: (task: TaskItem) => void;
@@ -46,6 +50,7 @@ const TaskRow = React.memo(function TaskRow({
   task,
   stopping,
   errorExpanded,
+  showProjectTag,
   onToggleError,
   onOpenLog,
   onStopTask,
@@ -62,7 +67,12 @@ const TaskRow = React.memo(function TaskRow({
 
   return (
     <React.Fragment>
-      <TableRow data-testid={`task-row-${task.id}`} data-task-kind={task.kind} data-task-status={task.status}>
+      <TableRow
+        data-testid={`task-row-${task.id}`}
+        data-task-kind={task.kind}
+        data-task-status={task.status}
+        data-project-id={task.project_id ?? undefined}
+      >
         <TableCell className="px-3 py-2.5">
           {task.kind === "bash" ? (
             <Badge
@@ -144,6 +154,7 @@ const TaskRow = React.memo(function TaskRow({
           ) : (
             <span className="text-xs text-muted-foreground/80">来自当前进程会话</span>
           )}
+          {showProjectTag ? <ProjectTag projectId={task.project_id} className="mt-1 h-5 px-1.5 text-[10px]" /> : null}
         </TableCell>
         <TableCell className="px-3 py-2.5">
           <TaskStatusBadge status={task.status} />
@@ -219,6 +230,7 @@ function TaskListTableInner({
   totalCount,
   stoppingIds,
   hasActiveFilters,
+  showProjectTags = false,
   onClearFilters,
   onOpenLog,
   onStopTask,
@@ -292,6 +304,7 @@ function TaskListTableInner({
             task={task}
             stopping={Boolean(stoppingIds[task.id])}
             errorExpanded={Boolean(expandedErrors[task.id])}
+            showProjectTag={showProjectTags}
             onToggleError={toggleError}
             onOpenLog={onOpenLog}
             onStopTask={onStopTask}

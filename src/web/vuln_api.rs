@@ -1,6 +1,6 @@
 //! HTTP + SSE routes for vulnerability/finding annotations (`/api/vulns*`).
 //!
-//! * `GET /api/vulns` — filtered, newest-first list (`?session_id&traffic_id&category&verdict&q&offset&limit`).
+//! * `GET /api/vulns` — filtered, newest-first list (`?session_id&traffic_id&category&verdict&q&project_id&offset&limit`).
 //!   `limit` defaults to 200 and is clamped to `1..=500`; invalid numeric/known-enum params -> 400
 //!   `{"error":"..."}`. Response:
 //!   `{"ok":true,"items":[...],"total":N,"offset":0,"limit":200,"counts":{...},"categories":{...}}`
@@ -9,8 +9,11 @@
 //! * `GET /api/vulns/stream` — SSE (`data:` frames, unnamed events): initial
 //!   `{"type":"vulns","action":"hello","counts":{...}}`, then `new`/`update`/`delete`/`clear`.
 //! * `GET /api/vulns/{id}` — record or 404; non-numeric id -> 400.
-//! * `POST /api/vulns` — manual create/upsert keyed by `(traffic_id, category)`; requires an
-//!   existing traffic entry for `traffic_id`; returns `{"ok":true,"item":{...},"updated":bool}`.
+//! * `POST /api/vulns` — manual create/upsert keyed by `(traffic_id, category)`. Either give
+//!   `traffic_id` of an existing traffic entry, or give `url` (+ optional `method`, default GET,
+//!   and optional `path`) to record a finding verified outside the traffic store (synthetic
+//!   manual traffic_id). Optional `project_id` (validated; falls back to traffic project →
+//!   session project → default project); returns `{"ok":true,"item":{...},"updated":bool}`.
 //! * `PATCH /api/vulns/{id}` — partial update (`verdict`, `confidence`, `param`, `payload`,
 //!   `note`, `related_traffic_ids`, `category`); null clears optional text fields; returns the
 //!   updated record or 404.
@@ -19,8 +22,8 @@
 
 use super::WebState;
 use crate::vulns::{
-    NewVuln, TrafficSnapshot, VulnFilter, VulnPatch, VulnStreamEvent, validate_category,
-    validate_confidence, validate_verdict,
+    NewVuln, TrafficSnapshot, VulnFilter, VulnPatch, VulnStreamEvent, manual_traffic_id,
+    validate_category, validate_confidence, validate_verdict,
 };
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -207,6 +210,7 @@ async fn list_vulns(
     };
     let filter = VulnFilter {
         session_id: clean_str(&query, "session_id"),
+        project_id: clean_str(&query, "project_id"),
         traffic_id,
         category,
         verdict,
@@ -242,13 +246,25 @@ async fn get_vuln(
     }
 }
 
+fn path_from_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let rest = trimmed.split_once("://").map(|(_, r)| r).unwrap_or(trimmed);
+    match rest.find('/') {
+        Some(idx) => {
+            let path = &rest[idx..];
+            let path = path.split(['?', '#']).next().unwrap_or(path);
+            if path.is_empty() { "/".to_string() } else { path.to_string() }
+        }
+        None => "/".to_string(),
+    }
+}
+
 async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Response {
     let obj = match parse_json_object(&body) {
         Ok(obj) => obj,
         Err(resp) => return resp,
     };
-    let parsed = (|| -> Result<(NewVuln, u64), String> {
-        let traffic_id = parse_required_u64(&obj, "traffic_id")?;
+    let parsed = (|| -> Result<(NewVuln, Option<u64>), String> {
         let category = validate_category(&parse_required_string(&obj, "category")?)?;
         let verdict = validate_verdict(&parse_required_string(&obj, "verdict")?)?;
         let confidence = match parse_optional_string(&obj, "confidence")? {
@@ -262,11 +278,40 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
         let session_id = parse_optional_string(&obj, "session_id")?;
         let owner = parse_optional_string(&obj, "owner")?;
         let author = parse_optional_string(&obj, "author")?;
+        let project_id = parse_optional_string(&obj, "project_id")?;
+
+        let traffic_id = match obj.get("traffic_id") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(parse_required_u64(&obj, "traffic_id")?),
+        };
+        let (traffic_id, url, method, path) = match traffic_id {
+            Some(traffic_id) => (traffic_id, None, None, None),
+            None => {
+                let url = parse_optional_string(&obj, "url")?
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "`traffic_id` or `url` is required (give an existing traffic entry id, or a url for a finding verified outside the traffic store)".to_string()
+                    })?;
+                let method = parse_optional_string(&obj, "method")?
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "GET".to_string());
+                let path = parse_optional_string(&obj, "path")?
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| path_from_url(&url));
+                let traffic_id =
+                    manual_traffic_id(&method, &url, &category, param.as_deref());
+                (traffic_id, Some(url), Some(method), Some(path))
+            }
+        };
         Ok((
             NewVuln {
                 traffic_id,
                 related_traffic_ids,
                 session_id,
+                project_id,
                 owner,
                 category,
                 verdict,
@@ -274,25 +319,39 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
                 param,
                 payload,
                 note,
-                url: None,
-                method: None,
-                path: None,
+                url,
+                method,
+                path,
                 author: Some(author.unwrap_or_else(|| "manual".to_string())),
             },
-            traffic_id,
+            match obj.get("traffic_id") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(traffic_id),
+            },
         ))
     })();
-    let (mut new, traffic_id) = match parsed {
+    let (mut new, traffic_id_opt) = match parsed {
         Ok(v) => v,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };
-    let Some(detail) = state.traffic.get(traffic_id) else {
-        return json_error(
-            StatusCode::NOT_FOUND,
-            format!("traffic entry {traffic_id} not found"),
-        );
+    let snapshot = if let Some(traffic_id) = traffic_id_opt {
+        let Some(detail) = state.traffic.get(traffic_id) else {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                format!("traffic entry {traffic_id} not found"),
+            );
+        };
+        TrafficSnapshot::from_detail(&detail)
+    } else {
+        TrafficSnapshot {
+            url: new.url.clone(),
+            method: new.method.clone(),
+            path: new.path.clone(),
+            session_id: new.session_id.clone(),
+            project_id: None,
+            owner: None,
+        }
     };
-    let snapshot = TrafficSnapshot::from_detail(&detail);
     if new.owner.is_none() {
         new.owner = Some(
             snapshot
@@ -301,6 +360,32 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
                 .unwrap_or_else(|| "manual".to_string()),
         );
     }
+    // Attribution priority: explicit `project_id` > traffic project > session project >
+    // default project. An explicit/unknown project id is rejected with 400.
+    let explicit_project = match new.project_id.clone() {
+        Some(raw) => match state.projects.get(&raw) {
+            Some(project) => Some(project.id),
+            None => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown project_id `{raw}`"),
+                );
+            }
+        },
+        None => None,
+    };
+    let session_for_project = new
+        .session_id
+        .clone()
+        .or_else(|| snapshot.session_id.clone());
+    new.project_id = explicit_project
+        .or_else(|| snapshot.project_id.clone())
+        .or_else(|| {
+            session_for_project
+                .as_deref()
+                .and_then(|session_id| state.projects.project_for_session(&state.session_dir, session_id))
+        })
+        .or_else(|| state.projects.default_project_id());
     let store = state.browser_pool.vuln_store();
     match store.add_or_update(new, snapshot) {
         Ok((item, updated)) => {
@@ -377,12 +462,28 @@ async fn patch_vuln(
         if obj.contains_key("related_traffic_ids") {
             patch.related_traffic_ids = parse_related_ids(&obj, "related_traffic_ids")?;
         }
+        if obj.contains_key("project_id") {
+            match obj.get("project_id") {
+                None | Some(Value::Null) => patch.clear_project = true,
+                Some(Value::String(s)) if s.trim().is_empty() => patch.clear_project = true,
+                Some(Value::String(s)) => patch.project_id = Some(s.trim().to_string()),
+                Some(_) => return Err("`project_id` must be a string or null".into()),
+            }
+        }
         Ok(patch)
     })();
     let patch = match parsed {
         Ok(p) => p,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };
+    if let Some(project_id) = patch.project_id.as_deref()
+        && state.projects.get(project_id).is_none()
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown project_id `{project_id}`"),
+        );
+    }
     let store = state.browser_pool.vuln_store();
     match store.update(id, patch) {
         Ok(Some(item)) => Json(item).into_response(),
@@ -712,6 +813,164 @@ mod tests {
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert!(body_json(&body)["error"].is_string());
         assert_eq!(state.browser_pool.vuln_store().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn create_vuln_url_mode_records_manual_finding_upserts_and_validates() {
+        let dir = TempDir::new("vuln-api-url-mode");
+        let state = make_state(&dir);
+        let default_project = state.projects.default_project_id().unwrap();
+        let custom_cwd = dir.path().join("proj-url-mode");
+        std::fs::create_dir_all(&custom_cwd).unwrap();
+        let custom = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "UrlModeProj".into(),
+                description: None,
+                color: None,
+                cwd: Some(custom_cwd.to_string_lossy().into_owned()),
+            })
+            .unwrap();
+        let app = router(state.clone());
+
+        // URL mode create: synthetic traffic_id, GET default, derived path, project attribution.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({
+                    "url": "https://target.test/api/item?id=1",
+                    "category": "sqli",
+                    "verdict": "confirmed",
+                    "param": "id",
+                    "payload": "' OR 1=1--",
+                    "note": "curl verified",
+                    "session_id": "sess-manual"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let created = body_json(&body);
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["updated"], false);
+        let item = &created["item"];
+        let tid = item["traffic_id"].as_u64().unwrap();
+        assert!(crate::vulns::is_manual_traffic_id(tid), "synthetic id: {tid}");
+        assert_eq!(tid, crate::vulns::manual_traffic_id("GET", "https://target.test/api/item?id=1", "sqli", Some("id")));
+        assert_eq!(item["url"], "https://target.test/api/item?id=1");
+        assert_eq!(item["method"], "GET");
+        assert_eq!(item["path"], "/api/item");
+        assert_eq!(item["session_id"], "sess-manual");
+        assert_eq!(item["owner"], "manual");
+        assert_eq!(item["author"], "manual");
+        assert_eq!(item["project_id"], default_project);
+
+        // Explicit method/path and explicit project win.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({
+                    "url": "https://other.test/x?y=1",
+                    "method": "post",
+                    "path": "/custom",
+                    "category": "xss",
+                    "verdict": "suspected",
+                    "project_id": custom.id,
+                    "owner": "curl-sub",
+                    "author": "curl-sub"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let second = body_json(&body);
+        assert_eq!(second["item"]["method"], "POST");
+        assert_eq!(second["item"]["path"], "/custom");
+        assert_eq!(second["item"]["project_id"], custom.id);
+        assert_eq!(second["item"]["owner"], "curl-sub");
+        assert_eq!(second["item"]["author"], "curl-sub");
+
+        // Same url+category+param upserts (normalized method/param).
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({
+                    "url": " https://target.test/api/item?id=1 ",
+                    "method": "get",
+                    "category": "sqli",
+                    "verdict": "confirmed",
+                    "param": "ID",
+                    "note": "re-verified"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let upsert = body_json(&body);
+        assert_eq!(upsert["updated"], true);
+        assert_eq!(upsert["item"]["id"], item["id"]);
+        assert_eq!(upsert["item"]["note"], "re-verified");
+        assert_eq!(state.browser_pool.vuln_store().len(), 2);
+
+        // Different url -> new record.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({"url": "https://target.test/other", "category": "sqli", "verdict": "suspected"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body_json(&body)["updated"], false);
+        assert_eq!(state.browser_pool.vuln_store().len(), 3);
+
+        // Missing both traffic_id and url -> 400 mentioning both.
+        let (st, _, body) = send(
+            &app,
+            json_req("POST", "/api/vulns", json!({"category": "sqli", "verdict": "confirmed"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        let err = body_json(&body)["error"].as_str().unwrap().to_string();
+        assert!(err.contains("traffic_id") && err.contains("url"), "{err}");
+
+        // Empty url -> 400.
+        let (st, _, _) = send(
+            &app,
+            json_req("POST", "/api/vulns", json!({"url": "  ", "category": "sqli", "verdict": "confirmed"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Unknown project_id still 400 in url mode.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({"url": "https://target.test/z", "category": "sqli", "verdict": "confirmed", "project_id": "no-such-project"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("unknown project_id"), "{body}");
+
+        // Unknown traffic_id still 404 when traffic_id is given.
+        let (st, _, body) = send(
+            &app,
+            json_req("POST", "/api/vulns", json!({"traffic_id": 999, "category": "sqli", "verdict": "confirmed"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("traffic entry 999 not found"), "{body}");
     }
 
     #[tokio::test]

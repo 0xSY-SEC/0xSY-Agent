@@ -53,6 +53,8 @@ pub fn safe_key_dirname(key: &str) -> String {
 pub struct BrowserInstance {
     pub key: String,
     pub session_id: Option<String>,
+    /// Owning project id tagged on traffic this instance captures (`None` = unattributed).
+    pub project_id: Option<String>,
     /// Explicit `browser_session` handle (`None` for the default session pool key).
     pub browser_session: Option<String>,
     pub manager: Arc<BrowserManager>,
@@ -63,6 +65,7 @@ impl std::fmt::Debug for BrowserInstance {
         f.debug_struct("BrowserInstance")
             .field("key", &self.key)
             .field("session_id", &self.session_id)
+            .field("project_id", &self.project_id)
             .field("browser_session", &self.browser_session)
             .finish()
     }
@@ -212,12 +215,25 @@ impl BrowserPool {
         session_id: Option<&str>,
         browser_session: Option<&str>,
     ) -> Result<Arc<BrowserInstance>, String> {
+        self.get_or_create_checked_with_project(session_id, browser_session, None).await
+    }
+
+    /// [`BrowserPool::get_or_create_checked`] carrying an owning `project_id` so traffic the
+    /// instance captures is attributed to that project.
+    pub async fn get_or_create_checked_with_project(
+        &self,
+        session_id: Option<&str>,
+        browser_session: Option<&str>,
+        project_id: Option<&str>,
+    ) -> Result<Arc<BrowserInstance>, String> {
         if let Some(existing) = self.find(session_id, browser_session) {
+            self.adopt_project(&existing, project_id);
             existing.manager.touch_last_used();
             return Ok(existing);
         }
         let _guard = self.create_lock.lock().await;
         if let Some(existing) = self.find(session_id, browser_session) {
+            self.adopt_project(&existing, project_id);
             existing.manager.touch_last_used();
             return Ok(existing);
         }
@@ -227,7 +243,7 @@ impl BrowserPool {
                 return Err("max browser instances reached, close idle instances first".to_string());
             }
         }
-        Ok(self.get_or_create(session_id, browser_session))
+        Ok(self.get_or_create_with_project(session_id, browser_session, project_id))
     }
 
     /// Look up (or lazily create the shell of) an instance for `(session_id, browser_session)`.
@@ -237,9 +253,20 @@ impl BrowserPool {
         session_id: Option<&str>,
         browser_session: Option<&str>,
     ) -> Arc<BrowserInstance> {
+        self.get_or_create_with_project(session_id, browser_session, None)
+    }
+
+    /// [`BrowserPool::get_or_create`] carrying an owning `project_id`.
+    pub fn get_or_create_with_project(
+        &self,
+        session_id: Option<&str>,
+        browser_session: Option<&str>,
+        project_id: Option<&str>,
+    ) -> Arc<BrowserInstance> {
         let key = pool_key(session_id, browser_session);
         let mut map = self.instances.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(inst) = map.get(&key) {
+            self.adopt_project(inst, project_id);
             inst.manager.touch_last_used();
             return Arc::clone(inst);
         }
@@ -253,11 +280,13 @@ impl BrowserPool {
         };
         cfg.instance_key = Some(key.clone());
         cfg.session_id = session_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        cfg.project_id = project_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
 
         let manager = Arc::new(BrowserManager::with_traffic_store(cfg, Arc::clone(&self.traffic)));
         let inst = Arc::new(BrowserInstance {
             key: key.clone(),
             session_id: cfg_session_id(&manager),
+            project_id: cfg_project_id(&manager),
             browser_session: browser_session
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -266,6 +295,16 @@ impl BrowserPool {
         });
         map.insert(key, Arc::clone(&inst));
         inst
+    }
+
+    /// Re-tag a pooled instance with `project_id` when it is still unattributed (or being
+    /// adopted by an explicit project). The pool key stays `(session_id, browser_session)` so
+    /// browser isolation is unchanged.
+    fn adopt_project(&self, inst: &Arc<BrowserInstance>, project_id: Option<&str>) {
+        let Some(project) = project_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        inst.manager.set_project_id(project);
     }
 
     fn lookup_by_tuple(&self, session_id: Option<&str>, browser_session: Option<&str>) -> Option<Arc<BrowserInstance>> {
@@ -393,6 +432,10 @@ impl BrowserPool {
 
 fn cfg_session_id(manager: &BrowserManager) -> Option<String> {
     manager.config().session_id.clone()
+}
+
+fn cfg_project_id(manager: &BrowserManager) -> Option<String> {
+    manager.config().project_id.clone()
 }
 
 #[cfg(test)]

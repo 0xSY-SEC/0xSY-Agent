@@ -16,6 +16,7 @@
 use crate::config::Config;
 use crate::prompts::SystemPrompt;
 use crate::providers::{LlmProvider, LlmTurnRequest};
+use crate::usage::UsageMeta;
 use anthropic::types::messages::{
     ContentBlockParam, MessageParam, MessageContentParam, ToolResultBlockParam,
     ToolResultBlockParamContent, ToolResultBlockParamContentItem,
@@ -320,6 +321,7 @@ pub async fn autocompact(
     llm: &dyn LlmProvider,
     settings: &CompactSettings,
     last_context_tokens: Option<usize>,
+    usage: Option<&UsageMeta>,
 ) -> AutoCompactOutcome {
     let effective_tokens = effective_context_tokens(messages, last_context_tokens);
     let threshold = settings.auto_compact_threshold_tokens;
@@ -343,6 +345,7 @@ pub async fn autocompact(
                 tools: Vec::new(),
                 reasoning_effort: None,
                 on_retry: None,
+                usage,
             },
             &mut ignore,
             &mut ignore_thinking,
@@ -504,7 +507,7 @@ mod tests {
     use async_trait::async_trait;
     use serde_json::{Value, json};
     use std::collections::VecDeque;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     // ---------- helpers ----------
 
@@ -600,7 +603,14 @@ mod tests {
             }))
             .map_err(|e| LlmError::new(format!("bad scripted message: {e}")))?;
             let stop_reason = message.stop_reason.clone();
-            Ok(LlmTurnResponse { message, stop_reason, malformed_tool_calls: Default::default() })
+            crate::providers::llm::record_success(req.usage, "test-model", "anthropic", &message);
+            Ok(LlmTurnResponse {
+                message,
+                stop_reason,
+                malformed_tool_calls: Default::default(),
+                effective_model: "test-model".into(),
+                provider: "anthropic".into(),
+            })
         }
     }
 
@@ -831,7 +841,7 @@ mod tests {
         };
         let mut messages = vec![user_text("hello"), assistant_text("hi")];
 
-        let outcome = autocompact(&mut messages, &provider, &settings, None).await;
+        let outcome = autocompact(&mut messages, &provider, &settings, None, None).await;
         match outcome {
             AutoCompactOutcome::Skipped { enabled, effective_tokens, threshold } => {
                 assert!(enabled);
@@ -859,7 +869,7 @@ mod tests {
         ];
         let original_len = messages.len();
 
-        let outcome = autocompact(&mut messages, &provider, &settings, None).await;
+        let outcome = autocompact(&mut messages, &provider, &settings, None, None).await;
         let AutoCompactOutcome::Compacted { summary, tokens_before, tokens_after } = outcome else {
             panic!("expected Compacted, got {outcome:?}");
         };
@@ -893,6 +903,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn autocompact_records_compaction_call_in_usage_store() {
+        let dir = crate::agents::testing::TempDir::new("autocompact-usage");
+        let store = crate::usage::UsageStore::open(dir.path().join("usage.jsonl"));
+        let meta = UsageMeta {
+            store: Arc::clone(&store),
+            source: crate::usage::UsageSource::ContextCompact,
+            actor_id: None,
+            project_id: Some("proj-1".into()),
+            project_name: None,
+            session_id: Some("sess-1".into()),
+            session_title: None,
+            run_id: Some("run-7".into()),
+            agent_id: Some("main".into()),
+            agent_type: Some("main".into()),
+            parent_agent_id: None,
+            task_id: None,
+            turn: Some(2),
+            requested_model: "test-model".into(),
+            provider_hint: None,
+        };
+        let provider = ScriptedProvider::new(vec![Ok("compact summary")]);
+        let settings = CompactSettings {
+            auto_compact_threshold_tokens: 20,
+            ..CompactSettings::default()
+        };
+        let mut messages = vec![user_text(&"u".repeat(200)), assistant_text("reply")];
+
+        let outcome = autocompact(&mut messages, &provider, &settings, None, Some(&meta)).await;
+        assert!(matches!(outcome, AutoCompactOutcome::Compacted { .. }), "got {outcome:?}");
+
+        let records = store.query_all(&crate::usage::UsageFilter::default());
+        assert_eq!(records.len(), 1, "one record for the summarizer call");
+        let record = &records[0];
+        assert_eq!(record.source, crate::usage::UsageSource::ContextCompact);
+        assert_eq!(record.model, "test-model");
+        assert_eq!(record.requested_model, "test-model");
+        assert_eq!(record.provider, "anthropic");
+        assert_eq!(record.project_id.as_deref(), Some("proj-1"));
+        assert_eq!(record.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(record.run_id.as_deref(), Some("run-7"));
+        assert_eq!(record.agent_id.as_deref(), Some("main"));
+        assert_eq!(record.agent_type.as_deref(), Some("main"));
+        assert_eq!(record.turn, Some(2));
+        assert_eq!(record.input_tokens, 10);
+        assert_eq!(record.output_tokens, 5);
+    }
+
+    #[tokio::test]
     async fn autocompact_uses_last_api_usage_and_threshold_override() {
         // Tiny messages, but the last API response reported a huge context: triggers.
         let provider = ScriptedProvider::new(vec![Ok("short summary")]);
@@ -904,7 +962,7 @@ mod tests {
         assert!(should_autocompact(&messages, Some(1_500), &settings));
         assert!(!should_autocompact(&messages, Some(500), &settings));
 
-        let outcome = autocompact(&mut messages, &provider, &settings, Some(1_500)).await;
+        let outcome = autocompact(&mut messages, &provider, &settings, Some(1_500), None).await;
         assert!(matches!(outcome, AutoCompactOutcome::Compacted { .. }), "got {outcome:?}");
         assert_eq!(provider.seen().len(), 1);
     }
@@ -916,7 +974,7 @@ mod tests {
         let mut messages = vec![user_text(&"x".repeat(1_000))];
         let before = messages.clone();
 
-        let outcome = autocompact(&mut messages, &provider, &settings, Some(999_999)).await;
+        let outcome = autocompact(&mut messages, &provider, &settings, Some(999_999), None).await;
         assert!(matches!(outcome, AutoCompactOutcome::Skipped { enabled: false, .. }));
         assert_eq!(messages, before);
         assert!(provider.seen().is_empty());
@@ -933,7 +991,7 @@ mod tests {
         let mut messages = vec![user_text("important history"), assistant_text("reply")];
         let before = messages.clone();
 
-        let outcome = autocompact(&mut messages, &provider, &settings, None).await;
+        let outcome = autocompact(&mut messages, &provider, &settings, None, None).await;
         match outcome {
             AutoCompactOutcome::Failed { message } => assert!(message.contains("gateway exploded"), "{message}"),
             other => panic!("expected Failed, got {other:?}"),
@@ -950,7 +1008,7 @@ mod tests {
         };
         let mut messages = vec![user_text("history")];
         let before = messages.clone();
-        let outcome = autocompact(&mut messages, &provider, &settings, None).await;
+        let outcome = autocompact(&mut messages, &provider, &settings, None, None).await;
         assert!(matches!(outcome, AutoCompactOutcome::Failed { .. }), "got {outcome:?}");
         assert_eq!(messages, before);
     }

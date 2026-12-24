@@ -1,10 +1,12 @@
 "use client";
 
-import { MessageSquare, SunMoon } from "lucide-react";
+import { FolderKanban, Loader2, MessageSquare, Plus, SunMoon } from "lucide-react";
 import { useTheme } from "next-themes";
 import * as React from "react";
+import { toast } from "sonner";
 import { useAppNavigate } from "@/components/app-link";
 import { useAppStore } from "@/components/app-store";
+import { ProjectBadge } from "@/components/projects/project-badge";
 import {
   CommandDialog,
   CommandEmpty,
@@ -15,13 +17,70 @@ import {
   CommandSeparator,
   CommandShortcut,
 } from "@/components/ui/command";
+import { createProjectSession, type SessionSearchResult, searchSessions } from "@/lib/api";
 import { formatRelativeTime } from "@/lib/format";
 import { NAV_ITEMS } from "@/lib/nav";
+import { errorMessage, isAbortError } from "@/lib/utils";
 
 export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const navigate = useAppNavigate();
-  const { sessions } = useAppStore();
+  const { sessions, projects, activeProjectId, activeProject, setActiveProject } = useAppStore();
   const { resolvedTheme, setTheme } = useTheme();
+  const [query, setQuery] = React.useState("");
+  const [searchResults, setSearchResults] = React.useState<SessionSearchResult[]>([]);
+  const [searchLoading, setSearchLoading] = React.useState(false);
+  const [searchError, setSearchError] = React.useState<string | null>(null);
+  const searchAbortRef = React.useRef<AbortController | null>(null);
+  const searchSeqRef = React.useRef(0);
+
+  const searchQuery = query.trim();
+
+  // Reset the search state when the palette closes.
+  React.useEffect(() => {
+    if (open) return;
+    searchAbortRef.current?.abort();
+    searchSeqRef.current += 1;
+    setQuery("");
+    setSearchResults([]);
+    setSearchLoading(false);
+    setSearchError(null);
+  }, [open]);
+
+  // Cross-project full-text session search (no project_id → backend searches every project).
+  React.useEffect(() => {
+    const q = query.trim();
+    searchAbortRef.current?.abort();
+    if (!q) {
+      searchSeqRef.current += 1;
+      setSearchResults([]);
+      setSearchLoading(false);
+      setSearchError(null);
+      return;
+    }
+    setSearchLoading(true);
+    const timer = window.setTimeout(() => {
+      const controller = new AbortController();
+      searchAbortRef.current = controller;
+      const seq = ++searchSeqRef.current;
+      searchSessions(q, 20, controller.signal)
+        .then((results) => {
+          if (controller.signal.aborted || seq !== searchSeqRef.current) return;
+          setSearchResults(results);
+          setSearchError(null);
+          setSearchLoading(false);
+        })
+        .catch((err: unknown) => {
+          if (controller.signal.aborted || isAbortError(err) || seq !== searchSeqRef.current) return;
+          setSearchResults([]);
+          setSearchError(errorMessage(err));
+          setSearchLoading(false);
+        });
+    }, 200);
+    return () => {
+      window.clearTimeout(timer);
+      searchAbortRef.current?.abort();
+    };
+  }, [query]);
 
   const go = React.useCallback(
     (href: string) => {
@@ -33,23 +92,75 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
 
   const recent = React.useMemo(() => sessions.slice(0, 8), [sessions]);
 
+  const projectInfo = React.useCallback(
+    (projectId?: string | null, projectName?: string | null) => {
+      if (projectId) {
+        const found = projects.find((project) => project.id === projectId);
+        if (found) return { name: found.name, color: found.color };
+      }
+      if (projectName) return { name: projectName, color: null };
+      if (projectId) return { name: "未知项目", color: null };
+      return null;
+    },
+    [projects],
+  );
+
+  const openSession = React.useCallback(
+    (id: string, projectId?: string | null) => {
+      if (projectId && projectId !== activeProjectId) setActiveProject(projectId, { syncUrl: false });
+      const params = new URLSearchParams({ session: id });
+      if (projectId) params.set("project", projectId);
+      go(`/chat?${params.toString()}`);
+    },
+    [activeProjectId, go, setActiveProject],
+  );
+
+  const startNewChat = React.useCallback(async () => {
+    if (!activeProjectId) {
+      go("/projects");
+      return;
+    }
+    try {
+      const created = await createProjectSession(activeProjectId);
+      go(`/chat?${new URLSearchParams({ project: activeProjectId, session: created.id }).toString()}`);
+    } catch (err) {
+      toast.error("新建对话失败", { description: errorMessage(err) });
+    }
+  }, [activeProjectId, go]);
+
+  const activeProjectBadge = projectInfo(activeProjectId, activeProject?.name);
+
   return (
     <CommandDialog
       open={open}
       onOpenChange={onOpenChange}
       title="命令面板"
-      description="搜索页面、会话，或执行快捷操作"
+      description="搜索页面、跨项目会话，或执行快捷操作"
       showCloseButton={false}
       className="sm:max-w-lg"
     >
-      <CommandInput placeholder="搜索页面、会话或操作…" />
-      <CommandList className="max-h-[min(60vh,380px)]">
+      <CommandInput placeholder="搜索页面、会话或操作…" value={query} onValueChange={setQuery} />
+      <CommandList className="max-h-[min(60vh,420px)]">
         <CommandEmpty>没有找到结果</CommandEmpty>
         <CommandGroup heading="快捷操作">
-          <CommandItem value="新建对话 new chat" keywords={["new", "chat", "创建"]} onSelect={() => go("/chat")}>
+          <CommandItem
+            value="新建对话 new chat 创建"
+            keywords={["new", "chat", "创建"]}
+            onSelect={() => void startNewChat()}
+            data-testid="command-new-chat"
+          >
             <MessageSquare />
             新建对话
-            <CommandShortcut>对话</CommandShortcut>
+            <CommandShortcut>{activeProject ? activeProject.name : "对话"}</CommandShortcut>
+          </CommandItem>
+          <CommandItem
+            value="项目管理 projects 新建项目"
+            keywords={["project", "projects", "项目", "新建项目"]}
+            onSelect={() => go("/projects")}
+          >
+            <FolderKanban />
+            项目管理 / 新建项目
+            <CommandShortcut>项目</CommandShortcut>
           </CommandItem>
           <CommandItem
             value="切换主题 theme dark light"
@@ -78,27 +189,77 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
             </CommandItem>
           ))}
         </CommandGroup>
-        {recent.length > 0 ? (
+        {searchQuery ? (
+          <>
+            <CommandSeparator />
+            <CommandGroup heading="会话搜索（跨项目）">
+              {searchLoading && searchResults.length === 0 ? (
+                <CommandItem value={`${searchQuery} searching`} disabled>
+                  <Loader2 className="animate-spin" />
+                  正在搜索会话…
+                </CommandItem>
+              ) : searchError ? (
+                <CommandItem value={`${searchQuery} error`} disabled>
+                  搜索失败：{searchError}
+                </CommandItem>
+              ) : (
+                searchResults.map((result) => {
+                  const badgeProject = projectInfo(result.project_id, result.project_name);
+                  return (
+                    <CommandItem
+                      key={result.id}
+                      value={`${searchQuery} ${result.title} ${result.snippet} ${result.id}`}
+                      keywords={["session", "会话", "对话", result.id]}
+                      onSelect={() => openSession(result.id, result.project_id)}
+                      data-testid="command-session-result"
+                      data-project-id={result.project_id ?? undefined}
+                    >
+                      <MessageSquare />
+                      <span className="min-w-0 flex-1 truncate">{result.title}</span>
+                      {badgeProject ? <ProjectBadge project={badgeProject} className="max-w-32 shrink-0" /> : null}
+                      <span className="shrink-0 text-xs text-muted-foreground">
+                        {formatRelativeTime(result.updated_at)}
+                      </span>
+                    </CommandItem>
+                  );
+                })
+              )}
+            </CommandGroup>
+          </>
+        ) : recent.length > 0 ? (
           <>
             <CommandSeparator />
             <CommandGroup heading="最近会话">
-              {recent.map((session) => (
-                <CommandItem
-                  key={session.id}
-                  value={`${session.title} ${session.id}`}
-                  keywords={["session", "会话", "对话"]}
-                  onSelect={() => go(`/chat?session=${encodeURIComponent(session.id)}`)}
-                >
-                  <MessageSquare />
-                  <span className="min-w-0 flex-1 truncate">{session.title}</span>
-                  <span className="shrink-0 text-xs text-muted-foreground">
-                    {formatRelativeTime(session.updated_at)}
-                  </span>
-                </CommandItem>
-              ))}
+              {recent.map((session) => {
+                const badgeProject = projectInfo(session.project_id, session.project_name) ?? activeProjectBadge;
+                const projectId = session.project_id ?? activeProjectId;
+                return (
+                  <CommandItem
+                    key={session.id}
+                    value={`${session.title} ${session.id}`}
+                    keywords={["session", "会话", "对话"]}
+                    onSelect={() => openSession(session.id, projectId)}
+                  >
+                    <MessageSquare />
+                    <span className="min-w-0 flex-1 truncate">{session.title}</span>
+                    {badgeProject ? <ProjectBadge project={badgeProject} className="max-w-32 shrink-0" /> : null}
+                    <span className="shrink-0 text-xs text-muted-foreground">
+                      {formatRelativeTime(session.updated_at)}
+                    </span>
+                  </CommandItem>
+                );
+              })}
             </CommandGroup>
           </>
         ) : null}
+        {activeProjectId ? null : (
+          <CommandGroup heading="提示">
+            <CommandItem value="先创建项目" keywords={["project", "项目"]} onSelect={() => go("/projects")}>
+              <Plus />
+              还没有项目，前往创建项目后开始对话
+            </CommandItem>
+          </CommandGroup>
+        )}
       </CommandList>
     </CommandDialog>
   );

@@ -120,6 +120,22 @@ pub struct AgentContext {
     /// (validated against [`AgentContext::output_schema`]). Cleared when a loop run starts
     /// and when the output format is set or cleared.
     pub structured_output: Option<serde_json::Value>,
+    /// Token usage store shared with providers (`None` in CLI/tests: no usage records).
+    /// Injected by the Web/CLI layer; inherited by derived subagent contexts.
+    pub usage_store: Option<Arc<crate::usage::UsageStore>>,
+    /// Agent type for usage attribution: `"main"` for the root agent, the definition name
+    /// for subagents. `from_config` leaves this `None` (the agent loop falls back to
+    /// `"main"` at depth 0 and `"subagent"` otherwise).
+    pub agent_type: Option<String>,
+    /// Web run id (stringified) for grouping main/subagent calls of one run. Injected by the
+    /// Web layer; inherited by derived subagent contexts.
+    pub run_id: Option<String>,
+    /// Display name of the project owning the session, snapshotted by the Web layer for
+    /// usage attribution. Inherited by derived subagent contexts.
+    pub project_name: Option<String>,
+    /// Display title of the session, snapshotted by the Web layer for usage attribution.
+    /// Inherited by derived subagent contexts.
+    pub session_title: Option<String>,
 }
 
 impl AgentContext {
@@ -198,6 +214,7 @@ impl AgentContext {
         let tool_ctx = ToolContext {
             caller_id: Some("main".to_string()),
             session_id: Some(initial_session_id.clone()),
+            project_id: None,
             cwd: cfg.cwd.clone(),
             bash_timeout_ms: cfg.bash_timeout_ms,
             max_result_size_chars: cfg.max_result_size_chars,
@@ -250,6 +267,12 @@ impl AgentContext {
             coordinator_mode: cfg.coordinator_mode,
             output_schema: None,
             structured_output: None,
+            // Usage attribution is injected by the Web/CLI layer once a session store exists.
+            usage_store: None,
+            agent_type: None,
+            run_id: None,
+            project_name: None,
+            session_title: None,
         }
     }
 
@@ -578,6 +601,9 @@ mod tests {
         // CLAUDE.md was loaded into the user context (request message 0), not into history.
         assert!(ctx.user_context.has_claude_md());
         assert!(ctx.messages.is_empty());
+        // Web-layer usage attribution fields start unset and are injected by the caller.
+        assert!(ctx.project_name.is_none());
+        assert!(ctx.session_title.is_none());
         let meta = ctx.user_context.render_meta_message();
         assert!(meta.contains("# claudeMd"));
         assert!(meta.contains("PINEAPPLE"));

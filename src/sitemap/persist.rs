@@ -11,6 +11,9 @@ pub struct PersistSite {
     pub origin: String,
     #[serde(default)]
     pub session_ids: BTreeSet<String>,
+    /// Owning project ids accumulated across visits (`#[serde(default)]` for old snapshots).
+    #[serde(default)]
+    pub project_ids: BTreeSet<String>,
     #[serde(default)]
     pub owners: BTreeSet<String>,
     #[serde(default)]

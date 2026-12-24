@@ -138,6 +138,8 @@ pub struct TaskState {
     pub exit_code: Option<i32>,
     /// Session that launched the task (when known), persisted in shell manifests.
     pub session_id: Option<String>,
+    /// Owning project id (when known), persisted in shell manifests.
+    pub project_id: Option<String>,
 }
 
 impl TaskState {
@@ -175,6 +177,7 @@ impl TaskState {
             pid: None,
             exit_code: None,
             session_id: None,
+            project_id: None,
         }
     }
 
@@ -213,6 +216,7 @@ impl TaskState {
             pid: None,
             exit_code: None,
             session_id: None,
+            project_id: None,
         }
     }
 
@@ -322,6 +326,8 @@ pub(crate) struct InnerManifest {
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
     pub start_time: u64,
     #[serde(default)]
     pub end_time: Option<u64>,
@@ -349,6 +355,7 @@ impl InnerManifest {
             cwd: task.cwd.clone(),
             description: task.description.clone(),
             session_id: task.session_id.clone(),
+            project_id: task.project_id.clone(),
             start_time: task.start_time,
             end_time: task.end_time,
             duration_ms: if task.status.is_terminal() && task.duration_ms == 0 {
@@ -383,6 +390,7 @@ impl InnerManifest {
         task.command = self.command.clone();
         task.cwd = self.cwd.clone();
         task.session_id = self.session_id.clone();
+        task.project_id = self.project_id.clone();
         task.pid = self.pid;
         task.exit_code = self.exit_code;
         task.start_time = self.start_time;
@@ -1629,6 +1637,7 @@ mod tests {
         let log = dir.join("b-mani01.log");
         let mut task = TaskState::new_bash("b-mani01", "sleep 30", dir.clone(), "sleep", &log);
         task.session_id = Some("sess-1".to_string());
+        task.project_id = Some("proj-1".to_string());
         task.pid = Some(4242);
         task.status = TaskStatus::Running;
 
@@ -1646,6 +1655,7 @@ mod tests {
         assert_eq!(st.status, TaskStatus::Failed);
         assert_eq!(st.error.as_deref(), Some("interrupted by server restart"));
         assert_eq!(st.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(st.project_id.as_deref(), Some("proj-1"), "project id persisted in manifest");
         assert_eq!(st.command.as_deref(), Some("sleep 30"));
 
         let st_ok = loaded[1].to_task_state(false);

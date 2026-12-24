@@ -18,6 +18,7 @@ import * as React from "react";
 import { toast } from "sonner";
 import { useAppStore } from "@/components/app-store";
 import { BLANK_BROWSER_PAGE_TITLE, BrowserViewSheet, normalizeBrowserPageTitle } from "@/components/browser-view-sheet";
+import { ProjectBadge } from "@/components/projects/project-badge";
 import { SitemapPanel } from "@/components/sitemap/sitemap-panel";
 import { SitemapWorkbench } from "@/components/sitemap/sitemap-workbench";
 import { Badge } from "@/components/ui/badge";
@@ -40,7 +41,7 @@ import {
   ApiError,
   abortSession,
   continueSession,
-  createSession,
+  createProjectSession,
   forkSession,
   getSession,
   getSessionTasks,
@@ -209,6 +210,9 @@ export function ChatPage() {
     clearPendingChatFiles,
     pendingChatDraft,
     setPendingChatDraft,
+    activeProjectId,
+    activeProject,
+    setActiveProject,
   } = useAppStore();
   const { setOpenMobile } = useSidebar();
 
@@ -310,6 +314,16 @@ export function ChatPage() {
   const sendSeqRef = React.useRef(0);
   const previousParamRef = React.useRef<string | null | undefined>(undefined);
   const tasksReqSeqRef = React.useRef(0);
+  /** Latest active project id (mirrored for async flows). */
+  const activeProjectIdRef = React.useRef<string | null>(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
+  /** Latest project-scoped session list (mirrored so openSession stays identity-stable). */
+  const sessionsRef = React.useRef<SessionSummary[]>(sessions);
+  sessionsRef.current = sessions;
+  /** Project id of the session currently open/loading (from list summary or detail). */
+  const activeSessionProjectRef = React.useRef<string | null>(null);
+  /** Previous active project id, to detect user-initiated project switches. */
+  const previousProjectIdRef = React.useRef<string | null>(activeProjectId);
 
   const scrollRef = React.useRef<HTMLDivElement>(null);
   const stickRef = React.useRef(true);
@@ -390,11 +404,17 @@ export function ChatPage() {
     return appended;
   }, []);
 
-  const replaceUrl = React.useCallback((id: string | null) => {
+  const replaceUrl = React.useCallback((id: string | null, projectId?: string | null) => {
     try {
       const url = new URL(window.location.href);
       if (id) url.searchParams.set("session", id);
       else url.searchParams.delete("session");
+      // Only touch `?project=` when the caller knows it; undefined leaves an existing param intact
+      // (important before the store's async URL project resolution has run).
+      if (projectId !== undefined) {
+        if (projectId) url.searchParams.set("project", projectId);
+        else url.searchParams.delete("project");
+      }
       const next = `${url.pathname}${url.search}${url.hash}`;
       const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
       if (next !== current) window.history.replaceState(window.history.state, "", next);
@@ -639,7 +659,9 @@ export function ChatPage() {
     loadingIdRef.current = null;
     activeIdRef.current = null;
     loadedIdRef.current = null;
+    loadingIdRef.current = null;
     bufferingRef.current = null;
+    activeSessionProjectRef.current = null;
     setActiveId(null);
     setEventsSince(null);
     setDetailTitle("");
@@ -651,17 +673,19 @@ export function ChatPage() {
     setNotifications([]);
     resetRunState();
     dispatch({ type: "reset", items: [] });
-    replaceUrl(null);
+    replaceUrl(null, activeProjectIdRef.current ?? undefined);
     setActiveChatSessionId(null);
     resetScroll();
   }, [replaceUrl, resetScroll, resetRunState, setActiveChatSessionId]);
 
   const openSession = React.useCallback(
     async (id: string, force = false) => {
+      const listed = sessionsRef.current.find((session) => session.id === id);
+      const listedProject = listed?.project_id ?? null;
       const alreadyActive = activeIdRef.current === id && (loadedIdRef.current === id || loadingIdRef.current === id);
       if (alreadyActive && !force) {
         setActiveChatSessionId(id);
-        replaceUrl(id);
+        replaceUrl(id, activeSessionProjectRef.current ?? activeProjectIdRef.current ?? undefined);
         return;
       }
 
@@ -671,6 +695,7 @@ export function ChatPage() {
       activeIdRef.current = id;
       loadingIdRef.current = id;
       loadedIdRef.current = null;
+      activeSessionProjectRef.current = listedProject;
       bufferingRef.current = { sessionId: id, events: [] };
       setActiveId(id);
       // Existing session: history + tasks + live-only events stream (no `since`).
@@ -705,6 +730,17 @@ export function ChatPage() {
             : undefined,
         );
         setInterrupted(detail.interrupted ? { reason: detail.interrupted_reason ?? null, at: Date.now() } : null);
+        // Adopt the session's project (legacy `/chat/?session=<id>` deep links without `?project=`).
+        const detailProjectId = detail.project_id ?? null;
+        if (detailProjectId) {
+          activeSessionProjectRef.current = detailProjectId;
+          if (activeProjectIdRef.current !== detailProjectId) {
+            setActiveProject(detailProjectId, { syncUrl: false });
+          }
+          replaceUrl(id, detailProjectId);
+        } else if (activeProjectIdRef.current) {
+          replaceUrl(id, activeProjectIdRef.current);
+        }
         loadedIdRef.current = id;
         loadingIdRef.current = null;
         // Apply live events that arrived while history was loading (after the history reset above).
@@ -740,6 +776,7 @@ export function ChatPage() {
       resetToDraft,
       syncKnownToolIds,
       setActiveChatSessionId,
+      setActiveProject,
       setOpenMobile,
     ],
   );
@@ -752,6 +789,43 @@ export function ChatPage() {
     },
     [resetToDraft],
   );
+
+  // React to project switches (switcher, palette, URL navigation): close the old session and
+  // return to a fresh draft in the new project. An in-flight run keeps running on the server.
+  React.useEffect(() => {
+    const previous = previousProjectIdRef.current;
+    previousProjectIdRef.current = activeProjectId;
+    if (previous === activeProjectId || activeProjectId === null) return;
+    // URL is navigating to a different session (e.g. command palette picked a session in another
+    // project): let the `?session=` effect below open it instead of resetting here.
+    if (paramSession && paramSession !== activeIdRef.current) return;
+    const openId = activeIdRef.current;
+    const loadingId = loadingIdRef.current;
+    const sessionBelongs = Boolean(openId || loadingId) && activeSessionProjectRef.current === activeProjectId;
+    if (previous === null) {
+      // Initial project resolution after page load: keep a loading/opened session if it belongs here.
+      if (sessionBelongs && openId) replaceUrl(openId, activeProjectId);
+      else if (!openId && !loadingId) replaceUrl(null, activeProjectId);
+      return;
+    }
+    if (sessionBelongs) {
+      if (openId) replaceUrl(openId, activeProjectId);
+      return;
+    }
+    if (!openId && !loadingId) {
+      // Already on a draft in the new project; nothing to close.
+      return;
+    }
+    if (runningRef.current || postingRef.current) {
+      toast.info("已切换项目", {
+        id: "project-switch-running",
+        description: "原会话仍在后台运行，未终止；已在新项目中打开新对话",
+      });
+    }
+    resetToDraft();
+    setInput("");
+    clearPendingAttachments();
+  }, [activeProjectId, paramSession, replaceUrl, resetToDraft, clearPendingAttachments]);
 
   // On unmount (navigating away) disconnect the events stream and clear transient refs; the run
   // itself keeps going on the server.
@@ -837,10 +911,12 @@ export function ChatPage() {
     return () => window.clearTimeout(focusTimer);
   }, [loadingSession, loadError]);
 
-  /** Adopt a freshly created session (POST /api/sessions) as the current active session. */
+  /** Adopt a freshly created session (`POST /api/projects/{id}/sessions`) as the current active session. */
   const adoptCreatedSession = React.useCallback(
     (session: SessionSummary): string => {
       const id = session.id;
+      const projectId = session.project_id ?? activeProjectIdRef.current;
+      activeSessionProjectRef.current = projectId;
       activeIdRef.current = id;
       loadedIdRef.current = id;
       loadingIdRef.current = null;
@@ -851,7 +927,7 @@ export function ChatPage() {
       setEventsGen((n) => n + 1);
       setDetailTitle(session.title);
       setActiveChatSessionId(id);
-      replaceUrl(id);
+      replaceUrl(id, projectId ?? undefined);
       void refreshSessions();
       tasksReqSeqRef.current += 1;
       setTasksById({});
@@ -874,6 +950,10 @@ export function ChatPage() {
       const text = raw.trim();
       const items = options?.attachments ?? (options?.sessionId ? [] : pendingRef.current);
       if ((!text && items.length === 0) || postingRef.current) return false;
+      if (!options?.sessionId && !activeIdRef.current && !activeProjectIdRef.current) {
+        toast.error("请先创建或选择项目", { description: "会话需要归属于某个项目，才能开始新对话" });
+        return false;
+      }
 
       // An explicit user send resets auto-continue tracking and the manual-stop guard.
       userStopRef.current = null;
@@ -898,12 +978,20 @@ export function ChatPage() {
       const ensureTargetSessionId = async (): Promise<string | null> => {
         if (options?.sessionId) return options.sessionId;
         if (activeIdRef.current) return activeIdRef.current;
-        // First send in a draft: create the session, then attach the events stream with
-        // since=0 so every run event is replayed even if it races ahead of the connection.
-        const session = await createSession();
+        // First send in a draft: create a project-scoped session meta (`POST /projects/{id}/sessions`),
+        // then attach the events stream with since=0 so run events are replayed even if they race.
+        const projectId = activeProjectIdRef.current;
+        if (!projectId) throw new ApiError(400, "请先创建或选择项目，再开始对话");
+        const created = await createProjectSession(projectId);
         if (sendSeqRef.current !== seq) return null;
-        if (!session.id) throw new ApiError(0, "后端未返回会话 ID");
-        return adoptCreatedSession(session);
+        if (!created.id) throw new ApiError(0, "后端未返回会话 ID");
+        return adoptCreatedSession({
+          id: created.id,
+          title: created.title || "新对话",
+          updated_at: Math.floor(Date.now() / 1000),
+          message_count: 0,
+          project_id: created.project_id || projectId,
+        });
       };
 
       // Pure text (no attachments): preserve the immediate optimistic-bubble flow.
@@ -925,6 +1013,8 @@ export function ChatPage() {
           });
           if (sendSeqRef.current !== seq) return false;
           dispatch({ type: "accepted", clientId, accepted: result.accepted });
+          // The session meta now has transcript content and will appear in the project session list.
+          void refreshSessions();
           return true;
         } catch (error) {
           if (sendSeqRef.current !== seq) return false;
@@ -1032,6 +1122,7 @@ export function ChatPage() {
         });
         if (sendSeqRef.current !== seq) return false;
         dispatch({ type: "accepted", clientId, accepted: result.accepted });
+        void refreshSessions();
         return true;
       } catch (error) {
         if (sendSeqRef.current !== seq) return false;
@@ -1050,7 +1141,7 @@ export function ChatPage() {
         }
       }
     },
-    [adoptCreatedSession, commitPending, resetScroll, setOpenMobile, selectedModel, selectedEffort],
+    [adoptCreatedSession, commitPending, refreshSessions, resetScroll, setOpenMobile, selectedModel, selectedEffort],
   );
 
   const continueRun = React.useCallback(async (auto: boolean) => {
@@ -1581,6 +1672,7 @@ export function ChatPage() {
     </div>
   );
 
+  const canChat = Boolean(activeProjectId || activeId);
   const chatSidePanelContent =
     sideTab === "traffic" ? (
       <ChatTrafficPanel
@@ -1628,6 +1720,11 @@ export function ChatPage() {
         <div className="flex shrink-0 items-center border-b bg-background/95 px-4 py-1.5 md:px-6">
           <div className="mx-auto flex w-full max-w-3xl items-center gap-2">
             <ChatModelBadges />
+            <ProjectBadge
+              project={activeProject}
+              className="max-w-28 shrink-0 bg-background/70 sm:max-w-40"
+              title={activeProject?.cwd ? `工作目录：${activeProject.cwd}` : undefined}
+            />
             <div className="ml-auto flex shrink-0 items-center gap-1.5">
               <Button
                 type="button"
@@ -1738,7 +1835,11 @@ export function ChatPage() {
                   </Button>
                 </div>
               ) : !hasItems ? (
-                <ChatEmpty onPick={(prompt) => void send(prompt)} disabled={running || posting} />
+                <ChatEmpty
+                  onPick={(prompt) => void send(prompt)}
+                  disabled={running || posting || !canChat}
+                  project={activeProject}
+                />
               ) : (
                 <ChatTranscript
                   items={run.items}
@@ -1880,7 +1981,7 @@ export function ChatPage() {
                   posting={posting}
                   onStop={() => void stop()}
                   usageText={usageText}
-                  disabled={loadingSession || Boolean(loadError)}
+                  disabled={loadingSession || Boolean(loadError) || !canChat}
                   focusNonce={focusNonce}
                   contextTokens={contextTokens}
                   compactThreshold={compactThreshold}

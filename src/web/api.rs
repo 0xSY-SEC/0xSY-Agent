@@ -42,7 +42,7 @@ use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::path::Path as FsPath;
 use std::sync::Arc;
@@ -308,13 +308,15 @@ fn file_mtime_secs(path: &FsPath) -> u64 {
         .unwrap_or(0)
 }
 
-/// Summary row returned by `GET /api/sessions` (and `POST /api/sessions`).
+/// Summary row returned by `GET /api/sessions` (and `POST /api/projects/{id}/sessions`).
 fn session_summary(
     id: &str,
     title: String,
     updated_at: u64,
     message_count: usize,
     custom_title: bool,
+    project_id: Option<&str>,
+    project_name: Option<&str>,
 ) -> Value {
     json!({
         "id": id,
@@ -322,10 +324,19 @@ fn session_summary(
         "updated_at": updated_at,
         "message_count": message_count,
         "custom_title": custom_title,
+        "project_id": project_id,
+        "project_name": project_name,
     })
 }
 
-async fn list_sessions(State(state): State<Arc<WebState>>) -> Response {
+async fn list_sessions(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let project_filter = query
+        .get("project_id")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
     let read_dir = match std::fs::read_dir(&state.session_dir) {
         Ok(read_dir) => read_dir,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -339,7 +350,7 @@ async fn list_sessions(State(state): State<Arc<WebState>>) -> Response {
         }
     };
 
-    let mut sessions: Vec<(String, String, u64, usize, bool)> = Vec::new();
+    let mut ids: BTreeSet<String> = BTreeSet::new();
     for entry in read_dir {
         let entry = match entry {
             Ok(entry) => entry,
@@ -349,29 +360,62 @@ async fn list_sessions(State(state): State<Arc<WebState>>) -> Response {
             }
         };
         let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some(session::SESSION_TRANSCRIPT_EXT) {
-            continue;
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        let id = name
+            .strip_suffix(".meta.json")
+            .or_else(|| name.strip_suffix(".jsonl"));
+        let Some(id) = id else { continue };
+        if session::validate_session_id(id).is_ok() {
+            ids.insert(id.to_string());
         }
-        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
-            continue;
+    }
+
+    let mut sessions: Vec<(String, String, u64, usize, bool, Option<String>)> = Vec::new();
+    for id in &ids {
+        let transcript_path = match session::transcript_path(&state.session_dir, id) {
+            Ok(path) => path,
+            Err(_) => continue,
         };
-        if session::validate_session_id(id).is_err() {
+        let has_transcript = transcript_path.is_file();
+        let meta = session_meta::load(&state.session_dir, id);
+        if !has_transcript && meta.is_none() {
             continue;
         }
-        let messages = match load_transcript_values(&path) {
-            Ok(Some(messages)) => messages,
-            Ok(None) => continue,
-            Err(err) => {
-                tracing::debug!(path = %path.display(), %err, "skipping corrupt session file");
+        let messages = if has_transcript {
+            match load_transcript_values(&transcript_path) {
+                Ok(Some(messages)) => messages,
+                Ok(None) => {
+                    if meta.is_none() {
+                        continue;
+                    }
+                    Vec::new()
+                }
+                Err(err) => {
+                    tracing::debug!(path = %transcript_path.display(), %err, "skipping corrupt session file");
+                    continue;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let mtime = if has_transcript { file_mtime_secs(&transcript_path) } else { 0 };
+        let effective_project_id = state.session_project_id(meta.as_ref());
+        if let Some(filter) = project_filter.as_deref() {
+            if effective_project_id.as_deref() != Some(filter) {
                 continue;
             }
+        }
+        let derived_title = || {
+            if messages.is_empty() {
+                DEFAULT_TITLE.to_string()
+            } else {
+                extract_title(&messages)
+            }
         };
-        let mtime = file_mtime_secs(&path);
-        let meta = session_meta::load(&state.session_dir, id);
         let (title, updated_at, custom_title) = match &meta {
             Some(meta) => {
                 let title = if meta.title.trim().is_empty() {
-                    extract_title(&messages)
+                    derived_title()
                 } else {
                     meta.title.clone()
                 };
@@ -382,30 +426,78 @@ async fn list_sessions(State(state): State<Arc<WebState>>) -> Response {
                 };
                 (title, updated_at, meta.custom_title)
             }
-            None => (extract_title(&messages), mtime, false),
+            None => (derived_title(), mtime, false),
         };
-        sessions.push((id.to_string(), title, updated_at, messages.len(), custom_title));
+        sessions.push((
+            id.clone(),
+            title,
+            updated_at,
+            messages.len(),
+            custom_title,
+            effective_project_id,
+        ));
     }
 
     sessions.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
     let rows: Vec<Value> = sessions
         .iter()
-        .map(|(id, title, updated_at, count, custom_title)| {
-            session_summary(id, title.clone(), *updated_at, *count, *custom_title)
+        .map(|(id, title, updated_at, count, custom_title, project_id)| {
+            let project_name = state.project_name(project_id.as_deref());
+            session_summary(
+                id,
+                title.clone(),
+                *updated_at,
+                *count,
+                *custom_title,
+                project_id.as_deref(),
+                project_name.as_deref(),
+            )
         })
         .collect();
     Json(json!({ "sessions": rows })).into_response()
 }
 
-async fn create_session() -> Response {
-    Json(session_summary(
-        &session::new_session_id(),
-        DEFAULT_TITLE.to_string(),
-        now_unix_secs(),
-        0,
-        false,
-    ))
-    .into_response()
+#[derive(Debug, Deserialize, Default)]
+struct CreateSessionRequest {
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+/// `POST /api/sessions` — compatibility alias for `POST /api/projects/{project_id}/sessions`.
+/// A `project_id` is required: creating a session without a project is rejected with 400.
+async fn create_session(
+    State(state): State<Arc<WebState>>,
+    payload: Result<Json<CreateSessionRequest>, JsonRejection>,
+) -> Response {
+    let body = match payload {
+        Ok(Json(body)) => body,
+        Err(_) => CreateSessionRequest::default(),
+    };
+    let Some(project_id) = body
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "project_id is required; create a project first",
+        );
+    };
+    let Some(project) = state.projects.get(project_id) else {
+        return json_error(StatusCode::NOT_FOUND, format!("project not found: {project_id}"));
+    };
+    match super::project_api::create_session_for_project(&state, &project) {
+        Ok(meta) => Json(json!({
+            "ok": true,
+            "id": meta.id,
+            "title": meta.title,
+            "project_id": meta.project_id,
+            "cwd": meta.cwd,
+        }))
+        .into_response(),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
 }
 
 async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>) -> Response {
@@ -417,6 +509,9 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
     };
     let meta = session_meta::load(&state.session_dir, &id);
+    let project_id = state.session_project_id(meta.as_ref());
+    let project_name = state.project_name(project_id.as_deref());
+    let cwd = state.effective_session_cwd(meta.as_ref()).to_string_lossy().into_owned();
     let slot = {
         state
             .sessions
@@ -474,6 +569,9 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
                 "title": title,
                 "updated_at": updated_at,
                 "messages": messages,
+                "project_id": project_id.clone(),
+                "project_name": project_name.clone(),
+                "cwd": cwd.clone(),
                 "context_tokens": context_tokens,
                 "compact_threshold": compact_threshold,
                 "interrupted": interrupted,
@@ -484,16 +582,33 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
             .into_response()
         }
         Ok(None) => {
+            // A session created via `POST /api/projects/{id}/sessions` has only a
+            // `.meta.json` (no transcript until the first message): return an empty detail.
+            // A valid-looking id with neither transcript nor meta is a genuine 404.
+            let Some(meta) = meta.as_ref() else {
+                return json_error(StatusCode::NOT_FOUND, "session not found");
+            };
             let title = meta
-                .as_ref()
-                .map(|m| m.title.clone())
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_TITLE.to_string());
+                .title
+                .clone();
+            let title = if title.trim().is_empty() {
+                DEFAULT_TITLE.to_string()
+            } else {
+                title
+            };
+            let updated_at = if meta.updated_at_ms > 0 {
+                meta.updated_at_ms / 1000
+            } else {
+                now_unix_secs()
+            };
             Json(json!({
                 "id": id,
                 "title": title,
-                "updated_at": now_unix_secs(),
+                "updated_at": updated_at,
                 "messages": [],
+                "project_id": project_id,
+                "project_name": project_name,
+                "cwd": cwd,
                 "context_tokens": Value::Null,
                 "compact_threshold": compact_threshold,
                 "interrupted": false,
@@ -508,15 +623,29 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
 }
 
 async fn delete_session(State(state): State<Arc<WebState>>, Path(id): Path<String>) -> Response {
-    if let Err(response) = validate_id(&id) {
-        return response;
+    match delete_session_core(&state, &id).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(response) => response,
+    }
+}
+
+/// Shared session deletion logic (used by `DELETE /api/sessions/{id}` and project force
+/// deletion): removes the runtime slot, stops/kills background tasks, clears pending work,
+/// and deletes transcript, memory, meta and uploaded attachments. Returns 409 when the
+/// session is currently running.
+pub(crate) async fn delete_session_core(
+    state: &Arc<WebState>,
+    id: &str,
+) -> Result<(), Response> {
+    if let Err(response) = validate_id(id) {
+        return Err(response);
     }
     let existing_slot = {
         state
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&id)
+            .get(id)
             .cloned()
     };
     if let Some(slot) = existing_slot {
@@ -525,7 +654,7 @@ async fn delete_session(State(state): State<Arc<WebState>>, Path(id): Path<Strin
         // below instead of leaking events/auto-continue into a deleted session.
         let mut coord = slot.coord.lock().await;
         if slot.is_busy() {
-            return json_error(StatusCode::CONFLICT, "session is already running");
+            return Err(json_error(StatusCode::CONFLICT, "session is already running"));
         }
         slot.deleted.store(true, Ordering::SeqCst);
         {
@@ -534,10 +663,10 @@ async fn delete_session(State(state): State<Arc<WebState>>, Path(id): Path<Strin
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if sessions
-                .get(&id)
+                .get(id)
                 .is_some_and(|current| Arc::ptr_eq(current, &slot))
             {
-                sessions.remove(&id);
+                sessions.remove(id);
             }
         }
         slot.cancel.store(true, Ordering::SeqCst);
@@ -581,41 +710,41 @@ async fn delete_session(State(state): State<Arc<WebState>>, Path(id): Path<Strin
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if sessions
-            .get(&id)
+            .get(id)
             .is_some_and(|slot| !slot.is_busy())
         {
-            sessions.remove(&id);
+            sessions.remove(id);
         }
     }
-    let transcript = match session::transcript_path(&state.session_dir, &id) {
+    let transcript = match session::transcript_path(&state.session_dir, id) {
         Ok(path) => path,
-        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        Err(err) => return Err(json_error(StatusCode::BAD_REQUEST, err.to_string())),
     };
-    let memory = match session::memory_path(&state.session_dir, &id) {
+    let memory = match session::memory_path(&state.session_dir, id) {
         Ok(path) => path,
-        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        Err(err) => return Err(json_error(StatusCode::BAD_REQUEST, err.to_string())),
     };
     {
         let _guard = super::lock_meta_io();
         for path in [
             transcript,
             memory,
-            session_meta::meta_path(&state.session_dir, &id),
+            session_meta::meta_path(&state.session_dir, id),
         ] {
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {
-                    return json_error(
+                    return Err(json_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("cannot remove {}: {err}", path.display()),
-                    );
+                    ));
                 }
             }
         }
     }
     // Remove uploaded attachments for this session (best effort, never blocks deletion).
-    let attachments_dir = session_meta::attachments_root_dir().join(&id);
+    let attachments_dir = session_meta::attachments_root_dir().join(id);
     match std::fs::remove_dir_all(&attachments_dir) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -628,7 +757,7 @@ async fn delete_session(State(state): State<Arc<WebState>>, Path(id): Path<Strin
             );
         }
     }
-    Json(json!({ "ok": true })).into_response()
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -660,6 +789,10 @@ struct SendMessageRequest {
     /// Optional uploaded attachments referenced by id (resolved server-side).
     #[serde(default)]
     attachments: Option<Vec<AttachmentInput>>,
+    /// Compatibility path: project id used only when the target session has no `.meta.json`
+    /// yet. Ignored when the session already has metadata with a valid project.
+    #[serde(default)]
+    project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -752,6 +885,36 @@ async fn post_message(
                 "output_schema must be a JSON object or boolean schema",
             );
         }
+    }
+
+    // "Project first, then session": a session must have been created under a project (its
+    // `.meta.json` carries `project_id`) before messages are accepted. Compatibility path:
+    // a caller may pass `project_id` in the body for a session id that has no meta yet.
+    let body_project_id = body
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|project_id| !project_id.is_empty())
+        .map(str::to_string);
+    if session_meta::load(&state.session_dir, &id).is_none() && body_project_id.is_none() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "project_id is required; create a project first (create a session via POST /api/projects/{project_id}/sessions)",
+        );
+    }
+    if let Some(project_id) = body_project_id.as_deref() {
+        if state.projects.get(project_id).is_none() {
+            return json_error(StatusCode::NOT_FOUND, format!("project not found: {project_id}"));
+        }
+    }
+    if let Err(err) = ensure_initial_meta_before_first_run(
+        &state,
+        &id,
+        &body.content,
+        rich_message.is_some(),
+        body_project_id.as_deref(),
+    ) {
+        tracing::warn!(session_id = %id, %err, "failed to persist initial session meta");
     }
 
     let slot = state.slot(&id);
@@ -853,7 +1016,6 @@ async fn post_message(
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
         }
     }
-    ensure_initial_meta_before_first_run(&state, &id, &content, rich_message.is_some());
     if let Some(message) = rich_message {
         ctx.begin_user_turn_param(message);
         let spec = user_run_spec(client_id);
@@ -896,35 +1058,163 @@ pub(crate) fn ensure_initial_meta_before_first_run(
     id: &str,
     first_text: &str,
     has_attachments: bool,
-) {
-    if session_meta::load(&state.session_dir, id).is_some() {
-        return;
-    }
+    project_id_override: Option<&str>,
+) -> Result<(), String> {
+    let override_project = project_id_override
+        .map(str::trim)
+        .filter(|project_id| !project_id.is_empty())
+        .and_then(|project_id| state.projects.get(project_id));
+    // Existing metadata (including project-created, renamed or forked meta) is preserved:
+    // `project_id` / `cwd` are never overwritten; only missing values are filled and a
+    // brand-new project-created session gets its initial title derived from the first turn.
     let transcript_existed_nonempty = session::transcript_path(&state.session_dir, id)
         .ok()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .is_some_and(|text| text.lines().any(|line| !line.trim().is_empty()));
-    if !transcript_existed_nonempty {
+    if let Some(mut meta) = session_meta::load(&state.session_dir, id) {
+        let changed = prepare_existing_meta(
+            state,
+            &mut meta,
+            override_project.as_ref(),
+            first_text,
+            has_attachments,
+            transcript_existed_nonempty,
+        );
+        if changed {
+            let _guard = super::lock_meta_io();
+            if let Some(mut latest) = session_meta::load(&state.session_dir, id) {
+                if prepare_existing_meta(
+                    state,
+                    &mut latest,
+                    override_project.as_ref(),
+                    first_text,
+                    has_attachments,
+                    transcript_existed_nonempty,
+                ) {
+                    session_meta::save(&state.session_dir, &latest)?;
+                }
+            } else {
+                session_meta::save(&state.session_dir, &meta)?;
+            }
+        }
+        return Ok(());
+    }
+    let project = override_project
+        .clone()
+        .or_else(|| state.projects.default_project());
+    let mut meta = if !transcript_existed_nonempty {
         let visible = user_visible_text(first_text).unwrap_or_default();
         let title = if has_attachments && visible.trim().is_empty() {
             DEFAULT_TITLE.to_string()
         } else {
             session_meta::title_from_text(&visible)
         };
-        let meta = session_meta::SessionMeta::fresh(
-            id,
-            title,
-            state.cwd.to_string_lossy().into_owned(),
-        );
-        let _guard = super::lock_meta_io();
-        // Re-check under the lock so a concurrent rename/auto-title is never overwritten.
-        if session_meta::load(&state.session_dir, id).is_some() {
-            return;
+        let cwd = project
+            .as_ref()
+            .map(|project| project.cwd.trim().to_string())
+            .filter(|cwd| !cwd.is_empty())
+            .unwrap_or_else(|| state.cwd.to_string_lossy().into_owned());
+        session_meta::SessionMeta::fresh(id, title, cwd)
+            .with_project_id(project.map(|project| project.id.clone()))
+    } else {
+        let messages = session::load_session_tolerant(&state.session_dir, id).unwrap_or_default();
+        let visible = visible_messages_for_text(&messages);
+        let mut derived = session_meta::load_or_derive(&state.session_dir, id, &visible);
+        if let Some(project) = &project {
+            if derived.project_id.is_none() {
+                derived.project_id = Some(project.id.clone());
+            }
+            if derived.cwd.trim().is_empty() {
+                derived.cwd = project.cwd.clone();
+            }
         }
-        if let Err(err) = session_meta::save(&state.session_dir, &meta) {
-            tracing::debug!(session_id = %id, %err, "failed to persist initial session meta");
+        if derived.cwd.trim().is_empty() {
+            derived.cwd = state.cwd.to_string_lossy().into_owned();
+        }
+        derived
+    };
+    let _guard = super::lock_meta_io();
+    // Re-check under the lock so a concurrent rename/auto-title/session-create is never
+    // overwritten; if another writer won, only fill missing fields.
+    if let Some(mut latest) = session_meta::load(&state.session_dir, id) {
+        if fill_session_meta_defaults(state, &mut latest, override_project.as_ref()) {
+            session_meta::save(&state.session_dir, &latest)?;
+        }
+        return Ok(());
+    }
+    let _ = fill_session_meta_defaults(state, &mut meta, override_project.as_ref());
+    session_meta::save(&state.session_dir, &meta)
+}
+
+/// Prepare an existing meta before a run: fill missing defaults and, for a brand-new session
+/// created via the project API (default title, `title_auto: false`, no transcript yet),
+/// derive the initial title from the first turn. Never overwrites valid `project_id`/`cwd`
+/// or an existing/custom title.
+fn prepare_existing_meta(
+    state: &WebState,
+    meta: &mut session_meta::SessionMeta,
+    override_project: Option<&crate::projects::Project>,
+    first_text: &str,
+    has_attachments: bool,
+    transcript_existed_nonempty: bool,
+) -> bool {
+    let mut changed = fill_session_meta_defaults(state, meta, override_project);
+    if !transcript_existed_nonempty
+        && !meta.custom_title
+        && !meta.title_auto
+        && meta.title.trim() == DEFAULT_TITLE
+    {
+        let visible = user_visible_text(first_text).unwrap_or_default();
+        let title = if has_attachments && visible.trim().is_empty() {
+            DEFAULT_TITLE.to_string()
+        } else {
+            session_meta::title_from_text(&visible)
+        };
+        if !title.trim().is_empty() && title != meta.title {
+            meta.title = title;
+            changed = true;
         }
     }
+    changed
+}
+
+/// Fill `project_id` and `cwd` on `meta` only when missing/invalid; never overwrites valid
+/// values written at session creation (or an explicit project id / cwd).
+fn fill_session_meta_defaults(
+    state: &WebState,
+    meta: &mut session_meta::SessionMeta,
+    override_project: Option<&crate::projects::Project>,
+) -> bool {
+    let mut changed = false;
+    let has_valid_project = meta
+        .project_id
+        .as_deref()
+        .is_some_and(|project_id| state.projects.get(project_id).is_some());
+    if !has_valid_project {
+        let project = override_project
+            .cloned()
+            .or_else(|| state.projects.default_project());
+        if let Some(project) = project {
+            meta.project_id = Some(project.id);
+            changed = true;
+        }
+    }
+    if meta.cwd.trim().is_empty() {
+        let cwd = override_project
+            .map(|project| project.cwd.trim().to_string())
+            .filter(|cwd| !cwd.is_empty())
+            .or_else(|| {
+                meta.project_id
+                    .as_deref()
+                    .and_then(|project_id| state.projects.get(project_id))
+                    .map(|project| project.cwd.trim().to_string())
+                    .filter(|cwd| !cwd.is_empty())
+            })
+            .unwrap_or_else(|| state.cwd.to_string_lossy().into_owned());
+        meta.cwd = cwd;
+        changed = true;
+    }
+    changed
 }
 
 /// Map one [`AgentEvent`] to its JSON object (the SSE `data:` payload). Subagent events reuse

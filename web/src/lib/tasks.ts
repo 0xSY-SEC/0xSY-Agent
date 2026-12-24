@@ -11,6 +11,8 @@ export interface TaskItem {
   id: string;
   kind: TaskKind;
   session_id: string | null;
+  /** Owning project id (resolved server-side from session_id); null/absent for unscoped tasks. */
+  project_id?: string | null;
   status: TaskStatus;
   description: string;
   command: string | null;
@@ -40,6 +42,8 @@ export interface TaskListFilter {
   kind?: TaskKind;
   status?: TaskStatus;
   session_id?: string;
+  /** Project scope; omit for all projects. */
+  project_id?: string;
 }
 
 export class TaskApiError extends Error {
@@ -125,6 +129,7 @@ function normalizeTask(raw: unknown): TaskItem | null {
     id,
     kind: rawKind === "bash" || rawKind === "shell" ? "bash" : "agent",
     session_id: nullableString(raw.session_id),
+    project_id: typeof raw.project_id === "string" ? raw.project_id : raw.project_id === null ? null : undefined,
     status: parseTaskStatus(raw.status) ?? "pending",
     description: typeof raw.description === "string" ? raw.description : "",
     command: nullableString(raw.command),
@@ -148,6 +153,7 @@ export async function fetchTasks(filter?: TaskListFilter, signal?: AbortSignal):
   if (filter?.kind) params.set("kind", filter.kind);
   if (filter?.status) params.set("status", filter.status);
   if (filter?.session_id) params.set("session_id", filter.session_id);
+  if (filter?.project_id) params.set("project_id", filter.project_id);
   const qs = params.toString();
   const res = await request(`/tasks${qs ? `?${qs}` : ""}`, {
     headers: { Accept: "application/json" },
@@ -201,6 +207,7 @@ export function taskItemsEqual(a: TaskItem, b: TaskItem): boolean {
     a.id === b.id &&
     a.kind === b.kind &&
     a.session_id === b.session_id &&
+    (a.project_id ?? null) === (b.project_id ?? null) &&
     a.status === b.status &&
     a.description === b.description &&
     a.command === b.command &&

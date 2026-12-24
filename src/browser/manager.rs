@@ -48,6 +48,8 @@ pub struct BrowserManagerConfig {
     pub instance_key: Option<String>,
     /// Session id used to tag traffic (`session_id` on TrafficSummary).
     pub session_id: Option<String>,
+    /// Project id used to tag traffic (`project_id` on TrafficSummary).
+    pub project_id: Option<String>,
     /// Domain allow/block + SSRF settings passed to sidecar `start` and used by tools.
     pub policy: crate::browser::policy::BrowserPolicyConfig,
     /// Sensitive values merged with `OXSY_SECRET_*` env vars for `start` `sensitive_data` (never logged).
@@ -78,6 +80,7 @@ impl Default for BrowserManagerConfig {
             user_data_dir: None,
             instance_key: None,
             session_id: None,
+            project_id: None,
             policy: crate::browser::policy::BrowserPolicyConfig::default(),
             sensitive_data: std::collections::BTreeMap::new(),
             max_tabs: crate::config::DEFAULT_BROWSER_MAX_TABS,
@@ -106,6 +109,7 @@ impl BrowserManagerConfig {
             user_data_dir: None,
             instance_key: None,
             session_id: None,
+            project_id: None,
             policy: crate::browser::policy::BrowserPolicyConfig::from(cfg),
             sensitive_data: cfg.sensitive_data.clone(),
             max_tabs: cfg.browser_max_tabs,
@@ -169,6 +173,9 @@ struct Inner {
 pub struct BrowserManager {
     config: BrowserManagerConfig,
     traffic: Arc<TrafficStore>,
+    /// Live owning project id used to tag captured traffic (mutable so the pool can adopt an
+    /// explicit project onto an existing lazily-created instance).
+    project_id: Arc<StdMutex<Option<String>>>,
     status: Arc<StdMutex<CachedStatus>>,
     inner: AsyncMutex<Inner>,
     screencast_tx: tokio::sync::broadcast::Sender<Value>,
@@ -193,9 +200,11 @@ impl BrowserManager {
     }
 
     pub fn with_traffic_store(config: BrowserManagerConfig, traffic: Arc<TrafficStore>) -> Self {
+        let project_id = Arc::new(StdMutex::new(config.project_id.clone()));
         Self {
             config,
             traffic,
+            project_id,
             status: Arc::new(StdMutex::new(CachedStatus {
                 running: false,
                 url: None,
@@ -219,6 +228,25 @@ impl BrowserManager {
 
     pub fn traffic_store(&self) -> Arc<TrafficStore> {
         Arc::clone(&self.traffic)
+    }
+
+    /// Current owning project id tagged on captured traffic (`None` = unattributed).
+    pub fn project_id(&self) -> Option<String> {
+        self.project_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Adopt an explicit owning project for subsequently captured traffic. No-op for a blank
+    /// id; kept simple (last explicit project wins) so the pool can retag a lazily-created
+    /// instance when a caller supplies the active project.
+    pub fn set_project_id(&self, project_id: &str) {
+        let project = project_id.trim();
+        if project.is_empty() {
+            return;
+        }
+        *self.project_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(project.to_string());
     }
 
     pub fn screenshot_dir(&self) -> &Path {
@@ -562,19 +590,26 @@ impl BrowserManager {
         let screencast_tx = self.screencast_tx.clone();
         let inst_session_id = self.config.session_id.clone();
         let inst_instance_key = self.config.instance_key.clone();
+        let inst_project_id = Arc::clone(&self.project_id);
         let on_notification: Arc<dyn Fn(&str, &Value) + Send + Sync> =
             Arc::new(move |method, params| {
+                let project = inst_project_id
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
                 if method == "traffic" {
-                    traffic.handle_notification_tagged(
+                    traffic.handle_notification_for_project(
                         params,
                         inst_session_id.as_deref(),
                         inst_instance_key.as_deref(),
+                        project.as_deref(),
                     );
                 } else if method == "traffic_ws" {
-                    traffic.handle_ws_notification(
+                    traffic.handle_ws_notification_for_project(
                         params,
                         inst_session_id.as_deref(),
                         inst_instance_key.as_deref(),
+                        project.as_deref(),
                     );
                 } else if method == "screencast" {
                     let _ = screencast_tx.send(params.clone());

@@ -141,7 +141,7 @@ mod tests {
         assert_eq!(required("traffic_query"), json!(null));
         assert_eq!(required("traffic_get"), json!(["id"]));
         assert_eq!(required("traffic_replay"), json!(null));
-        assert_eq!(required("traffic_annotate"), json!(["traffic_id", "category", "verdict"]));
+        assert_eq!(required("traffic_annotate"), json!(["category", "verdict"]));
         assert_eq!(required("memory"), json!(["action"]));
         assert_eq!(required("web_search"), json!(["query"]));
         assert_eq!(required("web_fetch"), json!(["url"]));

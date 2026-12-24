@@ -79,6 +79,8 @@ export interface SitemapTreeViewProps extends SitemapTreeSelectionProps {
   query: string;
   onlyHidden: boolean;
   includeAssets: boolean;
+  /** Resolved project scope forwarded to `/api/sitemap/tree|children` (`null` = all projects). */
+  projectId?: string | null;
   refreshKey?: number | string;
 }
 
@@ -88,6 +90,8 @@ export interface SitemapPathListProps extends SitemapTreeSelectionProps {
   query: string;
   onlyHidden: boolean;
   includeAssets: boolean;
+  /** Resolved project scope forwarded to `/api/sitemap/tree` (`null` = all projects). */
+  projectId?: string | null;
   refreshKey?: number | string;
 }
 
@@ -475,10 +479,11 @@ function useFlatSearchFeed(args: {
   query: string;
   source: SitemapTreeSource;
   includeAssets: boolean;
+  projectId: string | null;
   refreshKey: number | string;
   limit: number;
 }): SearchFeed {
-  const { enabled, browserInstance, siteOrigin, query, source, includeAssets, refreshKey, limit } = args;
+  const { enabled, browserInstance, siteOrigin, query, source, includeAssets, projectId, refreshKey, limit } = args;
   const [entries, setEntries] = React.useState<SitemapTreeEntry[]>([]);
   const [meta, setMeta] = React.useState<PageMeta | null>(null);
   const [loading, setLoading] = React.useState(false);
@@ -531,6 +536,7 @@ function useFlatSearchFeed(args: {
         flat: true,
         source,
         include_assets: includeAssets,
+        project_id: projectId,
         offset: 0,
         limit,
       },
@@ -554,7 +560,7 @@ function useFlatSearchFeed(args: {
     return () => {
       controller.abort();
     };
-  }, [enabled, browserInstance, siteOrigin, query, source, includeAssets, refreshKey, limit, retryNonce]);
+  }, [enabled, browserInstance, siteOrigin, query, source, includeAssets, projectId, refreshKey, limit, retryNonce]);
 
   const loadMore = React.useCallback(async () => {
     const current = metaRef.current;
@@ -572,6 +578,7 @@ function useFlatSearchFeed(args: {
         flat: true,
         source,
         include_assets: includeAssets,
+        project_id: projectId,
         offset: current.nextOffset,
         limit,
       });
@@ -589,7 +596,7 @@ function useFlatSearchFeed(args: {
         if (mountedRef.current) setLoadingMore(false);
       }
     }
-  }, [enabled, browserInstance, siteOrigin, query, source, includeAssets, limit]);
+  }, [enabled, browserInstance, siteOrigin, query, source, includeAssets, projectId, limit]);
 
   const retry = React.useCallback(() => {
     setRetryNonce((n) => n + 1);
@@ -605,11 +612,13 @@ function usePagedFlatFeed(args: {
   query: string;
   source: SitemapTreeSource;
   includeAssets: boolean;
+  projectId: string | null;
   refreshKey: number | string;
   offset: number;
   limit: number;
 }) {
-  const { enabled, browserInstance, siteOrigin, query, source, includeAssets, refreshKey, offset, limit } = args;
+  const { enabled, browserInstance, siteOrigin, query, source, includeAssets, projectId, refreshKey, offset, limit } =
+    args;
   const [entries, setEntries] = React.useState<SitemapTreeEntry[]>([]);
   const [meta, setMeta] = React.useState<PageMeta | null>(null);
   const [loading, setLoading] = React.useState(false);
@@ -652,6 +661,7 @@ function usePagedFlatFeed(args: {
         flat: true,
         source,
         include_assets: includeAssets,
+        project_id: projectId,
         offset,
         limit,
       },
@@ -673,7 +683,19 @@ function usePagedFlatFeed(args: {
     return () => {
       controller.abort();
     };
-  }, [enabled, browserInstance, siteOrigin, query, source, includeAssets, refreshKey, offset, limit, retryNonce]);
+  }, [
+    enabled,
+    browserInstance,
+    siteOrigin,
+    query,
+    source,
+    includeAssets,
+    projectId,
+    refreshKey,
+    offset,
+    limit,
+    retryNonce,
+  ]);
 
   const retry = React.useCallback(() => {
     setRetryNonce((n) => n + 1);
@@ -689,6 +711,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
     query,
     onlyHidden,
     includeAssets,
+    projectId = null,
     refreshKey = 0,
     selectedIds,
     onOpenDetail,
@@ -797,6 +820,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
             flat: false,
             source,
             include_assets: includeAssets,
+            project_id: projectId,
             offset,
             limit: TREE_PAGE_SIZE,
           },
@@ -826,7 +850,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
         }
       }
     },
-    [browserInstance, siteOrigin, source, includeAssets, updatePages, reportNodes],
+    [browserInstance, siteOrigin, source, includeAssets, projectId, updatePages, reportNodes],
   );
 
   const loadScripts = React.useCallback(
@@ -852,6 +876,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
           source,
           include_assets: includeAssets,
           hide_third_party: true,
+          project_id: projectId,
         });
         if (!mountedRef.current || gen !== genRef.current) return;
         const prev = scriptsRef.current;
@@ -880,7 +905,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
         }
       }
     },
-    [browserInstance, siteOrigin, source, includeAssets, reportNodeList],
+    [browserInstance, siteOrigin, source, includeAssets, projectId, reportNodeList],
   );
 
   React.useEffect(() => {
@@ -915,6 +940,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
     query: trimmedQuery,
     source,
     includeAssets,
+    projectId,
     refreshKey,
     limit: TREE_PAGE_SIZE,
   });
@@ -1677,6 +1703,7 @@ export function SitemapPathList(props: SitemapPathListProps) {
     query,
     onlyHidden,
     includeAssets,
+    projectId = null,
     refreshKey = 0,
     selectedIds,
     onOpenDetail,
@@ -1693,9 +1720,15 @@ export function SitemapPathList(props: SitemapPathListProps) {
 
   const source: SitemapTreeSource = onlyHidden ? "js_only" : "all";
   const trimmedQuery = query.trim();
-  const sig = [browserInstance, siteOrigin, trimmedQuery, source, includeAssets ? "1" : "0", String(refreshKey)].join(
-    "|",
-  );
+  const sig = [
+    browserInstance,
+    siteOrigin,
+    projectId ?? "all",
+    trimmedQuery,
+    source,
+    includeAssets ? "1" : "0",
+    String(refreshKey),
+  ].join("|");
   const [paging, setPaging] = React.useState<{ sig: string; offset: number }>({ sig: "", offset: 0 });
   const offset = paging.sig === sig ? paging.offset : 0;
 
@@ -1706,6 +1739,7 @@ export function SitemapPathList(props: SitemapPathListProps) {
     query: trimmedQuery,
     source,
     includeAssets,
+    projectId,
     refreshKey,
     offset,
     limit: LIST_PAGE_SIZE,

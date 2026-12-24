@@ -7,6 +7,7 @@ import { useAppStore } from "@/components/app-store";
 import { BrandMark } from "@/components/brand-mark";
 import { NavMain } from "@/components/nav-main";
 import { NavSessions } from "@/components/nav-sessions";
+import { ProjectSwitcher } from "@/components/projects/project-switcher";
 import { SidebarFooterPanel } from "@/components/sidebar-footer";
 import {
   Sidebar,
@@ -56,6 +57,7 @@ export function AppSidebar() {
             </SidebarMenuButton>
           </SidebarMenuItem>
         </SidebarMenu>
+        <ProjectSwitcher onNavigate={handleNavigate} />
       </SidebarHeader>
 
       <SidebarContent className="scrollbar-thin gap-0 overflow-x-hidden">

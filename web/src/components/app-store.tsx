@@ -2,7 +2,14 @@
 
 import * as React from "react";
 import { toast } from "sonner";
-import { getMeta, listSessions } from "@/lib/api";
+import {
+  createProject as apiCreateProject,
+  deleteProject as apiDeleteProject,
+  updateProject as apiUpdateProject,
+  getMeta,
+  listProjects,
+  listSessions,
+} from "@/lib/api";
 import {
   clampReasoningLevel,
   defaultEffortFor,
@@ -12,18 +19,45 @@ import {
   readStorage,
   writeStorage,
 } from "@/lib/models";
-import type { Meta, ModelInfo, SessionSummary } from "@/lib/types";
+import {
+  ACTIVE_PROJECT_STORAGE_KEY,
+  pickFallbackProject,
+  readUrlProjectId,
+  resolveActiveProjectId,
+} from "@/lib/projects";
+import type { Meta, ModelInfo, ProjectInput, ProjectSummary, SessionSummary, UpdateProjectInput } from "@/lib/types";
+
+export interface SetActiveProjectOptions {
+  /** Mirror the selection into `?project=` via history.replaceState (default true). */
+  syncUrl?: boolean;
+  /** Keep an existing `?session=` param when syncing the URL (default false: switching projects closes the session). */
+  preserveSession?: boolean;
+}
 
 interface AppStoreValue {
   meta: Meta | null;
   sessions: SessionSummary[];
-  /** True until the first meta + sessions load settles. */
+  /** True until the first meta + projects + sessions load settles. */
   loading: boolean;
+  /** True while a `GET /api/projects` fetch is in flight. */
+  projectsLoading: boolean;
+  /** True while the current project's session list is being fetched. */
+  sessionsLoading: boolean;
   /** Non-null when the backend could not be reached. */
   error: string | null;
   refreshMeta: () => Promise<Meta | null>;
   refreshSessions: () => Promise<SessionSummary[] | null>;
+  refreshProjects: () => Promise<ProjectSummary[] | null>;
   refreshAll: () => Promise<void>;
+  /** All projects known to the backend (from `GET /api/projects`). */
+  projects: ProjectSummary[];
+  activeProjectId: string | null;
+  activeProject: ProjectSummary | null;
+  /** Switch the active project (localStorage + URL `?project=`) and reload its sessions. */
+  setActiveProject: (id: string | null, options?: SetActiveProjectOptions) => void;
+  createProject: (input: ProjectInput) => Promise<ProjectSummary>;
+  updateProject: (id: string, input: UpdateProjectInput) => Promise<ProjectSummary>;
+  deleteProject: (id: string, options?: { force?: boolean; purge?: boolean }) => Promise<void>;
   /** Locally update a session's title in the cached sessions list (rename / `session_meta` SSE). */
   updateSessionTitle: (id: string, title: string) => void;
   /** Session currently open in /chat (drives sidebar highlighting + breadcrumbs). */
@@ -53,9 +87,14 @@ const AppStoreContext = React.createContext<AppStoreValue | null>(null);
 export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   const [meta, setMeta] = React.useState<Meta | null>(null);
   const [sessions, setSessions] = React.useState<SessionSummary[]>([]);
+  const [projects, setProjects] = React.useState<ProjectSummary[]>([]);
+  const [activeProjectId, setActiveProjectId] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(true);
+  const [projectsLoading, setProjectsLoading] = React.useState(false);
+  const [sessionsLoading, setSessionsLoading] = React.useState(false);
   const [metaError, setMetaError] = React.useState(false);
   const [sessionsError, setSessionsError] = React.useState(false);
+  const [projectsError, setProjectsError] = React.useState(false);
   const [activeChatSessionId, setActiveChatSessionId] = React.useState<string | null>(null);
   const [runningSessionId, setRunningSessionId] = React.useState<string | null>(null);
   const [storedModel, setStoredModel] = React.useState<string | null>(null);
@@ -63,6 +102,11 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
   const metaSeqRef = React.useRef(0);
   const sessionsSeqRef = React.useRef(0);
+  const projectsSeqRef = React.useRef(0);
+  const activeProjectIdRef = React.useRef<string | null>(null);
+  const projectsRef = React.useRef<ProjectSummary[]>([]);
+  projectsRef.current = projects;
+  const projectsLoadedRef = React.useRef(false);
   const startedRef = React.useRef(false);
 
   // Hydrate persisted chat model/effort after mount (keeps SSR output deterministic).
@@ -85,32 +129,186 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const refreshProjects = React.useCallback(async (): Promise<ProjectSummary[] | null> => {
+    const seq = ++projectsSeqRef.current;
+    setProjectsLoading(true);
+    try {
+      const next = await listProjects();
+      if (seq !== projectsSeqRef.current) return null;
+      projectsLoadedRef.current = true;
+      setProjects(next);
+      setProjectsError(false);
+      return next;
+    } catch {
+      if (seq === projectsSeqRef.current) setProjectsError(true);
+      return null;
+    } finally {
+      if (seq === projectsSeqRef.current) setProjectsLoading(false);
+    }
+  }, []);
+
   const refreshSessions = React.useCallback(async (): Promise<SessionSummary[] | null> => {
     const seq = ++sessionsSeqRef.current;
+    const projectId = activeProjectIdRef.current;
+    if (!projectId) {
+      setSessions([]);
+      setSessionsError(false);
+      setSessionsLoading(false);
+      return [];
+    }
+    setSessionsLoading(true);
     try {
-      const next = await listSessions();
-      if (seq !== sessionsSeqRef.current) return null;
+      const next = await listSessions(projectId);
+      if (seq !== sessionsSeqRef.current || activeProjectIdRef.current !== projectId) return null;
       setSessions(next);
+      // Keep the project card's session count in sync with the sidebar immediately (session
+      // create/delete/fork), even before the user revisits `/projects/`.
+      setProjects((prev) =>
+        prev.map((project) =>
+          project.id === projectId && project.session_count !== next.length
+            ? { ...project, session_count: next.length }
+            : project,
+        ),
+      );
       setSessionsError(false);
       return next;
     } catch {
       if (seq === sessionsSeqRef.current) setSessionsError(true);
       return null;
+    } finally {
+      if (seq === sessionsSeqRef.current) setSessionsLoading(false);
     }
   }, []);
 
+  /** Mirror the active project into `?project=` (and drop `?session=` unless preserved). */
+  const syncProjectUrl = React.useCallback((id: string | null, preserveSession: boolean) => {
+    if (typeof window === "undefined") return;
+    try {
+      const url = new URL(window.location.href);
+      if (id) url.searchParams.set("project", id);
+      else url.searchParams.delete("project");
+      if (!preserveSession) url.searchParams.delete("session");
+      const next = `${url.pathname}${url.search}${url.hash}`;
+      const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      if (next !== current) window.history.replaceState(window.history.state, "", next);
+    } catch {
+      // History API unavailable — ignore.
+    }
+  }, []);
+
+  const applyActiveProject = React.useCallback(
+    (id: string | null, options?: { persist?: boolean; syncUrl?: boolean; preserveSession?: boolean }) => {
+      const prev = activeProjectIdRef.current;
+      activeProjectIdRef.current = id;
+      setActiveProjectId(id);
+      if (options?.persist !== false) {
+        if (id) {
+          writeStorage(ACTIVE_PROJECT_STORAGE_KEY, id);
+        } else {
+          try {
+            window.localStorage.removeItem(ACTIVE_PROJECT_STORAGE_KEY);
+          } catch {
+            // Storage unavailable — ignore.
+          }
+        }
+      }
+      if (options?.syncUrl !== false) syncProjectUrl(id, Boolean(options?.preserveSession));
+      if (prev !== id) {
+        sessionsSeqRef.current += 1;
+        setSessions([]);
+        setSessionsError(false);
+        setSessionsLoading(Boolean(id));
+      }
+    },
+    [syncProjectUrl],
+  );
+
+  const setActiveProject = React.useCallback(
+    (id: string | null, options?: SetActiveProjectOptions) => {
+      if (id && projectsLoadedRef.current && !projectsRef.current.some((project) => project.id === id)) {
+        // Unknown project (e.g. deep link for a project missing from the cached list): refresh in background.
+        void refreshProjects();
+      }
+      if (activeProjectIdRef.current === id) {
+        if (options?.syncUrl !== false) syncProjectUrl(id, Boolean(options?.preserveSession));
+        return;
+      }
+      applyActiveProject(id, { syncUrl: options?.syncUrl, preserveSession: options?.preserveSession });
+      void refreshSessions();
+    },
+    [applyActiveProject, refreshProjects, refreshSessions, syncProjectUrl],
+  );
+
+  const createProject = React.useCallback(
+    async (input: ProjectInput): Promise<ProjectSummary> => {
+      const project = await apiCreateProject(input);
+      await refreshProjects();
+      if (!activeProjectIdRef.current) {
+        applyActiveProject(project.id, { syncUrl: true });
+        void refreshSessions();
+      }
+      return project;
+    },
+    [applyActiveProject, refreshProjects, refreshSessions],
+  );
+
+  const updateProject = React.useCallback(
+    async (id: string, input: UpdateProjectInput): Promise<ProjectSummary> => {
+      const project = await apiUpdateProject(id, input);
+      await refreshProjects();
+      return project;
+    },
+    [refreshProjects],
+  );
+
+  const deleteProject = React.useCallback(
+    async (id: string, options?: { force?: boolean; purge?: boolean }): Promise<void> => {
+      await apiDeleteProject(id, options);
+      const next = await refreshProjects();
+      if (activeProjectIdRef.current === id) {
+        const remaining = (next ?? projectsRef.current).filter((project) => project.id !== id);
+        const fallback = pickFallbackProject(remaining);
+        applyActiveProject(fallback?.id ?? null, { syncUrl: true });
+        void refreshSessions();
+      }
+    },
+    [applyActiveProject, refreshProjects, refreshSessions],
+  );
+
   const load = React.useCallback(
     async (notify: boolean): Promise<void> => {
-      const [nextMeta, nextSessions] = await Promise.all([refreshMeta(), refreshSessions()]);
+      const [nextMeta, nextProjects] = await Promise.all([refreshMeta(), refreshProjects()]);
+      if (nextProjects === null) {
+        setLoading(false);
+        if (notify) {
+          toast.error("无法连接后端服务", {
+            id: "oxsy-api-unreachable",
+            description: "请确认 0xSY Agent 后端（oxsy web）已启动",
+          });
+        }
+        return;
+      }
+      const stored = readStorage(ACTIVE_PROJECT_STORAGE_KEY);
+      // A legacy `?session=` deep link may have already adopted its session's project while we were
+      // loading; keep that selection instead of overriding it with the stored/default project.
+      const adoptedId = activeProjectIdRef.current;
+      const chosenId =
+        adoptedId && nextProjects.some((project) => project.id === adoptedId)
+          ? adoptedId
+          : resolveActiveProjectId(nextProjects, readUrlProjectId(), stored);
+      activeProjectIdRef.current = chosenId;
+      setActiveProjectId(chosenId);
+      if (chosenId) writeStorage(ACTIVE_PROJECT_STORAGE_KEY, chosenId);
+      const nextSessions = await refreshSessions();
       setLoading(false);
-      if (notify && (nextMeta === null || nextSessions === null)) {
-        toast.error("无法连接后端服务", {
+      if (notify && (nextMeta === null || (nextSessions === null && activeProjectIdRef.current === chosenId))) {
+        toast.error(nextMeta === null ? "无法连接后端服务" : "无法加载会话列表", {
           id: "oxsy-api-unreachable",
           description: "请确认 0xSY Agent 后端（oxsy web）已启动",
         });
       }
     },
-    [refreshMeta, refreshSessions],
+    [refreshMeta, refreshProjects, refreshSessions],
   );
 
   const refreshAll = React.useCallback(async (): Promise<void> => {
@@ -150,6 +348,20 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     startedRef.current = true;
     void load(true);
   }, [load]);
+
+  // Browser back/forward: when the URL carries a different valid `?project=`, follow it.
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handlePopState = () => {
+      const urlProject = readUrlProjectId();
+      if (!urlProject || urlProject === activeProjectIdRef.current) return;
+      if (!projectsRef.current.some((project) => project.id === urlProject)) return;
+      applyActiveProject(urlProject, { syncUrl: false });
+      void refreshSessions();
+    };
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, [applyActiveProject, refreshSessions]);
 
   const selectedModelInfo = React.useMemo<ModelInfo | null>(() => {
     if (!meta) return null;
@@ -199,17 +411,32 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     [meta, selectedLevels],
   );
 
-  const error = metaError || sessionsError ? "无法连接后端服务" : null;
+  const activeProject = React.useMemo<ProjectSummary | null>(
+    () => (activeProjectId ? (projects.find((project) => project.id === activeProjectId) ?? null) : null),
+    [projects, activeProjectId],
+  );
+
+  const error = metaError || sessionsError || projectsError ? "无法连接后端服务" : null;
 
   const value = React.useMemo<AppStoreValue>(
     () => ({
       meta,
       sessions,
       loading,
+      projectsLoading,
+      sessionsLoading,
       error,
       refreshMeta,
       refreshSessions,
+      refreshProjects,
       refreshAll,
+      projects,
+      activeProjectId,
+      activeProject,
+      setActiveProject,
+      createProject,
+      updateProject,
+      deleteProject,
       updateSessionTitle,
       activeChatSessionId,
       setActiveChatSessionId,
@@ -230,10 +457,20 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       meta,
       sessions,
       loading,
+      projectsLoading,
+      sessionsLoading,
       error,
       refreshMeta,
       refreshSessions,
+      refreshProjects,
       refreshAll,
+      projects,
+      activeProjectId,
+      activeProject,
+      setActiveProject,
+      createProject,
+      updateProject,
+      deleteProject,
       updateSessionTitle,
       activeChatSessionId,
       pendingChatFiles,

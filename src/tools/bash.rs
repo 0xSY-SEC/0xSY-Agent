@@ -214,6 +214,7 @@ async fn run_bash_background(parsed: &BashInput, ctx: &ToolContext) -> Result<To
     let mut state = TaskState::new_bash(&task_id, &parsed.command, &cwd, description, &log_path);
     state.pid = pid;
     state.session_id = ctx.session_id.clone();
+    state.project_id = ctx.project_id.clone();
     state.cancel_flag = Some(Arc::clone(&cancel_flag));
     tasks.register(state);
     tasks.set_status(&task_id, TaskStatus::Running);
@@ -544,6 +545,7 @@ mod tests {
             ToolContext {
                 caller_id: None,
                 session_id: None,
+                project_id: None,
                 cwd: self.0.clone(),
                 bash_timeout_ms: timeout_ms,
                 max_result_size_chars: max_chars,

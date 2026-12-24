@@ -241,6 +241,7 @@ mod tests {
                     tools: Vec::new(),
                     reasoning_effort: None,
                     on_retry: None,
+                    usage: None,
                 },
                 &mut |_| {},
                 &mut |_| {},

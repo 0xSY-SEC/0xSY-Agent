@@ -4,6 +4,12 @@ import { Loader2, Trash2 } from "lucide-react";
 import { useSearchParams } from "next/navigation";
 import * as React from "react";
 import { toast } from "sonner";
+import { useAppStore } from "@/components/app-store";
+import {
+  PROJECT_FILTER_ACTIVE,
+  projectFilterMatches,
+  resolveProjectFilterId,
+} from "@/components/projects/project-filter";
 import { TrafficDetailPanel, type TrafficDetailTab } from "@/components/traffic/traffic-detail";
 import { type TrafficSortDir, type TrafficSortKey, TrafficTable } from "@/components/traffic/traffic-table";
 import {
@@ -93,6 +99,7 @@ function cacheDetail(cache: Map<number, TrafficDetail>, detail: TrafficDetail) {
 }
 
 export function TrafficPage() {
+  const { activeProjectId } = useAppStore();
   const searchParams = useSearchParams();
   const urlSessionParam = searchParams.get("session_id");
   const initialUrlSession = urlSessionParam?.trim() || "";
@@ -114,6 +121,7 @@ export function TrafficPage() {
   const [methodFilter, setMethodFilter] = React.useState("all");
   const [statusFilter, setStatusFilter] = React.useState<TrafficStatusFilter>("all");
   const [sessionFilter, setSessionFilter] = React.useState(() => initialUrlSession || "all");
+  const [projectFilter, setProjectFilter] = React.useState(PROJECT_FILTER_ACTIVE);
   const [ownerFilter, setOwnerFilter] = React.useState("all");
   const [vulnFilter, setVulnFilter] = React.useState<TrafficVulnFilter>("all");
   const [vulnCategoryFilter, setVulnCategoryFilter] = React.useState("all");
@@ -124,11 +132,16 @@ export function TrafficPage() {
   const [clearing, setClearing] = React.useState(false);
   const [clearDialogOpen, setClearDialogOpen] = React.useState(false);
   const [detailTab, setDetailTab] = React.useState<TrafficDetailTab>("request");
-  const { items: vulnItems } = useTrafficVulns();
+  const projectId = resolveProjectFilterId(projectFilter, activeProjectId);
+  const { items: vulnItems } = useTrafficVulns({ projectId });
   const vulnsByTraffic = React.useMemo(() => groupVulnsByTraffic(vulnItems), [vulnItems]);
 
   const pausedRef = React.useRef(false);
   const sessionFilterRef = React.useRef(initialUrlSession || "all");
+  const projectFilterRef = React.useRef(projectFilter);
+  const activeProjectIdRef = React.useRef(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
+  projectFilterRef.current = projectFilter;
   const ownerFilterRef = React.useRef("all");
   const lastUrlSessionRef = React.useRef(initialUrlSession);
   const pendingEventsRef = React.useRef<TrafficStreamEvent[]>([]);
@@ -178,11 +191,14 @@ export function TrafficPage() {
       if (events.length === 0) return;
       let clearAll = false;
       const upserts = new Map<number, TrafficSummary>();
+      // Live events arrive for every project; keep only entries inside the current project scope.
+      const scopeValue = projectFilterRef.current;
       for (const ev of events) {
         if (ev.action === "clear") {
           clearAll = true;
           upserts.clear();
         } else if (ev.entry) {
+          if (!projectFilterMatches(ev.entry.project_id, scopeValue, activeProjectIdRef.current)) continue;
           upserts.set(ev.entry.id, ev.entry);
         }
       }
@@ -245,7 +261,13 @@ export function TrafficPage() {
       try {
         const activeSession = sessionFilterRef.current !== "all" ? sessionFilterRef.current : undefined;
         const activeOwner = ownerFilterRef.current !== "all" ? ownerFilterRef.current : undefined;
-        const data = await fetchTraffic({ limit: INITIAL_LIMIT, session_id: activeSession, owner: activeOwner });
+        const activeProject = resolveProjectFilterId(projectFilterRef.current, activeProjectIdRef.current);
+        const data = await fetchTraffic({
+          limit: INITIAL_LIMIT,
+          session_id: activeSession,
+          project_id: activeProject ?? undefined,
+          owner: activeOwner,
+        });
         if (disposed) return;
         setEntries((prev) => upsertTrafficSummaries(isResync ? prev : data.entries, isResync ? data.entries : prev));
         setLoadError(null);
@@ -394,9 +416,11 @@ export function TrafficPage() {
     setSessionFilter(value);
     // Pull matching entries from the backend with session_id (status stays client-side only).
     const activeOwner = ownerFilterRef.current !== "all" ? ownerFilterRef.current : undefined;
+    const activeProject = resolveProjectFilterId(projectFilterRef.current, activeProjectIdRef.current);
     void fetchTraffic({
       limit: INITIAL_LIMIT,
       session_id: value !== "all" ? value : undefined,
+      project_id: activeProject ?? undefined,
       owner: activeOwner,
     })
       .then((data) => {
@@ -412,9 +436,11 @@ export function TrafficPage() {
     ownerFilterRef.current = value;
     setOwnerFilter(value);
     const activeSession = sessionFilterRef.current !== "all" ? sessionFilterRef.current : undefined;
+    const activeProject = resolveProjectFilterId(projectFilterRef.current, activeProjectIdRef.current);
     void fetchTraffic({
       limit: INITIAL_LIMIT,
       session_id: activeSession,
+      project_id: activeProject ?? undefined,
       owner: value !== "all" ? value : undefined,
     })
       .then((data) => {
@@ -425,6 +451,54 @@ export function TrafficPage() {
         // Local filtering already applied.
       });
   }, []);
+
+  // Project scope change: drop entries outside the new scope, clear the selection, and refetch.
+  const handleProjectFilterChange = React.useCallback((value: string) => {
+    projectFilterRef.current = value;
+    setProjectFilter(value);
+    // Prune rows that no longer match immediately (keeps in-scope rows until the snapshot lands,
+    // avoiding an empty-state flash); the server snapshot below replaces them.
+    setEntries((prev) =>
+      prev.filter((entry) => projectFilterMatches(entry.project_id, value, activeProjectIdRef.current)),
+    );
+    selectedIdRef.current = null;
+    setSelectedId(null);
+    setDetail(null);
+    setDetailError(null);
+    detailCacheRef.current.clear();
+    detailSeqRef.current += 1;
+    detailAbortRef.current?.abort();
+    void (async () => {
+      const activeSession = sessionFilterRef.current !== "all" ? sessionFilterRef.current : undefined;
+      const activeOwner = ownerFilterRef.current !== "all" ? ownerFilterRef.current : undefined;
+      const activeProject = resolveProjectFilterId(value, activeProjectIdRef.current);
+      try {
+        const data = await fetchTraffic({
+          limit: INITIAL_LIMIT,
+          session_id: activeSession,
+          project_id: activeProject ?? undefined,
+          owner: activeOwner,
+        });
+        if (projectFilterRef.current !== value) return;
+        setEntries((prev) => upsertTrafficSummaries(prev, data.entries));
+        setLoadError(null);
+      } catch (error) {
+        if (projectFilterRef.current !== value || isAbortError(error)) return;
+        setLoadError(errorMessage(error));
+        toast.error("切换项目失败", { description: errorMessage(error) });
+      }
+    })();
+  }, []);
+
+  // Follow sidebar project switches while the filter token is «当前项目»: refetch the snapshot
+  // under the new project (the SSE connection itself stays open and is filtered client-side).
+  const prevActiveProjectRef = React.useRef(activeProjectId);
+  React.useEffect(() => {
+    if (prevActiveProjectRef.current === activeProjectId) return;
+    prevActiveProjectRef.current = activeProjectId;
+    if (projectFilterRef.current !== PROJECT_FILTER_ACTIVE) return;
+    handleProjectFilterChange(PROJECT_FILTER_ACTIVE);
+  }, [activeProjectId, handleProjectFilterChange]);
 
   // Apply URL `?session_id=` changes (initial value handled by state initializer above).
   React.useEffect(() => {
@@ -444,8 +518,9 @@ export function TrafficPage() {
     setHideStatic(false);
     ownerFilterRef.current = "all";
     setOwnerFilter("all");
+    if (projectFilterRef.current !== PROJECT_FILTER_ACTIVE) handleProjectFilterChange(PROJECT_FILTER_ACTIVE);
     handleSessionFilterChange("all");
-  }, [handleSessionFilterChange]);
+  }, [handleProjectFilterChange, handleSessionFilterChange]);
 
   const sessionOptions = React.useMemo(() => {
     const set = new Set<string>();
@@ -476,6 +551,7 @@ export function TrafficPage() {
     const q = query.trim().toLowerCase();
     const list = entries.filter((entry) => {
       if (sessionFilter !== "all" && entry.session_id !== sessionFilter) return false;
+      if (!projectFilterMatches(entry.project_id, projectFilter, activeProjectId)) return false;
       if (ownerFilter !== "all" && entry.owner !== ownerFilter) return false;
       if (q) {
         const wsTag = isWebSocketEntry(entry) ? " ws websocket" : "";
@@ -510,6 +586,8 @@ export function TrafficPage() {
     methodFilter,
     statusFilter,
     sessionFilter,
+    projectFilter,
+    activeProjectId,
     ownerFilter,
     hideStatic,
     vulnFilter,
@@ -519,7 +597,7 @@ export function TrafficPage() {
     sortDir,
   ]);
 
-  const tableResetKey = `${query}\u0000${methodFilter}\u0000${statusFilter}\u0000${sessionFilter}\u0000${ownerFilter}\u0000${hideStatic}\u0000${vulnFilter}\u0000${vulnCategoryFilter}`;
+  const tableResetKey = `${query}\u0000${methodFilter}\u0000${statusFilter}\u0000${sessionFilter}\u0000${projectFilter}\u0000${activeProjectId ?? ""}\u0000${ownerFilter}\u0000${hideStatic}\u0000${vulnFilter}\u0000${vulnCategoryFilter}`;
 
   const clearSessionCount = React.useMemo(() => {
     const set = new Set<string>();
@@ -528,6 +606,9 @@ export function TrafficPage() {
     }
     return set.size;
   }, [entries]);
+
+  // 全部项目 / 未归属 views (and a page without an active project) show a project chip per row.
+  const showProjectTags = projectFilter !== PROJECT_FILTER_ACTIVE || !activeProjectId;
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col" data-testid="traffic-page">
@@ -541,6 +622,9 @@ export function TrafficPage() {
         statusFilter={statusFilter}
         sessionFilter={sessionFilter}
         sessionOptions={sessionOptions}
+        projectFilter={projectFilter}
+        onProjectChange={handleProjectFilterChange}
+        activeProjectId={activeProjectId}
         ownerFilter={ownerFilter}
         ownerOptions={ownerOptions}
         vulnFilter={vulnFilter}
@@ -587,6 +671,7 @@ export function TrafficPage() {
             sortDir={sortDir}
             resetKey={tableResetKey}
             vulnsByTraffic={vulnsByTraffic}
+            showProjectTags={showProjectTags}
             onToggleSort={handleToggleSort}
             onSelect={handleSelect}
             onResetFilters={resetFilters}

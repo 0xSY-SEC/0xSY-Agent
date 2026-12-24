@@ -61,11 +61,12 @@ async fn overview(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let store = state.browser_pool.sitemap_store();
-    let v = store.overview_json(
+    let v = store.overview_json_filtered(
         &state.browser_pool,
         clean_param(&q, "browser_instance").as_deref(),
         clean_param(&q, "session_id").as_deref(),
         clean_param(&q, "site").as_deref(),
+        clean_param(&q, "project_id").as_deref(),
     );
     Json(v).into_response()
 }
@@ -94,6 +95,7 @@ async fn children(
         source: clean_param(&q, "source").unwrap_or_else(|| "all".to_string()),
         include_assets: param_flag(&q, "include_assets", false),
         hide_third_party: param_flag(&q, "hide_third_party", true),
+        project_id: clean_param(&q, "project_id"),
     };
     let store = state.browser_pool.sitemap_store();
     match store.children_json(Some(&state.browser_pool), &params) {
@@ -126,6 +128,7 @@ async fn tree(
         sort: clean_param(&q, "sort").unwrap_or_else(|| "count".to_string()),
         offset,
         limit,
+        project_id: clean_param(&q, "project_id"),
     };
     let store = state.browser_pool.sitemap_store();
     match store.tree_json(Some(&state.browser_pool), &params) {

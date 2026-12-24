@@ -51,7 +51,7 @@ fn snapshot_slots(state: &WebState) -> Vec<(String, Arc<SessionSlot>)> {
 }
 
 /// Serialize one task for `GET /api/tasks`. Every key is always present in the object.
-fn task_row_json(task: &TaskState, session_id: Option<String>) -> Value {
+fn task_row_json(task: &TaskState, session_id: Option<String>, project_id: Option<String>) -> Value {
     let is_agent = task.kind == TaskKind::Agent;
     let duration_ms = if task.status.is_terminal() {
         if task.duration_ms > 0 { task.duration_ms } else { task.elapsed_ms() }
@@ -62,6 +62,7 @@ fn task_row_json(task: &TaskState, session_id: Option<String>) -> Value {
         "id": task.id,
         "kind": task.kind.as_str(),
         "session_id": session_id,
+        "project_id": project_id,
         "status": task.status.as_str(),
         "description": task.description,
         "command": task.command,
@@ -73,6 +74,18 @@ fn task_row_json(task: &TaskState, session_id: Option<String>) -> Value {
         "input_tokens": if is_agent { Some(task.input_tokens) } else { None },
         "output_tokens": if is_agent { Some(task.output_tokens) } else { None },
         "error": task.error,
+    })
+}
+
+/// Resolve a task's owning project id: an explicit task project wins, otherwise derive it from
+/// the task's session via the project store (falls back to the default project). `None` when the
+/// task has no session and no explicit project.
+fn task_project_id(state: &WebState, task: &TaskState, session_id: Option<&str>) -> Option<String> {
+    task.project_id.clone().or_else(|| {
+        session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|sid| state.projects.project_for_session(&state.session_dir, sid))
     })
 }
 
@@ -94,18 +107,28 @@ async fn list_tasks(
         for task in slot.tasks.list() {
             in_memory_ids.insert(task.id.clone());
             let task_session = task.session_id.clone().or_else(|| session_id.clone());
-            rows.push((task.start_time, task.id.clone(), task_row_json(&task, task_session)));
+            let project_id = task_project_id(&state, &task, task_session.as_deref());
+            rows.push((
+                task.start_time,
+                task.id.clone(),
+                task_row_json(&task, task_session, project_id),
+            ));
         }
     }
 
     // Merge persisted shell manifests (in-memory record wins for the same id).
-    rows.extend(merge_manifest_rows(crate::tasks::load_bash_manifests(), &in_memory_ids));
+    rows.extend(merge_manifest_rows(
+        crate::tasks::load_bash_manifests(),
+        &in_memory_ids,
+        &state,
+    ));
 
     rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     let kind_filter = query.get("kind").map(|s| s.trim()).filter(|s| !s.is_empty());
     let status_filter = query.get("status").map(|s| s.trim()).filter(|s| !s.is_empty());
     let session_filter = query.get("session_id").map(|s| s.trim()).filter(|s| !s.is_empty());
+    let project_filter = query.get("project_id").map(|s| s.trim()).filter(|s| !s.is_empty());
 
     let tasks: Vec<Value> = rows
         .into_iter()
@@ -113,6 +136,7 @@ async fn list_tasks(
         .filter(|row| kind_filter.map_or(true, |k| row["kind"].as_str() == Some(k)))
         .filter(|row| status_filter.map_or(true, |s| row["status"].as_str() == Some(s)))
         .filter(|row| session_filter.map_or(true, |s| row["session_id"].as_str() == Some(s)))
+        .filter(|row| project_filter.map_or(true, |p| row["project_id"].as_str() == Some(p)))
         .collect();
 
     Json(json!({ "tasks": tasks })).into_response()
@@ -124,6 +148,7 @@ async fn list_tasks(
 fn merge_manifest_rows(
     manifests: Vec<crate::tasks::InnerManifest>,
     in_memory_ids: &HashSet<String>,
+    state: &WebState,
 ) -> Vec<(u64, String, Value)> {
     manifests
         .into_iter()
@@ -131,8 +156,16 @@ fn merge_manifest_rows(
         .map(|manifest| {
             let interrupted = matches!(manifest.status.as_str(), "pending" | "running");
             let session_id = manifest.session_id.clone();
+            let stale_project = manifest.project_id.clone();
             let task = manifest.to_task_state(interrupted);
-            (task.start_time, task.id.clone(), task_row_json(&task, session_id))
+            let project_id = stale_project
+                .clone()
+                .or_else(|| task_project_id(state, &task, session_id.as_deref()));
+            (
+                task.start_time,
+                task.id.clone(),
+                task_row_json(&task, session_id, project_id),
+            )
         })
         .collect()
 }
@@ -319,10 +352,11 @@ mod tests {
         }
     }
 
-    const REQUIRED_KEYS: [&str; 14] = [
+    const REQUIRED_KEYS: [&str; 15] = [
         "id",
         "kind",
         "session_id",
+        "project_id",
         "status",
         "description",
         "command",
@@ -564,6 +598,7 @@ mod tests {
         let ctx = crate::tools::ToolContext {
             caller_id: None,
             session_id: Some("sess-out-b".to_string()),
+            project_id: None,
             cwd: env.dir.path().to_path_buf(),
             bash_timeout_ms: 5_000,
             max_result_size_chars: 30_000,
@@ -617,6 +652,22 @@ mod tests {
 
     #[test]
     fn manifest_merge_dedups_memory_and_marks_orphans_interrupted() {
+        let dir = TempDir::new("tasks-api-manifest");
+        let cfg = Config {
+            model: "test-model".into(),
+            cwd: dir.path().to_path_buf(),
+            session_dir: Some(dir.path().join("sessions")),
+            traffic_persist: false,
+            wait_background_on_end: false,
+            ..Config::default()
+        };
+        let state = Arc::new(WebState::new(
+            cfg,
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        ));
         let mut running = crate::tasks::InnerManifest::default();
         running.id = "b-disk-run".to_string();
         running.status = "running".to_string();
@@ -638,7 +689,7 @@ mod tests {
 
         let mut mem_ids = HashSet::new();
         mem_ids.insert("b-in-memory".to_string());
-        let rows = merge_manifest_rows(vec![running, done, dup], &mem_ids);
+        let rows = merge_manifest_rows(vec![running, done, dup], &mem_ids, &state);
         assert_eq!(rows.len(), 2, "in-memory id skipped");
         let orphan = rows.iter().find(|(_, id, _)| id == "b-disk-run").unwrap();
         assert_eq!(orphan.2["status"], "failed");

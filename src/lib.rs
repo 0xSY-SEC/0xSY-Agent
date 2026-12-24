@@ -14,6 +14,7 @@
 //! - [`tasks`]: background task registry, notifications (`<task-notification>`), inbox
 //! - [`mcp`]: MCP client, tool adapter, connection manager (stdio JSON-RPC)
 //! - [`session`]: main-session persistence, `--continue` / `--resume`, session memory file
+//! - [`projects`]: project container metadata (`<session_dir>/projects.json`) and migration
 //! - [`cli`]: headless print mode and interactive REPL
 //! - [`web`]: web chat UI backend — static files + HTTP/SSE API over the agent loop
 //! - [`browser`]: native browser sidecar client/manager (P2, JSON Lines stdio to `oxsy_browser`)
@@ -33,6 +34,7 @@ pub mod mcp;
 pub mod memory;
 pub mod memory_auto;
 pub mod permissions;
+pub mod projects;
 pub mod prompts;
 pub mod providers;
 pub mod search;
@@ -43,5 +45,6 @@ pub mod skills;
 pub mod tasks;
 pub mod tools;
 pub mod traffic;
+pub mod usage;
 pub mod vulns;
 pub mod web;

@@ -3,7 +3,14 @@
 import { CircleAlert, ListChecks, Loader2, RefreshCw, Search, X } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
+import { useAppStore } from "@/components/app-store";
 import { PageContainer, PageHeader } from "@/components/page-chrome";
+import {
+  PROJECT_FILTER_ACTIVE,
+  ProjectFilter,
+  projectFilterMatches,
+  resolveProjectFilterId,
+} from "@/components/projects/project-filter";
 import { TaskListTable } from "@/components/tasks/task-list-table";
 import { TaskLogSheet } from "@/components/tasks/task-log-sheet";
 import { TaskStatsBar } from "@/components/tasks/task-stats-bar";
@@ -32,6 +39,7 @@ type StatusFilter = "all" | TaskStatus;
 const POLL_INTERVAL_MS = 2000;
 
 export function TasksPage() {
+  const { activeProjectId } = useAppStore();
   const [tasks, setTasks] = React.useState<TaskItem[]>([]);
   const [initialLoading, setInitialLoading] = React.useState(true);
   const [manualRefreshing, setManualRefreshing] = React.useState(false);
@@ -41,6 +49,7 @@ export function TasksPage() {
   const [kindFilter, setKindFilter] = React.useState<KindFilter>("all");
   const [statusFilter, setStatusFilter] = React.useState<StatusFilter>("all");
   const [sessionFilter, setSessionFilter] = React.useState<string>("all");
+  const [projectFilter, setProjectFilter] = React.useState(PROJECT_FILTER_ACTIVE);
   const [query, setQuery] = React.useState("");
 
   const [stoppingIds, setStoppingIds] = React.useState<Record<string, boolean>>({});
@@ -52,19 +61,28 @@ export function TasksPage() {
   const inFlightRef = React.useRef(false);
   const unsupportedRef = React.useRef(false);
   const hasActiveTasksRef = React.useRef(false);
+  const projectFilterRef = React.useRef(projectFilter);
+  projectFilterRef.current = projectFilter;
+  const activeProjectIdRef = React.useRef(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
 
   React.useEffect(() => {
     hasActiveTasksRef.current = tasks.some((t) => isTaskActive(t.status));
   }, [tasks]);
 
-  const loadTasks = React.useCallback(async (options?: { manual?: boolean }) => {
+  const loadTasks = React.useCallback(async (options?: { manual?: boolean; projectId?: string | null }) => {
     const manual = Boolean(options?.manual);
     if (!manual) {
       if (inFlightRef.current) return;
       inFlightRef.current = true;
     }
+    // Project scope: explicit override (filter change) or the current filter token.
+    const scope =
+      options?.projectId !== undefined
+        ? options.projectId
+        : resolveProjectFilterId(projectFilterRef.current, activeProjectIdRef.current);
     try {
-      const list = await fetchTasks();
+      const list = await fetchTasks(scope ? { project_id: scope } : undefined);
       if (!mountedRef.current) return;
       setTasks((prev) => reconcileTaskList(prev, list));
       setLoadError(null);
@@ -172,14 +190,23 @@ export function TasksPage() {
   }, [loadTasks]);
 
   const hasActiveFilters =
-    kindFilter !== "all" || statusFilter !== "all" || sessionFilter !== "all" || query.trim() !== "";
+    kindFilter !== "all" ||
+    statusFilter !== "all" ||
+    sessionFilter !== "all" ||
+    projectFilter !== PROJECT_FILTER_ACTIVE ||
+    query.trim() !== "";
 
   const clearFilters = React.useCallback(() => {
     setKindFilter("all");
     setStatusFilter("all");
     setSessionFilter("all");
+    setProjectFilter(PROJECT_FILTER_ACTIVE);
     setQuery("");
-  }, []);
+    if (projectFilterRef.current !== PROJECT_FILTER_ACTIVE) {
+      // Re-scope the polling fetch back to the active project right away.
+      void loadTasks({ manual: true, projectId: activeProjectIdRef.current });
+    }
+  }, [loadTasks]);
 
   const sessionIds: string[] = [];
   for (const task of tasks) {
@@ -196,6 +223,7 @@ export function TasksPage() {
       if (kindFilter !== "all" && task.kind !== kindFilter) return false;
       if (statusFilter !== "all" && task.status !== statusFilter) return false;
       if (sessionFilter !== "all" && task.session_id !== sessionFilter) return false;
+      if (!projectFilterMatches(task.project_id, projectFilter, activeProjectId)) return false;
       if (keyword) {
         const haystack =
           `${task.description}\n${task.command ?? ""}\n${task.id}\n${task.session_id ?? ""}`.toLowerCase();
@@ -203,7 +231,30 @@ export function TasksPage() {
       }
       return true;
     });
-  }, [tasks, kindFilter, statusFilter, sessionFilter, query]);
+  }, [tasks, kindFilter, statusFilter, sessionFilter, projectFilter, activeProjectId, query]);
+
+  // 全部项目 (or a page without an active project) shows a project chip on each task row.
+  const showProjectTags = projectFilter !== PROJECT_FILTER_ACTIVE || !activeProjectId;
+
+  // Following «当前项目»: a sidebar project switch refetches the list under the new project.
+  const prevActiveProjectRef = React.useRef(activeProjectId);
+  React.useEffect(() => {
+    if (prevActiveProjectRef.current === activeProjectId) return;
+    prevActiveProjectRef.current = activeProjectId;
+    if (projectFilterRef.current !== PROJECT_FILTER_ACTIVE) return;
+    void loadTasks({ manual: true, projectId: activeProjectId });
+  }, [activeProjectId, loadTasks]);
+
+  const handleProjectFilterChange = React.useCallback(
+    (value: string) => {
+      projectFilterRef.current = value;
+      setProjectFilter(value);
+      // The server list is project-scoped; refetch immediately with the new scope so counts and
+      // rows match (the 2s poll would otherwise lag one tick behind).
+      void loadTasks({ manual: true, projectId: resolveProjectFilterId(value, activeProjectIdRef.current) });
+    },
+    [loadTasks],
+  );
 
   const activeLogTask = selectedTaskId
     ? (tasks.find((t) => t.id === selectedTaskId) ?? selectedSnapshot)
@@ -254,6 +305,12 @@ export function TasksPage() {
       <TaskStatsBar tasks={tasks} />
 
       <div className="flex flex-wrap items-center gap-2.5" data-testid="tasks-filter-bar">
+        <ProjectFilter
+          value={projectFilter}
+          onChange={handleProjectFilterChange}
+          testId="tasks-project-filter"
+          triggerClassName="w-[176px]"
+        />
         <fieldset
           className="m-0 inline-flex min-w-0 items-center rounded-lg border bg-muted/40 p-0.5"
           aria-label="按类型筛选"
@@ -445,6 +502,7 @@ export function TasksPage() {
               totalCount={tasks.length}
               stoppingIds={stoppingIds}
               hasActiveFilters={hasActiveFilters}
+              showProjectTags={showProjectTags}
               onClearFilters={clearFilters}
               onOpenLog={openLog}
               onStopTask={handleStopTaskClick}

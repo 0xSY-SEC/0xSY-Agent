@@ -224,6 +224,7 @@ mod tests {
         ToolContext {
             caller_id: None,
             session_id: None,
+            project_id: None,
             cwd: std::path::PathBuf::from("."),
             bash_timeout_ms: 1_000,
             max_result_size_chars: 30_000,

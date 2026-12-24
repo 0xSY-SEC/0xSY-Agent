@@ -1,0 +1,867 @@
+//! HTTP routes for the Token usage ledger (`/api/usage*`, Token 用量监测方案 §5).
+//!
+//! * `GET /api/usage/overview` — filtered aggregated totals + `by_model` / `by_project` /
+//!   `by_session` / `by_agent` / `by_source` / `by_day`. Response:
+//!   `{"ok":true,"totals":{...},"by_model":[...],...}`.
+//! * `GET /api/usage/records` — filtered detail records, newest first, paginated
+//!   (`?offset=&limit=`, default 50, max 500). Response:
+//!   `{"ok":true,"items":[...],"total":N,"offset":O,"limit":L}`.
+//! * `GET /api/usage/filters` — distinct projects / models / sources / agents for filter
+//!   dropdowns. Response: `{"ok":true,"projects":[...],"models":[...],"sources":[...],"agents":[...]}`.
+//! * `GET /api/usage/export.csv` — filtered RFC 4180 CSV download
+//!   (`Content-Type: text/csv; charset=utf-8`,
+//!   `Content-Disposition: attachment; filename="usage.csv"`).
+//!
+//! Filter query parameters (shared by overview / records / export.csv):
+//! `from`, `to` (unix milliseconds, inclusive; `from > to` -> 400), `project_id`,
+//! `unassigned` (bool), `session_id`, `agent_id`, `agent_type`, `model`, `source`
+//! (`chat.main` / `chat.subagent` / `memory.extract` / `memory.consolidate` /
+//! `title.auto` / `context.compact` / `other`). Invalid numeric, boolean or source values
+//! return `400 {"ok":false,"error":"..."}`.
+
+use super::WebState;
+use crate::usage::{UsageFilter, UsageSource};
+use axum::extract::{Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::json;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+const DEFAULT_RECORD_LIMIT: usize = 50;
+const MAX_RECORD_LIMIT: usize = 500;
+
+/// Routes owned by the usage API (merged by [`super::router`] before `api`'s catch-all).
+pub fn router() -> Router<Arc<WebState>> {
+    Router::new()
+        .route("/api/usage/overview", get(usage_overview))
+        .route("/api/usage/records", get(usage_records))
+        .route("/api/usage/filters", get(usage_filters))
+        .route("/api/usage/export.csv", get(export_usage_csv))
+}
+
+fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "ok": false, "error": message.into() }))).into_response()
+}
+
+fn clean_str(query: &HashMap<String, String>, key: &str) -> Option<String> {
+    query
+        .get(key)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_query_u64(query: &HashMap<String, String>, key: &str) -> Result<Option<u64>, String> {
+    match query.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("invalid `{key}` `{raw}` (expected a non-negative integer)")),
+    }
+}
+
+fn parse_query_usize(query: &HashMap<String, String>, key: &str) -> Result<Option<usize>, String> {
+    match query.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<usize>()
+            .map(Some)
+            .map_err(|_| format!("invalid `{key}` `{raw}` (expected a non-negative integer)")),
+    }
+}
+
+fn parse_query_bool(query: &HashMap<String, String>, key: &str) -> Result<bool, String> {
+    match query.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Ok(false),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(format!(
+                "invalid `{key}` `{raw}` (expected `true` or `false`)"
+            )),
+        },
+    }
+}
+
+fn parse_filter(query: &HashMap<String, String>) -> Result<UsageFilter, String> {
+    let from_ms = parse_query_u64(query, "from")?;
+    let to_ms = parse_query_u64(query, "to")?;
+    if let (Some(from), Some(to)) = (from_ms, to_ms)
+        && from > to
+    {
+        return Err(format!(
+            "invalid time range: `from` ({from}) must be less than or equal to `to` ({to})"
+        ));
+    }
+    let source = match clean_str(query, "source") {
+        Some(raw) => {
+            let parsed = raw.parse::<UsageSource>().map_err(|_| {
+                let valid = UsageSource::ALL
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("invalid `source` `{raw}` (expected one of: {valid})")
+            })?;
+            Some(parsed)
+        }
+        None => None,
+    };
+    Ok(UsageFilter {
+        from_ms,
+        to_ms,
+        project_id: clean_str(query, "project_id"),
+        unassigned: parse_query_bool(query, "unassigned")?,
+        session_id: clean_str(query, "session_id"),
+        agent_id: clean_str(query, "agent_id"),
+        agent_type: clean_str(query, "agent_type"),
+        model: clean_str(query, "model"),
+        source,
+    })
+}
+
+async fn usage_overview(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let filter = match parse_filter(&query) {
+        Ok(filter) => filter,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+    };
+    let overview = state.usage.overview(&filter);
+    Json(json!({
+        "ok": true,
+        "totals": overview.totals,
+        "by_model": overview.by_model,
+        "by_project": overview.by_project,
+        "by_session": overview.by_session,
+        "by_agent": overview.by_agent,
+        "by_source": overview.by_source,
+        "by_day": overview.by_day,
+    }))
+    .into_response()
+}
+
+async fn usage_records(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let filter = match parse_filter(&query) {
+        Ok(filter) => filter,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+    };
+    let offset = match parse_query_usize(&query, "offset") {
+        Ok(value) => value.unwrap_or(0),
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+    };
+    let limit = match query.get("limit").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => DEFAULT_RECORD_LIMIT,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(0) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid `limit` `0` (expected an integer between 1 and 500)",
+                );
+            }
+            Ok(n) => n.min(MAX_RECORD_LIMIT),
+            Err(_) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid `limit` `{raw}` (expected an integer between 1 and 500)"),
+                );
+            }
+        },
+    };
+    let result = state.usage.query(&filter, offset, limit);
+    Json(json!({
+        "ok": true,
+        "items": result.items,
+        "total": result.total,
+        "offset": result.offset,
+        "limit": result.limit,
+    }))
+    .into_response()
+}
+
+async fn usage_filters(State(state): State<Arc<WebState>>) -> Response {
+    let options = state.usage.filters();
+    Json(json!({
+        "ok": true,
+        "projects": options.projects,
+        "models": options.models,
+        "sources": options.sources,
+        "agents": options.agents,
+    }))
+    .into_response()
+}
+
+async fn export_usage_csv(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let filter = match parse_filter(&query) {
+        Ok(filter) => filter,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+    };
+    let csv = state.usage.export_csv(&filter);
+    let mut response = (StatusCode::OK, csv).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"usage.csv\""),
+    );
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::testing::{ScriptedProvider, TempDir};
+    use crate::config::Config;
+    use crate::mcp::McpManager;
+    use crate::tools::ToolRegistry;
+    use crate::usage::{CSV_HEADER, UsageRecord, usage_file_path};
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Request, header};
+    use http_body_util::BodyExt;
+    use serde_json::{Value, json};
+    use std::path::Path;
+    use tower::ServiceExt;
+
+    fn test_config(dir: &TempDir) -> Config {
+        Config {
+            model: "test-model".into(),
+            cwd: dir.path().to_path_buf(),
+            session_dir: Some(dir.path().join("sessions")),
+            wait_background_on_end: false,
+            traffic_persist: false,
+            browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
+            ..Config::default()
+        }
+    }
+
+    fn make_state(dir: &TempDir) -> Arc<WebState> {
+        Arc::new(WebState::new(
+            test_config(dir),
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        ))
+    }
+
+    /// Unix-ms timestamp of noon UTC+8 on the current local day: deterministic `by_day` bucket
+    /// and close enough to "now" that startup retention never prunes it.
+    fn base_ts() -> u64 {
+        const OFFSET_MS: u64 = 8 * 60 * 60 * 1000;
+        const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let day_start_utc8 = ((now + OFFSET_MS) / DAY_MS) * DAY_MS;
+        day_start_utc8 + 12 * 60 * 60 * 1000 - OFFSET_MS
+    }
+
+    fn base_record(ts_ms: u64) -> UsageRecord {
+        UsageRecord {
+            id: format!("id-{ts_ms}"),
+            ts_ms,
+            source: UsageSource::ChatMain,
+            actor_id: None,
+            project_id: Some("p1".into()),
+            project_name: Some("Alpha".into()),
+            session_id: Some("s1".into()),
+            session_title: Some("Session One".into()),
+            run_id: Some("r1".into()),
+            agent_id: Some("main".into()),
+            agent_type: Some("main".into()),
+            parent_agent_id: None,
+            task_id: None,
+            turn: Some(1),
+            model: "model-a".into(),
+            requested_model: "model-a".into(),
+            provider: "anthropic".into(),
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+        }
+    }
+
+    /// Five records covering two projects, two sessions, three models, four sources, one
+    /// unassigned record and one subagent:
+    /// * r1: p1/Alpha, s1, main, model-a anthropic, chat.main, 100/50/0/0 (total 150)
+    /// * r2: p1/Alpha, s1, agent-1/explore (parent main), model-b openai, chat.subagent,
+    ///   200/10/100/0 (total 310)
+    /// * r3: p2/Beta, s2, main, model-a anthropic, title.auto, 10/20/30/40 (total 100)
+    /// * r4: unassigned project+session, memory-extractor, model-c openai, memory.extract,
+    ///   5/5/5/5 (total 20)
+    /// * r5: p2/Beta, s2, main, model-b openai, chat.main, 1/1/0/0 (total 2)
+    fn fixture(base: u64) -> Vec<UsageRecord> {
+        let mut r2 = base_record(base + 1_000);
+        r2.id = "r2".into();
+        r2.source = UsageSource::ChatSubagent;
+        r2.agent_id = Some("agent-1".into());
+        r2.agent_type = Some("explore".into());
+        r2.parent_agent_id = Some("main".into());
+        r2.task_id = Some("agent-1".into());
+        r2.model = "model-b".into();
+        r2.requested_model = "model-b".into();
+        r2.provider = "openai".into();
+        r2.input_tokens = 200;
+        r2.output_tokens = 10;
+        r2.cache_read_input_tokens = 100;
+        r2.cache_creation_input_tokens = 0;
+
+        let mut r3 = base_record(base + 2_000);
+        r3.id = "r3".into();
+        r3.source = UsageSource::TitleAuto;
+        r3.project_id = Some("p2".into());
+        r3.project_name = Some("Beta".into());
+        r3.session_id = Some("s2".into());
+        r3.session_title = Some("Session Two".into());
+        r3.input_tokens = 10;
+        r3.output_tokens = 20;
+        r3.cache_read_input_tokens = 30;
+        r3.cache_creation_input_tokens = 40;
+
+        let mut r4 = base_record(base + 3_000);
+        r4.id = "r4".into();
+        r4.source = UsageSource::MemoryExtract;
+        r4.project_id = None;
+        r4.project_name = None;
+        r4.session_id = None;
+        r4.session_title = None;
+        r4.agent_id = Some("memory-extractor".into());
+        r4.agent_type = Some("memory-extractor".into());
+        r4.model = "model-c".into();
+        r4.requested_model = "model-c".into();
+        r4.provider = "openai".into();
+        r4.input_tokens = 5;
+        r4.output_tokens = 5;
+        r4.cache_read_input_tokens = 5;
+        r4.cache_creation_input_tokens = 5;
+
+        let mut r5 = base_record(base + 4_000);
+        r5.id = "r5".into();
+        r5.source = UsageSource::ChatMain;
+        r5.project_id = Some("p2".into());
+        r5.project_name = Some("Beta".into());
+        r5.session_id = Some("s2".into());
+        r5.session_title = Some("Session Two".into());
+        r5.model = "model-b".into();
+        r5.requested_model = "model-b".into();
+        r5.provider = "openai".into();
+        r5.input_tokens = 1;
+        r5.output_tokens = 1;
+        r5.cache_read_input_tokens = 0;
+        r5.cache_creation_input_tokens = 0;
+
+        let mut r1 = base_record(base);
+        r1.id = "r1".into();
+
+        vec![r1, r2, r3, r4, r5]
+    }
+
+    fn seed_records(session_dir: &Path, records: &[UsageRecord]) {
+        let path = usage_file_path(session_dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut content = String::new();
+        for record in records {
+            content.push_str(&serde_json::to_string(record).unwrap());
+            content.push('\n');
+        }
+        std::fs::write(&path, content).unwrap();
+    }
+
+    fn state_with_records(dir: &TempDir, records: &[UsageRecord]) -> Arc<WebState> {
+        seed_records(&dir.path().join("sessions"), records);
+        make_state(dir)
+    }
+
+    fn get(uri: &str) -> Request<Body> {
+        Request::builder().uri(uri).body(Body::empty()).unwrap()
+    }
+
+    async fn send(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, String) {
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn header_str(headers: &HeaderMap, name: axum::http::HeaderName) -> String {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn body_json(body: &str) -> Value {
+        serde_json::from_str(body).unwrap_or_else(|e| panic!("invalid JSON ({e}): {body}"))
+    }
+
+    #[tokio::test]
+    async fn empty_ledger_overview_records_filters_and_csv() {
+        let dir = TempDir::new("usage-api-empty");
+        let app = crate::web::router(make_state(&dir));
+
+        // Empty overview still returns every top-level section.
+        let (status, headers, body) = send(&app, get("/api/usage/overview")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(header_str(&headers, header::CONTENT_TYPE).contains("application/json"));
+        let value = body_json(&body);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["totals"]["calls"], 0);
+        assert_eq!(value["totals"]["input_tokens"], 0);
+        assert_eq!(value["totals"]["output_tokens"], 0);
+        assert_eq!(value["totals"]["cache_read_input_tokens"], 0);
+        assert_eq!(value["totals"]["cache_creation_input_tokens"], 0);
+        assert_eq!(value["totals"]["total_tokens"], 0);
+        assert_eq!(value["totals"]["cache_hit_rate"], 0.0);
+        for key in ["by_model", "by_project", "by_session", "by_agent", "by_source", "by_day"] {
+            assert_eq!(value[key], json!([]), "{key}");
+        }
+
+        // Empty records page.
+        let (status, _, body) = send(&app, get("/api/usage/records")).await;
+        assert_eq!(status, StatusCode::OK);
+        let value = body_json(&body);
+        assert_eq!(
+            value,
+            json!({"ok": true, "items": [], "total": 0, "offset": 0, "limit": 50})
+        );
+
+        // Empty filter options.
+        let (status, _, body) = send(&app, get("/api/usage/filters")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body_json(&body),
+            json!({"ok": true, "projects": [], "models": [], "sources": [], "agents": []})
+        );
+
+        // CSV header only, with download headers.
+        let (status, headers, body) = send(&app, get("/api/usage/export.csv")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_str(&headers, header::CONTENT_TYPE), "text/csv; charset=utf-8");
+        assert_eq!(
+            header_str(&headers, header::CONTENT_DISPOSITION),
+            "attachment; filename=\"usage.csv\""
+        );
+        assert_eq!(body, format!("{CSV_HEADER}\r\n"));
+    }
+
+    #[tokio::test]
+    async fn overview_aggregates_and_applies_every_filter() {
+        let dir = TempDir::new("usage-api-overview");
+        let base = base_ts();
+        let app = crate::web::router(state_with_records(&dir, &fixture(base)));
+
+        // Unfiltered overview: totals + every breakdown.
+        let (status, _, body) = send(&app, get("/api/usage/overview")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let value = body_json(&body);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["totals"]["calls"], 5);
+        assert_eq!(value["totals"]["input_tokens"], 316);
+        assert_eq!(value["totals"]["output_tokens"], 86);
+        assert_eq!(value["totals"]["cache_read_input_tokens"], 135);
+        assert_eq!(value["totals"]["cache_creation_input_tokens"], 45);
+        assert_eq!(value["totals"]["total_tokens"], 582);
+        let expected_rate = 135.0 / (316.0 + 135.0 + 45.0);
+        assert!((value["totals"]["cache_hit_rate"].as_f64().unwrap() - expected_rate).abs() < 1e-9);
+
+        // by_model: model-b (312) > model-a (250) > model-c (20).
+        let models = value["by_model"].as_array().unwrap();
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0]["model"], "model-b");
+        assert_eq!(models[0]["provider"], "openai");
+        assert_eq!(models[0]["calls"], 2);
+        assert_eq!(models[0]["total_tokens"], 312);
+        assert_eq!(models[0]["last_ts_ms"], base + 4_000);
+        assert_eq!(models[1]["model"], "model-a");
+        assert_eq!(models[1]["provider"], "anthropic");
+        assert_eq!(models[1]["calls"], 2);
+        assert_eq!(models[1]["total_tokens"], 250);
+        assert_eq!(models[2]["model"], "model-c");
+        assert_eq!(models[2]["total_tokens"], 20);
+
+        // by_project: p1 (460) > p2 (102) > unassigned (20).
+        let projects = value["by_project"].as_array().unwrap();
+        assert_eq!(projects.len(), 3);
+        assert_eq!(projects[0]["project_id"], "p1");
+        assert_eq!(projects[0]["project_name"], "Alpha");
+        assert_eq!(projects[0]["calls"], 2);
+        assert_eq!(projects[0]["total_tokens"], 460);
+        assert_eq!(projects[1]["project_id"], "p2");
+        assert_eq!(projects[1]["project_name"], "Beta");
+        assert_eq!(projects[1]["total_tokens"], 102);
+        assert!(projects[2]["project_id"].is_null());
+        assert!(projects[2]["project_name"].is_null());
+        assert_eq!(projects[2]["total_tokens"], 20);
+
+        // by_session: s1 (460) > s2 (102) > unknown/None (20).
+        let sessions = value["by_session"].as_array().unwrap();
+        assert_eq!(sessions.len(), 3);
+        assert_eq!(sessions[0]["session_id"], "s1");
+        assert_eq!(sessions[0]["session_title"], "Session One");
+        assert_eq!(sessions[0]["project_id"], "p1");
+        assert_eq!(sessions[0]["models"], json!(["model-a", "model-b"]));
+        assert_eq!(sessions[0]["total_tokens"], 460);
+        assert_eq!(sessions[1]["session_id"], "s2");
+        assert_eq!(sessions[1]["total_tokens"], 102);
+        assert!(sessions[2]["session_id"].is_null());
+        assert_eq!(sessions[2]["total_tokens"], 20);
+
+        // by_agent: agent-1 (310) > main@s1 (150) > main@s2 (102) > memory-extractor (20).
+        let agents = value["by_agent"].as_array().unwrap();
+        assert_eq!(agents.len(), 4);
+        assert_eq!(agents[0]["agent_id"], "agent-1");
+        assert_eq!(agents[0]["agent_type"], "explore");
+        assert_eq!(agents[0]["parent_agent_id"], "main");
+        assert_eq!(agents[0]["session_id"], "s1");
+        assert_eq!(agents[0]["total_tokens"], 310);
+        assert_eq!(agents[1]["agent_id"], "main");
+        assert_eq!(agents[1]["session_id"], "s1");
+        assert_eq!(agents[1]["total_tokens"], 150);
+        assert_eq!(agents[2]["agent_id"], "main");
+        assert_eq!(agents[2]["session_id"], "s2");
+        assert_eq!(agents[2]["total_tokens"], 102);
+        assert_eq!(agents[3]["agent_id"], "memory-extractor");
+        assert_eq!(agents[3]["total_tokens"], 20);
+
+        // by_source: chat.subagent (310) > chat.main (152) > title.auto (100) > memory.extract (20).
+        let sources = value["by_source"].as_array().unwrap();
+        assert_eq!(sources.len(), 4);
+        assert_eq!(sources[0]["source"], "chat.subagent");
+        assert_eq!(sources[0]["calls"], 1);
+        assert_eq!(sources[0]["total_tokens"], 310);
+        assert_eq!(sources[1]["source"], "chat.main");
+        assert_eq!(sources[1]["calls"], 2);
+        assert_eq!(sources[1]["total_tokens"], 152);
+        assert_eq!(sources[2]["source"], "title.auto");
+        assert_eq!(sources[2]["total_tokens"], 100);
+        assert_eq!(sources[3]["source"], "memory.extract");
+        assert_eq!(sources[3]["total_tokens"], 20);
+
+        // by_day: all five records fall on the same UTC+8 day.
+        let days = value["by_day"].as_array().unwrap();
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0]["calls"], 5);
+        assert_eq!(days[0]["input_tokens"], 316);
+        assert_eq!(days[0]["output_tokens"], 86);
+        assert_eq!(days[0]["cache_read_input_tokens"], 135);
+        assert_eq!(days[0]["cache_creation_input_tokens"], 45);
+        assert_eq!(days[0]["total_tokens"], 582);
+
+        // project_id filter.
+        let (status, _, body) = send(&app, get("/api/usage/overview?project_id=p1")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let value = body_json(&body);
+        assert_eq!(value["totals"]["calls"], 2);
+        assert_eq!(value["totals"]["total_tokens"], 460);
+        assert_eq!(value["by_project"].as_array().unwrap().len(), 1);
+        assert_eq!(value["by_project"][0]["project_id"], "p1");
+        assert_eq!(value["by_model"][0]["model"], "model-b");
+        assert_eq!(value["by_model"][0]["total_tokens"], 310);
+        assert_eq!(value["by_model"][1]["model"], "model-a");
+        assert_eq!(value["by_model"][1]["total_tokens"], 150);
+
+        // unassigned=true.
+        let (status, _, body) = send(&app, get("/api/usage/overview?unassigned=true")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let value = body_json(&body);
+        assert_eq!(value["totals"]["calls"], 1);
+        assert_eq!(value["totals"]["total_tokens"], 20);
+        assert_eq!(value["by_project"].as_array().unwrap().len(), 1);
+        assert!(value["by_project"][0]["project_id"].is_null());
+
+        // source filter (dotted enum string).
+        let (status, _, body) = send(&app, get("/api/usage/overview?source=title.auto")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let value = body_json(&body);
+        assert_eq!(value["totals"]["calls"], 1);
+        assert_eq!(value["totals"]["total_tokens"], 100);
+        assert_eq!(value["by_source"].as_array().unwrap().len(), 1);
+        assert_eq!(value["by_source"][0]["source"], "title.auto");
+
+        // model filter.
+        let (status, _, body) = send(&app, get("/api/usage/overview?model=model-a")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let value = body_json(&body);
+        assert_eq!(value["totals"]["calls"], 2);
+        assert_eq!(value["totals"]["total_tokens"], 250);
+        assert_eq!(value["by_model"].as_array().unwrap().len(), 1);
+        assert_eq!(value["by_model"][0]["model"], "model-a");
+
+        // session_id / agent_id / agent_type filters.
+        for (uri, calls, total) in [
+            ("/api/usage/overview?session_id=s2", 2, 102),
+            ("/api/usage/overview?agent_id=agent-1", 1, 310),
+            ("/api/usage/overview?agent_type=explore", 1, 310),
+        ] {
+            let (status, _, body) = send(&app, get(uri)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            let value = body_json(&body);
+            assert_eq!(value["totals"]["calls"], calls, "{uri}");
+            assert_eq!(value["totals"]["total_tokens"], total, "{uri}");
+        }
+
+        // Time range filter (inclusive bounds): r2 (base+1000), r3 (+2000), r4 (+3000).
+        let uri = format!("/api/usage/overview?from={}&to={}", base + 1_000, base + 3_000);
+        let (status, _, body) = send(&app, get(&uri)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let value = body_json(&body);
+        assert_eq!(value["totals"]["calls"], 3);
+        assert_eq!(value["totals"]["input_tokens"], 215);
+        assert_eq!(value["totals"]["output_tokens"], 35);
+        assert_eq!(value["totals"]["total_tokens"], 430);
+
+        // Combined filters: project + source + model + session.
+        let (status, _, body) = send(
+            &app,
+            get("/api/usage/overview?project_id=p1&source=chat.subagent&session_id=s1&model=model-b&agent_id=agent-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let value = body_json(&body);
+        assert_eq!(value["totals"]["calls"], 1);
+        assert_eq!(value["totals"]["total_tokens"], 310);
+
+        // Unknown query parameters are ignored.
+        let (status, _, body) = send(&app, get("/api/usage/overview?bogus=1&unassigned=false")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body_json(&body)["totals"]["calls"], 5);
+
+        // Filter dropdown options aggregated from records.
+        let (status, _, body) = send(&app, get("/api/usage/filters")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body_json(&body),
+            json!({
+                "ok": true,
+                "projects": [
+                    {"id": "p1", "name": "Alpha"},
+                    {"id": "p2", "name": "Beta"}
+                ],
+                "models": ["model-a", "model-b", "model-c"],
+                "sources": ["chat.main", "chat.subagent", "memory.extract", "title.auto"],
+                "agents": [
+                    {"id": "agent-1", "type": "explore"},
+                    {"id": "main", "type": "main"},
+                    {"id": "memory-extractor", "type": "memory-extractor"}
+                ]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn records_pagination_filters_and_validation() {
+        let dir = TempDir::new("usage-api-records");
+        let base = base_ts();
+        let app = crate::web::router(state_with_records(&dir, &fixture(base)));
+
+        // Default page: 5 newest-first records, limit 50, full fields.
+        let (status, headers, body) = send(&app, get("/api/usage/records")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(header_str(&headers, header::CONTENT_TYPE).contains("application/json"));
+        let value = body_json(&body);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["total"], 5);
+        assert_eq!(value["offset"], 0);
+        assert_eq!(value["limit"], 50);
+        let items = value["items"].as_array().unwrap();
+        assert_eq!(items.len(), 5);
+        assert_eq!(
+            items.iter().map(|item| item["id"].as_str().unwrap()).collect::<Vec<_>>(),
+            vec!["r5", "r4", "r3", "r2", "r1"],
+            "ts_ms descending"
+        );
+        assert_eq!(items[0]["ts_ms"], base + 4_000);
+        assert_eq!(items[0]["source"], "chat.main");
+        assert_eq!(items[0]["model"], "model-b");
+        assert_eq!(items[0]["provider"], "openai");
+        assert_eq!(items[0]["project_name"], "Beta");
+        assert_eq!(items[0]["turn"], 1);
+        assert!(items[0].get("requested_model").is_some());
+        assert_eq!(items[3]["agent_id"], "agent-1");
+        assert_eq!(items[3]["agent_type"], "explore");
+        assert_eq!(items[3]["parent_agent_id"], "main");
+        assert_eq!(items[3]["task_id"], "agent-1");
+        assert_eq!(items[3]["source"], "chat.subagent");
+        assert!(items[1]["project_id"].is_null());
+
+        // Pagination: offset/limit do not alter total.
+        let (status, _, body) = send(&app, get("/api/usage/records?limit=2&offset=1")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let value = body_json(&body);
+        assert_eq!(value["total"], 5);
+        assert_eq!(value["offset"], 1);
+        assert_eq!(value["limit"], 2);
+        let ids: Vec<&str> = value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["r4", "r3"]);
+
+        // Offset past the end yields an empty page with the original total.
+        let (_, _, body) = send(&app, get("/api/usage/records?offset=99")).await;
+        let value = body_json(&body);
+        assert_eq!(value["total"], 5);
+        assert_eq!(value["items"], json!([]));
+
+        // limit > 500 clamps to 500; limit=500 keeps records.
+        let (_, _, body) = send(&app, get("/api/usage/records?limit=9999")).await;
+        let value = body_json(&body);
+        assert_eq!(value["limit"], 500);
+        assert_eq!(value["total"], 5);
+        assert_eq!(value["items"].as_array().unwrap().len(), 5);
+
+        // Filters on records: project / unassigned / source / model / session / time range.
+        let cases: &[(&str, Vec<&str>)] = &[
+            ("project_id=p1", vec!["r2", "r1"]),
+            ("project_id=p2", vec!["r5", "r3"]),
+            ("unassigned=true", vec!["r4"]),
+            ("project_id=p1&unassigned=true", vec!["r4"]),
+            ("source=chat.main", vec!["r5", "r1"]),
+            ("source=memory.extract", vec!["r4"]),
+            ("model=model-b", vec!["r5", "r2"]),
+            ("session_id=s1&agent_type=explore", vec!["r2"]),
+            ("agent_id=main&model=model-a", vec!["r3", "r1"]),
+        ];
+        for (query, expected) in cases {
+            let uri = format!("/api/usage/records?{query}");
+            let (status, _, body) = send(&app, get(&uri)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            let value = body_json(&body);
+            let ids: Vec<&str> = value["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(&ids, expected, "{uri}");
+            assert_eq!(value["total"], expected.len(), "{uri}");
+        }
+        let range_uri = format!("/api/usage/records?from={}&to={}", base + 1_000, base + 3_000);
+        let (_, _, body) = send(&app, get(&range_uri)).await;
+        let value = body_json(&body);
+        let ids: Vec<&str> = value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["r4", "r3", "r2"]);
+
+        // Project filter combined with source across history (p1 + chat.main → r1 only).
+        let (_, _, body) = send(&app, get("/api/usage/records?project_id=p1&source=chat.main&limit=10")).await;
+        let value = body_json(&body);
+        assert_eq!(value["total"], 1);
+        assert_eq!(value["items"][0]["id"], "r1");
+
+        // Validation failures -> 400 JSON with an `error` message.
+        for uri in [
+            "/api/usage/records?limit=0",
+            "/api/usage/records?limit=abc",
+            "/api/usage/records?limit=-1",
+            "/api/usage/records?offset=-1",
+            "/api/usage/records?offset=abc",
+            "/api/usage/records?from=abc",
+            "/api/usage/records?to=abc",
+            "/api/usage/records?from=2000&to=1000",
+            "/api/usage/records?source=bogus",
+            "/api/usage/records?unassigned=maybe",
+            "/api/usage/overview?source=bogus",
+            "/api/usage/overview?from=abc",
+            "/api/usage/overview?to=abc",
+            "/api/usage/overview?from=2000&to=1000",
+            "/api/usage/overview?unassigned=maybe",
+            "/api/usage/export.csv?source=bogus",
+            "/api/usage/export.csv?from=500&to=100",
+        ] {
+            let (status, headers, body) = send(&app, get(uri)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert!(
+                header_str(&headers, header::CONTENT_TYPE).contains("application/json"),
+                "{uri}: {}",
+                header_str(&headers, header::CONTENT_TYPE)
+            );
+            let value = body_json(&body);
+            assert_eq!(value["ok"], false, "{uri}");
+            assert!(value["error"].as_str().is_some_and(|err| !err.is_empty()), "{uri}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn csv_export_headers_body_and_filtering() {
+        let dir = TempDir::new("usage-api-csv");
+        let base = base_ts();
+        let app = crate::web::router(state_with_records(&dir, &fixture(base)));
+
+        let (status, headers, body) = send(&app, get("/api/usage/export.csv")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_str(&headers, header::CONTENT_TYPE), "text/csv; charset=utf-8");
+        assert_eq!(
+            header_str(&headers, header::CONTENT_DISPOSITION),
+            "attachment; filename=\"usage.csv\""
+        );
+        let lines: Vec<&str> = body.split("\r\n").collect();
+        assert_eq!(lines[0], CSV_HEADER, "first line is the CSV header");
+        assert_eq!(lines.last(), Some(&""), "CRLF terminated rows");
+        assert_eq!(lines.len(), 7, "header + 5 rows + trailing empty");
+        // Newest first (r5 … r1); fields follow CSV_HEADER order.
+        let row5: Vec<&str> = lines[1].split(',').collect();
+        assert_eq!(row5[0], (base + 4_000).to_string());
+        assert_eq!(row5[1], "Beta");
+        assert_eq!(row5[2], "Session Two");
+        assert_eq!(row5[3], "main");
+        assert_eq!(row5[4], "main");
+        assert_eq!(row5[5], "chat.main");
+        assert_eq!(row5[6], "model-b");
+        assert_eq!(row5[7], "openai");
+        assert_eq!(row5[8], "r1");
+        assert_eq!(row5[9], "1");
+        assert_eq!(row5[14], "2");
+        let row4: Vec<&str> = lines[2].split(',').collect();
+        assert_eq!(row4[1], "");
+        assert_eq!(row4[2], "");
+        assert_eq!(row4[3], "memory-extractor");
+        assert_eq!(row4[5], "memory.extract");
+        assert_eq!(row4[14], "20");
+        let row1: Vec<&str> = lines[5].split(',').collect();
+        assert_eq!(row1[0], base.to_string());
+        assert_eq!(row1[6], "model-a");
+        assert_eq!(row1[14], "150");
+
+        // Filters apply to CSV export too.
+        let (status, _, body) = send(&app, get("/api/usage/export.csv?project_id=p1")).await;
+        assert_eq!(status, StatusCode::OK);
+        let lines: Vec<&str> = body.split("\r\n").collect();
+        assert_eq!(lines.len(), 4, "header + r2 + r1 + trailing");
+        assert!(lines[1].starts_with(&format!("{},", base + 1_000)));
+        assert!(lines[2].starts_with(&format!("{},", base)));
+
+        let (status, _, body) = send(&app, get("/api/usage/export.csv?unassigned=true")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.split("\r\n").filter(|line| !line.is_empty()).count(), 2);
+
+        let (status, _, body) = send(&app, get("/api/usage/export.csv?source=chat.subagent&model=model-b")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.split("\r\n").filter(|line| !line.is_empty()).count(), 2);
+        assert!(body.contains("agent-1,explore,chat.subagent,model-b"));
+    }
+}

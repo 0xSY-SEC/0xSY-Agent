@@ -22,7 +22,7 @@ pub use dynamic_sections::{EnvInfo, available_skills, deferred_tools, env_info};
 pub use static_sections::{
     TOOL_AGENT, TOOL_BASH, TOOL_BROWSER, TOOL_BROWSER_GUIDANCE, TOOL_EDIT, TOOL_GLOB, TOOL_GREP,
     TOOL_READ, TOOL_SEND_MESSAGE, TOOL_SKILL, TOOL_TASK_OUTPUT, TOOL_TASK_STOP, TOOL_WRITE,
-    browser_tool_guidance,
+    browser_tool_guidance, vulnerability_recording_guidance,
 };
 pub use system_prompt::{SYSTEM_PROMPT_DYNAMIC_BOUNDARY, SystemPrompt};
 

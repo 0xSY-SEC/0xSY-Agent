@@ -23,6 +23,7 @@
 use crate::memory;
 use crate::prompts::SystemPrompt;
 use crate::providers::{LlmError, LlmProvider, LlmTurnRequest};
+use crate::usage::{UsageMeta, UsageSource, UsageStore};
 use anthropic::types::messages::{
     ContentBlockParam, MessageContentParam, MessageParam, ToolResultBlockParamContent,
 };
@@ -127,6 +128,18 @@ struct ExtractionJob {
     transcript: String,
     extract: bool,
     consolidate: bool,
+    /// Token usage ledger shared with the provider layer (`None` disables usage records).
+    usage_store: Option<Arc<UsageStore>>,
+    /// Owning project id / name captured from the agent context.
+    project_id: Option<String>,
+    project_name: Option<String>,
+    /// Session title snapshot (injected by the Web layer when available).
+    session_title: Option<String>,
+    /// Web run id of the run that scheduled this job.
+    run_id: Option<String>,
+    /// Requested model of the session (recorded as `requested_model`; the effective model
+    /// comes from the provider response).
+    requested_model: String,
 }
 
 #[derive(Default)]
@@ -644,6 +657,7 @@ async fn call_memory_model(
     llm: &Arc<dyn LlmProvider>,
     system_text: &str,
     prompt: String,
+    usage: Option<&UsageMeta>,
 ) -> Result<String, String> {
     let system = SystemPrompt::from_text(system_text.to_string());
     let messages = vec![MessageParam::user(prompt)];
@@ -660,6 +674,7 @@ async fn call_memory_model(
                 tools: Vec::new(),
                 reasoning_effort: Some("none"),
                 on_retry: None,
+                usage,
             },
             &mut on_text,
             &mut on_thinking,
@@ -701,11 +716,12 @@ async fn extract_locked(
     cwd: &Path,
     session_id: &str,
     transcript: &str,
+    usage: Option<&UsageMeta>,
 ) -> Result<ApplySummary, String> {
     let dir = memory::project_memory_dir(cwd);
     let existing = format_project_memories(&dir);
     let prompt = extraction_user_prompt(&existing, transcript);
-    let raw = call_memory_model(llm, EXTRACTION_SYSTEM_PROMPT, prompt).await?;
+    let raw = call_memory_model(llm, EXTRACTION_SYSTEM_PROMPT, prompt, usage).await?;
     let plan = parse_memory_plan(&raw, MAX_SAVES_EXTRACT, MAX_DELETES_EXTRACT)
         .ok_or_else(|| "memory extraction returned invalid JSON".to_string())?;
     Ok(apply_plan(&dir, &plan, session_id))
@@ -736,6 +752,7 @@ async fn consolidate_locked(
     cwd: &Path,
     session_id: &str,
     transcript: Option<&str>,
+    usage: Option<&UsageMeta>,
 ) -> Result<ApplySummary, String> {
     let dir = memory::project_memory_dir(cwd);
     let existing_count = memory::project_memory_count(&dir);
@@ -744,7 +761,7 @@ async fn consolidate_locked(
     }
     let existing = format_project_memories(&dir);
     let prompt = consolidation_user_prompt(&existing, transcript);
-    let raw = call_memory_model(llm, CONSOLIDATION_SYSTEM_PROMPT, prompt).await?;
+    let raw = call_memory_model(llm, CONSOLIDATION_SYSTEM_PROMPT, prompt, usage).await?;
     let plan = parse_memory_plan(&raw, MAX_SAVES_CONSOLIDATE, MAX_DELETES_CONSOLIDATE)
         .ok_or_else(|| "memory consolidation returned invalid JSON".to_string())?;
     // Apply and stamp under the shared memory-directory lock. The guard inside
@@ -774,12 +791,43 @@ async fn consolidate_locked(
     })
 }
 
+/// Build the usage attribution metadata for one background memory model call.
+fn memory_usage_meta(job: &ExtractionJob, source: UsageSource, agent: &str) -> Option<UsageMeta> {
+    let store = job.usage_store.as_ref()?;
+    Some(UsageMeta {
+        store: Arc::clone(store),
+        source,
+        actor_id: None,
+        project_id: job.project_id.clone(),
+        project_name: job.project_name.clone(),
+        session_id: Some(job.session_id.clone()),
+        session_title: job.session_title.clone(),
+        run_id: job.run_id.clone(),
+        agent_id: Some(agent.to_string()),
+        agent_type: Some(agent.to_string()),
+        parent_agent_id: None,
+        task_id: None,
+        turn: None,
+        requested_model: job.requested_model.clone(),
+        provider_hint: None,
+    })
+}
+
 async fn run_job(job: ExtractionJob) {
     let dir = memory::project_memory_dir(&job.cwd);
     let lock = project_lock(&dir);
     let _guard = lock.lock().await;
     if job.extract {
-        match extract_locked(&job.llm, &job.cwd, &job.session_id, &job.transcript).await {
+        let usage = memory_usage_meta(&job, UsageSource::MemoryExtract, "memory-extractor");
+        match extract_locked(
+            &job.llm,
+            &job.cwd,
+            &job.session_id,
+            &job.transcript,
+            usage.as_ref(),
+        )
+        .await
+        {
             Ok(summary) if summary.saved > 0 || summary.deleted > 0 => {
                 tracing::info!(
                     session_id = %job.session_id,
@@ -799,11 +847,13 @@ async fn run_job(job: ExtractionJob) {
         }
     }
     if job.consolidate && consolidation_due(&job.cwd) {
+        let usage = memory_usage_meta(&job, UsageSource::MemoryConsolidate, "memory-consolidator");
         match consolidate_locked(
             &job.llm,
             &job.cwd,
             &job.session_id,
             Some(&job.transcript),
+            usage.as_ref(),
         )
         .await
         {
@@ -925,6 +975,12 @@ pub fn schedule_from_context(
         transcript: turn.transcript,
         extract: want_extract,
         consolidate: auto_consolidate,
+        usage_store: ctx.usage_store.clone(),
+        project_id: ctx.tool_ctx.project_id.clone(),
+        project_name: ctx.project_name.clone(),
+        session_title: ctx.session_title.clone(),
+        run_id: ctx.run_id.clone(),
+        requested_model: ctx.model.clone(),
     })
 }
 
@@ -1116,6 +1172,7 @@ mod tests {
             dir.path(),
             "sess-llm",
             "user: Please remember I prefer concise Chinese reports.\nassistant: Noted.",
+            None,
         )
         .await
         .unwrap();
@@ -1153,6 +1210,7 @@ mod tests {
             dir.path(),
             "sess-dream",
             Some("user: cleanup\nassistant: ok"),
+            None,
         )
         .await
         .unwrap();
@@ -1173,6 +1231,7 @@ mod tests {
             &wipe_dyn,
             dir.path(),
             "sess-dream",
+            None,
             None,
         )
         .await
@@ -1304,7 +1363,7 @@ mod tests {
         let reply = r#"{"memories":[{"name":"bad-save","title":"Bad","description":"bad","type":"reference","content":"new content"}],"delete":["old-a"]}"#;
         let llm = Arc::new(ScriptedProvider::new(vec![end_turn_reply(reply)]));
         let llm_dyn: Arc<dyn LlmProvider> = llm.clone();
-        let err = consolidate_locked(&llm_dyn, dir.path(), "sess-dream-fail", None)
+        let err = consolidate_locked(&llm_dyn, dir.path(), "sess-dream-fail", None, None)
             .await
             .unwrap_err();
         assert!(err.contains("failed"), "{err}");
@@ -1319,5 +1378,118 @@ mod tests {
         );
         let index = std::fs::read_to_string(memory_dir.join("MEMORY.md")).unwrap();
         assert!(index.contains("old-a.md"), "{index}");
+    }
+
+    #[tokio::test]
+    async fn scheduled_extraction_records_usage_with_session_project_and_run() {
+        let dir = TempDir::new("mem-auto-usage-extract");
+        let store = UsageStore::open(dir.path().join("usage.jsonl"));
+        let session_id = format!("sess-mem-usage-{}", uuid::Uuid::new_v4());
+        let llm = Arc::new(ScriptedProvider::new(vec![end_turn_reply(
+            r#"{"memories":[],"delete":[]}"#,
+        )]));
+        let cfg = crate::config::Config {
+            model: "test-model".into(),
+            cwd: dir.path().to_path_buf(),
+            memory_auto_extract: true,
+            memory_auto_consolidate: false,
+            ..crate::config::Config::default()
+        };
+        let mut ctx = crate::core::AgentContext::from_config(
+            &cfg,
+            llm,
+            Arc::new(crate::tools::ToolRegistry::new()),
+        );
+        ctx.session_id = session_id.clone();
+        ctx.tool_ctx.session_id = Some(session_id.clone());
+        ctx.session_dir = dir.path().join("sessions");
+        ctx.usage_store = Some(Arc::clone(&store));
+        ctx.tool_ctx.project_id = Some("proj-mem".into());
+        ctx.project_name = Some("Project Mem".into());
+        ctx.session_title = Some("Session Mem".into());
+        ctx.run_id = Some("run-mem".into());
+        ctx.messages.push(user("Please remember that I prefer concise Chinese reports."));
+        ctx.messages.push(assistant("Noted."));
+
+        assert!(schedule_from_context(&ctx, 0), "extraction job should be scheduled");
+        wait_for_session(&session_id).await;
+
+        let records = store.query_all(&crate::usage::UsageFilter::default());
+        assert_eq!(records.len(), 1, "one extraction model call recorded");
+        let record = &records[0];
+        assert_eq!(record.source, UsageSource::MemoryExtract);
+        assert_eq!(record.agent_id.as_deref(), Some("memory-extractor"));
+        assert_eq!(record.agent_type.as_deref(), Some("memory-extractor"));
+        assert_eq!(record.project_id.as_deref(), Some("proj-mem"));
+        assert_eq!(record.project_name.as_deref(), Some("Project Mem"));
+        assert_eq!(record.session_id.as_deref(), Some(session_id.as_str()));
+        assert_eq!(record.session_title.as_deref(), Some("Session Mem"));
+        assert_eq!(record.run_id.as_deref(), Some("run-mem"));
+        assert_eq!(record.turn, None);
+        assert_eq!(record.model, "test-model");
+        assert_eq!(record.requested_model, "test-model");
+        assert_eq!(record.input_tokens, 12);
+        assert_eq!(record.output_tokens, 7);
+    }
+
+    #[tokio::test]
+    async fn consolidation_records_usage_with_memory_consolidate_source() {
+        let dir = TempDir::new("mem-auto-usage-consolidate");
+        let store = UsageStore::open(dir.path().join("usage.jsonl"));
+        let memory_dir = memory::project_memory_dir(dir.path());
+        memory::save_memory(
+            &memory_dir,
+            "fact-a",
+            "Fact A",
+            "desc",
+            "reference",
+            "body a",
+        )
+        .unwrap();
+        let llm = Arc::new(ScriptedProvider::new(vec![end_turn_reply(
+            r#"{"memories":[],"delete":[]}"#,
+        )]));
+        let llm_dyn: Arc<dyn LlmProvider> = llm.clone();
+        let meta = UsageMeta {
+            store: Arc::clone(&store),
+            source: UsageSource::MemoryConsolidate,
+            actor_id: None,
+            project_id: Some("proj-cons".into()),
+            project_name: Some("Project Cons".into()),
+            session_id: Some("sess-cons".into()),
+            session_title: Some("Session Cons".into()),
+            run_id: Some("run-cons".into()),
+            agent_id: Some("memory-consolidator".into()),
+            agent_type: Some("memory-consolidator".into()),
+            parent_agent_id: None,
+            task_id: None,
+            turn: None,
+            requested_model: "test-model".into(),
+            provider_hint: None,
+        };
+
+        let summary = consolidate_locked(
+            &llm_dyn,
+            dir.path(),
+            "sess-cons",
+            None,
+            Some(&meta),
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.saved, 0);
+
+        let records = store.query_all(&crate::usage::UsageFilter::default());
+        assert_eq!(records.len(), 1, "one consolidation model call recorded");
+        let record = &records[0];
+        assert_eq!(record.source, UsageSource::MemoryConsolidate);
+        assert_eq!(record.agent_id.as_deref(), Some("memory-consolidator"));
+        assert_eq!(record.agent_type.as_deref(), Some("memory-consolidator"));
+        assert_eq!(record.project_id.as_deref(), Some("proj-cons"));
+        assert_eq!(record.project_name.as_deref(), Some("Project Cons"));
+        assert_eq!(record.session_id.as_deref(), Some("sess-cons"));
+        assert_eq!(record.session_title.as_deref(), Some("Session Cons"));
+        assert_eq!(record.run_id.as_deref(), Some("run-cons"));
+        assert_eq!(record.turn, None);
     }
 }

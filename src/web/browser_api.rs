@@ -85,6 +85,7 @@ fn instance_to_json(inst: &BrowserInstance) -> Value {
     let s = inst.manager.status();
     json!({
         "session_id": inst.session_id,
+        "project_id": inst.manager.project_id(),
         "browser_session": inst.browser_session,
         "key": inst.key,
         "url": s.url,
@@ -193,19 +194,38 @@ async fn browser_takeover(State(state): State<Arc<WebState>>, body: Bytes) -> Re
         Ok(k) => k,
         Err(r) => return r,
     };
+    let project_id = match opt_string_field(&v, "project_id") {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let pool = &state.browser_pool;
     let inst_result = if let Some(k) = explicit_key {
         match pool.find_by_key(&k) {
             Some(existing) => Ok(existing),
-            None => pool.get_or_create_checked(session_id.as_deref(), browser_session.as_deref()).await,
+            None => {
+                pool.get_or_create_checked_with_project(
+                    session_id.as_deref(),
+                    browser_session.as_deref(),
+                    project_id.as_deref(),
+                )
+                .await
+            }
         }
     } else {
-        pool.get_or_create_checked(session_id.as_deref(), browser_session.as_deref()).await
+        pool.get_or_create_checked_with_project(
+            session_id.as_deref(),
+            browser_session.as_deref(),
+            project_id.as_deref(),
+        )
+        .await
     };
     let inst = match inst_result {
         Ok(i) => i,
         Err(msg) => return json_error(StatusCode::CONFLICT, msg),
     };
+    if let Some(p) = project_id.as_deref() {
+        inst.manager.set_project_id(p);
+    }
     inst.touch();
 
     if mode == "human" {
@@ -297,19 +317,32 @@ async fn browser_view_stream(
     };
     let session_id = clean_q("session_id").or_else(|| clean_q("session"));
     let browser_session = clean_q("browser_session");
+    let project_id = clean_q("project_id");
 
     let inst_res = if session_id.is_some() || browser_session.is_some() {
         state
             .browser_pool
-            .get_or_create_checked(session_id.as_deref(), browser_session.as_deref())
+            .get_or_create_checked_with_project(
+                session_id.as_deref(),
+                browser_session.as_deref(),
+                project_id.as_deref(),
+            )
             .await
     } else {
         match state.browser_pool.most_recent_instance() {
             Some(existing) => {
+                if let Some(p) = project_id.as_deref() {
+                    existing.manager.set_project_id(p);
+                }
                 existing.touch();
                 Ok(existing)
             }
-            None => state.browser_pool.get_or_create_checked(None, None).await,
+            None => {
+                state
+                    .browser_pool
+                    .get_or_create_checked_with_project(None, None, project_id.as_deref())
+                    .await
+            }
         }
     };
     let inst = match inst_res {
@@ -607,6 +640,10 @@ async fn browser_view_action(State(state): State<Arc<WebState>>, body: Bytes) ->
         Ok(k) => k,
         Err(r) => return r,
     };
+    let project_id = match opt_string_field(&v, "project_id") {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let url = match opt_string_field(&v, "url") {
         Ok(u) => u,
         Err(r) => return r,
@@ -681,13 +718,20 @@ async fn browser_view_action(State(state): State<Arc<WebState>>, body: Bytes) ->
     let inst = match found {
         Some(i) => i,
         None => match pool
-            .get_or_create_checked(session_id.as_deref(), browser_session.as_deref())
+            .get_or_create_checked_with_project(
+                session_id.as_deref(),
+                browser_session.as_deref(),
+                project_id.as_deref(),
+            )
             .await
         {
             Ok(i) => i,
             Err(msg) => return json_error(StatusCode::CONFLICT, msg),
         },
     };
+    if let Some(p) = project_id.as_deref() {
+        inst.manager.set_project_id(p);
+    }
     inst.touch();
 
     let mut params = json!({ "action": action });

@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import * as React from "react";
 import { AppLink } from "@/components/app-link";
 import { useAppStore } from "@/components/app-store";
+import { ProjectBadge } from "@/components/projects/project-badge";
 import { ThemeToggle } from "@/components/theme-toggle";
 import {
   Breadcrumb,
@@ -25,7 +26,7 @@ export function SiteHeader({ onOpenCommand }: { onOpenCommand: () => void }) {
   const path = normalizePathname(pathname);
   const isChat = path === "/chat";
   const navItem = findNavItem(path);
-  const { sessions, activeChatSessionId } = useAppStore();
+  const { sessions, activeChatSessionId, activeProject } = useAppStore();
   const activeSession = isChat && activeChatSessionId ? sessions.find((s) => s.id === activeChatSessionId) : undefined;
 
   const [shortcut, setShortcut] = React.useState("Ctrl K");
@@ -67,6 +68,16 @@ export function SiteHeader({ onOpenCommand }: { onOpenCommand: () => void }) {
           )}
         </BreadcrumbList>
       </Breadcrumb>
+      {activeProject ? (
+        <AppLink
+          href="/projects"
+          className="inline-flex shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          title={`当前项目：${activeProject.name}${activeProject.cwd ? ` · ${activeProject.cwd}` : ""}（点击管理项目）`}
+          data-testid="site-header-project-badge"
+        >
+          <ProjectBadge project={activeProject} className="max-w-24 bg-card/80 sm:max-w-40" />
+        </AppLink>
+      ) : null}
       <div className="flex shrink-0 items-center gap-1">
         <Button
           variant="outline"

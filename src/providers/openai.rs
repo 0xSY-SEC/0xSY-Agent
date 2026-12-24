@@ -8,8 +8,8 @@
 use super::llm::{
     CANCELLED_REQUEST_ERROR, LlmError, LlmProvider, LlmRetryConfig, LlmRetryNotice, LlmTurnRequest,
     LlmTurnResponse, MAX_RETRY_AFTER_MS, RETRY_PHASE_FALLBACK, RETRY_PHASE_RETRY, ReplayGuard,
-    RetrySleepFn, TextCallback, ThinkingCallback, is_cancel_requested, sleep_with_cancel,
-    wait_for_cancel,
+    RetrySleepFn, TextCallback, ThinkingCallback, is_cancel_requested, record_success,
+    sleep_with_cancel, wait_for_cancel,
 };
 use crate::config::Config;
 use crate::prompts::SystemPrompt;
@@ -798,7 +798,13 @@ impl StreamAccumulator {
         let message: Message = serde_json::from_value(message_json)
             .map_err(|err| LlmError::new(format!("failed to build assistant Message: {err}")))?;
         let stop_reason = message.stop_reason.clone();
-        Ok(LlmTurnResponse { message, stop_reason, malformed_tool_calls })
+        Ok(LlmTurnResponse {
+            message,
+            stop_reason,
+            malformed_tool_calls,
+            effective_model: self.model,
+            provider: "openai".to_string(),
+        })
     }
 }
 
@@ -1157,7 +1163,7 @@ impl OpenAiClient {
         on_thinking: ThinkingCallback<'_>,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<LlmTurnResponse, LlmError> {
-        let LlmTurnRequest { system, messages, tools, reasoning_effort, mut on_retry } = req;
+        let LlmTurnRequest { system, messages, tools, reasoning_effort, mut on_retry, usage } = req;
         let current = self.current_model();
         let mut model_chain = vec![current];
         for candidate in &self.retry.fallback_models {
@@ -1231,7 +1237,7 @@ impl OpenAiClient {
                     return Err(LlmError::new(CANCELLED_REQUEST_ERROR));
                 }
                 match outcome {
-                    Ok(response) => {
+                    Ok(mut response) => {
                         if !empty_completion_retried
                             && crate::providers::llm::is_generic_empty_completion(&response)
                         {
@@ -1256,6 +1262,14 @@ impl OpenAiClient {
                         }
                         // Never write a fallback model (or upstream response metadata) back
                         // into `self.model`; the client may be shared across Web sessions.
+                        response.effective_model = model.clone();
+                        response.provider = "openai".to_string();
+                        record_success(
+                            usage,
+                            &response.effective_model,
+                            &response.provider,
+                            &response.message,
+                        );
                         return Ok(response);
                     }
                     Err(failure) => {
@@ -2342,6 +2356,7 @@ mod tests {
                 tools,
                 reasoning_effort: effort,
                 on_retry: Some(&mut on_retry),
+                usage: None,
             };
             client.stream_turn(req, &mut on_text, &mut on_thinking).await
         };
@@ -3107,6 +3122,7 @@ mod tests {
                     tools: Vec::new(),
                     reasoning_effort: None,
                     on_retry: None,
+                    usage: None,
                 },
                 &mut on_text,
                 &mut on_thinking,
@@ -3124,5 +3140,139 @@ mod tests {
         assert!(started.elapsed().unwrap() < Duration::from_secs(1));
         assert!(text.is_empty());
         assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    fn test_usage_meta(store: &Arc<crate::usage::UsageStore>) -> crate::usage::UsageMeta {
+        crate::usage::UsageMeta {
+            store: Arc::clone(store),
+            source: crate::usage::UsageSource::ChatMain,
+            actor_id: None,
+            project_id: Some("proj-1".into()),
+            project_name: Some("Project One".into()),
+            session_id: Some("sess-1".into()),
+            session_title: Some("Session One".into()),
+            run_id: Some("run-7".into()),
+            agent_id: Some("main".into()),
+            agent_type: Some("main".into()),
+            parent_agent_id: None,
+            task_id: None,
+            turn: Some(3),
+            requested_model: "openai/mock-main".into(),
+            provider_hint: Some("openai".into()),
+        }
+    }
+
+    async fn run_turn_with_usage(
+        client: &OpenAiClient,
+        messages: &[MessageParam],
+        usage: Option<&crate::usage::UsageMeta>,
+    ) -> (Result<LlmTurnResponse, LlmError>, String) {
+        let system = SystemPrompt::from_text("You are a helpful assistant.");
+        let mut text = String::new();
+        let mut on_text = |s: &str| text.push_str(s);
+        let mut on_thinking = |_s: &str| {};
+        let result = {
+            let req = LlmTurnRequest {
+                system: &system,
+                messages,
+                tools: Vec::new(),
+                reasoning_effort: None,
+                on_retry: None,
+                usage,
+            };
+            client.stream_turn(req, &mut on_text, &mut on_thinking).await
+        };
+        (result, text)
+    }
+
+    #[tokio::test]
+    async fn usage_meta_records_openai_success_once_and_none_is_noop() {
+        let server = spawn_mock_server(|_idx, _body| {
+            MockResponse::sse(text_sse_string(&["OK"], 42, 7))
+        })
+        .await;
+        let (sleep, _) = instant_sleep();
+        let client = test_openai_client(
+            &server,
+            "openai/mock-main",
+            "sk-openai-fake-key-123",
+            2,
+            vec![],
+            sleep,
+        );
+        let dir = crate::agents::testing::TempDir::new("openai-usage-record");
+        let store = crate::usage::UsageStore::open(dir.path().join("usage.jsonl"));
+        let meta = test_usage_meta(&store);
+        let messages = vec![MessageParam::user("hi")];
+
+        let (result, text) = run_turn_with_usage(&client, &messages, Some(&meta)).await;
+        let response = result.expect("stream succeeds");
+        assert_eq!(text, "OK");
+        assert_eq!(response.effective_model, "mock-main");
+        assert_eq!(response.provider, "openai");
+
+        let records = store.query_all(&crate::usage::UsageFilter::default());
+        assert_eq!(records.len(), 1, "exactly one record per successful turn");
+        let record = &records[0];
+        assert_eq!(record.source, crate::usage::UsageSource::ChatMain);
+        assert_eq!(record.model, "mock-main");
+        assert_eq!(record.requested_model, "openai/mock-main");
+        assert_eq!(record.provider, "openai");
+        assert_eq!(record.project_id.as_deref(), Some("proj-1"));
+        assert_eq!(record.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(record.agent_id.as_deref(), Some("main"));
+        assert_eq!(record.turn, Some(3));
+        assert_eq!(record.input_tokens, 42);
+        assert_eq!(record.output_tokens, 7);
+        assert_eq!(record.cache_read_input_tokens, 0);
+        assert_eq!(record.cache_creation_input_tokens, 0);
+        assert_eq!(record.total_tokens(), 49);
+
+        // `usage: None` is a no-op.
+        let (result, _) = run_turn_with_usage(&client, &messages, None).await;
+        assert_eq!(result.expect("stream succeeds without usage").effective_model, "mock-main");
+        assert_eq!(store.query_all(&crate::usage::UsageFilter::default()).len(), 1);
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn usage_records_openai_fallback_model_and_skips_failed_turns() {
+        let server = spawn_mock_server(|index, _body| match index {
+            0 => MockResponse::json(500, json!({"error": {"message": "internal failure"}})),
+            1 => MockResponse::sse(text_sse_string(&["BACKUP_OK"], 3, 2)),
+            _ => MockResponse::json(400, json!({"error": {"message": "bad request"}})),
+        })
+        .await;
+        let (sleep, _) = instant_sleep();
+        let client = test_openai_client(
+            &server,
+            "openai/bad-model",
+            "sk-openai-fake-key-123",
+            0,
+            vec!["good-model"],
+            sleep,
+        );
+        let dir = crate::agents::testing::TempDir::new("openai-usage-fallback");
+        let store = crate::usage::UsageStore::open(dir.path().join("usage.jsonl"));
+        let mut meta = test_usage_meta(&store);
+        meta.requested_model = "openai/bad-model".into();
+        let messages = vec![MessageParam::user("hi")];
+
+        let (result, text) = run_turn_with_usage(&client, &messages, Some(&meta)).await;
+        let response = result.expect("fallback succeeds");
+        assert_eq!(text, "BACKUP_OK");
+        assert_eq!(response.effective_model, "good-model");
+        assert_eq!(response.provider, "openai");
+        let records = store.query_all(&crate::usage::UsageFilter::default());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].model, "good-model", "effective model after fallback");
+        assert_eq!(records[0].requested_model, "openai/bad-model");
+        assert_eq!(records[0].provider, "openai");
+        assert_eq!(records[0].input_tokens, 3);
+        assert_eq!(records[0].output_tokens, 2);
+
+        // A failed turn (non-retryable 400) records nothing.
+        assert!(run_turn_with_usage(&client, &messages, Some(&meta)).await.0.is_err());
+        assert_eq!(store.query_all(&crate::usage::UsageFilter::default()).len(), 1);
     }
 }

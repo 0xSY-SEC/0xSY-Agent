@@ -394,6 +394,7 @@ mod tests {
         let ctx = ToolContext {
             caller_id: None,
             session_id: None,
+            project_id: None,
             cwd: PathBuf::from("."),
             bash_timeout_ms: 1_000,
             max_result_size_chars: 30_000,
@@ -589,6 +590,7 @@ mod tests {
             let ctx = ToolContext {
                 caller_id: None,
                 session_id: Some("sess-inc-test".to_string()),
+                project_id: None,
                 cwd: dir.clone(),
                 bash_timeout_ms: 5_000,
                 max_result_size_chars: 30_000,

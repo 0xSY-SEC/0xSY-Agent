@@ -26,6 +26,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 fn tool_ctx(dir: &PathBuf, session_id: Option<&str>, caller_id: Option<&str>) -> ToolContext {
     ToolContext {
+        project_id: None,
         cwd: dir.clone(),
         bash_timeout_ms: 5_000,
         max_result_size_chars: 30_000,
@@ -387,7 +388,7 @@ fn traffic_owner_tab_id_serialization_filter_and_jsonl_legacy_compat() {
         crate::traffic::build_body_for_limit(BTreeMap::new(), None, crate::traffic::BodyEncoding::Text, false, false, false, 1000),
         crate::traffic::build_body_for_limit(BTreeMap::new(), Some("ok".into()), crate::traffic::BodyEncoding::Text, false, false, false, 1000),
         2,
-        200, "OK".into(), Some("text/plain".into()), 5.0, Some(1), None, None,
+        200, "OK".into(), Some("text/plain".into()), 5.0, Some(1), None, None, None,
     );
 
     // Summary serialization always includes owner & tab_id keys.

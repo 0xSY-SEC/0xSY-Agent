@@ -69,6 +69,8 @@ pub struct ReplayInput {
     pub insecure_tls: bool,
     pub session_id: Option<String>,
     pub browser_session: Option<String>,
+    /// Owning project id for the recorded replay entry (`None` = inherit/derive at call site).
+    pub project_id: Option<String>,
     pub via: String,
 }
 
@@ -151,6 +153,12 @@ pub fn parse_replay_input(value: &Value) -> Result<ReplayInput, ReplayError> {
         Some(Value::String(_)) => None,
         Some(_) => return Err(ReplayError::bad_request("`browser_session` must be a string")),
     };
+    let project_id = match obj.get("project_id").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(Value::String(_)) => None,
+        Some(_) => return Err(ReplayError::bad_request("`project_id` must be a string")),
+    };
     let via = match obj.get("via").filter(|v| !v.is_null()) {
         None => "reqwest".to_string(),
         Some(Value::String(s)) if s == "reqwest" || s == "browser" => s.clone(),
@@ -173,6 +181,7 @@ pub fn parse_replay_input(value: &Value) -> Result<ReplayInput, ReplayError> {
         insecure_tls,
         session_id,
         browser_session,
+        project_id,
         via,
     })
 }
@@ -269,6 +278,7 @@ struct ResolvedReplay {
     insecure_tls: bool,
     session_id: Option<String>,
     browser_session: Option<String>,
+    project_id: Option<String>,
     via: String,
     replayed_from: Option<u64>,
 }
@@ -365,6 +375,11 @@ fn resolve_input(
         .session_id
         .clone()
         .or_else(|| orig.as_ref().and_then(|d| d.summary.session_id.clone()));
+    // Explicit `project_id` wins, then the original entry's project (replays inherit owner).
+    let project_id = input
+        .project_id
+        .clone()
+        .or_else(|| orig.as_ref().and_then(|d| d.summary.project_id.clone()));
 
     Ok(ResolvedReplay {
         method,
@@ -376,6 +391,7 @@ fn resolve_input(
         insecure_tls: input.insecure_tls,
         session_id,
         browser_session: input.browser_session.clone(),
+        project_id,
         via: input.via.clone(),
         replayed_from: orig.as_ref().map(|d| d.summary.id),
     })
@@ -572,6 +588,7 @@ async fn execute_reqwest(
         resolved.replayed_from,
         resolved.session_id.clone(),
         None,
+        resolved.project_id.clone(),
     );
 
     Ok(ReplaySuccess {
@@ -708,6 +725,7 @@ async fn execute_in_browser(
         resolved.replayed_from,
         resolved.session_id.clone().or_else(|| inst.session_id.clone()),
         Some(inst.key.clone()),
+        resolved.project_id.clone(),
     );
 
     Ok(ReplaySuccess {

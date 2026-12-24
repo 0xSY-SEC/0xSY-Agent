@@ -33,12 +33,14 @@ pub(crate) mod browser_api;
 mod config_api;
 pub mod events;
 pub mod mcp_api;
+pub mod project_api;
 pub(crate) mod runner;
 pub mod session_api;
 #[cfg(test)]
 mod tests;
 pub(crate) mod traffic_api;
 pub(crate) mod tasks_api;
+pub mod usage_api;
 pub(crate) mod vuln_api;
 #[cfg(test)]
 mod traffic_tests;
@@ -134,6 +136,11 @@ pub struct WebState {
     /// Directory served by `GET /api/tool-files/browser/{filename}` (same source of truth as
     /// `browser.screenshot_dir()` — where sidecar `start` writes screenshots).
     pub browser_files_dir: PathBuf,
+    /// Project metadata store (`<session_dir>/projects.json`), initialized with a default
+    /// project and migrated legacy sessions in [`WebState::new`].
+    pub projects: Arc<crate::projects::ProjectStore>,
+    /// Token usage ledger (`<session_dir>/usage/usage.jsonl`) served by `/api/usage/*`.
+    pub usage: Arc<crate::usage::UsageStore>,
 }
 
 impl WebState {
@@ -160,7 +167,30 @@ impl WebState {
         let browser_files_dir = browser_pool.screenshots_root().to_path_buf();
         // Bind tool registry (and tool_output_dir) to this WebState's pool + traffic store.
         crate::browser::bind_pool_to_tools(&tools, &browser_pool);
-        Self {
+        // Project metadata lives under the session directory so temp session dirs isolate
+        // tests and the production default is `~/.0xsy/sessions/projects.json`.
+        let projects = Arc::new(crate::projects::ProjectStore::open(&session_dir));
+        match projects.ensure_initialized_opt(&cwd) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                tracing::info!("projects.json is intentionally empty; keeping zero projects");
+            }
+            Err(err) => tracing::warn!(%err, "failed to initialize default project"),
+        }
+        let report = crate::projects::migrate_legacy_sessions(&projects, &session_dir, &cwd);
+        if report.scanned > 0 || report.failed > 0 {
+            tracing::info!(
+                scanned = report.scanned,
+                migrated = report.migrated,
+                failed = report.failed,
+                "legacy session project migration finished"
+            );
+        }
+        // Usage ledger lives under the session directory (`usage/usage.jsonl`), so temp
+        // session dirs isolate tests and the production default is
+        // `~/.0xsy/sessions/usage/usage.jsonl`.
+        let usage = crate::usage::UsageStore::open(crate::usage::usage_file_path(&session_dir));
+        let state = Self {
             config: RwLock::new(config),
             startup_config,
             cwd,
@@ -176,6 +206,83 @@ impl WebState {
             browser_pool,
             traffic,
             browser_files_dir,
+            projects,
+            usage,
+        };
+        // Backfill project attribution for legacy vulnerabilities / traffic / sitemap sites
+        // (idempotent; failures never block startup).
+        state.migrate_project_data();
+        state
+    }
+
+    /// Backfill `project_id` on legacy vulnerability / traffic / sitemap-site records:
+    /// records mapping to a session inherit the session project; everything else falls back
+    /// to the default project (traffic without a session stays unattributed). Idempotent —
+    /// already-attributed records are left untouched. Safe to call more than once.
+    pub fn migrate_project_data(&self) {
+        let session_dir = self.session_dir.clone();
+        let projects = Arc::clone(&self.projects);
+        let default_id = self.projects.default_project_id();
+
+        // Vulnerabilities: session → project, otherwise default project.
+        let vulns = self.browser_pool.vuln_store();
+        let session_dir_v = session_dir.clone();
+        let projects_v = Arc::clone(&projects);
+        let default_v = default_id.clone();
+        let v_changed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vulns.migrate_projects(|record| {
+                record
+                    .session_id
+                    .as_deref()
+                    .and_then(|sid| projects_v.project_for_session(&session_dir_v, sid))
+                    .or_else(|| default_v.clone())
+            })
+        }))
+        .unwrap_or_else(|_| {
+            tracing::warn!("vulnerability project migration failed; continuing");
+            0
+        });
+
+        // Traffic: session → project, otherwise default project (legacy unattributed data).
+        let session_dir_t = session_dir.clone();
+        let projects_t = Arc::clone(&projects);
+        let default_t = default_id.clone();
+        let t_changed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.traffic.migrate_projects(|session_id| {
+                session_id
+                    .and_then(|sid| projects_t.project_for_session(&session_dir_t, sid))
+                    .or_else(|| default_t.clone())
+            })
+        }))
+        .unwrap_or_else(|_| {
+            tracing::warn!("traffic project migration failed; continuing");
+            0
+        });
+
+        // Sitemap sites: session → project, otherwise the default project (matches the
+        // documented "unmappable sites fall back to the default project" migration rule).
+        let session_dir_s = session_dir.clone();
+        let projects_s = Arc::clone(&projects);
+        let default_s = default_id.clone();
+        let s_changed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.browser_pool.sitemap_store().migrate_projects(|session_id| {
+                session_id
+                    .and_then(|sid| projects_s.project_for_session(&session_dir_s, sid))
+                    .or_else(|| default_s.clone())
+            })
+        }))
+        .unwrap_or_else(|_| {
+            tracing::warn!("sitemap project migration failed; continuing");
+            0
+        });
+
+        if v_changed > 0 || t_changed > 0 || s_changed > 0 {
+            tracing::info!(
+                vulns = v_changed,
+                traffic = t_changed,
+                sites = s_changed,
+                "legacy project data migration finished"
+            );
         }
     }
 
@@ -245,6 +352,44 @@ impl WebState {
         let cfg = self.config_snapshot();
         ensure_configured_model(&mut entries, &cfg.model);
         entries
+    }
+
+    /// Effective project id for a session's metadata: the meta's `project_id` when it points
+    /// at an existing project, otherwise the default project (legacy / unassigned sessions).
+    pub(crate) fn session_project_id(
+        &self,
+        meta: Option<&crate::session_meta::SessionMeta>,
+    ) -> Option<String> {
+        meta.and_then(|meta| meta.project_id.as_deref())
+            .filter(|project_id| self.projects.get(project_id).is_some())
+            .map(str::to_string)
+            .or_else(|| self.projects.default_project_id())
+    }
+
+    /// Display name of a project id (`None` when the project no longer exists).
+    pub(crate) fn project_name(&self, project_id: Option<&str>) -> Option<String> {
+        project_id.and_then(|id| self.projects.get(id)).map(|project| project.name)
+    }
+
+    /// Effective working directory for a session: `meta.cwd`, then the owning project's cwd,
+    /// then the global configured cwd.
+    pub(crate) fn effective_session_cwd(
+        &self,
+        meta: Option<&crate::session_meta::SessionMeta>,
+    ) -> PathBuf {
+        if let Some(cwd) = meta.map(|meta| meta.cwd.trim()).filter(|cwd| !cwd.is_empty()) {
+            return PathBuf::from(cwd);
+        }
+        let project_id = self.session_project_id(meta);
+        if let Some(cwd) = project_id
+            .as_deref()
+            .and_then(|id| self.projects.get(id))
+            .map(|project| project.cwd)
+            .filter(|cwd| !cwd.trim().is_empty())
+        {
+            return PathBuf::from(cwd);
+        }
+        self.cwd.clone()
     }
 
     /// Get or create the runtime slot for `session_id` and make sure its task watcher runs.
@@ -475,9 +620,11 @@ pub fn router(state: Arc<WebState>) -> Router {
         .map(Path::to_path_buf);
     let api = Router::new()
         .merge(session_api::router())
+        .merge(project_api::router())
         .merge(attachment_api::router())
         .merge(config_api::router())
         .merge(tasks_api::router())
+        .merge(usage_api::router())
         .merge(crate::sitemap::http::router())
         .merge(mcp_api::router())
         .merge(api::router())

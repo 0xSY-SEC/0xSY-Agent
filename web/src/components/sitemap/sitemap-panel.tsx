@@ -23,6 +23,8 @@ import {
 import dynamic from "next/dynamic";
 import * as React from "react";
 import { toast } from "sonner";
+import { useAppStore } from "@/components/app-store";
+import { PROJECT_FILTER_ACTIVE, ProjectFilter, resolveProjectFilterId } from "@/components/projects/project-filter";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { openSessionEvents } from "@/lib/api";
@@ -93,6 +95,8 @@ interface FilterState {
   onlyHidden: boolean;
   includeAssets: boolean;
   hideThirdParty: boolean;
+  /** Resolved project scope (`null` = 全部项目). */
+  projectId: string | null;
   querySig: string;
 }
 
@@ -149,9 +153,12 @@ function FilterChip(props: {
 function SitemapPanelInner(props: SitemapPanelProps) {
   const { sessionId, embedded = false, onRequestFloat, onRequestDock, onClose } = props;
 
+  const { projects, activeProjectId } = useAppStore();
   // Scope & filter state
   const [scope, setScope] = React.useState<"session" | "all">(sessionId ? "session" : "all");
   const activeSessionId = scope === "session" && sessionId ? sessionId : null;
+  const [projectFilter, setProjectFilter] = React.useState(PROJECT_FILTER_ACTIVE);
+  const filterProjectId = resolveProjectFilterId(projectFilter, activeProjectId);
   const [displayMode, setDisplayMode] = React.useState<"tree" | "list" | "graph">("tree");
   const [browserFilter, setBrowserFilter] = React.useState("");
   const [treeSiteSel, setTreeSiteSel] = React.useState("");
@@ -227,8 +234,10 @@ function SitemapPanelInner(props: SitemapPanelProps) {
       onlyHidden,
       includeAssets,
       hideThirdParty,
+      projectId: filterProjectId,
       querySig: [
         activeSessionId ?? "all",
+        filterProjectId ?? "all",
         browserFilter,
         view,
         query,
@@ -237,7 +246,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
         hideThirdParty ? "1" : "0",
       ].join("|"),
     };
-  }, [view, query, onlyHidden, includeAssets, hideThirdParty, activeSessionId, browserFilter]);
+  }, [view, query, onlyHidden, includeAssets, hideThirdParty, activeSessionId, filterProjectId, browserFilter]);
   const filterRef = React.useRef<FilterState>(filterState);
   React.useEffect(() => {
     filterRef.current = filterState;
@@ -306,6 +315,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
             browser_instance: browserInstance,
             site: siteOrigin,
             script: isScript ? parent.id : undefined,
+            project_id: filters.projectId,
             view: isScript ? "js" : filters.view,
             offset,
             limit,
@@ -386,7 +396,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
       const reqId = ++overviewReqRef.current;
       if (!silent) setOverviewLoading(true);
       try {
-        const raw = await fetchSitemapOverview({ session_id: activeSessionId }, undefined);
+        const raw = await fetchSitemapOverview({ session_id: activeSessionId, project_id: filterProjectId }, undefined);
         if (!mountedRef.current || reqId !== overviewReqRef.current) return false;
         const tree = overviewToTreeNodes(raw);
         setBrowsers(tree.browsers);
@@ -449,7 +459,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
         if (mountedRef.current && !silent && reqId === overviewReqRef.current) setOverviewLoading(false);
       }
     },
-    [activeSessionId, browserFilter, applyExpanded],
+    [activeSessionId, filterProjectId, browserFilter, applyExpanded],
   );
 
   // Initial load + reload on scope or browser instance filter change.
@@ -479,7 +489,17 @@ function SitemapPanelInner(props: SitemapPanelProps) {
   }, [visibleBrowserNodes, sitesByBrowser]);
 
   const treeBrowserInstance = activeBrowserNode ? activeBrowserNode.browser?.instance_key || activeBrowserNode.id : "";
-  const treeSites = activeBrowserNode ? (sitesByBrowser[activeBrowserNode.id] ?? []) : [];
+  // Client-side project scope guard for site nodes: the server filters by `project_id`, but when
+  // the backend only reports `project_ids` on a site we hide non-matching ones from the selector.
+  const treeSites = React.useMemo(() => {
+    const all = activeBrowserNode ? (sitesByBrowser[activeBrowserNode.id] ?? []) : [];
+    if (!filterProjectId) return all;
+    return all.filter((site) => {
+      const ids = site.project_ids;
+      if (!ids || ids.length === 0) return true;
+      return ids.includes(filterProjectId);
+    });
+  }, [activeBrowserNode, sitesByBrowser, filterProjectId]);
   const activeSiteNode = treeSites.find((s) => (s.url || s.title || s.label) === treeSiteSel) ?? treeSites[0] ?? null;
   const treeSiteOrigin = activeSiteNode ? activeSiteNode.url || activeSiteNode.title || activeSiteNode.label : "";
   const activeTreeOwnerBrowser = activeBrowserNode?.browser ?? null;
@@ -1139,6 +1159,20 @@ function SitemapPanelInner(props: SitemapPanelProps) {
             </button>
           </div>
 
+          <ProjectFilter
+            value={projectFilter}
+            onChange={(value) => {
+              setProjectFilter(value);
+              // Scope changed: reset lazy tree caches so sites/children refetch under the new project.
+              setTreeRefreshKey((k) => k + 1);
+              setTreeSiteSel("");
+              setDetailNodeId(null);
+              setSelectedNodeIds([]);
+            }}
+            testId="sitemap-project-filter"
+            triggerClassName="h-7 w-[168px] text-[11px]"
+          />
+
           <select
             value={browserFilter}
             onChange={(e) => setBrowserFilter(e.target.value)}
@@ -1168,9 +1202,19 @@ function SitemapPanelInner(props: SitemapPanelProps) {
             >
               {treeSites.map((site) => {
                 const origin = site.url || site.title || site.label;
+                // 全部项目 view: annotate the site with its owning project when known.
+                const projectName =
+                  !filterProjectId && site.project_ids?.length === 1
+                    ? projects.find((p) => p.id === site.project_ids?.[0])?.name
+                    : null;
                 return (
                   <option key={site.id} value={origin}>
                     {site.label || origin}
+                    {projectName
+                      ? ` · ${projectName}`
+                      : !filterProjectId && site.project_ids?.length === 0
+                        ? " · 未归属"
+                        : ""}
                   </option>
                 );
               })}
@@ -1461,6 +1505,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
           <SitemapTreeView
             browserInstance={treeBrowserInstance}
             siteOrigin={treeSiteOrigin}
+            projectId={filterProjectId}
             query={query}
             onlyHidden={onlyHidden}
             includeAssets={includeAssets}
@@ -1481,6 +1526,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
           <SitemapPathList
             browserInstance={treeBrowserInstance}
             siteOrigin={treeSiteOrigin}
+            projectId={filterProjectId}
             query={query}
             onlyHidden={onlyHidden}
             includeAssets={includeAssets}

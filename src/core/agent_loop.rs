@@ -15,6 +15,7 @@ use crate::core::structured::{self, STRUCTURED_OUTPUT_TOOL_NAME};
 use crate::providers::LlmTurnRequest;
 use crate::providers::llm::wait_for_cancel;
 use crate::tools::orchestrator::execute_tool_uses_with_pre_errors;
+use crate::usage::{UsageMeta, UsageSource};
 use anthropic::types::messages::{
     ContentBlock, ContentBlockParam, MessageContentParam, MessageParam, StopReason,
     TextBlockParam, ToolResultBlockParam, ToolUseBlock, Usage,
@@ -200,6 +201,18 @@ pub async fn run_agent_loop(
         }
         turn += 1;
 
+        // Usage attribution for this round's model call (main vs subagent). Built before the
+        // context pipeline and request so it stays alive across the provider future.
+        let usage_meta = build_usage_meta(
+            ctx,
+            if ctx.agent_depth == 0 {
+                UsageSource::ChatMain
+            } else {
+                UsageSource::ChatSubagent
+            },
+            turn,
+        );
+
         // SendMessage inbox: queued user messages are delivered at the start of the round.
         // The main agent also emits an event for each drained message so the session event
         // stream can mark queued user bubbles as delivered.
@@ -274,6 +287,7 @@ pub async fn run_agent_loop(
                     tools: sdk_tools,
                     reasoning_effort: ctx.reasoning_effort.as_deref(),
                     on_retry: Some(&mut on_retry),
+                    usage: usage_meta.as_ref(),
                 },
                 &mut on_text,
                 &mut on_thinking,
@@ -309,6 +323,7 @@ pub async fn run_agent_loop(
             mut message,
             mut stop_reason,
             malformed_tool_calls,
+            ..
         } = response;
         // The API rejects empty text blocks when a message is replayed in history.
         message.content.retain(
@@ -1053,6 +1068,53 @@ async fn wait_for_background_tasks(ctx: &AgentContext) {
     }
 }
 
+/// Build usage attribution metadata for one model call from the current agent context.
+///
+/// Returns `None` when no usage store is attached (CLI / tests without a ledger). Every field
+/// is an owned clone so the caller can keep mutably borrowing `ctx` after the call.
+fn build_usage_meta(ctx: &AgentContext, source: UsageSource, turn: u32) -> Option<UsageMeta> {
+    let store = ctx.usage_store.as_ref()?;
+    let is_main = ctx.agent_depth == 0;
+    let agent_id = if is_main {
+        Some("main".to_string())
+    } else {
+        ctx.task_id
+            .clone()
+            .or_else(|| Some(ctx.caller_id.clone()))
+    };
+    let agent_type = ctx
+        .agent_type
+        .clone()
+        .unwrap_or_else(|| if is_main { "main" } else { "subagent" }.to_string());
+    let parent_agent_id = if is_main {
+        None
+    } else {
+        ctx.tool_ctx.parent_agent.as_ref().and_then(|parent| {
+            parent
+                .caller_id
+                .clone()
+                .or_else(|| parent.tool_ctx.caller_id.clone())
+        })
+    };
+    Some(UsageMeta {
+        store: std::sync::Arc::clone(store),
+        source,
+        actor_id: None,
+        project_id: ctx.tool_ctx.project_id.clone(),
+        project_name: ctx.project_name.clone(),
+        session_id: Some(ctx.session_id.clone()),
+        session_title: ctx.session_title.clone(),
+        run_id: ctx.run_id.clone(),
+        agent_id,
+        agent_type: Some(agent_type),
+        parent_agent_id,
+        task_id: ctx.task_id.clone(),
+        turn: Some(turn),
+        requested_model: ctx.model.clone(),
+        provider_hint: None,
+    })
+}
+
 /// Run the per-request context pipeline (design doc §3.1 step 3, simplified):
 ///
 /// 1. **microcompact** — when the context exceeds 3/4 of the autocompact threshold, clear
@@ -1077,11 +1139,15 @@ async fn prepare_request_context(ctx: &mut AgentContext, turn: u32) {
     }
 
     if ctx.compact.auto_compact {
+        // The summarizer call is attributed to `context.compact` with the same session/project/
+        // agent attribution as this round's chat call.
+        let compact_usage = build_usage_meta(ctx, UsageSource::ContextCompact, turn);
         let outcome = autocompact(
             &mut ctx.messages,
             ctx.llm.as_ref(),
             &ctx.compact,
             ctx.last_context_tokens,
+            compact_usage.as_ref(),
         )
         .await;
         match outcome {
@@ -1259,7 +1325,19 @@ mod tests {
                     let message: Message = serde_json::from_value(message)
                         .map_err(|e| LlmError::new(format!("bad scripted message: {e}")))?;
                     let stop_reason = message.stop_reason.clone();
-                    Ok(LlmTurnResponse { message, stop_reason, malformed_tool_calls: Default::default() })
+                    crate::providers::llm::record_success(
+                        req.usage,
+                        "test-model",
+                        "anthropic",
+                        &message,
+                    );
+                    Ok(LlmTurnResponse {
+                        message,
+                        stop_reason,
+                        malformed_tool_calls: Default::default(),
+                        effective_model: "test-model".into(),
+                        provider: "anthropic".into(),
+                    })
                 }
                 ScriptedReply::MessageWithThinking { thinking, deltas, message } => {
                     for delta in &thinking {
@@ -1271,7 +1349,19 @@ mod tests {
                     let message: Message = serde_json::from_value(message)
                         .map_err(|e| LlmError::new(format!("bad scripted message: {e}")))?;
                     let stop_reason = message.stop_reason.clone();
-                    Ok(LlmTurnResponse { message, stop_reason, malformed_tool_calls: Default::default() })
+                    crate::providers::llm::record_success(
+                        req.usage,
+                        "test-model",
+                        "anthropic",
+                        &message,
+                    );
+                    Ok(LlmTurnResponse {
+                        message,
+                        stop_reason,
+                        malformed_tool_calls: Default::default(),
+                        effective_model: "test-model".into(),
+                        provider: "anthropic".into(),
+                    })
                 }
             }
         }
@@ -1362,6 +1452,47 @@ mod tests {
     // ---------- tests ----------
 
     #[tokio::test]
+    async fn main_agent_records_usage_per_turn() {
+        let dir = crate::agents::testing::TempDir::new("agent-loop-usage-main");
+        let store = crate::usage::UsageStore::open(dir.path().join("usage.jsonl"));
+        let provider = ScriptedProvider::new(vec![ScriptedReply::Message {
+            deltas: vec!["hi".into()],
+            message: message_json(json!([text_block("hi")]), "end_turn"),
+        }]);
+        let mut ctx = test_ctx(provider, 5);
+        ctx.usage_store = Some(Arc::clone(&store));
+        ctx.session_id = "sess-usage-main".into();
+        ctx.tool_ctx.project_id = Some("proj-main".into());
+        ctx.project_name = Some("Project Main".into());
+        ctx.session_title = Some("Session Main".into());
+        ctx.run_id = Some("run-main-1".into());
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 1);
+
+        let records = store.query_all(&crate::usage::UsageFilter::default());
+        assert_eq!(records.len(), 1, "exactly one usage record per successful turn");
+        let record = &records[0];
+        assert_eq!(record.source, UsageSource::ChatMain);
+        assert_eq!(record.agent_id.as_deref(), Some("main"));
+        assert_eq!(record.agent_type.as_deref(), Some("main"));
+        assert_eq!(record.turn, Some(1));
+        assert_eq!(record.model, "test-model");
+        assert_eq!(record.requested_model, "test-model");
+        assert_eq!(record.provider, "anthropic");
+        assert_eq!(record.project_id.as_deref(), Some("proj-main"));
+        assert_eq!(record.project_name.as_deref(), Some("Project Main"));
+        assert_eq!(record.session_id.as_deref(), Some("sess-usage-main"));
+        assert_eq!(record.session_title.as_deref(), Some("Session Main"));
+        assert_eq!(record.run_id.as_deref(), Some("run-main-1"));
+        assert!(record.parent_agent_id.is_none());
+        assert!(record.task_id.is_none());
+        assert_eq!(record.input_tokens, 12);
+        assert_eq!(record.output_tokens, 7);
+    }
+
+    #[tokio::test]
     async fn llm_retry_notices_become_agent_events() {
         struct RetryingProvider;
         #[async_trait]
@@ -1388,7 +1519,13 @@ mod tests {
                 ))
                 .unwrap();
                 let stop_reason = message.stop_reason.clone();
-                Ok(LlmTurnResponse { message, stop_reason, malformed_tool_calls: Default::default() })
+                Ok(LlmTurnResponse {
+                    message,
+                    stop_reason,
+                    malformed_tool_calls: Default::default(),
+                    effective_model: "test-model".into(),
+                    provider: "anthropic".into(),
+                })
             }
         }
 
@@ -3494,6 +3631,8 @@ mod tests {
                             "call_bad".to_string(),
                             "malformed JSON arguments for tool `echo` (id `call_bad`): expected value".to_string(),
                         )]),
+                        effective_model: "test-model".into(),
+                        provider: "anthropic".into(),
                     });
                 }
                 let message: Message = serde_json::from_value(message_json(
@@ -3506,6 +3645,8 @@ mod tests {
                     message,
                     stop_reason,
                     malformed_tool_calls: Default::default(),
+                    effective_model: "test-model".into(),
+                    provider: "anthropic".into(),
                 })
             }
         }

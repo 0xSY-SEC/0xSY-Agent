@@ -25,6 +25,11 @@ export interface VulnRecord {
   related_traffic_ids: number[];
   session_id: string | null;
   owner: string | null;
+  /**
+   * Owning project id. `null` means the record is intentionally unassigned; `undefined` means the
+   * backend predates project support and did not send the field.
+   */
+  project_id?: string | null;
   category: string;
   category_label: string;
   verdict: string;
@@ -87,6 +92,18 @@ export const VULN_VERDICT_KEYS: VulnVerdict[] = VULN_VERDICTS.map((v) => v.value
 
 /** Default snapshot page size for the traffic/chat annotation hook. */
 export const VULN_RECENT_LIMIT = 500;
+
+/**
+ * Base of the synthetic `traffic_id` range used by records created without a captured request
+ * (manual recording outside the traffic library). Mirrors `MANUAL_TRAFFIC_ID_BASE` in `src/vulns.rs`.
+ * Such records have no corresponding traffic entry.
+ */
+export const MANUAL_TRAFFIC_ID_BASE = 1_000_000_000_000;
+
+/** True when `id` is a synthetic manual-record traffic id (no captured traffic behind it). */
+export function isManualTrafficId(id: number): boolean {
+  return Number.isFinite(id) && id >= MANUAL_TRAFFIC_ID_BASE;
+}
 
 export function isVulnCategory(value: unknown): value is VulnCategory {
   return typeof value === "string" && value in CATEGORY_LABEL_MAP;
@@ -276,6 +293,7 @@ export function normalizeVulnRecord(raw: unknown): VulnRecord | null {
     related_traffic_ids: normalizeRelatedIds(raw.related_traffic_ids ?? raw.relatedTrafficIds),
     session_id: nullableString(raw.session_id),
     owner: nullableString(raw.owner),
+    project_id: typeof raw.project_id === "string" ? raw.project_id : raw.project_id === null ? null : undefined,
     category,
     category_label: categoryLabel,
     verdict,
@@ -343,6 +361,8 @@ export function emptyVulnCounts(): VulnCounts {
 
 export interface VulnListParams {
   session_id?: string | null;
+  /** Project scope; omit for all projects (server-side «全部» semantics). */
+  project_id?: string | null;
   traffic_id?: number | null;
   category?: string | null;
   verdict?: string | null;
@@ -371,6 +391,7 @@ export interface VulnListResponse {
 export async function fetchVulns(params: VulnListParams = {}): Promise<VulnListResponse> {
   const search = new URLSearchParams();
   if (params.session_id?.trim()) search.set("session_id", params.session_id.trim());
+  if (params.project_id?.trim()) search.set("project_id", params.project_id.trim());
   if (params.traffic_id !== undefined && params.traffic_id !== null && Number.isFinite(params.traffic_id)) {
     search.set("traffic_id", String(params.traffic_id));
   }
@@ -622,6 +643,8 @@ export function groupVulnsByTraffic(items: VulnRecord[]): Map<number, VulnRecord
 
 export interface VulnFilterMatch {
   session_id?: string | null;
+  /** Exact project scope; drop records from other projects (unassigned records never match). */
+  project_id?: string | null;
   category?: string | null;
   verdict?: string | null;
   q?: string | null;
@@ -631,6 +654,9 @@ export interface VulnFilterMatch {
 export function vulnMatchesFilters(item: VulnRecord, filters: VulnFilterMatch): boolean {
   const session = filters.session_id?.trim();
   if (session && session !== "all" && item.session_id !== session) return false;
+  const project = filters.project_id?.trim();
+  // `undefined` means the backend didn't send project ownership — trust the server-side filter then.
+  if (project && item.project_id !== undefined && item.project_id !== project) return false;
   const category = filters.category?.trim();
   if (category && category !== "all" && item.category !== category) return false;
   const verdict = filters.verdict?.trim();

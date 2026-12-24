@@ -500,6 +500,11 @@ export function VulnsPage() {
     return sessionOptions;
   }, [sessionOptions, sessionFilter]);
 
+  // "全部类型" chip uses the category facet total: category counts are computed with the
+  // category filter dropped (other filters kept), so their sum is the unfiltered-by-category
+  // total rather than the full-filter `total`.
+  const allCategoryCount = Object.values(categories).reduce((sum, n) => sum + n, 0);
+
   // Cross-project views (全部项目 / 未归属 / a pinned project, or no active project) render a
   // project chip on every row; the single-active-project view stays compact.
   const showProjectTags = projectFilter !== PROJECT_FILTER_ACTIVE || !activeProjectId;
@@ -763,7 +768,7 @@ export function VulnsPage() {
               >
                 <span className="inline-flex size-1.5 rounded-full bg-muted-foreground/40" aria-hidden="true" />
                 全部类型
-                <span className="tabular-nums text-muted-foreground">{initialLoading ? "…" : counts.total}</span>
+                <span className="tabular-nums text-muted-foreground">{initialLoading ? "…" : allCategoryCount}</span>
               </button>
               {VULN_CATEGORIES.map((category) => {
                 const selected = categoryFilter === category.value;

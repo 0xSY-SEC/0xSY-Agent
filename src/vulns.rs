@@ -307,7 +307,9 @@ pub struct VulnPatch {
     pub clear: Vec<String>,
 }
 
-/// Filter + pagination for [`VulnStore::list`]. Counts/categories ignore `offset`/`limit`.
+/// Filter + pagination for [`VulnStore::list`]/[`VulnStore::list_with_categories`].
+/// `offset`/`limit` affect only returned items; facet counts ignore them and each drop their
+/// own dimension (`counts` drops `verdict`, `categories` drops `category`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VulnFilter {
     pub session_id: Option<String>,
@@ -335,7 +337,7 @@ impl Default for VulnFilter {
     }
 }
 
-/// Aggregate counts over the filtered (non-paginated) record set.
+/// Aggregate counts by verdict over a filtered (non-paginated) record set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VulnCounts {
     pub total: usize,
@@ -878,46 +880,67 @@ impl VulnStore {
     }
 
     /// List records matching `filter`, sorted newest first (`updated_at` desc, `id` desc).
-    /// Returns `(items after offset/limit, total matches before pagination, counts)`.
+    /// Returns `(items after offset/limit, total matches before pagination, verdict facet counts)`.
+    ///
+    /// `total` applies every filter field. `counts` is a facet: it drops the `verdict` filter
+    /// (keeping all other filters) so selecting a verdict does not zero the other buckets.
     pub fn list(&self, filter: &VulnFilter) -> (Vec<VulnRecord>, usize, VulnCounts) {
         let (items, total, counts, _) = self.list_with_categories(filter);
         (items, total, counts)
     }
 
-    /// Like [`VulnStore::list`] but also returns per-category counts over the filtered
-    /// (non-paginated) set, including zero entries for all canonical categories.
+    /// Like [`VulnStore::list`] but also returns per-category facet counts.
+    ///
+    /// Facet semantics:
+    /// * `items` and `total` apply the full `filter` (including `category` and `verdict`), with
+    ///   `offset`/`limit` applied only to `items`; records sort newest first.
+    /// * `counts` (verdict facet) counts records matching `filter` with `verdict` dropped;
+    ///   `counts.total` is the size of that set (the sum of the four verdict buckets).
+    /// * `categories` (category facet) counts records matching `filter` with `category` dropped,
+    ///   with zero entries for all canonical category keys.
+    ///
+    /// Both facets keep every other filter (`session_id`, `project_id`, `traffic_id`, `q`) and
+    /// ignore `offset`/`limit`.
     pub fn list_with_categories(
         &self,
         filter: &VulnFilter,
     ) -> (Vec<VulnRecord>, usize, VulnCounts, BTreeMap<String, usize>) {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let mut matched: Vec<VulnRecord> = guard
-            .records
-            .iter()
-            .filter(|r| matches_filter(r, filter))
-            .cloned()
-            .collect();
-        let total = matched.len();
-        let mut counts = VulnCounts {
-            total,
-            ..Default::default()
+        let verdict_facet = VulnFilter {
+            verdict: None,
+            ..filter.clone()
         };
+        let category_facet = VulnFilter {
+            category: None,
+            ..filter.clone()
+        };
+        let mut matched: Vec<VulnRecord> = Vec::new();
+        let mut counts = VulnCounts::default();
         let mut categories: BTreeMap<String, usize> = VULN_CATEGORY_KEYS
             .iter()
             .map(|key| (key.to_string(), 0))
             .collect();
-        for record in &matched {
-            match record.verdict.as_str() {
-                "confirmed" => counts.confirmed += 1,
-                "suspected" => counts.suspected += 1,
-                "not_vulnerable" => counts.not_vulnerable += 1,
-                "skipped" => counts.skipped += 1,
-                _ => {}
+        for record in &guard.records {
+            if matches_filter(record, filter) {
+                matched.push(record.clone());
             }
-            if let Some(slot) = categories.get_mut(&record.category) {
-                *slot += 1;
+            if matches_filter(record, &verdict_facet) {
+                counts.total += 1;
+                match record.verdict.as_str() {
+                    "confirmed" => counts.confirmed += 1,
+                    "suspected" => counts.suspected += 1,
+                    "not_vulnerable" => counts.not_vulnerable += 1,
+                    "skipped" => counts.skipped += 1,
+                    _ => {}
+                }
+            }
+            if matches_filter(record, &category_facet) {
+                if let Some(slot) = categories.get_mut(&record.category) {
+                    *slot += 1;
+                }
             }
         }
+        let total = matched.len();
         sort_records(&mut matched);
         let items = if filter.limit == 0 {
             Vec::new()
@@ -930,6 +953,9 @@ impl VulnStore {
     }
 
     /// Counts over all records matching `filter` (ignoring `offset`/`limit`).
+    ///
+    /// This applies `filter` as given and does not drop `verdict`; pass
+    /// `VulnFilter { verdict: None, ..filter.clone() }` for verdict facet counts.
     pub fn counts(&self, filter: &VulnFilter) -> VulnCounts {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let mut counts = VulnCounts::default();
@@ -946,7 +972,11 @@ impl VulnStore {
         counts
     }
 
-    /// Per-category counts over all records matching `filter` (ignoring pagination).
+    /// Per-category counts over all records matching `filter` (ignoring pagination), including
+    /// zero entries for all canonical categories.
+    ///
+    /// This applies `filter` as given and does not drop `category`; pass
+    /// `VulnFilter { category: None, ..filter.clone() }` for category facet counts.
     pub fn category_counts(&self, filter: &VulnFilter) -> BTreeMap<String, usize> {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let mut categories: BTreeMap<String, usize> = VULN_CATEGORY_KEYS
@@ -1324,20 +1354,61 @@ mod tests {
         assert_eq!(cats["csrf"], 1);
         assert_eq!(cats["ssrf"], 0);
 
+        // Facets: `total`/`items` honor category, verdict counts keep category (drop only
+        // verdict), category counts drop category and show the full distribution.
         let by_cat = VulnFilter { category: Some("sqli".into()), ..Default::default() };
         let (items, total, counts, cats) = store.list_with_categories(&by_cat);
         assert_eq!(total, 2);
         assert_eq!(items.len(), 2);
-        assert_eq!(counts.total, 2);
-        assert_eq!(cats["sqli"], 2);
-        assert_eq!(cats["xss"], 0);
         assert!(items.iter().all(|r| r.category == "sqli"));
+        assert_eq!(counts.total, 2);
+        assert_eq!(counts.confirmed, 1);
+        assert_eq!(counts.not_vulnerable, 1);
+        assert_eq!(counts.suspected, 0);
+        assert_eq!(cats["sqli"], 2);
+        assert_eq!(cats["xss"], 1);
+        assert_eq!(cats["csrf"], 1);
+        assert_eq!(cats["ssrf"], 0);
 
         let by_verdict = VulnFilter { verdict: Some("confirmed".into()), ..Default::default() };
         let (items, total, counts) = store.list(&by_verdict);
         assert_eq!(total, 1);
         assert_eq!(items[0].id, r1.id);
         assert_eq!(counts.confirmed, 1);
+        // Verdict facet drops `verdict` (all four buckets stay populated); category facet keeps
+        // `verdict`, so only confirmed categories are counted.
+        let (items, total, counts, cats) = store.list_with_categories(&by_verdict);
+        assert_eq!(total, 1);
+        assert_eq!(items[0].id, r1.id);
+        assert_eq!(counts, store.counts(&VulnFilter::default()));
+        assert_eq!(counts.total, 4);
+        assert_eq!(counts.confirmed, 1);
+        assert_eq!(counts.suspected, 1);
+        assert_eq!(counts.not_vulnerable, 1);
+        assert_eq!(counts.skipped, 1);
+        assert_eq!(cats["sqli"], 1);
+        assert_eq!(cats["xss"], 0);
+        assert_eq!(cats["csrf"], 0);
+        assert_eq!(cats.len(), 11);
+
+        // Combined filters: each facet drops only its own dimension, keeping the other.
+        let combined = VulnFilter {
+            category: Some("sqli".into()),
+            verdict: Some("confirmed".into()),
+            ..Default::default()
+        };
+        let (items, total, counts, cats) = store.list_with_categories(&combined);
+        assert_eq!(total, 1);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, r1.id);
+        assert_eq!(counts.total, 2);
+        assert_eq!(counts.confirmed, 1);
+        assert_eq!(counts.not_vulnerable, 1);
+        assert_eq!(counts.suspected, 0);
+        assert_eq!(counts.skipped, 0);
+        assert_eq!(cats["sqli"], 1);
+        assert_eq!(cats["xss"], 0);
+        assert_eq!(cats["csrf"], 0);
 
         let by_session = VulnFilter { session_id: Some("sess-2".into()), ..Default::default() };
         let (items, total, _) = store.list(&by_session);

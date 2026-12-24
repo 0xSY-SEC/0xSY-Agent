@@ -4,8 +4,11 @@
 //!   `limit` defaults to 200 and is clamped to `1..=500`; invalid numeric/known-enum params -> 400
 //!   `{"error":"..."}`. Response:
 //!   `{"ok":true,"items":[...],"total":N,"offset":0,"limit":200,"counts":{...},"categories":{...}}`
-//!   where `total`, `counts` (by verdict) and `categories` (all 11 canonical keys) are computed
-//!   over the filtered set ignoring `offset`/`limit`.
+//!   where `total` is the full-filter match count (ignoring `offset`/`limit`) and
+//!   `counts`/`categories` are facet counts: `counts` (by verdict) is computed with the
+//!   `verdict` filter dropped, and `categories` (all 11 canonical keys, including zeros) with
+//!   the `category` filter dropped — both keep every other filter (`session_id`, `project_id`,
+//!   `traffic_id`, `q`) and ignore `offset`/`limit`.
 //! * `GET /api/vulns/stream` — SSE (`data:` frames, unnamed events): initial
 //!   `{"type":"vulns","action":"hello","counts":{...}}`, then `new`/`update`/`delete`/`clear`.
 //! * `GET /api/vulns/{id}` — record or 404; non-numeric id -> 400.
@@ -1001,13 +1004,54 @@ mod tests {
         assert_eq!(v["categories"]["xss"], 1);
         assert_eq!(v["categories"]["ssrf"], 0);
 
+        let (_, _, body) = send(&app, get("/api/vulns?category=sqli")).await;
+        let v = body_json(&body);
+        assert_eq!(v["total"], 2);
+        assert_eq!(v["items"].as_array().unwrap().len(), 2);
+        // Verdict facet keeps category: sqli has one confirmed + one not_vulnerable.
+        assert_eq!(v["counts"]["total"], 2);
+        assert_eq!(v["counts"]["confirmed"], 1);
+        assert_eq!(v["counts"]["not_vulnerable"], 1);
+        assert_eq!(v["counts"]["suspected"], 0);
+        assert_eq!(v["counts"]["skipped"], 0);
+        // Category facet drops category: unfiltered distribution stays visible.
+        assert_eq!(v["categories"]["sqli"], 2);
+        assert_eq!(v["categories"]["xss"], 1);
+        assert_eq!(v["categories"]["csrf"], 1);
+        assert_eq!(v["categories"]["ssrf"], 0);
+        assert_eq!(v["categories"].as_object().unwrap().len(), 11);
+
+        let (_, _, body) = send(&app, get("/api/vulns?verdict=confirmed")).await;
+        let v = body_json(&body);
+        assert_eq!(v["total"], 1);
+        assert_eq!(v["items"].as_array().unwrap().len(), 1);
+        // Verdict facet drops verdict: all four buckets over the unfiltered set.
+        assert_eq!(v["counts"]["total"], 4);
+        assert_eq!(v["counts"]["confirmed"], 1);
+        assert_eq!(v["counts"]["suspected"], 1);
+        assert_eq!(v["counts"]["not_vulnerable"], 1);
+        assert_eq!(v["counts"]["skipped"], 1);
+        // Category facet keeps verdict: only the confirmed record contributes.
+        assert_eq!(v["categories"]["sqli"], 1);
+        assert_eq!(v["categories"]["xss"], 0);
+        assert_eq!(v["categories"]["csrf"], 0);
+        assert_eq!(v["categories"]["ssrf"], 0);
+
         let (_, _, body) = send(&app, get("/api/vulns?category=sqli&verdict=confirmed")).await;
         let v = body_json(&body);
         assert_eq!(v["total"], 1);
         assert_eq!(v["items"][0]["category"], "sqli");
-        assert_eq!(v["counts"]["total"], 1);
+        // Verdict facet drops verdict but keeps category=sqli.
+        assert_eq!(v["counts"]["total"], 2);
+        assert_eq!(v["counts"]["confirmed"], 1);
+        assert_eq!(v["counts"]["not_vulnerable"], 1);
+        assert_eq!(v["counts"]["suspected"], 0);
+        assert_eq!(v["counts"]["skipped"], 0);
+        // Category facet drops category but keeps verdict=confirmed.
         assert_eq!(v["categories"]["sqli"], 1);
         assert_eq!(v["categories"]["xss"], 0);
+        assert_eq!(v["categories"]["csrf"], 0);
+        assert_eq!(v["categories"]["ssrf"], 0);
 
         let (_, _, body) = send(&app, get("/api/vulns?session_id=sess-2")).await;
         let v = body_json(&body);
@@ -1018,16 +1062,34 @@ mod tests {
         let v = body_json(&body);
         assert_eq!(v["total"], 1);
         assert_eq!(v["items"][0]["category"], "xss");
+        assert_eq!(v["counts"]["total"], 1);
+        assert_eq!(v["counts"]["suspected"], 1);
+        assert_eq!(v["categories"]["xss"], 1);
+        assert_eq!(v["categories"]["sqli"], 0);
 
         let (_, _, body) = send(&app, get(&format!("/api/vulns?traffic_id={t2}&category=sqli"))).await;
         let v = body_json(&body);
         assert_eq!(v["total"], 1);
         assert_eq!(v["items"][0]["verdict"], "not_vulnerable");
+        // Both facets keep traffic_id=t2; category facet drops category -> t2 has sqli + csrf.
+        assert_eq!(v["counts"]["total"], 1);
+        assert_eq!(v["counts"]["not_vulnerable"], 1);
+        assert_eq!(v["categories"]["sqli"], 1);
+        assert_eq!(v["categories"]["csrf"], 1);
+        assert_eq!(v["categories"]["xss"], 0);
 
         // Related traffic annotation is found via traffic_id too.
         let (_, _, body) = send(&app, get(&format!("/api/vulns?traffic_id={t1}&category=sqli"))).await;
         let v = body_json(&body);
         assert_eq!(v["total"], 2);
+        // Counts facet keeps traffic_id=t1 + category=sqli (confirmed + not_vulnerable).
+        assert_eq!(v["counts"]["total"], 2);
+        assert_eq!(v["counts"]["confirmed"], 1);
+        assert_eq!(v["counts"]["not_vulnerable"], 1);
+        // Category facet keeps traffic_id=t1 (primary or related) and drops category.
+        assert_eq!(v["categories"]["sqli"], 2);
+        assert_eq!(v["categories"]["xss"], 1);
+        assert_eq!(v["categories"]["csrf"], 0);
 
         // Pagination does not change total/counts/categories.
         let (_, _, body) = send(&app, get("/api/vulns?limit=2&offset=1")).await;

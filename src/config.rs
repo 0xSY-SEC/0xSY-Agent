@@ -72,6 +72,13 @@ pub const DEFAULT_AGENT_BACKGROUND_DEFAULT: bool = true;
 /// the run (overridable through settings or `OXSY_WAIT_BACKGROUND_ON_END`; web sessions force
 /// this to `false` so the session supervisor auto-continues on task completion instead).
 pub const DEFAULT_WAIT_BACKGROUND_ON_END: bool = true;
+/// Default maximum number of model turns for a subagent when neither the `agent` tool
+/// parameter nor the agent definition's frontmatter sets one (overridable through settings or
+/// `OXSY_SUBAGENT_MAX_TURNS`).
+pub const DEFAULT_SUBAGENT_MAX_TURNS: u32 = 50;
+/// Maximum accepted `subagent_max_turns` (settings / `OXSY_SUBAGENT_MAX_TURNS` / the
+/// `agent` tool's `max_turns` parameter).
+pub const MAX_SUBAGENT_MAX_TURNS: u32 = 500;
 /// Default number of LLM request retries after the first failed attempt (`0` disables
 /// retries; overridable through settings or `OXSY_LLM_MAX_RETRIES`).
 pub const DEFAULT_LLM_MAX_RETRIES: usize = 4;
@@ -191,6 +198,10 @@ pub struct FileSettings {
     pub agent_background_default: Option<bool>,
     /// Wait for background tasks at `end_turn` before finishing a run (default true).
     pub wait_background_on_end: Option<bool>,
+    /// Default maximum number of model turns for a subagent when its definition and the
+    /// `agent` call do not set `max_turns` (default 50; range 1..=500;
+    /// `OXSY_SUBAGENT_MAX_TURNS`).
+    pub subagent_max_turns: Option<u32>,
     /// LLM retry attempts after a retryable failure (default 4; 0 = no retries).
     pub llm_max_retries: Option<usize>,
     /// Base exponential backoff delay in ms (default 500).
@@ -355,6 +366,10 @@ pub struct Config {
     /// Whether the main loop waits for background tasks at `end_turn` and injects their
     /// `<task-notification>` messages before finishing the run (default true).
     pub wait_background_on_end: bool,
+    /// Default maximum number of model turns for a subagent when neither the definition's
+    /// `max_turns` frontmatter nor the `agent` call's `max_turns` parameter sets one
+    /// (default 50; range 1..=500).
+    pub subagent_max_turns: u32,
     /// Number of LLM request retries after the first failed attempt (`0` disables retries).
     pub llm_max_retries: usize,
     /// Base exponential backoff delay in milliseconds (default 500).
@@ -494,6 +509,7 @@ impl Default for Config {
             async_task_wait_timeout_ms: DEFAULT_ASYNC_TASK_WAIT_TIMEOUT_MS,
             agent_background_default: DEFAULT_AGENT_BACKGROUND_DEFAULT,
             wait_background_on_end: DEFAULT_WAIT_BACKGROUND_ON_END,
+            subagent_max_turns: DEFAULT_SUBAGENT_MAX_TURNS,
             llm_max_retries: DEFAULT_LLM_MAX_RETRIES,
             llm_retry_base_ms: DEFAULT_LLM_RETRY_BASE_MS,
             llm_retry_max_ms: DEFAULT_LLM_RETRY_MAX_MS,
@@ -882,6 +898,16 @@ impl Config {
             if let Some(value) = layer.wait_background_on_end {
                 cfg.wait_background_on_end = value;
             }
+            if let Some(value) = layer.subagent_max_turns {
+                validate_setting_range(
+                    "subagent_max_turns",
+                    value,
+                    1,
+                    MAX_SUBAGENT_MAX_TURNS,
+                    "an integer between 1 and 500",
+                )?;
+                cfg.subagent_max_turns = value;
+            }
             if let Some(value) = layer.llm_max_retries {
                 validate_setting_range(
                     "llm_max_retries",
@@ -1202,6 +1228,15 @@ impl Config {
         }
         if let Some(value) = parse_env_bool(&env, "OXSY_WAIT_BACKGROUND_ON_END")? {
             cfg.wait_background_on_end = value;
+        }
+        if let Some(value) = parse_env_range(
+            &env,
+            "OXSY_SUBAGENT_MAX_TURNS",
+            1,
+            MAX_SUBAGENT_MAX_TURNS,
+            "an integer between 1 and 500",
+        )? {
+            cfg.subagent_max_turns = value;
         }
         if let Some(value) = parse_env_range(
             &env,
@@ -1676,6 +1711,8 @@ mod tests {
         assert_eq!(cfg.async_task_wait_timeout_ms, 600_000);
         assert!(cfg.agent_background_default);
         assert!(cfg.wait_background_on_end);
+        assert_eq!(cfg.subagent_max_turns, DEFAULT_SUBAGENT_MAX_TURNS);
+        assert_eq!(cfg.subagent_max_turns, 50);
         assert_eq!(cfg.llm_max_retries, 4);
         assert_eq!(cfg.llm_retry_base_ms, 500);
         assert_eq!(cfg.llm_retry_max_ms, 15_000);
@@ -1867,6 +1904,58 @@ mod tests {
         let parsed = read_settings_file(&path).unwrap().unwrap();
         assert_eq!(parsed.agent_background_default, Some(false));
         assert_eq!(parsed.wait_background_on_end, Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subagent_max_turns_loads_from_settings_and_env_and_validates_range() {
+        // Default 50.
+        let cfg = Config::resolve(Path::new("/tmp"), None, None, no_env).unwrap();
+        assert_eq!(cfg.subagent_max_turns, DEFAULT_SUBAGENT_MAX_TURNS);
+        assert_eq!(cfg.subagent_max_turns, 50);
+
+        // Settings file keys are recognized; project overrides user.
+        let user = FileSettings { subagent_max_turns: Some(25), ..FileSettings::default() };
+        let project = FileSettings { subagent_max_turns: Some(30), ..FileSettings::default() };
+        let cfg = Config::resolve(Path::new("/tmp"), Some(&user), Some(&project), no_env).unwrap();
+        assert_eq!(cfg.subagent_max_turns, 30);
+        let cfg = Config::resolve(Path::new("/tmp"), Some(&user), None, no_env).unwrap();
+        assert_eq!(cfg.subagent_max_turns, 25);
+
+        // Environment overrides settings files (boundary values accepted).
+        for raw in ["1", "500"] {
+            let env = |name: &str| (name == "OXSY_SUBAGENT_MAX_TURNS").then(|| raw.to_string());
+            let cfg = Config::resolve(Path::new("/tmp"), Some(&project), None, env).unwrap();
+            assert_eq!(cfg.subagent_max_turns, raw.parse::<u32>().unwrap());
+        }
+        let env = |name: &str| match name {
+            "OXSY_SUBAGENT_MAX_TURNS" => Some(" 42 ".to_string()),
+            _ => None,
+        };
+        let cfg = Config::resolve(Path::new("/tmp"), Some(&project), None, env).unwrap();
+        assert_eq!(cfg.subagent_max_turns, 42);
+
+        // Invalid env values (0, above cap, non-integer) are rejected.
+        for raw in ["0", "501", "many", "-1"] {
+            let env = |name: &str| (name == "OXSY_SUBAGENT_MAX_TURNS").then(|| raw.to_string());
+            let err = Config::resolve(Path::new("/tmp"), None, None, env).unwrap_err();
+            assert!(err.to_string().contains("OXSY_SUBAGENT_MAX_TURNS"), "{raw}: {err}");
+        }
+
+        // Invalid settings file values are rejected.
+        for value in [0u32, 501] {
+            let layer = FileSettings { subagent_max_turns: Some(value), ..FileSettings::default() };
+            let err = Config::resolve(Path::new("/tmp"), Some(&layer), None, no_env).unwrap_err();
+            assert!(err.to_string().contains("subagent_max_turns"), "{value}: {err}");
+        }
+
+        // JSON key parses from a settings file.
+        let dir = std::env::temp_dir().join(format!("oxsy-config-subagent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"subagent_max_turns":77}"#).unwrap();
+        let parsed = read_settings_file(&path).unwrap().unwrap();
+        assert_eq!(parsed.subagent_max_turns, Some(77));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

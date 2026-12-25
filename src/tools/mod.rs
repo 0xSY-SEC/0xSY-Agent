@@ -20,6 +20,8 @@ pub mod task_output;
 pub mod task_stop;
 pub mod tool_search;
 pub mod traffic;
+pub mod update_plan;
+pub mod update_topology;
 pub(crate) mod util;
 #[cfg(test)]
 mod tab_isolation_tests;
@@ -50,4 +52,6 @@ pub use task_output::TaskOutputTool;
 pub use task_stop::TaskStopTool;
 pub use tool_search::{TOOL_SEARCH_NAME, ToolSearchTool};
 pub use traffic::{TrafficAnnotateTool, TrafficGetTool, TrafficQueryTool, TrafficReplayTool};
+pub use update_plan::{UPDATE_PLAN_TOOL_NAME, UpdatePlanTool};
+pub use update_topology::{UPDATE_TOPOLOGY_TOOL_NAME, UpdateTopologyTool};
 pub use util::prune_tool_outputs;

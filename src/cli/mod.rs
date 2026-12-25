@@ -26,6 +26,37 @@ impl EventPrinter {
             AgentEvent::ThinkingDelta { .. } => {}
             AgentEvent::SubagentEvent { .. } => {}
             AgentEvent::InboxMessage { .. } => {}
+            AgentEvent::PlanUpdate { plan } => {
+                self.end_line();
+                let total = plan.items.len();
+                let done = plan
+                    .items
+                    .iter()
+                    .filter(|item| item.status == crate::plan::PlanStatus::Completed)
+                    .count();
+                if total == 0 {
+                    eprintln!("[plan] cleared");
+                } else if let Some((index, item)) = plan
+                    .items
+                    .iter()
+                    .enumerate()
+                    .find(|(_, item)| item.status == crate::plan::PlanStatus::InProgress)
+                {
+                    eprintln!("[plan] {done}/{total} · in progress {}: {}", index + 1, item.step);
+                } else {
+                    eprintln!("[plan] {done}/{total}");
+                }
+            }
+            AgentEvent::TopologyUpdate { topology } => {
+                self.end_line();
+                let nodes = topology.nodes.len();
+                let edges = topology.edges.len();
+                if nodes == 0 && edges == 0 {
+                    eprintln!("[topology] cleared");
+                } else {
+                    eprintln!("[topology] {nodes} nodes · {edges} edges");
+                }
+            }
             AgentEvent::LlmRetry { attempt, max_attempts, delay_ms, reason, model, phase } => {
                 self.end_line();
                 if phase == "fallback" {

@@ -7,6 +7,7 @@ import {
   isValidReasoningLevel,
   normalizeReasoningLevels,
 } from "./models";
+import { normalizePlan } from "./plan";
 import type {
   AgentTask,
   AgentTaskStatus,
@@ -303,6 +304,7 @@ export async function getSession(id: string): Promise<SessionDetail> {
   const projectId = typeof data.project_id === "string" ? data.project_id.trim() : "";
   const projectName = typeof data.project_name === "string" ? data.project_name.trim() : "";
   const cwd = typeof data.cwd === "string" ? data.cwd.trim() : "";
+  const plan = normalizePlan(data.plan);
   return {
     id: String(data.id ?? id),
     title: typeof data.title === "string" ? data.title : "",
@@ -320,6 +322,7 @@ export async function getSession(id: string): Promise<SessionDetail> {
     ...(cwd ? { cwd } : {}),
     ...(typeof data.running === "boolean" ? { running: data.running } : {}),
     ...(typeof data.has_pending === "boolean" ? { has_pending: data.has_pending } : {}),
+    plan,
   };
 }
 

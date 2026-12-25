@@ -174,7 +174,7 @@ async fn main() -> ExitCode {
         mcp
     };
 
-    // Coordinator mode: keep only the four delegation tools, preserving registration order.
+    // Coordinator mode: keep only the delegation/planning tools, preserving registration order.
     // File, shell, search, skill, task-creation and MCP tools are all removed.
     if config.coordinator_mode {
         registry = registry.filter_to_names(oxsy_agent::prompts::COORDINATOR_TOOL_NAMES);

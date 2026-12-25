@@ -23,7 +23,7 @@ import { errorMessage, isAbortError } from "@/lib/utils";
 
 export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const navigate = useAppNavigate();
-  const { sessions, projects, activeProjectId, activeProject, setActiveProject } = useAppStore();
+  const { sessions, projects, activeProjectId, activeProject } = useAppStore();
   const { resolvedTheme, setTheme } = useTheme();
   const [query, setQuery] = React.useState("");
   const [searchResults, setSearchResults] = React.useState<SessionSearchResult[]>([]);
@@ -106,12 +106,15 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
 
   const openSession = React.useCallback(
     (id: string, projectId?: string | null) => {
-      if (projectId && projectId !== activeProjectId) setActiveProject(projectId, { syncUrl: false });
+      // Navigate directly with both params; ChatPage adopts the session's project from
+      // `GET /api/sessions/{id}` once the route commits. Switching the active project here first
+      // would make ChatPage's project-switch effect reset the current session (and overwrite its
+      // history entry) while Next is still fetching the RSC payload for this navigation.
       const params = new URLSearchParams({ session: id });
       if (projectId) params.set("project", projectId);
       go(`/chat?${params.toString()}`);
     },
-    [activeProjectId, go, setActiveProject],
+    [go],
   );
 
   // Draft-style new chat: open /chat in draft mode (the ChatPage creates the session on first send).

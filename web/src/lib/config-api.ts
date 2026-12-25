@@ -10,6 +10,7 @@ export interface AppConfig {
   permission_mode: string;
   reasoning_effort: string;
   max_turns: number;
+  subagent_max_turns: number;
   max_tokens: number;
   auto_compact: boolean;
   microcompact: boolean;
@@ -31,6 +32,7 @@ export const CONFIG_PATCH_KEYS = [
   "permission_mode",
   "reasoning_effort",
   "max_turns",
+  "subagent_max_turns",
   "max_tokens",
   "auto_compact",
   "microcompact",
@@ -93,6 +95,7 @@ export function normalizeAppConfig(raw: unknown): AppConfig {
     permission_mode: str(data.permission_mode, "bypassPermissions"),
     reasoning_effort: str(data.reasoning_effort, "none"),
     max_turns: num(data.max_turns, 50),
+    subagent_max_turns: num(data.subagent_max_turns, 50),
     max_tokens: num(data.max_tokens, 16000),
     auto_compact: bool(data.auto_compact, true),
     microcompact: bool(data.microcompact, true),

@@ -91,6 +91,10 @@ pub struct AgentContext {
     /// Whether the `agent` tool launches subagents in the background by default when the
     /// call omits `run_in_background` (from [`Config::agent_background_default`]).
     pub agent_background_default: bool,
+    /// Default maximum number of model turns for a subagent when neither the agent
+    /// definition's `max_turns` frontmatter nor the `agent` call's `max_turns` parameter
+    /// sets one (from [`Config::subagent_max_turns`]; default 50).
+    pub subagent_max_turns: u32,
     /// Whether the main loop waits for background tasks at `end_turn` and injects their
     /// notifications before finishing the run (from [`Config::wait_background_on_end`]).
     /// Web sessions force this to `false`; the session supervisor auto-continues instead.
@@ -257,6 +261,7 @@ impl AgentContext {
             inbox: None,
             async_task_wait_timeout_ms: cfg.async_task_wait_timeout_ms,
             agent_background_default: cfg.agent_background_default,
+            subagent_max_turns: cfg.subagent_max_turns,
             wait_background_on_end: cfg.wait_background_on_end,
             session_id: initial_session_id,
             caller_id: "main".to_string(),
@@ -915,10 +920,13 @@ mod tests {
         );
         assert!(defaults.agent_background_default, "background-by-default is on by default");
         assert!(defaults.wait_background_on_end, "wait at end_turn is on by default");
+        assert_eq!(defaults.subagent_max_turns, crate::config::DEFAULT_SUBAGENT_MAX_TURNS);
+        assert_eq!(defaults.subagent_max_turns, 50);
 
         let cfg = Config {
             agent_background_default: false,
             wait_background_on_end: false,
+            subagent_max_turns: 17,
             ..cfg_for(dir.path())
         };
         let ctx = AgentContext::from_config(
@@ -928,10 +936,12 @@ mod tests {
         );
         assert!(!ctx.agent_background_default);
         assert!(!ctx.wait_background_on_end);
+        assert_eq!(ctx.subagent_max_turns, 17);
         let env = ctx.execution_env();
         let parent = env.tool_ctx.parent_agent.as_ref().expect("parent snapshot attached");
         assert!(!parent.agent_background_default);
         assert!(!parent.wait_background_on_end);
+        assert_eq!(parent.subagent_max_turns, 17);
     }
 
     #[test]

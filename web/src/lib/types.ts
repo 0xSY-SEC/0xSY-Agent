@@ -118,6 +118,25 @@ export interface SessionDetail {
   running?: boolean;
   /** True when the session has a queued message waiting for the next turn. */
   has_pending?: boolean;
+  /** Main agent's numbered task plan (`GET /api/sessions/{id}`; absent/null when none). */
+  plan?: SessionPlan | null;
+}
+
+/** Status of one numbered plan step (main agent `update_plan` tool). */
+export type PlanItemStatus = "pending" | "in_progress" | "completed";
+
+/** One numbered step of the main agent's session plan. */
+export interface PlanItem {
+  step: string;
+  status: PlanItemStatus;
+  /** Optional short progress / result note. */
+  note?: string | null;
+}
+
+/** Main agent's full ordered task plan for one session. */
+export interface SessionPlan {
+  items: PlanItem[];
+  updated_at_ms?: number;
 }
 
 export interface Usage {
@@ -298,6 +317,15 @@ export interface TasksEvent {
   tasks?: unknown[];
 }
 
+/** Main agent's numbered task plan snapshot; replaces the previous plan (empty items clears). */
+export interface PlanEvent {
+  type: "plan";
+  seq?: number;
+  run_id?: string;
+  items?: PlanItem[];
+  updated_at_ms?: number;
+}
+
 /** Lightweight non-blocking LLM retry / fallback-model notice (not a timeline error bubble). */
 export interface LlmRetryEvent {
   type: "llm_retry";
@@ -345,6 +373,7 @@ export type SseEvent =
   | RunStartEvent
   | UserMessageEvent
   | TasksEvent
+  | PlanEvent
   | LlmRetryEvent
   | SessionMetaEvent;
 

@@ -41,11 +41,12 @@ static SETTINGS_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Whitelist of settings keys accepted by `PUT /api/config` and written to `settings.json`
 /// (every key matches its `FileSettings` field name). `cwd` is read-only and intentionally absent.
-pub const WHITELIST_KEYS: [&str; 18] = [
+pub const WHITELIST_KEYS: [&str; 19] = [
     "model",
     "permission_mode",
     "reasoning_effort",
     "max_turns",
+    "subagent_max_turns",
     "max_tokens",
     "auto_compact",
     "microcompact",
@@ -70,6 +71,7 @@ pub struct ConfigJson {
     pub permission_mode: String,
     pub reasoning_effort: String,
     pub max_turns: u32,
+    pub subagent_max_turns: u32,
     pub max_tokens: i64,
     pub auto_compact: bool,
     pub microcompact: bool,
@@ -97,6 +99,7 @@ impl ConfigJson {
                 .clone()
                 .unwrap_or_else(|| crate::config::DEFAULT_REASONING_EFFORT.to_string()),
             max_turns: cfg.max_turns,
+            subagent_max_turns: cfg.subagent_max_turns,
             max_tokens: cfg.max_tokens,
             auto_compact: cfg.auto_compact,
             microcompact: cfg.microcompact,
@@ -169,6 +172,15 @@ fn validate_value(key: &str, value: &Value) -> Result<Value, String> {
             Some(v) => Ok(json!(v)),
             None => Err("max_turns must be an integer >= 1".to_string()),
         },
+        "subagent_max_turns" => {
+            let max = u64::from(crate::config::MAX_SUBAGENT_MAX_TURNS);
+            match value.as_u64().filter(|v| *v >= 1 && *v <= max) {
+                Some(v) => Ok(json!(v)),
+                None => Err(format!(
+                    "subagent_max_turns must be an integer between 1 and {max}"
+                )),
+            }
+        }
         "max_tokens" => match value.as_i64().filter(|v| *v >= 256) {
             Some(v) => Ok(json!(v)),
             None => Err("max_tokens must be an integer >= 256".to_string()),
@@ -265,6 +277,15 @@ pub fn apply_settings_map_to_config(base: &mut Config, map: &Map<String, Value>)
             "max_turns" => {
                 if let Some(n) = value.as_u64().and_then(|n| u32::try_from(n).ok()) {
                     base.max_turns = n;
+                }
+            }
+            "subagent_max_turns" => {
+                if let Some(n) = value
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| (1..=crate::config::MAX_SUBAGENT_MAX_TURNS).contains(n))
+                {
+                    base.subagent_max_turns = n;
                 }
             }
             "max_tokens" => {
@@ -465,6 +486,12 @@ where
     }
     if let Some(v) = get(&env, "OXSY_MAX_TURNS").and_then(|r| r.parse::<u32>().ok()) {
         map.insert("max_turns".into(), json!(v));
+    }
+    if let Some(v) = get(&env, "OXSY_SUBAGENT_MAX_TURNS")
+        .and_then(|r| r.parse::<u32>().ok())
+        .filter(|v| (1..=crate::config::MAX_SUBAGENT_MAX_TURNS).contains(v))
+    {
+        map.insert("subagent_max_turns".into(), json!(v));
     }
     if let Some(v) = get(&env, "OXSY_MAX_TOKENS").and_then(|r| r.parse::<i64>().ok()) {
         map.insert("max_tokens".into(), json!(v));
@@ -800,6 +827,7 @@ mod tests {
             "permission_mode",
             "reasoning_effort",
             "max_turns",
+            "subagent_max_turns",
             "max_tokens",
             "auto_compact",
             "microcompact",
@@ -845,6 +873,7 @@ mod tests {
             "permission_mode": "plan",
             "reasoning_effort": "high",
             "max_turns": 9,
+            "subagent_max_turns": 77,
             "max_tokens": 4096,
             "auto_compact": false,
             "microcompact": true,
@@ -883,6 +912,7 @@ mod tests {
         assert_eq!(fs.model.as_deref(), Some("new-model"));
         assert_eq!(fs.permission_mode, Some(PermissionMode::Plan));
         assert_eq!(fs.max_turns, Some(9));
+        assert_eq!(fs.subagent_max_turns, Some(77));
         assert_eq!(fs.llm_retry_max_ms, Some(5_000));
         assert_eq!(
             fs.llm_fallback_models.unwrap(),
@@ -895,6 +925,7 @@ mod tests {
         assert_eq!(effective.permission_mode, PermissionMode::Plan);
         assert_eq!(effective.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(effective.max_turns, 9);
+        assert_eq!(effective.subagent_max_turns, 77);
         assert!(!effective.memory_auto_extract);
         assert!(!effective.memory_auto_consolidate);
         assert_eq!(effective.browser_idle_timeout_ms, 0);
@@ -908,7 +939,49 @@ mod tests {
         apply_settings_map_to_config(&mut pure, &validate_patch(&patch).unwrap());
         assert_eq!(pure.model, "new-model");
         assert_eq!(pure.max_turns, 9);
+        assert_eq!(pure.subagent_max_turns, 77);
         assert_eq!(pure.cwd, base.cwd);
+    }
+
+    #[test]
+    fn subagent_max_turns_env_and_patch_roundtrip() {
+        let dir = TempDir::new("cfg-subagent-turns");
+        let settings_path = dir.path().join("home").join("settings.json");
+        let base = base_config(&dir);
+
+        // Environment override is picked up by the effective config view.
+        let env_cfg = effective_config_with_env(&base, &settings_path, |name| {
+            (name == "OXSY_SUBAGENT_MAX_TURNS").then(|| "33".to_string())
+        });
+        assert_eq!(env_cfg.subagent_max_turns, 33);
+        // Out-of-range env value is ignored by the lenient env map (Config::resolve rejects it).
+        let bad_env = effective_config_with_env(&base, &settings_path, |name| {
+            (name == "OXSY_SUBAGENT_MAX_TURNS").then(|| "501".to_string())
+        });
+        assert_eq!(bad_env.subagent_max_turns, 50);
+
+        let patch: Map<String, Value> = serde_json::from_value(json!({"subagent_max_turns": 64})).unwrap();
+        let clean = validate_patch(&patch).unwrap();
+        write_user_settings(&settings_path, &clean).unwrap();
+        let saved = effective_config_with_env(&base, &settings_path, |_| None);
+        assert_eq!(saved.subagent_max_turns, 64);
+        let from_json = ConfigJson::from_config(&saved);
+        assert_eq!(from_json.subagent_max_turns, 64);
+
+        // 0, above-cap and non-integer values are rejected by validate_patch.
+        for bad in [
+            json!({"subagent_max_turns": 0}),
+            json!({"subagent_max_turns": 501}),
+            json!({"subagent_max_turns": -5}),
+            json!({"subagent_max_turns": 2.5}),
+            json!({"subagent_max_turns": "50"}),
+        ] {
+            assert!(validate_patch(bad.as_object().unwrap()).is_err(), "should reject {bad}");
+        }
+        // Boundary values accepted.
+        for good in [json!({"subagent_max_turns": 1}), json!({"subagent_max_turns": 500})] {
+            assert!(validate_patch(good.as_object().unwrap()).is_ok(), "should accept {good}");
+        }
     }
 
     #[test]
@@ -919,6 +992,11 @@ mod tests {
             json!({"max_turns": 0}),
             json!({"max_turns": -2}),
             json!({"max_turns": 1.5}),
+            json!({"subagent_max_turns": 0}),
+            json!({"subagent_max_turns": 501}),
+            json!({"subagent_max_turns": -1}),
+            json!({"subagent_max_turns": 1.5}),
+            json!({"subagent_max_turns": "50"}),
             json!({"max_tokens": 100}),
             json!({"max_tokens": -100}),
             json!({"auto_compact_threshold_tokens": 999}),
@@ -942,6 +1020,8 @@ mod tests {
             json!({"permission_mode": "bypassPermissions"}),
             json!({"permission_mode": "dontAsk"}),
             json!({"max_turns": 1}),
+            json!({"subagent_max_turns": 1}),
+            json!({"subagent_max_turns": 500}),
             json!({"max_tokens": 256}),
             json!({"auto_compact_threshold_tokens": 1000}),
             json!({"bash_timeout_ms": 1000}),
@@ -977,6 +1057,7 @@ mod tests {
             "model": "saved-model-xyz",
             "permission_mode": "acceptEdits",
             "max_turns": 12,
+            "subagent_max_turns": 45,
             "llm_fallback_models": ["alt-a", "alt-b"],
             "cwd": "/ignored-cwd",
             "unknown": "ignored",
@@ -988,12 +1069,13 @@ mod tests {
         assert_eq!(pv["model"], "saved-model-xyz");
         assert_eq!(pv["permission_mode"], "acceptEdits");
         assert_eq!(pv["max_turns"], 12);
+        assert_eq!(pv["subagent_max_turns"], 45);
         assert_eq!(pv["cwd"], v["cwd"]);
 
         // Subsequent GET reflects saved values identically.
         let (st, gv) = req(&app, "GET", "/api/config", b"").await;
         assert_eq!(st, StatusCode::OK);
-        for key in ["model", "permission_mode", "max_turns", "llm_fallback_models", "cwd"] {
+        for key in ["model", "permission_mode", "max_turns", "subagent_max_turns", "llm_fallback_models", "cwd"] {
             assert_eq!(gv[key], pv[key], "key {key} mismatch after PUT then GET");
         }
         let after_raw: Value = serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
@@ -1007,6 +1089,8 @@ mod tests {
         for bad in [
             json!({"permission_mode": "nope"}),
             json!({"max_turns": 0}),
+            json!({"subagent_max_turns": 0}),
+            json!({"subagent_max_turns": 501}),
             json!({"max_tokens": -1}),
             json!([1, 2, 3]),
             json!("string-body"),
@@ -1347,6 +1431,7 @@ mod tests {
                         "permission_mode" => json!("plan"),
                         "reasoning_effort" => json!("high"),
                         "max_turns" => json!(9),
+                        "subagent_max_turns" => json!(25),
                         "max_tokens" => json!(2048),
                         "auto_compact" | "microcompact" | "memory_auto_extract"
                         | "memory_auto_consolidate" | "browser_headless"

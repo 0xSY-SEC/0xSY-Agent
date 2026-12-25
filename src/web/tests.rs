@@ -549,6 +549,151 @@ async fn second_message_continues_same_session_with_history() {
 }
 
 #[tokio::test]
+async fn session_plan_is_persisted_served_and_cleared_on_new_turn() {
+    use crate::plan::{PlanItem, PlanStatus, SessionPlan};
+
+    let dir = TempDir::new("web-plan");
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        end_turn_reply("继续完成"),
+        end_turn_reply("新任务开始"),
+    ]));
+    let state = state_with(&dir, test_config(&dir), provider, ToolRegistry::new());
+    let app = router(state.clone());
+    let id = create_session(&app).await;
+    let slot = state.slot(&id);
+
+    // 1. A PlanUpdate event (emitted by the `update_plan` tool) is persisted and published.
+    let plan = SessionPlan {
+        items: vec![
+            PlanItem { step: "信息收集".into(), status: PlanStatus::Completed, note: None },
+            PlanItem {
+                step: "漏洞验证".into(),
+                status: PlanStatus::InProgress,
+                note: Some("2/5".into()),
+            },
+            PlanItem { step: "报告".into(), status: PlanStatus::Pending, note: None },
+        ],
+        updated_at_ms: 1234,
+    };
+    super::runner::publish_agent_event(&slot, "r-plan", &AgentEvent::PlanUpdate { plan: plan.clone() });
+    assert_eq!(crate::plan::load_plan(&state.session_dir, &id), Some(plan.clone()));
+    let events = event_log(&state, &id);
+    let last = events.last().expect("plan event published");
+    assert_eq!(last["type"], "plan");
+    assert_eq!(last["items"][0]["step"], "信息收集");
+    assert_eq!(last["items"][1]["status"], "in_progress");
+    assert_eq!(last["items"][1]["note"], "2/5");
+    assert_eq!(last["run_id"], "r-plan");
+
+    // 2. GET /api/sessions/{id} restores the plan (meta-only session branch).
+    let (status, _, body) = send(app.clone(), get_request(&format!("/api/sessions/{id}"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let detail: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(detail["plan"]["items"].as_array().unwrap().len(), 3);
+    assert_eq!(detail["plan"]["items"][0]["step"], "信息收集");
+    assert_eq!(detail["plan"]["items"][1]["status"], "in_progress");
+
+    // 3. A new user turn keeps an unfinished plan.
+    let events = post_message(&app, &state, &id, "继续").await;
+    assert_eq!(last_done(&events)["ok"], true);
+    assert!(crate::plan::load_plan(&state.session_dir, &id).is_some(), "unfinished plan must be kept");
+    // Transcript branch of GET /api/sessions/{id} also returns the plan.
+    let (status, _, body) = send(app.clone(), get_request(&format!("/api/sessions/{id}"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let detail: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(detail["plan"]["items"].as_array().unwrap().len(), 3);
+
+    // 4. A fully completed plan is cleared (and a clear event published) when the next user
+    //    turn starts.
+    let completed = SessionPlan {
+        items: plan
+            .items
+            .iter()
+            .map(|item| PlanItem { status: PlanStatus::Completed, ..item.clone() })
+            .collect(),
+        updated_at_ms: 2000,
+    };
+    super::runner::publish_agent_event(&slot, "r-done", &AgentEvent::PlanUpdate { plan: completed });
+    assert!(crate::plan::load_plan(&state.session_dir, &id).is_some());
+    let events = post_message(&app, &state, &id, "新任务").await;
+    assert_eq!(last_done(&events)["ok"], true);
+    assert!(crate::plan::load_plan(&state.session_dir, &id).is_none(), "completed plan must be cleared");
+    let cleared = events
+        .iter()
+        .find(|event| event["type"] == "plan")
+        .expect("plan clear event");
+    assert_eq!(cleared["items"], json!([]));
+    let (status, _, body) = send(app.clone(), get_request(&format!("/api/sessions/{id}"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let detail: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(detail["plan"], Value::Null);
+
+    // 5. Deleting the session removes its persisted plan file.
+    let plan = SessionPlan {
+        items: vec![PlanItem { step: "清理".into(), status: PlanStatus::Pending, note: None }],
+        updated_at_ms: 3000,
+    };
+    super::runner::publish_agent_event(&slot, "r-del", &AgentEvent::PlanUpdate { plan });
+    assert!(crate::plan::load_plan(&state.session_dir, &id).is_some());
+    let (status, _, body) = send(app.clone(), delete_request(&format!("/api/sessions/{id}"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(crate::plan::load_plan(&state.session_dir, &id).is_none(), "plan file removed with session");
+}
+
+#[tokio::test]
+async fn update_plan_tool_round_trip_persists_and_streams_plan_event() {
+    let dir = TempDir::new("web-plan-tool");
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_use_reply(&[(
+            "toolu_plan",
+            "update_plan",
+            json!({
+                "plan": [
+                    {"step": "信息收集", "status": "completed", "note": "子域 12 个"},
+                    {"step": "漏洞验证", "status": "in_progress", "note": "2/5"},
+                    {"step": "报告", "status": "pending"}
+                ]
+            }),
+        )]),
+        end_turn_reply("计划已更新"),
+    ]));
+    let state = state_with(&dir, test_config(&dir), provider, builtin_registry());
+    let app = router(state.clone());
+    let id = create_session(&app).await;
+
+    let events = post_message(&app, &state, &id, "开始渗透测试").await;
+    assert_eq!(last_done(&events)["ok"], true);
+
+    // The tool ran and its `plan` event reached the session stream during the run.
+    let plan_event = events
+        .iter()
+        .find(|event| event["type"] == "plan")
+        .unwrap_or_else(|| panic!("plan event missing: {events:?}"));
+    assert_eq!(plan_event["items"].as_array().unwrap().len(), 3);
+    assert_eq!(plan_event["items"][1]["step"], "漏洞验证");
+    assert_eq!(plan_event["items"][1]["status"], "in_progress");
+    assert_eq!(plan_event["items"][1]["note"], "2/5");
+    assert_eq!(plan_event["run_id"], "r-1");
+    let tool_result = events
+        .iter()
+        .find(|event| event["type"] == "tool_result" && event["name"] == "update_plan")
+        .expect("update_plan tool_result");
+    assert_eq!(tool_result["is_error"], false);
+    assert!(tool_result["content"].as_str().unwrap().contains("共 3 步"));
+    assert_eq!(tool_result["summary"], "任务计划 1/3");
+
+    // Persisted and served back by session detail.
+    let stored = crate::plan::load_plan(&state.session_dir, &id).expect("plan persisted");
+    assert_eq!(stored.items.len(), 3);
+    assert_eq!(stored.items[2].step, "报告");
+    let (status, _, body) = send(app.clone(), get_request(&format!("/api/sessions/{id}"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let detail: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(detail["plan"]["items"][0]["step"], "信息收集");
+    assert_eq!(detail["plan"]["items"][1]["status"], "in_progress");
+}
+
+#[tokio::test]
 async fn fresh_state_rebuilds_session_history_from_disk() {
     let dir = TempDir::new("web-rebuild");
     let config = test_config(&dir);
@@ -959,6 +1104,35 @@ fn event_to_json_maps_every_agent_event_variant() {
     assert_eq!(
         value,
         json!({"type": "user_message", "text": "queued hi", "source": "queued"})
+    );
+
+    let value = event_to_json(&AgentEvent::PlanUpdate {
+        plan: crate::plan::SessionPlan {
+            items: vec![
+                crate::plan::PlanItem {
+                    step: "信息收集".into(),
+                    status: crate::plan::PlanStatus::Completed,
+                    note: None,
+                },
+                crate::plan::PlanItem {
+                    step: "漏洞验证".into(),
+                    status: crate::plan::PlanStatus::InProgress,
+                    note: Some("2/5".into()),
+                },
+            ],
+            updated_at_ms: 123,
+        },
+    });
+    assert_eq!(
+        value,
+        json!({
+            "type": "plan",
+            "items": [
+                {"step": "信息收集", "status": "completed"},
+                {"step": "漏洞验证", "status": "in_progress", "note": "2/5"},
+            ],
+            "updated_at_ms": 123,
+        })
     );
 
     let value = event_to_json(&AgentEvent::ModelAnomalyWarning {
@@ -4339,4 +4513,258 @@ async fn detached_project_data_stays_unattributed_after_restart() {
         "detached vuln must stay unattributed after restart"
     );
     assert_eq!(restarted.traffic.count_by_project(&default_id), 0);
+}
+
+#[test]
+fn event_to_json_maps_topology_update_shape() {
+    use crate::topology::{
+        SessionTopology, TopologyEdge, TopologyEdgeKind, TopologyEdgeStatus, TopologyNode,
+        TopologyNodeKind, TopologyNodeStatus,
+    };
+
+    let topology = SessionTopology {
+        title: Some("sec.lab".into()),
+        nodes: vec![TopologyNode {
+            id: "dc".into(),
+            label: "AD.sec.lab".into(),
+            kind: TopologyNodeKind::Dc,
+            ip: Some("192.168.111.10".into()),
+            hostname: None,
+            domain: Some("sec.lab".into()),
+            os: None,
+            services: vec!["LDAP".into()],
+            status: TopologyNodeStatus::Discovered,
+            notes: None,
+            tags: vec!["dc".into()],
+        }],
+        edges: vec![TopologyEdge {
+            from: "dc".into(),
+            to: "dc".into(),
+            label: "RBCD".into(),
+            kind: TopologyEdgeKind::Attack,
+            status: TopologyEdgeStatus::Confirmed,
+            notes: Some("self".into()),
+        }],
+        updated_at_ms: 123,
+    };
+    let value = event_to_json(&AgentEvent::TopologyUpdate { topology });
+    assert_eq!(
+        value,
+        json!({
+            "type": "topology",
+            "title": "sec.lab",
+            "nodes": [{
+                "id": "dc",
+                "label": "AD.sec.lab",
+                "kind": "dc",
+                "ip": "192.168.111.10",
+                "domain": "sec.lab",
+                "services": ["LDAP"],
+                "status": "discovered",
+                "tags": ["dc"],
+            }],
+            "edges": [{
+                "from": "dc",
+                "to": "dc",
+                "label": "RBCD",
+                "kind": "attack",
+                "status": "confirmed",
+                "notes": "self",
+            }],
+            "updated_at_ms": 123,
+        })
+    );
+}
+
+#[tokio::test]
+async fn session_topology_is_persisted_streamed_served_and_deleted() {
+    use crate::topology::{
+        SessionTopology, TopologyEdge, TopologyEdgeKind, TopologyEdgeStatus, TopologyNode,
+        TopologyNodeKind, TopologyNodeStatus,
+    };
+
+    let dir = TempDir::new("web-topology");
+    let state = state_with(
+        &dir,
+        test_config(&dir),
+        Arc::new(ScriptedProvider::new(vec![])),
+        ToolRegistry::new(),
+    );
+    let app = router(state.clone());
+    let id = create_session(&app).await;
+    let slot = state.slot(&id);
+
+    let topology = SessionTopology {
+        title: Some("sec.lab".into()),
+        nodes: vec![
+            TopologyNode {
+                id: "dc".into(),
+                label: "AD.sec.lab".into(),
+                kind: TopologyNodeKind::Dc,
+                ip: Some("192.168.111.10".into()),
+                hostname: Some("AD.sec.lab".into()),
+                domain: Some("sec.lab".into()),
+                os: None,
+                services: vec!["LDAP".into(), "Kerberos".into()],
+                status: TopologyNodeStatus::Discovered,
+                notes: None,
+                tags: vec!["dc".into()],
+            },
+            TopologyNode {
+                id: "gate".into(),
+                label: "GATE$".into(),
+                kind: TopologyNodeKind::User,
+                ip: None,
+                hostname: None,
+                domain: Some("sec.lab".into()),
+                os: None,
+                services: vec![],
+                status: TopologyNodeStatus::Compromised,
+                notes: Some("AS-REP".into()),
+                tags: vec![],
+            },
+        ],
+        edges: vec![TopologyEdge {
+            from: "gate".into(),
+            to: "dc".into(),
+            label: "RBCD".into(),
+            kind: TopologyEdgeKind::Attack,
+            status: TopologyEdgeStatus::Confirmed,
+            notes: Some("S4U2Proxy".into()),
+        }],
+        updated_at_ms: 1234,
+    };
+    super::runner::publish_agent_event(
+        &slot,
+        "r-topo",
+        &AgentEvent::TopologyUpdate { topology: topology.clone() },
+    );
+    assert_eq!(
+        crate::topology::load_topology(&state.session_dir, &id),
+        Some(topology.clone())
+    );
+    let events = event_log(&state, &id);
+    let last = events.last().expect("topology event published");
+    assert_eq!(last["type"], "topology");
+    assert_eq!(last["title"], "sec.lab");
+    assert_eq!(last["nodes"][0]["id"], "dc");
+    assert_eq!(last["nodes"][0]["kind"], "dc");
+    assert_eq!(last["edges"][0]["label"], "RBCD");
+    assert_eq!(last["edges"][0]["kind"], "attack");
+    assert_eq!(last["edges"][0]["status"], "confirmed");
+    assert_eq!(last["updated_at_ms"], 1234);
+    assert_eq!(last["run_id"], "r-topo");
+    assert!(last["seq"].as_u64().is_some());
+
+    // GET /api/sessions/{id} (meta-only branch) restores the topology.
+    let (status, _, body) = send(app.clone(), get_request(&format!("/api/sessions/{id}"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let detail: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(detail["topology"]["title"], "sec.lab");
+    assert_eq!(detail["topology"]["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["topology"]["nodes"][1]["status"], "compromised");
+    assert_eq!(detail["topology"]["edges"][0]["notes"], "S4U2Proxy");
+    assert_eq!(detail["topology"]["updated_at_ms"], 1234);
+
+    // An empty topology event clears the persisted file (and is published like plan clear).
+    let empty = SessionTopology { updated_at_ms: 5678, ..SessionTopology::default() };
+    super::runner::publish_agent_event(
+        &slot,
+        "r-clear",
+        &AgentEvent::TopologyUpdate { topology: empty },
+    );
+    assert!(crate::topology::load_topology(&state.session_dir, &id).is_none());
+    let events = event_log(&state, &id);
+    let cleared = events.last().expect("cleared topology event");
+    assert_eq!(cleared["type"], "topology");
+    assert_eq!(cleared["nodes"], json!([]));
+    assert_eq!(cleared["edges"], json!([]));
+    assert_eq!(cleared["run_id"], "r-clear");
+
+    // Re-persist, then deleting the session removes `<id>.topology.json`.
+    let mut again = topology;
+    again.updated_at_ms = 2222;
+    super::runner::publish_agent_event(
+        &slot,
+        "r-again",
+        &AgentEvent::TopologyUpdate { topology: again.clone() },
+    );
+    let path = crate::topology::topology_path(&state.session_dir, &id).unwrap();
+    assert!(path.exists());
+    assert_eq!(crate::topology::load_topology(&state.session_dir, &id), Some(again));
+    let (status, _, body) = send(app.clone(), delete_request(&format!("/api/sessions/{id}"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!path.exists(), "topology file removed with session");
+    assert!(crate::topology::load_topology(&state.session_dir, &id).is_none());
+}
+
+#[tokio::test]
+async fn update_topology_tool_round_trip_persists_and_streams_topology_event() {
+    use crate::topology::{TopologyEdgeKind, TopologyEdgeStatus, TopologyNodeStatus};
+
+    let dir = TempDir::new("web-topology-tool");
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_use_reply(&[(
+            "toolu_topo",
+            "update_topology",
+            json!({
+                "title": "sec.lab",
+                "nodes": [
+                    {"id": "dc", "label": "AD.sec.lab", "kind": "dc", "ip": "192.168.111.10", "status": "discovered"},
+                    {"id": "mhtlv1", "label": "MHTLV1", "kind": "host", "ip": "192.168.111.21", "status": "controlled"},
+                    {"id": "gate", "label": "GATE$", "kind": "user", "status": "compromised"}
+                ],
+                "edges": [
+                    {"from": "mhtlv1", "to": "gate", "label": "WriteOwner", "kind": "attack", "status": "confirmed"},
+                    {"from": "gate", "to": "dc", "label": "RBCD", "kind": "acl"}
+                ]
+            }),
+        )]),
+        end_turn_reply("拓扑已更新"),
+    ]));
+    let state = state_with(&dir, test_config(&dir), provider, builtin_registry());
+    let app = router(state.clone());
+    let id = create_session(&app).await;
+
+    let events = post_message(&app, &state, &id, "开始域渗透").await;
+    assert_eq!(last_done(&events)["ok"], true);
+
+    let topology_event = events
+        .iter()
+        .find(|event| event["type"] == "topology")
+        .unwrap_or_else(|| panic!("topology event missing: {events:?}"));
+    assert_eq!(topology_event["title"], "sec.lab");
+    assert_eq!(topology_event["nodes"].as_array().unwrap().len(), 3);
+    assert_eq!(topology_event["edges"].as_array().unwrap().len(), 2);
+    assert_eq!(topology_event["nodes"][0]["kind"], "dc");
+    assert_eq!(topology_event["edges"][1]["kind"], "attack");
+    assert_eq!(topology_event["edges"][1]["status"], "confirmed");
+    assert_eq!(topology_event["run_id"], "r-1");
+    assert!(topology_event["updated_at_ms"].as_u64().unwrap() > 0);
+
+    let tool_result = events
+        .iter()
+        .find(|event| event["type"] == "tool_result" && event["name"] == "update_topology")
+        .expect("update_topology tool_result");
+    assert_eq!(tool_result["is_error"], false);
+    let content = tool_result["content"].as_str().unwrap();
+    assert!(content.contains("网络拓扑已更新（共 3 个节点，2 条关系）"), "{content}");
+    assert!(content.contains("- [dc/discovered] AD.sec.lab (dc) ip=192.168.111.10"), "{content}");
+    assert!(content.contains("- gate --[RBCD · attack/confirmed]--> dc"), "{content}");
+    assert_eq!(tool_result["summary"], "网络拓扑 3 节点 · 2 关系");
+
+    // Persisted to the session directory and served back by session detail (transcript branch).
+    let stored = crate::topology::load_topology(&state.session_dir, &id).expect("topology persisted");
+    assert_eq!(stored.title.as_deref(), Some("sec.lab"));
+    assert_eq!(stored.nodes.len(), 3);
+    assert_eq!(stored.edges.len(), 2);
+    assert_eq!(stored.nodes[1].status, TopologyNodeStatus::Controlled);
+    assert_eq!(stored.edges[1].kind, TopologyEdgeKind::Attack);
+    assert_eq!(stored.edges[1].status, TopologyEdgeStatus::Confirmed);
+    let (status, _, body) = send(app.clone(), get_request(&format!("/api/sessions/{id}"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let detail: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(detail["topology"]["title"], "sec.lab");
+    assert_eq!(detail["topology"]["nodes"].as_array().unwrap().len(), 3);
+    assert_eq!(detail["topology"]["edges"][0]["label"], "WriteOwner");
 }

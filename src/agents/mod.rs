@@ -31,7 +31,8 @@ pub use runtime::{
     default_transcript_dir, derive_child_context, derive_child_context_for_run,
     derive_child_context_with_model, derive_child_context_with_options, filter_tools_for_agent,
     filter_tools_for_agent_with_allowlist, fork_directive, launch_async_subagent, new_agent_id,
-    resolve_context_mode, resolve_isolation, resume_async_subagent, run_subagent,
+    resolve_context_mode, resolve_isolation, resolve_subagent_max_turns,
+    resume_async_subagent, run_subagent,
 };
 pub use worktree::{
     WORKTREE_BRANCH_PREFIX, WORKTREE_DIR_NAME, WorktreeFinalize, WorktreeIsolation,

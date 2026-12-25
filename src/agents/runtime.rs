@@ -58,8 +58,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::sync::mpsc;
 
-/// Default maximum number of model turns for a subagent whose definition sets no limit.
-pub const DEFAULT_SUBAGENT_MAX_TURNS: u32 = 50;
+/// Default maximum number of model turns for a subagent when neither the definition's
+/// frontmatter nor the `agent` call sets `max_turns` (matches
+/// [`crate::config::DEFAULT_SUBAGENT_MAX_TURNS`]).
+pub const DEFAULT_SUBAGENT_MAX_TURNS: u32 = crate::config::DEFAULT_SUBAGENT_MAX_TURNS;
 /// Directory name under `~/.0xsy` (or the temp dir) holding subagent transcripts.
 pub const TRANSCRIPT_DIR_NAME: &str = "agents";
 /// Maximum characters of the prompt kept in the metadata file.
@@ -94,6 +96,9 @@ pub struct ParentAgentState {
     pub async_task_wait_timeout_ms: u64,
     /// Whether the `agent` tool launches subagents in the background by default.
     pub agent_background_default: bool,
+    /// Global default maximum number of model turns for subagents whose definition and tool
+    /// call do not set `max_turns` (from [`crate::config::Config::subagent_max_turns`]).
+    pub subagent_max_turns: u32,
     /// Whether the main loop waits for background tasks at `end_turn`.
     pub wait_background_on_end: bool,
     /// Parent session id (child contexts are never persisted as main sessions, but keep the
@@ -160,6 +165,7 @@ impl ParentAgentState {
             tasks: Arc::clone(&ctx.tasks),
             async_task_wait_timeout_ms: ctx.async_task_wait_timeout_ms,
             agent_background_default: ctx.agent_background_default,
+            subagent_max_turns: ctx.subagent_max_turns,
             wait_background_on_end: ctx.wait_background_on_end,
             session_id: ctx.session_id.clone(),
             session_dir: ctx.session_dir.clone(),
@@ -195,6 +201,10 @@ pub struct SubagentOptions {
     pub description: String,
     /// Model override from the tool call; takes precedence over `definition.model`.
     pub model: Option<String>,
+    /// Maximum-turn override from the tool call (1..=500); takes precedence over
+    /// `definition.max_turns`, which itself takes precedence over the global
+    /// `subagent_max_turns` setting (default 50).
+    pub max_turns: Option<u32>,
     /// Reasoning effort override from the tool call (`none`, `low`, `medium`, `high`,
     /// `xhigh`, `max`); takes precedence over `definition.effort`, which itself takes
     /// precedence over the parent's reasoning effort. Invalid values are ignored.
@@ -297,7 +307,7 @@ fn last_assistant_tool_use_ids(messages: &[MessageParam]) -> Vec<String> {
 /// shared with the parent and other forks.
 pub const FORK_ROLE_OVERRIDE_SECTION: &str = "\
 # Fork subagent execution role\n\
-You are a fork subagent running on a task delegated by the parent agent. The `# Main agent role: dispatch and advise only` section above was inherited from the parent conversation and does NOT apply to you: ignore its rule against executing tools directly. Use your execution tools (bash, read, write, edit, glob, grep, browser, traffic_*, web_search, web_fetch, skill, ...) yourself to complete the task. Do NOT call the `agent` tool and do NOT delegate to further subagents. Do not call the task-management tools (`send_message`, `task_output`, `task_stop`); they are parent-only. If you are unsure whether a tool is allowed for you, prefer doing the work directly.";
+You are a fork subagent running on a task delegated by the parent agent. The `# Main agent role: dispatch and advise only` section above was inherited from the parent conversation and does NOT apply to you: ignore its rule against executing tools directly. Use your execution tools (bash, read, write, edit, glob, grep, browser, traffic_*, web_search, web_fetch, skill, ...) yourself to complete the task. Do NOT call the `agent` tool and do NOT delegate to further subagents. Do not call the task-management tools (`send_message`, `task_output`, `task_stop`), `update_plan` or `update_topology`; they are parent-only. If you are unsure whether a tool is allowed for you, prefer doing the work directly.";
 
 /// Fork rules card prepended to the child's prompt (design doc §2.8): you are a fork, do not
 /// spawn further agents, execute directly, and finish with a concise structured report.
@@ -328,13 +338,17 @@ pub fn new_agent_id() -> String {
     format!("a{}", uuid::Uuid::new_v4().simple())
 }
 
-/// Tools that subagents never receive: `agent` (anti-recursion) plus the task management
-/// tools, which only operate on the parent's task registry.
+/// Tools that subagents never receive: `agent` (anti-recursion), the task management tools
+/// (which only operate on the parent's task registry), and `update_plan` / `update_topology`
+/// (the session plan and network topology belong to the main agent; subagents report hosts,
+/// accounts, credentials and attack edges to the parent instead).
 pub const SUBAGENT_DISALLOWED_TOOLS: &[&str] = &[
     prompts::TOOL_AGENT,
     prompts::TOOL_TASK_OUTPUT,
     prompts::TOOL_TASK_STOP,
     prompts::TOOL_SEND_MESSAGE,
+    prompts::TOOL_UPDATE_PLAN,
+    prompts::TOOL_UPDATE_TOPOLOGY,
 ];
 
 /// Filter the parent's tool registry for a subagent definition.
@@ -458,6 +472,20 @@ pub fn resolve_reasoning_effort(
         return Some(level);
     }
     parent_effort
+}
+
+/// Resolve the effective subagent turn limit:
+/// explicit tool-call `max_turns` > definition frontmatter `max_turns` > global
+/// `subagent_max_turns` setting > built-in default [`DEFAULT_SUBAGENT_MAX_TURNS`].
+pub fn resolve_subagent_max_turns(
+    option_max_turns: Option<u32>,
+    def_max_turns: Option<u32>,
+    global_default: u32,
+) -> u32 {
+    option_max_turns
+        .or(def_max_turns)
+        .or((global_default > 0).then_some(global_default))
+        .unwrap_or(DEFAULT_SUBAGENT_MAX_TURNS)
 }
 
 /// Resolve the effective context mode for one run: an explicit tool-call override wins over
@@ -605,7 +633,7 @@ fn derive_fresh_child_context(
         llm,
         llm_factory: parent.llm_factory.clone(),
         cwd,
-        max_turns: def.max_turns.unwrap_or(DEFAULT_SUBAGENT_MAX_TURNS),
+        max_turns: resolve_subagent_max_turns(None, def.max_turns, parent.subagent_max_turns),
         tool_ctx,
         user_context,
         attachments: AttachmentCollector::with_defaults(),
@@ -627,6 +655,7 @@ fn derive_fresh_child_context(
         coordinator_mode: parent.coordinator_mode,
         async_task_wait_timeout_ms: parent.async_task_wait_timeout_ms,
         agent_background_default: parent.agent_background_default,
+        subagent_max_turns: parent.subagent_max_turns,
         wait_background_on_end: parent.wait_background_on_end,
         // Children never write main-session files (agent_depth >= 1); they inherit the
         // parent's session id so usage records and tool session scopes stay in one session.
@@ -693,7 +722,7 @@ fn derive_fork_child_context(
         llm: Arc::clone(&parent.llm),
         llm_factory: parent.llm_factory.clone(),
         cwd,
-        max_turns: def.max_turns.unwrap_or(DEFAULT_SUBAGENT_MAX_TURNS),
+        max_turns: resolve_subagent_max_turns(None, def.max_turns, parent.subagent_max_turns),
         tool_ctx,
         // Inherit the parent user context verbatim so the request meta message matches the
         // parent prefix.
@@ -717,6 +746,7 @@ fn derive_fork_child_context(
         coordinator_mode: parent.coordinator_mode,
         async_task_wait_timeout_ms: parent.async_task_wait_timeout_ms,
         agent_background_default: parent.agent_background_default,
+        subagent_max_turns: parent.subagent_max_turns,
         wait_background_on_end: parent.wait_background_on_end,
         // Inherit the parent session id (children never write main-session files).
         session_id: parent.session_id.clone(),
@@ -947,6 +977,12 @@ async fn execute_subagent_loop(
                 AgentEvent::SubagentEvent { .. } => {}
                 // Subagents do not emit inbox-drain events (main agent only).
                 AgentEvent::InboxMessage { .. } => {}
+                // Plans belong to the main agent; a fork's rejected `update_plan` call never
+                // emits one, and any stray update must not leak into the parent stream.
+                AgentEvent::PlanUpdate { .. } => {}
+                // Topology belongs to the main agent; a rejected `update_topology` call never
+                // emits one, and any stray update must not leak into the parent stream.
+                AgentEvent::TopologyUpdate { .. } => {}
             }
         }
     };
@@ -1018,6 +1054,11 @@ pub async fn run_subagent(
         child.reasoning_effort.clone(),
         def.effort.as_deref(),
         options.effort.as_deref(),
+    );
+    child.max_turns = resolve_subagent_max_turns(
+        options.max_turns,
+        def.max_turns,
+        parent.subagent_max_turns,
     );
     // Record the effective context mode/effort so the persisted metadata describes this run.
     let mut options = options;
@@ -1186,6 +1227,11 @@ pub fn launch_async_subagent(
         def.effort.as_deref(),
         options.effort.as_deref(),
     );
+    child.max_turns = resolve_subagent_max_turns(
+        options.max_turns,
+        def.max_turns,
+        parent.subagent_max_turns,
+    );
     let mut options = options;
     options.context = Some(context_mode);
     options.effort = child.reasoning_effort.clone();
@@ -1276,6 +1322,10 @@ pub fn resume_async_subagent(
         .map(str::trim)
         .filter(|level| !level.is_empty())
         .map(str::to_string);
+    let saved_max_turns = metadata["max_turns"]
+        .as_u64()
+        .and_then(|turns| u32::try_from(turns).ok())
+        .filter(|turns| *turns >= 1);
     let worktree = restored_worktree(&metadata);
 
     let def = parent.agents.get(&agent_type).cloned().ok_or_else(|| {
@@ -1328,6 +1378,9 @@ pub fn resume_async_subagent(
         def.effort.as_deref(),
         effort.as_deref(),
     );
+    if let Some(saved_max_turns) = saved_max_turns {
+        child.max_turns = saved_max_turns;
+    }
     // Append the new turn safely (repairs dangling tool_use; merges instead of creating two
     // user messages in a row).
     child.begin_user_turn(message.to_string());
@@ -1857,6 +1910,7 @@ fn persist_transcript(
         "context_mode": resolve_context_mode(options, def).as_str(),
         "allowed_tools": options.allowed_tools,
         "effort": child.reasoning_effort,
+        "max_turns": child.max_turns,
         "cwd": child.cwd.display().to_string(),
         "isolation": worktree.map(|_| crate::agents::definition::WORKTREE_ISOLATION),
         "usage": {
@@ -2174,6 +2228,145 @@ mod tests {
         let explore = parent.agents.get(EXPLORE_AGENT).unwrap();
         let grandchild = derive_child_context(&child_snap, explore, "x", "a5");
         assert_eq!(grandchild.agent_depth, 2);
+    }
+
+    #[test]
+    fn subagent_max_turns_precedence_tool_then_definition_then_global_then_default() {
+        // 1. Explicit tool parameter beats definition frontmatter and global config.
+        assert_eq!(resolve_subagent_max_turns(Some(7), Some(40), 25), 7);
+        // 2. Definition frontmatter beats global config.
+        assert_eq!(resolve_subagent_max_turns(None, Some(40), 25), 40);
+        // 3. Global config beats the built-in default.
+        assert_eq!(resolve_subagent_max_turns(None, None, 25), 25);
+        // 4. Unset/invalid global falls back to the built-in default 50.
+        assert_eq!(resolve_subagent_max_turns(None, None, 0), DEFAULT_SUBAGENT_MAX_TURNS);
+        assert_eq!(resolve_subagent_max_turns(None, None, 0), 50);
+    }
+
+    #[test]
+    fn child_context_max_turns_uses_global_unless_definition_overrides() {
+        let dir = TempDir::new("max-turns-global");
+        let scripted = Arc::new(ScriptedProvider::new(Vec::new()));
+        let mut parent = parent_context(
+            scripted as Arc<dyn LlmProvider>,
+            fake_tool_registry(),
+            dir.path(),
+            AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        parent.subagent_max_turns = 25;
+        let snap = snapshot(&parent);
+        assert_eq!(snap.subagent_max_turns, 25);
+
+        // Explore has no frontmatter `max_turns`, so the global setting applies.
+        let explore = parent.agents.get(EXPLORE_AGENT).unwrap().clone();
+        let child = derive_child_context(&snap, &explore, "go", "a1");
+        assert_eq!(child.max_turns, 25);
+
+        // Built-in research sets `max_turns: 40` in its definition, which overrides global.
+        let research = parent.agents.get("research").unwrap().clone();
+        assert_eq!(research.max_turns, Some(40));
+        let child = derive_child_context(&snap, &research, "go", "a2");
+        assert_eq!(child.max_turns, 40);
+
+        // Fork contexts use the same priority.
+        let mut fork_def = explore.clone();
+        fork_def.context = SubagentContextMode::Fork;
+        let fork_child = derive_child_context(&snap, &fork_def, "go", "a3");
+        assert_eq!(fork_child.max_turns, 25);
+        fork_def.max_turns = Some(12);
+        let fork_child = derive_child_context(&snap, &fork_def, "go", "a4");
+        assert_eq!(fork_child.max_turns, 12);
+    }
+
+    #[tokio::test]
+    async fn subagent_turn_limit_priority_applies_to_sync_and_background_runs() {
+        let dir = TempDir::new("max-turns-paths");
+        let transcripts = dir.path().join("transcripts");
+        let read_reply = || tool_use_reply(&[("t1", "read", json!({"text": "x"}))]);
+
+        // Sync: explicit tool option wins over definition (5) and global (9).
+        let sync_provider = Arc::new(ScriptedProvider::new(vec![read_reply()]));
+        let mut parent = parent_context(
+            sync_provider as Arc<dyn LlmProvider>,
+            fake_tool_registry(),
+            dir.path(),
+            AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        parent.subagent_max_turns = 9;
+        let mut def = parent.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
+        def.max_turns = Some(5);
+        let snap = snapshot(&parent);
+        let err = run_subagent(
+            &snap,
+            &def,
+            "go",
+            SubagentOptions {
+                description: "sync override".into(),
+                transcript_dir: Some(transcripts.clone()),
+                max_turns: Some(1),
+                ..SubagentOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("max_turns (1)"), "{}", err.message);
+
+        // Sync: frontmatter (2) wins over global (9) when the call omits max_turns.
+        let sync_provider2 = Arc::new(ScriptedProvider::new(vec![read_reply(), read_reply()]));
+        let mut parent2 = parent_context(
+            sync_provider2 as Arc<dyn LlmProvider>,
+            fake_tool_registry(),
+            dir.path(),
+            AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        parent2.subagent_max_turns = 9;
+        let mut def2 = parent2.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
+        def2.max_turns = Some(2);
+        let snap2 = snapshot(&parent2);
+        let err = run_subagent(
+            &snap2,
+            &def2,
+            "go",
+            SubagentOptions {
+                description: "sync def".into(),
+                transcript_dir: Some(transcripts.clone()),
+                ..SubagentOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("max_turns (2)"), "{}", err.message);
+
+        // Background: global setting (2) applies when def/option omit max_turns.
+        let bg_provider = Arc::new(ScriptedProvider::new(vec![read_reply(), read_reply()]));
+        let mut parent3 = parent_context(
+            bg_provider as Arc<dyn LlmProvider>,
+            fake_tool_registry(),
+            dir.path(),
+            AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        parent3.subagent_max_turns = 2;
+        let snap3 = snapshot(&parent3);
+        let def3 = parent3.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
+        let launch = launch_async_subagent(
+            &snap3,
+            &def3,
+            "go",
+            SubagentOptions {
+                description: "bg global".into(),
+                transcript_dir: Some(transcripts.clone()),
+                ..SubagentOptions::default()
+            },
+        )
+        .unwrap();
+        let state = snap3
+            .tasks
+            .wait_for_terminal(&launch.agent_id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(state.status, TaskStatus::Failed);
+        let error = state.error.unwrap_or_default();
+        assert!(error.contains("max_turns (2)"), "{error}");
     }
 
     #[tokio::test]

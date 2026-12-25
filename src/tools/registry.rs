@@ -387,8 +387,11 @@ mod tests {
         registry.register(Arc::new(Deferred { name: "mcp__fake__echo", always_load: false }));
 
         let coordinator = registry.filter_to_names(crate::prompts::COORDINATOR_TOOL_NAMES);
-        assert_eq!(coordinator.len(), 4, "exactly four coordinator tools: {:?}", coordinator.names());
-        assert_eq!(coordinator.names(), vec!["agent", "task_output", "task_stop", "send_message"]);
+        assert_eq!(coordinator.len(), 6, "exactly six coordinator tools: {:?}", coordinator.names());
+        assert_eq!(
+            coordinator.names(),
+            vec!["agent", "task_output", "task_stop", "send_message", "update_plan", "update_topology"]
+        );
         assert!(coordinator.get("bash").is_none());
         assert!(coordinator.get("read").is_none());
         assert!(coordinator.get("skill").is_none());

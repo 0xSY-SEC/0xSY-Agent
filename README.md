@@ -76,10 +76,12 @@ flowchart LR
 
 ### 1. 主 Agent + 子 Agent 原生编排
 - **一个循环，多个实例**：子 Agent 与主 Agent 共用同一套 `agent_loop` 与工具编排器，各自拥有独立的系统提示词、消息历史、工具池与权限上下文。内置 `general-purpose`、`explore` 与联网调研专用的 `research` 三种子 Agent 类型（`research` 内置 `web_search` / `web_fetch` / `browser` / 流量工具白名单，无 shell 与写文件权限，默认后台运行，输出带引用的中文报告）。
-- **后台并行与前台同步**：`agent` 工具支持 `run_in_background`（立即返回任务句柄继续干活）与同步等待；支持内置类型与项目/用户自定义 `.0xsy/agents/*.md`、`~/.0xsy/agents/*.md` 智能体定义（`model`、`effort`、`max_turns`、`tools` 白名单、`context: fresh|fork`、`isolation: worktree`）。
+- **后台并行与前台同步**：`agent` 工具支持 `run_in_background`（立即返回任务句柄继续干活）与同步等待；支持内置类型与项目/用户自定义 `.0xsy/agents/*.md`、`~/.0xsy/agents/*.md` 智能体定义（`model`、`effort`、`max_turns`、`tools` 白名单、`context: fresh|fork`、`isolation: worktree`）。子 Agent 轮数（步长）可配置：`agent` 工具可选 `max_turns` 参数（1–500），全局默认 `subagent_max_turns`（默认 50，可用 `OXSY_SUBAGENT_MAX_TURNS` 或设置页修改），优先级为 **工具参数 > Agent frontmatter > 全局 `subagent_max_turns` > 默认 50**。
 - **事件转发与自动续跑**：子 Agent 事件流通过 `subagent_event` 实时转发到父会话 SSE；后台任务完成生成 `<task-notification>` 驱动 supervisor 自动续跑汇报；子 Agent 可通过 `respond_to_parent` 在运行中回传 `<subagent-message>`。
-- **主 Agent 默认只调度与出谋划策**：根 Agent 注册了 `agent` 工具时注入 `# Main agent role: dispatch and advise only`，只允许直接调用 `agent` / `send_message` / `task_stop` / `task_output`；所有执行拆成自包含任务交给子 Agent。
-- **Coordinator 模式**：`--coordinator` 启动纯调度根 Agent（仅保留 `agent` / `send_message` / `task_stop` / `task_output` 工具）。
+- **主 Agent 默认只调度与出谋划策**：根 Agent 注册了 `agent` 工具时注入 `# Main agent role: dispatch and advise only`，只允许直接调用 `agent` / `send_message` / `task_stop` / `task_output` / `update_plan` / `update_topology`；所有执行拆成自包含任务交给子 Agent。
+- **任务计划可视化（`update_plan` + 前端进度）**：主 Agent 通过第 21 个内置工具 `update_plan` 维护编号任务计划（步骤 1..N、状态 `pending` / `in_progress` / `completed`、可选进度 `note`），每次调用整体替换并持久化到 `<session_dir>/<session_id>.plan.json`，经 SSE `plan` 事件实时推送；对话页子 Agent 胶囊显示「任务 2/5」，弹层与子智能体、后台命令一起展示编号清单、当前进行中步骤、进度条与说明，刷新或重新打开会话时由 `GET /api/sessions/{id}` 的 `plan` 字段恢复；全部完成后的下一次新用户消息自动清空旧计划。
+- **网络拓扑可视化（`update_topology` + 路径图「网络拓扑」视图）**：主 Agent 通过第 22 个内置工具 `update_topology` 增量维护会话的网络/攻击拓扑图——节点支持 `domain` / `dc` / `host` / `network` / `user` / `group` / `credential` / `vuln` / `flag` / `other`（可带 `ip` / `hostname` / `domain` / `os` / `services` / `status` / `notes` / `tags`），边支持 `attack` / `network` / `membership` / `trust` / `other`（可带 `label` 技术与 `status`：`confirmed` / `potential` / `attempted` / `failed`、`notes`）；每次调用只传新增/变化的节点与边即可增量合并（`clear: true` 重置新目标），持久化到 `<session_dir>/<session_id>.topology.json` 并经 SSE `topology` 事件实时推送；`GET /api/sessions/{id}` 返回 `topology` 供刷新恢复，删除会话一并清理。域渗透/内网任务即使没有浏览器流量，也能在路径图里看到完整主机、账号、凭据与 `WriteOwner` / `AS-REP` / `RBCD` / `S4U2Proxy` 等攻击链路。
+- **Coordinator 模式**：`--coordinator` 启动纯调度根 Agent（仅保留 `agent` / `send_message` / `task_stop` / `task_output` / `update_plan` / `update_topology` 工具）。
 - **子 Agent 结果不丢失**：`max_turns` 耗尽时保留最后助手文本（截断 4000 字）与 transcript 路径；结构化输出重试耗尽返回明确错误而非假装成功。
 
 ### 2. 多 Agent 隔离浏览器
@@ -112,6 +114,7 @@ flowchart LR
 - **节点详情与四种入口动作**：详情面板展示完整 URL、方法、状态、query/模板参数、来源 JS 代码片段与行号（流量按最新在前）；支持「在浏览器打开」「重放最近请求」「复制 cURL」「发给 AI 分析」。
 - **AI 可读 `site_map` 工具**：只读分页查询 `overview` / `list_groups`（按目录前缀聚合下钻）/ `list_endpoints`（`source="js_only"` 专找仅在 JS 中存在的隐藏接口）/ `list_scripts` / `endpoint_context`（来源代码片段），24KB 输出保护、默认按会话隔离；`browser` 工具 `navigate` / `new_tab` 成功后自动提示「本站路线图已收录 X 个 JS、Y 条候选路径（Z 条未请求）」；`research` 子 Agent 同样可用 `site_map`。
 - **AI 操作轨迹图层**：统一图模型预留 `Thought / AgentAction / Finding` 节点与 `ReasonsAbout / NextStep / TriggeredBy` 关系；「AI 轨迹」图层订阅会话事件流，在节点上显示模型第几轮用哪个工具触碰过、高亮最近 15 秒走过的路径边。
+- **网络拓扑视图**：路径图面板顶部可切换「网站路径 | 网络拓扑」；当当前会话没有网站路径数据但存在拓扑时自动切到网络拓扑。基于 `@xyflow/react` 的分层拓扑画布支持节点类型着色与图标（域/域控/主机/网段/用户/组/凭据/漏洞/Flag/其他）、边样式区分与状态（攻击/网络/成员/信任，confirmed 实线、potential/attempted 虚线、failed 淡显）、搜索高亮、类型筛选、方向切换（左→右 / 上→下）、节点拖拽、适配视图/重置布局、实时 SSE 更新与节点详情（字段 + 入/出关系列表）；节点数徽标同步显示在模式切换上。
 - **健壮性**：过滤 `data:`/`blob:` 内联请求；multipart 表单上传缺失请求体通过 CDP 回补并以 base64 保留原始字节（`body_partial` 标注并在重放时阻止或警告）；`TrafficSummary` 区分 `body_bytes` 与 `wire_bytes`；修复流式响应 / 不消费响应体导致流量条目永久 `Pending` 的问题；跨项目 session 深链不泄露共享站点；清空流量按存活流量对账，不连带清空全部 sitemap。
 
 ### 6. 人机接管（Human-in-the-loop）
@@ -136,7 +139,7 @@ flowchart LR
 ### 8. 平台日常闭环能力
 - **后台 Bash 与长驻进程**：`bash` 的 `run_in_background` 立即返回 `task_id` 并落盘日志与 manifest；`task_output` 支持 `offset` / `limit_bytes` 增量读取（UTF-8 边界安全不重复）与 `block` 等待；`task_stop` 杀整个进程组/进程树。`/tasks/` 是跨会话真实看板（统计卡、类型/状态/会话筛选、实时日志抽屉）；历史任务 output 可从 manifest/log 回退读取，历史 stop 返回 409。
 - **附件与多模态输入**：输入框支持粘贴截图/文件、拖拽、文件选择（图片缩略图、20MB 限制、失败重传）；`read` 工具支持直接读本地图片（PNG/JPEG/GIF/WEBP）与 PDF（`pdftotext` 抽文本、扫描件自动 `pdftoppm` 渲染成图片给模型看）。
-- **会话管理闭环**：首轮完成异步生成短标题（SSE `session_meta` 实时同步侧边栏）、手动重命名、全文搜索（片段摘要、不泄露 base64）、Fork 分支 / 重试 / 编辑并重发（不污染原分支）、中断状态检测（自动补齐悬空 `tool_use` 后一键继续）；`GET /api/sessions/{id}` 返回 `running` / `has_pending`；损坏 transcript 降级 200 并带 `corrupt` 标记。
+- **会话管理闭环**：首轮完成异步生成短标题（SSE `session_meta` 实时同步侧边栏）、手动重命名、全文搜索（片段摘要、不泄露 base64）、Fork 分支 / 重试 / 编辑并重发（不污染原分支）、中断状态检测（自动补齐悬空 `tool_use` 后一键继续）；`GET /api/sessions/{id}` 返回 `running` / `has_pending`；损坏 transcript 降级 200 并带 `corrupt` 标记；跨项目命令面板/项目切换跳转期间不再用草稿覆盖当前 `?session=` URL 与浏览器历史记录，刷新（F5）与前进/后退都能恢复当前历史会话。
 - **上下文占用可视化**：composer 内置 `ContextMeter` 实时展示上下文 Token 与压缩阈值占用。
 - **长推理体验**：思考中实时显示已耗时（超过 120s/180s 给出慢推理提示）；会话中断空闲时自动倒计时续跑（可取消、显式停止后不自动续跑、同中断最多 2 次）。
 - **会话标题跟随**：自动生成的标题会在后续用户消息/纠正后刷新（手动重命名 `custom_title` 永不被覆盖），并通过 `session_meta` SSE 实时同步侧栏与标题。
@@ -227,7 +230,7 @@ flowchart TD
     CTX --> MEM[("Memory 存储 ~/.0xsy/memory + .0xsy/memory")]
 
     LOOP --> ORCH["工具执行编排 (Schema 校验 / Hooks / 权限 / 并发调度 / microcompact 落盘)"]
-    ORCH --> T1["内置 20 个工具 (bash/read/write/edit/agent/skill/browser/traffic_*/traffic_annotate/site_map/memory 等)"]
+    ORCH --> T1["内置 22 个工具 (bash/read/write/edit/agent/skill/browser/traffic_*/traffic_annotate/site_map/update_plan/update_topology/memory 等)"]
     ORCH --> T2["MCP Manager (stdio + Streamable HTTP, prompts, listChanged 热更新)"]
     ORCH --> T3["任务注册表 TaskRegistry (后台 Agent / Bash, manifest 与通知)"]
 
@@ -258,7 +261,7 @@ flowchart TD
 
 ## 内置工具
 
-当前内置工具共 **20 个**（固定注册顺序；`structured_output` 在开启结构化输出时作为按需虚拟工具注入，不占固定槽位）：
+当前内置工具共 **22 个**（固定注册顺序；`structured_output` 在开启结构化输出时作为按需虚拟工具注入，不占固定槽位）：
 
 | # | 工具名 | 说明 |
 |---|---|---|
@@ -268,7 +271,7 @@ flowchart TD
 | 4 | `edit` | 精确字符串替换编辑文件 |
 | 5 | `glob` | 按模式匹配文件名（尊重 ignore 规则） |
 | 6 | `grep` | 正则内容搜索（`ignore` crate 底层） |
-| 7 | `agent` | 派发子 Agent（`subagent_type` / `model` / `effort` / `run_in_background` / `context` / `isolation`） |
+| 7 | `agent` | 派发子 Agent（`subagent_type` / `model` / `effort` / `max_turns` / `run_in_background` / `context` / `isolation`）；`max_turns`（1–500）覆盖本次子 Agent 最大轮数 |
 | 8 | `skill` | 调用内置或自定义 Skill（支持 inline / fork 上下文） |
 | 9 | `task_output` | 读取后台任务输出（Agent 结果或 Bash 增量 offset 日志，支持阻塞等待，可取消） |
 | 10 | `task_stop` | 停止后台任务（Bash 任务终止整个进程树） |
@@ -282,6 +285,8 @@ flowchart TD
 | 18 | `web_fetch` | 网页抓取（GitHub/X/arXiv/公众号专用解析 + 本地正文提取 + BM25 `objective` 抽取 + `offset` 分页 + ETag 缓存 + 远程 reader 与浏览器池兜底），`include_images` 可附图给模型看 |
 | 19 | `site_map` | 路径路线图只读查询：`overview` / `list_groups`（按 `prefix` 目录聚合下钻）/ `list_endpoints`（`source="js_only"` 找仅在 JS 出现的隐藏接口）/ `list_scripts` / `endpoint_context`（来源 JS 代码片段）；24KB 输出上限，默认按会话隔离 |
 | 20 | `traffic_annotate` | 记录 AI 对某条请求的安全测试结论：`traffic_id`（可选）或 `url`（+ 可选 `method` 默认 GET、`path`，用于未进抓包的手动测试，合成确定性 id 幂等 upsert）+ `category`（`sqli/xss/ssrf/idor/auth_bypass/cmd_injection/path_traversal/upload/info_leak/csrf/other`）+ `verdict`（`confirmed/suspected/not_vulnerable/skipped`），可带 `confidence/param/payload/note/related_traffic_ids`；按 `(traffic_id, category)` upsert 并持久化到 `<OXSY_HOME>/vulns/vulns.jsonl` |
+| 21 | `update_plan` | 主 Agent 维护编号任务计划（仅主 Agent 可用）：`plan` 为完整有序步骤数组（每项 `step`、`status: pending/in_progress/completed`、可选 `note`），每次调用整体替换（`plan: []` 清空）；最多 50 步、最多一个 `in_progress`；发出 `plan` SSE 事件并持久化到 `<session_dir>/<session_id>.plan.json`，前端子 Agent 胶囊与弹层展示 1..N 清单、当前进行中步骤与完成进度 |
+| 22 | `update_topology` | 主 Agent 维护会话网络/攻击拓扑（仅主 Agent 可用）：`nodes` 按 `id` 增量 upsert（`kind`: domain/dc/host/network/user/group/credential/vuln/flag/other；可选 `ip`/`hostname`/`domain`/`os`/`services`/`status`/`notes`/`tags`），`edges` 按 `(from, to, label)` 增量 upsert（`kind`: attack/network/membership/trust/other；`status`: confirmed/potential/attempted/failed），支持 `remove_nodes` / `remove_edges` / `clear` / `title`；发出 `topology` SSE 事件并持久化到 `<session_dir>/<session_id>.topology.json`，前端路径图「网络拓扑」视图渲染交互拓扑图 |
 
 此外还有按需延迟加载的 **MCP 外部工具**（命名形如 `mcp__<server>__<tool>`，默认走 `tool_search` 发现）与内置/自定义 **斜杠命令 Skill**。
 
@@ -304,7 +309,7 @@ flowchart TD
 | `/mcp/` | MCP | MCP 服务器管理：状态、延迟、错误、工具/Prompts 列表、重连、启用/禁用 |
 | `/tasks/` | 任务 | 跨会话子 Agent 与后台 Bash 任务看板、实时日志 tail 抽屉、进程停止 |
 | `/usage/` | 用量 | AI 用量监测：KPI 卡片（Token/缓存/调用次数/命中率）、每日堆叠趋势、按模型/项目/会话/Agent/来源分组、调用明细分页、CSV 导出与时间/项目/模型/来源筛选 |
-| `/settings/` | 设置 | 查看并编辑模型、推理、权限、压缩、Shell、浏览器与重试等运行参数（调 `/api/config`，支持热更新字段与重启提示） |
+| `/settings/` | 设置 | 查看并编辑模型、推理、权限、压缩、Shell、浏览器与重试等运行参数（含「子 Agent 最大轮数」`subagent_max_turns`；调 `/api/config`，支持热更新字段与重启提示） |
 
 ---
 
@@ -417,7 +422,8 @@ cd ..
 | `ANTHROPIC_BASE_URL` | SDK 默认 | Anthropic 兼容网关根地址（如内网网关 `http://127.0.0.1:3425`） |
 | `OXSY_MODEL` | `claude-opus-5-5` | 默认模型 ID；以 `openai/` 开头时自动走 OpenAI 兼容通道并剥掉前缀 |
 | `OXSY_REASONING_EFFORT` | `none` | 推理强度：`none` / `low` / `medium` / `high` / `xhigh` / `max` |
-| `OXSY_MAX_TURNS` | `50` | 单次任务最大工具轮数 |
+| `OXSY_MAX_TURNS` | `50` | 单次任务最大工具轮数（主 Agent 循环） |
+| `OXSY_SUBAGENT_MAX_TURNS` | `50` | 子 Agent 默认最大工具轮数（1–500；`agent` 工具 `max_turns` 参数与 Agent 定义 frontmatter `max_turns` 可覆盖；同 settings `subagent_max_turns`） |
 | `OXSY_PERMISSION_MODE` | `bypassPermissions`（代码默认见说明） | 权限模式：`default` / `acceptEdits` / `plan` / `bypassPermissions` / `dontAsk` |
 | `OXSY_PROVIDER` | 自动 | 设为 `openai` 强制使用 OpenAI 兼容 provider，设 `anthropic` 强制使用 Anthropic 通道 |
 | `OPENAI_API_KEY` / `OPENAI_BASE_URL` | 无 | OpenAI 兼容端点独立 Key 与根地址（如 `https://api.openai.com/v1`），不回退 Anthropic 配置 |
@@ -454,6 +460,7 @@ cd ..
   "model": "你的模型 ID",
   "reasoning_effort": "medium",
   "max_turns": 60,
+  "subagent_max_turns": 50,
   "permission_mode": "bypassPermissions",
   "browser": {
     "headless": true,
@@ -517,9 +524,10 @@ cd ..
 │   ├── projects.rs               # Project 模型/ProjectStore、默认项目、旧会话迁移与项目统计
 │   ├── usage.rs                  # Token 用量账本：UsageRecord/UsageMeta/UsageStore（JSONL、过滤、聚合、CSV）
 │   ├── vulns.rs                  # 漏洞库：VulnStore、分类/结论枚举、分面计数、合成 manual traffic id
+│   ├── plan.rs / topology.rs     # 会话任务计划与网络/攻击拓扑（解析、校验、原子落盘 <session_id>.plan.json / .topology.json）
 │   ├── session.rs / session_meta.rs  # 会话持久化（原子写）、元数据（标题、cwd、project_id）与迁移
 │   ├── core/                     # Agent 主循环 (agent_loop)、AgentContext、事件定义、工具编排
-│   ├── tools/                    # 20 个内置工具实现、Tool trait、ToolRegistry、orchestrator
+│   ├── tools/                    # 22 个内置工具实现、Tool trait、ToolRegistry、orchestrator
 │   ├── agents/                   # 子 Agent 定义解析、注册表与运行时（派生上下文、后台任务）
 │   ├── skills/                   # Skill 定义、注册表（内置 + 文件目录）与展开/斜杠命令
 │   ├── mcp/                      # MCP 客户端（stdio + Streamable HTTP）、连接池管理、工具桥接
@@ -559,7 +567,7 @@ cd ..
 ## 测试与验收
 
 ```bash
-# 1. Rust 全量单元与集成测试（当前主干 1030 lib + 3 bin = 1033 测试全绿，全部离线 mock 不依赖外网）
+# 1. Rust 全量单元与集成测试（当前主干 1064 lib + 3 bin = 1067 测试全绿，全部离线 mock 不依赖外网）
 cargo test
 
 # 2. Sidecar Python 冒烟测试（Linux/WSL，需先 uv sync）
@@ -615,6 +623,7 @@ cd web && npm ci && npm run typecheck && npm run lint
 - [x] AI Token 用量监测（Provider 层逐次记录、按项目/会话/Agent/模型/来源聚合、`/usage/` 看板与 CSV 导出）
 - [x] 项目化工作区（项目隔离会话/漏洞/流量/站点地图/记忆、项目筛选、迁移与删除语义）
 - [x] 安全加固批次（同源 CORS 护栏、附件与浏览器 API 校验、Replay 重定向逐跳校验、权限路径规范化、CLAUDE.md include 沙箱）
+- [x] 主 Agent 任务计划可视化（`update_plan` + 前端编号清单/进度）、网络/攻击拓扑图（`update_topology` + 路径图「网络拓扑」视图）、子 Agent 轮数可配置（`max_turns` / `subagent_max_turns`）、跨项目会话跳转刷新/历史丢失修复
 - [ ] 路线图思维链完整图模式（`ThoughtNode` 思考气泡 / `AgentActionNode` / 推理连线 / 时间回放）、SourceMap 源码还原与路径字典导出
 - [ ] 渗透实战深度扩展（抓包规则引擎、自动化 payload 联动、漏洞报告导出与复测对比）
 

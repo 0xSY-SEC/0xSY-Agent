@@ -574,6 +574,10 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
       // Task snapshots are handled by the chat page (subagent entries map), not the timeline reducer.
       return state;
 
+    case "plan":
+      // The main agent's numbered task plan is handled by ChatPage / SubagentBar, not the timeline.
+      return state;
+
     case "session_meta":
       // Session title metadata is handled by ChatPage / AppStore, not the timeline reducer.
       return state;

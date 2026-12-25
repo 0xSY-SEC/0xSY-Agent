@@ -1454,9 +1454,11 @@ fn site_map_tool_schema_and_strict_input_validation() {
 
     // Registered in builtin_tools as 19th; research allowlist includes it.
     let builtins = crate::tools::builtin_tools();
-    assert_eq!(builtins.len(), 20);
+    assert_eq!(builtins.len(), 22);
     assert_eq!(builtins[18].name(), "site_map");
-    assert_eq!(builtins.last().unwrap().name(), "traffic_annotate");
+    assert_eq!(builtins[19].name(), "traffic_annotate");
+    assert_eq!(builtins[20].name(), "update_plan");
+    assert_eq!(builtins[21].name(), "update_topology");
     let agents = crate::agents::registry::AgentRegistry::with_user_dir(Path::new("/tmp/sitemap-no-agents-dir"), None);
     let research = agents.get("research").expect("research builtin agent");
     assert!(research.tools.allows("site_map"));

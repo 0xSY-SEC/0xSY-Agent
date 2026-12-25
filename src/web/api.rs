@@ -557,6 +557,11 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
     let project_id = state.session_project_id(meta.as_ref());
     let project_name = state.project_name(project_id.as_deref());
     let cwd = state.effective_session_cwd(meta.as_ref()).to_string_lossy().into_owned();
+    // Main agent's numbered task plan (persisted separately from the transcript; `null` when
+    // the session has no plan).
+    let plan = crate::plan::load_plan(&state.session_dir, &id);
+    // Main agent's network/attack topology (persisted separately; `null` when none).
+    let topology = crate::topology::load_topology(&state.session_dir, &id);
     let slot = {
         state
             .sessions
@@ -635,6 +640,8 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
                 "project_id": project_id.clone(),
                 "project_name": project_name.clone(),
                 "cwd": cwd.clone(),
+                "plan": plan.clone(),
+                "topology": topology.clone(),
                 "context_tokens": context_tokens,
                 "compact_threshold": compact_threshold,
                 "interrupted": interrupted,
@@ -679,6 +686,8 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
                 "project_id": project_id,
                 "project_name": project_name,
                 "cwd": cwd,
+                "plan": plan,
+                "topology": topology,
                 "context_tokens": Value::Null,
                 "compact_threshold": compact_threshold,
                 "interrupted": false,
@@ -798,13 +807,20 @@ pub(crate) async fn delete_session_core(
         Ok(path) => path,
         Err(err) => return Err(json_error(StatusCode::BAD_REQUEST, err.to_string())),
     };
+    let plan_file = crate::plan::plan_path(&state.session_dir, id);
+    let topology_file = crate::topology::topology_path(&state.session_dir, id);
     {
         let _guard = super::lock_meta_io();
         for path in [
-            transcript,
-            memory,
-            session_meta::meta_path(&state.session_dir, id),
-        ] {
+            Some(transcript),
+            Some(memory),
+            Some(session_meta::meta_path(&state.session_dir, id)),
+            plan_file,
+            topology_file,
+        ]
+        .into_iter()
+        .flatten()
+        {
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -1111,6 +1127,9 @@ async fn post_message(
         }
     }
     if let Some(message) = rich_message {
+        // A brand-new user turn starts a fresh task; clear a fully-completed plan before
+        // the new run so a stale checklist does not linger in the console.
+        clear_completed_plan_for_new_turn(&state, &id, &slot);
         ctx.begin_user_turn_param(message);
         let spec = user_run_spec(client_id);
         drop(coord);
@@ -1127,6 +1146,7 @@ async fn post_message(
         Some(expanded) => expanded,
         None => content,
     };
+    clear_completed_plan_for_new_turn(&state, &id, &slot);
     ctx.begin_user_turn(expanded);
     let spec = user_run_spec(client_id);
     drop(coord);
@@ -1138,6 +1158,32 @@ async fn post_message(
         Some(spec),
     );
     Json(json!({ "accepted": "started", "session_id": id })).into_response()
+}
+
+/// A brand-new user turn starts a fresh task: drop the previous plan when every step was
+/// already completed so a stale checklist does not linger in the console. Plans that still
+/// have pending / in_progress steps are kept until the agent replaces them via `update_plan`.
+fn clear_completed_plan_for_new_turn(state: &WebState, id: &str, slot: &super::SessionSlot) {
+    let Some(existing) = crate::plan::load_plan(&state.session_dir, id) else {
+        return;
+    };
+    if existing.items.is_empty()
+        || !existing
+            .items
+            .iter()
+            .all(|item| item.status == crate::plan::PlanStatus::Completed)
+    {
+        return;
+    }
+    if let Err(err) = crate::plan::delete_plan(&state.session_dir, id) {
+        tracing::warn!(session_id = %id, %err, "failed to clear completed session plan");
+        return;
+    }
+    slot.events.publish(json!({
+        "type": "plan",
+        "items": [],
+        "updated_at_ms": crate::plan::now_ms(),
+    }));
 }
 
 /// Ensure a session has `.meta.json` before its first web run:
@@ -1419,6 +1465,18 @@ pub(crate) fn event_to_json(event: &AgentEvent) -> Value {
         AgentEvent::InboxMessage { text } => {
             json!({"type": "user_message", "text": text, "source": "queued"})
         }
+        AgentEvent::PlanUpdate { plan } => json!({
+            "type": "plan",
+            "items": plan.items,
+            "updated_at_ms": plan.updated_at_ms,
+        }),
+        AgentEvent::TopologyUpdate { topology } => json!({
+            "type": "topology",
+            "title": topology.title,
+            "nodes": topology.nodes,
+            "edges": topology.edges,
+            "updated_at_ms": topology.updated_at_ms,
+        }),
         AgentEvent::LlmRetry {
             attempt,
             max_attempts,

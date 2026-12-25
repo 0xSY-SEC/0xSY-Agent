@@ -9,6 +9,7 @@ import {
   ListTree,
   Loader2,
   Maximize2,
+  Network,
   PanelRightClose,
   PanelRightOpen,
   RefreshCw,
@@ -58,6 +59,7 @@ import { cn, errorMessage, isAbortError } from "@/lib/utils";
 import type { SitemapFlowNode, SitemapFlowNodeData, SitemapNodeChangeEvent } from "./sitemap-canvas";
 import { SitemapNodeDetailPanel } from "./sitemap-node-detail";
 import { SitemapPathList, SitemapTreeView } from "./sitemap-tree-view";
+import { TopologyPanel, useSessionTopology } from "./topology-panel";
 
 const SitemapCanvas = dynamic(() => import("./sitemap-canvas").then((mod) => mod.SitemapCanvas), {
   ssr: false,
@@ -150,10 +152,60 @@ function FilterChip(props: {
   );
 }
 
+function PanelModeSwitch({
+  mode,
+  topologyNodeCount,
+  onChange,
+}: {
+  mode: "web" | "topology";
+  topologyNodeCount: number;
+  onChange: (mode: "web" | "topology") => void;
+}) {
+  return (
+    // biome-ignore lint/a11y/useSemanticElements: compact segmented toolbar control wrapping buttons
+    <div className="inline-flex items-center rounded-md border bg-muted/30 p-0.5" role="group" aria-label="路径图视图">
+      <button
+        type="button"
+        aria-pressed={mode === "web"}
+        data-testid="sitemap-panel-mode-web"
+        onClick={() => onChange("web")}
+        className={cn(
+          "inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
+          mode === "web" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
+        )}
+      >
+        <Waypoints className="size-3" aria-hidden="true" />
+        网站路径
+      </button>
+      <button
+        type="button"
+        aria-pressed={mode === "topology"}
+        data-testid="sitemap-panel-mode-topology"
+        onClick={() => onChange("topology")}
+        className={cn(
+          "inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
+          mode === "topology"
+            ? "bg-background text-foreground shadow-xs"
+            : "text-muted-foreground hover:text-foreground",
+        )}
+      >
+        <Network className="size-3" aria-hidden="true" />
+        网络拓扑
+        {topologyNodeCount > 0 ? (
+          <span className="rounded bg-muted px-1 text-[10px] tabular-nums opacity-80">{topologyNodeCount}</span>
+        ) : null}
+      </button>
+    </div>
+  );
+}
+
 function SitemapPanelInner(props: SitemapPanelProps) {
   const { sessionId, embedded = false, onRequestFloat, onRequestDock, onClose } = props;
 
   const { projects, activeProjectId } = useAppStore();
+  // Live network/attack topology for the current session (SSE + persisted GET resync).
+  const topologyState = useSessionTopology(sessionId);
+  const topologyNodeCount = topologyState.topology?.nodes.length ?? 0;
   // Scope & filter state
   const [scope, setScope] = React.useState<"session" | "all">(sessionId ? "session" : "all");
   const activeSessionId = scope === "session" && sessionId ? sessionId : null;
@@ -172,6 +224,13 @@ function SitemapPanelInner(props: SitemapPanelProps) {
   const [includeAssets, setIncludeAssets] = React.useState(false);
   const [hideThirdParty, setHideThirdParty] = React.useState(true);
   const [showAiTrace, setShowAiTrace] = React.useState(true);
+  const [panelModeState, setPanelModeState] = React.useState<{ sessionId: string | null; mode: "web" | "topology" }>({
+    sessionId,
+    mode: "web",
+  });
+  const panelMode = panelModeState.sessionId === sessionId ? panelModeState.mode : "web";
+  const modeSessionRef = React.useRef<string | null>(sessionId);
+  const manualModeRef = React.useRef(false);
 
   // Overview & lazy tree state
   const [browsers, setBrowsers] = React.useState<SitemapNode[]>([]);
@@ -476,12 +535,41 @@ function SitemapPanelInner(props: SitemapPanelProps) {
     [activeSessionId, filterProjectId, browserFilter, applyExpanded],
   );
 
+  const sitemapOverviewEmpty = browsers.length === 0;
+
   // Initial load + reload on scope or browser instance filter change.
   React.useEffect(() => {
     setDetailNodeId(null);
     setSelectedNodeIds([]);
     void loadOverview();
   }, [loadOverview]);
+
+  const handleSelectPanelMode = React.useCallback(
+    (mode: "web" | "topology") => {
+      manualModeRef.current = true;
+      setPanelModeState({ sessionId, mode });
+    },
+    [sessionId],
+  );
+
+  // Switching sessions resets the manual-mode guard and lets auto-selection run again.
+  React.useEffect(() => {
+    if (modeSessionRef.current === sessionId) return;
+    modeSessionRef.current = sessionId;
+    manualModeRef.current = false;
+    setPanelModeState({ sessionId, mode: "web" });
+  }, [sessionId]);
+
+  // Auto-select "网络拓扑" when this session has topology nodes but the sitemap overview is
+  // empty, unless the user explicitly picked a mode in this session. (When overview has any
+  // browser data we stay on the website paths view.)
+  React.useEffect(() => {
+    if (manualModeRef.current) return;
+    if (!sessionId) return;
+    if (overviewLoading || overviewError || !sitemapOverviewEmpty) return;
+    if (topologyNodeCount === 0) return;
+    setPanelModeState({ sessionId, mode: "topology" });
+  }, [sessionId, sitemapOverviewEmpty, overviewLoading, overviewError, topologyNodeCount]);
 
   // Switching views resets transient detail/selection so tree/list and graph selections stay coherent.
   const prevDisplayModeRef = React.useRef(displayMode);
@@ -1091,578 +1179,632 @@ function SitemapPanelInner(props: SitemapPanelProps) {
       data-testid="sitemap-panel"
       data-embedded={embedded ? "true" : "false"}
     >
-      {/* Toolbar */}
-      <div className="shrink-0 space-y-1.5 border-b px-2.5 py-2" data-testid="sitemap-toolbar">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <div className="inline-flex items-center rounded-md border bg-muted/30 p-0.5">
-            <button
-              type="button"
-              disabled={!sessionId}
-              aria-pressed={scope === "session"}
-              data-testid="sitemap-scope-session"
-              onClick={() => setScope("session")}
-              className={cn(
-                "h-6 rounded px-2 text-[11px] font-medium transition-colors disabled:opacity-40",
-                scope === "session"
-                  ? "bg-background text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-              title={sessionId ? "只看当前会话产生的路线图" : "当前没有选中的会话"}
-            >
-              当前会话
-            </button>
-            <button
-              type="button"
-              aria-pressed={scope === "all"}
-              data-testid="sitemap-scope-all"
-              onClick={() => setScope("all")}
-              className={cn(
-                "h-6 rounded px-2 text-[11px] font-medium transition-colors",
-                scope === "all"
-                  ? "bg-background text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              全部会话
-            </button>
-          </div>
-
-          {/* biome-ignore lint/a11y/useSemanticElements: compact segmented toolbar control wrapping buttons */}
+      {panelMode === "topology" ? (
+        <>
           <div
-            className="inline-flex items-center rounded-md border bg-muted/30 p-0.5"
-            role="group"
-            aria-label="显示模式"
+            className="flex shrink-0 flex-wrap items-center gap-1.5 border-b bg-background px-2.5 py-2"
+            data-testid="sitemap-topology-topbar"
           >
-            <button
-              type="button"
-              aria-pressed={displayMode === "tree"}
-              data-testid="sitemap-mode-tree"
-              onClick={() => setDisplayMode("tree")}
-              className={cn(
-                "inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
-                displayMode === "tree"
-                  ? "bg-background text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              <ListTree className="size-3" />
-              目录树
-            </button>
-            <button
-              type="button"
-              aria-pressed={displayMode === "list"}
-              data-testid="sitemap-mode-list"
-              onClick={() => setDisplayMode("list")}
-              className={cn(
-                "inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
-                displayMode === "list"
-                  ? "bg-background text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              <List className="size-3" />
-              路径列表
-            </button>
-            <button
-              type="button"
-              aria-pressed={displayMode === "graph"}
-              data-testid="sitemap-mode-graph"
-              onClick={() => setDisplayMode("graph")}
-              className={cn(
-                "inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
-                displayMode === "graph"
-                  ? "bg-background text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              <Waypoints className="size-3" />
-              关系图
-            </button>
+            <PanelModeSwitch mode={panelMode} topologyNodeCount={topologyNodeCount} onChange={handleSelectPanelMode} />
+            <div className="ml-auto flex items-center gap-1">
+              {embedded && onRequestFloat ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  className="h-7 gap-1 text-[11px] font-normal text-muted-foreground"
+                  data-testid="sitemap-float-btn"
+                  title="弹出为独立可拖动浮窗"
+                  onClick={onRequestFloat}
+                >
+                  <PanelRightOpen className="size-3.5" />
+                  弹出浮窗
+                </Button>
+              ) : null}
+              {onRequestDock ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  className="h-7 gap-1 text-[11px] font-normal text-muted-foreground"
+                  data-testid="sitemap-dock-btn"
+                  title="停靠到聊天右侧栏"
+                  onClick={onRequestDock}
+                >
+                  <PanelRightClose className="size-3.5" />
+                  停靠
+                </Button>
+              ) : null}
+              {!embedded && onClose ? (
+                <Button type="button" variant="ghost" size="icon-xs" aria-label="关闭路径图面板" onClick={onClose}>
+                  <X />
+                </Button>
+              ) : null}
+            </div>
           </div>
-
-          <ProjectFilter
-            value={projectFilter}
-            onChange={(value) => {
-              setProjectFilter(value);
-              // Scope changed: reset lazy tree caches so sites/children refetch under the new project.
-              setBrowserFilter("");
-              setTreeRefreshKey((k) => k + 1);
-              setTreeSiteSel("");
-              setDetailNodeId(null);
-              setSelectedNodeIds([]);
-            }}
-            testId="sitemap-project-filter"
-            triggerClassName="h-7 w-[168px] text-[11px]"
-          />
-
-          <select
-            value={browserFilter}
-            onChange={(e) => setBrowserFilter(e.target.value)}
-            data-testid="sitemap-browser-select"
-            aria-label="筛选浏览器实例"
-            className="h-7 max-w-[150px] rounded-md border bg-background px-1.5 text-[11px] text-foreground outline-none focus-visible:border-ring"
-          >
-            <option value="">全部浏览器</option>
-            {browsers.map((b) => {
-              const key = b.browser?.instance_key || b.id;
-              return (
-                <option key={b.id} value={key}>
-                  {b.label}
-                  {b.browser?.control_mode === "human" ? " · 人" : ""}
-                </option>
-              );
-            })}
-          </select>
-
-          {displayMode !== "graph" && treeSites.length > 1 ? (
-            <select
-              value={treeSiteOrigin}
-              onChange={(e) => setTreeSiteSel(e.target.value)}
-              data-testid="sitemap-tree-site-select"
-              aria-label="选择网站"
-              className="h-7 max-w-[170px] rounded-md border bg-background px-1.5 text-[11px] text-foreground outline-none focus-visible:border-ring"
-            >
-              {treeSites.map((site) => {
-                const origin = site.url || site.title || site.label;
-                // 全部项目 view: annotate the site with its owning project when known.
-                const projectName =
-                  !filterProjectId && site.project_ids?.length === 1
-                    ? projects.find((p) => p.id === site.project_ids?.[0])?.name
-                    : null;
-                return (
-                  <option key={site.id} value={origin}>
-                    {site.label || origin}
-                    {projectName
-                      ? ` · ${projectName}`
-                      : !filterProjectId && site.project_ids?.length === 0
-                        ? " · 未归属"
-                        : ""}
-                  </option>
-                );
-              })}
-            </select>
-          ) : null}
-
-          {displayMode === "graph" ? (
-            <>
+          <TopologyPanel sessionId={sessionId} state={topologyState} />
+        </>
+      ) : (
+        <>
+          {/* Toolbar */}
+          <div className="shrink-0 space-y-1.5 border-b px-2.5 py-2" data-testid="sitemap-toolbar">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <PanelModeSwitch
+                mode={panelMode}
+                topologyNodeCount={topologyNodeCount}
+                onChange={handleSelectPanelMode}
+              />
               <div className="inline-flex items-center rounded-md border bg-muted/30 p-0.5">
                 <button
                   type="button"
-                  aria-pressed={view === "js"}
-                  data-testid="sitemap-view-js"
-                  onClick={() => {
-                    pendingAutoFitRef.current = true;
-                    pendingFitParentRef.current = null;
-                    setFitFocusIds([]);
-                    setView("js");
-                    setFitSignal((s) => s + 1);
-                  }}
+                  disabled={!sessionId}
+                  aria-pressed={scope === "session"}
+                  data-testid="sitemap-scope-session"
+                  onClick={() => setScope("session")}
                   className={cn(
-                    "h-6 rounded px-2 text-[11px] font-medium transition-colors",
-                    view === "js"
+                    "h-6 rounded px-2 text-[11px] font-medium transition-colors disabled:opacity-40",
+                    scope === "session"
                       ? "bg-background text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground",
                   )}
+                  title={sessionId ? "只看当前会话产生的路线图" : "当前没有选中的会话"}
                 >
-                  按 JS 来源
+                  当前会话
                 </button>
                 <button
                   type="button"
-                  aria-pressed={view === "paths"}
-                  data-testid="sitemap-view-paths"
-                  onClick={() => {
-                    pendingAutoFitRef.current = true;
-                    pendingFitParentRef.current = null;
-                    setFitFocusIds([]);
-                    setView("paths");
-                    setFitSignal((s) => s + 1);
-                  }}
+                  aria-pressed={scope === "all"}
+                  data-testid="sitemap-scope-all"
+                  onClick={() => setScope("all")}
                   className={cn(
                     "h-6 rounded px-2 text-[11px] font-medium transition-colors",
-                    view === "paths"
+                    scope === "all"
                       ? "bg-background text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground",
                   )}
                 >
-                  按网站聚合
+                  全部会话
                 </button>
               </div>
 
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                className="h-7 gap-1 text-[11px] font-normal"
-                data-testid="sitemap-direction-btn"
-                title="切换自动布局方向（左→右 / 上→下）"
-                onClick={() => {
-                  setDirection((d) => (d === "LR" ? "TB" : "LR"));
-                  setFitFocusIds([]);
-                  setFitSignal((s) => s + 1);
+              {/* biome-ignore lint/a11y/useSemanticElements: compact segmented toolbar control wrapping buttons */}
+              <div
+                className="inline-flex items-center rounded-md border bg-muted/30 p-0.5"
+                role="group"
+                aria-label="显示模式"
+              >
+                <button
+                  type="button"
+                  aria-pressed={displayMode === "tree"}
+                  data-testid="sitemap-mode-tree"
+                  onClick={() => setDisplayMode("tree")}
+                  className={cn(
+                    "inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
+                    displayMode === "tree"
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <ListTree className="size-3" />
+                  目录树
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={displayMode === "list"}
+                  data-testid="sitemap-mode-list"
+                  onClick={() => setDisplayMode("list")}
+                  className={cn(
+                    "inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
+                    displayMode === "list"
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <List className="size-3" />
+                  路径列表
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={displayMode === "graph"}
+                  data-testid="sitemap-mode-graph"
+                  onClick={() => setDisplayMode("graph")}
+                  className={cn(
+                    "inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
+                    displayMode === "graph"
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <Waypoints className="size-3" />
+                  关系图
+                </button>
+              </div>
+
+              <ProjectFilter
+                value={projectFilter}
+                onChange={(value) => {
+                  setProjectFilter(value);
+                  // Scope changed: reset lazy tree caches so sites/children refetch under the new project.
+                  setBrowserFilter("");
+                  setTreeRefreshKey((k) => k + 1);
+                  setTreeSiteSel("");
+                  setDetailNodeId(null);
+                  setSelectedNodeIds([]);
                 }}
-              >
-                {direction === "LR" ? "左→右" : "上→下"}
-                <ArrowLeftRight className="size-3" />
-              </Button>
-            </>
-          ) : null}
-        </div>
+                testId="sitemap-project-filter"
+                triggerClassName="h-7 w-[168px] text-[11px]"
+              />
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          <div className="relative w-40 min-w-[120px] flex-1 sm:max-w-52 sm:flex-none">
-            <Search className="pointer-events-none absolute top-1/2 left-2 size-3 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-              placeholder="筛选路径 / JS 名…"
-              data-testid="sitemap-search-input"
-              aria-label="筛选路径或 JS 名称"
-              className="h-7 rounded-md pr-6 pl-6 text-[11px]"
-            />
-            {searchInput ? (
-              <button
-                type="button"
-                aria-label="清空搜索"
-                className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground"
-                onClick={() => setSearchInput("")}
+              <select
+                value={browserFilter}
+                onChange={(e) => setBrowserFilter(e.target.value)}
+                data-testid="sitemap-browser-select"
+                aria-label="筛选浏览器实例"
+                className="h-7 max-w-[150px] rounded-md border bg-background px-1.5 text-[11px] text-foreground outline-none focus-visible:border-ring"
               >
-                <X className="size-3" />
-              </button>
-            ) : null}
-          </div>
+                <option value="">全部浏览器</option>
+                {browsers.map((b) => {
+                  const key = b.browser?.instance_key || b.id;
+                  return (
+                    <option key={b.id} value={key}>
+                      {b.label}
+                      {b.browser?.control_mode === "human" ? " · 人" : ""}
+                    </option>
+                  );
+                })}
+              </select>
 
-          <FilterChip
-            active={onlyHidden}
-            onClick={() => setOnlyHidden((v) => !v)}
-            testId="sitemap-filter-hidden"
-            title="只显示从 JS 静态提取但尚未实际请求的路径（隐藏入口）"
-            activeClassName="border-purple-500/40 bg-purple-500/10 text-purple-700 dark:text-purple-300"
-          >
-            只看隐藏
-          </FilterChip>
-          <FilterChip
-            active={includeAssets}
-            onClick={() => setIncludeAssets((v) => !v)}
-            testId="sitemap-filter-assets"
-            title="包含图片、字体、CSS 等静态资源端点"
-          >
-            含静态资源
-          </FilterChip>
-          {displayMode === "graph" ? (
-            <FilterChip
-              active={hideThirdParty}
-              onClick={() => setHideThirdParty((v) => !v)}
-              testId="sitemap-filter-3p"
-              title="隐藏第三方 CDN / 公共库脚本（默认开启）"
-            >
-              隐藏第三方库
-            </FilterChip>
-          ) : null}
-          <FilterChip
-            active={showAiTrace}
-            onClick={() => setShowAiTrace((v) => !v)}
-            testId="sitemap-layer-ai-trace"
-            title="高亮显示 AI 工具调用实时触达的网站与接口路径"
-            activeClassName="border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300"
-            icon={<Sparkles className="size-3" />}
-          >
-            AI 轨迹
-          </FilterChip>
-        </div>
+              {displayMode !== "graph" && treeSites.length > 1 ? (
+                <select
+                  value={treeSiteOrigin}
+                  onChange={(e) => setTreeSiteSel(e.target.value)}
+                  data-testid="sitemap-tree-site-select"
+                  aria-label="选择网站"
+                  className="h-7 max-w-[170px] rounded-md border bg-background px-1.5 text-[11px] text-foreground outline-none focus-visible:border-ring"
+                >
+                  {treeSites.map((site) => {
+                    const origin = site.url || site.title || site.label;
+                    // 全部项目 view: annotate the site with its owning project when known.
+                    const projectName =
+                      !filterProjectId && site.project_ids?.length === 1
+                        ? projects.find((p) => p.id === site.project_ids?.[0])?.name
+                        : null;
+                    return (
+                      <option key={site.id} value={origin}>
+                        {site.label || origin}
+                        {projectName
+                          ? ` · ${projectName}`
+                          : !filterProjectId && site.project_ids?.length === 0
+                            ? " · 未归属"
+                            : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+              ) : null}
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          {displayMode === "graph" && selectedRealNodes.length > 0 ? (
-            <Button
-              type="button"
-              size="xs"
-              className="h-7 gap-1 text-[11px]"
-              disabled={batchBusy}
-              data-testid="sitemap-send-selected"
-              onClick={() => void handleSendSelected()}
-              title="将选中的节点（含来源代码与 URL）打包发给 AI 分析"
-            >
-              {batchBusy ? <Loader2 className="size-3 animate-spin" /> : <Send className="size-3" />}
-              发给 AI（{selectedRealNodes.length}）
-            </Button>
-          ) : null}
+              {displayMode === "graph" ? (
+                <>
+                  <div className="inline-flex items-center rounded-md border bg-muted/30 p-0.5">
+                    <button
+                      type="button"
+                      aria-pressed={view === "js"}
+                      data-testid="sitemap-view-js"
+                      onClick={() => {
+                        pendingAutoFitRef.current = true;
+                        pendingFitParentRef.current = null;
+                        setFitFocusIds([]);
+                        setView("js");
+                        setFitSignal((s) => s + 1);
+                      }}
+                      className={cn(
+                        "h-6 rounded px-2 text-[11px] font-medium transition-colors",
+                        view === "js"
+                          ? "bg-background text-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      按 JS 来源
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={view === "paths"}
+                      data-testid="sitemap-view-paths"
+                      onClick={() => {
+                        pendingAutoFitRef.current = true;
+                        pendingFitParentRef.current = null;
+                        setFitFocusIds([]);
+                        setView("paths");
+                        setFitSignal((s) => s + 1);
+                      }}
+                      className={cn(
+                        "h-6 rounded px-2 text-[11px] font-medium transition-colors",
+                        view === "paths"
+                          ? "bg-background text-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      按网站聚合
+                    </button>
+                  </div>
 
-          {displayMode === "graph" ? (
-            <>
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                className="h-7 gap-1 text-[11px] font-normal"
-                data-testid="sitemap-reset-layout"
-                title="清空手动摆放位置并重新自动布局"
-                onClick={handleResetLayout}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    className="h-7 gap-1 text-[11px] font-normal"
+                    data-testid="sitemap-direction-btn"
+                    title="切换自动布局方向（左→右 / 上→下）"
+                    onClick={() => {
+                      setDirection((d) => (d === "LR" ? "TB" : "LR"));
+                      setFitFocusIds([]);
+                      setFitSignal((s) => s + 1);
+                    }}
+                  >
+                    {direction === "LR" ? "左→右" : "上→下"}
+                    <ArrowLeftRight className="size-3" />
+                  </Button>
+                </>
+              ) : null}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="relative w-40 min-w-[120px] flex-1 sm:max-w-52 sm:flex-none">
+                <Search className="pointer-events-none absolute top-1/2 left-2 size-3 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  value={searchInput}
+                  onChange={(e) => setSearchInput(e.target.value)}
+                  placeholder="筛选路径 / JS 名…"
+                  data-testid="sitemap-search-input"
+                  aria-label="筛选路径或 JS 名称"
+                  className="h-7 rounded-md pr-6 pl-6 text-[11px]"
+                />
+                {searchInput ? (
+                  <button
+                    type="button"
+                    aria-label="清空搜索"
+                    className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground"
+                    onClick={() => setSearchInput("")}
+                  >
+                    <X className="size-3" />
+                  </button>
+                ) : null}
+              </div>
+
+              <FilterChip
+                active={onlyHidden}
+                onClick={() => setOnlyHidden((v) => !v)}
+                testId="sitemap-filter-hidden"
+                title="只显示从 JS 静态提取但尚未实际请求的路径（隐藏入口）"
+                activeClassName="border-purple-500/40 bg-purple-500/10 text-purple-700 dark:text-purple-300"
               >
-                <RotateCcw className="size-3" />
-                重置布局
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                className="h-7 gap-1 text-[11px] font-normal"
-                data-testid="sitemap-expand-sites"
-                title={
-                  view === "paths"
-                    ? "展开所有浏览器和网站，把提取出的路径直接放进路线图"
-                    : "展开所有浏览器和网站，显示全部 JS 节点（点击 JS 右上角按钮展开其路径）"
-                }
-                disabled={!hasExpandableSites}
-                onClick={handleExpandSites}
+                只看隐藏
+              </FilterChip>
+              <FilterChip
+                active={includeAssets}
+                onClick={() => setIncludeAssets((v) => !v)}
+                testId="sitemap-filter-assets"
+                title="包含图片、字体、CSS 等静态资源端点"
               >
-                <ChevronsUp className="size-3" />
-                {view === "paths" ? "展开路径" : "展开网站"}
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                className="h-7 gap-1 text-[11px] font-normal"
-                data-testid="sitemap-collapse-all"
-                title="收起所有已展开节点，只保留浏览器根节点"
-                disabled={!anyExpanded}
-                onClick={handleCollapseAll}
+                含静态资源
+              </FilterChip>
+              {displayMode === "graph" ? (
+                <FilterChip
+                  active={hideThirdParty}
+                  onClick={() => setHideThirdParty((v) => !v)}
+                  testId="sitemap-filter-3p"
+                  title="隐藏第三方 CDN / 公共库脚本（默认开启）"
+                >
+                  隐藏第三方库
+                </FilterChip>
+              ) : null}
+              <FilterChip
+                active={showAiTrace}
+                onClick={() => setShowAiTrace((v) => !v)}
+                testId="sitemap-layer-ai-trace"
+                title="高亮显示 AI 工具调用实时触达的网站与接口路径"
+                activeClassName="border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                icon={<Sparkles className="size-3" />}
               >
-                <ChevronsDown className="size-3" />
-                收起全部
-              </Button>
+                AI 轨迹
+              </FilterChip>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {displayMode === "graph" && selectedRealNodes.length > 0 ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  className="h-7 gap-1 text-[11px]"
+                  disabled={batchBusy}
+                  data-testid="sitemap-send-selected"
+                  onClick={() => void handleSendSelected()}
+                  title="将选中的节点（含来源代码与 URL）打包发给 AI 分析"
+                >
+                  {batchBusy ? <Loader2 className="size-3 animate-spin" /> : <Send className="size-3" />}
+                  发给 AI（{selectedRealNodes.length}）
+                </Button>
+              ) : null}
+
+              {displayMode === "graph" ? (
+                <>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    className="h-7 gap-1 text-[11px] font-normal"
+                    data-testid="sitemap-reset-layout"
+                    title="清空手动摆放位置并重新自动布局"
+                    onClick={handleResetLayout}
+                  >
+                    <RotateCcw className="size-3" />
+                    重置布局
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    className="h-7 gap-1 text-[11px] font-normal"
+                    data-testid="sitemap-expand-sites"
+                    title={
+                      view === "paths"
+                        ? "展开所有浏览器和网站，把提取出的路径直接放进路线图"
+                        : "展开所有浏览器和网站，显示全部 JS 节点（点击 JS 右上角按钮展开其路径）"
+                    }
+                    disabled={!hasExpandableSites}
+                    onClick={handleExpandSites}
+                  >
+                    <ChevronsUp className="size-3" />
+                    {view === "paths" ? "展开路径" : "展开网站"}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    className="h-7 gap-1 text-[11px] font-normal"
+                    data-testid="sitemap-collapse-all"
+                    title="收起所有已展开节点，只保留浏览器根节点"
+                    disabled={!anyExpanded}
+                    onClick={handleCollapseAll}
+                  >
+                    <ChevronsDown className="size-3" />
+                    收起全部
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="h-7 px-1.5 text-muted-foreground"
+                    data-testid="sitemap-fit-view"
+                    title="适配视图"
+                    aria-label="适配视图"
+                    onClick={() => {
+                      setFitFocusIds([]);
+                      setFitSignal((s) => s + 1);
+                    }}
+                  >
+                    <Maximize2 className="size-3.5" />
+                  </Button>
+                </>
+              ) : null}
               <Button
                 type="button"
                 variant="ghost"
                 size="xs"
                 className="h-7 px-1.5 text-muted-foreground"
-                data-testid="sitemap-fit-view"
-                title="适配视图"
-                aria-label="适配视图"
+                data-testid="sitemap-refresh-btn"
+                title={displayMode === "graph" ? "手动刷新统计数据与已展开的子节点" : "手动刷新站点统计与当前视图"}
+                aria-label="刷新路线图"
+                disabled={manualBusy}
                 onClick={() => {
-                  setFitFocusIds([]);
-                  setFitSignal((s) => s + 1);
+                  if (manualBusy) return;
+                  setManualBusy(true);
+                  if (displayMode === "graph") {
+                    void incrementalRef.current().finally(() => setManualBusy(false));
+                  } else {
+                    setTreeRefreshKey((k) => k + 1);
+                    void loadOverview({ silent: true }).finally(() => setManualBusy(false));
+                  }
                 }}
               >
-                <Maximize2 className="size-3.5" />
+                <RefreshCw className={cn("size-3.5", (manualBusy || overviewLoading) && "animate-spin")} />
               </Button>
-            </>
-          ) : null}
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            className="h-7 px-1.5 text-muted-foreground"
-            data-testid="sitemap-refresh-btn"
-            title={displayMode === "graph" ? "手动刷新统计数据与已展开的子节点" : "手动刷新站点统计与当前视图"}
-            aria-label="刷新路线图"
-            disabled={manualBusy}
-            onClick={() => {
-              if (manualBusy) return;
-              setManualBusy(true);
-              if (displayMode === "graph") {
-                void incrementalRef.current().finally(() => setManualBusy(false));
-              } else {
-                setTreeRefreshKey((k) => k + 1);
-                void loadOverview({ silent: true }).finally(() => setManualBusy(false));
-              }
-            }}
-          >
-            <RefreshCw className={cn("size-3.5", (manualBusy || overviewLoading) && "animate-spin")} />
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            className="h-7 gap-1 px-1.5 text-[11px] font-normal text-muted-foreground hover:text-destructive"
-            data-testid="sitemap-clear"
-            title="清空路线图索引数据（不删除抓包记录）"
-            disabled={clearBusy}
-            onClick={() => void handleClear()}
-          >
-            {clearBusy ? <Loader2 className="size-3 animate-spin" /> : <Trash2 className="size-3.5" />}
-            清空图数据
-          </Button>
-
-          <div className="ml-auto flex items-center gap-1">
-            {embedded && onRequestFloat ? (
               <Button
                 type="button"
                 variant="ghost"
                 size="xs"
-                className="h-7 gap-1 text-[11px] font-normal text-muted-foreground"
-                data-testid="sitemap-float-btn"
-                title="弹出为独立可拖动浮窗"
-                onClick={onRequestFloat}
+                className="h-7 gap-1 px-1.5 text-[11px] font-normal text-muted-foreground hover:text-destructive"
+                data-testid="sitemap-clear"
+                title="清空路线图索引数据（不删除抓包记录）"
+                disabled={clearBusy}
+                onClick={() => void handleClear()}
               >
-                <PanelRightOpen className="size-3.5" />
-                弹出浮窗
+                {clearBusy ? <Loader2 className="size-3 animate-spin" /> : <Trash2 className="size-3.5" />}
+                清空图数据
               </Button>
-            ) : null}
-            {onRequestDock ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                className="h-7 gap-1 text-[11px] font-normal text-muted-foreground"
-                data-testid="sitemap-dock-btn"
-                title="停靠到聊天右侧栏"
-                onClick={onRequestDock}
-              >
-                <PanelRightClose className="size-3.5" />
-                停靠
-              </Button>
-            ) : null}
-            {!embedded && onClose ? (
-              <Button type="button" variant="ghost" size="icon-xs" aria-label="关闭路径图面板" onClick={onClose}>
-                <X />
-              </Button>
-            ) : null}
+
+              <div className="ml-auto flex items-center gap-1">
+                {embedded && onRequestFloat ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="h-7 gap-1 text-[11px] font-normal text-muted-foreground"
+                    data-testid="sitemap-float-btn"
+                    title="弹出为独立可拖动浮窗"
+                    onClick={onRequestFloat}
+                  >
+                    <PanelRightOpen className="size-3.5" />
+                    弹出浮窗
+                  </Button>
+                ) : null}
+                {onRequestDock ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="h-7 gap-1 text-[11px] font-normal text-muted-foreground"
+                    data-testid="sitemap-dock-btn"
+                    title="停靠到聊天右侧栏"
+                    onClick={onRequestDock}
+                  >
+                    <PanelRightClose className="size-3.5" />
+                    停靠
+                  </Button>
+                ) : null}
+                {!embedded && onClose ? (
+                  <Button type="button" variant="ghost" size="icon-xs" aria-label="关闭路径图面板" onClick={onClose}>
+                    <X />
+                  </Button>
+                ) : null}
+              </div>
+            </div>
           </div>
-        </div>
-      </div>
 
-      {/* Main area: directory tree (default) / flat path list / relation graph */}
-      <div className="relative min-h-0 flex-1 overflow-hidden">
-        {displayMode === "tree" ? (
-          <SitemapTreeView
-            browserInstance={treeBrowserInstance}
-            siteOrigin={treeSiteOrigin}
-            projectId={filterProjectId}
-            query={query}
-            onlyHidden={onlyHidden}
-            includeAssets={includeAssets}
-            refreshKey={treeRefreshKey}
-            selectedIds={selectedNodeIds}
-            onOpenDetail={handleTreeOpenDetail}
-            onToggleSelect={handleTreeToggleSelect}
-            onNodesLoaded={handleTreeNodesLoaded}
-            selectedCount={selectedRealNodes.length}
-            sending={batchBusy}
-            onSendSelected={() => void handleSendSelected()}
-            onClearSelection={handleTreeClearSelection}
-            showAiTrace={showAiTrace}
-            aiTrace={aiTrace}
-            overviewLoading={overviewLoading}
-          />
-        ) : displayMode === "list" ? (
-          <SitemapPathList
-            browserInstance={treeBrowserInstance}
-            siteOrigin={treeSiteOrigin}
-            projectId={filterProjectId}
-            query={query}
-            onlyHidden={onlyHidden}
-            includeAssets={includeAssets}
-            refreshKey={treeRefreshKey}
-            selectedIds={selectedNodeIds}
-            onOpenDetail={handleTreeOpenDetail}
-            onToggleSelect={handleTreeToggleSelect}
-            onNodesLoaded={handleTreeNodesLoaded}
-            selectedCount={selectedRealNodes.length}
-            sending={batchBusy}
-            onSendSelected={() => void handleSendSelected()}
-            onClearSelection={handleTreeClearSelection}
-            showAiTrace={showAiTrace}
-            aiTrace={aiTrace}
-            overviewLoading={overviewLoading}
-          />
-        ) : (
-          <>
-            <SitemapCanvas
-              nodes={canvasNodes}
-              direction={direction}
-              fitSignal={fitSignal}
-              fitFocusIds={fitFocusIds}
-              showAiTrace={showAiTrace}
-              onNodeChanges={handleNodesChange}
-              onDragStopPositions={handleDragStopPositions}
-              onNodeActivate={handleNodeActivate}
-              onPaneActivate={handlePaneActivate}
-            />
-
-            {!overviewEnabled ? (
-              <div className="pointer-events-none absolute top-3 left-3 z-10 max-w-md rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
-                路径路线图采集当前未在后端启用，请在服务端开启后点击刷新。
-              </div>
-            ) : null}
-
-            {overviewLoading && browsers.length === 0 && !overviewError ? (
-              <div className="pointer-events-none absolute top-1/2 left-1/2 z-10 -translate-x-1/2 -translate-y-1/2">
-                <div className="flex items-center gap-2 rounded-full border bg-background/90 px-4 py-2 text-xs text-muted-foreground shadow">
-                  <Loader2 className="size-3.5 animate-spin" />
-                  正在加载路径图…
-                </div>
-              </div>
-            ) : null}
-
-            {!overviewLoading && !overviewError && browsers.length === 0 ? (
-              <div className="pointer-events-none absolute top-1/2 left-1/2 z-10 w-80 -translate-x-1/2 -translate-y-1/2 px-4">
-                <div className="flex flex-col items-center gap-2 rounded-2xl border bg-background/85 p-5 text-center shadow-sm backdrop-blur">
-                  <Waypoints className="size-7 text-sky-500" />
-                  <p className="text-sm font-medium">暂无收录的路径节点</p>
-                  <p className="text-xs leading-relaxed text-muted-foreground">
-                    让 AI 用浏览器访问目标网站后，加载的 JS 与提取出的接口路径会自动出现在这张图上。
-                  </p>
-                </div>
-              </div>
-            ) : null}
-          </>
-        )}
-
-        {overviewError ? (
-          <div className="pointer-events-auto absolute top-1/2 left-1/2 z-10 w-72 -translate-x-1/2 -translate-y-1/2 space-y-2 rounded-xl border bg-background/95 p-4 text-center shadow-lg">
-            <p className="text-xs font-medium text-destructive">路线图加载失败</p>
-            <p className="text-[11px] break-all text-muted-foreground">{overviewError}</p>
-            <Button type="button" size="sm" variant="outline" onClick={() => void loadOverview()}>
-              <RefreshCw />
-              重试
-            </Button>
-          </div>
-        ) : null}
-
-        {detailNode ? (
-          <SitemapNodeDetailPanel
-            node={detailNode}
-            sessionId={sessionId}
-            ownerBrowser={detailOwnerBrowser}
-            trace={showAiTrace ? (aiTrace[detailNode.id] ?? null) : null}
-            selectedIds={selectedNodeIds}
-            getNodeById={getNodeById}
-            onClose={() => setDetailNodeId(null)}
-          />
-        ) : null}
-      </div>
-
-      {/* Footer */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-2.5 py-1 text-[10px] text-muted-foreground">
-        <div className="flex flex-wrap items-center gap-1.5 font-mono">
-          <span>
-            {browserFilter ? visibleBrowserCount : totals.browsers} 浏览器 · {totals.sites} 网站 · {totals.endpoints}{" "}
-            接口（隐藏 {totals.hidden}）
-          </span>
-          {selectedRealNodes.length > 0 ? <span>· 已选 {selectedRealNodes.length} 项</span> : null}
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {showAiTrace ? (
-            <span className="inline-flex items-center gap-1" title="AI 工具轨迹监听状态">
-              <span
-                className={cn(
-                  "size-1.5 rounded-full",
-                  sessionId && aiTraceConnected ? "bg-amber-500" : "bg-muted-foreground/40",
-                )}
+          {/* Main area: directory tree (default) / flat path list / relation graph */}
+          <div className="relative min-h-0 flex-1 overflow-hidden">
+            {displayMode === "tree" ? (
+              <SitemapTreeView
+                browserInstance={treeBrowserInstance}
+                siteOrigin={treeSiteOrigin}
+                projectId={filterProjectId}
+                query={query}
+                onlyHidden={onlyHidden}
+                includeAssets={includeAssets}
+                refreshKey={treeRefreshKey}
+                selectedIds={selectedNodeIds}
+                onOpenDetail={handleTreeOpenDetail}
+                onToggleSelect={handleTreeToggleSelect}
+                onNodesLoaded={handleTreeNodesLoaded}
+                selectedCount={selectedRealNodes.length}
+                sending={batchBusy}
+                onSendSelected={() => void handleSendSelected()}
+                onClearSelection={handleTreeClearSelection}
+                showAiTrace={showAiTrace}
+                aiTrace={aiTrace}
+                overviewLoading={overviewLoading}
               />
-              {sessionId ? (aiTraceConnected ? "AI 轨迹已连接" : "AI 轨迹连接中…") : "会话内开启 AI 轨迹"}
-            </span>
-          ) : null}
-          <span className="hidden items-center gap-1 sm:inline-flex">
-            <GripVertical className="size-3" />
-            {displayMode === "graph"
-              ? "点卡看详情 · Ctrl+点击多选 · 拖手柄引用"
-              : displayMode === "tree"
-                ? "点目录展开 · 点路径看详情 · Ctrl+点击多选"
-                : "分页浏览路径 · 点路径看详情 · Ctrl+点击多选"}
-          </span>
-        </div>
-      </div>
+            ) : displayMode === "list" ? (
+              <SitemapPathList
+                browserInstance={treeBrowserInstance}
+                siteOrigin={treeSiteOrigin}
+                projectId={filterProjectId}
+                query={query}
+                onlyHidden={onlyHidden}
+                includeAssets={includeAssets}
+                refreshKey={treeRefreshKey}
+                selectedIds={selectedNodeIds}
+                onOpenDetail={handleTreeOpenDetail}
+                onToggleSelect={handleTreeToggleSelect}
+                onNodesLoaded={handleTreeNodesLoaded}
+                selectedCount={selectedRealNodes.length}
+                sending={batchBusy}
+                onSendSelected={() => void handleSendSelected()}
+                onClearSelection={handleTreeClearSelection}
+                showAiTrace={showAiTrace}
+                aiTrace={aiTrace}
+                overviewLoading={overviewLoading}
+              />
+            ) : (
+              <>
+                <SitemapCanvas
+                  nodes={canvasNodes}
+                  direction={direction}
+                  fitSignal={fitSignal}
+                  fitFocusIds={fitFocusIds}
+                  showAiTrace={showAiTrace}
+                  onNodeChanges={handleNodesChange}
+                  onDragStopPositions={handleDragStopPositions}
+                  onNodeActivate={handleNodeActivate}
+                  onPaneActivate={handlePaneActivate}
+                />
+
+                {!overviewEnabled ? (
+                  <div className="pointer-events-none absolute top-3 left-3 z-10 max-w-md rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
+                    路径路线图采集当前未在后端启用，请在服务端开启后点击刷新。
+                  </div>
+                ) : null}
+
+                {overviewLoading && browsers.length === 0 && !overviewError ? (
+                  <div className="pointer-events-none absolute top-1/2 left-1/2 z-10 -translate-x-1/2 -translate-y-1/2">
+                    <div className="flex items-center gap-2 rounded-full border bg-background/90 px-4 py-2 text-xs text-muted-foreground shadow">
+                      <Loader2 className="size-3.5 animate-spin" />
+                      正在加载路径图…
+                    </div>
+                  </div>
+                ) : null}
+
+                {!overviewLoading && !overviewError && browsers.length === 0 ? (
+                  <div className="pointer-events-none absolute top-1/2 left-1/2 z-10 w-80 -translate-x-1/2 -translate-y-1/2 px-4">
+                    <div className="flex flex-col items-center gap-2 rounded-2xl border bg-background/85 p-5 text-center shadow-sm backdrop-blur">
+                      <Waypoints className="size-7 text-sky-500" />
+                      <p className="text-sm font-medium">暂无收录的路径节点</p>
+                      <p className="text-xs leading-relaxed text-muted-foreground">
+                        让 AI 用浏览器访问目标网站后，加载的 JS 与提取出的接口路径会自动出现在这张图上。
+                      </p>
+                    </div>
+                  </div>
+                ) : null}
+              </>
+            )}
+
+            {overviewError ? (
+              <div className="pointer-events-auto absolute top-1/2 left-1/2 z-10 w-72 -translate-x-1/2 -translate-y-1/2 space-y-2 rounded-xl border bg-background/95 p-4 text-center shadow-lg">
+                <p className="text-xs font-medium text-destructive">路线图加载失败</p>
+                <p className="text-[11px] break-all text-muted-foreground">{overviewError}</p>
+                <Button type="button" size="sm" variant="outline" onClick={() => void loadOverview()}>
+                  <RefreshCw />
+                  重试
+                </Button>
+              </div>
+            ) : null}
+
+            {detailNode ? (
+              <SitemapNodeDetailPanel
+                node={detailNode}
+                sessionId={sessionId}
+                ownerBrowser={detailOwnerBrowser}
+                trace={showAiTrace ? (aiTrace[detailNode.id] ?? null) : null}
+                selectedIds={selectedNodeIds}
+                getNodeById={getNodeById}
+                onClose={() => setDetailNodeId(null)}
+              />
+            ) : null}
+          </div>
+
+          {/* Footer */}
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-2.5 py-1 text-[10px] text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-1.5 font-mono">
+              <span>
+                {browserFilter ? visibleBrowserCount : totals.browsers} 浏览器 · {totals.sites} 网站 ·{" "}
+                {totals.endpoints} 接口（隐藏 {totals.hidden}）
+              </span>
+              {selectedRealNodes.length > 0 ? <span>· 已选 {selectedRealNodes.length} 项</span> : null}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {showAiTrace ? (
+                <span className="inline-flex items-center gap-1" title="AI 工具轨迹监听状态">
+                  <span
+                    className={cn(
+                      "size-1.5 rounded-full",
+                      sessionId && aiTraceConnected ? "bg-amber-500" : "bg-muted-foreground/40",
+                    )}
+                  />
+                  {sessionId ? (aiTraceConnected ? "AI 轨迹已连接" : "AI 轨迹连接中…") : "会话内开启 AI 轨迹"}
+                </span>
+              ) : null}
+              <span className="hidden items-center gap-1 sm:inline-flex">
+                <GripVertical className="size-3" />
+                {displayMode === "graph"
+                  ? "点卡看详情 · Ctrl+点击多选 · 拖手柄引用"
+                  : displayMode === "tree"
+                    ? "点目录展开 · 点路径看详情 · Ctrl+点击多选"
+                    : "分页浏览路径 · 点路径看详情 · Ctrl+点击多选"}
+              </span>
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 }

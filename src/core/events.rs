@@ -92,6 +92,14 @@ pub enum AgentEvent {
     /// A queued inbox message was drained into the main agent's history at the start of a
     /// round (emitted only for the main agent, `agent_depth == 0`).
     InboxMessage { text: String },
+    /// The main agent updated its numbered task plan via the `update_plan` tool. The Web
+    /// layer persists it to the session directory and publishes a `plan` session event for
+    /// the console checklist next to the subagent list.
+    PlanUpdate { plan: crate::plan::SessionPlan },
+    /// The main agent updated its network/attack topology via the `update_topology` tool. The
+    /// Web layer persists it to `<session_dir>/<session_id>.topology.json` and publishes a
+    /// `topology` session event for the Path Map panel's "网络拓扑" view.
+    TopologyUpdate { topology: crate::topology::SessionTopology },
     /// The LLM client is about to retry a failed request or switch to a fallback model
     /// (design doc §13.7). `phase` is `"retry"` or `"fallback"`.
     LlmRetry {

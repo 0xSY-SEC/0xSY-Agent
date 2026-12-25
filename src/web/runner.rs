@@ -154,6 +154,7 @@ pub(crate) fn configure_ctx(
     ctx.tool_ctx.tasks = Some(Arc::clone(&slot.tasks));
     ctx.inbox = Some(Arc::clone(&slot.inbox));
     ctx.agent_background_default = cfg.agent_background_default;
+    ctx.subagent_max_turns = cfg.subagent_max_turns;
     ctx.wait_background_on_end = cfg.wait_background_on_end;
 }
 
@@ -236,6 +237,9 @@ pub(crate) fn apply_config_diff_to_ctx(
     }
     if old.agent_background_default != new.agent_background_default {
         ctx.agent_background_default = new.agent_background_default;
+    }
+    if old.subagent_max_turns != new.subagent_max_turns {
+        ctx.subagent_max_turns = new.subagent_max_turns;
     }
     if old.wait_background_on_end != new.wait_background_on_end {
         ctx.wait_background_on_end = new.wait_background_on_end;
@@ -371,7 +375,7 @@ pub(crate) fn publish_tasks_snapshot(slot: &SessionSlot) {
 /// Publish one loop event to the session event stream, tagged with `run_id` (and `seq` added
 /// by [`super::SessionEvents::publish`]). Inbox drain events become `user_message` events
 /// with `source: "queued"` and the correlated `client_id`.
-fn publish_agent_event(slot: &SessionSlot, run_id: &str, event: &AgentEvent) {
+pub(crate) fn publish_agent_event(slot: &SessionSlot, run_id: &str, event: &AgentEvent) {
     if slot.is_deleted() {
         return;
     }
@@ -393,6 +397,58 @@ fn publish_agent_event(slot: &SessionSlot, run_id: &str, event: &AgentEvent) {
             });
             if let Some(client_id) = client_id {
                 value["client_id"] = json!(client_id);
+            }
+            slot.events.publish(value);
+        }
+        AgentEvent::PlanUpdate { plan } => {
+            // Persist the main agent's plan so reopening a session (or another client)
+            // restores the checklist, then publish the `plan` event to live subscribers.
+            if let Some(state) = slot.state.get().and_then(Weak::upgrade) {
+                let session_id = slot.session_id.get().cloned().unwrap_or_default();
+                if !session_id.is_empty() {
+                    let result = if plan.items.is_empty() {
+                        crate::plan::delete_plan(&state.session_dir, &session_id)
+                    } else {
+                        crate::plan::save_plan(&state.session_dir, &session_id, plan)
+                    };
+                    if let Err(err) = result {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            %err,
+                            "failed to persist session plan"
+                        );
+                    }
+                }
+            }
+            let mut value = event_to_json(event);
+            if let Some(object) = value.as_object_mut() {
+                object.insert("run_id".to_string(), json!(run_id));
+            }
+            slot.events.publish(value);
+        }
+        AgentEvent::TopologyUpdate { topology } => {
+            // Persist the main agent's network topology so reopening a session (or another client)
+            // restores the graph, then publish the `topology` event to live subscribers.
+            if let Some(state) = slot.state.get().and_then(Weak::upgrade) {
+                let session_id = slot.session_id.get().cloned().unwrap_or_default();
+                if !session_id.is_empty() {
+                    let result = if topology.nodes.is_empty() && topology.edges.is_empty() {
+                        crate::topology::delete_topology(&state.session_dir, &session_id)
+                    } else {
+                        crate::topology::save_topology(&state.session_dir, &session_id, topology)
+                    };
+                    if let Err(err) = result {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            %err,
+                            "failed to persist session topology"
+                        );
+                    }
+                }
+            }
+            let mut value = event_to_json(event);
+            if let Some(object) = value.as_object_mut() {
+                object.insert("run_id".to_string(), json!(run_id));
             }
             slot.events.publish(value);
         }
@@ -1153,6 +1209,7 @@ mod tests {
             ..HookSettings::default()
         };
         new.agent_background_default = true;
+        new.subagent_max_turns = 42;
         new.wait_background_on_end = true;
         new.memory_auto_extract = true;
         new.memory_auto_consolidate = true;
@@ -1174,6 +1231,7 @@ mod tests {
         assert_eq!(ctx.skill_listing_char_budget, 1_500);
         assert!(!ctx.hooks.is_empty(), "hooks rebuilt from the new HookSettings");
         assert_eq!(ctx.agent_background_default, true);
+        assert_eq!(ctx.subagent_max_turns, 42);
         assert_eq!(ctx.wait_background_on_end, true);
         assert!(ctx.memory_auto_extract);
         assert!(ctx.memory_auto_consolidate);

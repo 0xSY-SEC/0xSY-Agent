@@ -6,6 +6,7 @@ import {
   CircleCheck,
   CircleSlash,
   CircleX,
+  ListTodo,
   ListTree,
   Loader2,
   Square,
@@ -20,6 +21,7 @@ import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
 import { useTicker } from "@/hooks/use-ticker";
+import { planProgress } from "@/lib/plan";
 import {
   getStoppableTaskId,
   getSubagentElapsedText,
@@ -28,6 +30,7 @@ import {
   subagentStatusLabel,
 } from "@/lib/subagent";
 import { fetchTasks, formatTaskElapsed, isTaskActive, TaskApiError, type TaskItem } from "@/lib/tasks";
+import type { PlanItem, SessionPlan } from "@/lib/types";
 import { cn, isAbortError } from "@/lib/utils";
 
 export function SubagentStatusIcon({ status, className }: { status: SubagentStatus; className?: string }) {
@@ -54,6 +57,116 @@ export function SubagentStatusIcon({ status, className }: { status: SubagentStat
 
 function entryTitle(entry: SubagentEntry): string {
   return entry.description || entry.agentType || "子 Agent";
+}
+
+function PlanStatusIcon({ status, className }: { status: PlanItem["status"]; className?: string }) {
+  switch (status) {
+    case "completed":
+      return (
+        <CircleCheck className={cn("shrink-0 text-emerald-600 dark:text-emerald-500", className)} aria-label="已完成" />
+      );
+    case "in_progress":
+      return (
+        <Loader2
+          className={cn("shrink-0 animate-spin text-amber-500 dark:text-amber-400", className)}
+          aria-label="进行中"
+        />
+      );
+    default:
+      return <Circle className={cn("shrink-0 text-muted-foreground/60", className)} aria-label="待办" />;
+  }
+}
+
+/**
+ * 「任务计划」 section: the main agent's numbered checklist (1, 2, 3 ...) with per-step status,
+ * optional progress note and an overall completion bar. Rendered in the subagent popover above
+ * the subagent rows.
+ */
+function PlanSection({ plan }: { plan: SessionPlan }) {
+  const progress = planProgress(plan);
+  const current = progress.currentIndex >= 0 ? plan.items[progress.currentIndex] : null;
+  // Stable keys/numbers without using the array index as a React key (steps may repeat).
+  const rows = React.useMemo(() => {
+    const counts = new Map<string, number>();
+    return plan.items.map((item, index) => {
+      const occurrence = (counts.get(item.step) ?? 0) + 1;
+      counts.set(item.step, occurrence);
+      return { item, number: index + 1, key: `${item.step}#${occurrence}` };
+    });
+  }, [plan.items]);
+  return (
+    <div data-testid="plan-section" className="px-1 pt-0.5 pb-1">
+      <div className="flex items-center justify-between gap-2 px-1 py-1">
+        <span className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+          <ListTodo className="size-3 shrink-0" aria-hidden="true" />
+          <span className="shrink-0">任务计划</span>
+          {current ? (
+            <span className="truncate font-normal text-muted-foreground/80">
+              · 第 {progress.currentIndex + 1} 步进行中
+            </span>
+          ) : progress.completed === progress.total ? (
+            <span className="shrink-0 font-normal text-emerald-600 dark:text-emerald-500">· 全部完成</span>
+          ) : null}
+        </span>
+        <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground" data-testid="plan-progress">
+          {progress.completed}/{progress.total} 已完成
+        </span>
+      </div>
+      <div
+        className="mx-1 mb-1.5 h-1 overflow-hidden rounded-full bg-muted"
+        role="progressbar"
+        aria-label="任务计划进度"
+        aria-valuemin={0}
+        aria-valuemax={progress.total}
+        aria-valuenow={progress.completed}
+        data-testid="plan-progress-bar"
+      >
+        <div
+          className="h-full rounded-full bg-primary/70 transition-[width] duration-300"
+          style={{ width: `${progress.percent}%` }}
+        />
+      </div>
+      <ol className="flex flex-col" data-testid="plan-items">
+        {rows.map(({ item, number, key }) => (
+          <li
+            key={key}
+            data-testid={`plan-item-${number - 1}`}
+            data-status={item.status}
+            className={cn(
+              "flex items-start gap-2 rounded-lg px-2 py-1.5",
+              item.status === "in_progress" && "bg-accent/60",
+            )}
+          >
+            <PlanStatusIcon status={item.status} className="mt-0.5 size-3.5" />
+            <span className="mt-px w-4 shrink-0 text-right text-[11px] leading-5 font-medium tabular-nums text-muted-foreground">
+              {number}.
+            </span>
+            <div className="min-w-0 flex-1">
+              <div
+                className={cn(
+                  "text-[13px] leading-5 break-words",
+                  item.status === "completed"
+                    ? "text-muted-foreground line-through decoration-muted-foreground/50"
+                    : "text-foreground",
+                  item.status === "in_progress" && "font-medium",
+                )}
+              >
+                {item.step}
+              </div>
+              {item.note ? (
+                <div
+                  className="mt-0.5 text-[11px] leading-4 break-words text-muted-foreground"
+                  data-testid={`plan-item-note-${number - 1}`}
+                >
+                  {item.note}
+                </div>
+              ) : null}
+            </div>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
 }
 
 function SubagentRow({
@@ -121,6 +234,8 @@ function SubagentRow({
 
 export interface SubagentBarProps {
   entries: SubagentEntry[];
+  /** Main agent's numbered task plan (`plan` SSE event / session detail `plan`). */
+  plan?: SessionPlan | null;
   activeKey?: string | null;
   onSelect: (key: string) => void;
   /** Stop a running background subagent task (POST /sessions/{id}/tasks/{task_id}/stop). */
@@ -131,11 +246,13 @@ export interface SubagentBarProps {
 }
 
 /**
- * Centered pill directly above the composer listing every subagent in the conversation.
- * Clicking it opens a popover (upward) with one row per subagent: status icon, description and elapsed time.
+ * Centered pill directly above the composer listing the main agent's task plan and every
+ * subagent in the conversation. Clicking it opens a popover (upward) with the numbered plan
+ * checklist (progress, statuses, notes), one row per subagent and the background commands.
  */
 export function SubagentBar({
   entries,
+  plan = null,
   activeKey = null,
   onSelect,
   onStopTask,
@@ -147,9 +264,14 @@ export function SubagentBar({
   const [logOpen, setLogOpen] = React.useState(false);
   const runningCount = entries.filter((entry) => entry.status === "running").length;
   const now = useTicker(Boolean(open && runningCount > 0));
+  const hasPlan = Boolean(plan && plan.items.length > 0);
+  const progress = planProgress(plan);
 
-  if (entries.length === 0) return null;
+  if (entries.length === 0 && !hasPlan) return null;
 
+  const pillLabel = hasPlan
+    ? `查看任务计划与子智能体列表（任务 ${progress.completed}/${progress.total}，${entries.length} 个子智能体）`
+    : `查看子智能体列表（共 ${entries.length} 个）`;
   return (
     <>
       <div className="flex w-full justify-center" data-testid="subagent-bar">
@@ -158,19 +280,35 @@ export function SubagentBar({
             <button
               type="button"
               data-testid="subagent-pill"
-              aria-label={`查看子智能体列表（共 ${entries.length} 个）`}
+              aria-label={pillLabel}
               className="inline-flex h-7 max-w-full items-center gap-1.5 rounded-full border bg-card/95 px-3 text-xs text-muted-foreground shadow-xs transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 data-[state=open]:bg-accent data-[state=open]:text-foreground"
             >
-              <ListTree className="size-3.5 shrink-0" aria-hidden="true" />
-              <span className="truncate tabular-nums">
-                {entries.length} 个子智能体
-                {runningCount > 0 ? (
-                  <>
-                    <span className="mx-1 text-muted-foreground/50">·</span>
-                    {runningCount} 个运行中
-                  </>
-                ) : null}
-              </span>
+              {hasPlan ? (
+                <ListTodo className="size-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <ListTree className="size-3.5 shrink-0" aria-hidden="true" />
+              )}
+              {hasPlan ? (
+                <span className="shrink-0 tabular-nums" data-testid="subagent-pill-plan">
+                  任务 {progress.completed}/{progress.total}
+                </span>
+              ) : null}
+              {hasPlan && entries.length > 0 ? (
+                <span className="text-muted-foreground/50" aria-hidden="true">
+                  ·
+                </span>
+              ) : null}
+              {entries.length > 0 ? (
+                <span className="truncate tabular-nums">
+                  {entries.length} 个子智能体
+                  {runningCount > 0 ? (
+                    <>
+                      <span className="mx-1 text-muted-foreground/50">·</span>
+                      {runningCount} 个运行中
+                    </>
+                  ) : null}
+                </span>
+              ) : null}
               <ChevronDown
                 className={cn("size-3 shrink-0 transition-transform duration-200", open && "rotate-180")}
                 aria-hidden="true"
@@ -182,30 +320,38 @@ export function SubagentBar({
             align="center"
             sideOffset={8}
             collisionPadding={8}
-            aria-label="子智能体列表"
+            aria-label={hasPlan ? "任务计划与子智能体列表" : "子智能体列表"}
             data-testid="subagent-popover"
             className="w-[min(92vw,380px)] rounded-xl border bg-popover p-1.5 text-popover-foreground shadow-lg"
           >
             <div className="scrollbar-thin max-h-[min(60vh,380px)] overflow-y-auto">
-              <div className="flex flex-col">
-                {entries.map((entry) => {
-                  const taskId = getStoppableTaskId(entry);
-                  return (
-                    <SubagentRow
-                      key={entry.key}
-                      entry={entry}
-                      now={now}
-                      active={entry.key === activeKey}
-                      onSelect={() => {
-                        setOpen(false);
-                        onSelect(entry.key);
-                      }}
-                      onStop={onStopTask}
-                      stopping={Boolean(taskId && stoppingTaskId === taskId)}
-                    />
-                  );
-                })}
-              </div>
+              {hasPlan && plan ? (
+                <>
+                  <PlanSection plan={plan} />
+                  {entries.length > 0 ? <Separator className="my-1.5" /> : null}
+                </>
+              ) : null}
+              {entries.length > 0 ? (
+                <div className="flex flex-col">
+                  {entries.map((entry) => {
+                    const taskId = getStoppableTaskId(entry);
+                    return (
+                      <SubagentRow
+                        key={entry.key}
+                        entry={entry}
+                        now={now}
+                        active={entry.key === activeKey}
+                        onSelect={() => {
+                          setOpen(false);
+                          onSelect(entry.key);
+                        }}
+                        onStop={onStopTask}
+                        stopping={Boolean(taskId && stoppingTaskId === taskId)}
+                      />
+                    );
+                  })}
+                </div>
+              ) : null}
               <BackgroundTasksSection
                 open={open}
                 sessionId={sessionId}

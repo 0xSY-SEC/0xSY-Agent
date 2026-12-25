@@ -46,7 +46,9 @@ for web research (omit `run_in_background` or pass true so it runs in background
 for long web investigations). Set `context: \"fork\"` to have the subagent inherit your conversation history, system prompt and exact tool set \
 (it then shares your prompt-cache prefix). Set `isolation: \"worktree\"` to run the subagent in its own git worktree \
 of this repository: if it leaves uncommitted changes the worktree and branch are kept and their path/branch are \
-returned in the result; otherwise they are cleaned up automatically. Subagent results are not shown to the user \
+returned in the result; otherwise they are cleaned up automatically. Pass the optional `max_turns` parameter (integer \
+1–500) to cap how many model turns this subagent may take; when omitted, the agent definition's `max_turns` frontmatter \
+(for example `research` uses 40) or the global `subagent_max_turns` setting (default 50) applies. Subagent results are not shown to the user \
 directly — relay what matters in your own text. Call the `agent` tool multiple times in one message to run \
 independent subagents in parallel. Subagents cannot launch further subagents. For security-testing tasks, the `prompt` MUST instruct the subagent to record every confirmed or suspected vulnerability with `traffic_annotate` before it finishes (`traffic_id` for captured/replayed requests, `url` + optional `method` for bash/curl/web_fetch requests); otherwise findings only exist in the report text and are NOT saved to the vulnerability library. The synchronous result ends with an \
 `agentId` and a `<usage>` line (turns, tokens, duration).";
@@ -84,6 +86,11 @@ pub struct AgentInput {
     /// repository. Omit for normal execution in the parent working directory.
     #[serde(default)]
     pub isolation: Option<String>,
+    /// Optional maximum number of model turns for the subagent (integer 1..=500). Defaults
+    /// to the agent definition's `max_turns` frontmatter, or the global `subagent_max_turns`
+    /// setting (default 50) when neither specifies one.
+    #[serde(default)]
+    pub max_turns: Option<u32>,
 }
 
 /// The `agent` tool.
@@ -126,6 +133,7 @@ struct ParsedAgentInput {
     run_in_background: Option<bool>,
     context: Option<SubagentContextMode>,
     isolation: Option<String>,
+    max_turns: Option<u32>,
 }
 
 fn parse_input(input: &Value) -> Result<ParsedAgentInput, String> {
@@ -197,6 +205,23 @@ fn parse_input(input: &Value) -> Result<ParsedAgentInput, String> {
             ));
         }
     };
+    let max_turns_limit = crate::config::MAX_SUBAGENT_MAX_TURNS;
+    let max_turns = match input.get("max_turns") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let Some(raw) = value.as_u64() else {
+                return Err(format!(
+                    "agent: `max_turns` must be an integer between 1 and {max_turns_limit}"
+                ));
+            };
+            if !(1..=u64::from(max_turns_limit)).contains(&raw) {
+                return Err(format!(
+                    "agent: `max_turns` must be between 1 and {max_turns_limit} (got {raw})"
+                ));
+            }
+            Some(raw as u32)
+        }
+    };
     Ok(ParsedAgentInput {
         description,
         prompt,
@@ -206,6 +231,7 @@ fn parse_input(input: &Value) -> Result<ParsedAgentInput, String> {
         run_in_background,
         context,
         isolation,
+        max_turns,
     })
 }
 
@@ -289,6 +315,7 @@ impl Tool for SpawnAgentTool {
         let options = SubagentOptions {
             description: parsed.description.clone(),
             model: parsed.model.clone(),
+            max_turns: parsed.max_turns,
             effort: parsed.effort.clone(),
             transcript_dir: self.transcript_dir.clone(),
             context: parsed.context,
@@ -463,6 +490,25 @@ mod tests {
                 || background_ty.as_array().is_some_and(|types| types.iter().any(|t| t == "boolean")),
             "run_in_background schema: {background_ty}"
         );
+        // `max_turns` is an optional integer (schemars emits `["integer", "null"]` for Option).
+        let max_turns_ty = &schema["properties"]["max_turns"]["type"];
+        assert!(
+            max_turns_ty == "integer"
+                || max_turns_ty
+                    .as_array()
+                    .is_some_and(|types| types.iter().any(|t| t == "integer")),
+            "max_turns schema: {max_turns_ty}"
+        );
+        assert!(
+            !schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|name| name == "max_turns"),
+            "max_turns must stay optional: {}",
+            schema["required"]
+        );
+        assert!(description.contains("`max_turns`"), "{description}");
     }
 
     #[test]
@@ -2528,6 +2574,147 @@ mod tests {
         assert!(tool.validate_input(&bad, &tool_ctx).is_err());
         let r_err = tool.call(bad, &tool_ctx).await.unwrap_err();
         assert!(r_err.to_string().contains("effort"), "{r_err}");
+    }
+
+    #[test]
+    fn max_turns_input_parsing_validates_range_and_integers() {
+        for absent in [
+            json!({"description": "d", "prompt": "p"}),
+            json!({"description": "d", "prompt": "p", "max_turns": null}),
+        ] {
+            assert_eq!(parse_input(&absent).unwrap().max_turns, None, "{absent}");
+        }
+        for (value, expected) in [(1u64, 1u32), (500, 500), (25, 25)] {
+            let parsed =
+                parse_input(&json!({"description": "d", "prompt": "p", "max_turns": value})).unwrap();
+            assert_eq!(parsed.max_turns, Some(expected), "{value}");
+        }
+        for bad in [
+            json!({"description": "d", "prompt": "p", "max_turns": 0}),
+            json!({"description": "d", "prompt": "p", "max_turns": 501}),
+            json!({"description": "d", "prompt": "p", "max_turns": -1}),
+            json!({"description": "d", "prompt": "p", "max_turns": 1.5}),
+            json!({"description": "d", "prompt": "p", "max_turns": "50"}),
+            json!({"description": "d", "prompt": "p", "max_turns": true}),
+            json!({"description": "d", "prompt": "p", "max_turns": [10]}),
+        ] {
+            let err = parse_input(&bad).unwrap_err();
+            assert!(err.contains("`max_turns`") && err.contains("1 and 500"), "{bad} -> {err}");
+        }
+
+        // Shorter invalid values get a clear range message; validate_input surfaces the same.
+        let dir = TempDir::new("bad-max-turns");
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let ctx = parent_with_agent_tool(provider, &dir, &dir.path().join("transcripts"));
+        let tool_ctx = tool_ctx_for(&ctx);
+        let tool = SpawnAgentTool::new();
+        let err = tool
+            .validate_input(&json!({"description": "d", "prompt": "p", "max_turns": 0}), &tool_ctx)
+            .unwrap_err();
+        assert!(err.contains("`max_turns`") && err.contains("got 0"), "{err}");
+        let err = tool
+            .validate_input(&json!({"description": "d", "prompt": "p", "max_turns": 501}), &tool_ctx)
+            .unwrap_err();
+        assert!(err.contains("`max_turns`") && err.contains("got 501"), "{err}");
+        assert!(tool
+            .validate_input(&json!({"description": "d", "prompt": "p", "max_turns": 500}), &tool_ctx)
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn agent_tool_max_turns_overrides_definition_and_global_on_sync_and_async_paths() {
+        let dir = TempDir::new("agent-max-turns");
+        let transcripts = dir.path().join("transcripts");
+        let glob_reply = || tool_use_reply(&[("t1", "glob", json!({"pattern": "*"}))]);
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            glob_reply(),
+            glob_reply(),
+            glob_reply(),
+        ]));
+        let mut ctx = parent_with_agent_tool(provider.clone(), &dir, &transcripts);
+        ctx.subagent_max_turns = 9;
+
+        let mut registry = AgentRegistry::with_user_dir(dir.path(), None);
+        let bounded = crate::agents::parse_agent_markdown(
+            "---\nname: bounded-worker\ndescription: bounded\ntools: [glob]\nmax_turns: 5\n---\nWork.\n",
+        )
+        .unwrap();
+        registry.insert(bounded);
+        ctx.agents = Arc::new(registry);
+
+        let tool = SpawnAgentTool::with_transcript_dir(&transcripts);
+        let tool_ctx = tool_ctx_for(&ctx);
+
+        // Sync: explicit tool `max_turns: 1` wins over frontmatter 5 and global 9.
+        let err = tool
+            .call(
+                json!({
+                    "description": "sync bounded",
+                    "prompt": "go",
+                    "subagent_type": "bounded-worker",
+                    "run_in_background": false,
+                    "max_turns": 1
+                }),
+                &tool_ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("max_turns (1)"), "{err}");
+
+        // Sync: without the tool parameter, frontmatter `max_turns` wins over global config.
+        let mut registry2 = AgentRegistry::with_user_dir(dir.path(), None);
+        let def_two = crate::agents::parse_agent_markdown(
+            "---\nname: two-turn-worker\ndescription: two\ntools: [glob]\nmax_turns: 2\n---\nWork.\n",
+        )
+        .unwrap();
+        registry2.insert(def_two);
+        // Rebuild the parent snapshot with the new registry while keeping the same transcript dir.
+        ctx.agents = Arc::new(registry2);
+        ctx.subagent_max_turns = 9;
+        let tool_ctx = tool_ctx_for(&ctx);
+        let err = tool
+            .call(
+                json!({
+                    "description": "sync def",
+                    "prompt": "go",
+                    "subagent_type": "two-turn-worker",
+                    "run_in_background": false
+                }),
+                &tool_ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("max_turns (2)"), "{err}");
+
+        // Async: with no definition/parameter limit, the global `subagent_max_turns` (3)
+        // applies to background subagents too.
+        ctx.subagent_max_turns = 3;
+        let provider_async = Arc::new(ScriptedProvider::new(vec![
+            glob_reply(),
+            glob_reply(),
+            glob_reply(),
+        ]));
+        ctx.llm = provider_async;
+        ctx.llm_factory = None;
+        let tool_ctx = tool_ctx_for(&ctx);
+        let result = tool
+            .call(
+                json!({
+                    "description": "async global",
+                    "prompt": "go",
+                    "subagent_type": "general-purpose",
+                    "run_in_background": true
+                }),
+                &tool_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        let id = agent_id_from_result(&result.content);
+        let state = ctx.tasks.wait_for_terminal(&id, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(state.status, TaskStatus::Failed);
+        let error = state.error.unwrap_or_default();
+        assert!(error.contains("max_turns (3)"), "{error}");
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@ export interface ConfigDraft {
   reasoning_effort: string;
   permission_mode: string;
   max_turns: string;
+  subagent_max_turns: string;
   max_tokens: string;
   auto_compact: boolean;
   microcompact: boolean;
@@ -23,7 +24,12 @@ export interface ConfigDraft {
   llm_models_text: string;
 }
 
-export const POSITIVE_INT_FIELDS = ["max_turns", "auto_compact_threshold_tokens", "bash_timeout_ms"] as const;
+export const POSITIVE_INT_FIELDS = [
+  "max_turns",
+  "subagent_max_turns",
+  "auto_compact_threshold_tokens",
+  "bash_timeout_ms",
+] as const;
 
 export const NONNEG_INT_FIELDS = [
   "max_tokens",
@@ -43,6 +49,7 @@ export type NumericFieldKey = PositiveIntKey | NonNegIntKey;
  */
 export const NUMERIC_FIELD_LIMITS: Record<NumericFieldKey, { min: number; max?: number }> = {
   max_turns: { min: 1, max: 4_294_967_295 },
+  subagent_max_turns: { min: 1, max: 500 },
   max_tokens: { min: 256 },
   auto_compact_threshold_tokens: { min: 1000 },
   bash_timeout_ms: { min: 1000 },
@@ -54,6 +61,7 @@ export const NUMERIC_FIELD_LIMITS: Record<NumericFieldKey, { min: number; max?: 
 
 export const NUMERIC_FIELD_LABELS: Record<NumericFieldKey, string> = {
   max_turns: "最大轮数",
+  subagent_max_turns: "子 Agent 最大轮数",
   max_tokens: "最大输出 Tokens",
   auto_compact_threshold_tokens: "自动压缩阈值",
   bash_timeout_ms: "Shell 命令超时",
@@ -69,6 +77,7 @@ export function draftFromConfig(config: AppConfig): ConfigDraft {
     reasoning_effort: config.reasoning_effort,
     permission_mode: config.permission_mode,
     max_turns: String(config.max_turns),
+    subagent_max_turns: String(config.subagent_max_turns),
     max_tokens: String(config.max_tokens),
     auto_compact: config.auto_compact,
     microcompact: config.microcompact,

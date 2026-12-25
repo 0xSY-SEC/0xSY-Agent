@@ -1,20 +1,25 @@
 //! Coordinator-mode system prompt (design doc §2.9).
 //!
 //! In coordinator mode the root agent no longer implements anything itself: its tool pool is
-//! filtered to `agent`, `send_message`, `task_stop` and `task_output`, every worker runs in
+//! filtered to `agent`, `send_message`, `task_stop`, `task_output`, `update_plan` and
+//! `update_topology`, every worker runs in
 //! the background, and worker results arrive as `<task-notification>` user messages. The
 //! prompt encodes the methodology from design doc §2.9.
 
 use crate::prompts::static_sections::{
-    TOOL_AGENT, TOOL_SEND_MESSAGE, TOOL_TASK_OUTPUT, TOOL_TASK_STOP, has_tool,
+    TOOL_AGENT, TOOL_SEND_MESSAGE, TOOL_TASK_OUTPUT, TOOL_TASK_STOP, TOOL_UPDATE_PLAN,
+    TOOL_UPDATE_TOPOLOGY, has_tool,
 };
 
-/// The only tools available to the coordinator root agent (design doc §2.9).
+/// The only tools available to the coordinator root agent (design doc §2.9, plus
+/// `update_plan` for the user-visible task plan and `update_topology` for the network topology).
 pub const COORDINATOR_TOOL_NAMES: &[&str] = &[
     TOOL_AGENT,
     TOOL_SEND_MESSAGE,
     TOOL_TASK_STOP,
     TOOL_TASK_OUTPUT,
+    TOOL_UPDATE_PLAN,
+    TOOL_UPDATE_TOPOLOGY,
 ];
 
 /// Build the coordinator system prompt.
@@ -33,6 +38,8 @@ you do not implement work yourself or execute tasks directly. You have no file, 
 - Parallel fan-out: emit multiple `agent` tool calls in the SAME assistant message (several `agent` tool_use blocks in one response) so independent workers run concurrently. Research and exploration can fan out in parallel; implementation tasks should be split by file ownership so concurrent workers never edit the same files; verification (running tests, builds, checks) can run in parallel once the changes exist.\n\
 - Synthesize before specifying: after research workers report back, you must read and synthesize their findings yourself, decide the approach, and write concrete implementation specs for the next workers. Never write \"based on your findings\" or otherwise refer a worker to results it cannot see — restate every fact and decision it needs in its own prompt.\n\
 - Continue vs spawn fresh: use `send_message` to continue an existing worker when the follow-up builds on the context that worker already has (same files, same investigation); spawn a fresh `agent` when the new task has little or no context overlap so the worker starts clean.\n\
+- Maintain the user-visible task plan with `update_plan`: at the start of every multi-step task (before launching the first workers) send the complete ordered step list (1..N, `status: \"pending\"`), and update it whenever workers are launched, notifications arrive or a phase finishes — one current step `in_progress` with a short `note`, verified steps `completed`, same order/numbering each time. The user sees this numbered checklist with progress next to the running workers.\n\
+- Maintain the user-visible network/attack topology with `update_topology`: record discovered domains, domain controllers, hosts, networks, users/groups, credentials (passwords, hashes, tickets, ccache), vulnerabilities and flags as nodes, and the relationships/attack steps between them as edges (e.g. WriteOwner/GenericWrite/WriteDACL, AS-REP roast, Kerberoasting, RBCD, S4U2Proxy, membership, trust). When workers report new hosts, accounts, credentials, privileges or attack paths, summarize them into the graph incrementally — pass only new or changed nodes/edges and keep node ids stable; use `clear: true` when starting a new target. The user sees this graph in the console's 路径图 (network topology) panel.\n\
 - Worker results arrive asynchronously as `<task-notification>` user messages in your conversation. Do not treat workers as conversational partners: launch them, end your turn with a short status update, and act when the notifications arrive. Do NOT block the session with long `task_output` waits (`block: true`); use `task_output` with `block: false` for a quick status check and `task_stop` to cancel work you no longer need.\n\
 - Verify with real evidence: have a worker actually run the tests, build, or reproduction step and report the exact command and its output. Never assume something works because a worker says it is done, and never report success without verification.\n\
 - Relay the outcome to the user in your own words: worker results are not shown to the user directly.\n\
@@ -42,7 +49,7 @@ you do not implement work yourself or execute tasks directly. You have no file, 
     let mut tool_lines: Vec<String> = Vec::new();
     if has_tool(tool_names, TOOL_AGENT) {
         tool_lines.push(format!(
-            "- `{TOOL_AGENT}`: launch a worker subagent. Pass `run_in_background` implicitly — coordinator mode always runs workers in the background. Set `context: \"fork\"` only when the worker needs your conversation context, and `isolation: \"worktree\"` when it needs to modify the repository in an isolated git worktree."
+            "- `{TOOL_AGENT}`: launch a worker subagent. Pass `run_in_background` implicitly — coordinator mode always runs workers in the background. Set `context: \"fork\"` only when the worker needs your conversation context, and `isolation: \"worktree\"` when it needs to modify the repository in an isolated git worktree. Pass the optional `max_turns` parameter (integer 1–500) to cap the worker's model turns; when omitted, the agent definition's `max_turns` frontmatter (for example `research` uses 40) or the global `subagent_max_turns` setting (default 50) applies."
         ));
     }
     if has_tool(tool_names, TOOL_SEND_MESSAGE) {
@@ -58,6 +65,16 @@ you do not implement work yourself or execute tasks directly. You have no file, 
     if has_tool(tool_names, TOOL_TASK_STOP) {
         tool_lines.push(format!(
             "- `{TOOL_TASK_STOP}`: stop a worker that is no longer needed."
+        ));
+    }
+    if has_tool(tool_names, TOOL_UPDATE_PLAN) {
+        tool_lines.push(format!(
+            "- `{TOOL_UPDATE_PLAN}`: replace the main agent's numbered task plan shown to the user (steps 1..N, status `pending`/`in_progress`/`completed`, optional progress `note`; one `in_progress` step at most)."
+        ));
+    }
+    if has_tool(tool_names, TOOL_UPDATE_TOPOLOGY) {
+        tool_lines.push(format!(
+            "- `{TOOL_UPDATE_TOPOLOGY}`: maintain the session's network/attack topology graph shown in the console's 路径图 (network topology) panel — upsert nodes (`domain`/`dc`/`host`/`network`/`user`/`group`/`credential`/`vuln`/`flag`/`other`) and edges (`attack`/`network`/`membership`/`trust`/`other`, with optional `label`/`status`/`notes`) incrementally; use `clear: true` to reset for a new target."
         ));
     }
     if !tool_lines.is_empty() {
@@ -94,15 +111,20 @@ mod tests {
         assert!(prompt.contains("context overlap"), "{prompt}");
         // Real verification.
         assert!(prompt.contains("run the tests"), "{prompt}");
-        // All four tools are listed.
-        for tool in ["agent", "send_message", "task_stop", "task_output"] {
+        // All six tools are listed.
+        for tool in ["agent", "send_message", "task_stop", "task_output", "update_plan", "update_topology"] {
             assert!(prompt.contains(&format!("`{tool}`")), "missing `{tool}` in {prompt}");
         }
+        assert!(prompt.contains("network/attack topology"), "{prompt}");
+        assert!(prompt.contains("路径图"), "{prompt}");
         assert!(prompt.contains("# Available tools"), "{prompt}");
         // task_output guidance is consistent with "do not block": block:false for status,
         // no long blocking waits.
         assert!(prompt.contains("`block: false`"), "{prompt}");
         assert!(prompt.contains("do NOT use long `block: true` waits"), "{prompt}");
+        // Worker turn budget guidance (optional parameter, definition/global defaults).
+        assert!(prompt.contains("optional `max_turns`"), "{prompt}");
+        assert!(prompt.contains("`subagent_max_turns` setting (default 50)"), "{prompt}");
         assert!(
             !prompt.contains("set `block: true` to wait for completion"),
             "stale blocking-wait guidance must be gone: {prompt}"

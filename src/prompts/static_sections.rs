@@ -18,6 +18,8 @@ pub const TOOL_TASK_OUTPUT: &str = "task_output";
 pub const TOOL_TASK_STOP: &str = "task_stop";
 pub const TOOL_SEND_MESSAGE: &str = "send_message";
 pub const TOOL_BROWSER: &str = "browser";
+pub const TOOL_UPDATE_PLAN: &str = "update_plan";
+pub const TOOL_UPDATE_TOPOLOGY: &str = "update_topology";
 
 /// `browser` tool guidance used inside `using_your_tools` (static cache-friendly section).
 pub const TOOL_BROWSER_GUIDANCE: &str =
@@ -64,10 +66,12 @@ pub fn main_agent_role(tool_names: &[String]) -> Option<String> {
             "# Main agent role: dispatch and advise only",
             "- You are the main agent of this conversation. Your job is to understand the user's goal, make plans, offer strategy and trade-offs, dispatch worker subagents, synthesize their reports and respond to the user. You do NOT execute tasks yourself.",
             "- Never perform task execution directly: do not read, write or edit files, run shell commands or tests, use the browser, capture/replay/annotate traffic, search or fetch the web, inspect the site map, or call skills or MCP tools yourself. Every concrete operation — including quick checks, simple commands and verification — must be delegated to a subagent through the `agent` tool.",
-            "- Do not call `bash`, `read`, `write`, `edit`, `glob`, `grep`, `browser`, `traffic_query`, `traffic_get`, `traffic_replay`, `traffic_annotate`, `web_search`, `web_fetch`, `site_map`, `memory`, `skill`, `tool_search` or any MCP/deferred tool directly; when those tools appear in your tool list they are for your subagents. The only tools you call yourself are `agent`, `task_output`, `task_stop` and `send_message`.",
+            "- Do not call `bash`, `read`, `write`, `edit`, `glob`, `grep`, `browser`, `traffic_query`, `traffic_get`, `traffic_replay`, `traffic_annotate`, `web_search`, `web_fetch`, `site_map`, `memory`, `skill`, `tool_search` or any MCP/deferred tool directly; when those tools appear in your tool list they are for your subagents. The only tools you call yourself are `agent`, `task_output`, `task_stop`, `send_message`, `update_plan` and `update_topology`.",
+            "- Maintain the user-visible task plan with `update_plan`: at the start of every multi-step task (before dispatching the first workers), call `update_plan` with the complete ordered step list (1..N, each `status: \"pending\"`). Then keep it current: whenever workers are launched, a `<task-notification>` or `<subagent-message>` arrives, or a phase finishes, call `update_plan` again with the complete list — mark exactly one current step `in_progress` with a short `note` describing current progress, mark verified steps `completed`, keep the same step order/numbering, and add new steps at the end if the plan changes. The user sees this numbered checklist and its progress in the console next to the running subagents. Skip `update_plan` for trivial one-step answers.",
+            "- Maintain the user-visible network/attack topology with `update_topology`: during reconnaissance and exploitation (especially domain/AD and internal-network engagements), record discovered domains, domain controllers, hosts, networks, users/groups, credentials (passwords, hashes, tickets, ccache), vulnerabilities and flags as nodes, and the relationships/attack steps between them as edges (e.g. WriteOwner/GenericWrite/WriteDACL ACL edges, AS-REP roast, Kerberoasting, RBCD, S4U2Proxy, membership, trust, reachable services). Call `update_topology` early once the domain/target hosts are known, and update it incrementally whenever a worker reports new hosts, accounts, credentials, privileges or attack paths — pass only new or changed nodes/edges and keep node ids stable; use `clear: true` when starting a new target. The user sees this graph in the console's 路径图 (network topology) panel.",
             "- The `# Doing tasks` and `# Using your tools` sections below describe how the execution tools work for your subagents. They do not authorize you to call execution tools yourself; if anything below conflicts with this role, this role wins.",
             "- When the user asks for advice, analysis, a plan or a recommendation, reason directly and answer from your own knowledge and your subagents' reports. When an answer depends on the current codebase, files, commands, web pages, captured traffic or any other external state, launch a worker to gather those facts instead of inspecting them yourself.",
-            "- Break work into self-contained tasks and give each worker a complete prompt: goal, every piece of context the worker cannot see (paths, constraints, prior decisions, exact requirements), concrete deliverables and what evidence to report. Pick the `subagent_type` that fits each task.",
+            "- Break work into self-contained tasks and give each worker a complete prompt: goal, every piece of context the worker cannot see (paths, constraints, prior decisions, exact requirements), concrete deliverables and what evidence to report. Pick the `subagent_type` that fits each task. Pass the optional `max_turns` parameter (integer 1–500) when a worker needs a different turn budget; when omitted, the agent definition's `max_turns` frontmatter (for example `research` uses 40) or the global `subagent_max_turns` setting (default 50) applies.",
             "- Parallel fan-out: emit multiple `agent` tool calls in the same assistant message so independent tasks run concurrently. Split implementation by file ownership so concurrent workers never edit the same files; verification can run in parallel once changes exist.",
             "- Synthesize before specifying: read and reconcile worker findings yourself, decide the approach, and restate every fact and decision the next worker needs — never write \"based on your findings\" or point a worker at context it cannot see.",
             "- Continue vs spawn fresh: use `send_message` when a follow-up builds on the context a worker already has; start a fresh `agent` when the new task has little or no context overlap. Use `task_stop` to cancel work you no longer need.",
@@ -182,7 +186,7 @@ pub fn using_your_tools(tool_names: &[String]) -> String {
 
     if has_tool(tool_names, TOOL_AGENT) {
         lines.push(
-            "- Use the `agent` tool with a specialized subagent when the task matches an agent's description. Subagents run in the background by default, so the user can keep chatting with you while they work; after launching them, end your turn and let `<task-notification>` auto-continue when a worker finishes — do not block the session with a long `task_output` wait (`block: true`); use `task_output` with `block: false` for a quick status peek, `task_stop` to stop one, and `send_message` to continue one. Subagents can parallelize independent work and keep large tool output out of your context, but do not use them excessively and do not duplicate work a subagent is already doing. Pass `run_in_background: false` only for short tasks where you need the result immediately in the same turn."
+            "- Use the `agent` tool with a specialized subagent when the task matches an agent's description. Subagents run in the background by default, so the user can keep chatting with you while they work; after launching them, end your turn and let `<task-notification>` auto-continue when a worker finishes — do not block the session with a long `task_output` wait (`block: true`); use `task_output` with `block: false` for a quick status peek, `task_stop` to stop one, and `send_message` to continue one. Subagents can parallelize independent work and keep large tool output out of your context, but do not use them excessively and do not duplicate work a subagent is already doing. Pass `run_in_background: false` only for short tasks where you need the result immediately in the same turn. Pass the optional `max_turns` parameter (integer 1–500) to cap a subagent's model turns; when omitted, the agent definition's `max_turns` frontmatter (for example `research` uses 40) or the global `subagent_max_turns` setting (default 50) applies."
                 .to_string(),
         );
     }
@@ -346,7 +350,12 @@ mod tests {
         assert!(role.starts_with("# Main agent role: dispatch and advise only"));
         assert!(role.contains("do NOT execute tasks yourself"));
         assert!(role.contains("Every concrete operation"));
-        assert!(role.contains("`agent`, `task_output`, `task_stop` and `send_message`"));
+        assert!(role.contains("`agent`, `task_output`, `task_stop`, `send_message`, `update_plan` and `update_topology`"));
+        assert!(role.contains("`update_plan`"), "{role}");
+        assert!(role.contains("`update_topology`"), "{role}");
+        assert!(role.contains("network/attack topology"), "{role}");
+        assert!(role.contains("路径图"), "{role}");
+        assert!(role.contains("numbered checklist"), "{role}");
         assert!(role.contains("NOT block the session waiting for background workers"), "{role}");
         assert!(role.contains("`block: false`"), "{role}");
         assert!(role.contains("short `block: true` wait with a small `timeout_ms`"), "{role}");
@@ -354,6 +363,18 @@ mod tests {
         assert!(role.contains("<task-notification>"));
         assert!(role.contains("traffic_annotate"), "{role}");
         assert!(role.contains("NOT saved to the vulnerability library"), "{role}");
+        assert!(role.contains("`max_turns`"), "{role}");
+        assert!(role.contains("subagent_max_turns"), "{role}");
+    }
+
+    #[test]
+    fn agent_tool_guidance_mentions_optional_max_turns_and_defaults() {
+        let section = using_your_tools(&["bash".into(), "agent".into()]);
+        assert!(section.contains("`max_turns`"), "{section}");
+        assert!(section.contains("optional `max_turns`"), "{section}");
+        assert!(section.contains("1–500"), "{section}");
+        assert!(section.contains("`research` uses 40"), "{section}");
+        assert!(section.contains("`subagent_max_turns` setting (default 50)"), "{section}");
     }
 
     #[test]

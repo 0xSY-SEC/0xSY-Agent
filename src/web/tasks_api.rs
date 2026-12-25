@@ -469,6 +469,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_tasks_aggregates_slots_and_filters_kind_status_session() {
+        let _env_lock = crate::mcp::integration_tests::OXSY_HOME_ENV_LOCK.lock().await;
         let mut env = TestEnv::new();
         let slot_a = insert_slot(&env.state, "sess-alpha");
         let slot_b = insert_slot(&env.state, "sess-beta");
@@ -572,6 +573,7 @@ mod tests {
 
     #[tokio::test]
     async fn output_and_stop_endpoints_behave_across_slots() {
+        let _env_lock = crate::mcp::integration_tests::OXSY_HOME_ENV_LOCK.lock().await;
         let mut env = TestEnv::new();
         let slot_a = insert_slot(&env.state, "sess-out-a");
         let slot_b = insert_slot(&env.state, "sess-out-b");
@@ -773,6 +775,7 @@ mod tests {
 
     #[tokio::test]
     async fn historical_task_output_and_stop_use_persisted_manifest_and_log() {
+        let _env_lock = crate::mcp::integration_tests::OXSY_HOME_ENV_LOCK.lock().await;
         let mut env = TestEnv::new();
         let tasks_dir = crate::tasks::bash_tasks_dir();
         std::fs::create_dir_all(&tasks_dir).unwrap();
@@ -885,6 +888,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_scoped_output_requires_matching_task_session_id() {
+        let _env_lock = crate::mcp::integration_tests::OXSY_HOME_ENV_LOCK.lock().await;
         let env = TestEnv::new();
         let slot_a = insert_slot(&env.state, "sess-owner-a");
         let log_path = env.dir.path().join("scoped.log");

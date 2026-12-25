@@ -6,7 +6,8 @@
 //! `skill`, `task_output`, `task_stop`, `send_message`, `browser`, the traffic tools
 //! `traffic_query`, `traffic_get`, `traffic_replay`, then the memory tool `memory`, and finally
 //! `web_search` and `web_fetch` (appended at the end in that order), then `site_map` (19th),
-//! and `traffic_annotate` (20th).
+//! `traffic_annotate` (20th), `update_plan` (21st, the main agent's visible task plan), and
+//! `update_topology` (22nd, the main agent's network/attack topology graph).
 
 use crate::fetch::WebFetchTool;
 use crate::search::WebSearchTool;
@@ -28,6 +29,8 @@ use crate::tools::task_stop::TaskStopTool;
 use crate::tools::traffic::{
     TrafficAnnotateTool, TrafficGetTool, TrafficQueryTool, TrafficReplayTool,
 };
+use crate::tools::update_plan::UpdatePlanTool;
+use crate::tools::update_topology::UpdateTopologyTool;
 use std::sync::Arc;
 
 /// All built-in tools in their fixed registration order.
@@ -53,6 +56,8 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(WebFetchTool::new()),
         Arc::new(SiteMapTool::new()),
         Arc::new(TrafficAnnotateTool::new()),
+        Arc::new(UpdatePlanTool::new()),
+        Arc::new(UpdateTopologyTool::new()),
     ]
 }
 
@@ -70,10 +75,10 @@ mod tests {
             "bash", "read", "write", "edit", "glob", "grep", "agent", "skill", "task_output",
             "task_stop", "send_message", "browser", "traffic_query", "traffic_get",
             "traffic_replay", "memory", "web_search", "web_fetch", "site_map",
-            "traffic_annotate",
+            "traffic_annotate", "update_plan", "update_topology",
         ];
         assert_eq!(names, all_names);
-        assert_eq!(tools.len(), 20);
+        assert_eq!(tools.len(), 22);
 
         let mut registry = ToolRegistry::new();
         for tool in tools {
@@ -81,11 +86,11 @@ mod tests {
         }
         assert_eq!(registry.names(), all_names);
         assert!(!registry.is_empty());
-        assert_eq!(registry.len(), 20);
+        assert_eq!(registry.len(), 22);
 
         // Every tool converts to a valid SDK tool definition with an object schema.
         let sdk_tools = registry.to_sdk_tools();
-        assert_eq!(sdk_tools.len(), 20);
+        assert_eq!(sdk_tools.len(), 22);
         for tool in sdk_tools {
             let json = serde_json::to_value(&tool).unwrap();
             assert_eq!(json["input_schema"]["type"], "object", "{json}");
@@ -148,6 +153,46 @@ mod tests {
         assert_eq!(required("site_map"), json!(["action"]));
         let sm = find("site_map");
         assert!(sm.is_read_only(&input));
+        assert_eq!(required("update_plan"), json!(["plan"]));
+        let up = find("update_plan");
+        assert!(up.is_read_only(&input) && !up.is_concurrency_safe(&input));
+        assert!(!up.should_defer());
+        assert_eq!(
+            up.input_schema()["properties"]["plan"]["items"]["properties"]["status"]["enum"],
+            json!(["pending", "in_progress", "completed"])
+        );
+
+        let ut = find("update_topology");
+        assert!(ut.is_read_only(&input) && !ut.is_concurrency_safe(&input));
+        assert!(!ut.should_defer());
+        let ut_schema = ut.input_schema();
+        assert_eq!(ut_schema["type"], "object");
+        assert!(ut_schema.get("required").is_none());
+        assert_eq!(
+            ut_schema["properties"]["nodes"]["items"]["required"],
+            json!(["id"])
+        );
+        assert_eq!(
+            ut_schema["properties"]["edges"]["items"]["required"],
+            json!(["from", "to"])
+        );
+        assert_eq!(
+            ut_schema["properties"]["nodes"]["items"]["properties"]["kind"]["enum"],
+            json!(["domain", "dc", "host", "network", "user", "group", "credential", "vuln", "flag", "other"])
+        );
+        assert_eq!(
+            ut_schema["properties"]["nodes"]["items"]["properties"]["status"]["enum"],
+            json!(["unknown", "discovered", "compromised", "controlled", "blocked"])
+        );
+        assert_eq!(
+            ut_schema["properties"]["edges"]["items"]["properties"]["kind"]["enum"],
+            json!(["attack", "network", "membership", "trust", "other"])
+        );
+        assert_eq!(
+            ut_schema["properties"]["edges"]["items"]["properties"]["status"]["enum"],
+            json!(["confirmed", "potential", "attempted", "failed"])
+        );
+        assert_eq!(ut_schema["properties"]["clear"]["type"], "boolean");
 
         let tq = find("traffic_query");
         let tg = find("traffic_get");

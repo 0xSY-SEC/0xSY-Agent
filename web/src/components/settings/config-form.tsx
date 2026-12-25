@@ -229,6 +229,20 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
             />
           </div>
 
+          <div className="md:col-span-2 md:max-w-sm">
+            <NumberInputField
+              id="cfg-subagent-max-turns"
+              label="子 Agent 最大轮数"
+              monoFieldName="subagent_max_turns"
+              min={NUMERIC_FIELD_LIMITS.subagent_max_turns.min}
+              max={NUMERIC_FIELD_LIMITS.subagent_max_turns.max}
+              value={draft.subagent_max_turns}
+              error={errors.subagent_max_turns}
+              hint="每次派发子 Agent 的默认最大轮数（整数 1 – 500）；Agent 定义的 max_turns 或 agent 工具调用的 max_turns 参数可覆盖。保存后即时热更新。"
+              onChange={(value) => patchDraft("subagent_max_turns", value)}
+            />
+          </div>
+
           <div className="space-y-2 md:col-span-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Label htmlFor="cfg-models">备用模型链</Label>

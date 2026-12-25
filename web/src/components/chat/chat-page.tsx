@@ -65,6 +65,7 @@ import {
 import { type BrowserStatus, browserStatusForSession, getBrowserStatus } from "@/lib/browser";
 import { formatElapsed, formatTokens } from "@/lib/format";
 import { historyToTimeline, isContinuePromptText, resolveMessageIndex } from "@/lib/history";
+import { normalizePlan } from "@/lib/plan";
 import {
   buildSitemapDropMarkdown,
   parseSitemapDragPayload,
@@ -75,7 +76,15 @@ import { sitemapRefFileName } from "@/lib/sitemap-layout";
 import { registerSitemapChatHandoff, sitemapUiActions, useSitemapUi } from "@/lib/sitemap-store";
 import { initialRunState, type RetryNotice, retryNoticeFromEvent, runReducer, type SendIntent } from "@/lib/stream";
 import { buildSubagentEntries, extractTaskNotifications, isAsyncAgentResult, type SubagentEntry } from "@/lib/subagent";
-import type { AgentTask, SessionSummary, SseEvent, TaskNotification, TimelineItem, UserItem } from "@/lib/types";
+import type {
+  AgentTask,
+  SessionPlan,
+  SessionSummary,
+  SseEvent,
+  TaskNotification,
+  TimelineItem,
+  UserItem,
+} from "@/lib/types";
 import { cn, errorMessage, isRecord } from "@/lib/utils";
 import { ChatComposer } from "./chat-composer";
 import { ChatEmpty } from "./chat-empty";
@@ -132,6 +141,18 @@ function utf8ByteLength(text: string): number {
     return new TextEncoder().encode(text).length;
   } catch {
     return text.length * 3;
+  }
+}
+
+/** Read `?session=` from the live browser URL (null during SSR or when absent). */
+function readUrlSessionId(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const value = new URL(window.location.href).searchParams.get("session");
+    const trimmed = value?.trim();
+    return trimmed ? trimmed : null;
+  } catch {
+    return null;
   }
 }
 
@@ -276,6 +297,8 @@ export function ChatPage() {
   // Background task records keyed by task id (= agentId); driven by `tasks` events + GET /tasks.
   const [tasksById, setTasksById] = React.useState<Record<string, AgentTask>>({});
   const [tasksSupported, setTasksSupported] = React.useState(true);
+  // Main agent's numbered task plan (from `plan` SSE events / session detail `plan`).
+  const [plan, setPlan] = React.useState<SessionPlan | null>(null);
   // `<task-notification>` blocks parsed from the persisted main transcript (history restore).
   const [notifications, setNotifications] = React.useState<TaskNotification[]>([]);
   // Events connection lifecycle: `eventsSince` is 0 for a freshly created session (replay all
@@ -492,6 +515,7 @@ export function ChatPage() {
     setStoppingTaskId(null);
     setRetryNotice(null);
     setRunningSessionId(null);
+    setPlan(null);
     setContextTokens(null);
     setCompactThreshold(undefined);
     setInterrupted(null);
@@ -533,6 +557,12 @@ export function ChatPage() {
         const list = normalizeTaskList(event.tasks);
         setTasksById((prev) => reconcileTaskMap(prev, list));
         setTasksSupported(true);
+        return;
+      }
+
+      if (event.type === "plan") {
+        // Full plan snapshot: replaces the previous plan; an empty list clears it.
+        setPlan(normalizePlan({ items: event.items, updated_at_ms: event.updated_at_ms }));
         return;
       }
 
@@ -768,6 +798,7 @@ export function ChatPage() {
         syncKnownToolIds(items);
         dispatch({ type: "reset", items });
         setNotifications(extractTaskNotifications(detail.messages));
+        setPlan(detail.plan ?? null);
         setDetailTitle(detail.title);
         setContextTokens(detail.context_tokens ?? null);
         setCompactThreshold(
@@ -848,8 +879,8 @@ export function ChatPage() {
     [resetToDraft],
   );
 
-  // React to project switches (switcher, palette, URL navigation): close the old session and
-  // return to a fresh draft in the new project. An in-flight run keeps running on the server.
+  // React to project switches (switcher, URL navigation): close the old session and return to
+  // a fresh draft in the new project. An in-flight run keeps running on the server.
   React.useEffect(() => {
     const previous = previousProjectIdRef.current;
     previousProjectIdRef.current = activeProjectId;
@@ -857,13 +888,17 @@ export function ChatPage() {
     // URL is navigating to a different session (e.g. command palette picked a session in another
     // project): let the `?session=` effect below open it instead of resetting here.
     if (paramSession && paramSession !== activeIdRef.current) return;
+    // Next's searchParams can lag behind `window.location` (popstate, RSC navigation commit):
+    // read the live URL so a pending session target is never reset or deleted.
+    const urlSession = readUrlSessionId();
+    if (urlSession && urlSession !== activeIdRef.current) return;
     const openId = activeIdRef.current;
     const loadingId = loadingIdRef.current;
     const sessionBelongs = Boolean(openId || loadingId) && activeSessionProjectRef.current === activeProjectId;
     if (previous === null) {
       // Initial project resolution after page load: keep a loading/opened session if it belongs here.
       if (sessionBelongs && openId) replaceUrl(openId, activeProjectId);
-      else if (!openId && !loadingId) replaceUrl(null, activeProjectId);
+      else if (!openId && !loadingId && !urlSession) replaceUrl(null, activeProjectId);
       return;
     }
     if (sessionBelongs) {
@@ -874,6 +909,10 @@ export function ChatPage() {
       // Already on a draft in the new project; nothing to close.
       return;
     }
+    // The live URL still targets a session (e.g. a cross-project navigation is still waiting for
+    // its RSC payload, or a project switch is followed by an explicit navigation): leave the
+    // session and its history entry untouched; the `?session=` effect / navigation owns it.
+    if (urlSession) return;
     if (runningRef.current || postingRef.current) {
       toast.info("已切换项目", {
         id: "project-switch-running",
@@ -913,6 +952,13 @@ export function ChatPage() {
     if (paramSession) {
       void openSession(paramSession);
     } else {
+      // Next's searchParams may lag behind a popstate/history URL that still carries `?session=`;
+      // never let a draft reset delete that param — open the live URL's session instead.
+      const urlSession = readUrlSessionId();
+      if (urlSession) {
+        if (activeIdRef.current !== urlSession) void openSession(urlSession);
+        return;
+      }
       // Navigating to /chat from an existing session clears the draft and focuses the composer.
       newChat(previous != null);
     }
@@ -2090,6 +2136,7 @@ export function ChatPage() {
               ) : null}
               <SubagentBar
                 entries={subagents}
+                plan={plan}
                 sessionId={activeId}
                 activeKey={subagentKey}
                 onSelect={setSubagentKey}

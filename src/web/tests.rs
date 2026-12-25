@@ -1590,6 +1590,75 @@ async fn existing_static_dir_serves_index_with_spa_fallback_and_keeps_api() {
 }
 
 #[tokio::test]
+async fn static_cache_headers_mark_hashed_assets_immutable_and_documents_no_store() {
+    let dir = TempDir::new("web-static-cache");
+    let static_dir = dir.path().join("out");
+    std::fs::create_dir_all(static_dir.join("chat")).unwrap();
+    std::fs::create_dir_all(static_dir.join("_next").join("static").join("chunks")).unwrap();
+    std::fs::write(static_dir.join("index.html"), "<html>ROOT</html>").unwrap();
+    std::fs::write(static_dir.join("chat").join("index.html"), "<html>CHAT</html>").unwrap();
+    std::fs::write(static_dir.join("chat").join("index.txt"), "RSC-PAYLOAD").unwrap();
+    std::fs::write(
+        static_dir.join("_next").join("static").join("chunks").join("a.js"),
+        "console.log('hashed')",
+    )
+    .unwrap();
+    let state = Arc::new(WebState::new(
+        test_config(&dir),
+        Arc::new(ScriptedProvider::new(vec![])),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(McpManager::empty()),
+        Some(static_dir),
+    ));
+    let app = router(state);
+    let cache_control = axum::http::header::CACHE_CONTROL;
+
+    let response = app
+        .clone()
+        .oneshot(get_request("/_next/static/chunks/a.js"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(&cache_control)
+            .and_then(|value| value.to_str().ok()),
+        Some("public, max-age=31536000, immutable"),
+    );
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&bytes).contains("console.log('hashed')"));
+
+    for (uri, expected) in [
+        ("/", "ROOT"),
+        ("/chat/", "CHAT"),
+        ("/chat/?session=test", "CHAT"),
+        ("/chat/index.html", "CHAT"),
+        ("/chat/index.txt", "RSC-PAYLOAD"),
+        ("/sessions/abc", "ROOT"),
+    ] {
+        let response = app.clone().oneshot(get_request(uri)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        assert_eq!(
+            response
+                .headers()
+                .get(&cache_control)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store"),
+            "{uri}",
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(body.contains(expected), "{uri}: {body}");
+    }
+
+    // API routes keep working with the static layers applied.
+    let (status, _, body) = send(app, get_request("/api/meta")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("\"model\":\"test-model\""), "{body}");
+}
+
+#[tokio::test]
 async fn meta_lists_gateway_models_and_the_configured_reasoning_effort() {
     let dir = TempDir::new("web-meta-models");
     let mut config = test_config(&dir);

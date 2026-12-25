@@ -809,6 +809,7 @@ pub(crate) async fn delete_session_core(
     };
     let plan_file = crate::plan::plan_path(&state.session_dir, id);
     let topology_file = crate::topology::topology_path(&state.session_dir, id);
+    let blackboard_file = crate::blackboard::blackboard_path(&state.session_dir, id);
     {
         let _guard = super::lock_meta_io();
         for path in [
@@ -817,6 +818,7 @@ pub(crate) async fn delete_session_core(
             Some(session_meta::meta_path(&state.session_dir, id)),
             plan_file,
             topology_file,
+            blackboard_file,
         ]
         .into_iter()
         .flatten()

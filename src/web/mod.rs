@@ -35,6 +35,7 @@
 
 pub mod api;
 mod attachment_api;
+mod blackboard_api;
 pub(crate) mod browser_api;
 mod config_api;
 pub mod events;
@@ -78,6 +79,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use tokio::sync::Mutex as AsyncMutex;
 use tower_http::services::{ServeDir, ServeFile};
+use tower_http::set_header::SetResponseHeader;
 
 /// Default bind host for `oxsy web`.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
@@ -984,6 +986,7 @@ fn build_app_router(state: Arc<WebState>) -> Router {
         .merge(attachment_api::router())
         .merge(config_api::router())
         .merge(tasks_api::router())
+        .merge(blackboard_api::router())
         .merge(usage_api::router())
         .merge(crate::sitemap::http::router())
         .merge(mcp_api::router())
@@ -993,9 +996,24 @@ fn build_app_router(state: Arc<WebState>) -> Router {
     let app = Router::new().merge(api).with_state(state);
     match static_dir {
         Some(dir) => {
+            // Next.js content-hashed assets under `/_next/static/*` are immutable; everything
+            // else (HTML documents, RSC payloads, non-hashed public files, SPA fallback) must be
+            // revalidated on every navigation so a new deployment is picked up immediately.
+            let immutable = |service| {
+                SetResponseHeader::overriding(
+                    service,
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                )
+            };
+            let no_store = |service| {
+                SetResponseHeader::overriding(service, header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
+            };
+            let hashed = immutable(ServeDir::new(dir.join("_next").join("static")));
             let index = dir.join("index.html");
-            let serve = ServeDir::new(dir).fallback(ServeFile::new(index));
-            app.fallback_service(serve)
+            let serve = no_store(ServeDir::new(dir).fallback(ServeFile::new(index)));
+            app.nest_service("/_next/static", hashed)
+                .fallback_service(serve)
         }
         None => app.fallback(missing_frontend),
     }

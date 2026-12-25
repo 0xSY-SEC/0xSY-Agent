@@ -1,4 +1,5 @@
 pub mod bash;
+pub mod blackboard;
 pub mod browser;
 pub mod builtin;
 pub mod contract;
@@ -27,6 +28,7 @@ pub(crate) mod util;
 mod tab_isolation_tests;
 
 pub use bash::BashTool;
+pub use blackboard::{BLACKBOARD_TOOL_NAME, BlackboardTool};
 pub use browser::BrowserTool;
 pub use builtin::builtin_tools;
 pub use contract::{Tool, ToolContext, ToolError, ToolImage, ToolResult};

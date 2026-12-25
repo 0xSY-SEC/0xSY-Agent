@@ -18,6 +18,7 @@ import * as React from "react";
 import { toast } from "sonner";
 import { useAppStore } from "@/components/app-store";
 import { BLANK_BROWSER_PAGE_TITLE, BrowserViewSheet, normalizeBrowserPageTitle } from "@/components/browser-view-sheet";
+import { BlackboardPanel } from "@/components/chat/blackboard-panel";
 import { ProjectBadge } from "@/components/projects/project-badge";
 import { SitemapPanel } from "@/components/sitemap/sitemap-panel";
 import { SitemapWorkbench } from "@/components/sitemap/sitemap-workbench";
@@ -310,7 +311,7 @@ export function ChatPage() {
   const [retryNotice, setRetryNotice] = React.useState<RetryNotice | null>(null);
   const [browserViewOpen, setBrowserViewOpen] = React.useState(false);
   const [trafficOpen, setTrafficOpen] = React.useState(false);
-  const [sideTab, setSideTab] = React.useState<"traffic" | "sitemap">("traffic");
+  const [sideTab, setSideTab] = React.useState<"traffic" | "sitemap" | "blackboard">("traffic");
   const sitemapUi = useSitemapUi();
   const prevSitemapDockNonceRef = React.useRef<number | null>(null);
   const { entries: trafficEntries, connState: trafficConnState } = useChatTraffic();
@@ -373,6 +374,12 @@ export function ChatPage() {
     knownToolIdsRef.current = ids;
   }, []);
   const bufferingRef = React.useRef<{ sessionId: string; events: SseEvent[] } | null>(null);
+  /**
+   * Session id whose loaded snapshot was `running: true` (page refreshed mid-run). Its live-only
+   * SSE stream missed everything emitted before the refresh, so when this run's `done` arrives
+   * the page re-fetches the persisted session and reconciles the timeline.
+   */
+  const resumedRunSessionRef = React.useRef<string | null>(null);
   const loadSeqRef = React.useRef(0);
   const sendSeqRef = React.useRef(0);
   const previousParamRef = React.useRef<string | null | undefined>(undefined);
@@ -499,6 +506,7 @@ export function ChatPage() {
     stoppingRef.current = false;
     postingRef.current = false;
     currentRunIdRef.current = null;
+    resumedRunSessionRef.current = null;
     knownToolIdsRef.current = new Set();
     stoppingTaskIdRef.current = null;
     continuingRef.current = false;
@@ -547,6 +555,33 @@ export function ChatPage() {
       // Network / transient errors are ignored silently; polling keeps retrying while needed.
     }
   }, []);
+
+  /**
+   * Authoritative resync after a run that was already in flight when the page loaded finishes:
+   * the live-only stream lacks events emitted before the refresh, so persisted history is fetched
+   * and replaces the timeline (optimistic local user bubbles are preserved by the reducer).
+   * Any new run / session switch started in the meantime wins and skips the replacement.
+   */
+  const reconcileResumedRun = React.useCallback(
+    async (sessionId: string, seqAtDone: number) => {
+      try {
+        const detail = await getSession(sessionId);
+        if (seqAtDone !== loadSeqRef.current || activeIdRef.current !== sessionId) return;
+        if (detail.running === true || runningRef.current || postingRef.current || currentRunIdRef.current !== null) {
+          // A following run already owns the live timeline; never clobber its events.
+          return;
+        }
+        const items = historyToTimeline(detail.messages);
+        syncKnownToolIds(items);
+        dispatch({ type: "reconcile", items });
+        setNotifications(extractTaskNotifications(detail.messages));
+        setPlan(detail.plan ?? null);
+      } catch {
+        // Best-effort resync: the live timeline stays as-is when the snapshot cannot be fetched.
+      }
+    },
+    [syncKnownToolIds],
+  );
 
   // Apply one session-stream event: timeline reducer + page-level run/task side effects.
   const processEvent = React.useCallback(
@@ -643,6 +678,10 @@ export function ChatPage() {
         }
         setRunningSessionId(null);
         if (sessionId) void refreshSessions();
+        if (sessionId && resumedRunSessionRef.current === sessionId) {
+          resumedRunSessionRef.current = null;
+          void reconcileResumedRun(sessionId, loadSeqRef.current);
+        }
         return;
       }
 
@@ -697,7 +736,7 @@ export function ChatPage() {
         void refreshTasks(sessionId);
       }
     },
-    [refreshSessions, refreshTasks, setRunningSessionId, updateSessionTitle],
+    [reconcileResumedRun, refreshSessions, refreshTasks, setRunningSessionId, updateSessionTitle],
   );
 
   // While an existing session's history is loading, live stream events are buffered so they can
@@ -810,6 +849,7 @@ export function ChatPage() {
         // Session snapshot may already be mid-run (e.g. switched back while a long run is active):
         // restore running state immediately instead of waiting for the next live event.
         if (detailRunning) {
+          resumedRunSessionRef.current = id;
           runningRef.current = true;
           stoppingRef.current = false;
           setRunning(true);
@@ -934,6 +974,7 @@ export function ChatPage() {
       loadingIdRef.current = null;
       loadedIdRef.current = null;
       bufferingRef.current = null;
+      resumedRunSessionRef.current = null;
       runningRef.current = false;
       stoppingRef.current = false;
       postingRef.current = false;
@@ -1069,6 +1110,8 @@ export function ChatPage() {
 
       // An explicit user send resets auto-continue tracking and the manual-stop guard.
       userStopRef.current = null;
+      // A new user message supersedes the refreshed-run resync (a fresh run owns the timeline).
+      resumedRunSessionRef.current = null;
       autoContinueAttemptsRef.current = { sig: null, count: 0 };
       autoContinueCancelledSigRef.current = null;
       autoContinueFailedSigRef.current = null;
@@ -1649,6 +1692,7 @@ export function ChatPage() {
     if (!id || stoppingRef.current) return;
     // Explicit user stop suppresses auto-continue for this session until a new user run.
     userStopRef.current = id;
+    resumedRunSessionRef.current = null;
     const sig = interruptedSigRef.current;
     if (sig) autoContinueCancelledSigRef.current = sig;
     setAutoContinue(null);
@@ -1897,6 +1941,17 @@ export function ChatPage() {
       >
         路径图
       </Button>
+      <Button
+        type="button"
+        variant={sideTab === "blackboard" ? "secondary" : "ghost"}
+        size="xs"
+        onClick={() => setSideTab("blackboard")}
+        aria-pressed={sideTab === "blackboard"}
+        data-testid="chat-side-tab-blackboard"
+        className="h-6 rounded-md px-2.5 text-[11px]"
+      >
+        黑板
+      </Button>
     </div>
   );
 
@@ -1910,6 +1965,8 @@ export function ChatPage() {
         onClose={() => setTrafficOpen(false)}
         onSendToAgent={handleTrafficSendToAgent}
       />
+    ) : sideTab === "blackboard" ? (
+      <BlackboardPanel sessionId={activeId} />
     ) : (
       <SitemapPanel
         sessionId={activeId}

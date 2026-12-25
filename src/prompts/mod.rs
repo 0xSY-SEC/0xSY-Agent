@@ -20,9 +20,10 @@ mod system_prompt;
 pub use coordinator::{COORDINATOR_TOOL_NAMES, coordinator_system_prompt};
 pub use dynamic_sections::{EnvInfo, available_skills, deferred_tools, env_info};
 pub use static_sections::{
-    TOOL_AGENT, TOOL_BASH, TOOL_BROWSER, TOOL_BROWSER_GUIDANCE, TOOL_EDIT, TOOL_GLOB, TOOL_GREP,
-    TOOL_READ, TOOL_SEND_MESSAGE, TOOL_SKILL, TOOL_TASK_OUTPUT, TOOL_TASK_STOP, TOOL_UPDATE_PLAN,
-    TOOL_UPDATE_TOPOLOGY, TOOL_WRITE, browser_tool_guidance, vulnerability_recording_guidance,
+    TOOL_AGENT, TOOL_BASH, TOOL_BLACKBOARD, TOOL_BROWSER, TOOL_BROWSER_GUIDANCE, TOOL_EDIT,
+    TOOL_GLOB, TOOL_GREP, TOOL_READ, TOOL_SEND_MESSAGE, TOOL_SKILL, TOOL_TASK_OUTPUT,
+    TOOL_TASK_STOP, TOOL_UPDATE_PLAN, TOOL_UPDATE_TOPOLOGY, TOOL_WRITE, blackboard_guidance,
+    browser_tool_guidance, vulnerability_recording_guidance,
 };
 pub use system_prompt::{SYSTEM_PROMPT_DYNAMIC_BOUNDARY, SystemPrompt};
 
@@ -272,7 +273,7 @@ mod tests {
         assert!(rendered.contains("# Main agent role: dispatch and advise only"), "{rendered}");
         assert!(rendered.contains("do NOT execute tasks yourself"), "{rendered}");
         assert!(rendered.contains("Only tools you call yourself") || rendered.contains("The only tools you call yourself"), "{rendered}");
-        for tool in ["agent", "task_output", "task_stop", "send_message", "update_plan", "update_topology"] {
+        for tool in ["agent", "task_output", "task_stop", "send_message", "update_plan", "update_topology", "blackboard"] {
             assert!(rendered.contains(&format!("`{tool}`")), "missing `{tool}`");
         }
         // The role section is the first static section after intro and is cache-stable.

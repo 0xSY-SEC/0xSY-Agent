@@ -733,10 +733,13 @@ mod tests {
         let child_t1 = &seen[1];
         assert_eq!(
             child_t1.tool_names,
-            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "respond_to_parent"],
+            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "blackboard", "respond_to_parent"],
             "general-purpose keeps all tools except agent"
         );
         assert!(child_t1.system.contains("general-purpose subagent"), "{}", child_t1.system);
+        // General-purpose workers inherit `blackboard` and are told to check/post shared findings.
+        assert!(child_t1.system.contains("# Shared blackboard"), "{}", child_t1.system);
+        assert!(child_t1.system.contains("session `blackboard` tool"), "{}", child_t1.system);
         assert!(!child_t1.tool_names.iter().any(|name| name == "agent"));
 
         // The child's read tool ran and its result was fed back on child turn 2.
@@ -2317,7 +2320,7 @@ mod tests {
         assert!(seen[0].system.contains("general-purpose subagent"), "{}", seen[0].system);
         assert_eq!(
             seen[0].tool_names,
-            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "respond_to_parent"]
+            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "blackboard", "respond_to_parent"]
         );
         assert!(!seen[0].tool_names.contains(&"agent".to_string()));
     }

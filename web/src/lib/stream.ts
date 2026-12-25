@@ -87,6 +87,8 @@ export type RunAction =
   | { type: "accepted"; clientId?: string; accepted: "started" | "queued" }
   | { type: "event"; event: SseEvent }
   | { type: "fail"; message: string; clientId?: string }
+  /** Replace the timeline with authoritative history, keeping unconfirmed local user bubbles. */
+  | { type: "reconcile"; items: TimelineItem[] }
   | { type: "idle" };
 
 const CANCEL_RE = /cancel/i;
@@ -292,6 +294,15 @@ function findLiveThinkingIndex(items: TimelineItem[], turn: number, runId: numbe
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const item = items[i];
     if (item.kind === "thinking" && item.live && item.runId === runId && item.turn === turn) return i;
+  }
+  return -1;
+}
+
+/** Find the live assistant text block of the current run generation + turn (never history). */
+function findLiveAssistantTextIndex(items: TimelineItem[], turn: number, runId: number): number {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (item.kind === "assistant_text" && item.runId === runId && (item.turn ?? 0) === turn) return i;
   }
   return -1;
 }
@@ -614,22 +625,53 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
       const hasTools = Array.isArray(event.tool_uses) && event.tool_uses.length > 0;
       let items = state.items;
       let thinkingTurns = state.thinkingTurns;
-      if (thinking.trim() && !thinkingTurns.includes(turn) && findLiveThinkingIndex(items, turn, state.runId) < 0) {
-        // Non-streaming gateway: full thinking arrives only on assistant_message — add it once.
-        const item: ThinkingItem = {
-          kind: "thinking",
-          id: nextId("thinking"),
-          text: thinking,
-          streaming: false,
-          live: true,
-          turn,
-          runId: state.runId,
-        };
-        items = insertThinkingAtTurnStart(items, item, turn, state.runId);
-        thinkingTurns = thinkingTurns.includes(turn) ? thinkingTurns : [...thinkingTurns, turn];
+      if (thinking.trim()) {
+        const liveThinking = findLiveThinkingIndex(items, turn, state.runId);
+        if (liveThinking >= 0) {
+          // A resumed live stream may have delivered only the tail of the thinking deltas:
+          // canonicalize the live block to the full text carried by assistant_message.
+          const prev = items[liveThinking] as ThinkingItem;
+          if (prev.text !== thinking) {
+            const updated: ThinkingItem = { ...prev, text: thinking };
+            items = [...items.slice(0, liveThinking), updated, ...items.slice(liveThinking + 1)];
+          }
+        } else if (!thinkingTurns.includes(turn)) {
+          // Non-streaming gateway: full thinking arrives only on assistant_message — add it once.
+          const item: ThinkingItem = {
+            kind: "thinking",
+            id: nextId("thinking"),
+            text: thinking,
+            streaming: false,
+            live: true,
+            turn,
+            runId: state.runId,
+          };
+          items = insertThinkingAtTurnStart(items, item, turn, state.runId);
+          thinkingTurns = [...thinkingTurns, turn];
+        }
       }
       items = stopTurnThinking(items, turn, state.runId);
-      if (!hadDelta && text) items = appendAssistantText(items, text, true, turn, state.runId);
+      if (text) {
+        const liveText = findLiveAssistantTextIndex(items, turn, state.runId);
+        if (liveText >= 0) {
+          // Canonical text is authoritative for the live turn: replace any partial delta prefix
+          // (identical in the normal stream, restores pre-refresh content after a reconnect).
+          const prev = items[liveText] as AssistantTextItem;
+          if (prev.text !== text) {
+            const updated: AssistantTextItem = { ...prev, text };
+            items = [...items.slice(0, liveText), updated, ...items.slice(liveText + 1)];
+          }
+        } else {
+          // Non-streaming gateway, or deltas were recorded without a surviving live item
+          // (e.g. a history reset raced the stream): append the canonical text for this turn.
+          const last = items[items.length - 1];
+          if (last && last.kind === "assistant_text" && last.runId === state.runId && (last.turn ?? 0) === turn) {
+            items = appendAssistantText(items, text, true, turn, state.runId);
+          } else {
+            items = [...items, { kind: "assistant_text", id: nextId("text"), text, turn, runId: state.runId }];
+          }
+        }
+      }
       const usage = normalizeUsage(event.usage) ?? state.usage;
       let phase: Phase = state.phase;
       if (hasTools) phase = "thinking";
@@ -836,6 +878,21 @@ export function runReducer(state: RunState, action: RunAction): RunState {
   switch (action.type) {
     case "reset":
       return { ...initialRunState, items: action.items };
+    case "reconcile": {
+      // Authoritative server history after a resumed run settles; keep only optimistic user
+      // bubbles the server has not confirmed yet (sending / queued).
+      const pending = state.items.filter(
+        (item): item is UserItem => item.kind === "user" && (item.status === "sending" || item.status === "queued"),
+      );
+      return {
+        ...state,
+        items: [...action.items, ...pending],
+        phase: "idle",
+        cancelledNoted: false,
+        deltaTurns: [],
+        thinkingTurns: [],
+      };
+    }
     case "send": {
       // Optimistic bubble only: run generation / phase are driven by the server's `run_start`.
       const intent = action.intent ?? "send";

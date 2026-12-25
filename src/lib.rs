@@ -23,6 +23,7 @@
 
 pub mod agents;
 pub mod attachments;
+pub mod blackboard;
 pub mod browser;
 pub mod cli;
 pub mod config;

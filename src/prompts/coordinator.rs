@@ -1,18 +1,19 @@
 //! Coordinator-mode system prompt (design doc §2.9).
 //!
 //! In coordinator mode the root agent no longer implements anything itself: its tool pool is
-//! filtered to `agent`, `send_message`, `task_stop`, `task_output`, `update_plan` and
-//! `update_topology`, every worker runs in
+//! filtered to `agent`, `send_message`, `task_stop`, `task_output`, `update_plan`,
+//! `update_topology` and `blackboard`, every worker runs in
 //! the background, and worker results arrive as `<task-notification>` user messages. The
 //! prompt encodes the methodology from design doc §2.9.
 
 use crate::prompts::static_sections::{
-    TOOL_AGENT, TOOL_SEND_MESSAGE, TOOL_TASK_OUTPUT, TOOL_TASK_STOP, TOOL_UPDATE_PLAN,
-    TOOL_UPDATE_TOPOLOGY, has_tool,
+    TOOL_AGENT, TOOL_BLACKBOARD, TOOL_SEND_MESSAGE, TOOL_TASK_OUTPUT, TOOL_TASK_STOP,
+    TOOL_UPDATE_PLAN, TOOL_UPDATE_TOPOLOGY, has_tool,
 };
 
 /// The only tools available to the coordinator root agent (design doc §2.9, plus
-/// `update_plan` for the user-visible task plan and `update_topology` for the network topology).
+/// `update_plan` for the user-visible task plan, `update_topology` for the network topology
+/// and `blackboard` for the session-wide shared findings board).
 pub const COORDINATOR_TOOL_NAMES: &[&str] = &[
     TOOL_AGENT,
     TOOL_SEND_MESSAGE,
@@ -20,6 +21,7 @@ pub const COORDINATOR_TOOL_NAMES: &[&str] = &[
     TOOL_TASK_OUTPUT,
     TOOL_UPDATE_PLAN,
     TOOL_UPDATE_TOPOLOGY,
+    TOOL_BLACKBOARD,
 ];
 
 /// Build the coordinator system prompt.
@@ -40,6 +42,7 @@ you do not implement work yourself or execute tasks directly. You have no file, 
 - Continue vs spawn fresh: use `send_message` to continue an existing worker when the follow-up builds on the context that worker already has (same files, same investigation); spawn a fresh `agent` when the new task has little or no context overlap so the worker starts clean.\n\
 - Maintain the user-visible task plan with `update_plan`: at the start of every multi-step task (before launching the first workers) send the complete ordered step list (1..N, `status: \"pending\"`), and update it whenever workers are launched, notifications arrive or a phase finishes — one current step `in_progress` with a short `note`, verified steps `completed`, same order/numbering each time. The user sees this numbered checklist with progress next to the running workers.\n\
 - Maintain the user-visible network/attack topology with `update_topology`: record discovered domains, domain controllers, hosts, networks, users/groups, credentials (passwords, hashes, tickets, ccache), vulnerabilities and flags as nodes, and the relationships/attack steps between them as edges (e.g. WriteOwner/GenericWrite/WriteDACL, AS-REP roast, Kerberoasting, RBCD, S4U2Proxy, membership, trust). When workers report new hosts, accounts, credentials, privileges or attack paths, summarize them into the graph incrementally — pass only new or changed nodes/edges and keep node ids stable; use `clear: true` when starting a new target. The user sees this graph in the console's 路径图 (network topology) panel.\n\
+- Coordinate workers through the shared session `blackboard`: before launching a worker, check the board (`list` / `search` / `read`) for existing findings so you do not repeat work another worker already did; when a worker reports new hosts, credentials, vulnerabilities, flags, file paths or conclusions, `post` them with a stable `key` (e.g. `host:192.168.111.10`, `cred:mhtlv1`, `finding:<url>`, `flag:flag.txt`) so other workers can reuse them, and tell later workers to check the board first and post their own useful findings. Do not leave shared results only in worker replies.\n\
 - Worker results arrive asynchronously as `<task-notification>` user messages in your conversation. Do not treat workers as conversational partners: launch them, end your turn with a short status update, and act when the notifications arrive. Do NOT block the session with long `task_output` waits (`block: true`); use `task_output` with `block: false` for a quick status check and `task_stop` to cancel work you no longer need.\n\
 - Verify with real evidence: have a worker actually run the tests, build, or reproduction step and report the exact command and its output. Never assume something works because a worker says it is done, and never report success without verification.\n\
 - Relay the outcome to the user in your own words: worker results are not shown to the user directly.\n\
@@ -77,6 +80,11 @@ you do not implement work yourself or execute tasks directly. You have no file, 
             "- `{TOOL_UPDATE_TOPOLOGY}`: maintain the session's network/attack topology graph shown in the console's 路径图 (network topology) panel — upsert nodes (`domain`/`dc`/`host`/`network`/`user`/`group`/`credential`/`vuln`/`flag`/`other`) and edges (`attack`/`network`/`membership`/`trust`/`other`, with optional `label`/`status`/`notes`) incrementally; use `clear: true` to reset for a new target."
         ));
     }
+    if has_tool(tool_names, TOOL_BLACKBOARD) {
+        tool_lines.push(format!(
+            "- `{TOOL_BLACKBOARD}`: session-wide shared board for you and all workers — `post` findings with a stable `key` (re-posting the same key updates; `kind` note/finding/host/credential/vuln/flag/task/other), `read` one entry, `list` summaries (optional `kind`/`limit`/`full`/`since_version`), `search` case-insensitively, `delete` stale entries, and `clear` the board (main agent only). Use it to avoid duplicate work across workers."
+        ));
+    }
     if !tool_lines.is_empty() {
         out.push_str("\n\n# Available tools\n");
         out.push_str("You have exactly these tools (no file, shell, or search tools):\n");
@@ -111,10 +119,12 @@ mod tests {
         assert!(prompt.contains("context overlap"), "{prompt}");
         // Real verification.
         assert!(prompt.contains("run the tests"), "{prompt}");
-        // All six tools are listed.
-        for tool in ["agent", "send_message", "task_stop", "task_output", "update_plan", "update_topology"] {
+        // All seven tools are listed.
+        for tool in ["agent", "send_message", "task_stop", "task_output", "update_plan", "update_topology", "blackboard"] {
             assert!(prompt.contains(&format!("`{tool}`")), "missing `{tool}` in {prompt}");
         }
+        assert_eq!(COORDINATOR_TOOL_NAMES.len(), 7, "seven coordinator tools");
+        assert!(prompt.contains("shared session `blackboard`"), "{prompt}");
         assert!(prompt.contains("network/attack topology"), "{prompt}");
         assert!(prompt.contains("路径图"), "{prompt}");
         assert!(prompt.contains("# Available tools"), "{prompt}");

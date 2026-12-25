@@ -6,13 +6,15 @@
 //! `skill`, `task_output`, `task_stop`, `send_message`, `browser`, the traffic tools
 //! `traffic_query`, `traffic_get`, `traffic_replay`, then the memory tool `memory`, and finally
 //! `web_search` and `web_fetch` (appended at the end in that order), then `site_map` (19th),
-//! `traffic_annotate` (20th), `update_plan` (21st, the main agent's visible task plan), and
-//! `update_topology` (22nd, the main agent's network/attack topology graph).
+//! `traffic_annotate` (20th), `update_plan` (21st, the main agent's visible task plan),
+//! `update_topology` (22nd, the main agent's network/attack topology graph), and `blackboard`
+//! (23rd, the session-wide shared findings board for the main agent and all subagents).
 
 use crate::fetch::WebFetchTool;
 use crate::search::WebSearchTool;
 use crate::sitemap::SiteMapTool;
 use crate::tools::bash::BashTool;
+use crate::tools::blackboard::BlackboardTool;
 use crate::tools::browser::BrowserTool;
 use crate::tools::contract::Tool;
 use crate::tools::file_edit::EditTool;
@@ -58,6 +60,7 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(TrafficAnnotateTool::new()),
         Arc::new(UpdatePlanTool::new()),
         Arc::new(UpdateTopologyTool::new()),
+        Arc::new(BlackboardTool::new()),
     ]
 }
 
@@ -75,10 +78,10 @@ mod tests {
             "bash", "read", "write", "edit", "glob", "grep", "agent", "skill", "task_output",
             "task_stop", "send_message", "browser", "traffic_query", "traffic_get",
             "traffic_replay", "memory", "web_search", "web_fetch", "site_map",
-            "traffic_annotate", "update_plan", "update_topology",
+            "traffic_annotate", "update_plan", "update_topology", "blackboard",
         ];
         assert_eq!(names, all_names);
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 23);
 
         let mut registry = ToolRegistry::new();
         for tool in tools {
@@ -86,11 +89,11 @@ mod tests {
         }
         assert_eq!(registry.names(), all_names);
         assert!(!registry.is_empty());
-        assert_eq!(registry.len(), 22);
+        assert_eq!(registry.len(), 23);
 
         // Every tool converts to a valid SDK tool definition with an object schema.
         let sdk_tools = registry.to_sdk_tools();
-        assert_eq!(sdk_tools.len(), 22);
+        assert_eq!(sdk_tools.len(), 23);
         for tool in sdk_tools {
             let json = serde_json::to_value(&tool).unwrap();
             assert_eq!(json["input_schema"]["type"], "object", "{json}");
@@ -193,6 +196,32 @@ mod tests {
             json!(["confirmed", "potential", "attempted", "failed"])
         );
         assert_eq!(ut_schema["properties"]["clear"]["type"], "boolean");
+
+        let bb = find("blackboard");
+        assert!(!bb.should_defer());
+        assert_eq!(required("blackboard"), json!(["action"]));
+        let bb_schema = bb.input_schema();
+        assert_eq!(bb_schema["type"], "object");
+        assert_eq!(
+            bb_schema["properties"]["action"]["enum"],
+            json!(["post", "read", "list", "search", "delete", "clear"])
+        );
+        assert_eq!(
+            bb_schema["properties"]["kind"]["enum"],
+            json!(["note", "finding", "host", "credential", "vuln", "flag", "task", "other"])
+        );
+        assert_eq!(bb_schema["properties"]["tags"]["type"], "array");
+        assert_eq!(bb_schema["properties"]["limit"]["type"], "integer");
+        assert_eq!(bb_schema["properties"]["full"]["type"], "boolean");
+        assert_eq!(bb_schema["properties"]["since_version"]["type"], "integer");
+        for action in ["list", "read", "search"] {
+            let read_input = json!({"action": action});
+            assert!(bb.is_read_only(&read_input) && bb.is_concurrency_safe(&read_input));
+        }
+        for action in ["post", "delete", "clear"] {
+            let write_input = json!({"action": action});
+            assert!(!bb.is_read_only(&write_input) && !bb.is_concurrency_safe(&write_input));
+        }
 
         let tq = find("traffic_query");
         let tg = find("traffic_get");

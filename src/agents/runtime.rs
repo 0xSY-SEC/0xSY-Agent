@@ -307,7 +307,7 @@ fn last_assistant_tool_use_ids(messages: &[MessageParam]) -> Vec<String> {
 /// shared with the parent and other forks.
 pub const FORK_ROLE_OVERRIDE_SECTION: &str = "\
 # Fork subagent execution role\n\
-You are a fork subagent running on a task delegated by the parent agent. The `# Main agent role: dispatch and advise only` section above was inherited from the parent conversation and does NOT apply to you: ignore its rule against executing tools directly. Use your execution tools (bash, read, write, edit, glob, grep, browser, traffic_*, web_search, web_fetch, skill, ...) yourself to complete the task. Do NOT call the `agent` tool and do NOT delegate to further subagents. Do not call the task-management tools (`send_message`, `task_output`, `task_stop`), `update_plan` or `update_topology`; they are parent-only. If you are unsure whether a tool is allowed for you, prefer doing the work directly.";
+You are a fork subagent running on a task delegated by the parent agent. The `# Main agent role: dispatch and advise only` section above was inherited from the parent conversation and does NOT apply to you: ignore its rule against executing tools directly. Use your execution tools (bash, read, write, edit, glob, grep, browser, traffic_*, web_search, web_fetch, skill, ...) yourself to complete the task. Do NOT call the `agent` tool and do NOT delegate to further subagents. Do not call the task-management tools (`send_message`, `task_output`, `task_stop`), `update_plan` or `update_topology`; they are parent-only. The session `blackboard` tool IS shared with the parent and other agents — check it for existing findings before starting and `post` useful results (hosts, credentials, vulnerabilities, flags, paths, conclusions) so other agents can reuse them. If you are unsure whether a tool is allowed for you, prefer doing the work directly.";
 
 /// Fork rules card prepended to the child's prompt (design doc §2.8): you are a fork, do not
 /// spawn further agents, execute directly, and finish with a concise structured report.
@@ -832,6 +832,11 @@ fn build_child_system_prompt(
     }
     prompt.push_static(subagent_notes(&def.name));
     if let Some(guidance) = prompts::vulnerability_recording_guidance(&tools.names()) {
+        prompt.push_static(guidance);
+    }
+    // Subagents whose tool pool includes `blackboard` (e.g. general-purpose) learn to check the
+    // session board before starting and post useful findings for the main agent and other workers.
+    if let Some(guidance) = prompts::blackboard_guidance(&tools.names()) {
         prompt.push_static(guidance);
     }
     prompt.push_dynamic(prompts::env_info(&EnvInfo {

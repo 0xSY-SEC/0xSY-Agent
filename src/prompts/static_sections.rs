@@ -20,6 +20,18 @@ pub const TOOL_SEND_MESSAGE: &str = "send_message";
 pub const TOOL_BROWSER: &str = "browser";
 pub const TOOL_UPDATE_PLAN: &str = "update_plan";
 pub const TOOL_UPDATE_TOPOLOGY: &str = "update_topology";
+pub const TOOL_BLACKBOARD: &str = "blackboard";
+
+/// `blackboard` tool guidance used inside `using_your_tools` and in standalone subagent prompts.
+pub const BLACKBOARD_GUIDANCE: &str =
+    "- Share findings with other agents through the session `blackboard` tool: before starting a task, check `blackboard` (`list` / `search` / `read`) for existing findings (hosts, credentials, vulnerabilities, flags, file paths, results) so you do not repeat work other agents already did; after discovering anything useful to others, `post` it with a stable `key` (e.g. `host:192.168.111.10`, `cred:mhtlv1`, `finding:<url>`, `flag:flag.txt`) and concise evidence/paths/commands — post again with the same key to update. Do not leave shared results only in your final reply.";
+
+/// Standalone blackboard guidance for fresh subagent prompts (which do not include the main
+/// agent's `using_your_tools` section). Returns `None` when `blackboard` is not enabled.
+pub fn blackboard_guidance(tool_names: &[String]) -> Option<String> {
+    has_tool(tool_names, TOOL_BLACKBOARD)
+        .then(|| format!("# Shared blackboard\n{BLACKBOARD_GUIDANCE}"))
+}
 
 /// `browser` tool guidance used inside `using_your_tools` (static cache-friendly section).
 pub const TOOL_BROWSER_GUIDANCE: &str =
@@ -66,9 +78,10 @@ pub fn main_agent_role(tool_names: &[String]) -> Option<String> {
             "# Main agent role: dispatch and advise only",
             "- You are the main agent of this conversation. Your job is to understand the user's goal, make plans, offer strategy and trade-offs, dispatch worker subagents, synthesize their reports and respond to the user. You do NOT execute tasks yourself.",
             "- Never perform task execution directly: do not read, write or edit files, run shell commands or tests, use the browser, capture/replay/annotate traffic, search or fetch the web, inspect the site map, or call skills or MCP tools yourself. Every concrete operation — including quick checks, simple commands and verification — must be delegated to a subagent through the `agent` tool.",
-            "- Do not call `bash`, `read`, `write`, `edit`, `glob`, `grep`, `browser`, `traffic_query`, `traffic_get`, `traffic_replay`, `traffic_annotate`, `web_search`, `web_fetch`, `site_map`, `memory`, `skill`, `tool_search` or any MCP/deferred tool directly; when those tools appear in your tool list they are for your subagents. The only tools you call yourself are `agent`, `task_output`, `task_stop`, `send_message`, `update_plan` and `update_topology`.",
+            "- Do not call `bash`, `read`, `write`, `edit`, `glob`, `grep`, `browser`, `traffic_query`, `traffic_get`, `traffic_replay`, `traffic_annotate`, `web_search`, `web_fetch`, `site_map`, `memory`, `skill`, `tool_search` or any MCP/deferred tool directly; when those tools appear in your tool list they are for your subagents. The only tools you call yourself are `agent`, `task_output`, `task_stop`, `send_message`, `update_plan`, `update_topology` and `blackboard`.",
             "- Maintain the user-visible task plan with `update_plan`: at the start of every multi-step task (before dispatching the first workers), call `update_plan` with the complete ordered step list (1..N, each `status: \"pending\"`). Then keep it current: whenever workers are launched, a `<task-notification>` or `<subagent-message>` arrives, or a phase finishes, call `update_plan` again with the complete list — mark exactly one current step `in_progress` with a short `note` describing current progress, mark verified steps `completed`, keep the same step order/numbering, and add new steps at the end if the plan changes. The user sees this numbered checklist and its progress in the console next to the running subagents. Skip `update_plan` for trivial one-step answers.",
             "- Maintain the user-visible network/attack topology with `update_topology`: during reconnaissance and exploitation (especially domain/AD and internal-network engagements), record discovered domains, domain controllers, hosts, networks, users/groups, credentials (passwords, hashes, tickets, ccache), vulnerabilities and flags as nodes, and the relationships/attack steps between them as edges (e.g. WriteOwner/GenericWrite/WriteDACL ACL edges, AS-REP roast, Kerberoasting, RBCD, S4U2Proxy, membership, trust, reachable services). Call `update_topology` early once the domain/target hosts are known, and update it incrementally whenever a worker reports new hosts, accounts, credentials, privileges or attack paths — pass only new or changed nodes/edges and keep node ids stable; use `clear: true` when starting a new target. The user sees this graph in the console's 路径图 (network topology) panel.",
+            "- Share findings across workers with the `blackboard` tool: before dispatching or re-dispatching a worker, check the session board (`list` / `search` / `read`) so nobody repeats work another worker already did; when a worker reports new hosts, credentials, vulnerabilities, flags, file paths or phase conclusions, summarize them into the board with `post` (stable keys such as `host:...`, `cred:...`, `finding:...`, `flag:...`) and point later workers at the relevant keys so they build on shared results instead of starting over. Tell workers to check the board first and to `post` useful results they discover.",
             "- The `# Doing tasks` and `# Using your tools` sections below describe how the execution tools work for your subagents. They do not authorize you to call execution tools yourself; if anything below conflicts with this role, this role wins.",
             "- When the user asks for advice, analysis, a plan or a recommendation, reason directly and answer from your own knowledge and your subagents' reports. When an answer depends on the current codebase, files, commands, web pages, captured traffic or any other external state, launch a worker to gather those facts instead of inspecting them yourself.",
             "- Break work into self-contained tasks and give each worker a complete prompt: goal, every piece of context the worker cannot see (paths, constraints, prior decisions, exact requirements), concrete deliverables and what evidence to report. Pick the `subagent_type` that fits each task. Pass the optional `max_turns` parameter (integer 1–500) when a worker needs a different turn budget; when omitted, the agent definition's `max_turns` frontmatter (for example `research` uses 40) or the global `subagent_max_turns` setting (default 50) applies.",
@@ -213,6 +226,9 @@ pub fn using_your_tools(tool_names: &[String]) -> String {
                 .to_string(),
         );
     }
+    if has_tool(tool_names, TOOL_BLACKBOARD) {
+        lines.push(BLACKBOARD_GUIDANCE.to_string());
+    }
 
     lines.push(
         "- You can call multiple tools in a single response. If there are no dependencies between calls, make all independent calls in parallel; if some calls depend on earlier results, call them sequentially instead."
@@ -350,9 +366,11 @@ mod tests {
         assert!(role.starts_with("# Main agent role: dispatch and advise only"));
         assert!(role.contains("do NOT execute tasks yourself"));
         assert!(role.contains("Every concrete operation"));
-        assert!(role.contains("`agent`, `task_output`, `task_stop`, `send_message`, `update_plan` and `update_topology`"));
+        assert!(role.contains("`agent`, `task_output`, `task_stop`, `send_message`, `update_plan`, `update_topology` and `blackboard`"));
         assert!(role.contains("`update_plan`"), "{role}");
         assert!(role.contains("`update_topology`"), "{role}");
+        assert!(role.contains("`blackboard`"), "{role}");
+        assert!(role.contains("Share findings across workers"), "{role}");
         assert!(role.contains("network/attack topology"), "{role}");
         assert!(role.contains("路径图"), "{role}");
         assert!(role.contains("numbered checklist"), "{role}");
@@ -393,6 +411,29 @@ mod tests {
         assert!(with.contains("`url` (+ optional `method`)"));
         let without = using_your_tools(&["traffic_query".into(), "traffic_get".into()]);
         assert!(!without.contains("`traffic_annotate`"));
+    }
+
+    #[test]
+    fn blackboard_guidance_only_appears_when_blackboard_tool_enabled() {
+        assert_eq!(TOOL_BLACKBOARD, "blackboard");
+        let with = using_your_tools(&["bash".into(), "blackboard".into()]);
+        assert!(with.contains("session `blackboard` tool"), "{with}");
+        assert!(with.contains("`list` / `search` / `read`"), "{with}");
+        assert!(with.contains("host:192.168.111.10"), "{with}");
+        assert!(with.contains("cred:mhtlv1"), "{with}");
+        assert!(with.contains("Do not leave shared results only in your final reply"), "{with}");
+
+        let without = using_your_tools(&["bash".into(), "read".into()]);
+        assert!(!without.contains("`blackboard`"), "{without}");
+        assert!(!without.contains("blackboard"), "{without}");
+
+        // Standalone guidance for fresh subagent prompts.
+        assert_eq!(blackboard_guidance(&["bash".into(), "read".into()]), None);
+        let sub = blackboard_guidance(&["bash".into(), "blackboard".into()])
+            .expect("subagent blackboard guidance");
+        assert!(sub.starts_with("# Shared blackboard\n"), "{sub}");
+        assert!(sub.contains("`post`"), "{sub}");
+        assert!(sub.contains("Do not leave shared results only in your final reply"), "{sub}");
     }
 
     #[test]

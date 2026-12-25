@@ -123,6 +123,7 @@ short excerpts. It has no write or shell access."
                     "site_map",
                     "read",
                     "grep",
+                    "blackboard",
                 ]
                 .into_iter()
                 .map(String::from)
@@ -333,12 +334,13 @@ mod tests {
             "site_map",
             "read",
             "grep",
+            "blackboard",
         ]
         .into_iter()
         .map(String::from)
         .collect();
         assert_eq!(research.tools, AgentToolSet::Allowlist(expected_tools));
-        for allowed in ["web_search", "web_fetch", "browser", "traffic_query", "traffic_get", "traffic_replay", "traffic_annotate", "site_map", "read", "grep"] {
+        for allowed in ["web_search", "web_fetch", "browser", "traffic_query", "traffic_get", "traffic_replay", "traffic_annotate", "site_map", "read", "grep", "blackboard"] {
             assert!(research.tools.allows(allowed), "research should allow {allowed}");
             assert!(research.allows_tool(allowed), "research should be allowed to call {allowed}");
         }

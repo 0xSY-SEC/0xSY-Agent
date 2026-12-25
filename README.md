@@ -78,10 +78,11 @@ flowchart LR
 - **一个循环，多个实例**：子 Agent 与主 Agent 共用同一套 `agent_loop` 与工具编排器，各自拥有独立的系统提示词、消息历史、工具池与权限上下文。内置 `general-purpose`、`explore` 与联网调研专用的 `research` 三种子 Agent 类型（`research` 内置 `web_search` / `web_fetch` / `browser` / 流量工具白名单，无 shell 与写文件权限，默认后台运行，输出带引用的中文报告）。
 - **后台并行与前台同步**：`agent` 工具支持 `run_in_background`（立即返回任务句柄继续干活）与同步等待；支持内置类型与项目/用户自定义 `.0xsy/agents/*.md`、`~/.0xsy/agents/*.md` 智能体定义（`model`、`effort`、`max_turns`、`tools` 白名单、`context: fresh|fork`、`isolation: worktree`）。子 Agent 轮数（步长）可配置：`agent` 工具可选 `max_turns` 参数（1–500），全局默认 `subagent_max_turns`（默认 50，可用 `OXSY_SUBAGENT_MAX_TURNS` 或设置页修改），优先级为 **工具参数 > Agent frontmatter > 全局 `subagent_max_turns` > 默认 50**。
 - **事件转发与自动续跑**：子 Agent 事件流通过 `subagent_event` 实时转发到父会话 SSE；后台任务完成生成 `<task-notification>` 驱动 supervisor 自动续跑汇报；子 Agent 可通过 `respond_to_parent` 在运行中回传 `<subagent-message>`。
-- **主 Agent 默认只调度与出谋划策**：根 Agent 注册了 `agent` 工具时注入 `# Main agent role: dispatch and advise only`，只允许直接调用 `agent` / `send_message` / `task_stop` / `task_output` / `update_plan` / `update_topology`；所有执行拆成自包含任务交给子 Agent。
+- **主 Agent 默认只调度与出谋划策**：根 Agent 注册了 `agent` 工具时注入 `# Main agent role: dispatch and advise only`，只允许直接调用 `agent` / `send_message` / `task_stop` / `task_output` / `update_plan` / `update_topology` / `blackboard`；所有执行拆成自包含任务交给子 Agent。
 - **任务计划可视化（`update_plan` + 前端进度）**：主 Agent 通过第 21 个内置工具 `update_plan` 维护编号任务计划（步骤 1..N、状态 `pending` / `in_progress` / `completed`、可选进度 `note`），每次调用整体替换并持久化到 `<session_dir>/<session_id>.plan.json`，经 SSE `plan` 事件实时推送；对话页子 Agent 胶囊显示「任务 2/5」，弹层与子智能体、后台命令一起展示编号清单、当前进行中步骤、进度条与说明，刷新或重新打开会话时由 `GET /api/sessions/{id}` 的 `plan` 字段恢复；全部完成后的下一次新用户消息自动清空旧计划。
 - **网络拓扑可视化（`update_topology` + 路径图「网络拓扑」视图）**：主 Agent 通过第 22 个内置工具 `update_topology` 增量维护会话的网络/攻击拓扑图——节点支持 `domain` / `dc` / `host` / `network` / `user` / `group` / `credential` / `vuln` / `flag` / `other`（可带 `ip` / `hostname` / `domain` / `os` / `services` / `status` / `notes` / `tags`），边支持 `attack` / `network` / `membership` / `trust` / `other`（可带 `label` 技术与 `status`：`confirmed` / `potential` / `attempted` / `failed`、`notes`）；每次调用只传新增/变化的节点与边即可增量合并（`clear: true` 重置新目标），持久化到 `<session_dir>/<session_id>.topology.json` 并经 SSE `topology` 事件实时推送；`GET /api/sessions/{id}` 返回 `topology` 供刷新恢复，删除会话一并清理。域渗透/内网任务即使没有浏览器流量，也能在路径图里看到完整主机、账号、凭据与 `WriteOwner` / `AS-REP` / `RBCD` / `S4U2Proxy` 等攻击链路。
-- **Coordinator 模式**：`--coordinator` 启动纯调度根 Agent（仅保留 `agent` / `send_message` / `task_stop` / `task_output` / `update_plan` / `update_topology` 工具）。
+- **共享黑板（`blackboard` 工具 + 对话侧栏「黑板」面板）**：第 23 个内置工具，同一会话内的主 Agent 与所有子 Agent（含 general-purpose、research、fork、后台与自定义 `tools: *` 子 Agent）共享一块持久化黑板 `<session_dir>/<session_id>.blackboard.json`。`action: post / read / list / search / delete / clear`：按 `key` upsert 条目（`title`、`content`、`kind: note/finding/host/credential/vuln/flag/task/other`、`tags`，记录 `author` / `updated_by`、`created_at_ms` / `updated_at_ms` 与 board `version`；`list` 支持 `kind`/`limit`/`full`/`since_version` 增量判断，`search` 关键词匹配，`clear` 仅主 Agent）；进程级锁串行化读改写，最多 200 条、正文 20000 字符。提示词要求子 Agent 开工前先查黑板复用他人成果、发现主机/凭据/漏洞/flag/路径/结论随时 `post` 共享（不再只留在最终回复里）。`GET /api/sessions/{id}/blackboard`（`?key=` 单条）只读查看；对话侧栏新增「黑板」页签，实时轮询展示条目列表、搜索/类型筛选与 Markdown 详情，删除会话一并清理。
+- **Coordinator 模式**：`--coordinator` 启动纯调度根 Agent（仅保留 `agent` / `send_message` / `task_stop` / `task_output` / `update_plan` / `update_topology` / `blackboard` 工具）。
 - **子 Agent 结果不丢失**：`max_turns` 耗尽时保留最后助手文本（截断 4000 字）与 transcript 路径；结构化输出重试耗尽返回明确错误而非假装成功。
 
 ### 2. 多 Agent 隔离浏览器
@@ -139,7 +140,7 @@ flowchart LR
 ### 8. 平台日常闭环能力
 - **后台 Bash 与长驻进程**：`bash` 的 `run_in_background` 立即返回 `task_id` 并落盘日志与 manifest；`task_output` 支持 `offset` / `limit_bytes` 增量读取（UTF-8 边界安全不重复）与 `block` 等待；`task_stop` 杀整个进程组/进程树。`/tasks/` 是跨会话真实看板（统计卡、类型/状态/会话筛选、实时日志抽屉）；历史任务 output 可从 manifest/log 回退读取，历史 stop 返回 409。
 - **附件与多模态输入**：输入框支持粘贴截图/文件、拖拽、文件选择（图片缩略图、20MB 限制、失败重传）；`read` 工具支持直接读本地图片（PNG/JPEG/GIF/WEBP）与 PDF（`pdftotext` 抽文本、扫描件自动 `pdftoppm` 渲染成图片给模型看）。
-- **会话管理闭环**：首轮完成异步生成短标题（SSE `session_meta` 实时同步侧边栏）、手动重命名、全文搜索（片段摘要、不泄露 base64）、Fork 分支 / 重试 / 编辑并重发（不污染原分支）、中断状态检测（自动补齐悬空 `tool_use` 后一键继续）；`GET /api/sessions/{id}` 返回 `running` / `has_pending`；损坏 transcript 降级 200 并带 `corrupt` 标记；跨项目命令面板/项目切换跳转期间不再用草稿覆盖当前 `?session=` URL 与浏览器历史记录，刷新（F5）与前进/后退都能恢复当前历史会话。
+- **会话管理闭环**：首轮完成异步生成短标题（SSE `session_meta` 实时同步侧边栏）、手动重命名、全文搜索（片段摘要、不泄露 base64）、Fork 分支 / 重试 / 编辑并重发（不污染原分支）、中断状态检测（自动补齐悬空 `tool_use` 后一键继续）；`GET /api/sessions/{id}` 返回 `running` / `has_pending`；损坏 transcript 降级 200 并带 `corrupt` 标记；跨项目命令面板/项目切换跳转期间不再用草稿覆盖当前 `?session=` URL 与浏览器历史记录，刷新（F5）与前进/后退都能恢复当前历史会话；运行中刷新时用 `assistant_message` 的完整 text/thinking 对账已收到的流式片段，接续运行的会话在 `done` 后按服务端 transcript 对账补齐丢失轮次（保留本地排队中气泡）；`/_next/static/*` 响应 `Cache-Control: immutable`，其余 HTML/RSC `no-store`，部署后刷新立即加载新前端。
 - **上下文占用可视化**：composer 内置 `ContextMeter` 实时展示上下文 Token 与压缩阈值占用。
 - **长推理体验**：思考中实时显示已耗时（超过 120s/180s 给出慢推理提示）；会话中断空闲时自动倒计时续跑（可取消、显式停止后不自动续跑、同中断最多 2 次）。
 - **会话标题跟随**：自动生成的标题会在后续用户消息/纠正后刷新（手动重命名 `custom_title` 永不被覆盖），并通过 `session_meta` SSE 实时同步侧栏与标题。
@@ -230,7 +231,7 @@ flowchart TD
     CTX --> MEM[("Memory 存储 ~/.0xsy/memory + .0xsy/memory")]
 
     LOOP --> ORCH["工具执行编排 (Schema 校验 / Hooks / 权限 / 并发调度 / microcompact 落盘)"]
-    ORCH --> T1["内置 22 个工具 (bash/read/write/edit/agent/skill/browser/traffic_*/traffic_annotate/site_map/update_plan/update_topology/memory 等)"]
+    ORCH --> T1["内置 23 个工具 (bash/read/write/edit/agent/skill/browser/traffic_*/traffic_annotate/site_map/update_plan/update_topology/blackboard/memory 等)"]
     ORCH --> T2["MCP Manager (stdio + Streamable HTTP, prompts, listChanged 热更新)"]
     ORCH --> T3["任务注册表 TaskRegistry (后台 Agent / Bash, manifest 与通知)"]
 
@@ -261,7 +262,7 @@ flowchart TD
 
 ## 内置工具
 
-当前内置工具共 **22 个**（固定注册顺序；`structured_output` 在开启结构化输出时作为按需虚拟工具注入，不占固定槽位）：
+当前内置工具共 **23 个**（固定注册顺序；`structured_output` 在开启结构化输出时作为按需虚拟工具注入，不占固定槽位）：
 
 | # | 工具名 | 说明 |
 |---|---|---|
@@ -287,6 +288,7 @@ flowchart TD
 | 20 | `traffic_annotate` | 记录 AI 对某条请求的安全测试结论：`traffic_id`（可选）或 `url`（+ 可选 `method` 默认 GET、`path`，用于未进抓包的手动测试，合成确定性 id 幂等 upsert）+ `category`（`sqli/xss/ssrf/idor/auth_bypass/cmd_injection/path_traversal/upload/info_leak/csrf/other`）+ `verdict`（`confirmed/suspected/not_vulnerable/skipped`），可带 `confidence/param/payload/note/related_traffic_ids`；按 `(traffic_id, category)` upsert 并持久化到 `<OXSY_HOME>/vulns/vulns.jsonl` |
 | 21 | `update_plan` | 主 Agent 维护编号任务计划（仅主 Agent 可用）：`plan` 为完整有序步骤数组（每项 `step`、`status: pending/in_progress/completed`、可选 `note`），每次调用整体替换（`plan: []` 清空）；最多 50 步、最多一个 `in_progress`；发出 `plan` SSE 事件并持久化到 `<session_dir>/<session_id>.plan.json`，前端子 Agent 胶囊与弹层展示 1..N 清单、当前进行中步骤与完成进度 |
 | 22 | `update_topology` | 主 Agent 维护会话网络/攻击拓扑（仅主 Agent 可用）：`nodes` 按 `id` 增量 upsert（`kind`: domain/dc/host/network/user/group/credential/vuln/flag/other；可选 `ip`/`hostname`/`domain`/`os`/`services`/`status`/`notes`/`tags`），`edges` 按 `(from, to, label)` 增量 upsert（`kind`: attack/network/membership/trust/other；`status`: confirmed/potential/attempted/failed），支持 `remove_nodes` / `remove_edges` / `clear` / `title`；发出 `topology` SSE 事件并持久化到 `<session_dir>/<session_id>.topology.json`，前端路径图「网络拓扑」视图渲染交互拓扑图 |
+| 23 | `blackboard` | 会话共享黑板（主 Agent 与所有子 Agent 可用）：`action`: `post`（按 `key` upsert；`title`/`content`/`kind`/`tags`，记录 author/updated_by/version）/ `read`（`key`）/ `list`（`kind`/`limit`/`full`/`since_version`）/ `search`（`query`）/ `delete`（`key`）/ `clear`（仅主 Agent）；持久化 `<session_dir>/<session_id>.blackboard.json`（进程级锁并发安全、最多 200 条、正文 ≤20000 字），`GET /api/sessions/{id}/blackboard` 只读查看，对话侧栏「黑板」页签展示 |
 
 此外还有按需延迟加载的 **MCP 外部工具**（命名形如 `mcp__<server>__<tool>`，默认走 `tool_search` 发现）与内置/自定义 **斜杠命令 Skill**。
 
@@ -525,9 +527,10 @@ cd ..
 │   ├── usage.rs                  # Token 用量账本：UsageRecord/UsageMeta/UsageStore（JSONL、过滤、聚合、CSV）
 │   ├── vulns.rs                  # 漏洞库：VulnStore、分类/结论枚举、分面计数、合成 manual traffic id
 │   ├── plan.rs / topology.rs     # 会话任务计划与网络/攻击拓扑（解析、校验、原子落盘 <session_id>.plan.json / .topology.json）
+│   ├── blackboard.rs             # 会话共享黑板（按 key upsert 条目、version/author、并发锁、<session_id>.blackboard.json）
 │   ├── session.rs / session_meta.rs  # 会话持久化（原子写）、元数据（标题、cwd、project_id）与迁移
 │   ├── core/                     # Agent 主循环 (agent_loop)、AgentContext、事件定义、工具编排
-│   ├── tools/                    # 22 个内置工具实现、Tool trait、ToolRegistry、orchestrator
+│   ├── tools/                    # 23 个内置工具实现、Tool trait、ToolRegistry、orchestrator
 │   ├── agents/                   # 子 Agent 定义解析、注册表与运行时（派生上下文、后台任务）
 │   ├── skills/                   # Skill 定义、注册表（内置 + 文件目录）与展开/斜杠命令
 │   ├── mcp/                      # MCP 客户端（stdio + Streamable HTTP）、连接池管理、工具桥接
@@ -567,7 +570,7 @@ cd ..
 ## 测试与验收
 
 ```bash
-# 1. Rust 全量单元与集成测试（当前主干 1064 lib + 3 bin = 1067 测试全绿，全部离线 mock 不依赖外网）
+# 1. Rust 全量单元与集成测试（当前主干 1083 lib + 3 bin = 1086 测试全绿，全部离线 mock 不依赖外网）
 cargo test
 
 # 2. Sidecar Python 冒烟测试（Linux/WSL，需先 uv sync）
@@ -624,6 +627,7 @@ cd web && npm ci && npm run typecheck && npm run lint
 - [x] 项目化工作区（项目隔离会话/漏洞/流量/站点地图/记忆、项目筛选、迁移与删除语义）
 - [x] 安全加固批次（同源 CORS 护栏、附件与浏览器 API 校验、Replay 重定向逐跳校验、权限路径规范化、CLAUDE.md include 沙箱）
 - [x] 主 Agent 任务计划可视化（`update_plan` + 前端编号清单/进度）、网络/攻击拓扑图（`update_topology` + 路径图「网络拓扑」视图）、子 Agent 轮数可配置（`max_turns` / `subagent_max_turns`）、跨项目会话跳转刷新/历史丢失修复
+- [x] 共享黑板 `blackboard` 工具（主/子 Agent 互通主机/凭据/漏洞/flag/结论，侧栏「黑板」页签查看）、静态资源缓存头（hash 资产 immutable / HTML·RSC no-store）与运行中刷新流式内容对账
 - [ ] 路线图思维链完整图模式（`ThoughtNode` 思考气泡 / `AgentActionNode` / 推理连线 / 时间回放）、SourceMap 源码还原与路径字典导出
 - [ ] 渗透实战深度扩展（抓包规则引擎、自动化 payload 联动、漏洞报告导出与复测对比）
 

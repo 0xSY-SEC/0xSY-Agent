@@ -6,7 +6,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { useTicker } from "@/hooks/use-ticker";
-import { formatDateTime } from "@/lib/format";
+import { formatDateTime, formatTokens } from "@/lib/format";
 import {
   fetchTaskOutput,
   formatTaskElapsed,
@@ -41,6 +41,7 @@ export interface TaskLogSheetProps {
 function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskLogSheetProps) {
   const taskId = task?.id ?? null;
   const taskKind = task?.kind ?? "bash";
+  const isAgentTask = taskKind === "agent";
 
   const [output, setOutput] = React.useState("");
   const [committedOffset, setCommittedOffset] = React.useState(0);
@@ -267,11 +268,16 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
 
   const handleStop = React.useCallback(async () => {
     if (!task || stopping || endedNotice || !isTaskActive(liveStatus)) return;
+    const isAgent = task.kind === "agent";
     setStopping(true);
     try {
       const res = await stopTaskById(task.id);
-      toast.success(res.was_running ? "已发送停止指令" : "任务已不在运行中", {
-        description: res.was_running ? "正在终止后台进程并拉取剩余输出…" : "已同步最新输出与状态",
+      toast.success(res.was_running ? (isAgent ? "已发送停止子 Agent 指令" : "已发送停止指令") : "任务已不在运行中", {
+        description: res.was_running
+          ? isAgent
+            ? "正在终止子 Agent 并同步最新结果…"
+            : "正在终止后台进程并拉取剩余输出…"
+          : "已同步最新输出与状态",
       });
       pullNowRef.current();
       onRefreshRequest?.();
@@ -299,12 +305,20 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
   const startMs = task ? toEpochMs(task.started_at) : 0;
   const tailLabel =
     tailPhase === "done"
-      ? "输出已结束（已停止轮询）"
+      ? isAgentTask
+        ? "结果已结束（已停止轮询）"
+        : "输出已结束（已停止轮询）"
       : tailPhase === "confirming"
-        ? "输出结束，确认收尾中…"
+        ? isAgentTask
+          ? "结果收尾确认中…"
+          : "输出结束，确认收尾中…"
         : isTaskActive(liveStatus)
-          ? "实时 tail · 每 1s 增量刷新"
-          : "正在读取输出…";
+          ? isAgentTask
+            ? "子 Agent 运行中 · 每 1s 刷新结果"
+            : "实时 tail · 每 1s 增量刷新"
+          : isAgentTask
+            ? "正在读取结果…"
+            : "正在读取输出…";
   const tailStatusText = terminalError
     ? terminalError
     : fetchError
@@ -369,9 +383,26 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                 ) : null}
 
                 <SheetDescription className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
-                  <span className="font-mono tabular-nums" data-testid="task-log-pid">
-                    PID: {task.pid ? task.pid : "—"}
-                  </span>
+                  {isAgentTask ? (
+                    <>
+                      <span data-testid="task-log-turns">
+                        轮次 <span className="font-mono tabular-nums text-foreground/85">{task.turns}</span>
+                      </span>
+                      <span
+                        data-testid="task-log-tokens"
+                        title={`输入 ${task.input_tokens} · 输出 ${task.output_tokens} tokens`}
+                      >
+                        Tokens{" "}
+                        <span className="font-mono tabular-nums text-foreground/85">
+                          输入 {formatTokens(task.input_tokens)} · 输出 {formatTokens(task.output_tokens)}
+                        </span>
+                      </span>
+                    </>
+                  ) : (
+                    <span className="font-mono tabular-nums" data-testid="task-log-pid">
+                      PID: {task.pid ? task.pid : "—"}
+                    </span>
+                  )}
                   <span>
                     运行时间{" "}
                     <span className="font-mono tabular-nums text-foreground/85" data-testid="task-log-elapsed">
@@ -402,8 +433,8 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                   size="sm"
                   disabled={stopping}
                   onClick={() => void handleStop()}
-                  aria-label={`停止进程：${titleText}`}
-                  title="终止该后台进程 / 任务"
+                  aria-label={isAgentTask ? `停止子 Agent：${titleText}` : `停止进程：${titleText}`}
+                  title={isAgentTask ? "停止该后台子 Agent 任务" : "终止该后台进程 / 任务"}
                   data-testid="task-log-stop"
                   className="h-7 shrink-0 gap-1 px-2 text-xs text-muted-foreground hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
                 >
@@ -412,7 +443,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                   ) : (
                     <Square className="size-3 fill-current" aria-hidden="true" />
                   )}
-                  停止进程
+                  {isAgentTask ? "停止子 Agent" : "停止进程"}
                 </Button>
               ) : null}
               <SheetClose asChild>
@@ -446,24 +477,26 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                 <span data-testid="task-log-tail-state">{tailStatusText}</span>
               </div>
               <div className="flex items-center gap-1.5">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={handleClearScreen}
-                  title="只清空当前窗口显示，不会删除服务端日志文件"
-                  data-testid="task-log-clear"
-                  className="h-7 text-xs text-muted-foreground hover:text-foreground"
-                >
-                  <Eraser className="size-3" aria-hidden="true" />
-                  清空屏幕
-                </Button>
+                {!isAgentTask ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={handleClearScreen}
+                    title="只清空当前窗口显示，不会删除服务端日志文件"
+                    data-testid="task-log-clear"
+                    className="h-7 text-xs text-muted-foreground hover:text-foreground"
+                  >
+                    <Eraser className="size-3" aria-hidden="true" />
+                    清空屏幕
+                  </Button>
+                ) : null}
                 <Button
                   type="button"
                   variant="outline"
                   size="xs"
                   onClick={handleRefresh}
-                  title="从 offset=0 重新加载完整输出"
+                  title={isAgentTask ? "重新加载子 Agent 结果" : "从 offset=0 重新加载完整输出"}
                   data-testid="task-log-refresh"
                   className="h-7 text-xs"
                 >
@@ -498,13 +531,17 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                 {!output ? (
                   <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-6 text-center font-mono text-xs text-zinc-500">
                     {initialLoading
-                      ? "正在读取输出…"
+                      ? isAgentTask
+                        ? "正在读取结果…"
+                        : "正在读取输出…"
                       : terminalError
                         ? terminalError
                         : clearedNotice
                           ? "屏幕已清空（仅清除本地显示，服务端日志保留；点击「刷新」重新加载）"
                           : isTaskActive(liveStatus)
-                            ? "进程正在运行，等待输出…"
+                            ? isAgentTask
+                              ? "子 Agent 运行中，完成后显示结果"
+                              : "进程正在运行，等待输出…"
                             : task.kind === "agent"
                               ? "（暂无结果文本）"
                               : "（无输出内容）"}
@@ -530,15 +567,22 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
 
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-background px-4 py-2.5 text-[11px] text-muted-foreground md:px-5">
               <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5">
-                <span className="font-mono tabular-nums" data-testid="task-log-offset">
-                  offset: {committedOffset}
+                {!isAgentTask ? (
+                  <span className="font-mono tabular-nums" data-testid="task-log-offset">
+                    offset: {committedOffset}
+                  </span>
+                ) : null}
+                <span className="tabular-nums">
+                  {isAgentTask ? "结果 " : ""}
+                  {output.length.toLocaleString()} 字符
                 </span>
-                <span className="tabular-nums">{output.length.toLocaleString()} 字符</span>
               </div>
-              <span className="flex items-center gap-1 text-[10px] text-muted-foreground/80">
-                <CircleAlert className="size-3 shrink-0" aria-hidden="true" />
-                清空屏幕只清除本地显示，不影响服务端日志
-              </span>
+              {!isAgentTask ? (
+                <span className="flex items-center gap-1 text-[10px] text-muted-foreground/80">
+                  <CircleAlert className="size-3 shrink-0" aria-hidden="true" />
+                  清空屏幕只清除本地显示，不影响服务端日志
+                </span>
+              ) : null}
             </div>
           </>
         ) : null}

@@ -4,7 +4,8 @@
 //! or `timeout_ms` elapses (default 600 000 ms), using the registry's version channel
 //! ([`TaskRegistry::wait_for_terminal`]). With `block=false` it returns immediately. The
 //! output shows the status plus the result (completed), the error (failed), or the recent
-//! progress (running: status, agent type, elapsed seconds, pending message count).
+//! progress (running: status, elapsed seconds, live turns/token counters, pending message
+//! count, output file and the `send_message` queue hint).
 
 use crate::prompts::TOOL_TASK_OUTPUT;
 use crate::tasks::{TaskKind, TaskRegistry, TaskState, TaskStatus};
@@ -148,8 +149,13 @@ pub(crate) fn format_task_output(task: &TaskState) -> String {
         TaskStatus::Pending | TaskStatus::Running => {
             let elapsed_ms = task.elapsed_ms();
             out.push_str(&format!("Running for: {:.1}s\n", elapsed_ms as f64 / 1000.0));
+            out.push_str(&format!(
+                "Turns: {}, input_tokens: {}, output_tokens: {}\n",
+                task.turns, task.input_tokens, task.output_tokens
+            ));
             out.push_str(&format!("Pending messages: {}\n", task.pending_messages.len()));
             out.push_str(&format!("Output file: {}\n", task.output_file.display()));
+            out.push_str("Use `send_message` to queue a message into the running agent; a <task-notification> arrives on completion.\n");
             if let Some(result) = task.result.as_deref().filter(|text| !text.is_empty()) {
                 out.push_str("Partial result:\n");
                 out.push_str(result);
@@ -536,11 +542,14 @@ mod tests {
         assert!(result.content.contains("Status: failed"), "{}", result.content);
         assert!(result.content.contains("Error:\nsubagent `explore` failed: boom"), "{}", result.content);
 
-        // Running task: progress view with elapsed seconds and pending message count.
+        // Running task: progress view with elapsed seconds, live counters and pending message count.
         registry.register(running_task("a3", "long job"));
         registry.update("a3", |task| {
             task.start_time = task.start_time.saturating_sub(2_000);
             task.pending_messages.push("hello".into());
+            task.turns = 3;
+            task.input_tokens = 36;
+            task.output_tokens = 21;
         });
         let result = tool
             .call(serde_json::json!({"task_id": "a3", "block": false}), &ctx)
@@ -549,7 +558,11 @@ mod tests {
         assert!(result.content.contains("Status: running"), "{}", result.content);
         assert!(result.content.contains("Agent type: explore"), "{}", result.content);
         assert!(result.content.contains("Running for: 2."), "{}", result.content);
+        assert!(result.content.contains("Turns: 3, input_tokens: 36, output_tokens: 21"), "{}", result.content);
         assert!(result.content.contains("Pending messages: 1"), "{}", result.content);
+        assert!(result.content.contains("Output file: "), "{}", result.content);
+        assert!(result.content.contains("send_message"), "{}", result.content);
+        assert!(result.content.contains("<task-notification>"), "{}", result.content);
         let summary = result.summary.clone().unwrap();
         assert!(summary.starts_with("task a3 → running"), "{summary}");
     }
@@ -591,7 +604,9 @@ mod tests {
         assert!(!result.is_error);
         assert!(result.content.contains("Status: running"), "{}", result.content);
         assert!(result.content.contains("Running for: "), "{}", result.content);
+        assert!(result.content.contains("Turns: 0, input_tokens: 0, output_tokens: 0"), "{}", result.content);
         assert!(result.content.contains("Pending messages: 0"), "{}", result.content);
+        assert!(result.content.contains("send_message"), "{}", result.content);
     }
 
     #[test]

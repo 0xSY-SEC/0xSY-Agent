@@ -23,6 +23,7 @@ import {
   getSubagentChildToolCount,
   getSubagentToolChain,
   hasChildTimeline,
+  type SubagentStatus,
 } from "@/lib/subagent";
 import { toolVisual } from "@/lib/tool-meta";
 import type { SubagentChildren, ToolItem } from "@/lib/types";
@@ -128,11 +129,23 @@ export interface ToolCallCardProps {
   nested?: boolean;
   /** Open the subagent conversation sheet for an `agent` tool call. */
   onOpenSubagent?: (id: string) => void;
+  /** Live status of the background subagent task this agent tool launched (from the tasks snapshot). */
+  subagentStatus?: SubagentStatus;
 }
 
-function ToolCallCardInner({ item, step, connectBelow = false, nested = false, onOpenSubagent }: ToolCallCardProps) {
-  const running = item.status === "running";
+function ToolCallCardInner({
+  item,
+  step,
+  connectBelow = false,
+  nested = false,
+  onOpenSubagent,
+  subagentStatus,
+}: ToolCallCardProps) {
   const isError = item.status === "error" || Boolean(item.isError);
+  // An async `agent` tool call returns its launch receipt immediately, so the tool item itself is
+  // already `done` while the background subagent is still running. Reflect the live task status.
+  const subagentRunning = subagentStatus === "running" && item.status !== "running" && !isError;
+  const running = item.status === "running" || subagentRunning;
   const isBrowser = item.name.toLowerCase() === "browser";
   const { icon: ToolIcon, category: toolCategory } = toolVisual(item.name);
   const children = item.children;
@@ -242,7 +255,10 @@ function ToolCallCardInner({ item, step, connectBelow = false, nested = false, o
               </span>
             ) : null}
             {running ? (
-              <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" aria-label="执行中" />
+              <Loader2
+                className="size-3.5 shrink-0 animate-spin text-muted-foreground"
+                aria-label={subagentRunning ? "子 Agent 运行中" : "执行中"}
+              />
             ) : isError ? (
               <CircleX className="size-3.5 shrink-0 text-destructive" aria-label="执行失败" />
             ) : (
@@ -270,7 +286,10 @@ function ToolCallCardInner({ item, step, connectBelow = false, nested = false, o
               className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-1 text-left outline-none transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
             >
               {running ? (
-                <Loader2 className="size-3 shrink-0 animate-spin text-muted-foreground" aria-label="子 Agent 执行中" />
+                <Loader2
+                  className="size-3 shrink-0 animate-spin text-muted-foreground"
+                  aria-label={subagentRunning ? "子 Agent 运行中" : "子 Agent 执行中"}
+                />
               ) : (
                 <Bot className="size-3 shrink-0" aria-hidden="true" />
               )}
@@ -346,7 +365,7 @@ function ToolCallCardInner({ item, step, connectBelow = false, nested = false, o
                   {running ? (
                     <>
                       <Loader2 className="size-3.5 animate-spin" />
-                      工具执行中，等待返回结果…
+                      {subagentRunning ? "子 Agent 运行中，等待返回结果…" : "工具执行中，等待返回结果…"}
                     </>
                   ) : (
                     "（无输出）"
@@ -376,10 +395,12 @@ export interface ToolChainProps {
   tools: ToolItem[];
   nested?: boolean;
   onOpenSubagent?: (id: string) => void;
+  /** Live status of background subagent tasks keyed by launching `agent` tool call id. */
+  subagentStatusByToolId?: Readonly<Record<string, SubagentStatus>>;
 }
 
 /** Vertical stepped tool-call chain: numbered steps, connector rail, parallel-batch tags. */
-function ToolChainInner({ tools, nested = false, onOpenSubagent }: ToolChainProps) {
+function ToolChainInner({ tools, nested = false, onOpenSubagent, subagentStatusByToolId }: ToolChainProps) {
   const parallelBatches = React.useMemo(() => getParallelBatches(tools), [tools]);
   const steps = React.useMemo(
     () =>
@@ -420,6 +441,7 @@ function ToolChainInner({ tools, nested = false, onOpenSubagent }: ToolChainProp
             connectBelow={entry.connectBelow}
             nested={nested}
             onOpenSubagent={nested ? undefined : onOpenSubagent}
+            subagentStatus={subagentStatusByToolId?.[entry.tool.id]}
           />
         ))}
       </div>
@@ -428,6 +450,12 @@ function ToolChainInner({ tools, nested = false, onOpenSubagent }: ToolChainProp
 }
 
 export const ToolChain = React.memo(ToolChainInner, (prev, next) => {
-  if (prev.nested !== next.nested || prev.onOpenSubagent !== next.onOpenSubagent) return false;
+  if (
+    prev.nested !== next.nested ||
+    prev.onOpenSubagent !== next.onOpenSubagent ||
+    prev.subagentStatusByToolId !== next.subagentStatusByToolId
+  ) {
+    return false;
+  }
   return sameToolList(prev.tools, next.tools);
 });

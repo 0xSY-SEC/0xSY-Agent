@@ -37,7 +37,7 @@ use crate::context::system_context::is_git_repo;
 use crate::context::user_context::UserContext;
 use crate::core::agent_loop::{AgentLoopError, CANCELLED_ERROR_MESSAGE, run_agent_loop};
 use crate::core::context::AgentContext;
-use crate::core::events::{AgentEvent, TurnDone, UsageTotals};
+use crate::core::events::{AgentEvent, AssistantTurn, TurnDone, UsageTotals};
 use crate::hooks::HookRunner;
 use crate::permissions::{PermissionChecker, PermissionPrompter};
 use crate::prompts::{self, EnvInfo, SystemPrompt};
@@ -49,7 +49,8 @@ use crate::tasks::{
 use crate::tools::contract::ToolContext;
 use crate::tools::registry::ToolRegistry;
 use anthropic::types::messages::{
-    ContentBlockParam, MessageContentParam, MessageParam, ToolResultBlockParam,
+    ContentBlockParam, MessageContentParam, MessageParam, ThinkingBlockParam,
+    ToolResultBlockParam, ToolUseBlockParam,
 };
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -921,6 +922,181 @@ struct SubagentEventForwarder {
     tx: mpsc::UnboundedSender<AgentEvent>,
 }
 
+/// Wrap `event` in a [`AgentEvent::SubagentEvent`] tagged with `forwarder`'s ids and send it
+/// to the parent stream (no-op when the subagent has no parent forwarder).
+fn forward_subagent_event(forwarder: Option<&SubagentEventForwarder>, event: AgentEvent) {
+    if let Some(forwarder) = forwarder {
+        let _ = forwarder.tx.send(AgentEvent::SubagentEvent {
+            parent_tool_use_id: forwarder.parent_tool_use_id.clone(),
+            agent_name: forwarder.agent_name.clone(),
+            agent_id: forwarder.agent_id.clone(),
+            event: Box::new(event),
+        });
+    }
+}
+
+/// Generation-guarded live progress sink for one background subagent round: turns/usage
+/// reported by the event drain are cumulative within the round and added to the totals of
+/// the rounds that preceded it.
+struct ProgressReporter {
+    tasks: Arc<TaskRegistry>,
+    agent_id: String,
+    generation: u64,
+    base_turns: u32,
+    base_usage: UsageTotals,
+}
+
+impl ProgressReporter {
+    fn report(&self, round_turns: u32, round_usage: UsageTotals) {
+        let turns = self.base_turns.saturating_add(round_turns);
+        let input_tokens = self.base_usage.input_tokens.saturating_add(round_usage.input_tokens);
+        let output_tokens = self.base_usage.output_tokens.saturating_add(round_usage.output_tokens);
+        let _ = self.tasks.update_if_generation(&self.agent_id, self.generation, |task| {
+            task.turns = turns;
+            task.input_tokens = input_tokens;
+            task.output_tokens = output_tokens;
+        });
+    }
+}
+
+/// Write `<agent_id>.jsonl` (one serialized Anthropic message per line) atomically, creating
+/// the transcript directory when needed.
+fn write_transcript_jsonl(path: &Path, messages: &[MessageParam]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty())
+        && let Err(err) = std::fs::create_dir_all(dir)
+    {
+        return Err(err);
+    }
+    let lines = serialize_transcript_lines(messages);
+    crate::session::write_atomic(path, lines.as_bytes())
+}
+
+/// Serialize messages as JSONL (one raw `MessageParam` object per line).
+fn serialize_transcript_lines(messages: &[MessageParam]) -> String {
+    let mut lines = String::new();
+    for message in messages {
+        match serde_json::to_string(message) {
+            Ok(line) => {
+                lines.push_str(&line);
+                lines.push('\n');
+            }
+            Err(err) => tracing::warn!(%err, "failed to serialize subagent message"),
+        }
+    }
+    lines
+}
+
+/// Keep the live partial transcript (`<agent_id>.jsonl`) current while a background subagent
+/// runs, so `GET /api/agents/{id}/transcript` and `output_file` tailing see progress before
+/// the final [`persist_transcript`] overwrites the file. Writes are skipped once a newer run
+/// owns the task id (generation guard), mirroring the final persistence guard.
+struct LiveTranscriptWriter {
+    path: PathBuf,
+    messages: Vec<MessageParam>,
+    tasks: Arc<TaskRegistry>,
+    agent_id: String,
+    generation: u64,
+}
+
+impl LiveTranscriptWriter {
+    fn new(
+        path: PathBuf,
+        initial: &[MessageParam],
+        tasks: Arc<TaskRegistry>,
+        agent_id: &str,
+        generation: u64,
+    ) -> Self {
+        let writer = Self {
+            path,
+            messages: initial.to_vec(),
+            tasks,
+            agent_id: agent_id.to_string(),
+            generation,
+        };
+        writer.flush();
+        writer
+    }
+
+    fn push(&mut self, message: MessageParam) {
+        self.messages.push(message);
+        self.flush();
+    }
+
+    fn flush(&self) {
+        if !self.tasks.is_current_generation(&self.agent_id, self.generation) {
+            return;
+        }
+        if let Err(err) = write_transcript_jsonl(&self.path, &self.messages) {
+            tracing::warn!(
+                path = %self.path.display(),
+                %err,
+                "failed to write live subagent transcript"
+            );
+        }
+    }
+}
+
+/// Build the synthetic assistant message for a live transcript from the drained
+/// [`AssistantTurn`] (thinking/text/tool_use blocks).
+fn assistant_message_from_turn(turn: &AssistantTurn) -> Option<MessageParam> {
+    let mut blocks: Vec<ContentBlockParam> = Vec::new();
+    if !turn.thinking.is_empty() {
+        blocks.push(ContentBlockParam::Thinking(
+            ThinkingBlockParam::builder()
+                .signature("")
+                .thinking(turn.thinking.clone())
+                .build(),
+        ));
+    }
+    if !turn.text.is_empty() {
+        blocks.push(ContentBlockParam::text(turn.text.clone()));
+    }
+    for tool_use in &turn.tool_uses {
+        blocks.push(ContentBlockParam::ToolUse(
+            ToolUseBlockParam::builder()
+                .id(tool_use.id.clone())
+                .input(tool_use.input.clone())
+                .name(tool_use.name.clone())
+                .build(),
+        ));
+    }
+    if blocks.is_empty() {
+        None
+    } else {
+        Some(MessageParam::assistant(MessageContentParam::Blocks(blocks)))
+    }
+}
+
+/// Build the synthetic user message carrying one turn's collected `tool_result` blocks.
+fn tool_results_message(results: Vec<ToolResultBlockParam>) -> MessageParam {
+    let blocks = results
+        .into_iter()
+        .map(ContentBlockParam::ToolResult)
+        .collect::<Vec<_>>();
+    MessageParam::user(MessageContentParam::Blocks(blocks))
+}
+
+/// Flush collected tool results into `live` as a single user message, when any are pending.
+fn flush_pending_live_results(
+    live: &mut LiveTranscriptWriter,
+    pending: &mut Vec<ToolResultBlockParam>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let results = std::mem::take(pending);
+    live.push(tool_results_message(results));
+}
+
+/// Optional observers for [`execute_subagent_loop`]. Synchronous runs only use the event
+/// forwarder; background runs also publish live progress and a partial transcript.
+#[derive(Default)]
+struct SubagentLoopObservers {
+    forwarder: Option<SubagentEventForwarder>,
+    progress: Option<ProgressReporter>,
+    live_transcript: Option<LiveTranscriptWriter>,
+}
+
 /// Run `run_agent_loop` on a derived child context and drain its events internally: the
 /// child's final assistant text, turn count, usage and error details are kept, and — when a
 /// forwarder is present (synchronous and background `agent` tool calls) — thinking/text/tool
@@ -929,8 +1105,10 @@ struct SubagentEventForwarder {
 async fn execute_subagent_loop(
     child: &mut AgentContext,
     started: Instant,
-    forwarder: Option<SubagentEventForwarder>,
+    observers: SubagentLoopObservers,
 ) -> SubagentLoopResult {
+    let SubagentLoopObservers { forwarder, progress, live_transcript } = observers;
+    let mut live_transcript = live_transcript;
     let (tx, mut rx) = mpsc::unbounded_channel();
 
     let mut final_text = String::new();
@@ -938,6 +1116,10 @@ async fn execute_subagent_loop(
     let mut accumulated_usage = UsageTotals::default();
     let mut done_usage: Option<UsageTotals> = None;
     let mut error_event: Option<String> = None;
+    // Tool results expected/collected for the current turn of a live transcript: one
+    // synthetic user message is written once every tool call of the turn has completed.
+    let mut expected_tool_results = 0usize;
+    let mut pending_tool_results: Vec<ToolResultBlockParam> = Vec::new();
 
     // Drain the child's events concurrently with the loop so nested events are forwarded to
     // the parent stream while the subagent is still running. The channel closes when
@@ -946,6 +1128,12 @@ async fn execute_subagent_loop(
         while let Some(event) = rx.recv().await {
             match event {
                 AgentEvent::AssistantMessage(turn) => {
+                    let live_assistant_message = if live_transcript.is_some() {
+                        assistant_message_from_turn(&turn)
+                    } else {
+                        None
+                    };
+                    let turn_tool_uses = turn.tool_uses.len();
                     // Keep the most recent non-empty assistant text: if the loop is cut off
                     // by `max_turns` on a tool-only turn, the last summary text is still
                     // available for the failure message and `<task-notification>`.
@@ -954,29 +1142,59 @@ async fn execute_subagent_loop(
                     }
                     turns = turns.max(turn.turn);
                     accumulated_usage.add(turn.usage);
+                    if let Some(progress) = &progress {
+                        progress.report(turns, accumulated_usage);
+                    }
+                    if let Some(live) = live_transcript.as_mut() {
+                        flush_pending_live_results(live, &mut pending_tool_results);
+                        expected_tool_results = turn_tool_uses;
+                        if let Some(message) = live_assistant_message {
+                            live.push(message);
+                        }
+                    }
                 }
                 AgentEvent::TurnDone(done) => {
                     turns = done.turns;
                     done_usage = Some(done.usage);
+                    if let Some(progress) = &progress {
+                        progress.report(done.turns, done.usage);
+                    }
+                    if let Some(live) = live_transcript.as_mut() {
+                        flush_pending_live_results(live, &mut pending_tool_results);
+                        expected_tool_results = 0;
+                    }
                 }
                 AgentEvent::Error { turn, message } => {
                     turns = turns.max(turn);
                     error_event = Some(message);
+                    if let Some(live) = live_transcript.as_mut() {
+                        flush_pending_live_results(live, &mut pending_tool_results);
+                        expected_tool_results = 0;
+                    }
+                }
+                event @ AgentEvent::ToolResult { .. } => {
+                    if let Some(live) = live_transcript.as_mut()
+                        && let AgentEvent::ToolResult { id, is_error, content, .. } = &event
+                        && expected_tool_results > 0
+                    {
+                        pending_tool_results.push(
+                            ToolResultBlockParam::new(id.clone())
+                                .content(content.clone())
+                                .is_error(*is_error),
+                        );
+                        if pending_tool_results.len() >= expected_tool_results {
+                            expected_tool_results = 0;
+                            flush_pending_live_results(live, &mut pending_tool_results);
+                        }
+                    }
+                    forward_subagent_event(forwarder.as_ref(), event);
                 }
                 forwarded @ (AgentEvent::ThinkingDelta { .. }
                 | AgentEvent::TextDelta { .. }
                 | AgentEvent::ToolUseStart { .. }
-                | AgentEvent::ToolResult { .. }
                 | AgentEvent::LlmRetry { .. }
                 | AgentEvent::ModelAnomalyWarning { .. }) => {
-                    if let Some(forwarder) = &forwarder {
-                        let _ = forwarder.tx.send(AgentEvent::SubagentEvent {
-                            parent_tool_use_id: forwarder.parent_tool_use_id.clone(),
-                            agent_name: forwarder.agent_name.clone(),
-                            agent_id: forwarder.agent_id.clone(),
-                            event: Box::new(forwarded),
-                        });
-                    }
+                    forward_subagent_event(forwarder.as_ref(), forwarded);
                 }
                 // Nested agents are disabled at depth >= 1, so this is unreachable in practice.
                 AgentEvent::SubagentEvent { .. } => {}
@@ -989,6 +1207,9 @@ async fn execute_subagent_loop(
                 // emits one, and any stray update must not leak into the parent stream.
                 AgentEvent::TopologyUpdate { .. } => {}
             }
+        }
+        if let Some(live) = live_transcript.as_mut() {
+            flush_pending_live_results(live, &mut pending_tool_results);
         }
     };
     let (loop_result, ()) = tokio::join!(run_agent_loop(child, tx), drain);
@@ -1087,7 +1308,12 @@ pub async fn run_subagent(
         }),
         _ => None,
     };
-    let outcome = execute_subagent_loop(&mut child, started, forwarder).await;
+    let outcome = execute_subagent_loop(
+        &mut child,
+        started,
+        SubagentLoopObservers { forwarder, ..SubagentLoopObservers::default() },
+    )
+    .await;
     // Finalize the worktree after the child finished (success or failure): keep it when it
     // has uncommitted changes, remove it and its branch when clean.
     let kept_worktree = worktree.as_ref().and_then(|info| match finalize_worktree(info) {
@@ -1488,6 +1714,11 @@ fn spawn_background_agent(
     );
     state.cancel_flag = Some(Arc::clone(&cancel_flag));
     state.inbox = Some(Arc::clone(&inbox));
+    // Carry the launching session (and project when known) so session-scoped task routes
+    // (`/api/sessions/{id}/tasks/{task_id}/output`) can find background agents, matching the
+    // synchronous path in `register_transient_sync_task`.
+    state.session_id = Some(parent.session_id.clone());
+    state.project_id = parent.tool_ctx.project_id.clone();
     // Atomic claim: assigns the run generation and fails while another run is active.
     let claimed = match tasks.claim_run(state) {
         ClaimOutcome::Claimed(claimed) => claimed,
@@ -1568,7 +1799,26 @@ async fn run_background_subagent(
     mut worktree: Option<WorktreeIsolation>,
     generation: u64,
 ) {
-    let mut outcome = execute_background_round(&mut child, &def, &options, &agent_id, started).await;
+    let transcript_path = options
+        .transcript_dir
+        .clone()
+        .unwrap_or_else(default_transcript_dir)
+        .join(format!("{agent_id}.jsonl"));
+    let mut outcome = execute_background_round(
+        &mut child,
+        &def,
+        &options,
+        started,
+        &BackgroundRoundContext {
+            tasks: &tasks,
+            agent_id: &agent_id,
+            generation,
+            base_turns: 0,
+            base_usage: UsageTotals::default(),
+            transcript_path: &transcript_path,
+        },
+    )
+    .await;
     let mut total_turns = outcome.turns;
     let mut total_usage = outcome.usage;
 
@@ -1586,8 +1836,21 @@ async fn run_background_subagent(
         }
         extra_rounds += 1;
         deliver_queued_child_messages(&mut child).await;
-        let next =
-            execute_background_round(&mut child, &def, &options, &agent_id, Instant::now()).await;
+        let next = execute_background_round(
+            &mut child,
+            &def,
+            &options,
+            Instant::now(),
+            &BackgroundRoundContext {
+                tasks: &tasks,
+                agent_id: &agent_id,
+                generation,
+                base_turns: total_turns,
+                base_usage: total_usage,
+                transcript_path: &transcript_path,
+            },
+        )
+        .await;
         total_turns = total_turns.saturating_add(next.turns);
         total_usage.add(next.usage);
         outcome = next;
@@ -1628,11 +1891,6 @@ async fn run_background_subagent(
         }
         let worktree_trailer = kept_worktree.as_ref().map(WorktreeIsolation::result_trailer);
         let final_text = with_worktree_trailer(&outcome.final_text, worktree_trailer.as_deref());
-        let transcript_note = options
-            .transcript_dir
-            .clone()
-            .unwrap_or_else(default_transcript_dir)
-            .join(format!("{agent_id}.jsonl"));
         let terminal = if cancelled {
             RunTerminal::Killed
         } else {
@@ -1645,7 +1903,7 @@ async fn run_background_subagent(
                     append_failure_context(
                         &mut full,
                         &outcome.final_text,
-                        Some(&transcript_note),
+                        Some(&transcript_path),
                         kept_worktree.as_ref(),
                     );
                     RunTerminal::Failed(full)
@@ -1756,8 +2014,15 @@ async fn run_background_subagent(
                         &mut child,
                         &def,
                         &options,
-                        &agent_id,
                         Instant::now(),
+                        &BackgroundRoundContext {
+                            tasks: &tasks,
+                            agent_id: &agent_id,
+                            generation,
+                            base_turns: total_turns,
+                            base_usage: total_usage,
+                            transcript_path: &transcript_path,
+                        },
                     )
                     .await;
                     total_turns = total_turns.saturating_add(next.turns);
@@ -1773,25 +2038,61 @@ async fn run_background_subagent(
     }
 }
 
-/// Execute one child agent round for a background run: build the per-round event forwarder and
-/// run the agent loop on `child`, draining its internal events.
+/// Live bookkeeping handles for one background subagent round: the task registry entry the
+/// round reports progress into (`base_turns`/`base_usage` are the totals of previous rounds)
+/// and the partial transcript file written while the round runs.
+struct BackgroundRoundContext<'a> {
+    tasks: &'a Arc<TaskRegistry>,
+    agent_id: &'a str,
+    generation: u64,
+    base_turns: u32,
+    base_usage: UsageTotals,
+    transcript_path: &'a Path,
+}
+
+/// Execute one child agent round for a background run: build the per-round event forwarder,
+/// live progress reporter and partial transcript writer, then run the agent loop on `child`,
+/// draining its internal events.
 async fn execute_background_round(
     child: &mut AgentContext,
     def: &AgentDefinition,
     options: &SubagentOptions,
-    agent_id: &str,
     started: Instant,
+    ctx: &BackgroundRoundContext<'_>,
 ) -> SubagentLoopResult {
     let forwarder = match (options.parent_tool_use_id.clone(), options.subagent_event_tx.clone()) {
         (Some(parent_tool_use_id), Some(tx)) => Some(SubagentEventForwarder {
             parent_tool_use_id,
             agent_name: def.name.clone(),
-            agent_id: agent_id.to_string(),
+            agent_id: ctx.agent_id.to_string(),
             tx,
         }),
         _ => None,
     };
-    execute_subagent_loop(child, started, forwarder).await
+    let progress = ProgressReporter {
+        tasks: Arc::clone(ctx.tasks),
+        agent_id: ctx.agent_id.to_string(),
+        generation: ctx.generation,
+        base_turns: ctx.base_turns,
+        base_usage: ctx.base_usage,
+    };
+    let live_transcript = LiveTranscriptWriter::new(
+        ctx.transcript_path.to_path_buf(),
+        &child.messages,
+        Arc::clone(ctx.tasks),
+        ctx.agent_id,
+        ctx.generation,
+    );
+    execute_subagent_loop(
+        child,
+        started,
+        SubagentLoopObservers {
+            forwarder,
+            progress: Some(progress),
+            live_transcript: Some(live_transcript),
+        },
+    )
+    .await
 }
 
 /// Whether this background run was cancelled (task_stop or a loop cancellation error).
@@ -1945,7 +2246,8 @@ mod tests {
     use crate::agents::registry::{EXPLORE_AGENT, GENERAL_PURPOSE_AGENT};
     use crate::agents::testing::{
         ScriptedProvider, ScriptedReply, TempDir, end_turn_reply, fake_tool_registry,
-        message_text, parent_context, tool_results_in_messages, tool_use_reply,
+        message_text, parent_context, thinking_tool_use_reply, tool_results_in_messages,
+        tool_use_reply,
     };
     use crate::context::user_context::UserContext;
     use crate::providers::{LlmError, LlmTurnRequest, LlmTurnResponse, TextCallback, ThinkingCallback};
@@ -3046,7 +3348,7 @@ mod tests {
             agent_id: Some(agent_id.to_string()),
             ..SubagentOptions::default()
         };
-        let outcome = execute_subagent_loop(&mut child, Instant::now(), None).await;
+        let outcome = execute_subagent_loop(&mut child, Instant::now(), SubagentLoopObservers::default()).await;
         assert!(outcome.loop_result.is_ok());
         // Keep the worktree: leave an uncommitted change so `restored_worktree` finds it.
         std::fs::write(worktree_path.join("kept.txt"), "dirty").unwrap();
@@ -3258,6 +3560,9 @@ mod tests {
         let state = snap.tasks.get("alate0001").unwrap();
         assert_eq!(state.status, TaskStatus::Completed);
         assert_eq!(state.result.as_deref(), Some("follow-up answered"));
+        assert_eq!(state.turns, 2, "continuation rounds accumulate turns exactly once");
+        assert_eq!(state.input_tokens, 24);
+        assert_eq!(state.output_tokens, 14);
         let seen = provider.inner.seen();
         assert_eq!(seen.len(), 2, "the runner ran an extra round for the queued message");
         let second = seen[1].messages.as_array().unwrap();
@@ -3578,5 +3883,129 @@ mod tests {
             next.pending_messages,
             vec!["pending only, push still in flight".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn background_live_progress_and_partial_transcript_are_visible_while_running() {
+        let dir = TempDir::new("bg-live");
+        let transcripts = dir.path().join("transcripts");
+        let provider = Arc::new(StepGateProvider {
+            inner: ScriptedProvider::new(vec![
+                thinking_tool_use_reply(
+                    "Need to inspect the file first.",
+                    &[("toolu_live_read", "read", json!({"text": "x"}))],
+                ),
+                end_turn_reply("final child answer"),
+            ]),
+            gate_from: 1,
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            calls: AtomicUsize::new(0),
+        });
+        let mut parent = parent_context(
+            provider.clone() as Arc<dyn LlmProvider>,
+            fake_tool_registry(),
+            dir.path(),
+            AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        parent.session_id = "sess-bg-live".into();
+        parent.tool_ctx.session_id = Some("sess-bg-live".into());
+        let snap = snapshot(&parent);
+        let def = parent.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
+        let launch = launch_async_subagent(
+            &snap,
+            &def,
+            "do the live work",
+            SubagentOptions {
+                description: "live progress".into(),
+                transcript_dir: Some(transcripts.clone()),
+                ..SubagentOptions::default()
+            },
+        )
+        .unwrap();
+
+        // The background task carries the launching session id immediately (session-scoped routes).
+        let registered = snap.tasks.get(&launch.agent_id).unwrap();
+        assert_eq!(registered.session_id.as_deref(), Some("sess-bg-live"));
+        assert_eq!(registered.status, TaskStatus::Running);
+
+        // Block on the second model call: turn 1 (assistant message + tool result) has finished.
+        tokio::time::timeout(Duration::from_secs(5), provider.started.notified())
+            .await
+            .expect("background child never reached the second model call");
+
+        // The event drain runs concurrently, so wait until the live progress and the partial
+        // transcript reflect the completed first turn while the task is still running.
+        let jsonl_path = transcripts.join(format!("{}.jsonl", launch.agent_id));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let task = snap.tasks.get(&launch.agent_id).unwrap();
+            let lines = crate::web::api::load_transcript_values(&jsonl_path)
+                .ok()
+                .flatten()
+                .map(|messages| messages.len())
+                .unwrap_or(0);
+            if task.turns == 1 && task.input_tokens == 12 && task.output_tokens == 7 && lines == 3 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "live progress/transcript not updated while running: turns={} input={} output={} lines={}",
+                task.turns,
+                task.input_tokens,
+                task.output_tokens,
+                lines
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let running = snap.tasks.get(&launch.agent_id).unwrap();
+        assert_eq!(running.status, TaskStatus::Running);
+        assert_eq!(running.turns, 1, "one turn reported after the first model call");
+        assert_eq!(running.input_tokens, 12);
+        assert_eq!(running.output_tokens, 7);
+
+        // The partial transcript is written before the run finishes and parses as raw
+        // Anthropic MessageParam JSONL (same reader as GET /api/agents/{id}/transcript).
+        let partial = crate::web::api::load_transcript_values(&jsonl_path)
+            .expect("partial transcript is valid JSONL")
+            .expect("partial transcript exists while running");
+        assert_eq!(partial.len(), 3, "prompt + assistant + tool_result: {partial:?}");
+        assert_eq!(partial[0]["role"], "user");
+        assert!(serde_json::to_string(&partial[0]).unwrap().contains("do the live work"));
+        assert_eq!(partial[1]["role"], "assistant");
+        let assistant_blocks = partial[1]["content"].as_array().expect("assistant blocks");
+        assert!(
+            assistant_blocks.iter().any(|block| {
+                block["type"] == "thinking" && block["thinking"] == "Need to inspect the file first."
+            }),
+            "{assistant_blocks:?}"
+        );
+        let tool_use = assistant_blocks
+            .iter()
+            .find(|block| block["type"] == "tool_use")
+            .expect("tool_use block");
+        assert_eq!(tool_use["id"], "toolu_live_read");
+        assert_eq!(tool_use["name"], "read");
+        assert_eq!(partial[2]["role"], "user");
+        assert_eq!(partial[2]["content"][0]["type"], "tool_result");
+        assert_eq!(partial[2]["content"][0]["tool_use_id"], "toolu_live_read");
+        assert_eq!(partial[2]["content"][0]["content"], "read:x");
+        for value in &partial {
+            MessageParam::try_from(value.clone()).expect("partial line is a valid MessageParam");
+        }
+
+        // Let the second turn finish: progress accumulates and the transcript becomes complete.
+        provider.release.notify_one();
+        let done = snap.tasks.wait_for_terminal(&launch.agent_id, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(done.status, TaskStatus::Completed);
+        assert_eq!(done.result.as_deref(), Some("final child answer"));
+        assert_eq!(done.turns, 2);
+        assert_eq!(done.input_tokens, 24);
+        assert_eq!(done.output_tokens, 14);
+        let complete = crate::web::api::load_transcript_values(&jsonl_path).unwrap().unwrap();
+        assert_eq!(complete.len(), 4, "{complete:?}");
+        assert_eq!(complete[3]["role"], "assistant");
+        assert!(serde_json::to_string(&complete[3]).unwrap().contains("final child answer"));
     }
 }

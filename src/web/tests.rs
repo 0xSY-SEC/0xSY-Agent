@@ -2396,6 +2396,27 @@ async fn background_agent_events_and_tasks_are_visible_during_and_after_a_web_ru
     assert_eq!(running["duration_ms"], 0);
     let agent_id = running["id"].as_str().unwrap().to_string();
 
+    // Regression: the background task carries the launching session id, so the
+    // session-scoped output route resolves it (missing session_id returned 404).
+    let stored = state.slot(&id).tasks.get(&agent_id).expect("background task registered");
+    assert_eq!(stored.session_id.as_deref(), Some(id.as_str()));
+    let (status, _, body) = send(
+        app.clone(),
+        get_request(&format!("/api/sessions/{id}/tasks/{agent_id}/output?offset=0")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let output: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(output["status"], "running");
+    assert_eq!(output["eof"], false);
+    assert_eq!(output["text"], "");
+    let (status, _, _) = send(
+        app.clone(),
+        get_request(&format!("/api/sessions/sess-other/tasks/{agent_id}/output?offset=0")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "another session must not read this task");
+
     // The parent run finishes without waiting for the background task.
     let first_events = wait_for_done_after(&state, &id, before).await;
     let first_done = last_done(&first_events);
@@ -2511,6 +2532,18 @@ async fn background_agent_events_and_tasks_are_visible_during_and_after_a_web_ru
     assert_eq!(task["input_tokens"], 12);
     assert_eq!(task["output_tokens"], 7);
     assert!(task["error"].is_null());
+
+    // Session-scoped output route now serves the completed result (200 not 404).
+    let (status, _, body) = send(
+        app.clone(),
+        get_request(&format!("/api/sessions/{id}/tasks/{agent_id}/output?offset=0")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let output: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(output["status"], "completed");
+    assert_eq!(output["eof"], true);
+    assert_eq!(output["text"], "child result");
 
     // And its transcript is readable through the same endpoint.
     let (status, _, body) = send(

@@ -28,6 +28,8 @@ import { ThinkingPanel } from "./thinking-panel";
 import { CopyIconButton, ToolChain } from "./tool-call-card";
 
 const EMPTY_CHILD_ITEMS: SubagentChildItem[] = [];
+/** Refresh interval for the persisted transcript while a subagent is still running. */
+const TRANSCRIPT_POLL_MS = 2000;
 
 type ChildBlock =
   | { kind: "single"; item: Exclude<SubagentChildItem, ToolItem>; index: number }
@@ -316,35 +318,71 @@ export function SubagentSheet({
   const hasResult = typeof activeResult === "string" && activeResult.length > 0;
   const isError = activeEntry ? activeEntry.status === "failed" || activeEntry.isError : false;
   const childCount = activeEntry ? getSubagentChildToolCount(activeChildren) : 0;
+  // Changes when live child tool calls appear or settle; triggers a transcript refresh mid-run.
+  const childToolSignature = React.useMemo(() => {
+    if (!activeChildren) return "";
+    const parts: string[] = [];
+    for (const item of activeChildren.items) {
+      if (item.kind === "tool") parts.push(`${item.id}:${item.status}`);
+    }
+    return parts.join("|");
+  }, [activeChildren]);
 
   const [transcript, setTranscript] = React.useState<TranscriptState | null>(null);
 
-  // Fetch the persisted transcript when there are no live forwarded child events to show.
-  // Refetch when the sheet switches subagent or a running task transitions to a terminal state.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: activeStatus is a deliberate refetch trigger
+  // Fetch the persisted (partial while running, final on completion) transcript even when live child
+  // events exist, so a refresh / late attach still shows the full subagent conversation. Prefer the
+  // transcript when it is ready and non-empty; fallback to the live timeline otherwise.
+  // Refetch as live child tool calls change, poll modestly while running, and once more on terminal status.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: activeStatus / childToolSignature are deliberate refetch triggers
   React.useEffect(() => {
-    if (!open || !activeKey || !agentId || hasLiveTimeline) {
+    if (!open || !activeKey || !agentId) {
       setTranscript(null);
       return;
     }
+    let disposed = false;
+    let inFlight = false;
+    let intervalId: number | null = null;
     const controller = new AbortController();
-    let cancelled = false;
-    setTranscript({ agentId, status: "loading" });
-    void getAgentTranscript(agentId, controller.signal)
-      .then((data) => {
-        if (cancelled || controller.signal.aborted) return;
+
+    setTranscript((prev) =>
+      prev && prev.agentId === agentId && prev.status === "ready" ? prev : { agentId, status: "loading" },
+    );
+
+    const load = async (): Promise<void> => {
+      if (disposed || inFlight) return;
+      inFlight = true;
+      try {
+        const data = await getAgentTranscript(agentId, controller.signal);
+        if (disposed || controller.signal.aborted) return;
         setTranscript({ agentId, status: "ready", messages: data.messages });
-      })
-      .catch((error) => {
-        if (cancelled || controller.signal.aborted || isAbortError(error)) return;
+      } catch (error) {
+        if (disposed || controller.signal.aborted || isAbortError(error)) return;
         const notFound = error instanceof ApiError && error.status === 404;
-        setTranscript({ agentId, status: "error", notFound, message: errorMessage(error) });
-      });
+        setTranscript((prev) => {
+          // Keep the last good transcript if a background refresh fails transiently.
+          if (prev && prev.agentId === agentId && prev.status === "ready") return prev;
+          return { agentId, status: "error", notFound, message: errorMessage(error) };
+        });
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void load();
+    if (activeStatus === "running") {
+      intervalId = window.setInterval(() => {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        void load();
+      }, TRANSCRIPT_POLL_MS);
+    }
+
     return () => {
-      cancelled = true;
+      disposed = true;
+      if (intervalId !== null) window.clearInterval(intervalId);
       controller.abort();
     };
-  }, [open, activeKey, agentId, hasLiveTimeline, activeStatus]);
+  }, [open, activeKey, agentId, activeStatus, childToolSignature]);
 
   const transcriptForActive = transcript && transcript.agentId === agentId ? transcript : null;
   const transcriptMessages = transcriptForActive?.status === "ready" ? transcriptForActive.messages : null;
@@ -392,21 +430,34 @@ export function SubagentSheet({
     setShowJump(false);
   }, []);
 
-  const showLive = Boolean(activeEntry && hasLiveTimeline && activeChildren);
+  const hasLiveConversation = Boolean(activeEntry && hasLiveTimeline && activeChildren);
+  const transcriptReady = Boolean(
+    activeEntry && agentId && transcriptForActive?.status === "ready" && transcriptTimeline.length > 0,
+  );
+  // Prefer the full persisted transcript when available; fallback to live child events otherwise.
+  const showTranscript = transcriptReady;
+  const showLive = Boolean(hasLiveConversation && !showTranscript);
+  const transcriptHasAssistantText = React.useMemo(
+    () => transcriptTimeline.some((item) => item.kind === "assistant_text" && item.text.trim().length > 0),
+    [transcriptTimeline],
+  );
   const showLiveResult = Boolean(
-    showLive &&
-      activeEntry &&
+    activeEntry &&
+      hasLiveConversation &&
       hasResult &&
       (isError ||
-        (activeEntry.async ? activeEntry.status !== "running" : activeChildren && !hasChildText(activeChildren))),
+        (activeEntry.async
+          ? activeEntry.status !== "running"
+          : !transcriptHasAssistantText && activeChildren && !hasChildText(activeChildren))),
   );
   const transcriptLoading = Boolean(
-    !showLive && activeEntry && agentId && (!transcriptForActive || transcriptForActive.status === "loading"),
+    activeEntry &&
+      agentId &&
+      !showTranscript &&
+      !hasLiveConversation &&
+      (!transcriptForActive || transcriptForActive.status === "loading"),
   );
-  const transcriptReady = Boolean(
-    !showLive && activeEntry && transcriptForActive?.status === "ready" && transcriptTimeline.length > 0,
-  );
-  const transcriptUnavailable = Boolean(!showLive && activeEntry && !transcriptLoading && !transcriptReady);
+  const transcriptUnavailable = Boolean(activeEntry && !showTranscript && !transcriptLoading && !hasLiveConversation);
   const transcriptError = transcriptForActive?.status === "error" ? transcriptForActive : null;
   const taskError = activeEntry?.status === "failed" && activeEntry.task?.error ? activeEntry.task.error : undefined;
 
@@ -551,17 +602,17 @@ export function SubagentSheet({
                 data-testid="subagent-sheet-body"
               >
                 <div className="flex min-w-0 flex-col gap-4">
+                  {showTranscript ? <TranscriptConversation timeline={transcriptTimeline} /> : null}
+
                   {showLive && activeChildren ? (
                     <ChildConversation subagentChildren={activeChildren} running={Boolean(running)} />
                   ) : null}
 
+                  {transcriptLoading ? <TranscriptSkeleton /> : null}
+
                   {showLiveResult && hasResult && typeof activeResult === "string" ? (
                     <ResultSection content={activeResult} isError={isError} />
                   ) : null}
-
-                  {transcriptLoading ? <TranscriptSkeleton /> : null}
-
-                  {transcriptReady ? <TranscriptConversation timeline={transcriptTimeline} /> : null}
 
                   {transcriptUnavailable ? (
                     <>

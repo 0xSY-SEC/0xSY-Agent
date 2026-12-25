@@ -7,6 +7,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { useElapsedSeconds } from "@/hooks/use-ticker";
 import { formatElapsed } from "@/lib/format";
 import type { Phase } from "@/lib/stream";
+import type { SubagentStatus } from "@/lib/subagent";
 import type {
   AssistantTextItem,
   ErrorItem,
@@ -276,14 +277,25 @@ function sameToolList(a: ToolItem[], b: ToolItem[]): boolean {
 }
 
 const ChainBlock = React.memo(
-  function ChainBlock({ tools, onOpenSubagent }: { tools: ToolItem[]; onOpenSubagent?: (id: string) => void }) {
+  function ChainBlock({
+    tools,
+    onOpenSubagent,
+    subagentStatusByToolId,
+  }: {
+    tools: ToolItem[];
+    onOpenSubagent?: (id: string) => void;
+    subagentStatusByToolId?: Readonly<Record<string, SubagentStatus>>;
+  }) {
     return (
       <div className="min-w-0 sm:pl-10">
-        <ToolChain tools={tools} onOpenSubagent={onOpenSubagent} />
+        <ToolChain tools={tools} onOpenSubagent={onOpenSubagent} subagentStatusByToolId={subagentStatusByToolId} />
       </div>
     );
   },
-  (prev, next) => prev.onOpenSubagent === next.onOpenSubagent && sameToolList(prev.tools, next.tools),
+  (prev, next) =>
+    prev.onOpenSubagent === next.onOpenSubagent &&
+    prev.subagentStatusByToolId === next.subagentStatusByToolId &&
+    sameToolList(prev.tools, next.tools),
 );
 
 export function ChatTranscript({
@@ -296,6 +308,7 @@ export function ChatTranscript({
   onRetry,
   onEditResend,
   branchDisabled = false,
+  subagentStatusByToolId,
 }: {
   items: TimelineItem[];
   phase: Phase;
@@ -307,6 +320,8 @@ export function ChatTranscript({
   onRetry?: (item: UserItem) => void;
   onEditResend?: (item: UserItem) => void;
   branchDisabled?: boolean;
+  /** Live status of background subagent tasks keyed by launching `agent` tool call id. */
+  subagentStatusByToolId?: Readonly<Record<string, SubagentStatus>>;
 }) {
   const blocks = React.useMemo(() => buildBlocks(items), [items]);
   const [lightboxSrc, setLightboxSrc] = React.useState<string | null>(null);
@@ -331,6 +346,7 @@ export function ChatTranscript({
                 key={`chain-${block.index}-${block.tools[0]?.id ?? "tools"}`}
                 tools={block.tools}
                 onOpenSubagent={onOpenSubagent}
+                subagentStatusByToolId={subagentStatusByToolId}
               />
             );
           }

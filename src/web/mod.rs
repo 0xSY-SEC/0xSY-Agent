@@ -38,6 +38,7 @@ mod attachment_api;
 mod blackboard_api;
 pub(crate) mod browser_api;
 mod config_api;
+mod files_api;
 pub mod events;
 pub mod mcp_api;
 pub mod project_api;
@@ -983,6 +984,7 @@ fn build_app_router(state: Arc<WebState>) -> Router {
     let api = Router::new()
         .merge(session_api::router())
         .merge(project_api::router())
+        .merge(files_api::router())
         .merge(attachment_api::router())
         .merge(config_api::router())
         .merge(tasks_api::router())

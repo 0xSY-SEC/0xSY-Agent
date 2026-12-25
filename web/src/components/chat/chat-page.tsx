@@ -76,7 +76,13 @@ import {
 import { sitemapRefFileName } from "@/lib/sitemap-layout";
 import { registerSitemapChatHandoff, sitemapUiActions, useSitemapUi } from "@/lib/sitemap-store";
 import { initialRunState, type RetryNotice, retryNoticeFromEvent, runReducer, type SendIntent } from "@/lib/stream";
-import { buildSubagentEntries, extractTaskNotifications, isAsyncAgentResult, type SubagentEntry } from "@/lib/subagent";
+import {
+  buildSubagentEntries,
+  extractTaskNotifications,
+  isAsyncAgentResult,
+  type SubagentEntry,
+  type SubagentStatus,
+} from "@/lib/subagent";
 import type {
   AgentTask,
   SessionPlan,
@@ -1788,6 +1794,23 @@ export function ChatPage() {
     () => buildSubagentEntries({ items: run.items, tasks: Object.values(tasksById), notifications }),
     [run.items, tasksById, notifications],
   );
+  // Agent tool call id → live subagent task status, kept identity-stable across text deltas.
+  const subagentToolStatusKey = React.useMemo(
+    () =>
+      subagents
+        .filter((entry) => entry.tool)
+        .map((entry) => `${entry.tool?.id}:${entry.status}`)
+        .join("|"),
+    [subagents],
+  );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: subagentToolStatusKey is a deliberate memo trigger
+  const subagentStatusByToolId = React.useMemo(() => {
+    const map: Record<string, SubagentStatus> = {};
+    for (const entry of subagents) {
+      if (entry.tool) map[entry.tool.id] = entry.status;
+    }
+    return map;
+  }, [subagentToolStatusKey]);
   const activeSubagent = React.useMemo(
     () => (subagentKey ? (subagents.find((entry) => entry.key === subagentKey) ?? null) : null),
     [subagentKey, subagents],
@@ -2132,6 +2155,7 @@ export function ChatPage() {
                   running={running}
                   runStartedAt={runStartedAt}
                   onOpenSubagent={setSubagentKey}
+                  subagentStatusByToolId={subagentStatusByToolId}
                   onFork={handleForkMessage}
                   onRetry={handleRetryMessage}
                   onEditResend={handleOpenEditResend}

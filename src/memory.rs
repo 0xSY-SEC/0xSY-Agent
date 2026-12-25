@@ -754,7 +754,8 @@ pub fn index_prompt_section_at(user_dir: &Path, project_dir: &Path) -> Option<St
     }
     let mut out = String::from(
         "# Long-term memory\n\
-你有跨会话长期记忆，下面是记忆索引（标题+一句话描述）。需要详情时用 `memory` 工具 read 读取；学到用户偏好/项目约束/重要经验时用 `memory` 工具 write 保存。",
+你有跨会话长期记忆，下面是记忆索引（标题+一句话描述）。需要详情时用 `memory` 工具 read 读取；学到用户偏好/项目约束/重要经验时用 `memory` 工具 write 保存。\n\
+注意：同一项目下可能并行存在多个不同目标（IP/域名/会话）的记忆；先核对索引里的目标是否与当前任务一致，只读取相关条目，不要把其他靶场的进度、凭据或 flag 当成当前目标的事实。",
     );
     let sections: [(&str, &Vec<String>); 2] = [
         ("## User memory (~/.0xsy/memory)", &user_lines),
@@ -1449,6 +1450,10 @@ mod tests {
             .unwrap_or_else(|| panic!("memory section missing: {:?}", ctx.system_prompt.dynamic_sections()));
         assert!(memory_section.contains("- [User preference](user-pref.md) — Prefers vim"), "{memory_section}");
         assert!(memory_section.contains("- [Project rule](project-rule.md) — Run cargo test"), "{memory_section}");
+        assert!(
+            memory_section.contains("同一项目下可能并行存在多个不同目标"),
+            "memory index must warn that one project can hold multiple targets: {memory_section}"
+        );
 
         // Coordinator mode never injects the memory section.
         let coordinator_cfg = crate::config::Config {

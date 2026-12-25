@@ -1,14 +1,139 @@
 //! HTTP download helpers with browser-like headers, 5 MiB body cap and charset decoding (§4.3.1).
 
+use crate::traffic::{
+    AGENT_TRAFFIC_SOURCE, BodyEncoding, NewTrafficExchange, TrafficBody, TrafficState,
+    TrafficStore, build_body_from_bytes, infer_resource_type, is_script_resource,
+    sanitize_captured_headers, web_fetch_owner,
+};
 use encoding_rs::{Encoding, GB18030};
 use regex::Regex;
 use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const CHROME_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 pub const MAX_PAGE_BYTES: usize = 5 * 1024 * 1024;
+
+/// Attribution + destination for recording `web_fetch` network requests. Constructed from the
+/// tool context / [`crate::fetch::FetchEngine`] traffic store; absent for CLI runs.
+#[derive(Debug, Clone)]
+pub struct FetchTrafficRecorder {
+    pub store: Arc<TrafficStore>,
+    /// `"{caller_id}:web-fetch"` (aligned with the browser fallback sidecar owner semantics).
+    pub owner: String,
+    pub session_id: Option<String>,
+    pub project_id: Option<String>,
+}
+
+impl FetchTrafficRecorder {
+    pub fn from_parts(
+        store: Arc<TrafficStore>,
+        caller_id: Option<&str>,
+        session_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> Self {
+        Self {
+            store,
+            owner: web_fetch_owner(caller_id),
+            session_id: session_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            project_id: project_id.map(str::trim).filter(|p| !p.is_empty()).map(str::to_string),
+        }
+    }
+
+    /// True when the attached store accepts agent traffic (`enabled` + `max_entries > 0`).
+    pub fn is_active(&self) -> bool {
+        let cfg = self.store.config();
+        cfg.enabled && cfg.max_entries > 0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_fetch_exchange(
+    traffic: &FetchTrafficRecorder,
+    method: &str,
+    request_url: &str,
+    response_url: Option<&str>,
+    request_headers: BTreeMap<String, String>,
+    response_headers: BTreeMap<String, String>,
+    status: Option<u16>,
+    status_text: Option<String>,
+    mime: Option<String>,
+    body: Option<&[u8]>,
+    full_body_len: u64,
+    body_truncated: bool,
+    duration_ms: f64,
+    ttfb_ms: Option<f64>,
+    resource_type_hint: Option<&str>,
+    error: Option<String>,
+) {
+    if !traffic.is_active() {
+        return;
+    }
+    let summary_url = response_url.unwrap_or(request_url);
+    let mime = mime.map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty());
+    let resource_type = match resource_type_hint {
+        Some(rt) if !rt.is_empty() => rt.to_string(),
+        _ => infer_resource_type(mime.as_deref(), summary_url).unwrap_or_else(|| "Other".to_string()),
+    };
+    let cfg = traffic.store.config();
+    let max_body = if is_script_resource(Some(&resource_type), mime.as_deref()) {
+        cfg.script_max_body_bytes
+    } else {
+        cfg.max_body_bytes
+    };
+    let response_body = body.map(|bytes| {
+        build_body_from_bytes(
+            response_headers.clone(),
+            bytes,
+            full_body_len,
+            mime.as_deref(),
+            max_body,
+            body_truncated,
+        )
+    });
+    let request_body = Some(TrafficBody {
+        headers: request_headers,
+        body: None,
+        body_encoding: BodyEncoding::Text,
+        body_truncated: false,
+        body_unavailable: false,
+        body_partial: false,
+    });
+    let state = if error.is_some() { TrafficState::Failed } else { TrafficState::Complete };
+    let exchange = NewTrafficExchange {
+        source: AGENT_TRAFFIC_SOURCE.to_string(),
+        owner: Some(traffic.owner.clone()),
+        session_id: traffic.session_id.clone(),
+        project_id: traffic.project_id.clone(),
+        method: method.to_string(),
+        url: summary_url.to_string(),
+        status,
+        status_text,
+        mime,
+        resource_type: Some(resource_type),
+        state,
+        duration_ms: Some(duration_ms),
+        ttfb_ms,
+        request: request_body,
+        response: response_body,
+        response_body_bytes: if body.is_some() { Some(full_body_len) } else { None },
+        wire_bytes: if body.is_some() { Some(full_body_len) } else { None },
+        error,
+        ..NewTrafficExchange::default()
+    };
+    let store = Arc::clone(&traffic.store);
+    let _ = store.record_exchange(exchange);
+}
+
+fn reqwest_headers_map(headers: &HeaderMap) -> BTreeMap<String, String> {
+    sanitize_captured_headers(
+        headers
+            .iter()
+            .map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())),
+    )
+}
 
 pub fn build_http_client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -150,6 +275,30 @@ pub async fn download(
     url: &str,
     extra_headers: &[(String, String)],
 ) -> Result<DownloadedPage, String> {
+    download_inner(client, url, extra_headers, None, None).await
+}
+
+/// [`download`] that also records the real network exchange into `traffic` (when present)
+/// with the given resource-type hint (inferred from MIME/URL when `None`). Non-2xx responses
+/// and transport failures are recorded as well, before the original error is returned.
+pub async fn download_recorded(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &[(String, String)],
+    traffic: Option<&FetchTrafficRecorder>,
+    resource_type_hint: Option<&str>,
+) -> Result<DownloadedPage, String> {
+    download_inner(client, url, extra_headers, traffic, resource_type_hint).await
+}
+
+async fn download_inner(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &[(String, String)],
+    traffic: Option<&FetchTrafficRecorder>,
+    resource_type_hint: Option<&str>,
+) -> Result<DownloadedPage, String> {
+    let started = Instant::now();
     let mut headers = HeaderMap::new();
     headers.insert(
         ACCEPT,
@@ -167,15 +316,40 @@ pub async fn download(
             headers.insert(name, val);
         }
     }
+    let request_headers = reqwest_headers_map(&headers);
 
-    let mut resp = client
-        .get(url)
-        .headers(headers)
-        .send()
-        .await
-        .map_err(|e| format!("request failed for {}: {}", redact_url(url), e.without_url()))?;
+    let mut resp = match client.get(url).headers(headers).send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            let message = format!("request failed for {}: {}", redact_url(url), e.without_url());
+            if let Some(rec) = traffic {
+                record_fetch_exchange(
+                    rec,
+                    "GET",
+                    url,
+                    None,
+                    request_headers,
+                    BTreeMap::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    0,
+                    false,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    None,
+                    resource_type_hint,
+                    Some(message.clone()),
+                );
+            }
+            return Err(message);
+        }
+    };
+    let ttfb_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     let status = resp.status();
+    let status_u16 = status.as_u16();
+    let status_text = status.canonical_reason().map(str::to_string);
     let final_url = resp.url().to_string();
     let content_type = header_string(resp.headers(), CONTENT_TYPE.as_str()).unwrap_or_default();
     let mime_type = content_type
@@ -184,10 +358,32 @@ pub async fn download(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let mime_opt = (!mime_type.is_empty()).then(|| mime_type.clone());
     let etag = header_string(resp.headers(), "etag");
     let last_modified = header_string(resp.headers(), "last-modified");
+    let response_headers = reqwest_headers_map(resp.headers());
 
-    if status.as_u16() == 304 {
+    if status_u16 == 304 {
+        if let Some(rec) = traffic {
+            record_fetch_exchange(
+                rec,
+                "GET",
+                url,
+                Some(&final_url),
+                request_headers,
+                response_headers,
+                Some(status_u16),
+                status_text,
+                mime_opt,
+                None,
+                0,
+                false,
+                started.elapsed().as_secs_f64() * 1000.0,
+                Some(ttfb_ms),
+                resource_type_hint,
+                None,
+            );
+        }
         return Ok(DownloadedPage {
             final_url,
             status: 304,
@@ -201,12 +397,9 @@ pub async fn download(
         });
     }
 
-    if !status.is_success() {
-        return Err(format!("HTTP {} for {}", status.as_u16(), redact_url(&final_url)));
-    }
-
     let mut body: Vec<u8> = Vec::new();
     let mut truncated = false;
+    let mut read_error: Option<String> = None;
     loop {
         match resp.chunk().await {
             Ok(Some(chunk)) => {
@@ -220,19 +413,89 @@ pub async fn download(
             }
             Ok(None) => break,
             Err(e) => {
-                return Err(format!(
+                read_error = Some(format!(
                     "read body failed for {}: {}",
                     redact_url(&final_url),
                     e.without_url()
                 ));
+                break;
             }
         }
+    }
+
+    if !status.is_success() {
+        if let Some(rec) = traffic {
+            record_fetch_exchange(
+                rec,
+                "GET",
+                url,
+                Some(&final_url),
+                request_headers,
+                response_headers,
+                Some(status_u16),
+                status_text,
+                mime_opt,
+                Some(&body),
+                body.len() as u64,
+                truncated,
+                started.elapsed().as_secs_f64() * 1000.0,
+                Some(ttfb_ms),
+                resource_type_hint,
+                None,
+            );
+        }
+        return Err(format!("HTTP {} for {}", status_u16, redact_url(&final_url)));
+    }
+
+    if let Some(err) = &read_error {
+        if let Some(rec) = traffic {
+            record_fetch_exchange(
+                rec,
+                "GET",
+                url,
+                Some(&final_url),
+                request_headers,
+                response_headers,
+                Some(status_u16),
+                status_text,
+                mime_opt,
+                Some(&body),
+                body.len() as u64,
+                truncated,
+                started.elapsed().as_secs_f64() * 1000.0,
+                Some(ttfb_ms),
+                resource_type_hint,
+                Some(err.clone()),
+            );
+        }
+        return Err(err.clone());
+    }
+
+    if let Some(rec) = traffic {
+        record_fetch_exchange(
+            rec,
+            "GET",
+            url,
+            Some(&final_url),
+            request_headers,
+            response_headers,
+            Some(status_u16),
+            status_text,
+            mime_opt,
+            Some(&body),
+            body.len() as u64,
+            truncated,
+            started.elapsed().as_secs_f64() * 1000.0,
+            Some(ttfb_ms),
+            resource_type_hint,
+            None,
+        );
     }
 
     let text = decode_text(&body, &content_type);
     Ok(DownloadedPage {
         final_url,
-        status: status.as_u16(),
+        status: status_u16,
         content_type,
         mime_type,
         etag,

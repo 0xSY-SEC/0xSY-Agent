@@ -250,7 +250,7 @@ export interface SubagentBarProps {
  * subagent in the conversation. Clicking it opens a popover (upward) with the numbered plan
  * checklist (progress, statuses, notes), one row per subagent and the background commands.
  */
-export function SubagentBar({
+function SubagentBarInner({
   entries,
   plan = null,
   activeKey = null,
@@ -370,6 +370,8 @@ export function SubagentBar({
     </>
   );
 }
+
+export const SubagentBar = React.memo(SubagentBarInner);
 
 function readUrlSessionId(): string | null {
   if (typeof window === "undefined") return null;

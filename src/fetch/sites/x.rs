@@ -1,7 +1,7 @@
 //! X / Twitter single-post parser via fxtwitter API (§4.3.5.2).
 
 use super::{SiteContext, SiteResult, non_empty_segments};
-use crate::fetch::{extract, http};
+use crate::fetch::extract;
 use serde_json::Value;
 use std::time::Duration;
 use url::Url;
@@ -112,7 +112,7 @@ pub async fn fetch(ctx: &SiteContext, url: &Url) -> Result<SiteResult, String> {
     );
 
     let headers = [("Accept".to_string(), "application/json".to_string())];
-    let fut = http::download(&ctx.client, &endpoint, &headers);
+    let fut = ctx.download(&endpoint, &headers, Some("XHR"));
     let dl = match tokio::time::timeout(Duration::from_secs(12), fut).await {
         Ok(Ok(d)) => d,
         Ok(Err(e)) => return Err(format!("fxtwitter request failed: {e}")),

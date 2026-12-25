@@ -328,6 +328,7 @@ mod tests {
             tools: None,
             session_id: None,
             caller_id: None,
+            traffic: None,
         }
     }
 

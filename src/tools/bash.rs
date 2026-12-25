@@ -16,6 +16,7 @@
 
 use crate::tasks::{self, TaskState, TaskStatus};
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
+use crate::traffic::proxy::{ShellTraffic, TrafficProxy, apply_proxy_env};
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -147,6 +148,7 @@ impl Tool for BashTool {
             Some(ms) => ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS),
             None => ctx.bash_timeout_ms.max(1),
         };
+        let shell_traffic = shell_traffic_from_ctx(ctx);
         let run = run_bash(
             &parsed.command,
             &ctx.cwd,
@@ -154,6 +156,7 @@ impl Tool for BashTool {
             &ctx.tool_output_dir,
             ctx.max_result_size_chars,
             ctx.cancel_flag(),
+            shell_traffic.as_ref(),
         )
         .await?;
         let summary = format!("{} → {}", summarize_command(&parsed.command), run.status_label);
@@ -164,6 +167,18 @@ impl Tool for BashTool {
             images: Vec::new(),
         })
     }
+}
+
+/// Build the per-command shell traffic capture handle from the tool context. `None` when the
+/// context has no traffic store (CLI) or capture is disabled, so proxy startup is skipped.
+pub(crate) fn shell_traffic_from_ctx(ctx: &ToolContext) -> Option<ShellTraffic> {
+    let store = ctx.traffic.as_ref()?;
+    ShellTraffic::from_store(
+        Arc::clone(store),
+        ctx.caller_id.as_deref(),
+        ctx.session_id.as_deref(),
+        ctx.project_id.as_deref(),
+    )
 }
 
 /// Launch `command` in its own process group in the background, redirecting stdout and stderr
@@ -195,11 +210,23 @@ async fn run_bash_background(parsed: &BashInput, ctx: &ToolContext) -> Result<To
         })?;
 
     let cwd = ctx.cwd.clone();
-    let mut cmd = build_command(&parsed.command, &cwd, &log_file)?;
-    let mut child = cmd.spawn().map_err(|e| {
-        let _ = std::fs::remove_file(&log_path);
-        ToolError::new(format!("failed to start background shell: {e}"))
-    })?;
+    let shell_traffic = shell_traffic_from_ctx(ctx);
+    // Best-effort: a proxy start failure never blocks the original command (no env injection).
+    let proxy = match &shell_traffic {
+        Some(t) => t.start_proxy().await,
+        None => None,
+    };
+    let mut cmd = build_command(&parsed.command, &cwd, &log_file, proxy.as_ref())?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            if let Some(p) = proxy {
+                p.shutdown().await;
+            }
+            let _ = std::fs::remove_file(&log_path);
+            return Err(ToolError::new(format!("failed to start background shell: {e}")));
+        }
+    };
     drop(log_file);
 
     let pid = child.id();
@@ -224,6 +251,11 @@ async fn run_bash_background(parsed: &BashInput, ctx: &ToolContext) -> Result<To
     let monitor_log_path = log_path.clone();
     tokio::spawn(async move {
         let waited = child.wait().await;
+        // Keep the per-command capture proxy alive until the command finishes, then wait for
+        // in-flight captures to land before marking the task terminal.
+        if let Some(p) = proxy {
+            p.shutdown().await;
+        }
         let summary = read_log_tail(&monitor_log_path, 4096);
         if cancel_flag.load(Ordering::SeqCst) {
             // Already (or being) stopped via task_stop / stop endpoint: make sure status is
@@ -307,6 +339,7 @@ async fn run_bash(
     output_dir: &Path,
     max_result_chars: usize,
     cancel: Option<Arc<AtomicBool>>,
+    shell_traffic: Option<&ShellTraffic>,
 ) -> Result<BashRun, ToolError> {
     tokio::fs::create_dir_all(output_dir).await.map_err(|e| {
         ToolError::new(format!("failed to create tool output dir {}: {e}", output_dir.display()))
@@ -316,11 +349,31 @@ async fn run_bash(
         ToolError::new(format!("failed to create output file {}: {e}", output_path.display()))
     })?;
 
-    let mut cmd = build_command(command, cwd, &out_file)?;
+    // Per-command local capture proxy: bind 127.0.0.1:0 and inject HTTP(S)_PROXY for this
+    // child only. Failure to start is silent and never blocks the original command.
+    let proxy = match shell_traffic {
+        Some(t) => t.start_proxy().await,
+        None => None,
+    };
+    let mut cmd = match build_command(command, cwd, &out_file, proxy.as_ref()) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            if let Some(p) = proxy {
+                p.shutdown().await;
+            }
+            return Err(err);
+        }
+    };
     let started = Instant::now();
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ToolError::new(format!("failed to start shell: {e}")))?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            if let Some(p) = proxy {
+                p.shutdown().await;
+            }
+            return Err(ToolError::new(format!("failed to start shell: {e}")));
+        }
+    };
     // The child owns duplicated descriptors; drop the parent's copy.
     drop(out_file);
 
@@ -347,29 +400,34 @@ async fn run_bash(
             Err(_) => WaitOutcome::TimedOut,
         },
     };
-    let (status_label, is_error) = match outcome {
+    let outcome_result: Result<(String, bool), ToolError> = match outcome {
         WaitOutcome::Finished(Ok(status)) => {
             let secs = started.elapsed().as_secs_f64();
-            match status.code() {
+            Ok(match status.code() {
                 Some(0) => (format!("exit 0, {secs:.1}s"), false),
                 Some(code) => (format!("exit {code}, {secs:.1}s"), true),
                 None => (format!("killed by signal, {secs:.1}s"), true),
-            }
+            })
         }
-        WaitOutcome::Finished(Err(e)) => return Err(ToolError::new(format!("failed to wait for command: {e}"))),
+        WaitOutcome::Finished(Err(e)) => Err(ToolError::new(format!("failed to wait for command: {e}"))),
         WaitOutcome::TimedOut => {
             kill_process_tree(&mut child);
             // Reap the killed child, bounded so a stuck process cannot hang the agent.
             let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-            (format!("killed after {}s timeout", format_timeout_secs(timeout_ms)), true)
+            Ok((format!("killed after {}s timeout", format_timeout_secs(timeout_ms)), true))
         }
         WaitOutcome::Cancelled => {
             kill_process_tree(&mut child);
             let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
             let secs = started.elapsed().as_secs_f64();
-            (format!("cancelled after {secs:.1}s"), true)
+            Ok((format!("cancelled after {secs:.1}s"), true))
         }
     };
+    // Stop the proxy and wait for in-flight captures (the command has finished).
+    if let Some(p) = proxy {
+        p.shutdown().await;
+    }
+    let (status_label, is_error) = outcome_result?;
 
     let raw = read_output_file(&output_path);
     let body = truncate_middle(&raw, max_result_chars, &output_path);
@@ -386,7 +444,12 @@ async fn run_bash(
 }
 
 /// Build the platform shell command with stdio wired to the shared output file.
-fn build_command(command: &str, cwd: &Path, out_file: &std::fs::File) -> Result<Command, ToolError> {
+fn build_command(
+    command: &str,
+    cwd: &Path,
+    out_file: &std::fs::File,
+    proxy: Option<&TrafficProxy>,
+) -> Result<Command, ToolError> {
     #[cfg(unix)]
     let mut cmd = {
         let mut cmd = Command::new("bash");
@@ -414,6 +477,10 @@ fn build_command(command: &str, cwd: &Path, out_file: &std::fs::File) -> Result<
         .stderr(Stdio::from(stderr));
     // Same environment policy on Unix and Windows (design doc §5.8).
     apply_env_filter(&mut cmd);
+    // Per-command capture proxy env vars are injected after the env filter (never stripped).
+    if let Some(proxy) = proxy {
+        apply_proxy_env(&mut cmd, proxy);
+    }
     Ok(cmd)
 }
 
@@ -589,6 +656,7 @@ mod tests {
                 skills: None,
                 tasks: None,
                 tools: None,
+                traffic: None,
             }
         }
     }
@@ -946,5 +1014,81 @@ mod tests {
             .unwrap();
         assert!(!result.is_error);
         assert!(result.content.contains("sync-still"));
+    }
+
+    /// Local HTTP upstream for capture-proxy tests: always 200 HTML.
+    #[cfg(unix)]
+    async fn start_proxy_upstream() -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = stream.read(&mut buf).await;
+                    let body = "<html><body>captured-by-bash-proxy</body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_command_traffic_is_captured_by_the_per_command_proxy() {
+        use crate::traffic::{TrafficConfig, TrafficFilter, TrafficState, TrafficStore};
+        let upstream = start_proxy_upstream().await;
+        let store = Arc::new(TrafficStore::new(TrafficConfig::default()));
+        let dir = TestDir::new();
+        let mut ctx = dir.ctx(10_000, 30_000);
+        ctx.caller_id = Some("agent-t".to_string());
+        ctx.session_id = Some("sess-bash".to_string());
+        ctx.project_id = Some("proj-bash".to_string());
+        ctx.traffic = Some(Arc::clone(&store));
+
+        let url = format!("http://{upstream}/from-bash");
+        let result = BashTool::new()
+            .call(json!({"command": format!("curl -s {url}")}), &ctx)
+            .await
+            .unwrap();
+        assert!(!result.is_error, "content: {}", result.content);
+        assert!(
+            result.content.contains("captured-by-bash-proxy"),
+            "content: {}",
+            result.content
+        );
+
+        let rows = store.query(&TrafficFilter::default());
+        assert_eq!(rows.len(), 1, "one proxied request recorded: {rows:?}");
+        let s = &rows[0];
+        assert_eq!(s.source, "agent");
+        assert_eq!(s.owner.as_deref(), Some("agent-t:bash-proxy"));
+        assert_eq!(s.session_id.as_deref(), Some("sess-bash"));
+        assert_eq!(s.project_id.as_deref(), Some("proj-bash"));
+        assert_eq!(s.method, "GET");
+        assert_eq!(s.url, url);
+        assert_eq!(s.status, Some(200));
+        assert_eq!(s.resource_type.as_deref(), Some("Document"));
+        assert_eq!(s.state, TrafficState::Complete);
+
+        // Without a traffic store (CLI-like context) the command still works and records nothing.
+        let plain_ctx = dir.ctx(10_000, 30_000);
+        let plain = BashTool::new()
+            .call(json!({"command": format!("curl -s http://{upstream}/no-store")}), &plain_ctx)
+            .await
+            .unwrap();
+        assert!(!plain.is_error, "content: {}", plain.content);
+        assert!(plain.content.contains("captured-by-bash-proxy"));
+        assert_eq!(
+            store.query(&TrafficFilter::default()).len(),
+            1,
+            "context without a traffic store must not capture"
+        );
     }
 }

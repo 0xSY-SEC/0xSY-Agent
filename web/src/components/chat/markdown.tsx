@@ -157,6 +157,18 @@ const markdownComponents: Components = {
   ),
 };
 
+const REMARK_PLUGINS = [remarkGfm];
+/** Minimum interval between Markdown re-parses while text is streaming. */
+const STREAM_RENDER_INTERVAL_MS = 120;
+
+const MarkdownBody = React.memo(function MarkdownBody({ text }: { text: string }) {
+  return (
+    <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={markdownComponents}>
+      {text}
+    </ReactMarkdown>
+  );
+});
+
 export const Markdown = React.memo(function Markdown({
   text,
   streaming = false,
@@ -164,11 +176,52 @@ export const Markdown = React.memo(function Markdown({
   text: string;
   streaming?: boolean;
 }) {
+  const [throttledText, setThrottledText] = React.useState(text);
+  const latestTextRef = React.useRef(text);
+  latestTextRef.current = text;
+  const lastPaintRef = React.useRef(0);
+  const timerRef = React.useRef<number | null>(null);
+
+  // While streaming, re-parse Markdown at most every STREAM_RENDER_INTERVAL_MS; the final
+  // non-streaming text always renders immediately and exactly.
+  React.useEffect(() => {
+    if (!streaming) {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      setThrottledText((prev) => (prev === text ? prev : text));
+      return;
+    }
+    if (throttledText === text) return;
+    const now = Date.now();
+    const elapsed = now - lastPaintRef.current;
+    if (elapsed >= STREAM_RENDER_INTERVAL_MS) {
+      lastPaintRef.current = now;
+      setThrottledText(text);
+      return;
+    }
+    if (timerRef.current === null) {
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        lastPaintRef.current = Date.now();
+        setThrottledText(latestTextRef.current);
+      }, STREAM_RENDER_INTERVAL_MS - elapsed);
+    }
+  }, [text, streaming, throttledText]);
+
+  React.useEffect(
+    () => () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  const displayText = streaming ? throttledText : text;
+
   return (
     <div className={cn("min-w-0 text-sm text-foreground", streaming && "oxsy-streaming")}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
-        {text}
-      </ReactMarkdown>
+      <MarkdownBody text={displayText} />
     </div>
   );
 });

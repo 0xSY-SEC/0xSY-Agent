@@ -1071,7 +1071,7 @@ class UISuite:
                     # 空状态必须等首屏 loading 结束（「选择一条请求查看详情」「正在加载流量」在加载期也会显示，不能作为就绪信号）
                     if page.get_by_text("正在加载流量", exact=False).count() > 0:
                         return False
-                    for txt in ("还没有捕获到浏览器流量", "没有匹配的请求"):
+                    for txt in ("暂无流量", "没有匹配的请求"):
                         try:
                             if page.get_by_text(txt, exact=False).first.is_visible():
                                 return True

@@ -21,7 +21,7 @@
 use crate::agents::registry::GENERAL_PURPOSE_AGENT;
 use crate::agents::runtime::{SubagentOptions, run_subagent};
 use crate::skills::definition::{SkillContext, SkillDefinition};
-use crate::skills::expansion::expand_skill_with_shell;
+use crate::skills::expansion::expand_skill_with_shell_with_traffic;
 use crate::skills::registry::SkillRegistry;
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
 use crate::tools::util::input_schema_for;
@@ -161,7 +161,14 @@ impl Tool for SkillTool {
             return Ok(self.call_fork(skill, parsed.args.as_deref(), ctx).await);
         }
 
-        let mut expanded = expand_skill_with_shell(skill, parsed.args.as_deref(), &ctx.cwd).await;
+        let shell_traffic = crate::tools::bash::shell_traffic_from_ctx(ctx);
+        let mut expanded = expand_skill_with_shell_with_traffic(
+            skill,
+            parsed.args.as_deref(),
+            &ctx.cwd,
+            shell_traffic.as_ref(),
+        )
+        .await;
         // When invoked through the agent loop, a valid `effort` frontmatter value is also
         // applied to the live `AgentContext::reasoning_effort` by the loop itself.
         if let Some(note) = crate::skills::expansion::invalid_effort_note(skill) {
@@ -221,7 +228,8 @@ impl SkillTool {
             }
         };
 
-        let prompt = expand_skill_with_shell(skill, args, &ctx.cwd).await;
+        let shell_traffic = crate::tools::bash::shell_traffic_from_ctx(ctx);
+        let prompt = expand_skill_with_shell_with_traffic(skill, args, &ctx.cwd, shell_traffic.as_ref()).await;
         let allowed_tools = (!skill.allowed_tools.is_empty()).then(|| skill.allowed_tools.clone());
         let options = SubagentOptions {
             description: format!("skill {}", skill.name),

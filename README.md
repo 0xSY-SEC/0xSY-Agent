@@ -40,7 +40,7 @@
 |---|---|
 | 目标与范围管理 | 项目化工作区：每个项目独立工作目录、会话、漏洞、流量、站点地图与长期记忆；支持「当前项目 / 全部项目 / 未归属」数据视图 |
 | 信息收集与资产发现 | 浏览器自动化（真实 Chrome、共享登录态）、多源 `web_search` / `web_fetch`、JS URL 路径路线图（从打包 JS 提取隐藏接口与参数） |
-| 接口枚举与抓包 | 浏览器流量自动抓包（HTTP/HTTPS、WebSocket 帧、multipart 上传回补）、SSE 实时流、HAR 1.2 导出、cURL / Python 导出 |
+| 接口枚举与抓包 | 浏览器流量自动抓包（HTTP/HTTPS、WebSocket 帧、multipart 上传回补）与 Agent 流量（`web_fetch` / `bash` / skill shell 代理）统一入库、SSE 实时流、HAR 1.2 导出、cURL / Python 导出 |
 | 漏洞探测与验证 | 主 Agent 规划并派发子 Agent 并行执行；`browser`、`bash`、`traffic_replay`（改方法/URL/Header/Body 重放）与 `traffic_annotate` 记录测试结论 |
 | 登录 / 验证码 / 滑块 | 人机接管（HITL）：CDP 实时投屏 + 鼠标/键盘/粘贴转发，人工处理后交还 Agent 继续 |
 | 证据与结论沉淀 | 漏洞库 `/vulns/`：11 类漏洞 × 4 种结论、参数/Payload/证据/关联流量、手动记录（url 模式）、实时 SSE 看板、分面计数与筛选 |
@@ -94,7 +94,8 @@ flowchart LR
 - **实测结论**：主 Agent 在 A 标签点按钮的同时后台子 Agent 在 B 标签点按钮，点击时间交错、目标埋点计数精确无串台（`scripts/tab_isolation_e2e.py`）。
 
 ### 3. HTTP 抓包与 Repeater 重放
-- **抓包与实时流**：`TrafficStore` 环形缓冲 + SSE 实时推送 + JSONL 磁盘持久化（重启后恢复历史流量）；支持按 `session_id` / `instance_key` / `owner` / URL / 方法 / 状态码过滤；列表返回 `total` / `has_more` / `skipped`，支持 `unassigned=true` 未归属过滤。
+- **抓包与实时流**：`TrafficStore` 环形缓冲 + SSE 实时推送 + JSONL 磁盘持久化（重启后恢复历史流量）；支持按 `session_id` / `instance_key` / `owner` / `source`（`browser` / `agent` / `repeater`）/ URL / 方法 / 状态码过滤，`q` 同时匹配 URL、路径、方法、Host、Owner 与来源前缀；列表返回 `total` / `has_more` / `skipped`，支持 `unassigned=true` 未归属过滤。
+- **Agent 流量接入同一流量库**：`web_fetch` 的真实网络请求与 `bash` / skill 内嵌 shell 的 HTTP(S) 请求也写入 `TrafficStore`（`source="agent"`，`owner` 形如 `{caller_id}:web-fetch` / `{caller_id}:bash-proxy`，携带 `session_id` / `project_id`）；`bash` / skill shell 通过按次绑定 `127.0.0.1:0` 的本地捕获代理注入 `HTTP(S)_PROXY` / `ALL_PROXY` / `NO_PROXY`（HTTP 完整捕获请求/响应与状态码，HTTPS `CONNECT` 仅记录 `host:port` 元数据；`Authorization`/`Cookie` 等凭据头脱敏，云元数据与自环目标拦截）。Agent 流量与浏览器/重放共享 SSE、HAR（`_source` / `_owner` 扩展字段）、来源精确过滤与站点地图（仅 `Document` 入图，`CONNECT` 不入图）。
 - **Repeater 重放**：支持 `reqwest`（纯 HTTP 重发）与 `browser`（浏览器上下文重发）双引擎，API 与工具双通道可用；支持 `body_encoding: "text" | "base64"`（二进制 / multipart 原样重放）；未抓到正文或 `body_partial` 的不完整请求体拒绝原样重放（400 提示显式 `body` 覆盖），继承 body 与原始 `Content-Length` 不一致时中止而不是静默发送残缺请求。
 - **重定向安全**：`reqwest` 引擎手动逐跳跟随（最多 10 跳），每一跳重新执行 URL 策略校验（私有/回环/链路本地/元数据地址、scheme、端口等），标准 3xx 方法语义与跨 origin 去凭据头；`browser` 引擎使用 `redirect: "manual"`，遇到重定向返回 403 提示改用 `reqwest`。
 - **导出与协议细节**：一键导出完整 HAR 1.2、复制 cURL / Python 请求脚本（正确处理 base64 请求体）；WebSocket 连接与帧（`traffic_ws`）查看；响应图片多模态展示。
@@ -309,7 +310,7 @@ flowchart TD
 | `/projects/` | 项目 | 项目管理与项目工作区：项目卡片/统计（会话数、漏洞数、流量数）、新建/编辑/删除（非空 force 确认）、进入项目后按项目工作目录与数据筛选 |
 | `/files/` | 文件 | 当前项目工作目录只读浏览：项目选择、面包屑与上一级、目录筛选、图标/大小/符号链接标记；右侧预览 Markdown/文本、二进制提示、截断提示与复制路径 |
 | `/chat/` | 对话 | Markdown/GFM 渲染、思维链时间线、工具调用链（运行中异步子 Agent 显示「子 Agent 运行中」）、模型与推理档位选择、附件多模态、子 Agent 胶囊与对话抽屉（运行中轮询部分 transcript、优先展示完整 transcript）、内嵌流量面板、`ContextMeter`、搜索/重命名/Fork/重试/中断恢复、可拖动「路径路线图」浮窗 |
-| `/traffic/` | 流量 | 全量抓包表格与实时 SSE、项目筛选（当前/全部/未归属）、筛选、请求/响应查看、Repeater、复制 cURL/Python、按项目导出 HAR、WS 帧、「发给 Agent 分析」；AI 漏洞标注 chips、结论/类型筛选与详情「AI 测试记录」 |
+| `/traffic/` | 流量 | 全量抓包表格与实时 SSE、项目筛选（当前/全部/未归属）、来源筛选（浏览器 / Agent / Repeater，服务端 `source` 过滤）、请求/响应查看、Repeater、复制 cURL/Python、按项目与筛选导出 HAR（含 `_source`/`_owner`）、WS 帧、「发给 Agent 分析」；AI 漏洞标注 chips、结论/类型筛选与详情「AI 测试记录」 |
 | `/vulns/` | 漏洞库 | AI 写入的漏洞/测试结论实时看板：项目筛选与项目徽标、统计卡（已确认/可疑/未发现/跳过）、结论/类型/会话/未归属/搜索筛选、分面计数、证据与 Payload 详情抽屉、关联流量跳转、实时 SSE 与删除/改结论 |
 | `/agents/` | Agents | 查看内置与自定义子 Agent 定义（提示词、工具白名单、模型等） |
 | `/skills/` | 技能 | 查看可用 Skill 清单与说明 |
@@ -576,7 +577,7 @@ cd ..
 ## 测试与验收
 
 ```bash
-# 1. Rust 全量单元与集成测试（当前主干 1092 lib + 3 bin = 1095 测试全绿，全部离线 mock 不依赖外网）
+# 1. Rust 全量单元与集成测试（当前主干 1106 lib + 3 bin = 1109 测试全绿，全部离线 mock 不依赖外网）
 cargo test
 
 # 2. Sidecar Python 冒烟测试（Linux/WSL，需先 uv sync）
@@ -635,6 +636,7 @@ cd web && npm ci && npm run typecheck && npm run lint
 - [x] 主 Agent 任务计划可视化（`update_plan` + 前端编号清单/进度）、网络/攻击拓扑图（`update_topology` + 路径图「网络拓扑」视图）、子 Agent 轮数可配置（`max_turns` / `subagent_max_turns`）、跨项目会话跳转刷新/历史丢失修复
 - [x] 共享黑板 `blackboard` 工具（主/子 Agent 互通主机/凭据/漏洞/flag/结论，侧栏「黑板」页签查看）、静态资源缓存头（hash 资产 immutable / HTML·RSC no-store）与运行中刷新流式内容对账
 - [x] 后台子 Agent 实时状态（`session_id`、运行中累计轮次/Tokens、部分 transcript、`task_output` 实时字段）、任务详情 Agent 专属展示与 SubagentSheet 部分 transcript 轮询、当前项目文件浏览 `/files/`（路径穿越/符号链接逃逸防护）、长期记忆多目标提醒
+- [x] Agent 流量接入流量库（`TrafficStore::record_exchange`、`web_fetch` 录制、`bash`/skill shell 本地捕获代理、`source` 精确过滤与 HAR `_source`/`_owner`、站点地图仅摄取 Agent Document）与前端流式渲染/投屏性能优化（SSE delta 50ms 合批、memo 化、Markdown 节流、投屏丢帧与隐藏暂停）
 - [ ] 路线图思维链完整图模式（`ThoughtNode` 思考气泡 / `AgentActionNode` / 推理连线 / 时间回放）、SourceMap 源码还原与路径字典导出
 - [ ] 渗透实战深度扩展（抓包规则引擎、自动化 payload 联动、漏洞报告导出与复测对比）
 

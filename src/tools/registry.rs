@@ -425,6 +425,7 @@ mod tests {
             skills: None,
             tasks: None,
             tools: None,
+            traffic: None,
         };
         let result = tool.call(serde_json::json!({"text": "hello"}), &ctx).await.unwrap();
         assert_eq!(result.content, "hello");

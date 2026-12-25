@@ -298,7 +298,7 @@ const ChainBlock = React.memo(
     sameToolList(prev.tools, next.tools),
 );
 
-export function ChatTranscript({
+export const ChatTranscript = React.memo(function ChatTranscript({
   items,
   phase,
   running,
@@ -417,4 +417,4 @@ export function ChatTranscript({
       </Dialog>
     </>
   );
-}
+});

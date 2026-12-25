@@ -30,7 +30,7 @@ use crate::agents::AgentRegistry;
 use crate::core::AgentEvent;
 use crate::session;
 use crate::session_meta::{self, AttachmentInput};
-use crate::skills::{SkillRegistry, expand_slash_command};
+use crate::skills::{SkillRegistry, expand_slash_command_with_traffic};
 use crate::tasks::TaskState;
 use anthropic::types::messages::{ContentBlockParam, MessageContentParam, MessageParam};
 use axum::extract::rejection::JsonRejection;
@@ -1064,9 +1064,21 @@ async fn post_message(
         let meta = session_meta::load(&state.session_dir, &id);
         let effective_cwd = state.effective_session_cwd(meta.as_ref());
         let skills = SkillRegistry::new(&effective_cwd);
-        let expanded = expand_slash_command(&skills, &effective_cwd, &content)
-            .await
-            .unwrap_or(content);
+        let project_id = state.session_project_id(meta.as_ref());
+        let shell_traffic = crate::traffic::proxy::ShellTraffic::from_store(
+            Arc::clone(&state.traffic),
+            Some("main"),
+            Some(&id),
+            project_id.as_deref(),
+        );
+        let expanded = expand_slash_command_with_traffic(
+            &skills,
+            &effective_cwd,
+            &content,
+            shell_traffic.as_ref(),
+        )
+        .await
+        .unwrap_or(content);
         match mode {
             MessageMode::Queue => {
                 slot.inbox.lock().await.push(expanded.clone());
@@ -1144,7 +1156,15 @@ async fn post_message(
         );
         return Json(json!({ "accepted": "started", "session_id": id })).into_response();
     }
-    let expanded = match expand_slash_command(&ctx.skills, &ctx.cwd, &content).await {
+    let shell_traffic = crate::tools::bash::shell_traffic_from_ctx(&ctx.tool_ctx);
+    let expanded = match expand_slash_command_with_traffic(
+        &ctx.skills,
+        &ctx.cwd,
+        &content,
+        shell_traffic.as_ref(),
+    )
+    .await
+    {
         Some(expanded) => expanded,
         None => content,
     };

@@ -456,6 +456,7 @@ mod tests {
             skills: None,
             tasks: Some(Arc::clone(&registry)),
             tools: None,
+            traffic: None,
         };
         (ctx, registry)
     }
@@ -713,6 +714,7 @@ mod tests {
                 skills: None,
                 tasks: Some(Arc::clone(&registry)),
                 tools: None,
+                traffic: None,
             };
             Self { dir, task_ids: Vec::new(), ctx, registry }
         }

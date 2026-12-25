@@ -33,6 +33,7 @@
 use crate::core::context::AgentContext;
 use crate::skills::definition::{SkillContext, SkillDefinition};
 use crate::skills::registry::SkillRegistry;
+use crate::traffic::proxy::{ShellTraffic, TrafficProxy, apply_proxy_env};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -117,7 +118,18 @@ pub async fn expand_skill_with_shell(
     args: Option<&str>,
     cwd: &Path,
 ) -> String {
-    expand_text_with_shell(&skill.body, args, cwd, SHELL_EMBED_TIMEOUT).await
+    expand_skill_with_shell_with_traffic(skill, args, cwd, None).await
+}
+
+/// Like [`expand_skill_with_shell`] but injects the per-command capture proxy when a
+/// [`ShellTraffic`] handle is available (bash/skill shell traffic recording).
+pub async fn expand_skill_with_shell_with_traffic(
+    skill: &SkillDefinition,
+    args: Option<&str>,
+    cwd: &Path,
+    traffic: Option<&ShellTraffic>,
+) -> String {
+    expand_text_with_shell(&skill.body, args, cwd, SHELL_EMBED_TIMEOUT, traffic).await
 }
 
 /// Resolve `input` as a user slash invocation (`/<name> [args]`).
@@ -132,6 +144,17 @@ pub async fn expand_slash_command(
     cwd: &Path,
     input: &str,
 ) -> Option<String> {
+    expand_slash_command_with_traffic(skills, cwd, input, None).await
+}
+
+/// Like [`expand_slash_command`] but passes a shell-traffic capture handle to any embedded
+/// shell commands (Web runs inject the shared `TrafficStore`; CLI passes `None`).
+pub async fn expand_slash_command_with_traffic(
+    skills: &SkillRegistry,
+    cwd: &Path,
+    input: &str,
+    traffic: Option<&ShellTraffic>,
+) -> Option<String> {
     if let Some((name, args)) = parse_slash_invocation(input)
         && let Some(skill) = skills.get(name)
         && skill.user_invocable
@@ -143,7 +166,7 @@ pub async fn expand_slash_command(
             return Some(fork_slash_notice(skill, args));
         }
         let args = (!args.is_empty()).then_some(args);
-        let mut expanded = expand_skill_with_shell(skill, args, cwd).await;
+        let mut expanded = expand_skill_with_shell_with_traffic(skill, args, cwd, traffic).await;
         if skill.context == SkillContext::Inline
             && let Some(note) = invalid_effort_note(skill)
         {
@@ -408,6 +431,7 @@ async fn expand_text_with_shell(
     args: Option<&str>,
     cwd: &Path,
     timeout: Duration,
+    traffic: Option<&ShellTraffic>,
 ) -> String {
     let chars: Vec<char> = body.chars().collect();
     let fences = find_fenced_code_ranges(&chars);
@@ -444,7 +468,7 @@ async fn expand_text_with_shell(
             pending.clear();
             if !command.is_empty() {
                 let command = expand_shell_command_arguments(command, args);
-                out.push_str(&run_shell_embedding(&command, cwd, timeout, args).await);
+                out.push_str(&run_shell_embedding(&command, cwd, timeout, args, traffic).await);
             }
             i = close + 1;
             last_embed_end = Some(i);
@@ -637,8 +661,9 @@ async fn run_shell_embedding(
     cwd: &Path,
     timeout: Duration,
     args: Option<&str>,
+    traffic: Option<&ShellTraffic>,
 ) -> String {
-    match run_embedded_shell_with_args(command, cwd, timeout, args).await {
+    match run_embedded_shell_with_args(command, cwd, timeout, args, traffic).await {
         Ok(stdout) => stdout,
         Err(marker) => marker,
     }
@@ -652,7 +677,7 @@ async fn run_embedded_shell(
     cwd: &Path,
     timeout: Duration,
 ) -> Result<String, String> {
-    run_embedded_shell_with_args(command, cwd, timeout, None).await
+    run_embedded_shell_with_args(command, cwd, timeout, None, None).await
 }
 
 async fn run_embedded_shell_with_args(
@@ -660,9 +685,22 @@ async fn run_embedded_shell_with_args(
     cwd: &Path,
     timeout: Duration,
     args: Option<&str>,
+    traffic: Option<&ShellTraffic>,
 ) -> Result<String, String> {
-    let mut cmd = shell_command(command, cwd, args);
-    let mut child = cmd.spawn().map_err(|err| format!("[shell command failed: {err}]"))?;
+    let proxy = match traffic {
+        Some(t) => t.start_proxy().await,
+        None => None,
+    };
+    let mut cmd = shell_command(command, cwd, args, proxy.as_ref());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            if let Some(p) = proxy {
+                p.shutdown().await;
+            }
+            return Err(format!("[shell command failed: {err}]"));
+        }
+    };
     let mut stdout_pipe = child.stdout.take().expect("embedded shell stdout is piped");
     let mut stderr_pipe = child.stderr.take().expect("embedded shell stderr is piped");
 
@@ -677,7 +715,7 @@ async fn run_embedded_shell_with_args(
         buf
     });
 
-    match tokio::time::timeout(timeout, child.wait()).await {
+    let result = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => {
             let stdout = collect_pipe(stdout_task).await;
             let stderr = collect_pipe(stderr_task).await;
@@ -708,13 +746,22 @@ async fn run_embedded_shell_with_args(
                 format_timeout_label(timeout)
             ))
         }
+    };
+    if let Some(p) = proxy {
+        p.shutdown().await;
     }
+    result
 }
 
 /// Build the platform shell command (`bash -lc` on Unix with its own process group, `cmd /C`
 /// on Windows), wired to piped stdio with the shared sensitive-env filter applied. The
 /// expanded skill arguments are exported as `OXSY_ARGUMENTS` and `OXSY_ARG_1`..`OXSY_ARG_9`.
-fn shell_command(command: &str, cwd: &Path, args: Option<&str>) -> tokio::process::Command {
+fn shell_command(
+    command: &str,
+    cwd: &Path,
+    args: Option<&str>,
+    proxy: Option<&TrafficProxy>,
+) -> tokio::process::Command {
     #[cfg(unix)]
     let mut cmd = {
         let mut cmd = tokio::process::Command::new("bash");
@@ -735,6 +782,10 @@ fn shell_command(command: &str, cwd: &Path, args: Option<&str>) -> tokio::proces
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::tools::bash::apply_env_filter(&mut cmd);
+    // Inject the per-command capture proxy after the env filter.
+    if let Some(proxy) = proxy {
+        apply_proxy_env(&mut cmd, proxy);
+    }
     // Set the skill argument variables after the shared env filter (which clears the child
     // environment and re-adds only non-sensitive parent vars).
     cmd.env("OXSY_ARGUMENTS", raw_args);
@@ -1163,5 +1214,54 @@ api[!`printenv ANTHROPIC_API_KEY || true`]",
         assert!(slash_command_effort(&registry, "/bad go").is_none());
         let bad_expanded = expand_slash_command(&registry, dir.path(), "/bad").await.unwrap();
         assert!(bad_expanded.contains("invalid effort `wrong`"), "{bad_expanded}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skill_shell_embed_traffic_is_captured_by_the_proxy() {
+        use crate::traffic::proxy::ShellTraffic;
+        use crate::traffic::{TrafficConfig, TrafficFilter, TrafficStore};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = stream.read(&mut buf).await;
+                    let body = "skill-shell-proxy-ok";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let store = Arc::new(TrafficStore::new(TrafficConfig::default()));
+        let traffic = ShellTraffic::from_store(
+            Arc::clone(&store),
+            Some("main"),
+            Some("sess-skill"),
+            Some("proj-skill"),
+        )
+        .expect("enabled store yields a handle");
+        let dir = TempDir::new("skilltraffic");
+        let skill = skill_with(&format!("Out: !`curl -s http://{upstream}/from-skill`"));
+        let expanded = expand_skill_with_shell_with_traffic(&skill, None, dir.path(), Some(&traffic)).await;
+        assert_eq!(expanded, "Out: skill-shell-proxy-ok");
+
+        let rows = store.query(&TrafficFilter::default());
+        assert_eq!(rows.len(), 1, "one skill shell request recorded: {rows:?}");
+        let s = &rows[0];
+        assert_eq!(s.source, "agent");
+        assert_eq!(s.owner.as_deref(), Some("main:bash-proxy"));
+        assert_eq!(s.session_id.as_deref(), Some("sess-skill"));
+        assert_eq!(s.project_id.as_deref(), Some("proj-skill"));
+        assert_eq!(s.url, format!("http://{upstream}/from-skill"));
+        assert_eq!(s.status, Some(200));
     }
 }

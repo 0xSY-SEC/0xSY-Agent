@@ -27,7 +27,7 @@ import {
 } from "@/lib/subagent";
 import { toolVisual } from "@/lib/tool-meta";
 import type { SubagentChildren, ToolItem } from "@/lib/types";
-import { cn, copyText, prettyJson } from "@/lib/utils";
+import { cn, copyText, countChars, prettyJson } from "@/lib/utils";
 import { ToolScreenshotStrip } from "./tool-screenshots";
 
 export function CopyIconButton({ text, label }: { text: string; label: string }) {
@@ -98,21 +98,19 @@ function summarizeAgentRow(item: ToolItem, children: SubagentChildren | undefine
   if (!children || !hasChildTimeline(children)) return null;
   const agentType = getSubagentAgentType(item);
   const count = getSubagentChildToolCount(children);
-  const chain = getSubagentToolChain(children);
-  const thinkingCount = children.items.reduce(
-    (sum, child) => sum + (child.kind === "thinking" ? Array.from(child.text).length : 0),
-    0,
-  );
-  const textCount = children.items.reduce(
-    (sum, child) => sum + (child.kind === "text" ? Array.from(child.text).length : 0),
-    0,
-  );
+  const chain = count > 0 ? getSubagentToolChain(children) : "";
   const thinking = children.items.some((child) => child.kind === "thinking" && Boolean(child.streaming));
   const parts: string[] = [];
   if (count > 0) {
     parts.push(`${count} 个子调用`);
     if (chain) parts.push(chain);
   } else {
+    let thinkingCount = 0;
+    let textCount = 0;
+    for (const child of children.items) {
+      if (child.kind === "thinking") thinkingCount += countChars(child.text);
+      else if (child.kind === "text") textCount += countChars(child.text);
+    }
     if (thinkingCount > 0) parts.push(`思考 ${thinkingCount} 字`);
     if (textCount > 0) parts.push(`输出 ${textCount} 字`);
   }

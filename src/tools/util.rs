@@ -256,6 +256,7 @@ pub(crate) mod test_support {
                 skills: None,
                 tasks: None,
                 tools: None,
+                traffic: None,
             }
         }
     }

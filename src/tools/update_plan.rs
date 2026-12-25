@@ -171,6 +171,7 @@ mod tests {
             skills: None,
             tasks: None,
             tools: None,
+            traffic: None,
         }
     }
 

@@ -86,6 +86,8 @@ export type RunAction =
   /** `clientId` is optional: when a response omits `client_id`, fall back to the newest pending bubble. */
   | { type: "accepted"; clientId?: string; accepted: "started" | "queued" }
   | { type: "event"; event: SseEvent }
+  /** Apply several events in order (used to flush a coalesced delta batch in one render). */
+  | { type: "events"; events: SseEvent[] }
   | { type: "fail"; message: string; clientId?: string }
   /** Replace the timeline with authoritative history, keeping unconfirmed local user bubbles. */
   | { type: "reconcile"; items: TimelineItem[] }
@@ -127,7 +129,9 @@ function appendAssistantText(
       text: merge ? mergeText(last.text, text) : last.text + text,
       turn: last.turn ?? turn,
     };
-    return [...items.slice(0, -1), updated];
+    const next = items.slice();
+    next[next.length - 1] = updated;
+    return next;
   }
   return [
     ...items,
@@ -275,7 +279,9 @@ function applyThinkingDelta(items: TimelineItem[], text: string, turn: number, r
     const item = items[i];
     if (item.kind === "thinking" && item.live && item.runId === runId && item.turn === turn) {
       const updated: ThinkingItem = { ...item, text: item.text + text, streaming: true };
-      return [...items.slice(0, i), updated, ...items.slice(i + 1)];
+      const next = items.slice();
+      next[i] = updated;
+      return next;
     }
   }
   const item: ThinkingItem = {
@@ -361,8 +367,23 @@ function applyChildEvent(children: SubagentChildren, inner: SubagentInnerEvent):
       const text = typeof inner.text === "string" ? inner.text : "";
       if (!text) return children;
       const turn = turnKey(inner.turn);
-      const items = [...stopChildThinkingStreaming(children.items)];
+      let items = children.items;
+      let copied = false;
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (item.kind === "thinking" && item.streaming) {
+          if (!copied) {
+            items = items.slice();
+            copied = true;
+          }
+          items[i] = { ...item, streaming: false };
+        }
+      }
       const last = items[items.length - 1];
+      if (!copied) {
+        items = items.slice();
+        copied = true;
+      }
       if (last && last.kind === "text" && last.turn === turn) {
         const updated: SubagentChildText = { ...last, text: last.text + text };
         items[items.length - 1] = updated;
@@ -386,16 +407,25 @@ function applyChildEvent(children: SubagentChildren, inner: SubagentInnerEvent):
         }
       }
       if (matched >= 0) {
-        const items = children.items.map((item, index) => {
-          if (index === matched && item.kind === "thinking") {
-            return { ...item, text: item.text + text, streaming: true };
+        let items = children.items;
+        let copied = false;
+        for (let i = 0; i < items.length; i += 1) {
+          const item = items[i];
+          if (i === matched && item.kind === "thinking") {
+            if (!copied) {
+              items = items.slice();
+              copied = true;
+            }
+            items[i] = { ...item, text: item.text + text, streaming: true };
+          } else if (item.kind === "thinking" && item.streaming) {
+            if (!copied) {
+              items = items.slice();
+              copied = true;
+            }
+            items[i] = { ...item, streaming: false };
           }
-          if (item.kind === "thinking" && item.streaming) {
-            return { ...item, streaming: false };
-          }
-          return item;
-        });
-        return { ...children, items };
+        }
+        return copied ? { ...children, items } : children;
       }
       const items = stopChildThinkingStreaming(children.items);
       const thinking: SubagentChildThinking = {
@@ -796,36 +826,51 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
       if (!parentId || !inner || typeof inner.type !== "string" || !CHILD_EVENT_TYPES.has(inner.type)) {
         return state;
       }
+      if (
+        (inner.type === "text_delta" || inner.type === "thinking_delta") &&
+        (typeof inner.text !== "string" || !inner.text)
+      ) {
+        return state;
+      }
       const now = Date.now();
       const agentName = typeof event.agent_name === "string" && event.agent_name ? event.agent_name : undefined;
       const agentId = typeof event.agent_id === "string" && event.agent_id ? event.agent_id : undefined;
-      const items = [...state.items];
-      const index = findToolIndex(items, parentId);
+      const index = findToolIndex(state.items, parentId);
       if (index >= 0) {
-        const prev = items[index] as ToolItem;
+        const prev = state.items[index] as ToolItem;
         const base = prev.children ?? emptyChildren(undefined, undefined, now);
-        const withMeta: SubagentChildren = {
-          ...base,
-          agentName: agentName ?? base.agentName,
-          agentId: agentId ?? base.agentId,
-          startedAt: base.startedAt ?? now,
-        };
-        items[index] = { ...prev, children: applyChildEvent(withMeta, inner) };
-      } else {
-        // Child frames may race the parent's `tool_use_start` inside the same run (parallel tool
-        // batches); create the node by id so early events are kept. The chat page already drops
-        // late frames for unknown parents while idle, so this placeholder is always run-scoped.
-        const base = emptyChildren(agentName, agentId, now);
-        items.push({
-          kind: "tool",
-          id: parentId,
-          name: "agent",
-          input: {},
-          status: "running",
-          live: true,
-          children: applyChildEvent(base, inner),
-        });
+        const applied = applyChildEvent(base, inner);
+        const needsMeta =
+          (agentName !== undefined && agentName !== base.agentName) ||
+          (agentId !== undefined && agentId !== base.agentId) ||
+          base.startedAt === undefined;
+        const nextChildren: SubagentChildren = needsMeta
+          ? {
+              ...applied,
+              agentName: agentName ?? applied.agentName,
+              agentId: agentId ?? applied.agentId,
+              startedAt: applied.startedAt ?? now,
+            }
+          : applied;
+        if (nextChildren === prev.children) return state;
+        const items = state.items.slice();
+        items[index] = { ...prev, children: nextChildren };
+        return { ...state, items };
       }
+      // Child frames may race the parent's `tool_use_start` inside the same run (parallel tool
+      // batches); create the node by id so early events are kept. The chat page already drops
+      // late frames for unknown parents while idle, so this placeholder is always run-scoped.
+      const base = emptyChildren(agentName, agentId, now);
+      const items = state.items.slice();
+      items.push({
+        kind: "tool",
+        id: parentId,
+        name: "agent",
+        input: {},
+        status: "running",
+        live: true,
+        children: applyChildEvent(base, inner),
+      });
       return { ...state, items };
     }
 
@@ -872,6 +917,78 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
       // Unknown / future event types are ignored for forward compatibility.
       return state;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Delta batching helpers
+// ---------------------------------------------------------------------------
+
+function eventText(event: SseEvent): string {
+  if (event.type === "thinking_delta" || event.type === "text_delta") {
+    return typeof event.text === "string" ? event.text : "";
+  }
+  if (
+    event.type === "subagent_event" &&
+    event.event &&
+    (event.event.type === "thinking_delta" || event.event.type === "text_delta")
+  ) {
+    return typeof event.event.text === "string" ? event.event.text : "";
+  }
+  return "";
+}
+
+function deltaMergeKey(event: SseEvent): string | null {
+  if (event.type === "thinking_delta" || event.type === "text_delta") {
+    const runId = typeof event.run_id === "string" ? event.run_id : "";
+    return `${event.type}:${runId}:${turnKey(event.turn)}`;
+  }
+  if (event.type === "subagent_event" && event.event) {
+    const inner = event.event;
+    if (inner.type === "thinking_delta" || inner.type === "text_delta") {
+      const runId = typeof event.run_id === "string" ? event.run_id : "";
+      const parentId = typeof event.parent_tool_use_id === "string" ? event.parent_tool_use_id : "";
+      return `subagent:${runId}:${parentId}:${inner.type}:${turnKey(inner.turn)}`;
+    }
+  }
+  return null;
+}
+
+function mergeDeltaEvent(prev: SseEvent, next: SseEvent): SseEvent {
+  const text = eventText(prev) + eventText(next);
+  if ((prev.type === "thinking_delta" || prev.type === "text_delta") && prev.type === next.type) {
+    return { ...prev, text };
+  }
+  if (prev.type === "subagent_event" && next.type === "subagent_event" && prev.event && next.event) {
+    return {
+      ...prev,
+      agent_name: next.agent_name ?? prev.agent_name,
+      agent_id: next.agent_id ?? prev.agent_id,
+      event: { ...prev.event, text } as SubagentInnerEvent,
+    };
+  }
+  return next;
+}
+
+/** Coalesce adjacent same-target text/thinking deltas so a batch applies as one reducer step. */
+export function coalesceDeltaEvents(events: SseEvent[]): SseEvent[] {
+  if (events.length <= 1) return events;
+  const out: SseEvent[] = [];
+  for (const event of events) {
+    const prev = out[out.length - 1];
+    const key = deltaMergeKey(event);
+    if (prev && key !== null && deltaMergeKey(prev) === key) {
+      out[out.length - 1] = mergeDeltaEvent(prev, event);
+    } else {
+      out.push(event);
+    }
+  }
+  return out;
+}
+
+function applyEvents(state: RunState, events: SseEvent[]): RunState {
+  let next = state;
+  for (const event of coalesceDeltaEvents(events)) next = applyEvent(next, event);
+  return next;
 }
 
 export function runReducer(state: RunState, action: RunAction): RunState {
@@ -963,6 +1080,8 @@ export function runReducer(state: RunState, action: RunAction): RunState {
     }
     case "event":
       return applyEvent(state, action.event);
+    case "events":
+      return applyEvents(state, action.events);
     default:
       return state;
   }

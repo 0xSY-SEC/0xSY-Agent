@@ -23,13 +23,20 @@ import {
   isTrafficRequestBodyLikelyUncaptured,
   isWebSocketTraffic,
   methodBadgeClass,
+  normalizeTrafficSource,
   replayTraffic,
   shortTrafficOwner,
   statusColorClass,
+  TRAFFIC_SOURCE_FILTER_OPTIONS,
   type TrafficDetail,
+  type TrafficSourceFilter,
   type TrafficSummary,
   trafficBodyBytes,
   trafficOwnerDotClass,
+  trafficSourceBadgeClass,
+  trafficSourceLabel,
+  trafficSourceMatchesQuery,
+  trafficSourceTitle,
   trafficWireBytes,
 } from "@/lib/traffic";
 import { cn, errorMessage } from "@/lib/utils";
@@ -100,6 +107,7 @@ function CompactHeaders({ headers }: { headers: Record<string, string> | undefin
 export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSendToAgent }: ChatTrafficPanelProps) {
   const [scope, setScope] = React.useState<"session" | "all">("session");
   const [ownerFilter, setOwnerFilter] = React.useState("all");
+  const [sourceFilter, setSourceFilter] = React.useState<TrafficSourceFilter>("all");
   const [query, setQuery] = React.useState("");
 
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
@@ -290,19 +298,20 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
     const q = query.trim().toLowerCase();
     const list = scopedEntries.filter((e) => {
       if (ownerFilter !== "all" && e.owner !== ownerFilter) return false;
+      if (sourceFilter !== "all" && normalizeTrafficSource(e.source) !== sourceFilter) return false;
       if (q) {
-        const hay = `${e.url}\n${e.path}\n${e.method}\n${e.host}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        const hay = `${e.url}\n${e.path}\n${e.method}\n${e.host}\n${e.owner ?? ""}`.toLowerCase();
+        if (!hay.includes(q) && !trafficSourceMatchesQuery(e.source, e.owner, q)) return false;
       }
       return true;
     });
     return list.sort((a, b) => b.id - a.id);
-  }, [scopedEntries, ownerFilter, query]);
+  }, [scopedEntries, ownerFilter, sourceFilter, query]);
 
   const fullPageHref =
     scope === "session" && sessionId ? `/traffic/?session_id=${encodeURIComponent(sessionId)}` : "/traffic/";
 
-  const filtersActive = Boolean(query.trim()) || ownerFilter !== "all";
+  const filtersActive = Boolean(query.trim()) || ownerFilter !== "all" || sourceFilter !== "all";
 
   return (
     <div className="flex h-full min-h-0 w-full flex-1 flex-col bg-background" data-testid="chat-traffic-panel">
@@ -376,19 +385,19 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
           </button>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <Select value={ownerFilter} onValueChange={setOwnerFilter}>
             <SelectTrigger
               size="sm"
-              aria-label="来源筛选"
-              title="按流量来源 owner 筛选（主 Agent / 子 Agent）"
+              aria-label="Owner 筛选"
+              title="按流量来源 owner 筛选（主 Agent / 子 Agent / web_fetch / bash 代理）"
               data-testid="chat-traffic-owner-filter"
-              className="h-8 w-[116px] shrink-0 text-xs"
+              className="h-8 w-[108px] shrink-0 text-xs"
             >
-              <SelectValue placeholder="全部来源" />
+              <SelectValue placeholder="全部 Owner" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">全部来源</SelectItem>
+              <SelectItem value="all">全部 Owner</SelectItem>
               {ownerOptions.map((owner) => (
                 <SelectItem key={owner} value={owner} title={owner}>
                   {formatTrafficOwnerLabel(owner)}
@@ -396,12 +405,30 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
               ))}
             </SelectContent>
           </Select>
-          <div className="relative min-w-0 flex-1">
+          <Select value={sourceFilter} onValueChange={(value) => setSourceFilter(value as TrafficSourceFilter)}>
+            <SelectTrigger
+              size="sm"
+              aria-label="流量来源筛选"
+              title="按流量来源筛选（浏览器 / Agent / Repeater）"
+              data-testid="chat-traffic-source-filter"
+              className="h-8 w-[104px] shrink-0 text-xs"
+            >
+              <SelectValue placeholder="全部来源" />
+            </SelectTrigger>
+            <SelectContent>
+              {TRAFFIC_SOURCE_FILTER_OPTIONS.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  {option.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <div className="relative min-w-[120px] flex-1">
             <Search className="pointer-events-none absolute top-1/2 left-2 size-3 -translate-y-1/2 text-muted-foreground" />
             <Input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索 URL / Method"
+              placeholder="搜索 URL / Method / 来源"
               aria-label="搜索面板流量"
               data-testid="chat-traffic-search"
               className="h-8 pl-7 text-xs"
@@ -422,7 +449,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
             {scope === "session" && !sessionId ? (
               <>
                 <p className="text-xs leading-relaxed text-muted-foreground" data-testid="chat-traffic-empty-draft">
-                  发送消息或产生浏览器流量后，这里会实时显示当前会话的请求
+                  发送消息或产生浏览器 / Agent 流量后，这里会实时显示当前会话的请求
                 </p>
                 <Button
                   type="button"
@@ -444,6 +471,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
                   onClick={() => {
                     setQuery("");
                     setOwnerFilter("all");
+                    setSourceFilter("all");
                   }}
                 >
                   重置筛选
@@ -451,7 +479,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
               </>
             ) : (
               <p className="text-xs leading-relaxed text-muted-foreground" data-testid="chat-traffic-empty">
-                让 Agent 用 browser 打开网页后，流量会实时出现在这里（不影响你继续对话）
+                执行浏览器操作、web_fetch 或 bash 命令后，流量会实时出现在这里（不影响你继续对话）
               </p>
             )}
           </div>
@@ -459,6 +487,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
           filteredEntries.map((entry) => {
             const selected = entry.id === selectedId;
             const isWs = isWebSocketTraffic(entry);
+            const source = normalizeTrafficSource(entry.source);
             const bodyBytes = trafficBodyBytes(entry);
             const wireBytes = trafficWireBytes(entry);
             return (
@@ -501,11 +530,17 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
                     max={2}
                     testIdPrefix="chat-traffic-vuln-chip"
                   />
-                  {entry.source === "repeater" ? (
-                    <span className="shrink-0 rounded bg-amber-500/15 px-1 text-[10px] text-amber-700 dark:text-amber-300">
-                      重放
-                    </span>
-                  ) : null}
+                  <span
+                    className={cn(
+                      "shrink-0 rounded border px-1 py-0.5 text-[10px] leading-none font-medium",
+                      trafficSourceBadgeClass(source),
+                    )}
+                    data-testid={`chat-traffic-source-badge-${entry.id}`}
+                    data-source={source}
+                    title={trafficSourceTitle(source, entry.owner)}
+                  >
+                    {trafficSourceLabel(source)}
+                  </span>
                   {entry.owner ? (
                     <span
                       className="inline-flex max-w-[96px] shrink-0 items-center gap-1 truncate font-mono text-[10px] text-muted-foreground"
@@ -534,6 +569,26 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b px-2.5 py-1.5">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px]">
               <span className="font-mono font-semibold">#{selectedId}</span>
+              {detail ? (
+                <span
+                  className={cn(
+                    "shrink-0 rounded border px-1.5 py-0.5 text-[10px] leading-none font-medium",
+                    trafficSourceBadgeClass(detail.source),
+                  )}
+                  data-testid="chat-traffic-detail-source"
+                  data-source={normalizeTrafficSource(detail.source)}
+                  title={
+                    detail.source === "repeater" && detail.replayed_from !== null
+                      ? `由 #${detail.replayed_from} 重放产生`
+                      : trafficSourceTitle(detail.source, detail.owner)
+                  }
+                >
+                  {trafficSourceLabel(detail.source)}
+                  {normalizeTrafficSource(detail.source) === "repeater" && detail.replayed_from !== null
+                    ? ` #${detail.replayed_from}`
+                    : ""}
+                </span>
+              ) : null}
               {detail?.owner ? (
                 <span
                   className="max-w-[120px] truncate rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-700 dark:text-sky-300"

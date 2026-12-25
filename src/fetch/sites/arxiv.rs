@@ -1,7 +1,7 @@
 //! arXiv parser: HTML full text first, Atom export API summary fallback (§4.3.5.3).
 
 use super::{SiteContext, SiteResult, encode_component, non_empty_segments};
-use crate::fetch::{extract, http};
+use crate::fetch::extract;
 use url::Url;
 
 pub fn matches(url: &Url) -> bool {
@@ -56,7 +56,7 @@ pub async fn fetch(ctx: &SiteContext, url: &Url) -> Result<SiteResult, String> {
     let id = extract_arxiv_id(url).ok_or_else(|| "could not extract arXiv paper id".to_string())?;
 
     let html_url = format!("{}/html/{}", ctx.arxiv_html_base.trim_end_matches('/'), id);
-    if let Ok(dl) = http::download(&ctx.client, &html_url, &[]).await
+    if let Ok(dl) = ctx.download(&html_url, &[], Some("Document")).await
         && dl.status == 200
         && dl.is_html()
     {
@@ -86,13 +86,14 @@ pub async fn fetch(ctx: &SiteContext, url: &Url) -> Result<SiteResult, String> {
         ctx.arxiv_api_base.trim_end_matches('/'),
         encode_component(&id)
     );
-    let dl = http::download(
-        &ctx.client,
-        &api_url,
-        &[("Accept".to_string(), "application/atom+xml".to_string())],
-    )
-    .await
-    .map_err(|e| format!("arXiv HTML and Atom API failed ({e})"))?;
+    let dl = ctx
+        .download(
+            &api_url,
+            &[("Accept".to_string(), "application/atom+xml".to_string())],
+            Some("XHR"),
+        )
+        .await
+        .map_err(|e| format!("arXiv HTML and Atom API failed ({e})"))?;
 
     let entry = if let (Some(s), Some(e)) = (dl.text.find("<entry>"), dl.text.rfind("</entry>")) {
         &dl.text[s..e]

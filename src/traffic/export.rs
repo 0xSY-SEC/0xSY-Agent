@@ -207,6 +207,9 @@ pub fn har_entry(detail: &TrafficDetail) -> Value {
 
     json!({
         "startedDateTime": iso8601_from_unix_ms(s.time),
+        // HAR 1.2 `_`-prefixed custom fields: traffic source/owner attribution.
+        "_source": s.source,
+        "_owner": s.owner,
         "time": total,
         "request": req_obj,
         "response": {
@@ -427,6 +430,15 @@ mod tests {
         let d = sample();
         let h = har_entry(&d);
         assert_eq!(h["startedDateTime"], "2023-11-14T22:13:20.123Z");
+        assert_eq!(h["_source"], "browser");
+        assert_eq!(h["_owner"], Value::Null);
+        // Agent traffic attribution exported as HAR `_`-prefixed extension fields.
+        let mut owned = d.clone();
+        owned.summary.source = "agent".into();
+        owned.summary.owner = Some("main:web-fetch".into());
+        let ho = har_entry(&owned);
+        assert_eq!(ho["_source"], "agent");
+        assert_eq!(ho["_owner"], "main:web-fetch");
         assert_eq!(h["response"]["status"], 200);
         assert_eq!(h["response"]["content"]["size"], 5);
         assert_eq!(h["response"]["content"]["body_bytes"], 5);

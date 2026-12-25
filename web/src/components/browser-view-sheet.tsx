@@ -27,6 +27,7 @@ import {
   type BrowserControlMode,
   type BrowserInputEvent,
   type BrowserViewActionParams,
+  type BrowserViewFrameMessage,
   inputModifiers,
   keyEventPayload,
   openBrowserViewStream,
@@ -113,11 +114,89 @@ function buttonName(button: number): "left" | "right" | "middle" | "none" {
   return "none";
 }
 
-export function BrowserViewSheet({ open, onOpenChange, sessionId, browserSession = null }: BrowserViewSheetProps) {
+type FrameSink = ((frame: BrowserViewFrameMessage | null) => void) | null;
+
+/**
+ * Isolated frame viewport: only this subtree re-renders when a new screencast frame is painted,
+ * keeping the surrounding sheet (toolbar, address bar, hints) untouched while frames stream in.
+ */
+function BrowserFrameViewport({
+  watching,
+  sidecarMissing,
+  mode,
+  imgRef,
+  sinkRef,
+  onResumeWatching,
+}: {
+  watching: boolean;
+  sidecarMissing: boolean;
+  mode: BrowserControlMode;
+  imgRef: React.RefObject<HTMLImageElement | null>;
+  sinkRef: { current: FrameSink };
+  onResumeWatching: () => void;
+}) {
+  const [frameSrc, setFrameSrc] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    sinkRef.current = (frame) => {
+      setFrameSrc(frame ? `data:image/jpeg;base64,${frame.data}` : null);
+    };
+    return () => {
+      sinkRef.current = null;
+    };
+  }, [sinkRef]);
+
+  if (watching && frameSrc) {
+    return (
+      // biome-ignore lint/performance/noImgElement: live base64 JPEG screencast stream
+      <img
+        ref={imgRef}
+        src={frameSrc}
+        alt="浏览器实时画面"
+        data-testid="browser-view-frame"
+        draggable={false}
+        className={cn(
+          "block h-auto max-h-full w-auto max-w-full select-none object-contain",
+          mode === "human" ? "cursor-crosshair ring-2 ring-amber-500/70" : "cursor-default",
+        )}
+      />
+    );
+  }
+
+  return (
+    <div className="flex flex-col items-center justify-center gap-2 p-8 text-center text-xs text-zinc-400">
+      {!watching ? (
+        <>
+          <MonitorOff className="size-7 opacity-60" aria-hidden="true" />
+          <p>已停止查看实时画面</p>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={onResumeWatching}
+            className="mt-1 border-zinc-700 bg-zinc-900 text-zinc-100 hover:bg-zinc-800"
+          >
+            继续查看
+          </Button>
+        </>
+      ) : (
+        <>
+          <Loader2 className="size-6 animate-spin" aria-hidden="true" />
+          <p>{sidecarMissing ? "等待浏览器环境准备…" : "正在等待浏览器画面帧…"}</p>
+          <p className="text-[11px] text-zinc-500">可在上方点击「接管浏览器」拉起实例并接管鼠标键盘</p>
+        </>
+      )}
+    </div>
+  );
+}
+
+function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession = null }: BrowserViewSheetProps) {
   const [mode, setMode] = React.useState<BrowserControlMode>("agent");
   const [watching, setWatching] = React.useState(true);
   const [connState, setConnState] = React.useState<StreamConnState>("connecting");
-  const [frame, setFrame] = React.useState<{ data: string; width: number; height: number } | null>(null);
+  const [pageVisible, setPageVisible] = React.useState<boolean>(() =>
+    typeof document === "undefined" ? true : document.visibilityState !== "hidden",
+  );
   const [status, setStatus] = React.useState<BrowserStatus | null>(null);
   const [statusFailed, setStatusFailed] = React.useState(false);
   const [pendingAction, setPendingAction] = React.useState<BrowserControlMode | null>(null);
@@ -147,6 +226,38 @@ export function BrowserViewSheet({ open, onOpenChange, sessionId, browserSession
   const urlDirtyRef = React.useRef(false);
   const displayUrlRef = React.useRef("");
   const navBusyRef = React.useRef<BrowserViewActionParams["action"] | null>(null);
+
+  // Latest screencast frame + rAF paint scheduler: frames arriving between paints overwrite the
+  // ref (stale frames are dropped, never queued), so at most one <img> update runs per animation frame.
+  const latestFrameRef = React.useRef<BrowserViewFrameMessage | null>(null);
+  const frameRafRef = React.useRef<number | null>(null);
+  const frameSinkRef = React.useRef<FrameSink>(null);
+
+  const scheduleFramePaint = React.useCallback(() => {
+    if (frameRafRef.current !== null) return;
+    frameRafRef.current = requestAnimationFrame(() => {
+      frameRafRef.current = null;
+      frameSinkRef.current?.(latestFrameRef.current);
+    });
+  }, []);
+
+  const clearFrame = React.useCallback(() => {
+    latestFrameRef.current = null;
+    if (frameRafRef.current !== null) {
+      cancelAnimationFrame(frameRafRef.current);
+      frameRafRef.current = null;
+    }
+    frameSinkRef.current?.(null);
+  }, []);
+
+  const resumeWatching = React.useCallback(() => setWatching(true), []);
+
+  // Pause the screencast subscription while the tab is hidden (the stream effect reconnects on return).
+  React.useEffect(() => {
+    const onVisibilityChange = () => setPageVisible(document.visibilityState !== "hidden");
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
 
   const applyMode = React.useCallback((next: BrowserControlMode) => {
     modeRef.current = next;
@@ -198,13 +309,13 @@ export function BrowserViewSheet({ open, onOpenChange, sessionId, browserSession
     urlInputFocusedRef.current = false;
     urlDirtyRef.current = false;
     if (!open) {
-      setFrame(null);
+      clearFrame();
       setStatus(null);
       applyMode("agent");
       setWatching(true);
       return;
     }
-    setFrame(null);
+    clearFrame();
     applyMode("agent");
     const controller = new AbortController();
     void refreshStatus(controller.signal);
@@ -221,13 +332,13 @@ export function BrowserViewSheet({ open, onOpenChange, sessionId, browserSession
         // Optional initial state probe; SSE page messages and status remain authoritative.
       });
     return () => controller.abort();
-  }, [open, sessionId, browserSession, applyMode, refreshStatus]);
+  }, [open, sessionId, browserSession, applyMode, refreshStatus, clearFrame]);
 
   // Screencast stream lifecycle (fetch SSE + manual reconnect with backoff).
   React.useEffect(() => {
     // streamEpoch is a deliberate extra trigger: bumping it reconnects after takeover.
     void streamEpoch;
-    if (!open || !watching) {
+    if (!open || !watching || !pageVisible) {
       setConnState("connecting");
       return;
     }
@@ -255,7 +366,8 @@ export function BrowserViewSheet({ open, onOpenChange, sessionId, browserSession
                   width: msg.width || frameDimsRef.current.width,
                   height: msg.height || frameDimsRef.current.height,
                 };
-                setFrame({ data: msg.data, width: msg.width, height: msg.height });
+                latestFrameRef.current = msg;
+                scheduleFramePaint();
               } else if (msg.type === "control") {
                 applyMode(msg.mode);
               } else if (msg.type === "page") {
@@ -280,13 +392,14 @@ export function BrowserViewSheet({ open, onOpenChange, sessionId, browserSession
       cancelled = true;
       controller.abort();
     };
-  }, [open, watching, sessionId, browserSession, streamEpoch, applyMode]);
+  }, [open, watching, pageVisible, sessionId, browserSession, streamEpoch, applyMode, scheduleFramePaint]);
 
   // Clean up pending timers on unmount.
   React.useEffect(() => {
     return () => {
       if (moveTimerRef.current !== null) window.clearTimeout(moveTimerRef.current);
       if (pasteNoticeTimerRef.current !== null) window.clearTimeout(pasteNoticeTimerRef.current);
+      if (frameRafRef.current !== null) cancelAnimationFrame(frameRafRef.current);
       swallowedKeysRef.current.clear();
     };
   }, []);
@@ -735,7 +848,6 @@ export function BrowserViewSheet({ open, onOpenChange, sessionId, browserSession
     sendInput(keyEventPayload(e, "keyUp"));
   };
 
-  const frameSrc = React.useMemo(() => (frame ? `data:image/jpeg;base64,${frame.data}` : null), [frame]);
   const activeInstance = React.useMemo(() => {
     if (!status) return null;
     if (sessionId) return status.instances.find((inst) => inst.session_id === sessionId) ?? null;
@@ -1165,44 +1277,14 @@ export function BrowserViewSheet({ open, onOpenChange, sessionId, browserSession
               : "focus-visible:ring-2 focus-visible:ring-sky-500/50 focus-visible:ring-inset",
           )}
         >
-          {watching && frameSrc ? (
-            // biome-ignore lint/performance/noImgElement: live base64 JPEG screencast stream
-            <img
-              ref={imgRef}
-              src={frameSrc}
-              alt="浏览器实时画面"
-              data-testid="browser-view-frame"
-              draggable={false}
-              className={cn(
-                "block h-auto max-h-full w-auto max-w-full select-none object-contain",
-                mode === "human" ? "cursor-crosshair ring-2 ring-amber-500/70" : "cursor-default",
-              )}
-            />
-          ) : (
-            <div className="flex flex-col items-center justify-center gap-2 p-8 text-center text-xs text-zinc-400">
-              {!watching ? (
-                <>
-                  <MonitorOff className="size-7 opacity-60" aria-hidden="true" />
-                  <p>已停止查看实时画面</p>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() => setWatching(true)}
-                    className="mt-1 border-zinc-700 bg-zinc-900 text-zinc-100 hover:bg-zinc-800"
-                  >
-                    继续查看
-                  </Button>
-                </>
-              ) : (
-                <>
-                  <Loader2 className="size-6 animate-spin" aria-hidden="true" />
-                  <p>{sidecarMissing ? "等待浏览器环境准备…" : "正在等待浏览器画面帧…"}</p>
-                  <p className="text-[11px] text-zinc-500">可在上方点击「接管浏览器」拉起实例并接管鼠标键盘</p>
-                </>
-              )}
-            </div>
-          )}
+          <BrowserFrameViewport
+            watching={watching}
+            sidecarMissing={sidecarMissing}
+            mode={mode}
+            imgRef={imgRef}
+            sinkRef={frameSinkRef}
+            onResumeWatching={resumeWatching}
+          />
         </div>
 
         <div className="shrink-0 border-t bg-background px-4 py-2.5 text-xs leading-relaxed text-muted-foreground">
@@ -1233,3 +1315,5 @@ export function BrowserViewSheet({ open, onOpenChange, sessionId, browserSession
     </Sheet>
   );
 }
+
+export const BrowserViewSheet = React.memo(BrowserViewSheetInner);

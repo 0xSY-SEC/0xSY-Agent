@@ -44,7 +44,7 @@ async fn gh_get(ctx: &SiteContext, api_url: &str, accept: &str) -> Result<GhHttp
         headers.push(("If-None-Match".to_string(), etag.to_string()));
     }
 
-    let dl = http::download(&ctx.client, api_url, &headers).await?;
+    let dl = ctx.download(api_url, &headers, Some("XHR")).await?;
     if dl.status == 304 {
         if let Some(c) = cached {
             return Ok(GhHttpResp {
@@ -417,7 +417,7 @@ async fn fetch_blob(
             if let Some(dec) = decode_contents_base64(&v) {
                 code_text = Some(dec);
             } else if let Some(dl_url) = v.get("download_url").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                if let Ok(dl) = http::download(&ctx.client, dl_url, &[]).await {
+                if let Ok(dl) = ctx.download(dl_url, &[], None).await {
                     code_text = Some(dl.text);
                 }
             }

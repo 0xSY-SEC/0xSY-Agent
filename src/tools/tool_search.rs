@@ -501,6 +501,7 @@ mod tests {
             skills: None,
             tasks: None,
             tools: Some(registry),
+            traffic: None,
         }
     }
 
@@ -519,6 +520,7 @@ mod tests {
             skills: None,
             tasks: None,
             tools: None,
+            traffic: None,
         }
     }
 

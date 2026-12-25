@@ -37,7 +37,7 @@ export interface ChatComposerProps {
   onRemoveAttachment?: (localId: string) => void;
 }
 
-export function ChatComposer({
+export const ChatComposer = React.memo(function ChatComposer({
   value,
   onChange,
   onSend,
@@ -364,4 +364,4 @@ export function ChatComposer({
       </div>
     </form>
   );
-}
+});

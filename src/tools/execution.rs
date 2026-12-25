@@ -442,6 +442,7 @@ mod tests {
                 skills: None,
                 tasks: None,
                 tools: None,
+                traffic: None,
             },
             permissions: Arc::new(PermissionChecker::new(mode, &permissions)),
             prompter: Arc::new(crate::permissions::DenyPrompter),

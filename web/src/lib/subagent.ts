@@ -431,6 +431,17 @@ export function subagentResultText(entry: {
  * timeline `agent` tool calls merged with tasks API records and `<task-notification>` history data.
  * Bash background tasks (`kind: "bash"`) are never subagents and are ignored here.
  */
+/** Cache parsed agent trailers per immutable tool item (unchanged items keep identity across deltas). */
+const parsedAgentResultCache = new WeakMap<ToolItem, ParsedAgentResult | null>();
+
+function parsedAgentResultForTool(tool: ToolItem): ParsedAgentResult | null {
+  if (typeof tool.content !== "string" || !tool.content) return null;
+  if (parsedAgentResultCache.has(tool)) return parsedAgentResultCache.get(tool) ?? null;
+  const parsed = parseAgentResult(tool.content);
+  parsedAgentResultCache.set(tool, parsed);
+  return parsed;
+}
+
 export function buildSubagentEntries({
   items,
   tasks = [],
@@ -449,7 +460,7 @@ export function buildSubagentEntries({
 
   for (const tool of tools) {
     const content = typeof tool.content === "string" ? tool.content : undefined;
-    const parsed = content ? parseAgentResult(content) : null;
+    const parsed = parsedAgentResultForTool(tool);
     const children = tool.children;
     let agentId = children?.agentId ?? parsed?.agentId;
     if (!agentId) agentId = undefined;

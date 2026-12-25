@@ -17,10 +17,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use cache::{CachedPage, PageCache};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 
 use crate::tools::contract::{ToolContext, ToolImage};
+use crate::traffic::TrafficStore;
 
 const MAX_IMAGE_BYTES: usize = 3 * 1024 * 1024;
 
@@ -104,6 +106,10 @@ pub struct FetchEngine {
     pub client: reqwest::Client,
     pub cache: PageCache,
     pub site_ctx: sites::SiteContext,
+    /// Optional traffic store injected by the Web layer (via `ToolContext.traffic` or
+    /// `FetchEngine::with_traffic`). `None` for CLI/standalone runs: agent traffic recording is
+    /// skipped naturally.
+    pub traffic: Option<Arc<TrafficStore>>,
 }
 
 impl Default for FetchEngine {
@@ -118,6 +124,7 @@ impl FetchEngine {
             client: http::build_http_client(),
             cache: PageCache::new(PageCache::default_dir(), 600),
             site_ctx: sites::SiteContext::from_env(),
+            traffic: None,
         }
     }
 
@@ -130,7 +137,30 @@ impl FetchEngine {
         if site_ctx.cache.is_none() {
             site_ctx.cache = Some(cache.clone());
         }
-        Self { client, cache, site_ctx }
+        Self { client, cache, site_ctx, traffic: None }
+    }
+
+    /// Inject the traffic store used for `source: "agent"` `web_fetch` recording.
+    pub fn with_traffic(mut self, traffic: Option<Arc<TrafficStore>>) -> Self {
+        self.traffic = traffic;
+        self
+    }
+
+    fn traffic_recorder(&self, tool_ctx: Option<&ToolContext>) -> Option<http::FetchTrafficRecorder> {
+        let store = self
+            .traffic
+            .clone()
+            .or_else(|| tool_ctx.and_then(|ctx| ctx.traffic.clone()))?;
+        let cfg = store.config();
+        if !cfg.enabled || cfg.max_entries == 0 {
+            return None;
+        }
+        Some(http::FetchTrafficRecorder::from_parts(
+            store,
+            tool_ctx.and_then(|ctx| ctx.caller_id.as_deref()),
+            tool_ctx.and_then(|ctx| ctx.session_id.as_deref()),
+            tool_ctx.and_then(|ctx| ctx.project_id.as_deref()),
+        ))
     }
 
     pub async fn fetch(
@@ -145,6 +175,7 @@ impl FetchEngine {
         }
         let max_chars = effective_max_chars(&opts, cfg);
         let cache_key = cache::cache_key(&opts.url, opts.raw, "default");
+        let recorder = self.traffic_recorder(tool_ctx);
 
         let mut warnings: Vec<String> = Vec::new();
         let mut thin_page: Option<CachedPage> = None;
@@ -155,7 +186,7 @@ impl FetchEngine {
         if !(opts.use_browser == UseBrowserMode::Always && !opts.raw) {
             // Cache lookup (cache key already encodes `raw`).
             if let Some(cached) = self.cache.get(&cache_key) {
-                let images = self.fetch_images(&cached.image_urls, opts.include_images).await;
+                let images = self.fetch_images(&cached.image_urls, opts.include_images, recorder.as_ref()).await;
                 return Ok(build_output(&cached, &opts, max_chars, true, images, warnings, None));
             }
 
@@ -166,6 +197,7 @@ impl FetchEngine {
                 if sctx.cache.is_none() {
                     sctx.cache = Some(self.cache.clone());
                 }
+                sctx.traffic = recorder.clone();
                 if let Some(res) = sites::try_site_parser(&sctx, &url).await {
                     match res {
                         Ok(site) if !site.content.trim().is_empty() => {
@@ -189,7 +221,7 @@ impl FetchEngine {
                                 content_type: String::new(),
                             };
                             self.cache.put(&cache_key, &page);
-                            let images = self.fetch_images(&page.image_urls, opts.include_images).await;
+                            let images = self.fetch_images(&page.image_urls, opts.include_images, recorder.as_ref()).await;
                             return Ok(build_output(
                                 &page, &opts, max_chars, from_cache, images, warnings, None,
                             ));
@@ -201,7 +233,10 @@ impl FetchEngine {
             }
 
             // Local static HTTP fetch.
-            match self.fetch_local(&opts, &url, &cache_key, max_chars, warnings.clone(), tool_ctx).await {
+            match self
+                .fetch_local(&opts, &url, &cache_key, max_chars, warnings.clone(), tool_ctx, recorder.as_ref())
+                .await
+            {
                 LocalStep::Done(out) => return Ok(out),
                 LocalStep::Thin(page, msg) => {
                     thin_page = Some(page);
@@ -218,10 +253,10 @@ impl FetchEngine {
                 if is_local_or_private_host(host) && !self.site_ctx.allow_remote_for_local_test {
                     warnings.push("skipped remote reader fallback for local/private URL".to_string());
                 } else {
-                    match self.try_jina(&opts.url, &cache_key).await {
+                    match self.try_jina(&opts.url, &cache_key, recorder.as_ref()).await {
                         Ok(page) => {
                             warnings.push("local fetch fell back to jina".to_string());
-                            let images = self.fetch_images(&page.image_urls, opts.include_images).await;
+                            let images = self.fetch_images(&page.image_urls, opts.include_images, recorder.as_ref()).await;
                             return Ok(build_output(
                                 &page, &opts, max_chars, false, images, warnings, None,
                             ));
@@ -340,7 +375,10 @@ impl FetchEngine {
                     Some(BROWSER_THIN_GUIDANCE),
                 ));
             }
-            if let Some(best) = self.local_best_effort(&opts, &url, &cache_key, max_chars, warnings.clone(), tool_ctx).await {
+            if let Some(best) = self
+                .local_best_effort(&opts, &url, &cache_key, max_chars, warnings.clone(), tool_ctx, recorder.as_ref())
+                .await
+            {
                 return Ok(build_output(
                     &best,
                     &opts,
@@ -408,6 +446,7 @@ Notes:
         Err(local_err.unwrap_or_else(|| "fetch failed".to_string()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn local_best_effort(
         &self,
         opts: &FetchOptions,
@@ -416,13 +455,15 @@ Notes:
         max_chars: usize,
         warnings: Vec<String>,
         tool_ctx: Option<&ToolContext>,
+        traffic: Option<&http::FetchTrafficRecorder>,
     ) -> Option<CachedPage> {
-        match self.fetch_local(opts, url, cache_key, max_chars, warnings, tool_ctx).await {
+        match self.fetch_local(opts, url, cache_key, max_chars, warnings, tool_ctx, traffic).await {
             LocalStep::Thin(page, _) => Some(page),
             _ => self.cache.get_stale(cache_key).filter(|p| !p.content.trim().is_empty()),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_local(
         &self,
         opts: &FetchOptions,
@@ -431,6 +472,7 @@ Notes:
         max_chars: usize,
         warnings: Vec<String>,
         tool_ctx: Option<&ToolContext>,
+        traffic: Option<&http::FetchTrafficRecorder>,
     ) -> LocalStep {
         let stale = self.cache.get_stale(cache_key);
         let mut extra_headers: Vec<(String, String)> = Vec::new();
@@ -443,7 +485,7 @@ Notes:
             }
         }
 
-        let dl = match http::download(&self.client, &opts.url, &extra_headers).await {
+        let dl = match http::download_recorded(&self.client, &opts.url, &extra_headers, traffic, None).await {
             Ok(d) => d,
             Err(e) => return LocalStep::Failed(e),
         };
@@ -500,7 +542,7 @@ Notes:
             if dl.truncated {
                 w.push("response body exceeded 5 MiB cap and was truncated".to_string());
             }
-            let images = self.fetch_images(&page.image_urls, opts.include_images).await;
+            let images = self.fetch_images(&page.image_urls, opts.include_images, traffic).await;
             return LocalStep::Done(build_output(&page, opts, max_chars, false, images, w, None));
         }
 
@@ -527,7 +569,7 @@ Notes:
             if dl.truncated {
                 w.push("response body exceeded 5 MiB cap and was truncated".to_string());
             }
-            let images = self.fetch_images(&page.image_urls, opts.include_images).await;
+            let images = self.fetch_images(&page.image_urls, opts.include_images, traffic).await;
             return LocalStep::Done(build_output(&page, opts, max_chars, false, images, w, None));
         }
 
@@ -622,7 +664,12 @@ Notes:
         })
     }
 
-    async fn try_jina(&self, target_url: &str, cache_key: &str) -> Result<CachedPage, String> {
+    async fn try_jina(
+        &self,
+        target_url: &str,
+        cache_key: &str,
+        traffic: Option<&http::FetchTrafficRecorder>,
+    ) -> Result<CachedPage, String> {
         let req_url = if self.site_ctx.jina_base.contains("{url}") {
             self.site_ctx.jina_base.replace("{url}", target_url)
         } else {
@@ -637,7 +684,7 @@ Notes:
         }
 
         // Hard 15s cap around the entire request + streaming body read.
-        let fut = http::download(&self.client, &req_url, &headers);
+        let fut = http::download_recorded(&self.client, &req_url, &headers, traffic, Some("XHR"));
         let dl = match tokio::time::timeout(Duration::from_secs(15), fut).await {
             Ok(Ok(d)) => d,
             Ok(Err(e)) => return Err(e),
@@ -682,13 +729,18 @@ Notes:
         Ok(page)
     }
 
-    async fn fetch_images(&self, urls: &[String], enabled: bool) -> Vec<ToolImage> {
+    async fn fetch_images(
+        &self,
+        urls: &[String],
+        enabled: bool,
+        traffic: Option<&http::FetchTrafficRecorder>,
+    ) -> Vec<ToolImage> {
         if !enabled || urls.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::new();
         for u in urls.iter().take(2) {
-            let fut = http::download(&self.client, u, &[]);
+            let fut = http::download_recorded(&self.client, u, &[], traffic, Some("Image"));
             match tokio::time::timeout(Duration::from_secs(10), fut).await {
                 Ok(Ok(dl)) if dl.body.len() <= MAX_IMAGE_BYTES => {
                     let mime = dl.mime_type.as_str();

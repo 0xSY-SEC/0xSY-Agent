@@ -9,6 +9,10 @@ export { sniffImageMime } from "./traffic-packet";
 
 export type TrafficState = "pending" | "complete" | "failed";
 export type TrafficBodyEncoding = "text" | "base64";
+/** Capture origin of a traffic entry. */
+export type TrafficSource = "browser" | "agent" | "repeater";
+/** Client-side traffic-page source filter (`"all"` = no source filter). */
+export type TrafficSourceFilter = "all" | TrafficSource;
 
 export interface TrafficSummary {
   id: number;
@@ -42,9 +46,9 @@ export interface TrafficSummary {
   project_id?: string | null;
   /** Browser instance pool key. */
   instance_key?: string | null;
-  /** `"browser"` (default) or `"repeater"`. */
-  source?: string;
-  /** Caller / agent that produced the traffic: `"main"` for main Agent, subagent id/type, or null. */
+  /** `"browser"` (default), `"agent"` (web_fetch / bash proxy), or `"repeater"`. */
+  source?: TrafficSource;
+  /** Caller / agent that produced the traffic: `"main"` for main Agent, subagent id/type, `"{caller_id}:web-fetch"` / `"{caller_id}:bash-proxy"` for Agent tool traffic, or null. */
   owner?: string | null;
   /** Browser tab target id. */
   tab_id?: string | null;
@@ -76,7 +80,7 @@ export interface TrafficDetail extends TrafficSummary {
   frames: TrafficWsFrame[];
   /** Original entry id when this entry was produced by Repeater replay. */
   replayed_from: number | null;
-  source: string;
+  source: TrafficSource;
 }
 
 export type TrafficStreamAction = "new" | "update" | "clear";
@@ -114,6 +118,8 @@ export interface TrafficListParams {
   unassigned?: boolean;
   /** Exact caller / agent owner filter. */
   owner?: string | null;
+  /** Exact traffic source filter (`browser` | `agent` | `repeater`). */
+  source?: string | null;
   signal?: AbortSignal;
 }
 
@@ -167,6 +173,14 @@ function normalizeState(raw: unknown, status: number | null): TrafficState {
   return "complete";
 }
 
+/** Normalize a backend `source` value to a known source bucket (missing / unknown → `"browser"`). */
+export function normalizeTrafficSource(raw: unknown): TrafficSource {
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (value === "agent") return "agent";
+  if (value === "repeater") return "repeater";
+  return "browser";
+}
+
 export function normalizeTrafficSummary(raw: unknown): TrafficSummary | null {
   if (!isRecord(raw)) return null;
   const id = nullableNumber(raw.id);
@@ -196,7 +210,7 @@ export function normalizeTrafficSummary(raw: unknown): TrafficSummary | null {
     session_id: nullableString(raw.session_id),
     project_id: typeof raw.project_id === "string" ? raw.project_id : raw.project_id === null ? null : undefined,
     instance_key: nullableString(raw.instance_key),
-    source: typeof raw.source === "string" && raw.source ? raw.source : "browser",
+    source: normalizeTrafficSource(raw.source),
     owner: nullableString(raw.owner),
     tab_id: nullableString(raw.tab_id),
   };
@@ -241,7 +255,7 @@ export function normalizeTrafficDetail(raw: unknown): TrafficDetail | null {
   if (!summary || !isRecord(raw)) return null;
   return {
     ...summary,
-    source: summary.source ?? "browser",
+    source: normalizeTrafficSource(summary.source),
     request: normalizeMessageBody(raw.request),
     response: normalizeMessageBody(raw.response),
     error: nullableString(raw.error),
@@ -267,6 +281,7 @@ export async function fetchTraffic(params: TrafficListParams = {}): Promise<Traf
     search.set("project_id", projectId);
   }
   if (params.owner?.trim()) search.set("owner", params.owner.trim());
+  if (params.source?.trim()) search.set("source", params.source.trim());
   const query = search.toString();
   const path = query ? `/api/traffic?${query}` : "/api/traffic";
 
@@ -420,6 +435,8 @@ export interface TrafficHarDownloadParams {
   /** Export only entries without project ownership (`?unassigned=true`; takes precedence over projectId). */
   unassigned?: boolean;
   owner?: string | null;
+  /** Exact traffic source filter (`browser` | `agent` | `repeater`). */
+  source?: string | null;
   method?: string | null;
   /** Exact numeric HTTP status code only (`2xx`/`failed` classes are client-side). */
   status?: number | string | null;
@@ -430,8 +447,8 @@ export interface TrafficHarDownloadParams {
 /**
  * Download URL for HAR export (`/api/traffic/export.har`, `Content-Disposition: attachment`).
  * Accepts either a legacy session id string or a filter params object; only clean values are
- * forwarded as query parameters (`session_id`, `project_id`, `unassigned`, `owner`, `method`,
- * `status`, `host`, `q`).
+ * forwarded as query parameters (`session_id`, `project_id`, `unassigned`, `owner`, `source`,
+ * `method`, `status`, `host`, `q`).
  */
 export function trafficHarDownloadUrl(opts?: TrafficHarDownloadParams | string | null): string {
   const search = new URLSearchParams();
@@ -457,6 +474,8 @@ export function trafficHarDownloadUrl(opts?: TrafficHarDownloadParams | string |
     if (host) search.set("host", host);
     const q = opts.q?.trim();
     if (q) search.set("q", q);
+    const source = opts.source?.trim();
+    if (source) search.set("source", source);
   }
   const query = search.toString();
   return query ? `/api/traffic/export.har?${query}` : "/api/traffic/export.har";
@@ -647,19 +666,116 @@ export function statusColorClass(status: number | null): string {
   return "text-muted-foreground";
 }
 
+/** Select options for the traffic source filter (All / Browser / Agent / Repeater). */
+export const TRAFFIC_SOURCE_FILTER_OPTIONS: ReadonlyArray<{ value: TrafficSourceFilter; label: string }> = [
+  { value: "all", label: "全部来源" },
+  { value: "browser", label: "浏览器" },
+  { value: "agent", label: "Agent" },
+  { value: "repeater", label: "Repeater" },
+];
+
+/** Human label for a traffic source (`browser` → 浏览器, `agent` → Agent, `repeater` → 重放). */
+export function trafficSourceLabel(source?: string | null): string {
+  switch (normalizeTrafficSource(source)) {
+    case "agent":
+      return "Agent";
+    case "repeater":
+      return "重放";
+    default:
+      return "浏览器";
+  }
+}
+
+/** Badge colour classes for a traffic source (browser neutral / agent emerald / repeater amber). */
+export function trafficSourceBadgeClass(source?: string | null): string {
+  switch (normalizeTrafficSource(source)) {
+    case "agent":
+      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+    case "repeater":
+      return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300";
+    default:
+      return "border-border bg-muted/50 text-muted-foreground";
+  }
+}
+
+/** Tooltip description for a traffic source badge. */
+export function trafficSourceTitle(source?: string | null, owner?: string | null): string {
+  const ownerSuffix = owner ? ` · ${formatTrafficOwnerLabel(owner)}` : "";
+  switch (normalizeTrafficSource(source)) {
+    case "agent":
+      return owner ? `Agent 工具流量${ownerSuffix}` : "Agent 工具流量（web_fetch / bash 代理）";
+    case "repeater":
+      return "Repeater 重放产生";
+    default:
+      return `浏览器捕获的流量${ownerSuffix}`;
+  }
+}
+
+/** Lowercased source/alias search tokens (agent also hints web_fetch / bash proxy from `owner`). */
+export function trafficSourceSearchTokens(source?: string | null, owner?: string | null): string[] {
+  const kind = normalizeTrafficSource(source);
+  const tokens = [typeof source === "string" && source.trim() ? source.trim().toLowerCase() : kind];
+  if (kind === "agent") {
+    const parsed = owner ? parseTrafficOwner(owner) : null;
+    if (parsed?.suffix === "web-fetch") {
+      tokens.push("web_fetch", "web-fetch");
+    } else if (parsed?.suffix === "bash-proxy") {
+      tokens.push("bash", "bash-proxy", "代理");
+    } else {
+      tokens.push("web_fetch", "web-fetch", "bash", "bash-proxy", "代理");
+    }
+  } else if (kind === "repeater") {
+    tokens.push("repeater", "重放");
+  } else {
+    tokens.push("browser", "浏览器");
+  }
+  return Array.from(new Set(tokens));
+}
+
+/**
+ * Whether a search query matches the entry's source/owner aliases. Matched by token prefix so a
+ * query like "ws" cannot match every "browser" entry (mirrors the backend `q` source prefix rule).
+ */
+export function trafficSourceMatchesQuery(
+  source: string | null | undefined,
+  owner: string | null | undefined,
+  query: string,
+): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return trafficSourceSearchTokens(source, owner).some((token) => token.startsWith(needle));
+}
+
 const STATIC_RESOURCE_TYPES = new Set(["image", "stylesheet", "font", "media"]);
 const STATIC_EXT_RE =
   /\.(png|jpe?g|gif|webp|ico|svg|bmp|avif|css|woff2?|ttf|otf|eot|mp4|webm|ogg|mp3|wav|m4a|mov)(?:$|\?)/i;
 
-/** Human label for an `owner` value in dropdowns (`main` → `主 Agent`). */
+const TRAFFIC_OWNER_TOOL_LABELS: Record<string, string> = {
+  "web-fetch": "web_fetch",
+  "bash-proxy": "bash 代理",
+};
+
+function parseTrafficOwner(owner: string): { caller: string; tool: string; suffix: string } | null {
+  const separator = owner.lastIndexOf(":");
+  if (separator <= 0) return null;
+  const suffix = owner.slice(separator + 1);
+  const tool = TRAFFIC_OWNER_TOOL_LABELS[suffix];
+  return tool ? { caller: owner.slice(0, separator), tool, suffix } : null;
+}
+
+/** Human label for an `owner` value in dropdowns (`main` → 主 Agent; `main:web-fetch` → 主 Agent · web_fetch). */
 export function formatTrafficOwnerLabel(owner: string): string {
   if (owner === "main") return "主 Agent";
+  const parsed = parseTrafficOwner(owner);
+  if (parsed) return `${parsed.caller === "main" ? "主 Agent" : parsed.caller} · ${parsed.tool}`;
   return owner;
 }
 
 /** Short compact owner label for inline badges (`main` stays `main`, long ids shorten). */
 export function shortTrafficOwner(owner: string, maxLen = 10): string {
   if (owner === "main") return "main";
+  const parsed = parseTrafficOwner(owner);
+  if (parsed) return `${parsed.caller}:${parsed.tool}`;
   const chars = Array.from(owner);
   return chars.length > maxLen ? `${chars.slice(0, maxLen).join("")}…` : owner;
 }
@@ -667,7 +783,8 @@ export function shortTrafficOwner(owner: string, maxLen = 10): string {
 /** Distinct dot colour per caller source (main Agent vs subagent / other). */
 export function trafficOwnerDotClass(owner?: string | null): string {
   if (!owner) return "bg-muted-foreground/40";
-  if (owner === "main") return "bg-sky-500";
+  const parsed = parseTrafficOwner(owner);
+  if (owner === "main" || parsed?.caller === "main") return "bg-sky-500";
   return "bg-violet-500";
 }
 

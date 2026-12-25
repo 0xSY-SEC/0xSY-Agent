@@ -156,6 +156,7 @@ fn test_tool_ctx(session_id: Option<&str>, caller_id: Option<&str>, dir: &Path) 
         skills: None,
         tasks: None,
         tools: None,
+        traffic: None,
     }
 }
 
@@ -2775,4 +2776,83 @@ async fn http_clear_validation_project_scope_and_filter_validation() {
         assert_eq!(st, StatusCode::BAD_REQUEST, "{uri}: {v}");
         assert!(v["error"].is_string(), "{v}");
     }
+}
+
+#[test]
+fn agent_traffic_ingests_documents_and_skips_connect_and_subresources() {
+    use crate::traffic::{BodyEncoding, NewTrafficExchange, TrafficBody};
+    use std::collections::BTreeMap;
+
+    let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+    let store = mem_store(&traffic);
+
+    // CONNECT tunnel metadata from the bash capture proxy: never an endpoint/page.
+    let connect = traffic
+        .record_exchange(NewTrafficExchange {
+            owner: Some("main:bash-proxy".into()),
+            session_id: Some("sess-agent".into()),
+            method: "CONNECT".into(),
+            url: "tunnel.test:443".into(),
+            status: Some(200),
+            status_text: Some("Connection Established".into()),
+            resource_type: Some("Other".into()),
+            ..NewTrafficExchange::default()
+        })
+        .expect("connect recorded");
+    feed_detail(&store, &traffic, connect.id);
+
+    // Agent sub-resource (bash proxy XHR): not ingested into the sitemap.
+    let xhr = traffic
+        .record_exchange(NewTrafficExchange {
+            owner: Some("main:bash-proxy".into()),
+            session_id: Some("sess-agent".into()),
+            method: "POST".into(),
+            url: "https://agent-site.test/api/sub".into(),
+            status: Some(200),
+            mime: Some("application/json".into()),
+            resource_type: Some("XHR".into()),
+            ..NewTrafficExchange::default()
+        })
+        .expect("xhr recorded");
+    feed_detail(&store, &traffic, xhr.id);
+
+    // Agent page Document (web_fetch): contributes a site + page endpoint.
+    let doc = traffic
+        .record_exchange(NewTrafficExchange {
+            owner: Some("main:web-fetch".into()),
+            session_id: Some("sess-agent".into()),
+            method: "GET".into(),
+            url: "https://agent-site.test/docs/page".into(),
+            status: Some(200),
+            mime: Some("text/html".into()),
+            resource_type: Some("Document".into()),
+            response: Some(TrafficBody {
+                headers: BTreeMap::from([("Content-Type".to_string(), "text/html".to_string())]),
+                body: Some("<html><body>agent fetched</body></html>".to_string()),
+                body_encoding: BodyEncoding::Text,
+                body_truncated: false,
+                body_unavailable: false,
+                body_partial: false,
+            }),
+            ..NewTrafficExchange::default()
+        })
+        .expect("doc recorded");
+    feed_detail(&store, &traffic, doc.id);
+
+    let summaries = store.site_summaries(None, None, None);
+    assert_eq!(
+        summaries.len(),
+        1,
+        "only the agent Document creates a site: {summaries:?}"
+    );
+    assert_eq!(summaries[0].origin, "https://agent-site.test");
+    assert_eq!(summaries[0].pages, 1);
+    let eps = store.site_endpoints_snapshot(&summaries[0].site_key);
+    let paths: Vec<&str> = eps.iter().map(|e| e.path.as_str()).collect();
+    assert!(paths.contains(&"/docs/page"), "document endpoint ingested: {paths:?}");
+    assert!(!paths.contains(&"/api/sub"), "agent XHR skipped: {paths:?}");
+    assert!(
+        eps.iter().all(|e| !e.resolved_url.contains("tunnel.test")),
+        "CONNECT metadata skipped: {paths:?}"
+    );
 }

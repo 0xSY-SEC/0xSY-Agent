@@ -1431,6 +1431,7 @@ for line in sys.stdin:
             skills: None,
             tasks: None,
             tools: None,
+            traffic: None,
         }
     }
 

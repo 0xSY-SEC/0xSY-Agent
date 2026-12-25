@@ -39,6 +39,7 @@ fn tool_ctx(dir: &PathBuf, session_id: Option<&str>, caller_id: Option<&str>) ->
         tools: None,
         session_id: session_id.map(str::to_string),
         caller_id: caller_id.map(str::to_string),
+        traffic: None,
     }
 }
 

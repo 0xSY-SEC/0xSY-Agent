@@ -30,6 +30,32 @@ export function collapseWhitespace(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
+/** Count Unicode code points (what users perceive as characters) without allocating an array. */
+export function countChars(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i += 1;
+    }
+    count += 1;
+  }
+  return count;
+}
+
+/**
+ * Incrementally count code points when `text` only appends to `prevText` (the common streaming
+ * case); fall back to a full count when the text was replaced or truncated.
+ */
+export function nextCharCount(prevText: string, prevCount: number, text: string): number {
+  if (text === prevText) return prevCount;
+  if (prevText && text.length > prevText.length && text.startsWith(prevText)) {
+    return prevCount + Array.from(text.slice(prevText.length)).length;
+  }
+  return countChars(text);
+}
+
 /** Compact single-line JSON (no pretty-printing); returns "" for empty/failed serialization. */
 export function stringifyCompact(value: unknown): string {
   try {

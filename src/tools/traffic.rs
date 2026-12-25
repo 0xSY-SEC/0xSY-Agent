@@ -56,7 +56,7 @@ impl Tool for TrafficQueryTool {
         "Query captured browser/replay HTTP traffic (Burp-style traffic store). Filters (all optional): \
 `method` (exact, case-insensitive), `status` (HTTP status code integer), `host` (substring), `url_contains` \
 (substring of url/path/method/host; `q` also accepted), `session_id` (exact session id), `project_id` \
-(defaults to the caller's project scope), `owner` (exact caller/agent id), `source` (browser|repeater), \
+(defaults to the caller's project scope), `owner` (exact caller/agent id), `source` (browser|repeater|agent), \
 `limit` (default 50, max 500). Returns newest-first compact summary lines (one JSON object per line); \
 when more entries match than `limit`, the header reports how many were skipped. \
 Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to resend/modify a request."
@@ -74,7 +74,7 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
                 "session_id": { "type": "string", "description": "Filter to one session id (exact match)." },
                 "project_id": { "type": "string", "description": "Project scope filter (defaults to the caller project_id)." },
                 "owner": { "type": "string", "description": "Filter to one tab owner (caller id like main or subagent id, exact match)." },
-                "source": { "type": "string", "description": "Optional source filter: browser or repeater." },
+                "source": { "type": "string", "description": "Optional source filter: browser, repeater or agent." },
                 "limit": { "type": "integer", "minimum": 1, "description": "Max entries to return (default 50, max 500)." }
             }
         })
@@ -146,11 +146,9 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
             project_id,
             unassigned: false,
             owner: input.get("owner").and_then(Value::as_str).map(str::to_string),
+            source: input.get("source").and_then(Value::as_str).map(str::to_string),
         };
         let mut entries = pool.traffic_store().query(&filter);
-        if let Some(src) = input.get("source").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            entries.retain(|e| e.source == src);
-        }
         let total_matches = entries.len();
         let skipped = total_matches.saturating_sub(limit);
         entries.truncate(limit);
@@ -1003,7 +1001,7 @@ impl Tool for TrafficAnnotateTool {
         "Record a vulnerability finding or test result in the vulnerability library. Every confirmed \
 or suspected finding must be recorded; findings that only appear in your final report are NOT saved \
 to the vulnerability library. Two modes: (1) when the request was captured in the traffic store \
-(browser / traffic_replay / traffic_get), pass `traffic_id`; (2) when you verified the finding \
+(browser / traffic_replay / web_fetch / bash proxy / traffic_get), pass `traffic_id`; (2) when you verified the finding \
 outside the capture store (bash/curl/web_fetch/repeater scripts), omit `traffic_id` and pass `url` \
 (optional `method`, default GET, and optional `path`); it is stored as a manual record with a \
 synthetic traffic_id. Always give `category`, `verdict` and evidence (`param`, `payload`, `note`, \

@@ -171,7 +171,8 @@ impl Tool for WebFetchTool {
         let client = Self::shared_http_client();
         let cache = PageCache::new(PageCache::default_dir(), cfg.fetch_cache_ttl_secs);
         let site_ctx = crate::fetch::sites::SiteContext::from_env();
-        let engine = FetchEngine::with_components(client, cache, site_ctx);
+        let engine = FetchEngine::with_components(client, cache, site_ctx)
+            .with_traffic(ctx.traffic.clone());
 
         match engine.fetch(&cfg, opts, Some(ctx)).await {
             Ok(out) => {
@@ -204,6 +205,7 @@ mod tests {
             tools: None,
             session_id: None,
             caller_id: None,
+            traffic: None,
         }
     }
 

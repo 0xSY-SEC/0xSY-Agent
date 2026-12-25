@@ -135,6 +135,7 @@ async fn pool_isolation_sessions_and_browser_session_handles() {
         skills: None,
         tasks: None,
         tools: Some(state_tools.clone()),
+        traffic: None,
     };
     let _ = tools;
 
@@ -302,6 +303,7 @@ async fn takeover_view_input_and_control_mode_enforcement() {
         skills: None,
         tasks: None,
         tools: None,
+        traffic: None,
     };
     let act_err = tool.call(json!({"action": "navigate", "url": "http://should-not-go.test"}), &ctx).await.unwrap();
     assert!(act_err.is_error && act_err.content.contains("user control"), "{}", act_err.content);

@@ -58,6 +58,10 @@ pub struct ToolContext {
     /// Caller identity of the agent invoking the tool (`"main"` for the main agent, or the
     /// subagent's `agent_id`). Used as sidecar `owner` for tab-level isolation.
     pub caller_id: Option<String>,
+    /// Shared traffic store for agent-initiated traffic (`web_fetch` + bash/skill capture
+    /// proxy). Injected by the Web layer; `None` for CLI/standalone contexts so agent traffic
+    /// capture is skipped naturally.
+    pub traffic: Option<Arc<crate::traffic::TrafficStore>>,
 }
 
 impl ToolContext {
@@ -259,6 +263,7 @@ mod tests {
             skills: None,
             tasks: None,
             tools: None,
+            traffic: None,
         };
         assert_eq!(tool.validate_input(&input, &ctx), Ok(()));
         assert_eq!(tool.check_permissions(&input, &ctx), PermissionDecision::Allow);

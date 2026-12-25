@@ -1,7 +1,7 @@
 //! WeChat Official Account article parser (mp.weixin.qq.com) (§4.3.5.4).
 
 use super::{SiteContext, SiteResult};
-use crate::fetch::{extract, http};
+use crate::fetch::extract;
 use regex::Regex;
 use url::Url;
 
@@ -37,7 +37,8 @@ fn unix_secs_to_date(secs: i64) -> Option<String> {
 }
 
 pub async fn fetch(ctx: &SiteContext, url: &Url) -> Result<SiteResult, String> {
-    let dl = http::download(&ctx.client, url.as_str(), &[])
+    let dl = ctx
+        .download(url.as_str(), &[], Some("Document"))
         .await
         .map_err(|e| format!("wechat download failed: {e}"))?;
     let mut res = parse_wechat_html(&dl.text, &dl.final_url)?;

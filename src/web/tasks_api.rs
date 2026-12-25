@@ -677,6 +677,7 @@ mod tests {
             skills: None,
             tasks: Some(Arc::clone(&slot_b.tasks)),
             tools: None,
+            traffic: None,
         };
         let launched = BashTool::new()
             .call(json!({"command": "sleep 30", "run_in_background": true, "description": "http sleeper"}), &ctx)

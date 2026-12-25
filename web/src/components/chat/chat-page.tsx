@@ -137,6 +137,20 @@ const AUTO_CONTINUE_COUNTDOWN_SECONDS = 8;
 /** Max auto-continue attempts allowed for the same interruption before staying manual. */
 const AUTO_CONTINUE_MAX_ATTEMPTS = 2;
 
+/** Time window for coalescing high-frequency streaming deltas into one reducer dispatch. */
+const DELTA_BATCH_WINDOW_MS = 50;
+
+/**
+ * Streaming text/thinking deltas (including forwarded subagent deltas) only extend the timeline
+ * and can be merged before reaching the reducer. Every other event flushes the pending batch
+ * first so ordering is preserved.
+ */
+function isBatchableDelta(event: SseEvent): boolean {
+  if (event.type === "text_delta" || event.type === "thinking_delta") return true;
+  if (event.type !== "subagent_event" || !event.event) return false;
+  return event.event.type === "text_delta" || event.event.type === "thinking_delta";
+}
+
 /** Client-side preflight ceiling below the backend's ~2MB request-body/content limit. */
 const MAX_MESSAGE_BYTES = 1.5 * 1024 * 1024;
 const LENGTH_ERROR_RE =
@@ -401,6 +415,42 @@ export function ChatPage() {
   /** Previous active project id, to detect user-initiated project switches. */
   const previousProjectIdRef = React.useRef<string | null>(activeProjectId);
 
+  // Streaming deltas are coalesced over a short window and applied as one reducer batch
+  // (`{ type: "events" }`) to avoid one React render per token. Non-delta events flush first.
+  const pendingDeltasRef = React.useRef<SseEvent[]>([]);
+  const deltaBatchTimerRef = React.useRef<number | null>(null);
+
+  const discardDeltaBatch = React.useCallback(() => {
+    if (deltaBatchTimerRef.current !== null) {
+      window.clearTimeout(deltaBatchTimerRef.current);
+      deltaBatchTimerRef.current = null;
+    }
+    pendingDeltasRef.current = [];
+  }, []);
+
+  const flushDeltaBatch = React.useCallback(() => {
+    if (deltaBatchTimerRef.current !== null) {
+      window.clearTimeout(deltaBatchTimerRef.current);
+      deltaBatchTimerRef.current = null;
+    }
+    const batch = pendingDeltasRef.current;
+    if (batch.length === 0) return;
+    pendingDeltasRef.current = [];
+    dispatch({ type: "events", events: batch });
+  }, []);
+
+  const queueDeltaEvent = React.useCallback(
+    (event: SseEvent) => {
+      pendingDeltasRef.current.push(event);
+      if (deltaBatchTimerRef.current !== null) return;
+      deltaBatchTimerRef.current = window.setTimeout(() => {
+        deltaBatchTimerRef.current = null;
+        flushDeltaBatch();
+      }, DELTA_BATCH_WINDOW_MS);
+    },
+    [flushDeltaBatch],
+  );
+
   const scrollRef = React.useRef<HTMLDivElement>(null);
   const stickRef = React.useRef(true);
   const [showScrollDown, setShowScrollDown] = React.useState(false);
@@ -507,6 +557,7 @@ export function ChatPage() {
   // Drop local run state when switching sessions / starting a new chat. Disconnecting the events
   // stream does NOT cancel the server run (background work keeps going).
   const resetRunState = React.useCallback(() => {
+    discardDeltaBatch();
     sendSeqRef.current += 1;
     runningRef.current = false;
     stoppingRef.current = false;
@@ -541,7 +592,7 @@ export function ChatPage() {
     setBranchBusy(false);
     setEditTarget(null);
     clearPendingAttachments();
-  }, [clearPendingAttachments, setRunningSessionId]);
+  }, [clearPendingAttachments, discardDeltaBatch, setRunningSessionId]);
 
   const refreshTasks = React.useCallback(async (sessionId: string) => {
     if (!sessionId || activeIdRef.current !== sessionId) return;
@@ -592,6 +643,8 @@ export function ChatPage() {
   // Apply one session-stream event: timeline reducer + page-level run/task side effects.
   const processEvent = React.useCallback(
     (event: SseEvent) => {
+      // Any non-delta event must observe (and stay ordered after) every earlier delta.
+      if (!isBatchableDelta(event)) flushDeltaBatch();
       const sessionId = activeIdRef.current;
 
       if (event.type === "tasks") {
@@ -735,14 +788,23 @@ export function ChatPage() {
         knownToolIdsRef.current.add(event.id);
       }
 
-      dispatch({ type: "event", event });
+      if (isBatchableDelta(event)) queueDeltaEvent(event);
+      else dispatch({ type: "event", event });
 
       if (event.type === "tool_result" && isAsyncAgentResult(event.content) && sessionId) {
         // Background agent launched: pick up its task record right away.
         void refreshTasks(sessionId);
       }
     },
-    [reconcileResumedRun, refreshSessions, refreshTasks, setRunningSessionId, updateSessionTitle],
+    [
+      flushDeltaBatch,
+      queueDeltaEvent,
+      reconcileResumedRun,
+      refreshSessions,
+      refreshTasks,
+      setRunningSessionId,
+      updateSessionTitle,
+    ],
   );
 
   // While an existing session's history is loading, live stream events are buffered so they can
@@ -986,6 +1048,11 @@ export function ChatPage() {
       postingRef.current = false;
       stoppingTaskIdRef.current = null;
       autoContinueInFlightRef.current = false;
+      if (deltaBatchTimerRef.current !== null) {
+        window.clearTimeout(deltaBatchTimerRef.current);
+        deltaBatchTimerRef.current = null;
+      }
+      pendingDeltasRef.current = [];
       for (const item of pendingRef.current) revokePendingAttachmentPreview(item);
       pendingRef.current = [];
       setRunningSessionId(null);
@@ -1766,7 +1833,12 @@ export function ChatPage() {
     if (!stickRef.current) return;
     const el = scrollRef.current;
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
+    const raf = requestAnimationFrame(() => {
+      if (!stickRef.current) return;
+      const node = scrollRef.current;
+      if (node) node.scrollTop = node.scrollHeight;
+    });
+    return () => cancelAnimationFrame(raf);
   }, [run.items, run.phase, loadingSession, loadError]);
 
   const activeSession = React.useMemo(

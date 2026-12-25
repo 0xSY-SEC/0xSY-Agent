@@ -5,7 +5,7 @@ import * as React from "react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { useElapsedSeconds } from "@/hooks/use-ticker";
 import { formatElapsed } from "@/lib/format";
-import { cn } from "@/lib/utils";
+import { cn, nextCharCount } from "@/lib/utils";
 
 /** Subtle slow-reasoning hint threshold (seconds) while thinking deltas stream. */
 const THINKING_SLOW_HINT_SECONDS = 120;
@@ -27,7 +27,14 @@ function ThinkingPanelInner({ text, streaming = false, compact = false, classNam
   const [manualOpen, setManualOpen] = React.useState<boolean | null>(null);
   const open = manualOpen ?? streaming;
   const bodyRef = React.useRef<HTMLDivElement>(null);
-  const charCount = React.useMemo(() => Array.from(text).length, [text]);
+  // Incremental code-point count: streaming appends only scan the newly arrived suffix.
+  const countCacheRef = React.useRef<{ text: string; count: number }>({ text: "", count: 0 });
+  const charCount = React.useMemo(() => {
+    const prev = countCacheRef.current;
+    const count = nextCharCount(prev.text, prev.count, text);
+    countCacheRef.current = { text, count };
+    return count;
+  }, [text]);
   const [streamingSince, setStreamingSince] = React.useState<number | null>(() => (streaming ? Date.now() : null));
   React.useEffect(() => {
     if (streaming) setStreamingSince((prev) => prev ?? Date.now());
@@ -37,11 +44,15 @@ function ThinkingPanelInner({ text, streaming = false, compact = false, classNam
   const showSlowHint = streaming && elapsedSeconds >= THINKING_SLOW_HINT_SECONDS;
 
   // Keep the thinking body pinned to the bottom while deltas stream in (if it overflows).
+  // rAF coalesces rapid deltas into at most one layout write per frame.
   // biome-ignore lint/correctness/useExhaustiveDependencies: text is the trigger for pinning to the bottom
   React.useLayoutEffect(() => {
     if (!streaming || !open) return;
-    const el = bodyRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    const raf = requestAnimationFrame(() => {
+      const el = bodyRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+    return () => cancelAnimationFrame(raf);
   }, [text, streaming, open]);
 
   return (

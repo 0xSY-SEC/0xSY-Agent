@@ -211,6 +211,7 @@ fn mock_site_ctx(base: &str) -> SiteContext {
         arxiv_api_base: base.to_string(),
         cache: None,
         allow_remote_for_local_test: false,
+        traffic: None,
     }
 }
 
@@ -229,6 +230,7 @@ fn tool_ctx_in(dir: &Path) -> ToolContext {
         tools: None,
         session_id: None,
         caller_id: Some("test-agent".to_string()),
+        traffic: None,
     }
 }
 
@@ -906,4 +908,164 @@ async fn engine_raw_json_pretty_and_hard_errors() {
         .await
         .unwrap_err();
     assert!(scheme_err.contains("http and https"), "{scheme_err}");
+}
+
+// ---------------------------------------------------------------------------
+// Agent traffic recording (`source: "agent"`, owner `{caller_id}:web-fetch`)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn web_fetch_records_success_cache_hit_and_404_as_agent_traffic() {
+    use crate::traffic::{TrafficConfig, TrafficFilter, TrafficStore};
+
+    let srv = MockServer::start(|req| match req.path() {
+        "/ok" => MockResp::ok_html(
+            "<html><head><title>Agent Fetch</title></head><body><article><h1>Agent Fetch</h1><p>recorded by web_fetch traffic capture</p></article></body></html>",
+        ),
+        "/missing" => MockResp::with_status(404, "text/plain", "not found body"),
+        _ => MockResp::with_status(200, "application/json", "{}"),
+    })
+    .await;
+
+    let tmp = TempDir::new("engine-traffic");
+    let cache = PageCache::new(tmp.path().join("cache"), 600);
+    let store = Arc::new(TrafficStore::new(TrafficConfig::default()));
+    let engine = FetchEngine::with_components(mock_client(), cache, mock_site_ctx("http://127.0.0.1:1"));
+    let mut ctx = tool_ctx_in(tmp.path());
+    ctx.session_id = Some("sess-fetch".to_string());
+    ctx.project_id = Some("proj-fetch".to_string());
+    ctx.caller_id = Some("researcher-7".to_string());
+    // Traffic store is injected through ToolContext (no global state; CLI ctx has None).
+    ctx.traffic = Some(Arc::clone(&store));
+    let cfg = crate::config::Config::default();
+
+    let ok_url = format!("{}/ok", srv.base());
+    let out = engine
+        .fetch(
+            &cfg,
+            FetchOptions { url: ok_url.clone(), raw: true, use_browser: UseBrowserMode::Never, ..Default::default() },
+            Some(&ctx),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.source, "local-raw");
+    let rows = store.query(&TrafficFilter::default());
+    assert_eq!(rows.len(), 1, "successful fetch recorded once");
+    let s = &rows[0];
+    assert_eq!(s.source, "agent");
+    assert_eq!(s.owner.as_deref(), Some("researcher-7:web-fetch"));
+    assert_eq!(s.session_id.as_deref(), Some("sess-fetch"));
+    assert_eq!(s.project_id.as_deref(), Some("proj-fetch"));
+    assert_eq!(s.method, "GET");
+    assert_eq!(s.url, ok_url);
+    assert_eq!(s.status, Some(200));
+    assert_eq!(s.mime.as_deref(), Some("text/html"));
+    assert_eq!(s.resource_type.as_deref(), Some("Document"), "top-level HTML is a Document for sitemap");
+    assert_eq!(s.state, crate::traffic::TrafficState::Complete);
+    assert!(s.duration_ms.is_some());
+    assert!(s.ttfb_ms.is_some());
+    assert!(s.body_bytes > 0);
+    let detail = store.get(s.id).unwrap();
+    let req = detail.request.as_ref().expect("request captured");
+    assert!(req.headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")));
+    assert!(detail.response.as_ref().unwrap().headers.keys().any(|k| k.eq_ignore_ascii_case("content-type")));
+    assert!(detail.response.as_ref().unwrap().body.as_deref().unwrap_or("").contains("Agent Fetch"));
+
+    // Cache hit returns early and must not create a duplicate traffic entry.
+    let cached = engine
+        .fetch(
+            &cfg,
+            FetchOptions { url: ok_url.clone(), raw: true, use_browser: UseBrowserMode::Never, ..Default::default() },
+            Some(&ctx),
+        )
+        .await
+        .unwrap();
+    assert!(cached.from_cache);
+    assert_eq!(store.query(&TrafficFilter::default()).len(), 1, "cache hit is not re-recorded");
+
+    // 4xx responses are captured (status/headers/body) before the original error is returned.
+    let missing_url = format!("{}/missing?token=hidden-query", srv.base());
+    let err = engine
+        .fetch(
+            &cfg,
+            FetchOptions { url: missing_url.clone(), raw: true, use_browser: UseBrowserMode::Never, ..Default::default() },
+            Some(&ctx),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("HTTP 404"), "{err}");
+    let rows = store.query(&TrafficFilter::default());
+    assert_eq!(rows.len(), 2, "404 fetch recorded");
+    let not_found = rows.iter().find(|r| r.status == Some(404)).expect("404 entry");
+    assert_eq!(not_found.source, "agent");
+    assert_eq!(not_found.owner.as_deref(), Some("researcher-7:web-fetch"));
+    assert_eq!(not_found.session_id.as_deref(), Some("sess-fetch"));
+    assert_eq!(not_found.project_id.as_deref(), Some("proj-fetch"));
+    assert_eq!(not_found.url, missing_url);
+    assert_eq!(not_found.state, crate::traffic::TrafficState::Complete);
+    let nf_detail = store.get(not_found.id).unwrap();
+    assert_eq!(nf_detail.response.unwrap().body.as_deref(), Some("not found body"));
+
+    // Engine-level injection (FetchEngine::with_traffic) also works without ctx.traffic.
+    let store2 = Arc::new(TrafficStore::new(TrafficConfig::default()));
+    let engine2 = FetchEngine::with_components(
+        mock_client(),
+        PageCache::new(tmp.path().join("cache2"), 600),
+        mock_site_ctx("http://127.0.0.1:1"),
+    )
+    .with_traffic(Some(Arc::clone(&store2)));
+    let mut ctx2 = tool_ctx_in(tmp.path());
+    ctx2.caller_id = Some("main".to_string());
+    engine2
+        .fetch(
+            &cfg,
+            FetchOptions { url: format!("{}/ok", srv.base()), raw: true, use_browser: UseBrowserMode::Never, ..Default::default() },
+            Some(&ctx2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(store2.query(&TrafficFilter::default()).len(), 1);
+    assert_eq!(store2.query(&TrafficFilter::default())[0].owner.as_deref(), Some("main:web-fetch"));
+}
+
+#[tokio::test]
+async fn http_download_recorded_redacts_authorization_header() {
+    use crate::traffic::{TrafficConfig, TrafficFilter, TrafficStore};
+
+    let srv = MockServer::start(|_req| MockResp::with_status(200, "text/html", "<html>ok</html>")).await;
+    let store = Arc::new(TrafficStore::new(TrafficConfig::default()));
+    let rec = crate::fetch::http::FetchTrafficRecorder::from_parts(
+        Arc::clone(&store),
+        Some("agent-x"),
+        Some("sess-h"),
+        Some("proj-h"),
+    );
+    let client = mock_client();
+    let url = format!("{}/secret", srv.base());
+    let dl = crate::fetch::http::download_recorded(
+        &client,
+        &url,
+        &[("Authorization".to_string(), "Bearer super-secret-token".to_string())],
+        Some(&rec),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dl.status, 200);
+    let rows = store.query(&TrafficFilter::default());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].owner.as_deref(), Some("agent-x:web-fetch"));
+    let detail = store.get(rows[0].id).unwrap();
+    let auth = detail
+        .request
+        .as_ref()
+        .unwrap()
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+        .map(|(_, v)| v.clone())
+        .expect("authorization header captured");
+    assert_eq!(auth, crate::traffic::REDACTED_HEADER_VALUE);
+    let json = serde_json::to_string(&detail).unwrap();
+    assert!(!json.contains("super-secret-token"), "raw credential must not be persisted");
 }

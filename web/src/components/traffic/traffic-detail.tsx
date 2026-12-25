@@ -1,6 +1,6 @@
 "use client";
 
-import { Download, FileJson, Globe, Loader2, MousePointerClick, Repeat, X } from "lucide-react";
+import { Bot, Download, FileJson, Globe, Loader2, Monitor, MousePointerClick, Repeat, X } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
 import { CopyIconButton } from "@/components/chat/tool-call-card";
@@ -14,14 +14,19 @@ import { Button } from "@/components/ui/button";
 import {
   fetchTrafficExport,
   formatBytes,
+  formatTrafficOwnerLabel,
   isTrafficRequestBodyLikelyUncaptured,
   isWebSocketTraffic,
   methodBadgeClass,
+  normalizeTrafficSource,
   statusColorClass,
   type TrafficDetail,
   type TrafficMessageBody,
   trafficBodyBytes,
   trafficHarDownloadUrl,
+  trafficSourceBadgeClass,
+  trafficSourceLabel,
+  trafficSourceTitle,
   trafficWireBytes,
 } from "@/lib/traffic";
 import { cn, copyText, errorMessage } from "@/lib/utils";
@@ -485,6 +490,11 @@ export function TrafficDetailPanel({
   const wireBytes = trafficWireBytes(detail);
   const sizeTitle = `正文 ${formatBytes(bodyBytes)} · 网络传输 ${formatBytes(wireBytes)}`;
   const requestBodyLikelyUncaptured = isTrafficRequestBodyLikelyUncaptured(detail);
+  const source = normalizeTrafficSource(detail.source);
+  const sourceTitle =
+    source === "repeater" && detail.replayed_from !== null
+      ? `由 #${detail.replayed_from} 重放产生`
+      : trafficSourceTitle(source, detail.owner);
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="traffic-detail" data-entry-id={detail.id}>
@@ -555,17 +565,23 @@ export function TrafficDetailPanel({
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-            {detail.source === "repeater" ? (
-              <Badge
-                variant="outline"
-                className="h-5 gap-1 rounded-md border-amber-500/30 bg-amber-500/10 px-1.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
-                data-testid="detail-badge-repeater"
-                title={detail.replayed_from !== null ? `由 #${detail.replayed_from} 重放产生` : "Repeater 重放产生"}
-              >
+            <Badge
+              variant="outline"
+              className={cn("h-5 gap-1 rounded-md px-1.5 text-[10px] font-medium", trafficSourceBadgeClass(source))}
+              data-testid={`detail-badge-${source}`}
+              data-source={source}
+              title={sourceTitle}
+            >
+              {source === "repeater" ? (
                 <Repeat className="size-2.5" />
-                重放{detail.replayed_from !== null ? ` #${detail.replayed_from}` : ""}
-              </Badge>
-            ) : null}
+              ) : source === "agent" ? (
+                <Bot className="size-2.5" />
+              ) : (
+                <Monitor className="size-2.5" />
+              )}
+              {trafficSourceLabel(source)}
+              {source === "repeater" && detail.replayed_from !== null ? ` #${detail.replayed_from}` : ""}
+            </Badge>
             {isWsDetail ? (
               <Badge
                 variant="outline"
@@ -591,7 +607,7 @@ export function TrafficDetailPanel({
                 data-testid="detail-badge-owner"
                 title={`owner: ${detail.owner}${detail.tab_id ? `\ntab_id: ${detail.tab_id}` : ""}`}
               >
-                来源: {detail.owner === "main" ? "主 Agent" : detail.owner}
+                来源: {formatTrafficOwnerLabel(detail.owner)}
               </Badge>
             ) : null}
             {detail.tab_id ? (

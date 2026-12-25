@@ -37,14 +37,17 @@ import {
   fetchTrafficDetail,
   isStaticTrafficEntry,
   isWebSocketTraffic as isWebSocketEntry,
+  normalizeTrafficSource,
   openTrafficStream,
   replaceTrafficSummaries,
   TRAFFIC_RECENT_LIMIT,
   type TrafficDetail,
   type TrafficListResponse,
+  type TrafficSourceFilter,
   type TrafficStreamEvent,
   type TrafficSummary,
   trafficBodyBytes,
+  trafficSourceMatchesQuery,
   upsertTrafficSummaries,
 } from "@/lib/traffic";
 import { cn, errorMessage, isAbortError } from "@/lib/utils";
@@ -133,6 +136,7 @@ export function TrafficPage() {
   const [sessionFilter, setSessionFilter] = React.useState(() => initialUrlSession || "all");
   const [projectFilter, setProjectFilter] = React.useState(PROJECT_FILTER_ACTIVE);
   const [ownerFilter, setOwnerFilter] = React.useState("all");
+  const [sourceFilter, setSourceFilter] = React.useState<TrafficSourceFilter>("all");
   const [vulnFilter, setVulnFilter] = React.useState<TrafficVulnFilter>("all");
   const [vulnCategoryFilter, setVulnCategoryFilter] = React.useState("all");
   const [browserStatus, setBrowserStatus] = React.useState<BrowserStatus | null>(null);
@@ -160,6 +164,7 @@ export function TrafficPage() {
   activeProjectIdRef.current = activeProjectId;
   projectFilterRef.current = projectFilter;
   const ownerFilterRef = React.useRef("all");
+  const sourceFilterRef = React.useRef<TrafficSourceFilter>("all");
   const lastUrlSessionRef = React.useRef(initialUrlSession);
   const pendingEventsRef = React.useRef<TrafficStreamEvent[]>([]);
   const selectedIdRef = React.useRef<number | null>(null);
@@ -179,7 +184,7 @@ export function TrafficPage() {
       projectValue === PROJECT_FILTER_ACTIVE
         ? activeProjectIdRef.current
         : resolveProjectFilterId(projectValue, activeProjectIdRef.current);
-    return `${sessionFilterRef.current}\u0000${ownerFilterRef.current}\u0000${projectValue}\u0000${activeProject ?? ""}`;
+    return `${sessionFilterRef.current}\u0000${ownerFilterRef.current}\u0000${sourceFilterRef.current}\u0000${projectValue}\u0000${activeProject ?? ""}`;
   }, []);
 
   /** Server query params for the current project scope (`unassigned=true` takes precedence). */
@@ -312,6 +317,7 @@ export function TrafficPage() {
       const scopeValue = projectFilterRef.current;
       const sessionScope = sessionFilterRef.current;
       const ownerScope = ownerFilterRef.current;
+      const sourceScope = sourceFilterRef.current;
       const projectScoped: TrafficSummary[] = [];
       for (const ev of events) {
         if (ev.action === "clear") {
@@ -324,6 +330,7 @@ export function TrafficPage() {
           projectScoped.push(entry);
           if (sessionScope !== "all" && entry.session_id !== sessionScope) continue;
           if (ownerScope !== "all" && entry.owner !== ownerScope) continue;
+          if (sourceScope !== "all" && normalizeTrafficSource(entry.source) !== sourceScope) continue;
           upserts.set(entry.id, entry);
           logLiveEvent({ entry });
         }
@@ -397,11 +404,13 @@ export function TrafficPage() {
       try {
         const activeSession = sessionFilterRef.current !== "all" ? sessionFilterRef.current : undefined;
         const activeOwner = ownerFilterRef.current !== "all" ? ownerFilterRef.current : undefined;
+        const activeSource = sourceFilterRef.current !== "all" ? sourceFilterRef.current : undefined;
         const data = await fetchTraffic({
           limit: INITIAL_LIMIT,
           session_id: activeSession,
           ...currentProjectQuery(),
           owner: activeOwner,
+          source: activeSource,
         });
         if (disposed || currentScopeKey() !== scopeKey) return;
         applySnapshotData(data, sinceSeq);
@@ -565,12 +574,14 @@ export function TrafficPage() {
       const sinceSeq = liveSeqRef.current;
       const activeSession = sessionFilterRef.current !== "all" ? sessionFilterRef.current : undefined;
       const activeOwner = ownerFilterRef.current !== "all" ? ownerFilterRef.current : undefined;
+      const activeSource = sourceFilterRef.current !== "all" ? sourceFilterRef.current : undefined;
       try {
         const data = await fetchTraffic({
           limit: INITIAL_LIMIT,
           session_id: activeSession,
           ...currentProjectQuery(),
           owner: activeOwner,
+          source: activeSource,
         });
         if (currentScopeKey() !== scopeKey) return;
         applySnapshotData(data, sinceSeq);
@@ -601,6 +612,18 @@ export function TrafficPage() {
       setOwnerFilter(value);
       setEntries((prev) => (value === "all" ? prev : prev.filter((entry) => entry.owner === value)));
       void refetchScopeSnapshot("切换来源失败");
+    },
+    [refetchScopeSnapshot],
+  );
+
+  const handleSourceFilterChange = React.useCallback(
+    (value: TrafficSourceFilter) => {
+      sourceFilterRef.current = value;
+      setSourceFilter(value);
+      setEntries((prev) =>
+        value === "all" ? prev : prev.filter((entry) => normalizeTrafficSource(entry.source) === value),
+      );
+      void refetchScopeSnapshot("切换流量来源失败");
     },
     [refetchScopeSnapshot],
   );
@@ -654,6 +677,8 @@ export function TrafficPage() {
     setQuery("");
     setMethodFilter("all");
     setStatusFilter("all");
+    sourceFilterRef.current = "all";
+    setSourceFilter("all");
     setVulnFilter("all");
     setVulnCategoryFilter("all");
     setHideStatic(false);
@@ -695,10 +720,12 @@ export function TrafficPage() {
     const list = entries.filter((entry) => {
       if (sessionFilter !== "all" && entry.session_id !== sessionFilter) return false;
       if (ownerFilter !== "all" && entry.owner !== ownerFilter) return false;
+      if (sourceFilter !== "all" && normalizeTrafficSource(entry.source) !== sourceFilter) return false;
       if (q) {
         const wsTag = isWebSocketEntry(entry) ? " ws websocket" : "";
-        const haystack = `${entry.url}\n${entry.path}\n${entry.method}${wsTag}\n${entry.host}`.toLowerCase();
-        if (!haystack.includes(q)) return false;
+        const haystack =
+          `${entry.url}\n${entry.path}\n${entry.method}${wsTag}\n${entry.host}\n${entry.owner ?? ""}`.toLowerCase();
+        if (!haystack.includes(q) && !trafficSourceMatchesQuery(entry.source, entry.owner, q)) return false;
       }
       if (methodFilter !== "all" && entry.method.toUpperCase() !== methodFilter) return false;
       if (statusFilter === "failed") {
@@ -729,6 +756,7 @@ export function TrafficPage() {
     statusFilter,
     sessionFilter,
     ownerFilter,
+    sourceFilter,
     hideStatic,
     vulnFilter,
     vulnCategoryFilter,
@@ -737,7 +765,7 @@ export function TrafficPage() {
     sortDir,
   ]);
 
-  const tableResetKey = `${query}\u0000${methodFilter}\u0000${statusFilter}\u0000${sessionFilter}\u0000${projectFilter}\u0000${activeProjectId ?? ""}\u0000${ownerFilter}\u0000${hideStatic}\u0000${vulnFilter}\u0000${vulnCategoryFilter}`;
+  const tableResetKey = `${query}\u0000${methodFilter}\u0000${statusFilter}\u0000${sessionFilter}\u0000${projectFilter}\u0000${activeProjectId ?? ""}\u0000${ownerFilter}\u0000${sourceFilter}\u0000${hideStatic}\u0000${vulnFilter}\u0000${vulnCategoryFilter}`;
 
   const clearSessionCount = React.useMemo(() => {
     const set = new Set<string>();
@@ -767,6 +795,7 @@ export function TrafficPage() {
         activeProjectId={activeProjectId}
         ownerFilter={ownerFilter}
         ownerOptions={ownerOptions}
+        sourceFilter={sourceFilter}
         vulnFilter={vulnFilter}
         vulnCategoryFilter={vulnCategoryFilter}
         query={query}
@@ -779,6 +808,7 @@ export function TrafficPage() {
         onStatusChange={setStatusFilter}
         onSessionChange={handleSessionFilterChange}
         onOwnerChange={handleOwnerFilterChange}
+        onSourceChange={handleSourceFilterChange}
         onVulnFilterChange={setVulnFilter}
         onVulnCategoryFilterChange={setVulnCategoryFilter}
         onQueryChange={setQuery}

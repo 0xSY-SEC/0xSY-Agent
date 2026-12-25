@@ -127,7 +127,7 @@ function buildTranscriptBlocks(items: TimelineItem[]): TranscriptBlock[] {
 }
 
 /** Full persisted subagent conversation: user prompt, thinking, markdown text and tool chains. */
-function TranscriptConversation({ timeline }: { timeline: TimelineItem[] }) {
+const TranscriptConversation = React.memo(function TranscriptConversation({ timeline }: { timeline: TimelineItem[] }) {
   const blocks = React.useMemo(() => buildTranscriptBlocks(timeline), [timeline]);
 
   return (
@@ -191,7 +191,7 @@ function TranscriptConversation({ timeline }: { timeline: TimelineItem[] }) {
       })}
     </div>
   );
-}
+});
 
 function TranscriptSkeleton() {
   return (
@@ -293,7 +293,7 @@ export interface SubagentSheetProps {
  * live forwarded child timeline when available, otherwise the persisted transcript
  * (`/api/agents/{id}/transcript`), falling back to the agent tool result on old backends.
  */
-export function SubagentSheet({
+function SubagentSheetInner({
   open,
   onOpenChange,
   entries,
@@ -662,3 +662,5 @@ export function SubagentSheet({
     </Sheet>
   );
 }
+
+export const SubagentSheet = React.memo(SubagentSheetInner);

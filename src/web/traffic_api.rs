@@ -1,14 +1,16 @@
 //! HTTP + SSE routes for network traffic (P3 + E5).
 //!
-//! * `GET /api/traffic` — newest-first summaries (`?since&limit&method&status&host&q&session_id&project_id&unassigned&owner`).
+//! * `GET /api/traffic` — newest-first summaries (`?since&limit&method&status&host&q&session_id&project_id&unassigned&owner&source`).
 //!   Invalid numeric query values -> `400 {"error":"..."}` (`status` is numeric HTTP status only).
 //!   `unassigned` accepts `true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off` (invalid -> 400); when
 //!   true it selects entries with `project_id = null` and takes precedence over `project_id`
-//!   (matching `GET /api/vulns?unassigned=true`).
+//!   (matching `GET /api/vulns?unassigned=true`). `source` is an exact match
+//!   (`agent` / `browser` / `repeater`).
 //!   `limit` defaults to 500, capped at 2000. Response: `{entries, next, total, has_more, skipped}`
 //!   (`skipped` = matching entries omitted by `limit`; `has_more` = `skipped > 0`).
-//! * `GET /api/traffic/export.har` — HAR 1.2 download (`?session_id=&project_id=&unassigned=` filters
-//!   supported), with `Content-Disposition: attachment; filename="traffic.har"`.
+//! * `GET /api/traffic/export.har` — HAR 1.2 download (`?session_id=&project_id=&unassigned=&source=`
+//!   and all other list filters supported; `_source` / `_owner` extension fields included),
+//!   with `Content-Disposition: attachment; filename="traffic.har"`.
 //! * `GET /api/traffic/{id}` — `TrafficDetail` (all Summary fields + `request` + `response` +
 //!   `error` + `frames` + `replayed_from`); non-numeric id -> 400, unknown id -> 404.
 //! * `GET /api/traffic/{id}/export?format=curl|python|har` — `200 {"format":...,"content":"..."}`
@@ -104,6 +106,7 @@ fn parse_traffic_filters(
         project_id: clean_str("project_id"),
         unassigned,
         owner: clean_str("owner"),
+        source: clean_str("source"),
     })
 }
 
@@ -339,5 +342,45 @@ mod tests {
         assert_eq!(empty["next"], 0);
         assert_eq!(empty["has_more"], false);
         assert_eq!(empty["skipped"], 0);
+    }
+
+    #[test]
+    fn parse_traffic_filters_includes_exact_source_and_preserves_other_filters() {
+        let query = HashMap::from([
+            ("source".to_string(), "  agent  ".to_string()),
+            ("owner".to_string(), "main:bash-proxy".to_string()),
+            ("q".to_string(), "api".to_string()),
+            ("unassigned".to_string(), "true".to_string()),
+        ]);
+        let filter = parse_traffic_filters(&query, 42).unwrap();
+        assert_eq!(filter.source.as_deref(), Some("agent"));
+        assert_eq!(filter.owner.as_deref(), Some("main:bash-proxy"));
+        assert_eq!(filter.q.as_deref(), Some("api"));
+        assert!(filter.unassigned);
+        assert_eq!(filter.limit, 42);
+
+        let empty = parse_traffic_filters(&HashMap::from([("source".to_string(), "   ".to_string())]), 10).unwrap();
+        assert_eq!(empty.source, None);
+
+        // Source filters the store the same way for list and HAR export (shared parser).
+        let store = TrafficStore::new(TrafficConfig::default());
+        store.record_exchange(crate::traffic::NewTrafficExchange {
+            url: "https://agent.test/a".into(),
+            method: "GET".into(),
+            status: Some(200),
+            owner: Some("main:web-fetch".into()),
+            ..Default::default()
+        });
+        store.handle_notification(&json!({
+            "key": "b1", "phase": "request",
+            "request": {"method": "GET", "url": "https://browser.test/b", "headers": {}, "timestamp_ms": 1}
+        }));
+        let agent_only = parse_traffic_filters(&HashMap::from([("source".to_string(), "agent".to_string())]), 100).unwrap();
+        let rows = store.query(&agent_only);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source, "agent");
+        let details = store.query_details(&agent_only);
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0].summary.url, "https://agent.test/a");
     }
 }

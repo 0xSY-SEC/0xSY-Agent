@@ -271,6 +271,7 @@ mod tests {
             skills: None,
             tasks: Some(Arc::clone(&registry)),
             tools: None,
+            traffic: None,
         };
         (ctx, registry)
     }

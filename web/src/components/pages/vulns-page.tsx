@@ -946,7 +946,7 @@ export function VulnsPage() {
                       </EmptyMedia>
                       <EmptyTitle>漏洞库还是空的</EmptyTitle>
                       <EmptyDescription>
-                        AI 在使用浏览器或 Repeater 测试流量后，会通过 traffic_annotate
+                        AI 在使用浏览器、web_fetch、bash 命令或 Repeater 测试流量后，会通过 traffic_annotate
                         工具写入漏洞与测试结论；写入后会实时出现在这里。也可以先到「流量」页查看 AI 测试记录与漏洞标注。
                       </EmptyDescription>
                     </EmptyHeader>

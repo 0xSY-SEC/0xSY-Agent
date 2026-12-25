@@ -21,6 +21,8 @@ pub struct SiteContext {
     pub cache: Option<PageCache>,
     /// Test-only switch that allows jina remote reader requests against 127.0.0.1 mock servers.
     pub allow_remote_for_local_test: bool,
+    /// Optional `web_fetch` traffic recorder set by `FetchEngine` for site-parser HTTP calls.
+    pub traffic: Option<crate::fetch::http::FetchTrafficRecorder>,
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -46,7 +48,26 @@ impl SiteContext {
             arxiv_api_base: env_or("OXSY_ARXIV_API_BASE", "https://export.arxiv.org"),
             cache: None,
             allow_remote_for_local_test: false,
+            traffic: None,
         }
+    }
+
+    /// Download through the shared `http::download_recorded` path so site-parser requests are
+    /// captured as `source: "agent"` traffic when a recorder is attached.
+    pub async fn download(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        resource_type: Option<&str>,
+    ) -> Result<crate::fetch::http::DownloadedPage, String> {
+        crate::fetch::http::download_recorded(
+            &self.client,
+            url,
+            headers,
+            self.traffic.as_ref(),
+            resource_type,
+        )
+        .await
     }
 }
 

@@ -23,7 +23,7 @@ use crate::prompts::SystemPrompt;
 use crate::providers::{LlmProvider, LlmTurnRequest};
 use crate::session::{self, SessionError};
 use crate::session_meta;
-use crate::skills::expand_slash_command;
+use crate::skills::expand_slash_command_with_traffic;
 use crate::usage::{UsageMeta, UsageSource};
 use anthropic::types::messages::{MessageContentParam, MessageParam};
 use serde_json::{Value, json};
@@ -100,6 +100,7 @@ pub(crate) fn build_context(
     ctx.cwd = cfg.cwd.clone();
     ctx.tool_ctx.cwd = cfg.cwd.clone();
     ctx.tool_ctx.project_id = project_id;
+    ctx.tool_ctx.traffic = Some(Arc::clone(&state.traffic));
     if !cfg.coordinator_mode {
         apply_instructions(&state.mcp, &mut ctx.system_prompt);
     }
@@ -129,6 +130,7 @@ pub(crate) fn configure_ctx(
     let cfg = state.config_snapshot();
     ctx.session_id = session_id.to_string();
     ctx.tool_ctx.session_id = Some(session_id.to_string());
+    ctx.tool_ctx.traffic = Some(Arc::clone(&state.traffic));
     // Usage attribution: every Web-layer run records into the shared ledger as the main
     // agent; subagent contexts inherit these fields through `ParentAgentState`.
     ctx.usage_store = Some(Arc::clone(&state.usage));
@@ -720,9 +722,16 @@ async fn run_supervisor(
                             message.model.clone(),
                             message.reasoning_effort.clone(),
                         );
-                        let expanded = expand_slash_command(&ctx.skills, &ctx.cwd, &message.content)
-                            .await
-                            .unwrap_or(message.content);
+                        let shell_traffic =
+                            crate::tools::bash::shell_traffic_from_ctx(&ctx.tool_ctx);
+                        let expanded = expand_slash_command_with_traffic(
+                            &ctx.skills,
+                            &ctx.cwd,
+                            &message.content,
+                            shell_traffic.as_ref(),
+                        )
+                        .await
+                        .unwrap_or(message.content);
                         // Explicit interrupt: replace the cancelled turn (its prompt never
                         // produced a kept reply) with the new instructions.
                         ctx.replace_cancelled_turn(expanded);

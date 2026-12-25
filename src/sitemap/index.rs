@@ -1543,6 +1543,18 @@ impl SiteMapStore {
         let rt = s.resource_type.as_deref();
         let is_script = crate::traffic::is_script_resource(rt, s.mime.as_deref());
         let is_doc = rt == Some("Document");
+        // Tunnel metadata (`CONNECT host:port`) is not an endpoint/page; never ingest it.
+        if s.method.trim().eq_ignore_ascii_case("CONNECT")
+            || rt.is_some_and(|r| r.eq_ignore_ascii_case("CONNECT"))
+        {
+            return false;
+        }
+        // Agent-initiated traffic (`web_fetch`, bash/skill capture proxy) only contributes
+        // real page documents to the sitemap; sub-resource/API/failed agent entries carry no
+        // browsing context (no tab/origin chain) and would create meaningless endpoints.
+        if s.source.eq_ignore_ascii_case(crate::traffic::AGENT_TRAFFIC_SOURCE) && !is_doc {
+            return false;
+        }
         let session_id = s
             .session_id
             .as_deref()

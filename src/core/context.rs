@@ -229,6 +229,7 @@ impl AgentContext {
             skills: Some(Arc::clone(&skills)),
             tasks: Some(Arc::clone(&tasks)),
             tools: Some(Arc::clone(&tools)),
+            traffic: None,
         };
 
         Self {

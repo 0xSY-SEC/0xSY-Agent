@@ -21,10 +21,14 @@ import {
   formatClockTime,
   isWebSocketTraffic,
   methodBadgeClass,
+  normalizeTrafficSource,
   statusColorClass,
   type TrafficSummary,
   trafficBodyBytes,
   trafficOwnerDotClass,
+  trafficSourceBadgeClass,
+  trafficSourceLabel,
+  trafficSourceTitle,
   trafficWireBytes,
 } from "@/lib/traffic";
 import { cn } from "@/lib/utils";
@@ -197,9 +201,9 @@ export function TrafficTable({
               <Activity className="size-5" aria-hidden="true" />
             </div>
             <div className="space-y-1.5">
-              <p className="text-sm font-medium">还没有捕获到浏览器流量</p>
+              <p className="text-sm font-medium">暂无流量</p>
               <p className="mx-auto max-w-md text-xs leading-relaxed text-muted-foreground">
-                去「对话」让 Agent 使用 browser 工具打开网页后，流量会实时出现在这里
+                执行浏览器操作、web_fetch 或 bash 命令后会自动记录，流量会实时出现在这里
               </p>
             </div>
             <Button asChild size="sm" className="mt-1 gap-1.5">
@@ -272,6 +276,7 @@ export function TrafficTable({
                 {pageEntries.map((entry) => {
                   const selected = entry.id === selectedId;
                   const isWs = isWebSocketTraffic(entry);
+                  const source = normalizeTrafficSource(entry.source);
                   const bodyBytes = trafficBodyBytes(entry);
                   const wireBytes = trafficWireBytes(entry);
                   const sizeTitle = `正文 ${formatBytes(bodyBytes)} · 网络传输 ${formatBytes(wireBytes)}`;
@@ -346,14 +351,17 @@ export function TrafficTable({
                               className="h-5 max-w-[128px] shrink-0 px-1.5 text-[10px]"
                             />
                           ) : null}
-                          {entry.source === "repeater" ? (
-                            <span
-                              className="inline-flex shrink-0 items-center rounded border border-amber-500/30 bg-amber-500/10 px-1 py-0.5 text-[10px] leading-none font-medium text-amber-700 dark:text-amber-300"
-                              data-testid={`traffic-repeater-badge-${entry.id}`}
-                            >
-                              重放
-                            </span>
-                          ) : null}
+                          <span
+                            className={cn(
+                              "inline-flex shrink-0 items-center rounded border px-1 py-0.5 text-[10px] leading-none font-medium",
+                              trafficSourceBadgeClass(source),
+                            )}
+                            data-testid={`traffic-${source}-badge-${entry.id}`}
+                            data-source={source}
+                            title={trafficSourceTitle(source, entry.owner)}
+                          >
+                            {trafficSourceLabel(source)}
+                          </span>
                           <span
                             className="min-w-0 flex-1 truncate font-mono text-[11.5px]"
                             title={entry.url || entry.path}

@@ -14,7 +14,13 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { formatTrafficOwnerLabel, TRAFFIC_RECENT_LIMIT, trafficHarDownloadUrl } from "@/lib/traffic";
+import {
+  formatTrafficOwnerLabel,
+  TRAFFIC_RECENT_LIMIT,
+  TRAFFIC_SOURCE_FILTER_OPTIONS,
+  type TrafficSourceFilter,
+  trafficHarDownloadUrl,
+} from "@/lib/traffic";
 import { cn } from "@/lib/utils";
 import { VULN_CATEGORIES } from "@/lib/vulns";
 
@@ -40,6 +46,7 @@ export interface TrafficToolbarProps {
   activeProjectId: string | null;
   ownerFilter: string;
   ownerOptions: string[];
+  sourceFilter: TrafficSourceFilter;
   vulnFilter: TrafficVulnFilter;
   vulnCategoryFilter: string;
   query: string;
@@ -55,6 +62,7 @@ export interface TrafficToolbarProps {
   onStatusChange: (value: TrafficStatusFilter) => void;
   onSessionChange: (value: string) => void;
   onOwnerChange: (value: string) => void;
+  onSourceChange: (value: TrafficSourceFilter) => void;
   onVulnFilterChange: (value: TrafficVulnFilter) => void;
   onVulnCategoryFilterChange: (value: string) => void;
   onQueryChange: (value: string) => void;
@@ -78,6 +86,7 @@ export function TrafficToolbar({
   activeProjectId,
   ownerFilter,
   ownerOptions,
+  sourceFilter,
   vulnFilter,
   vulnCategoryFilter,
   query,
@@ -90,6 +99,7 @@ export function TrafficToolbar({
   onStatusChange,
   onSessionChange,
   onOwnerChange,
+  onSourceChange,
   onVulnFilterChange,
   onVulnCategoryFilterChange,
   onQueryChange,
@@ -113,12 +123,13 @@ export function TrafficToolbar({
         unassigned: projectUnassigned,
       })
     : "";
-  // Backend export supports session/project/unassigned/owner/method/q; status class and hideStatic are client-only filters.
+  // Backend export supports session/project/unassigned/owner/source/method/q; status class and hideStatic are client-only filters.
   const filterHarUrl = trafficHarDownloadUrl({
     sessionId: hasSessionFilter ? sessionFilter : null,
     projectId: exportProjectId,
     unassigned: projectUnassigned,
     owner: ownerFilter !== "all" ? ownerFilter : null,
+    source: sourceFilter !== "all" ? sourceFilter : null,
     method: methodFilter !== "all" ? methodFilter : null,
     q: query.trim() || null,
   });
@@ -126,6 +137,7 @@ export function TrafficToolbar({
     hasSessionFilter ||
     projectFilter !== PROJECT_FILTER_ACTIVE ||
     ownerFilter !== "all" ||
+    sourceFilter !== "all" ||
     methodFilter !== "all" ||
     query.trim() !== "";
   const filterHarFilename = hasBackendFilter ? "traffic-filtered.har" : "traffic.har";
@@ -172,7 +184,7 @@ export function TrafficToolbar({
             <span
               className="text-[11px] text-amber-700 dark:text-amber-300"
               data-testid="traffic-limit-hint"
-              title="后端 GET /api/traffic 默认只返回最近 500 条；可通过会话 / 来源 / 方法 / 搜索筛选缩小范围，或导出 HAR 获取完整记录"
+              title="后端 GET /api/traffic 默认只返回最近 500 条；可通过会话 / Owner / 来源 / 方法 / 搜索筛选缩小范围，或导出 HAR 获取完整记录"
             >
               仅显示最近 {TRAFFIC_RECENT_LIMIT} 条（后端上限；可用筛选缩小范围）
             </span>
@@ -273,7 +285,7 @@ export function TrafficToolbar({
               href={filterHarUrl}
               download={filterHarFilename}
               data-testid="traffic-export-har-filter"
-              title={`按当前筛选导出 HAR（项目 / 方法 / 会话 / 来源 / 搜索；项目范围：${projectScopeHint}${hasBackendFilter ? "" : "；当前无筛选，等同全部流量"}）；状态类别、隐藏静态资源仅在本页生效，不包含在导出中`}
+              title={`按当前筛选导出 HAR（项目 / 方法 / 会话 / Owner / 来源 / 搜索；项目范围：${projectScopeHint}${hasBackendFilter ? "" : "；当前无筛选，等同全部流量"}）；状态类别与隐藏静态资源仅在本页生效，不包含在导出中`}
             >
               <Download className="size-3.5" />
               导出当前筛选 HAR
@@ -313,7 +325,7 @@ export function TrafficToolbar({
           <Input
             value={query}
             onChange={(event) => onQueryChange(event.target.value)}
-            placeholder="搜索 URL / Path / Method…"
+            placeholder="搜索 URL / Path / Method / 来源…"
             aria-label="搜索流量"
             data-testid="traffic-search"
             className="h-8 pl-8 text-xs"
@@ -364,7 +376,7 @@ export function TrafficToolbar({
           <SelectTrigger
             size="sm"
             aria-label="会话筛选"
-            title="按会话 / 浏览器实例筛选（session_id）"
+            title="按会话筛选（session_id；含浏览器实例与 Agent 流量）"
             data-testid="traffic-session-filter"
             className="h-8 w-[156px] font-mono text-xs"
           >
@@ -383,18 +395,37 @@ export function TrafficToolbar({
         <Select value={ownerFilter} onValueChange={onOwnerChange}>
           <SelectTrigger
             size="sm"
-            aria-label="来源筛选"
-            title="按流量来源 owner 筛选（主 Agent / 子 Agent）"
+            aria-label="Owner 筛选"
+            title="按流量来源 owner 筛选（主 Agent / 子 Agent / web_fetch / bash 代理）"
             data-testid="traffic-owner-filter"
             className="h-8 w-[132px] text-xs"
+          >
+            <SelectValue placeholder="全部 Owner" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">全部 Owner</SelectItem>
+            {ownerOptions.map((owner) => (
+              <SelectItem key={owner} value={owner} title={owner}>
+                {formatTrafficOwnerLabel(owner)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+
+        <Select value={sourceFilter} onValueChange={(value) => onSourceChange(value as TrafficSourceFilter)}>
+          <SelectTrigger
+            size="sm"
+            aria-label="流量来源筛选"
+            title="按流量来源筛选（浏览器 / Agent / Repeater）"
+            data-testid="traffic-source-filter"
+            className="h-8 w-[124px] text-xs"
           >
             <SelectValue placeholder="全部来源" />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="all">全部来源</SelectItem>
-            {ownerOptions.map((owner) => (
-              <SelectItem key={owner} value={owner} title={owner}>
-                {formatTrafficOwnerLabel(owner)}
+            {TRAFFIC_SOURCE_FILTER_OPTIONS.map((option) => (
+              <SelectItem key={option.value} value={option.value}>
+                {option.label}
               </SelectItem>
             ))}
           </SelectContent>

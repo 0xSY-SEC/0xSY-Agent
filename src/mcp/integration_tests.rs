@@ -432,6 +432,7 @@ fn tool_ctx() -> ToolContext {
         skills: None,
         tasks: None,
         tools: None,
+        traffic: None,
     }
 }
 

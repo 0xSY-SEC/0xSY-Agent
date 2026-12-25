@@ -19,6 +19,7 @@
 //!   never allocated by the store.
 
 pub mod export;
+pub mod proxy;
 pub mod replay;
 
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,18 @@ pub const MANUAL_TRAFFIC_ID_BASE: u64 = crate::vulns::MANUAL_TRAFFIC_ID_BASE;
 const JSONL_META_KEY: &str = "__meta";
 /// Upper bound on the per-store broadcast channel capacity when sized for bulk reset bursts.
 const MAX_EVENT_CHANNEL_CAP: usize = 8_192;
+/// Source label for traffic initiated by the agent itself (web_fetch, bash/skill proxy).
+pub const AGENT_TRAFFIC_SOURCE: &str = "agent";
+/// Owner suffix for traffic captured from the agent's `web_fetch` tool.
+pub const WEB_FETCH_OWNER_SUFFIX: &str = "web-fetch";
+/// Owner suffix for traffic captured by the per-command shell capture proxy.
+pub const BASH_PROXY_OWNER_SUFFIX: &str = "bash-proxy";
+/// Maximum bytes captured for one header value (both fetch and shell proxy paths).
+pub const MAX_CAPTURED_HEADER_VALUE_BYTES: usize = 8 * 1024;
+/// Maximum number of headers captured on one request/response.
+pub const MAX_CAPTURED_HEADERS: usize = 128;
+/// Replacement value stored for credential-bearing headers (`Authorization`, `Cookie`, ...).
+pub const REDACTED_HEADER_VALUE: &str = "[redacted]";
 
 fn jsonl_meta_line(next_id: u64) -> String {
     serde_json::json!({ JSONL_META_KEY: { "next_id": next_id } }).to_string()
@@ -255,6 +268,253 @@ impl TrafficConfig {
     }
 }
 
+/// Complete exchange recorded through [`TrafficStore::record_exchange`].
+///
+/// Covers agent-initiated traffic (`source: "agent"`: `web_fetch` and the bash/skill local
+/// capture proxy) while leaving browser and repeater ingestion untouched. Bodies are capped
+/// again inside the store using [`TrafficConfig::max_body_bytes`] /
+/// [`TrafficConfig::script_max_body_bytes`]. Use `..NewTrafficExchange::default()` to omit
+/// optional fields.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewTrafficExchange {
+    /// Source label (`"agent"`, `"browser"`, `"repeater"`, ...).
+    pub source: String,
+    pub owner: Option<String>,
+    pub session_id: Option<String>,
+    pub project_id: Option<String>,
+    pub instance_key: Option<String>,
+    pub tab_id: Option<String>,
+    /// Optional correlation key: an existing key updates that entry (`update` SSE) instead of
+    /// allocating a new one (generated as `<source>-<id>` when empty).
+    pub key: Option<String>,
+    pub time: Option<u64>,
+    pub method: String,
+    pub url: String,
+    pub status: Option<u16>,
+    pub status_text: Option<String>,
+    pub mime: Option<String>,
+    pub resource_type: Option<String>,
+    pub state: TrafficState,
+    pub duration_ms: Option<f64>,
+    pub ttfb_ms: Option<f64>,
+    pub request: Option<TrafficBody>,
+    pub response: Option<TrafficBody>,
+    /// Full decoded request body length before capture truncation.
+    pub request_body_bytes: Option<u64>,
+    /// Full decoded response body length before capture truncation.
+    pub response_body_bytes: Option<u64>,
+    /// Wire/encoded body length (falls back to body bytes when absent).
+    pub wire_bytes: Option<u64>,
+    pub error: Option<String>,
+    pub replayed_from: Option<u64>,
+    pub frames: Vec<WsFrame>,
+}
+
+impl Default for NewTrafficExchange {
+    fn default() -> Self {
+        Self {
+            source: AGENT_TRAFFIC_SOURCE.to_string(),
+            owner: None,
+            session_id: None,
+            project_id: None,
+            instance_key: None,
+            tab_id: None,
+            key: None,
+            time: None,
+            method: "GET".to_string(),
+            url: String::new(),
+            status: None,
+            status_text: None,
+            mime: None,
+            resource_type: None,
+            state: TrafficState::Complete,
+            duration_ms: None,
+            ttfb_ms: None,
+            request: None,
+            response: None,
+            request_body_bytes: None,
+            response_body_bytes: None,
+            wire_bytes: None,
+            error: None,
+            replayed_from: None,
+            frames: Vec::new(),
+        }
+    }
+}
+
+fn owner_tag(caller_id: Option<&str>, suffix: &str) -> Option<String> {
+    let caller = caller_id.map(str::trim).filter(|c| !c.is_empty()).unwrap_or("main");
+    Some(format!("{caller}:{suffix}"))
+}
+
+/// Sidecar-owner-compatible web_fetch owner (`"{caller_id}:web-fetch"`, `main` fallback).
+pub fn web_fetch_owner(caller_id: Option<&str>) -> String {
+    owner_tag(caller_id, WEB_FETCH_OWNER_SUFFIX).unwrap_or_default()
+}
+
+/// Per-command shell capture proxy owner (`"{caller_id}:bash-proxy"`, `main` fallback).
+pub fn bash_proxy_owner(caller_id: Option<&str>) -> String {
+    owner_tag(caller_id, BASH_PROXY_OWNER_SUFFIX).unwrap_or_default()
+}
+
+/// Headers whose values must never be persisted in agent-captured traffic.
+pub fn is_sensitive_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "x-auth-token"
+    )
+}
+
+/// Build a bounded, credential-redacted header map from `(name, value)` pairs.
+/// Duplicate names (case-insensitive) are joined with `", "`.
+pub fn sanitize_captured_headers<I>(headers: I) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in headers {
+        if out.len() >= MAX_CAPTURED_HEADERS {
+            break;
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let masked = is_sensitive_header(name);
+        let value = if masked {
+            REDACTED_HEADER_VALUE.to_string()
+        } else {
+            truncate_header_value(&value)
+        };
+        if let Some(existing_key) = out.keys().find(|k| k.eq_ignore_ascii_case(name)).cloned() {
+            if let Some(existing) = out.get_mut(&existing_key) {
+                if !existing.is_empty() && existing != REDACTED_HEADER_VALUE {
+                    existing.push_str(", ");
+                    existing.push_str(&value);
+                }
+            }
+        } else {
+            out.insert(name.to_string(), value);
+        }
+    }
+    out
+}
+
+fn truncate_header_value(value: &str) -> String {
+    if value.len() <= MAX_CAPTURED_HEADER_VALUE_BYTES {
+        return value.to_string();
+    }
+    let mut end = MAX_CAPTURED_HEADER_VALUE_BYTES;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = value[..end].to_string();
+    truncated.push_str("…[truncated]");
+    truncated
+}
+
+/// Build a bounded [`TrafficBody`] from captured raw bytes. Textual MIME types and valid
+/// UTF-8 payloads are stored as `text`; other bytes are base64-encoded. `full_decoded_len`
+/// is the complete body length before capture truncation (used to set `body_truncated`).
+pub fn build_body_from_bytes(
+    headers: BTreeMap<String, String>,
+    bytes: &[u8],
+    full_decoded_len: u64,
+    mime: Option<&str>,
+    max_body: usize,
+    incoming_truncated: bool,
+) -> TrafficBody {
+    let take = bytes.len().min(max_body.max(1));
+    let slice = &bytes[..take];
+    let cut = take < bytes.len()
+        || incoming_truncated
+        || full_decoded_len > bytes.len() as u64;
+    let (text, encoding) = if is_textual_mime(mime) || std::str::from_utf8(slice).is_ok() {
+        (String::from_utf8_lossy(slice).into_owned(), BodyEncoding::Text)
+    } else {
+        (base64_encode(slice), BodyEncoding::Base64)
+    };
+    TrafficBody {
+        headers,
+        body: Some(text),
+        body_encoding: encoding,
+        body_truncated: cut,
+        body_unavailable: false,
+        body_partial: false,
+    }
+}
+
+fn header_value_ci<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// Infer a CDP-style `resource_type` from response MIME and URL path/extension. Returns
+/// `Some("Document")` for HTML, `Some("XHR")` for JSON/XML/plain data, and so on.
+pub fn infer_resource_type(mime: Option<&str>, url: &str) -> Option<String> {
+    let m = mime
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let path = split_host_path(url).1;
+    let ext = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let kind = if m.contains("html") || m.contains("xhtml") {
+        "Document"
+    } else if m.contains("javascript") || m.contains("ecmascript") {
+        "Script"
+    } else if m.contains("css") {
+        "Stylesheet"
+    } else if m.starts_with("image/") {
+        "Image"
+    } else if m.starts_with("font/") || m.contains("font") {
+        "Font"
+    } else if m.starts_with("audio/") || m.starts_with("video/") {
+        "Media"
+    } else if m.contains("json") || m.contains("xml") || m.contains("graphql") {
+        "XHR"
+    } else if matches!(m.as_str(), "text/plain" | "text/markdown") {
+        "Document"
+    } else if m.starts_with("text/") {
+        "XHR"
+    } else {
+        match ext.as_str() {
+            "html" | "htm" | "xhtml" => "Document",
+            "js" | "mjs" | "cjs" => "Script",
+            "css" => "Stylesheet",
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "avif" => "Image",
+            "woff" | "woff2" | "ttf" | "otf" | "eot" => "Font",
+            "mp4" | "webm" | "mp3" | "wav" | "ogg" | "m4a" => "Media",
+            "json" | "xml" | "graphql" | "rss" | "atom" => "XHR",
+            "txt" | "md" | "markdown" => "Document",
+            _ => "Other",
+        }
+    };
+    Some(kind.to_string())
+}
+
+fn cap_captured_body(mut body: TrafficBody, max_body: usize) -> TrafficBody {
+    if let Some(text) = body.body.as_deref()
+        && text.len() > max_body
+    {
+        let (truncated, cut) = truncate_body(text, max_body, body.body_encoding);
+        body.body = Some(truncated);
+        body.body_truncated = body.body_truncated || cut;
+    }
+    body
+}
+
 /// Query filters for `TrafficStore::query` (all applied conjunctively).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrafficFilter {
@@ -270,6 +530,8 @@ pub struct TrafficFilter {
     /// `project_id` (matching `GET /api/vulns?unassigned=true`).
     pub unassigned: bool,
     pub owner: Option<String>,
+    /// Exact source filter (`"agent"`, `"browser"`, `"repeater"`, ...).
+    pub source: Option<String>,
 }
 
 impl Default for TrafficFilter {
@@ -285,6 +547,7 @@ impl Default for TrafficFilter {
             project_id: None,
             unassigned: false,
             owner: None,
+            source: None,
         }
     }
 }
@@ -301,6 +564,7 @@ struct CompiledTrafficFilter<'a> {
     project_id: Option<&'a str>,
     unassigned: bool,
     owner: Option<&'a str>,
+    source: Option<&'a str>,
 }
 
 impl<'a> CompiledTrafficFilter<'a> {
@@ -315,6 +579,7 @@ impl<'a> CompiledTrafficFilter<'a> {
             project_id: filter.project_id.as_deref().map(str::trim).filter(|p| !p.is_empty()),
             unassigned: filter.unassigned,
             owner: filter.owner.as_deref().filter(|o| !o.is_empty()),
+            source: filter.source.as_deref().map(str::trim).filter(|s| !s.is_empty()),
         }
     }
 
@@ -340,18 +605,23 @@ impl<'a> CompiledTrafficFilter<'a> {
             return false;
         }
         if let Some(q) = &self.q {
-            // Mirror the frontend traffic search (`web/src/components/traffic/traffic-page.tsx`):
-            // lowercased substring over url, path, method (+ ` ws websocket` tag for WS entries)
-            // and host, separated by newlines.
+            // Mirrors the frontend traffic search: lowercased substring over url, path, method
+            // (+ ` ws websocket` tag for WS entries), host and owner. `source` is matched as a
+            // prefix (never a mid-word substring: "ws" must not match every "browser" entry).
             let is_ws = s
                 .resource_type
                 .as_deref()
                 .is_some_and(|r| r.eq_ignore_ascii_case("WebSocket"))
                 || (s.resource_type.is_none() && s.method.eq_ignore_ascii_case("WS"));
             let ws_tag = if is_ws { " ws websocket" } else { "" };
-            let haystack = format!("{}\n{}\n{}{}\n{}", s.url, s.path, s.method, ws_tag, s.host)
-                .to_lowercase();
-            if !haystack.contains(q.as_str()) {
+            let owner = s.owner.as_deref().unwrap_or("");
+            let haystack = format!(
+                "{}\n{}\n{}{}\n{}\n{}",
+                s.url, s.path, s.method, ws_tag, s.host, owner
+            )
+            .to_lowercase();
+            let source_matches = s.source.to_lowercase().starts_with(q.as_str());
+            if !haystack.contains(q.as_str()) && !source_matches {
                 return false;
             }
         }
@@ -371,6 +641,11 @@ impl<'a> CompiledTrafficFilter<'a> {
         }
         if let Some(o) = self.owner
             && s.owner.as_deref() != Some(o)
+        {
+            return false;
+        }
+        if let Some(src) = self.source
+            && s.source != src
         {
             return false;
         }
@@ -1206,6 +1481,169 @@ impl TrafficStore {
             });
         }
         summary
+    }
+
+    /// Record one complete exchange described by [`NewTrafficExchange`] (used by agent
+    /// traffic: `web_fetch`, the bash/skill local capture proxy, or any future recorder).
+    ///
+    /// Honors `enabled` / `max_entries`; applies `max_body_bytes` / `script_max_body_bytes`,
+    /// allocates ids and sequences through the store ring buffer, appends the JSONL snapshot,
+    /// and broadcasts an SSE `new` (or `update` when an explicit `key` matches an existing
+    /// entry). Returns `None` when disabled, when `max_entries == 0`, for inline `data:` /
+    /// `blob:` URLs, or when the auto-id range is exhausted.
+    pub fn record_exchange(&self, exchange: NewTrafficExchange) -> Option<TrafficSummary> {
+        if !self.config.enabled || self.config.max_entries == 0 {
+            return None;
+        }
+        let url = exchange.url.trim();
+        if url.is_empty() || is_inline_data_url(url) {
+            return None;
+        }
+        let max_entries = self.config.max_entries;
+        let tcfg = self.config;
+        let source = {
+            let s = exchange.source.trim();
+            if s.is_empty() { AGENT_TRAFFIC_SOURCE.to_string() } else { s.to_string() }
+        };
+        let mime = exchange.mime.clone().or_else(|| {
+            exchange
+                .response
+                .as_ref()
+                .and_then(|r| header_value_ci(&r.headers, "content-type"))
+                .map(|ct| ct.split(';').next().unwrap_or(ct).trim().to_ascii_lowercase())
+                .filter(|m| !m.is_empty())
+        });
+        let script = is_script_resource(exchange.resource_type.as_deref(), mime.as_deref());
+        // Full decoded lengths must be derived before capture truncation.
+        let request_body_bytes = exchange.request_body_bytes.or_else(|| {
+            exchange.request.as_ref().and_then(|r| r.body.as_ref().map(|_| decoded_body_len(r)))
+        });
+        let response_body_bytes = exchange.response_body_bytes.or_else(|| {
+            exchange.response.as_ref().and_then(|r| r.body.as_ref().map(|_| decoded_body_len(r)))
+        });
+        let request = exchange.request.map(|b| cap_captured_body(b, tcfg.max_body_bytes));
+        let response = exchange.response.map(|b| {
+            let limit = if script { tcfg.script_max_body_bytes } else { tcfg.max_body_bytes };
+            cap_captured_body(b, limit)
+        });
+        let (host, path) = split_host_path(url);
+        let trim_opt = |v: Option<String>| {
+            v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        };
+        let owner = trim_opt(exchange.owner);
+        let session_id = trim_opt(exchange.session_id);
+        let project_id = trim_opt(exchange.project_id);
+        let instance_key = trim_opt(exchange.instance_key);
+        let tab_id = trim_opt(exchange.tab_id);
+        let explicit_key = trim_opt(exchange.key);
+        let time = exchange.time.unwrap_or_else(now_unix_ms);
+
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let existing_id = explicit_key.as_deref().and_then(|k| guard.by_key.get(k).copied());
+        let (id, key, is_new) = match existing_id {
+            Some(id) => {
+                let key = guard
+                    .entries
+                    .iter()
+                    .find(|(eid, _)| *eid == id)
+                    .map(|(_, e)| e.summary.key.clone())
+                    .or_else(|| explicit_key.clone())
+                    .unwrap_or_else(|| format!("{source}-{id}"));
+                (id, key, false)
+            }
+            None => {
+                let id = allocate_id(&mut guard)?;
+                let key = match explicit_key {
+                    Some(k) => k,
+                    None => {
+                        let base = format!("{source}-{id}");
+                        let mut candidate = base.clone();
+                        let mut suffix = 1u32;
+                        while guard.by_key.contains_key(&candidate) {
+                            suffix += 1;
+                            candidate = format!("{base}-{suffix}");
+                        }
+                        candidate
+                    }
+                };
+                let mut evicted: Vec<(String, u64)> = Vec::new();
+                while guard.entries.len() >= max_entries {
+                    match guard.entries.pop_front() {
+                        Some((old_id, old_entry)) => evicted.push((old_entry.summary.key, old_id)),
+                        None => break,
+                    }
+                }
+                for (old_key, old_id) in evicted {
+                    if guard.by_key.get(&old_key) == Some(&old_id) {
+                        guard.by_key.remove(&old_key);
+                    }
+                }
+                guard.by_key.insert(key.clone(), id);
+                (id, key, true)
+            }
+        };
+
+        let mut entry = StoredEntry {
+            summary: TrafficSummary {
+                id,
+                key,
+                time,
+                method: {
+                    let m = exchange.method.trim();
+                    if m.is_empty() { "GET".to_string() } else { m.to_string() }
+                },
+                url: url.to_string(),
+                host,
+                path,
+                status: exchange.status,
+                status_text: exchange.status_text,
+                mime,
+                size: 0,
+                body_bytes: 0,
+                wire_bytes: 0,
+                duration_ms: exchange.duration_ms,
+                ttfb_ms: exchange.ttfb_ms,
+                resource_type: exchange.resource_type,
+                state: exchange.state,
+                session_id,
+                project_id,
+                instance_key,
+                source,
+                owner,
+                tab_id,
+            },
+            request,
+            response,
+            encoded_data_length: exchange.wire_bytes,
+            request_body_bytes,
+            response_body_bytes,
+            error: exchange.error,
+            frames: exchange.frames,
+            replayed_from: exchange.replayed_from,
+            ws_total_bytes: 0,
+        };
+        entry.refresh_size();
+        let summary = entry.summary.clone();
+        match guard.entries.iter().position(|(eid, _)| *eid == id) {
+            Some(idx) => {
+                guard.entries[idx].1 = entry;
+            }
+            None => {
+                guard.entries.push_back((id, entry));
+            }
+        }
+        let inner = &mut *guard;
+        {
+            let idx = inner.entries.iter().position(|(eid, _)| *eid == id).unwrap_or(inner.entries.len() - 1);
+            Self::persist_snapshot(&mut inner.file, &self.persist_path, &inner.entries[idx].1);
+        }
+        drop(guard);
+        let _ = self.events.send(TrafficStreamEvent {
+            event_type: "traffic".to_string(),
+            action: if is_new { "new" } else { "update" }.to_string(),
+            entry: Some(summary.clone()),
+        });
+        Some(summary)
     }
 
     /// Remove all entries and publish a `clear` event (`next_id` stays monotonic in memory and
@@ -2903,5 +3341,284 @@ mod tests {
         assert!(meta_store.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn exchange(url: &str, method: &str, status: u16) -> NewTrafficExchange {
+        let resp_headers = BTreeMap::from([("Content-Type".to_string(), "application/json".to_string())]);
+        let req_headers = BTreeMap::from([("X-Test".to_string(), "1".to_string())]);
+        NewTrafficExchange {
+            owner: Some("main:bash-proxy".to_string()),
+            session_id: Some("sess-x".to_string()),
+            project_id: Some("proj-x".to_string()),
+            method: method.to_string(),
+            url: url.to_string(),
+            status: Some(status),
+            status_text: Some("OK".to_string()),
+            mime: Some("application/json".to_string()),
+            resource_type: Some("XHR".to_string()),
+            duration_ms: Some(12.5),
+            ttfb_ms: Some(3.25),
+            request: Some(TrafficBody {
+                headers: req_headers,
+                body: Some("req-body".to_string()),
+                body_encoding: BodyEncoding::Text,
+                body_truncated: false,
+                body_unavailable: false,
+                body_partial: false,
+            }),
+            response: Some(TrafficBody {
+                headers: resp_headers,
+                body: Some("{\"ok\":true}".to_string()),
+                body_encoding: BodyEncoding::Text,
+                body_truncated: false,
+                body_unavailable: false,
+                body_partial: false,
+            }),
+            response_body_bytes: Some(11),
+            request_body_bytes: Some(8),
+            wire_bytes: Some(13),
+            ..NewTrafficExchange::default()
+        }
+    }
+
+    #[test]
+    fn record_exchange_honors_enabled_max_entries_key_dedupe_sse_and_persistence() {
+        // Disabled store / max_entries=0 reject without storing or broadcasting.
+        let disabled = TrafficStore::new(TrafficConfig { enabled: false, ..TrafficConfig::default() });
+        let mut rx = disabled.subscribe();
+        assert!(disabled.record_exchange(exchange("http://a.test/1", "GET", 200)).is_none());
+        assert!(disabled.is_empty());
+        assert!(rx.try_recv().is_err());
+        let zero = TrafficStore::new(TrafficConfig { max_entries: 0, ..TrafficConfig::default() });
+        assert!(zero.record_exchange(exchange("http://a.test/1", "GET", 200)).is_none());
+        assert!(zero.is_empty());
+
+        // Enabled store: fields, sizes, body caps, SSE new/update, key dedupe, ring eviction.
+        let dir = std::env::temp_dir().join(format!("oxsy-record-exchange-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("traffic.jsonl");
+        {
+            let store = TrafficStore::new(TrafficConfig {
+                enabled: true,
+                max_entries: 2,
+                max_body_bytes: 1024,
+                ..TrafficConfig::default()
+            })
+            .with_persist_path(&path);
+            let mut rx = store.subscribe();
+            let first = store.record_exchange(exchange("http://a.test/1", "POST", 201)).unwrap();
+            assert_eq!(first.id, 1);
+            assert_eq!(first.source, "agent");
+            assert_eq!(first.owner.as_deref(), Some("main:bash-proxy"));
+            assert_eq!(first.session_id.as_deref(), Some("sess-x"));
+            assert_eq!(first.project_id.as_deref(), Some("proj-x"));
+            assert_eq!(first.key, "agent-1");
+            assert_eq!(first.method, "POST");
+            assert_eq!(first.url, "http://a.test/1");
+            assert_eq!(first.host, "a.test");
+            assert_eq!(first.path, "/1");
+            assert_eq!(first.status, Some(201));
+            assert_eq!(first.mime.as_deref(), Some("application/json"));
+            assert_eq!(first.resource_type.as_deref(), Some("XHR"));
+            assert_eq!(first.state, TrafficState::Complete);
+            assert_eq!(first.duration_ms, Some(12.5));
+            assert_eq!(first.ttfb_ms, Some(3.25));
+            assert_eq!(first.body_bytes, 11, "explicit decoded response length");
+            assert_eq!(first.wire_bytes, 13);
+            assert_eq!(first.size, 13);
+            let d = store.get(1).unwrap();
+            assert_eq!(d.request.as_ref().unwrap().headers.get("X-Test").map(String::as_str), Some("1"));
+            assert_eq!(d.request.as_ref().unwrap().body.as_deref(), Some("req-body"));
+            assert_eq!(d.response.as_ref().unwrap().body.as_deref(), Some("{\"ok\":true}"));
+            let ev = rx.try_recv().unwrap();
+            assert_eq!(ev.action, "new");
+            assert_eq!(ev.entry.as_ref().unwrap().id, 1);
+
+            // Explicit key updates the existing entry in place (id stable, SSE `update`).
+            let mut update = exchange("http://a.test/1", "POST", 202);
+            update.key = Some("agent-1".to_string());
+            let updated = store.record_exchange(update).unwrap();
+            assert_eq!(updated.id, 1, "dedupe by explicit key");
+            assert_eq!(updated.status, Some(202));
+            assert_eq!(store.len(), 1);
+            let ev = rx.try_recv().unwrap();
+            assert_eq!(ev.action, "update");
+            assert_eq!(ev.entry.as_ref().unwrap().status, Some(202));
+
+            // Ring eviction keeps the newest `max_entries` and generates unique keys.
+            let second = store.record_exchange(exchange("http://a.test/2", "GET", 200)).unwrap();
+            let third = store.record_exchange(exchange("http://a.test/3", "GET", 200)).unwrap();
+            assert_eq!((second.id, third.id), (2, 3));
+            assert!(second.key.starts_with("agent-"));
+            assert_eq!(store.len(), 2);
+            assert!(store.get(1).is_none(), "oldest entry evicted");
+            let ids: Vec<u64> = store.query(&TrafficFilter::default()).into_iter().map(|s| s.id).collect();
+            assert_eq!(ids, vec![3, 2]);
+        }
+
+        // Persistence round-trip: newest entries + fields survive reopen; next_id continues at 4.
+        {
+            let reopened = TrafficStore::new(TrafficConfig {
+                enabled: true,
+                max_entries: 2,
+                max_body_bytes: 1024,
+                ..TrafficConfig::default()
+            })
+            .with_persist_path(&path);
+            let rows = reopened.query(&TrafficFilter::default());
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].id, 3);
+            assert_eq!(rows[0].source, "agent");
+            assert_eq!(rows[0].owner.as_deref(), Some("main:bash-proxy"));
+            assert_eq!(rows[0].session_id.as_deref(), Some("sess-x"));
+            assert_eq!(rows[0].project_id.as_deref(), Some("proj-x"));
+            assert_eq!(rows[0].resource_type.as_deref(), Some("XHR"));
+            let d = reopened.get(3).unwrap();
+            assert_eq!(d.response.unwrap().body.as_deref(), Some("{\"ok\":true}"));
+            let fourth = reopened.record_exchange(exchange("http://a.test/4", "GET", 200)).unwrap();
+            assert_eq!(fourth.id, 4, "ids stay monotonic after persist reload");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_exchange_applies_body_caps_and_script_cap() {
+        let store = TrafficStore::new(TrafficConfig {
+            enabled: true,
+            max_entries: 10,
+            max_body_bytes: 8,
+            script_max_body_bytes: 16,
+        });
+        let long_body = |len: usize| "x".repeat(len);
+        let mut ex = exchange("http://cap.test/plain", "POST", 200);
+        ex.response = Some(TrafficBody {
+            headers: BTreeMap::new(),
+            body: Some(long_body(20)),
+            body_encoding: BodyEncoding::Text,
+            body_truncated: false,
+            body_unavailable: false,
+            body_partial: false,
+        });
+        ex.request = Some(TrafficBody {
+            headers: BTreeMap::new(),
+            body: Some(long_body(12)),
+            body_encoding: BodyEncoding::Text,
+            body_truncated: false,
+            body_unavailable: false,
+            body_partial: false,
+        });
+        ex.response_body_bytes = None;
+        ex.request_body_bytes = None;
+        ex.wire_bytes = None;
+        let s = store.record_exchange(ex).unwrap();
+        assert_eq!(s.body_bytes, 20, "full decoded length preserved before truncation");
+        assert_eq!(s.wire_bytes, 20);
+        let d = store.get(s.id).unwrap();
+        let req = d.request.unwrap();
+        assert_eq!(req.body.as_deref(), Some("xxxxxxxx"));
+        assert!(req.body_truncated);
+        let resp = d.response.unwrap();
+        assert_eq!(resp.body.as_deref(), Some("xxxxxxxx"));
+        assert!(resp.body_truncated);
+
+        // Script resources use the larger script_max_body_bytes cap.
+        let mut js = exchange("http://cap.test/app.js", "GET", 200);
+        js.mime = Some("application/javascript".to_string());
+        js.resource_type = Some("Script".to_string());
+        js.response = Some(TrafficBody {
+            headers: BTreeMap::new(),
+            body: Some(long_body(40)),
+            body_encoding: BodyEncoding::Text,
+            body_truncated: false,
+            body_unavailable: false,
+            body_partial: false,
+        });
+        js.response_body_bytes = None;
+        js.wire_bytes = None;
+        let js_summary = store.record_exchange(js).unwrap();
+        assert_eq!(js_summary.body_bytes, 40);
+        let js_detail = store.get(js_summary.id).unwrap();
+        let js_body = js_detail.response.unwrap();
+        assert_eq!(js_body.body.as_deref().map(str::len), Some(16));
+        assert!(js_body.body_truncated);
+    }
+
+    #[test]
+    fn source_filter_and_q_match_source_and_owner() {
+        let store = TrafficStore::new(TrafficConfig::default());
+        store.handle_notification(&req("b1", "GET", "http://browser.test/a", 1));
+        store.handle_notification(&res("b1", 200, "ok"));
+        let body = |b: &str| {
+            build_body_for_limit(BTreeMap::new(), Some(b.to_string()), BodyEncoding::Text, false, false, false, 1024)
+        };
+        store.record_replay_with_owner(
+            "GET", "http://repeater.test/r", body(""), body("ok"), 2, 200, "OK".into(), None, 1.0, None,
+            None, None, None, Some("main".into()),
+        );
+        store.record_exchange(NewTrafficExchange {
+            owner: Some("sub:bash-proxy".to_string()),
+            method: "GET".to_string(),
+            url: "http://agent.test/x".to_string(),
+            status: Some(200),
+            status_text: Some("OK".to_string()),
+            ..NewTrafficExchange::default()
+        });
+
+        let ids = |filter: &TrafficFilter| -> Vec<u64> {
+            store.query(filter).into_iter().map(|s| s.id).collect()
+        };
+        let source = |src: &str| {
+            ids(&TrafficFilter { source: Some(src.to_string()), ..TrafficFilter::default() })
+        };
+        assert_eq!(source("browser"), vec![1]);
+        assert_eq!(source("repeater"), vec![2]);
+        assert_eq!(source("agent"), vec![3]);
+        assert!(source("AGENT").is_empty(), "source is an exact match");
+
+        let q = |needle: &str| ids(&TrafficFilter { q: Some(needle.to_string()), ..TrafficFilter::default() });
+        assert_eq!(q("bash-proxy"), vec![3], "q matches owner");
+        assert_eq!(q("sub:"), vec![3]);
+        assert_eq!(q("repeater"), vec![2], "q matches source");
+        assert_eq!(q("browser"), vec![1]);
+        assert_eq!(q("AGENT"), vec![3], "q is case-insensitive");
+
+        // query / query_details / query_page share the source + q filter semantics.
+        let filter = TrafficFilter {
+            source: Some("agent".to_string()),
+            q: Some("bash-proxy".to_string()),
+            ..TrafficFilter::default()
+        };
+        assert_eq!(store.query(&filter), store.query_details(&filter).into_iter().map(|d| d.summary).collect::<Vec<_>>());
+        let (rows, skipped) = store.query_page(&TrafficFilter { source: Some("agent".into()), limit: 0, ..TrafficFilter::default() });
+        assert!(rows.is_empty());
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn sanitize_captured_headers_redacts_bounds_and_resource_type_inference() {
+        let long = "v".repeat(MAX_CAPTURED_HEADER_VALUE_BYTES + 20);
+        let map = sanitize_captured_headers([
+            ("Authorization".to_string(), "Bearer super-secret".to_string()),
+            ("Cookie".to_string(), "sid=secret".to_string()),
+            ("X-Custom".to_string(), "one".to_string()),
+            ("x-custom".to_string(), "two".to_string()),
+            ("X-Long".to_string(), long),
+            ("Set-Cookie".to_string(), "a=b".to_string()),
+        ]);
+        assert_eq!(map.get("Authorization").map(String::as_str), Some(REDACTED_HEADER_VALUE));
+        assert_eq!(map.get("Cookie").map(String::as_str), Some(REDACTED_HEADER_VALUE));
+        assert_eq!(map.get("Set-Cookie").map(String::as_str), Some(REDACTED_HEADER_VALUE));
+        assert_eq!(map.get("X-Custom").map(String::as_str), Some("one, two"));
+        let xlong = map.get("X-Long").unwrap();
+        assert!(xlong.len() > MAX_CAPTURED_HEADER_VALUE_BYTES);
+        assert!(xlong.ends_with("…[truncated]"));
+        assert!(!xlong.contains(&"v".repeat(MAX_CAPTURED_HEADER_VALUE_BYTES + 1)));
+
+        assert_eq!(infer_resource_type(Some("text/html; charset=utf-8"), "http://h/").as_deref(), Some("Document"));
+        assert_eq!(infer_resource_type(Some("application/javascript"), "http://h/app").as_deref(), Some("Script"));
+        assert_eq!(infer_resource_type(Some("text/css"), "http://h/a").as_deref(), Some("Stylesheet"));
+        assert_eq!(infer_resource_type(None, "http://h/logo.png").as_deref(), Some("Image"));
+        assert_eq!(infer_resource_type(Some("application/json"), "http://h/api").as_deref(), Some("XHR"));
+        assert_eq!(infer_resource_type(None, "http://h/unknown").as_deref(), Some("Other"));
     }
 }

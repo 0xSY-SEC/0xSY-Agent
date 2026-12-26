@@ -105,7 +105,7 @@ flowchart LR
 - **对话内嵌 + 一键分析**：流量面板内嵌在 `/chat/` 右侧分栏（窄屏自动抽屉），实时计数徽章不中断对话；「发给 Agent 分析」一键把抓到的响应体转成附件交给模型分析。
 
 ### 4. 漏洞库与 AI 测试结论沉淀
-- **AI 自己写标注**：内置工具 `traffic_annotate`（以及 `traffic_replay` 可选 `annotate` / `annotate_target`）把漏洞类型（SQL 注入、XSS、SSRF、IDOR/越权、认证绕过、命令注入、路径穿越、文件上传、信息泄露、CSRF、其他）、结论（已确认 / 可疑 / 未发现 / 跳过）、参数、Payload、**可直接复现的 PoC**、证据说明写入漏洞库；固定枚举 + 按 `(traffic_id, category)` upsert，`related_traffic_ids` 关联重放请求。`poc` 优先使用模型传入的完整 curl/HTTP 请求或脚本；未传时 `traffic_id` 模式自动从抓包请求生成完整 curl（含方法、URL、请求头/Cookie/请求体与 Host，二进制 body 走 base64 管道），url 模式生成最小 curl 并提示补全；`POST/PATCH /api/vulns` 同样支持 `poc`。
+- **AI 自己写标注**：内置工具 `traffic_annotate`（以及 `traffic_replay` 可选 `annotate` / `annotate_target`）把漏洞类型（SQL 注入、XSS、SSRF、IDOR/越权、认证绕过、命令注入、路径穿越、文件上传、信息泄露、CSRF、其他）、结论（已确认 / 可疑 / 未发现 / 跳过）、参数、Payload、**可直接复现的 PoC**、证据说明写入漏洞库；固定枚举 + 按 `(traffic_id, category)` upsert，`related_traffic_ids` 关联重放请求。`poc` 优先使用模型传入的完整 curl/HTTP 请求或脚本；未传时 `traffic_id` 模式自动从抓包请求生成完整 curl（含方法、URL、请求头/Cookie/请求体与 Host，二进制 body 走 base64 管道），url 模式生成最小 curl 并提示补全；`POST/PATCH /api/vulns` 同样支持 `poc`；`POST /api/vulns/backfill-poc` 为旧记录批量补生成 PoC（优先用关联抓包生成完整 curl，其次按记录 url/method 生成最小 curl，无法补的跳过，幂等、可重复调用）。
 - **无抓包记录也能入库（url 模式）**：`traffic_annotate` 的 `traffic_id` 可选，无 id 时传 `url`（可选 `method` 默认 GET、`path`）即可记录——子 Agent 用 `bash` / `curl` 测出的漏洞也能入库；按 `method+url+category+param` FNV-1a 合成确定性 id（≥ `MANUAL_TRAFFIC_ID_BASE = 1_000_000_000_000`，< 2^53）幂等 upsert，`POST /api/vulns` 同样支持 url 模式；前端对手动记录显示「手动记录」。
 - **流量页即时可见**：流量表格请求路径后显示 `SQL 注入·确认`、`XSS·可疑` 等徽标；工具栏按结论/类型筛选（含「跳过」与「未测试」），详情抽屉新增「AI 测试记录」卡片。
 - **漏洞库页面 `/vulns/`**：侧栏「漏洞库」，实时 SSE 看板统计全部/已确认/可疑/未发现/跳过与各类型数量（分面计数：选类型不影响其它类型计数、选结论不影响类型分布）；支持结论/类型/会话/项目/未归属/关键词筛选、详情抽屉查看完整证据（含独立的「PoC（可直接复现）」代码块与一键复制）与关联请求、改结论与删除；流量详情/对话内的漏洞标注卡片同样展示可复制的 PoC；数据持久化在 `<OXSY_HOME>/vulns/vulns.jsonl`，清空流量不会删除漏洞库记录。
@@ -584,7 +584,7 @@ cd ..
 ## 测试与验收
 
 ```bash
-# 1. Rust 全量单元与集成测试（当前主干 1139 lib + 4 bin = 1143 测试全绿，全部离线 mock 不依赖外网）
+# 1. Rust 全量单元与集成测试（当前主干 1141 lib + 4 bin = 1145 测试全绿，全部离线 mock 不依赖外网）
 cargo test
 
 # 2. Sidecar Python 冒烟测试（Linux/WSL，需先 uv sync）

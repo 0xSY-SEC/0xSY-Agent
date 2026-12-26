@@ -60,6 +60,7 @@ pub(super) fn router() -> Router<Arc<WebState>> {
             get(list_vulns).post(create_vuln).delete(clear_vulns),
         )
         .route("/api/vulns/stream", get(vuln_stream))
+        .route("/api/vulns/backfill-poc", axum::routing::post(backfill_vuln_pocs))
         .route(
             "/api/vulns/{id}",
             get(get_vuln).patch(patch_vuln).delete(delete_vuln),
@@ -579,6 +580,49 @@ async fn delete_vuln(
 async fn clear_vulns(State(state): State<Arc<WebState>>) -> Response {
     state.browser_pool.vuln_store().clear();
     Json(json!({ "ok": true })).into_response()
+}
+
+/// Backfill a reproducible PoC on existing records that have none: prefer the full curl
+/// command generated from the linked captured traffic entry (primary, then related entries),
+/// fall back to a minimal curl from the record's `url`/`method`, and skip records with no
+/// traffic detail and no URL.
+async fn backfill_vuln_pocs(State(state): State<Arc<WebState>>) -> Response {
+    let store = state.browser_pool.vuln_store();
+    let traffic = Arc::clone(&state.traffic);
+    let mut from_traffic = 0usize;
+    let mut minimal = 0usize;
+    let mut skipped = 0usize;
+    let updated = store.backfill_poc(|record| {
+        if !crate::vulns::is_manual_traffic_id(record.traffic_id)
+            && let Some(detail) = traffic.get(record.traffic_id)
+        {
+            from_traffic += 1;
+            return Some(crate::vulns::curl_poc_from_detail(&detail));
+        }
+        for related in &record.related_traffic_ids {
+            if let Some(detail) = traffic.get(*related) {
+                from_traffic += 1;
+                return Some(crate::vulns::curl_poc_from_detail(&detail));
+            }
+        }
+        if let Some(url) = record.url.as_deref().map(str::trim).filter(|url| !url.is_empty()) {
+            minimal += 1;
+            return Some(crate::vulns::minimal_curl_poc(
+                record.method.as_deref().unwrap_or("GET"),
+                url,
+            ));
+        }
+        skipped += 1;
+        None
+    });
+    Json(json!({
+        "ok": true,
+        "updated": updated,
+        "from_traffic": from_traffic,
+        "minimal": minimal,
+        "skipped": skipped,
+    }))
+    .into_response()
 }
 
 async fn vuln_stream(State(state): State<Arc<WebState>>) -> Response {
@@ -1554,5 +1598,83 @@ mod tests {
         let (_, ev) = next_data_frame(&mut body).await;
         assert_eq!(ev["action"], "clear");
         assert!(ev.get("item").is_none() && ev.get("id").is_none());
+    }
+
+    #[tokio::test]
+    async fn backfill_poc_endpoint_fills_legacy_records_once() {
+        let dir = TempDir::new("vuln-api-backfill-poc");
+        let state = make_state(&dir);
+        let t1 = feed_traffic(&state.traffic, "b1", "POST", "https://alpha.test/login", "sess-b", "main");
+        let snapshot = TrafficSnapshot::from_detail(&state.traffic.get(t1).unwrap());
+        let store = state.browser_pool.vuln_store();
+        // Legacy record linked to captured traffic, stored without a PoC.
+        store
+            .add_or_update(
+                NewVuln {
+                    traffic_id: t1,
+                    category: "sqli".into(),
+                    verdict: "confirmed".into(),
+                    author: Some("main".into()),
+                    ..Default::default()
+                },
+                snapshot,
+            )
+            .unwrap();
+        // Legacy manual record with url but no PoC.
+        let manual_tid = manual_traffic_id("GET", "https://legacy.test/x?id=1", "xss", None);
+        store
+            .add_or_update(
+                NewVuln {
+                    traffic_id: manual_tid,
+                    category: "xss".into(),
+                    verdict: "suspected".into(),
+                    url: Some("https://legacy.test/x?id=1".into()),
+                    method: Some("GET".into()),
+                    path: Some("/x".into()),
+                    author: Some("manual".into()),
+                    ..Default::default()
+                },
+                TrafficSnapshot::default(),
+            )
+            .unwrap();
+        // Neither captured traffic nor url -> skipped.
+        store
+            .add_or_update(
+                NewVuln {
+                    traffic_id: 987_654,
+                    category: "other".into(),
+                    verdict: "suspected".into(),
+                    author: Some("main".into()),
+                    ..Default::default()
+                },
+                TrafficSnapshot::default(),
+            )
+            .unwrap();
+
+        let app = router(state.clone());
+        let (st, _, body) = send(&app, json_req("POST", "/api/vulns/backfill-poc", json!({}))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let v = body_json(&body);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["updated"], 2);
+        assert_eq!(v["from_traffic"], 1);
+        assert_eq!(v["minimal"], 1);
+        assert_eq!(v["skipped"], 1);
+
+        let items = store.list(&VulnFilter::default()).0;
+        let captured = items.iter().find(|r| r.traffic_id == t1).unwrap();
+        let poc = captured.poc.as_deref().expect("captured PoC");
+        assert!(poc.contains("curl -X 'POST'"), "{poc}");
+        assert!(poc.contains("https://alpha.test/login"), "{poc}");
+        let manual = items.iter().find(|r| r.traffic_id == manual_tid).unwrap();
+        let manual_poc = manual.poc.as_deref().expect("minimal PoC");
+        assert!(manual_poc.contains("curl -i -sS -X GET 'https://legacy.test/x?id=1'"), "{manual_poc}");
+        let skipped = items.iter().find(|r| r.traffic_id == 987_654).unwrap();
+        assert_eq!(skipped.poc, None);
+
+        // Idempotent: a second run fills nothing.
+        let (st, _, body) = send(&app, json_req("POST", "/api/vulns/backfill-poc", json!({}))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body_json(&body)["updated"], 0);
     }
 }

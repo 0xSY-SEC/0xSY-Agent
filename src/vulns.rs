@@ -1018,6 +1018,39 @@ impl VulnStore {
         Ok(Some(updated))
     }
 
+    /// Fill missing `poc` values for existing records in a single pass (backfill).
+    ///
+    /// `build` receives each record whose `poc` is `None`/blank and returns the PoC to store
+    /// (or `None` to skip it). Records that already have a PoC are left untouched, and
+    /// `updated_at` is not changed so library ordering stays stable. The file is rewritten
+    /// once; every updated record is broadcast as an `update` event. Returns the number of
+    /// updated records.
+    pub fn backfill_poc<F>(&self, mut build: F) -> usize
+    where
+        F: FnMut(&VulnRecord) -> Option<String>,
+    {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut changed: Vec<VulnRecord> = Vec::new();
+        for record in guard.records.iter_mut() {
+            if record.poc.as_deref().is_some_and(|poc| !poc.trim().is_empty()) {
+                continue;
+            }
+            let Some(poc) = build(record).and_then(|value| clean_opt(Some(value))) else {
+                continue;
+            };
+            record.poc = Some(poc);
+            changed.push(record.clone());
+        }
+        if !changed.is_empty() {
+            persist_records(&self.persist_path, &guard.records);
+        }
+        drop(guard);
+        for record in &changed {
+            self.emit("update", Some(record.clone()), Some(record.id));
+        }
+        changed.len()
+    }
+
     /// Delete one record by id; returns whether a record was removed.
     pub fn delete(&self, id: u64) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -2108,6 +2141,53 @@ mod tests {
             .unwrap();
         assert_eq!(cleared.poc, None);
 
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn backfill_poc_fills_missing_only_persists_and_skips() {
+        let path = temp_path("backfill-poc");
+        let store = VulnStore::new(Some(path.clone()));
+        let snapshot = snap("https://target.test/a", "GET", "/a", None, None);
+        // Already has a PoC -> must not be overwritten.
+        let mut with_poc = new_vuln(1, "sqli", "confirmed");
+        with_poc.poc = Some("curl -X GET 'https://target.test/a'".into());
+        store.add_or_update(with_poc, snapshot.clone()).unwrap();
+        // Missing PoC -> filled by the closure.
+        let mut missing = new_vuln(2, "xss", "suspected");
+        missing.url = Some("https://target.test/b".into());
+        store.add_or_update(missing, snapshot.clone()).unwrap();
+        // Missing PoC and closure returns None -> stays None.
+        let mut unfillable = new_vuln(3, "other", "suspected");
+        unfillable.url = Some("skip-me".into());
+        store.add_or_update(unfillable, snapshot).unwrap();
+
+        let updated_at_before = store.get(2).unwrap().updated_at;
+        let updated = store.backfill_poc(|record| {
+            if record.url.as_deref() == Some("skip-me") {
+                return None;
+            }
+            Some(format!("curl -X GET '{}'", record.url.clone().unwrap_or_default()))
+        });
+        assert_eq!(updated, 1);
+        assert_eq!(store.get(1).unwrap().poc.as_deref(), Some("curl -X GET 'https://target.test/a'"));
+        assert_eq!(store.get(2).unwrap().poc.as_deref(), Some("curl -X GET 'https://target.test/b'"));
+        assert_eq!(store.get(2).unwrap().updated_at, updated_at_before, "updated_at stays stable");
+        assert_eq!(store.get(3).unwrap().poc, None);
+
+        // Persisted through reload.
+        let reloaded = VulnStore::new(Some(path.clone()));
+        assert_eq!(reloaded.get(2).unwrap().poc.as_deref(), Some("curl -X GET 'https://target.test/b'"));
+
+        // Idempotent: nothing left to fill for the previously updated record.
+        let updated_again = store.backfill_poc(|record| {
+            if record.url.as_deref() == Some("skip-me") {
+                None
+            } else {
+                Some("changed".into())
+            }
+        });
+        assert_eq!(updated_again, 0);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

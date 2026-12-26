@@ -671,13 +671,15 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
                 .cloned()
                 .map(MessageParam::from_raw)
                 .collect();
-            let context_tokens = ctx_last_tokens.or_else(|| {
-                if typed.is_empty() {
-                    None
-                } else {
-                    Some(crate::context::estimate_tokens(&typed))
-                }
-            });
+            let context_tokens = ctx_last_tokens
+                .or_else(|| meta.as_ref().and_then(|meta| meta.last_context_tokens))
+                .or_else(|| {
+                    if typed.is_empty() {
+                        None
+                    } else {
+                        Some(crate::context::estimate_tokens(&typed))
+                    }
+                });
             let interrupted = !busy && !messages.is_empty() && session_meta::is_interrupted_values(&messages);
             let interrupted_reason = if interrupted {
                 json!("上次运行未正常结束")

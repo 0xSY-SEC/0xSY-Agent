@@ -119,6 +119,12 @@ pub(crate) fn build_context(
         Err(SessionError::NotFound { .. }) => {}
         Err(err) => return Err(err.to_string()),
     }
+    // Restore the last API-reported context size persisted with the session meta so a restart
+    // (which drops the in-memory slot) keeps both the context meter and the next compaction
+    // decision based on the real measurement instead of the heuristic estimate.
+    if !ctx.messages.is_empty() {
+        ctx.last_context_tokens = meta.as_ref().and_then(|meta| meta.last_context_tokens);
+    }
     configure_ctx(state, session_id, slot, &mut ctx);
     slot.record_config_seen(cfg);
     Ok(ctx)
@@ -873,6 +879,13 @@ async fn run_supervisor(
         ctx = ctx_back;
         let ok = result.is_ok();
         let cancelled = matches!(&result, Err(err) if err.message == CANCELLED_ERROR_MESSAGE);
+        // Make sure the persisted context size matches the final in-memory value even when the
+        // loop ended without a transcript persist after the last usage update.
+        crate::session_meta::record_last_context_tokens(
+            &state.session_dir,
+            &session_id,
+            ctx.last_context_tokens,
+        );
         slot.running.store(false, Ordering::SeqCst);
         slot.events.publish(json!({
             "type": "done",

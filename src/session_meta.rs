@@ -68,6 +68,13 @@ pub struct SessionMeta {
     /// files; startup migration assigns legacy sessions to the default project.
     #[serde(default)]
     pub project_id: Option<String>,
+    /// Last API-reported context size for this session (input + cache read + cache creation
+    /// + output tokens, as recorded in [`crate::core::context::AgentContext::last_context_tokens`]).
+    /// Persisted so the context meter and the next compaction decision stay truthful after a
+    /// server restart (the in-memory session slot loses it). `None` when unknown or when the
+    /// history was just replaced by an autocompact summary.
+    #[serde(default)]
+    pub last_context_tokens: Option<usize>,
     /// Engagement workflow mode (`red_team` default; SRC enables path-by-path coverage and
     /// forbids post-exploitation). Missing in older meta files falls back to `red_team`; an
     /// unknown/corrupt value is tolerated and falls back to `red_team` instead of rejecting the
@@ -101,10 +108,12 @@ impl Default for SessionMeta {
             updated_at_ms: 0,
             forked_from: None,
             project_id: None,
+            last_context_tokens: None,
             engagement_mode: EngagementMode::RedTeam,
         }
     }
 }
+
 
 impl SessionMeta {
     /// Construct fresh metadata for a brand-new session (`title_auto: false`,
@@ -122,6 +131,7 @@ impl SessionMeta {
             updated_at_ms: now,
             forked_from: None,
             project_id: None,
+            last_context_tokens: None,
             engagement_mode: EngagementMode::RedTeam,
         }
     }
@@ -236,7 +246,28 @@ pub fn load_or_derive(
         updated_at_ms: now,
         forked_from: None,
         project_id: None,
+        last_context_tokens: None,
         engagement_mode: EngagementMode::RedTeam,
+    }
+}
+
+/// Persist the most recent API-reported context size into `<id>.meta.json` (best effort).
+///
+/// Only existing meta files are updated (brand-new sessions get one from their creation
+/// path). Writes are skipped when the stored value already matches, so the agent loop can
+/// call this on every transcript persist. Failures are logged and never interrupt the run.
+pub fn record_last_context_tokens(session_dir: &Path, session_id: &str, tokens: Option<usize>) {
+    let Some(mut meta) = load(session_dir, session_id) else { return };
+    if meta.last_context_tokens == tokens {
+        return;
+    }
+    meta.last_context_tokens = tokens;
+    if let Err(err) = save(session_dir, &meta) {
+        tracing::warn!(
+            session_id = %session_id,
+            %err,
+            "failed to persist last_context_tokens"
+        );
     }
 }
 
@@ -1470,5 +1501,36 @@ mod tests {
         assert!(text.contains("未作为内嵌图片处理"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn record_last_context_tokens_persists_and_clears() {
+        let dir = temp_dir("context-tokens");
+        let sid = "s-ctx-1";
+        let meta = SessionMeta::fresh(sid, "ctx", "/tmp/project");
+        save(&dir, &meta).unwrap();
+        assert_eq!(load(&dir, sid).unwrap().last_context_tokens, None);
+
+        record_last_context_tokens(&dir, sid, Some(123_456));
+        assert_eq!(load(&dir, sid).unwrap().last_context_tokens, Some(123_456));
+        // The title/cwd/mode fields are preserved.
+        let loaded = load(&dir, sid).unwrap();
+        assert_eq!(loaded.title, "ctx");
+        assert_eq!(loaded.cwd, "/tmp/project");
+
+        // Autocompact clears the value; the writer removes it from disk as well.
+        record_last_context_tokens(&dir, sid, None);
+        assert_eq!(load(&dir, sid).unwrap().last_context_tokens, None);
+
+        // Missing/malformed meta or invalid ids are silently ignored.
+        record_last_context_tokens(&dir, "missing-session", Some(10));
+        record_last_context_tokens(&dir, "../evil", Some(10));
+        assert!(load(&dir, "missing-session").is_none());
+
+        // Older meta files without the field still load with None.
+        std::fs::write(meta_path(&dir, sid), json!({"id": sid, "title": "old"}).to_string()).unwrap();
+        assert_eq!(load(&dir, sid).unwrap().last_context_tokens, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

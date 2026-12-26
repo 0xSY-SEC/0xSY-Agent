@@ -154,6 +154,7 @@ impl AgentContext {
     pub fn from_config(cfg: &Config, llm: Arc<dyn LlmProvider>, tools: Arc<ToolRegistry>) -> Self {
         let date = prompts::today_utc();
         let user_context = UserContext::load(&cfg.cwd, date.clone());
+        let current_date_seed = user_context.current_date.clone();
         let system_context = collect_system_context(&cfg.cwd);
 
         let tool_names: Vec<String> = tools.names().into_iter().map(|s| s.to_string()).collect();
@@ -252,7 +253,7 @@ impl AgentContext {
             max_turns: cfg.max_turns,
             tool_ctx,
             user_context,
-            attachments: AttachmentCollector::with_defaults(),
+            attachments: AttachmentCollector::with_defaults_at(current_date_seed),
             compact: CompactSettings::from_config(cfg),
             last_context_tokens: None,
             permissions,

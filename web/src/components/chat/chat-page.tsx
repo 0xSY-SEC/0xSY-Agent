@@ -717,6 +717,19 @@ export function ChatPage() {
 
       const runId = typeof event.run_id === "string" && event.run_id ? event.run_id : null;
 
+      if (event.type === "assistant_message" && event.usage) {
+        // Keep the context meter live during long agentic runs: every model turn reports the
+        // real prompt size (input + cache read + cache creation + output), matching the
+        // backend's `context_tokens` formula, instead of waiting for the run's `done` event.
+        const usage = event.usage;
+        const total =
+          (usage.input_tokens ?? 0) +
+          (usage.cache_read_input_tokens ?? 0) +
+          (usage.cache_creation_input_tokens ?? 0) +
+          (usage.output_tokens ?? 0);
+        if (Number.isFinite(total) && total > 0) setContextTokens(total);
+      }
+
       if (event.type === "done") {
         const activeRun = currentRunIdRef.current;
         if (runId && activeRun && runId !== activeRun) return; // done of a superseded run

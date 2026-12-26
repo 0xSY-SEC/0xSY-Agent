@@ -486,6 +486,7 @@ async fn fork_session(
         updated_at_ms: now,
         forked_from: Some(id.clone()),
         project_id,
+        last_context_tokens: None,
         engagement_mode: orig_meta.engagement_mode,
     };
     if let Err(err) = session_meta::save(&state.session_dir, &meta) {
@@ -1022,6 +1023,7 @@ mod tests {
             updated_at_ms: now,
             forked_from: None,
             project_id: state.projects.default_project_id(),
+            last_context_tokens: None,
             engagement_mode: crate::engagement::EngagementMode::RedTeam,
         };
         session_meta::save(&state.session_dir, &meta).unwrap();

@@ -44,15 +44,18 @@ export function ContextMeter({ contextTokens, compactThreshold, contextWindow }:
   const ratioBase = threshold > 0 ? threshold : (windowTokens ?? 0);
   const ratio = ratioBase > 0 ? tokens / ratioBase : 0;
   const percent = contextMeterPercent(tokens, threshold, windowTokens);
+  // The bar fills at 100%, but the label and tooltip report the real percentage so an
+  // over-threshold context is not hidden behind a misleading "100%".
+  const rawPercent = ratio * 100;
 
   const barClass = ratio >= 0.9 ? "bg-destructive" : ratio >= 0.7 ? "bg-amber-500" : "bg-primary/70";
 
   let tooltip = `上下文 ${formatInt(tokens)} tokens`;
   if (threshold > 0) {
-    const pctText = `${((tokens / threshold) * 100).toFixed(1)}%`;
+    const pctText = `${rawPercent.toFixed(1)}%`;
     tooltip += ` · 自动压缩阈值 ${formatInt(threshold)} tokens（占阈值 ${pctText}）`;
   } else if (windowTokens) {
-    const pctText = `${((tokens / windowTokens) * 100).toFixed(1)}%`;
+    const pctText = `${rawPercent.toFixed(1)}%`;
     tooltip += ` · 模型窗口 ${formatInt(windowTokens)} tokens（占窗口 ${pctText}）`;
   }
   if (windowTokens && threshold > 0) {
@@ -73,7 +76,7 @@ export function ContextMeter({ contextTokens, compactThreshold, contextWindow }:
           style={{ width: `${percent}%` }}
         />
       </div>
-      <span>{Math.round(percent)}%</span>
+      <span>{ratioBase > 0 ? `${Math.round(rawPercent)}%` : "0%"}</span>
     </div>
   );
 }

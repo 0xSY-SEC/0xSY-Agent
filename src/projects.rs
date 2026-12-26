@@ -940,6 +940,7 @@ mod tests {
             updated_at_ms: now,
             forked_from: None,
             project_id: None,
+            last_context_tokens: None,
             engagement_mode: crate::engagement::EngagementMode::RedTeam,
         };
         session_meta::save(&session_dir, &meta).unwrap();

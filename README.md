@@ -145,7 +145,7 @@ flowchart LR
 - **后台 Bash 与长驻进程**：`bash` 的 `run_in_background` 立即返回 `task_id` 并落盘日志与 manifest；`task_output` 支持 `offset` / `limit_bytes` 增量读取（UTF-8 边界安全不重复）与 `block` 等待；`task_stop` 杀整个进程组/进程树。`/tasks/` 是跨会话真实看板（统计卡、类型/状态/会话筛选、实时日志抽屉）；历史任务 output 可从 manifest/log 回退读取，历史 stop 返回 409。
 - **附件与多模态输入**：输入框支持粘贴截图/文件、拖拽、文件选择（图片缩略图、20MB 限制、失败重传）；`read` 工具支持直接读本地图片（PNG/JPEG/GIF/WEBP）与 PDF（`pdftotext` 抽文本、扫描件自动 `pdftoppm` 渲染成图片给模型看）。
 - **会话管理闭环**：首轮完成异步生成短标题（SSE `session_meta` 实时同步侧边栏）、手动重命名、全文搜索（片段摘要、不泄露 base64）、Fork 分支 / 重试 / 编辑并重发（不污染原分支）、中断状态检测（自动补齐悬空 `tool_use` 后一键继续）；`GET /api/sessions/{id}` 返回 `running` / `has_pending`；损坏 transcript 降级 200 并带 `corrupt` 标记；跨项目命令面板/项目切换跳转期间不再用草稿覆盖当前 `?session=` URL 与浏览器历史记录，刷新（F5）与前进/后退都能恢复当前历史会话；运行中刷新时用 `assistant_message` 的完整 text/thinking 对账已收到的流式片段，接续运行的会话在 `done` 后按服务端 transcript 对账补齐丢失轮次（保留本地排队中气泡）；`/_next/static/*` 响应 `Cache-Control: immutable`，其余 HTML/RSC `no-store`，部署后刷新立即加载新前端。
-- **上下文占用可视化**：composer 内置 `ContextMeter` 实时展示上下文 Token 与压缩阈值占用。
+- **上下文占用可视化**：composer 内置 `ContextMeter` 实时展示上下文 Token 与压缩阈值占用（每轮 `assistant_message` 用量即刷新；超过阈值时进度条封顶但百分比与 tooltip 显示真实比例；最近一次 API 实测值随会话 meta 持久化，重启后不再回退到估算值）。
 - **长推理体验**：思考中实时显示已耗时（超过 120s/180s 给出慢推理提示）；会话中断空闲时自动倒计时续跑（可取消、显式停止后不自动续跑、同中断最多 2 次）。
 - **会话标题跟随**：自动生成的标题会在后续用户消息/纠正后刷新（手动重命名 `custom_title` 永不被覆盖），并通过 `session_meta` SSE 实时同步侧栏与标题。
 - **浏览器 state_text 压缩与定向查找**：`state_text` 自动限制链接/交互行/字符数（默认 30 链接 / 80 行 / 10000 字符，可配 `OXSY_STATE_TEXT_MAX_LINKS|LINES|CHARS`）；`browser action="find_elements"` 按文本或标签定向查找元素索引。
@@ -158,7 +158,7 @@ flowchart LR
 
 ### 10. 上下文工程与跨会话长期记忆
 - **系统提示词分层**：静态段与动态段分离，内置工具注册顺序固定以保持稳定 prompt cache 前缀；加载 CLAUDE.md 层级（`@include` 限制在 cwd 或 `~/.0xsy` 内）、环境信息、可用技能清单与延迟工具清单（`tool_search` 按需加载 MCP 工具）。
-- **上下文压缩**：自动 `compact`（阈值触发摘要压缩）+ `microcompact`（无模型成本清理过期工具结果文本与图片块）+ 超大工具输出落盘按需读取。
+- **上下文压缩**：自动 `compact`（阈值触发摘要压缩）+ `microcompact`（无模型成本清理过期工具结果文本与图片块）+ 超大工具输出落盘按需读取。上下文计量优先使用最近一轮 API 实测值（`input + cache_read + cache_creation + output`），`microcompact` 清理后按释放比例扣减而不是清零，保证超过阈值时 `autocompact` 仍会触发；启发式估算对中文/非 ASCII 字符按 1 token/字计权（不再统一 `chars/4` 低估）；最近实测值写入 `<session_id>.meta.json`，重启后恢复用于计量与下一轮压缩判定。运行期附件、收件箱与任务通知统一合并进尾部 user 消息（不产生连续两条 user 消息），跨天日期翻转同步更新 user context 与子 Agent 提示词日期。
 - **跨会话长期记忆 `memory` 工具**：`search` / `list` / `read` / `write` / `delete`，双层存储——用户全局级 `~/.0xsy/memory/`（尊重 `OXSY_HOME`）与项目级 `<cwd>/.0xsy/memory/`，各自维护 `MEMORY.md` 索引并自动注入系统提示词；省略 scope 时统一默认 `project`。动态提示词的 `# Long-term memory` 段会提醒同一项目下可能并行存在多个目标（IP/域名/会话），先核对索引目标与当前任务一致，不把其他靶场事实当成当前目标。
 - **长期记忆自动化**：成功主轮（Web supervisor / 交互 REPL）后后台自动提取项目记忆；每 session 单运行 + 最新待处理、每项目串行写入。项目记忆 ≥12 条且距上次整理 ≥24h 自动整理（合并重复、清理过时、维护 `MEMORY.md`）；拒绝「无替换却删除全部」的危险计划。Settings 页面可开关 `memory_auto_extract` / `memory_auto_consolidate`。
 

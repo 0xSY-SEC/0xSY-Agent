@@ -3094,7 +3094,11 @@ async fn abort_cancels_only_current_run_and_background_task_keeps_running_then_a
     let seen = parent_provider.inner.seen();
     assert_eq!(seen.len(), 3, "parent: launch, aborted call, auto_continue");
     let last_message = seen[2].messages.as_array().unwrap().last().unwrap();
-    let xml = last_message["content"].as_str().expect("notification user text");
+    assert_eq!(last_message["role"], "user");
+    let xml = match &last_message["content"] {
+        Value::String(text) => text.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
     assert!(xml.contains(&format!("<task-id>{agent_id}</task-id>")), "{xml}");
     assert!(xml.contains("<result>child result</result>"), "{xml}");
 

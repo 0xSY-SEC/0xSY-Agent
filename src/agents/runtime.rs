@@ -585,14 +585,17 @@ fn derive_fresh_child_context(
     child_registry.register(Arc::new(crate::tools::RespondToParentTool::new()));
     let tools = Arc::new(child_registry);
 
-    let date = prompts::today_utc();
+    let today = prompts::today_utc();
     let user_context = if def.omit_claude_md {
-        UserContext::date_only(date.clone())
+        UserContext::date_only(today.clone())
     } else {
         parent.user_context.clone()
     };
+    // The system prompt env date and the `# currentDate` meta message must agree; derive both
+    // from the same user context.
+    let child_date = user_context.current_date.clone();
 
-    let mut system_prompt = build_child_system_prompt(parent, def, &model, &cwd, &tools);
+    let mut system_prompt = build_child_system_prompt(parent, def, &model, &cwd, &tools, &child_date);
     if parent.engagement_mode.is_src() {
         let child_tool_names = tools.names();
         if let Some(guidance) = prompts::src_worker_guidance(&child_tool_names) {
@@ -839,8 +842,8 @@ fn build_child_system_prompt(
     model: &str,
     cwd: &Path,
     tools: &ToolRegistry,
+    date: &str,
 ) -> SystemPrompt {
-    let date = prompts::today_utc();
     let platform = prompts::current_platform();
     let shell = prompts::current_shell();
     let os_version = prompts::current_os_version();
@@ -863,7 +866,7 @@ fn build_child_system_prompt(
         cwd,
         model: Some(model),
         is_git_repo: git_repo,
-        date: &date,
+        date,
         platform: &platform,
         shell: &shell,
         os_version: &os_version,

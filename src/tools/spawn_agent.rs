@@ -1725,8 +1725,12 @@ mod tests {
         let second = seen[1].messages.as_array().unwrap();
         let last = second.last().unwrap();
         assert_eq!(last["role"], "user");
+        // The message is merged after the tool_result block of the trailing user message.
+        let blocks = last["content"].as_array().expect("merged tool_result + text blocks");
+        assert_eq!(blocks[0]["type"], "tool_result");
+        assert_eq!(blocks[1]["type"], "text");
         assert_eq!(
-            last["content"],
+            blocks[1]["text"],
             "Message from the main agent:\nplease also check the docs\n\nIf this asks for a reply before you finish, respond with `respond_to_parent`; otherwise continue your task unless the main agent explicitly changed or ended it."
         );
 

@@ -1102,6 +1102,14 @@ fn persist_main_session(ctx: &AgentContext) {
             "failed to update session index"
         );
     }
+    // Persist the last API-reported context size alongside the transcript so a restart (which
+    // drops the in-memory slot) does not fall back to the heuristic estimate for the context
+    // meter and the next compaction decision.
+    crate::session_meta::record_last_context_tokens(
+        &ctx.session_dir,
+        &ctx.session_id,
+        ctx.last_context_tokens,
+    );
 }
 
 /// Whether this agent has been asked to stop through its cooperative cancel flag.
@@ -1135,7 +1143,9 @@ async fn drain_inbox(ctx: &mut AgentContext, tx: &mpsc::UnboundedSender<AgentEve
     for message in queued {
         if ctx.agent_depth == 0 {
             let _ = tx.send(AgentEvent::InboxMessage { text: message.clone() });
-            ctx.messages.push(MessageParam::user(message));
+            // Merge into a trailing user message (for example a `tool_result` message) so the
+            // history never contains two consecutive user messages.
+            ctx.begin_user_turn_content(MessageContentParam::Text(message));
         } else {
             // Child inbox: messages come from the main agent's `send_message`. Mark the
             // channel clearly (ZCode's "Message from coordinator") so the subagent treats it
@@ -1143,7 +1153,7 @@ async fn drain_inbox(ctx: &mut AgentContext, tx: &mpsc::UnboundedSender<AgentEve
             let wrapped = format!(
                 "Message from the main agent:\n{message}\n\nIf this asks for a reply before you finish, respond with `respond_to_parent`; otherwise continue your task unless the main agent explicitly changed or ended it."
             );
-            ctx.messages.push(MessageParam::user(wrapped));
+            ctx.begin_user_turn_content(MessageContentParam::Text(wrapped));
         }
     }
     if let Some(task_id) = &ctx.task_id {
@@ -1168,7 +1178,9 @@ fn inject_task_notifications(ctx: &mut AgentContext) -> usize {
     notifications.extend(parent_messages);
     let batched = notifications.join("\n\n");
     tracing::debug!(count, chars = batched.len(), "injecting batched task/subagent notifications");
-    ctx.messages.push(MessageParam::user(batched));
+    // Merge with a trailing user message (e.g. a `tool_result` message) instead of pushing a
+    // second consecutive user message.
+    ctx.begin_user_turn_content(MessageContentParam::Text(batched));
     count
 }
 
@@ -1279,19 +1291,33 @@ fn build_usage_meta(ctx: &AgentContext, source: UsageSource, turn: u32) -> Optio
 ///    a meta user message.
 async fn prepare_request_context(ctx: &mut AgentContext, turn: u32) {
     if should_microcompact(&ctx.messages, ctx.last_context_tokens, &ctx.compact) {
+        let estimate_before = crate::context::estimate_tokens(&ctx.messages);
         let stats = microcompact(&mut ctx.messages, ctx.compact.microcompact_keep_tool_results);
         if stats.cleared > 0 {
+            // The last API-reported context size still counts the tool results that were just
+            // cleared. Subtract the freed share proportionally instead of discarding the
+            // measurement: clearing it to `None` would make the autocompact check below fall
+            // back to the heuristic estimate, which underestimates code/JSON/Chinese-heavy
+            // histories and can skip compaction while the real prompt is already over the
+            // threshold.
+            let estimate_after = crate::context::estimate_tokens(&ctx.messages);
+            let adjusted = crate::context::deduct_microcompact_tokens(
+                ctx.last_context_tokens,
+                estimate_before,
+                estimate_after,
+            );
             tracing::debug!(
                 turn,
                 cleared = stats.cleared,
                 kept = stats.kept,
                 chars_freed = stats.chars_freed,
+                estimate_before,
+                estimate_after,
+                context_tokens_before = ?ctx.last_context_tokens,
+                context_tokens_after = ?adjusted,
                 "microcompact cleared old tool results"
             );
-            // The last API-reported context size still counts the tool results that were
-            // just cleared; reset it so the autocompact check below uses the post-cleanup
-            // heuristic estimate instead of immediately triggering a summarizer call.
-            ctx.last_context_tokens = None;
+            ctx.last_context_tokens = adjusted;
         }
     }
 
@@ -1363,8 +1389,24 @@ async fn prepare_request_context(ctx: &mut AgentContext, turn: u32) {
     let attachments = ctx.attachments.collect(&view);
     for attachment in attachments {
         tracing::debug!(turn, source = %attachment.source, "injecting attachment");
-        ctx.messages.push(MessageParam::user(attachment.content));
+        if attachment.source == "date_change"
+            && let Some(day) = date_from_change_reminder(&attachment.content)
+        {
+            // Keep the meta message's `# currentDate` in sync with the rollover reminder so a
+            // long-lived context (and any child derived from it) never shows a stale date.
+            ctx.user_context.current_date = day.to_string();
+        }
+        // Merge into a trailing user message (for example the `tool_result` message produced
+        // by the previous turn) instead of creating two consecutive user messages.
+        ctx.begin_user_turn_content(MessageContentParam::Text(attachment.content));
     }
+}
+
+/// Extract `YYYY-MM-DD` from a date rollover reminder produced by `DateChangeProvider`.
+fn date_from_change_reminder(content: &str) -> Option<&str> {
+    let rest = content.split("Today's date is now ").nth(1)?;
+    let day = rest.split(['.', '\n']).next()?.trim();
+    (!day.is_empty()).then_some(day)
 }
 
 fn finish(
@@ -2125,9 +2167,12 @@ mod tests {
             provider.seen().is_empty(),
             "microcompact freed enough context that autocompact must not call the model"
         );
-        assert_eq!(
-            ctx.last_context_tokens, None,
-            "last_context_tokens must be reset after microcompact cleared results"
+        let adjusted = ctx
+            .last_context_tokens
+            .expect("last_context_tokens is adjusted after microcompact, not discarded");
+        assert!(
+            adjusted < 1_000,
+            "the freed share is deducted proportionally from the measured context size (got {adjusted})"
         );
         let json = serde_json::to_string(&ctx.messages).unwrap();
         assert!(json.contains(CLEARED_TOOL_RESULT_PLACEHOLDER), "old tool result was cleared");
@@ -2568,18 +2613,25 @@ mod tests {
         assert_eq!(first.len(), 2, "meta message + hello");
         assert!(!first.iter().any(|m| m["content"].as_str().is_some_and(|c| c.contains("date has changed"))));
 
-        // Turn 2: the date rolled over, so the reminder is appended as a user message.
+        // Turn 2: the date rolled over, so the reminder is merged into the trailing user
+        // message (the tool_result message) instead of creating two consecutive user messages.
         let second = seen[1].messages.as_array().unwrap();
         let last = second.last().unwrap();
         assert_eq!(last["role"], "user");
-        let text = last["content"].as_str().expect("attachment is a text user message");
+        let text = serde_json::to_string(&last["content"]).unwrap();
         assert!(text.contains("<system-reminder>"), "{text}");
         assert!(text.contains("The date has changed. Today's date is now 2026-12-22."), "{text}");
+        assert!(text.contains("tool_result"), "tool result kept first: {text}");
+        assert!(
+            !ctx.messages.windows(2).any(|pair| pair[0].kind() == "user" && pair[1].kind() == "user"),
+            "history must not contain two consecutive user messages: {:?}",
+            ctx.messages
+        );
+        // The user context meta message now announces the rolled-over date.
+        assert_eq!(ctx.user_context.current_date, "2026-12-22");
 
-        // Attachments are persisted as meta user messages in history.
-        assert!(ctx.messages.iter().any(|message| {
-            matches!(message.content().as_deref(), Some(MessageContentParam::Text(t)) if t.contains("2026-12-22"))
-        }));
+        // Attachments are persisted in history.
+        assert!(ctx.messages.iter().any(|message| message_text(message).contains("2026-12-22")));
     }
 
     #[tokio::test]
@@ -3228,7 +3280,9 @@ mod tests {
         let first = seen[0].messages.as_array().unwrap();
         let last = first.last().unwrap();
         assert_eq!(last["role"], "user");
-        assert_eq!(last["content"], "also check the docs");
+        // Merged into the trailing user prompt (never a second consecutive user message).
+        let text = serde_json::to_string(&last["content"]).unwrap();
+        assert!(text.contains("also check the docs"), "{text}");
         assert!(inbox.lock().await.is_empty(), "inbox was drained");
         assert!(ctx.tasks.get("abg5").unwrap().pending_messages.is_empty(), "pending list cleared");
         // The main agent emits an InboxMessage event for every drained message.
@@ -3252,9 +3306,14 @@ mod tests {
         assert!(inbox.lock().await.is_empty());
         let last = ctx.messages.last().expect("inbox message injected");
         let text = message_text(last);
-        assert!(text.starts_with("Message from the main agent:\n"), "{text}");
+        assert!(text.contains("Message from the main agent:\n"), "{text}");
         assert!(text.contains("please also check the docs"), "{text}");
         assert!(text.contains("respond_to_parent"), "{text}");
+        assert_eq!(
+            ctx.messages.iter().filter(|m| m.kind() == "user").count(),
+            1,
+            "merged into the trailing user message"
+        );
         // Only the main agent emits InboxMessage UI events.
         assert!(!drain(&mut rx).iter().any(|event| matches!(event, AgentEvent::InboxMessage { .. })));
     }
@@ -3275,12 +3334,16 @@ mod tests {
         );
         let count = inject_task_notifications(&mut ctx);
         assert_eq!(count, 3);
-        assert_eq!(ctx.messages.len(), before + 1, "one batched user message");
+        assert_eq!(
+            ctx.messages.len(),
+            before,
+            "merged into the trailing user message instead of adding a consecutive user message"
+        );
         let text = message_text(ctx.messages.last().unwrap());
         let t1 = text.find("<task-id>t1</task-id>").expect("t1 present");
         let t2 = text.find("<task-id>t2</task-id>").expect("t2 present");
         let msg = text.find("<subagent-message>").expect("subagent message present");
-        assert!(text.starts_with("<task-notification>\n"), "{text}");
+        assert!(text.contains("<task-notification>\n"), "{text}");
         assert!(t1 < t2 && t2 < msg, "notifications first, then subagent messages: {text}");
         assert_eq!(inject_task_notifications(&mut ctx), 0, "queues drained");
     }

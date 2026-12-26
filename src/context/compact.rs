@@ -72,19 +72,40 @@ impl CompactSettings {
 // Token estimation
 // ---------------------------------------------------------------------------
 
-/// Estimate the number of tokens in `messages` using the `chars / 4` heuristic. Covers text
-/// blocks, `tool_use` input JSON and `tool_result` content (text or nested blocks); each
-/// inline image block counts as a fixed [`IMAGE_BLOCK_TOKENS`] instead of its base64 size.
+/// Estimate the number of tokens in `messages`. Covers text blocks, `tool_use` input JSON
+/// and `tool_result` content (text or nested blocks); each inline image block counts as a
+/// fixed [`IMAGE_BLOCK_TOKENS`] instead of its base64 size.
+///
+/// Text is weighted per character: ASCII characters count as 1/4 token each (the classic
+/// `chars / 4` rule), while non-ASCII characters (CJK, emoji, ...) count as a full token
+/// each. Tokenizers used by the supported gateway models split Chinese/Japanese/Korean text
+/// at roughly 1 token per character, so a flat `chars / 4` rule underestimates Chinese
+/// conversations by 3-4x and delays microcompact/autocompact far past the threshold.
 pub fn estimate_tokens(messages: &[MessageParam]) -> usize {
-    let chars = estimate_chars(messages);
+    let units = estimate_units(messages);
     let images = count_image_blocks(messages);
-    chars.div_ceil(4) + images * IMAGE_BLOCK_TOKENS
+    units.div_ceil(4) + images * IMAGE_BLOCK_TOKENS
 }
 
-/// Total character count that [`estimate_tokens`] is based on (image blocks contribute 0:
-/// they are charged as fixed tokens by [`estimate_tokens`]).
+/// Total raw character count of the text content in `messages` (image blocks contribute 0:
+/// they are charged as fixed tokens by [`estimate_tokens`]). This is a display/debug metric;
+/// [`estimate_tokens`] uses the per-character token weights described above.
 pub fn estimate_chars(messages: &[MessageParam]) -> usize {
-    messages.iter().map(message_chars).sum()
+    messages.iter().map(|message| message_text(message, raw_chars)).sum()
+}
+
+/// Rough token units where 4 ASCII characters = 4 units (1 token) and one non-ASCII
+/// character = 4 units (1 token). Callers divide the total by 4.
+fn estimate_units(messages: &[MessageParam]) -> usize {
+    messages.iter().map(|message| message_text(message, token_units)).sum()
+}
+
+fn raw_chars(text: &str) -> usize {
+    text.chars().count()
+}
+
+fn token_units(text: &str) -> usize {
+    text.chars().map(|ch| if ch.is_ascii() { 1 } else { 4 }).sum()
 }
 
 fn count_image_blocks(messages: &[MessageParam]) -> usize {
@@ -119,59 +140,67 @@ fn block_image_count(block: &ContentBlockParam) -> usize {
     }
 }
 
-fn message_chars(message: &MessageParam) -> usize {
+fn message_text(message: &MessageParam, weight: fn(&str) -> usize) -> usize {
     match message.content() {
-        Some(content) => message_content_chars(content.as_ref()),
-        None => json_chars(message),
+        Some(content) => message_content_text(content.as_ref(), weight),
+        None => json_weight(message, weight),
     }
 }
 
-fn message_content_chars(content: &MessageContentParam) -> usize {
+fn message_content_text(content: &MessageContentParam, weight: fn(&str) -> usize) -> usize {
     match content {
-        MessageContentParam::Text(text) => text.chars().count(),
-        MessageContentParam::Blocks(blocks) => blocks.iter().map(block_chars).sum(),
-        other => json_chars(other),
+        MessageContentParam::Text(text) => weight(text),
+        MessageContentParam::Blocks(blocks) => blocks.iter().map(|b| block_text(b, weight)).sum(),
+        other => json_weight(other, weight),
     }
 }
 
-fn block_chars(block: &ContentBlockParam) -> usize {
+fn block_text(block: &ContentBlockParam, weight: fn(&str) -> usize) -> usize {
     match block {
-        ContentBlockParam::Text(text) => text.text.chars().count(),
+        ContentBlockParam::Text(text) => weight(&text.text),
         ContentBlockParam::ToolUse(tool_use) => {
-            tool_use.name.chars().count()
-                + tool_use.id.chars().count()
-                + json_chars(&tool_use.input)
+            weight(&tool_use.name) + weight(&tool_use.id) + json_weight(&tool_use.input, weight)
         }
         ContentBlockParam::ToolResult(result) => {
-            result.tool_use_id.chars().count()
-                + result.content.as_ref().map(tool_result_content_chars).unwrap_or(0)
+            weight(&result.tool_use_id)
+                + result
+                    .content
+                    .as_ref()
+                    .map(|content| tool_result_content_text(content, weight))
+                    .unwrap_or(0)
         }
-        ContentBlockParam::Thinking(thinking) => thinking.thinking.chars().count(),
+        ContentBlockParam::Thinking(thinking) => weight(&thinking.thinking),
         ContentBlockParam::Image(_) => 0,
-        other => json_chars(other),
+        other => json_weight(other, weight),
     }
 }
 
-fn tool_result_content_chars(content: &ToolResultBlockParamContent) -> usize {
+fn tool_result_content_text(
+    content: &ToolResultBlockParamContent,
+    weight: fn(&str) -> usize,
+) -> usize {
     match content {
-        ToolResultBlockParamContent::Text(text) => text.chars().count(),
+        ToolResultBlockParamContent::Text(text) => weight(text),
         ToolResultBlockParamContent::Blocks(blocks) => {
-            blocks.iter().map(tool_result_item_chars).sum()
+            blocks.iter().map(|item| tool_result_item_text(item, weight)).sum()
         }
-        other => json_chars(other),
+        other => json_weight(other, weight),
     }
 }
 
-fn tool_result_item_chars(item: &ToolResultBlockParamContentItem) -> usize {
+fn tool_result_item_text(
+    item: &ToolResultBlockParamContentItem,
+    weight: fn(&str) -> usize,
+) -> usize {
     match item {
-        ToolResultBlockParamContentItem::Text(text) => text.text.chars().count(),
+        ToolResultBlockParamContentItem::Text(text) => weight(&text.text),
         ToolResultBlockParamContentItem::Image(_) => 0,
-        other => json_chars(other),
+        other => json_weight(other, weight),
     }
 }
 
-fn json_chars<T: serde::Serialize>(value: &T) -> usize {
-    serde_json::to_string(value).map(|s| s.chars().count()).unwrap_or(0)
+fn json_weight<T: serde::Serialize>(value: &T, weight: fn(&str) -> usize) -> usize {
+    serde_json::to_string(value).map(|s| weight(&s)).unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -219,7 +248,9 @@ pub fn microcompact(messages: &mut [MessageParam], keep_recent: usize) -> Microc
             continue;
         };
         let freed = match &result.content {
-            Some(content) if !is_empty_or_cleared(content) => tool_result_content_chars(content),
+            Some(content) if !is_empty_or_cleared(content) => {
+                tool_result_content_text(content, raw_chars)
+            }
             _ => continue,
         };
         result.content =
@@ -308,6 +339,33 @@ pub fn should_microcompact(
     settings.microcompact
         && effective_context_tokens(messages, last_context_tokens)
             > settings.auto_compact_threshold_tokens.saturating_mul(3) / 4
+}
+
+/// Adjust the last API-reported context size after [`microcompact`] cleared old tool results.
+///
+/// The API-reported size (`last`) was measured before the cleanup, so it still counts the
+/// content that was just replaced by placeholders. Instead of discarding that measurement
+/// (which would force the autocompact check to fall back to the heuristic estimate and can
+/// skip compaction while the real prompt is already over the threshold), subtract the freed
+/// share of the estimate proportionally: `freed_estimate / estimate_before` is the fraction
+/// of the prompt that was removed, applied to the measured size. The result is never lower
+/// than the post-cleanup heuristic estimate.
+pub fn deduct_microcompact_tokens(
+    last_context_tokens: Option<usize>,
+    estimate_before: usize,
+    estimate_after: usize,
+) -> Option<usize> {
+    let last = last_context_tokens?;
+    let freed_estimate = estimate_before.saturating_sub(estimate_after);
+    if freed_estimate == 0 {
+        return Some(last);
+    }
+    let freed_scaled = if estimate_before > 0 {
+        ((freed_estimate as u128 * last as u128) / estimate_before as u128) as usize
+    } else {
+        freed_estimate
+    };
+    Some(last.saturating_sub(freed_scaled).max(estimate_after))
 }
 
 /// Summarize the conversation when its effective size exceeds the threshold, replacing
@@ -675,6 +733,69 @@ mod tests {
     }
 
     // ---------- microcompact ----------
+
+    #[test]
+    fn estimate_tokens_weights_non_ascii_characters_as_full_tokens() {
+        // 400 ASCII chars = 100 tokens (chars / 4).
+        assert_eq!(estimate_tokens(&[user_text(&"a".repeat(400))]), 100);
+        // 100 CJK characters are ~100 tokens, not 25.
+        let chinese = "中".repeat(100);
+        assert_eq!(estimate_tokens(&[user_text(&chinese)]), 100);
+        assert_eq!(estimate_chars(&[user_text(&chinese)]), 100);
+        // Mixed content: 40 ASCII (~10 tokens) + 10 CJK (10 tokens).
+        let mixed = format!("{}{}", "a".repeat(40), "中".repeat(10));
+        assert_eq!(estimate_tokens(&[user_text(&mixed)]), 20);
+    }
+
+    #[test]
+    fn deduct_microcompact_tokens_subtracts_the_freed_share_proportionally() {
+        // No measurement → still None.
+        assert_eq!(deduct_microcompact_tokens(None, 10_000, 500), None);
+        // Nothing freed → unchanged.
+        assert_eq!(deduct_microcompact_tokens(Some(8_000), 10_000, 10_000), Some(8_000));
+        // 95% of the estimate was freed from a measured 20k prompt → ~1k left.
+        let adjusted = deduct_microcompact_tokens(Some(20_000), 10_000, 500).unwrap();
+        assert_eq!(adjusted, 1_000);
+        // The result never drops below the post-cleanup estimate.
+        assert_eq!(deduct_microcompact_tokens(Some(100), 10_000, 500), Some(500));
+        // A measurement below the heuristic never leaves the result below the post-cleanup
+        // estimate.
+        assert_eq!(deduct_microcompact_tokens(Some(4_000), 10_000, 7_000), Some(7_000));
+    }
+
+    #[test]
+    fn microcompact_keeps_measured_tokens_over_threshold_so_autocompact_still_runs() {
+        // A Chinese-heavy history whose measured prompt is over the threshold: microcompact
+        // frees only a small old tool result, so the adjusted measurement must stay above
+        // the threshold and autocompact must still trigger on the next check.
+        let settings = CompactSettings {
+            auto_compact: true,
+            microcompact: true,
+            auto_compact_threshold_tokens: 1_000,
+            microcompact_keep_tool_results: 1,
+        };
+        let mut messages = vec![
+            MessageParam::assistant(MessageContentParam::Blocks(vec![tool_use(
+                "t1",
+                "bash",
+                json!({"command": "echo one"}),
+            )])),
+            tool_results_message(vec![tool_result("t1", Some(&"中".repeat(200)), false)]),
+            MessageParam::assistant(MessageContentParam::Blocks(vec![tool_use(
+                "t2",
+                "bash",
+                json!({"command": "echo two"}),
+            )])),
+            tool_results_message(vec![tool_result("t2", Some("recent"), false)]),
+        ];
+        let before = estimate_tokens(&messages);
+        let stats = microcompact(&mut messages, 1);
+        assert!(stats.cleared >= 1);
+        let after = estimate_tokens(&messages);
+        let adjusted = deduct_microcompact_tokens(Some(50_000), before, after).unwrap();
+        assert!(adjusted > settings.auto_compact_threshold_tokens, "adjusted {adjusted}");
+        assert!(should_autocompact(&messages, Some(adjusted), &settings));
+    }
 
     #[test]
     fn microcompact_clears_only_old_tool_results_and_keeps_recent() {

@@ -58,6 +58,15 @@ impl AttachmentCollector {
         collector
     }
 
+    /// Default collector whose date provider is seeded with the date already announced in
+    /// the user context (`# currentDate`), so the first request after a date rollover emits
+    /// the reminder instead of silently recording the new date.
+    pub fn with_defaults_at(initial_date: impl Into<String>) -> Self {
+        let mut collector = Self::new();
+        collector.register(Box::new(DateChangeProvider::new().seeded(initial_date)));
+        collector
+    }
+
     pub fn register(&mut self, provider: Box<dyn AttachmentProvider>) -> &mut Self {
         self.providers.push(provider);
         self

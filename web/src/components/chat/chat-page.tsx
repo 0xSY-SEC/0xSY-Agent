@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowDown,
   CircleAlert,
+  FolderGit2,
   GitBranch,
   Globe,
   Loader2,
@@ -308,6 +309,8 @@ export function ChatPage() {
   const [detailTitle, setDetailTitle] = React.useState("");
   /** Session detail's engagement mode (from GET /api/sessions/{id}); null while unknown. */
   const [detailEngagementMode, setDetailEngagementMode] = React.useState<string | null>(null);
+  /** Effective working directory of the active session (from GET /api/sessions/{id}). */
+  const [detailCwd, setDetailCwd] = React.useState("");
   const [loadingSession, setLoadingSession] = React.useState<boolean>(() => Boolean(paramSession));
   const [loadError, setLoadError] = React.useState<string | null>(null);
 
@@ -857,6 +860,7 @@ export function ChatPage() {
     setEventsSince(null);
     setDetailTitle("");
     setDetailEngagementMode(null);
+    setDetailCwd("");
     setLoadError(null);
     setLoadingSession(false);
     setSubagentKey(null);
@@ -898,6 +902,7 @@ export function ChatPage() {
       // Seed the mode from the loaded list when available so the header badge does not flash
       // red-team while the session detail request is in flight.
       setDetailEngagementMode(listed?.engagement_mode ?? null);
+      setDetailCwd("");
       setLoadError(null);
       setLoadingSession(true);
       setSubagentKey(null);
@@ -921,6 +926,7 @@ export function ChatPage() {
         setPlan(detail.plan ?? null);
         setDetailTitle(detail.title);
         setDetailEngagementMode(detail.engagement_mode ?? null);
+        setDetailCwd(detail.cwd ?? "");
         setContextTokens(detail.context_tokens ?? null);
         setCompactThreshold(
           typeof detail.compact_threshold === "number" && detail.compact_threshold > 0
@@ -1887,6 +1893,8 @@ export function ChatPage() {
   const sessionEngagementMode: EngagementMode = activeId
     ? normalizeEngagementMode(detailEngagementMode ?? activeSession?.engagement_mode)
     : engagementMode;
+  /** Effective working directory: session meta cwd > project cwd > backend default cwd. */
+  const effectiveCwd = (detailCwd || activeProject?.cwd || meta?.cwd || "").trim();
 
   React.useEffect(() => {
     document.title = activeId ? `${title} · 0xSY Agent` : "对话 · 0xSY Agent";
@@ -2144,9 +2152,26 @@ export function ChatPage() {
             <ProjectBadge
               project={activeProject}
               className="max-w-28 shrink-0 bg-background/70 sm:max-w-40"
-              title={activeProject?.cwd ? `工作目录：${activeProject.cwd}` : undefined}
+              title={effectiveCwd ? `当前对话工作目录：${effectiveCwd}` : undefined}
             />
             <EngagementModeBadge mode={sessionEngagementMode} className="shrink-0" />
+            {effectiveCwd ? (
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard
+                    ?.writeText(effectiveCwd)
+                    .then(() => toast.success("已复制工作目录"))
+                    .catch(() => toast.error("复制失败，请手动选择路径"));
+                }}
+                className="hidden h-5 min-w-0 shrink items-center gap-1 rounded-md border border-border/70 bg-background/70 px-1.5 font-mono text-[10px] font-normal text-muted-foreground outline-none hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring sm:inline-flex"
+                title={`当前对话工作目录：${effectiveCwd}（点击复制）`}
+                data-testid="chat-cwd-chip"
+              >
+                <FolderGit2 className="size-3 shrink-0" aria-hidden="true" />
+                <span className="max-w-36 truncate lg:max-w-64">{effectiveCwd}</span>
+              </button>
+            ) : null}
             <div className="ml-auto flex shrink-0 items-center gap-1.5">
               <Button
                 type="button"

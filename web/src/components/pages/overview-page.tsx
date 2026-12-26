@@ -4,6 +4,7 @@ import {
   Bot,
   ChevronRight,
   Cpu,
+  Crosshair,
   FolderGit2,
   GitBranch,
   MessageSquare,
@@ -16,6 +17,7 @@ import {
 import type * as React from "react";
 import { AppLink } from "@/components/app-link";
 import { useAppStore } from "@/components/app-store";
+import { EngagementModeBadge } from "@/components/engagement-mode-badge";
 import { ConnectionBanner, PageContainer, PageHeader } from "@/components/page-chrome";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -31,6 +33,7 @@ import {
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { engagementModeDescription, normalizeEngagementMode } from "@/lib/engagement";
 import { formatDateTime, formatRelativeTime, shortModelName } from "@/lib/format";
 import { cwdBasename } from "@/lib/nav";
 import { toolVisual } from "@/lib/tool-meta";
@@ -106,6 +109,7 @@ export function OverviewPage() {
   const totalMessages = sessions.reduce((sum, s) => sum + s.message_count, 0);
   const categories = Array.from(new Set(tools.map((t) => toolVisual(t.name).category))).slice(0, 4);
   const metaUnavailable = !loading && !meta;
+  const defaultEngagementMode = normalizeEngagementMode(meta?.engagement_mode);
   const scopeLabel = activeProject?.name ?? (loading ? "加载中…" : "未选择");
   const serviceBadge = loading ? (
     <Badge variant="outline" className="gap-1.5 font-normal text-muted-foreground">
@@ -385,6 +389,14 @@ export function OverviewPage() {
                   <Badge variant={meta.coordinator_mode ? "default" : "secondary"} className="text-[11px] font-normal">
                     {meta.coordinator_mode ? "已启用" : "未启用"}
                   </Badge>
+                </EnvRow>
+                <EnvRow label="默认模式" icon={Crosshair}>
+                  <div className="flex flex-col gap-1 sm:items-end">
+                    <EngagementModeBadge mode={defaultEngagementMode} />
+                    <span className="max-w-56 text-[11px] leading-relaxed text-muted-foreground">
+                      {engagementModeDescription(defaultEngagementMode)}（新建会话时可选择，默认取此值）
+                    </span>
+                  </div>
                 </EnvRow>
               </dl>
             ) : (

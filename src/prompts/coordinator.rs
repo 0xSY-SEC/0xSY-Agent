@@ -6,8 +6,9 @@
 //! the background, and worker results arrive as `<task-notification>` user messages. The
 //! prompt encodes the methodology from design doc §2.9.
 
+use crate::engagement::EngagementMode;
 use crate::prompts::static_sections::{
-    TOOL_AGENT, TOOL_BLACKBOARD, TOOL_SEND_MESSAGE, TOOL_TASK_OUTPUT, TOOL_TASK_STOP,
+    TOOL_AGENT, TOOL_BLACKBOARD, TOOL_COVERAGE, TOOL_SEND_MESSAGE, TOOL_TASK_OUTPUT, TOOL_TASK_STOP,
     TOOL_UPDATE_PLAN, TOOL_UPDATE_TOPOLOGY, has_tool,
 };
 
@@ -22,6 +23,7 @@ pub const COORDINATOR_TOOL_NAMES: &[&str] = &[
     TOOL_UPDATE_PLAN,
     TOOL_UPDATE_TOPOLOGY,
     TOOL_BLACKBOARD,
+    TOOL_COVERAGE,
 ];
 
 /// Build the coordinator system prompt.
@@ -85,12 +87,41 @@ you do not implement work yourself or execute tasks directly. You have no file, 
             "- `{TOOL_BLACKBOARD}`: session-wide shared board for you and all workers — `post` findings with a stable `key` (re-posting the same key updates; `kind` note/finding/host/credential/vuln/flag/task/other), `read` one entry, `list` summaries (optional `kind`/`limit`/`full`/`since_version`), `search` case-insensitively, `delete` stale entries, and `clear` the board (main agent only). Use it to avoid duplicate work across workers."
         ));
     }
+    if has_tool(tool_names, TOOL_COVERAGE) {
+        tool_lines.push(format!(
+            "- `{TOOL_COVERAGE}`: SR-mode path coverage ledger — `overview` (coverage counts/percent), `next` (atomically claim a risk-ordered batch of pending paths as in_progress with a 10-minute lease), `mark` (record per-path results; clean needs a note, vulnerable/suspected also need `traffic_annotate`), `release` (return in_progress claims), `reset` (main agent only). Only works in SR sessions."
+        ));
+    }
     if !tool_lines.is_empty() {
         out.push_str("\n\n# Available tools\n");
         out.push_str("You have exactly these tools (no file, shell, or search tools):\n");
         out.push_str(&tool_lines.join("\n"));
     }
     out
+}
+
+/// Build the coordinator system prompt for an engagement mode: SR appends the SR main-agent
+/// workflow and red lines; red-team output is identical to [`coordinator_system_prompt`].
+pub fn coordinator_system_prompt_with_mode(tool_names: &[String], mode: EngagementMode) -> String {
+    if mode == EngagementMode::Sr {
+        let mut out = coordinator_system_prompt(tool_names);
+        let extra = crate::prompts::static_sections::sr_main_agent_role(tool_names)
+            .or_else(|| crate::prompts::static_sections::sr_worker_guidance(tool_names));
+        if let Some(extra) = extra {
+            out.push_str("\n\n");
+            out.push_str(&extra);
+        }
+        out
+    } else {
+        // Red-team keeps the historical seven-tool coordinator prompt: `coverage` is an
+        // SR-only tool and must not be advertised.
+        let red_names: Vec<String> = tool_names
+            .iter()
+            .filter(|name| name.as_str() != TOOL_COVERAGE)
+            .cloned()
+            .collect();
+        coordinator_system_prompt(&red_names)
+    }
 }
 
 #[cfg(test)]
@@ -120,10 +151,10 @@ mod tests {
         // Real verification.
         assert!(prompt.contains("run the tests"), "{prompt}");
         // All seven tools are listed.
-        for tool in ["agent", "send_message", "task_stop", "task_output", "update_plan", "update_topology", "blackboard"] {
+        for tool in ["agent", "send_message", "task_stop", "task_output", "update_plan", "update_topology", "blackboard", "coverage"] {
             assert!(prompt.contains(&format!("`{tool}`")), "missing `{tool}` in {prompt}");
         }
-        assert_eq!(COORDINATOR_TOOL_NAMES.len(), 7, "seven coordinator tools");
+        assert_eq!(COORDINATOR_TOOL_NAMES.len(), 8, "eight coordinator tools");
         assert!(prompt.contains("shared session `blackboard`"), "{prompt}");
         assert!(prompt.contains("network/attack topology"), "{prompt}");
         assert!(prompt.contains("路径图"), "{prompt}");
@@ -155,5 +186,30 @@ mod tests {
         let empty = coordinator_system_prompt(&[]);
         assert!(empty.contains("<task-notification>"), "{empty}");
         assert!(!empty.contains("# Available tools"), "{empty}");
+    }
+
+    #[test]
+    fn coordinator_sr_mode_appends_sr_workflow_and_red_team_is_unchanged() {
+        let tools = names(COORDINATOR_TOOL_NAMES);
+        let red = coordinator_system_prompt_with_mode(&tools, EngagementMode::RedTeam);
+        let red_expected = coordinator_system_prompt(&names(&[
+            "agent",
+            "send_message",
+            "task_stop",
+            "task_output",
+            "update_plan",
+            "update_topology",
+            "blackboard",
+        ]));
+        assert_eq!(red, red_expected, "red-team coordinator prompt must not advertise coverage");
+        assert!(!red.contains("`coverage`"), "{red}");
+        assert!(!red.contains("# Main agent role: SR mode"), "{red}");
+
+        let sr = coordinator_system_prompt_with_mode(&tools, EngagementMode::Sr);
+        assert!(sr.contains("# Main agent role: SR mode"), "{sr}");
+        assert!(sr.contains("coverage(action=\"next\""), "{sr}");
+        assert!(sr.contains("coverage(action=\"mark\""), "{sr}");
+        assert!(sr.contains("webshell"), "{sr}");
+        assert!(sr.contains("`coverage`"), "{sr}");
     }
 }

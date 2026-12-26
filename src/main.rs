@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand};
 use oxsy_agent::cli::{print, repl};
 use oxsy_agent::config::{Config, tool_output_dir};
 use oxsy_agent::core::AgentContext;
+use oxsy_agent::engagement::EngagementMode;
 use oxsy_agent::mcp::{McpManager, apply_instructions, register_mcp_tools};
 use oxsy_agent::providers::{LlmProvider, build_llm_client_for_config};
 use oxsy_agent::session;
@@ -65,6 +66,12 @@ struct Cli {
     /// agents (its tools are limited to agent, send_message, task_stop and task_output).
     #[arg(long = "coordinator", global = true)]
     coordinator: bool,
+
+    /// Engagement workflow mode for new sessions: `red_team` (default: full exploitation and
+    /// post-exploitation) or `sr` (path-by-path security review with coverage tracking and
+    /// no post-exploitation).
+    #[arg(long = "engagement-mode", value_name = "MODE", global = true)]
+    engagement_mode: Option<String>,
 }
 
 #[tokio::main]
@@ -95,6 +102,15 @@ async fn main() -> ExitCode {
     }
     if cli.coordinator {
         config.coordinator_mode = true;
+    }
+    if let Some(raw) = cli.engagement_mode.as_deref() {
+        match raw.parse::<EngagementMode>() {
+            Ok(mode) => config.engagement_mode = mode,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
     if config.model.trim().is_empty() {
         eprintln!("error: model must not be empty");
@@ -177,6 +193,8 @@ async fn main() -> ExitCode {
     // Coordinator mode: keep only the delegation/planning tools, preserving registration order.
     // File, shell, search, skill, task-creation and MCP tools are all removed.
     if config.coordinator_mode {
+        // Keep `coverage` registered: red-team sessions never advertise it (prompt + tool
+        // error) while per-session SR overrides in Web mode still need it.
         registry = registry.filter_to_names(oxsy_agent::prompts::COORDINATOR_TOOL_NAMES);
     }
 
@@ -288,6 +306,17 @@ mod tests {
         assert_eq!(cli.prompt.as_deref(), Some("hi"));
         let plain = Cli::try_parse_from(["oxsy", "-p", "hi"]).unwrap();
         assert!(!plain.coordinator);
+    }
+
+    #[test]
+    fn cli_parses_engagement_mode_flag() {
+        let cli = Cli::try_parse_from(["oxsy", "--engagement-mode", "sr", "-p", "hi"]).unwrap();
+        assert_eq!(cli.engagement_mode.as_deref(), Some("sr"));
+        assert_eq!(cli.prompt.as_deref(), Some("hi"));
+        let cli = Cli::try_parse_from(["oxsy", "web", "--engagement-mode", "red_team"]).unwrap();
+        assert_eq!(cli.engagement_mode.as_deref(), Some("red_team"));
+        let plain = Cli::try_parse_from(["oxsy", "-p", "hi"]).unwrap();
+        assert_eq!(plain.engagement_mode, None);
     }
 
     #[test]

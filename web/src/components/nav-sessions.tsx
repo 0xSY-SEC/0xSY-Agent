@@ -5,6 +5,7 @@ import * as React from "react";
 import { toast } from "sonner";
 import { AppLink, useAppNavigate } from "@/components/app-link";
 import { useAppStore } from "@/components/app-store";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -34,6 +35,13 @@ import {
   SidebarMenuSkeleton,
 } from "@/components/ui/sidebar";
 import { ApiError, deleteSession, renameSession, type SessionSearchResult, searchSessions } from "@/lib/api";
+import {
+  engagementModeBadgeClass,
+  engagementModeDescription,
+  engagementModeLabel,
+  engagementModeShortLabel,
+  normalizeEngagementMode,
+} from "@/lib/engagement";
 import { formatRelativeTime } from "@/lib/format";
 import { normalizePathname } from "@/lib/nav";
 import { cn, errorMessage, isAbortError } from "@/lib/utils";
@@ -453,12 +461,27 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                     const active = onChat && activeChatSessionId === session.id;
                     const isRunning = runningSessionId === session.id;
                     const href = sessionHref(session.id, session.project_id ?? activeProjectId);
+                    const mode = normalizeEngagementMode(session.engagement_mode);
                     return (
                       <SidebarMenuItem key={session.id} data-testid="session-list-item" data-session-id={session.id}>
                         <SidebarMenuButton asChild isActive={active} tooltip={session.title} className="pr-8">
                           <AppLink href={href} onClick={onNavigate} data-session-id={session.id}>
                             <MessageSquare className="text-muted-foreground" />
                             <span className="min-w-0 flex-1 truncate">{session.title}</span>
+                            <Badge
+                              variant="outline"
+                              className={cn(
+                                "h-4 shrink-0 rounded px-1 text-[10px] font-normal group-data-[collapsible=icon]:hidden",
+                                mode === "sr"
+                                  ? engagementModeBadgeClass(mode)
+                                  : "border-border/70 bg-transparent text-muted-foreground",
+                              )}
+                              title={`${engagementModeLabel(mode)}：${engagementModeDescription(mode)}`}
+                              data-testid="session-engagement-mode-badge"
+                              data-mode={mode}
+                            >
+                              {engagementModeShortLabel(mode)}
+                            </Badge>
                             <span className="shrink-0 text-[10px] font-normal tabular-nums text-muted-foreground group-data-[collapsible=icon]:hidden">
                               {formatRelativeTime(session.updated_at)}
                             </span>

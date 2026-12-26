@@ -13,6 +13,7 @@ import type {
   AgentTaskStatus,
   AgentTranscript,
   CreatedProjectSession,
+  EngagementMode,
   Meta,
   ModelInfo,
   ProjectInput,
@@ -77,6 +78,7 @@ function normalizeSession(raw: unknown): SessionSummary {
   const title = typeof data.title === "string" ? data.title.trim() : "";
   const projectId = typeof data.project_id === "string" ? data.project_id.trim() : "";
   const projectName = typeof data.project_name === "string" ? data.project_name.trim() : "";
+  const engagementMode = typeof data.engagement_mode === "string" ? data.engagement_mode.trim() : "";
   return {
     id: String(data.id ?? ""),
     title: title || "新对话",
@@ -85,6 +87,7 @@ function normalizeSession(raw: unknown): SessionSummary {
     ...(typeof data.custom_title === "boolean" ? { custom_title: data.custom_title } : {}),
     ...(projectId ? { project_id: projectId } : {}),
     ...(projectName ? { project_name: projectName } : {}),
+    ...(engagementMode ? { engagement_mode: engagementMode } : {}),
   };
 }
 
@@ -153,6 +156,10 @@ export async function getMeta(): Promise<Meta> {
     });
   }
   const reasoning_effort = isValidReasoningLevel(data.reasoning_effort) ? data.reasoning_effort : "none";
+  const engagement_mode = typeof data.engagement_mode === "string" ? data.engagement_mode.trim() : "";
+  const engagement_modes = Array.isArray(data.engagement_modes)
+    ? data.engagement_modes.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
+    : undefined;
   return {
     name: typeof data.name === "string" ? data.name : "0xSY Agent",
     version: typeof data.version === "string" ? data.version : "",
@@ -160,6 +167,8 @@ export async function getMeta(): Promise<Meta> {
     model,
     permission_mode: typeof data.permission_mode === "string" ? data.permission_mode : "",
     coordinator_mode: data.coordinator_mode,
+    ...(engagement_mode ? { engagement_mode } : {}),
+    ...(engagement_modes ? { engagement_modes } : {}),
     tools: Array.isArray(data.tools) ? data.tools : [],
     skills: Array.isArray(data.skills) ? data.skills : [],
     agents: Array.isArray(data.agents) ? data.agents : [],
@@ -253,23 +262,34 @@ export async function deleteProject(
 /**
  * Create a session meta inside a project (`POST /api/projects/{id}/sessions`).
  * The session appears in `GET /api/sessions?project_id=` only after the first message.
+ * Pass `mode` to pick the session's engagement mode; omit it to use the global default.
  */
-export async function createProjectSession(projectId: string): Promise<CreatedProjectSession> {
+export async function createProjectSession(projectId: string, mode?: EngagementMode): Promise<CreatedProjectSession> {
+  const body: Record<string, unknown> = {};
+  if (mode) body.mode = mode;
   const res = await request(`/projects/${encodeURIComponent(projectId)}/sessions`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: "{}",
+    body: JSON.stringify(body),
   });
-  const data = await readJson<{ ok?: unknown; id?: unknown; title?: unknown; project_id?: unknown; cwd?: unknown }>(
-    res,
-  );
+  const data = await readJson<{
+    ok?: unknown;
+    id?: unknown;
+    title?: unknown;
+    project_id?: unknown;
+    cwd?: unknown;
+    engagement_mode?: unknown;
+  }>(res);
   const id = typeof data.id === "string" ? data.id.trim() : "";
   if (!id) throw new ApiError(500, "后端未返回会话 ID");
+  const engagementMode =
+    typeof data.engagement_mode === "string" && data.engagement_mode.trim() ? data.engagement_mode.trim() : mode;
   return {
     id,
     title: typeof data.title === "string" && data.title.trim() ? data.title.trim() : "新对话",
     project_id: typeof data.project_id === "string" && data.project_id ? data.project_id : projectId,
     cwd: typeof data.cwd === "string" ? data.cwd : "",
+    ...(engagementMode ? { engagement_mode: engagementMode } : {}),
   };
 }
 
@@ -286,13 +306,17 @@ export async function listSessions(projectId?: string | null): Promise<SessionSu
 }
 
 /** Legacy session creation (`POST /api/sessions`); requires a project id. Prefer `createProjectSession`. */
-export async function createSession(projectId: string): Promise<SessionSummary> {
+export async function createSession(projectId: string, mode?: EngagementMode): Promise<SessionSummary> {
+  const body: Record<string, unknown> = { project_id: projectId };
+  if (mode) body.mode = mode;
   const res = await request("/sessions", {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify({ project_id: projectId }),
+    body: JSON.stringify(body),
   });
-  return normalizeSession(await readJson<unknown>(res));
+  const session = normalizeSession(await readJson<unknown>(res));
+  if (!mode || session.engagement_mode) return session;
+  return { ...session, engagement_mode: mode };
 }
 
 export async function getSession(id: string): Promise<SessionDetail> {
@@ -303,6 +327,7 @@ export async function getSession(id: string): Promise<SessionDetail> {
   const data = await readJson<Partial<SessionDetail>>(res);
   const projectId = typeof data.project_id === "string" ? data.project_id.trim() : "";
   const projectName = typeof data.project_name === "string" ? data.project_name.trim() : "";
+  const engagementMode = typeof data.engagement_mode === "string" ? data.engagement_mode.trim() : "";
   const cwd = typeof data.cwd === "string" ? data.cwd.trim() : "";
   const plan = normalizePlan(data.plan);
   return {
@@ -319,6 +344,7 @@ export async function getSession(id: string): Promise<SessionDetail> {
     interrupted_reason: typeof data.interrupted_reason === "string" ? data.interrupted_reason : null,
     ...(projectId ? { project_id: projectId } : {}),
     ...(projectName ? { project_name: projectName } : {}),
+    ...(engagementMode ? { engagement_mode: engagementMode } : {}),
     ...(cwd ? { cwd } : {}),
     ...(typeof data.running === "boolean" ? { running: data.running } : {}),
     ...(typeof data.has_pending === "boolean" ? { has_pending: data.has_pending } : {}),

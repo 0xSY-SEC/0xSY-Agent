@@ -7,6 +7,7 @@ use crate::context::attachments::AttachmentCollector;
 use crate::context::compact::CompactSettings;
 use crate::context::system_context::collect_system_context;
 use crate::context::user_context::UserContext;
+use crate::engagement::EngagementMode;
 use crate::hooks::HookRunner;
 use crate::permissions::{DenyPrompter, PermissionChecker, PermissionPrompter};
 use crate::prompts::{self, SystemPrompt, SystemPromptInput};
@@ -114,6 +115,9 @@ pub struct AgentContext {
     /// `agent` tool always launches asynchronously). Subagent contexts inherit this flag;
     /// it has no effect for them because nested `agent` calls are rejected at depth >= 1.
     pub coordinator_mode: bool,
+    /// Engagement workflow mode (`red_team` default; SR adds the path-by-path coverage
+    /// workflow and forbids post-exploitation). Chosen per session and inherited by subagents.
+    pub engagement_mode: EngagementMode,
     /// Optional JSON Schema constraining this agent's final structured result (set via
     /// [`AgentContext::set_output_format`]). `None` disables structured output completely.
     /// When `Some`, the agent loop advertises a virtual `structured_output` tool, validates
@@ -159,7 +163,10 @@ impl AgentContext {
             // methodology and append only the dynamic environment section (no memory,
             // skills or deferred-tool sections).
             let mut prompt = SystemPrompt::new();
-            prompt.push_static(prompts::coordinator_system_prompt(&tool_names));
+            prompt.push_static(prompts::coordinator_system_prompt_with_mode(
+                &tool_names,
+                cfg.engagement_mode,
+            ));
             prompt.push_dynamic(prompts::env_info(&prompts::EnvInfo {
                 cwd: &cfg.cwd,
                 model: Some(&cfg.model),
@@ -177,6 +184,7 @@ impl AgentContext {
             input.has_claude_md = user_context.has_claude_md();
             input.is_git_repo = system_context.is_git_repo;
             input.git_status = system_context.git_status;
+            input.engagement_mode = cfg.engagement_mode;
             let mut prompt = prompts::build_system_prompt(&input);
             if let Some(section) = crate::memory::index_prompt_section(&cfg.cwd) {
                 prompt.push_dynamic(section);
@@ -271,6 +279,7 @@ impl AgentContext {
                 .clone()
                 .unwrap_or_else(crate::session::default_session_dir),
             coordinator_mode: cfg.coordinator_mode,
+            engagement_mode: cfg.engagement_mode,
             output_schema: None,
             structured_output: None,
             // Usage attribution is injected by the Web/CLI layer once a session store exists.
@@ -998,6 +1007,44 @@ mod tests {
         );
         assert!(!normal.coordinator_mode);
         assert!(normal.system_prompt.render().contains("You are 0xSY-Agent, an interactive CLI agent"));
+    }
+
+    #[test]
+    fn coordinator_prompt_hides_coverage_in_red_team_and_shows_it_in_sr() {
+        let dir = TempDir::new("coordinator-mode-coverage");
+        let mut registry = ToolRegistry::new();
+        for tool in crate::tools::builtin_tools() {
+            registry.register(tool);
+        }
+        let registry =
+            Arc::new(registry.filter_to_names(crate::prompts::COORDINATOR_TOOL_NAMES));
+        let red = AgentContext::from_config(
+            &Config { coordinator_mode: true, ..cfg_for(dir.path()) },
+            Arc::new(NoopProvider),
+            Arc::clone(&registry),
+        );
+        let red_prompt = red.system_prompt.render();
+        assert!(red_prompt.contains("`blackboard`"), "{red_prompt}");
+        assert!(
+            !red_prompt.contains("`coverage`"),
+            "red-team coordinator must not advertise coverage: {red_prompt}"
+        );
+        assert!(!red_prompt.contains("# Main agent role: SR mode"), "{red_prompt}");
+
+        let sr = AgentContext::from_config(
+            &Config {
+                coordinator_mode: true,
+                engagement_mode: EngagementMode::Sr,
+                ..cfg_for(dir.path())
+            },
+            Arc::new(NoopProvider),
+            registry,
+        );
+        assert_eq!(sr.engagement_mode, EngagementMode::Sr);
+        let sr_prompt = sr.system_prompt.render();
+        assert!(sr_prompt.contains("`coverage`"), "{sr_prompt}");
+        assert!(sr_prompt.contains("# Main agent role: SR mode"), "{sr_prompt}");
+        assert!(sr_prompt.contains("coverage(action=\"next\""), "{sr_prompt}");
     }
 
     #[test]

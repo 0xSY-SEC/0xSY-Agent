@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import * as React from "react";
 import { AppLink } from "@/components/app-link";
 import { useAppStore } from "@/components/app-store";
+import { EngagementModeBadge } from "@/components/engagement-mode-badge";
 import { ProjectBadge } from "@/components/projects/project-badge";
 import { ThemeToggle } from "@/components/theme-toggle";
 import {
@@ -59,6 +60,7 @@ export function SiteHeader({ onOpenCommand }: { onOpenCommand: () => void }) {
                 <BreadcrumbPage className="max-w-[48vw] truncate sm:max-w-xs" title={activeSession.title}>
                   {activeSession.title}
                 </BreadcrumbPage>
+                <EngagementModeBadge mode={activeSession.engagement_mode} short className="hidden sm:inline-flex" />
               </BreadcrumbItem>
             </>
           ) : (

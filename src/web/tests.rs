@@ -324,6 +324,8 @@ async fn meta_exposes_model_tools_and_never_secrets() {
     assert_eq!(meta["cwd"], dir.path().display().to_string());
     assert_eq!(meta["permission_mode"], "bypassPermissions");
     assert_eq!(meta["coordinator_mode"], false);
+    assert_eq!(meta["engagement_mode"], "red_team");
+    assert_eq!(meta["engagement_modes"], json!(["red_team", "sr"]));
     assert_eq!(meta["reasoning_effort"], "none");
     // The gateway catalog is empty in this test; the configured model is synthesized.
     assert_eq!(

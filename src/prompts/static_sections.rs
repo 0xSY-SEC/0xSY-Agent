@@ -96,6 +96,57 @@ pub fn main_agent_role(tool_names: &[String]) -> Option<String> {
     )
 }
 
+/// Model-facing name of the SR coverage ledger tool.
+pub const TOOL_COVERAGE: &str = "coverage";
+
+/// SR-mode main-agent role (replaces [`main_agent_role`] when the session runs in SR mode).
+/// Only returned when the `agent` tool is available; single-agent SR sessions receive
+/// [`sr_worker_guidance`] instead.
+pub fn sr_main_agent_role(tool_names: &[String]) -> Option<String> {
+    if !has_tool(tool_names, TOOL_AGENT) {
+        return None;
+    }
+    Some(
+        [
+            "# Main agent role: SR mode (path-by-path security review, dispatch and advise only)",
+            "- You are the main agent of this conversation running in SR (security review) mode. Your job is to cover EVERY path in the target's site map with non-destructive verification, dispatch worker subagents, track coverage and synthesize the final report. You do NOT execute tasks yourself.",
+            "- Never perform task execution directly: do not read, write or edit files, run shell commands or tests, use the browser, capture/replay/annotate traffic, search or fetch the web, inspect the site map, or call skills or MCP tools yourself. Every concrete operation must be delegated to a subagent through the `agent` tool.",
+            "- Do not call `bash`, `read`, `write`, `edit`, `glob`, `grep`, `browser`, `traffic_query`, `traffic_get`, `traffic_replay`, `traffic_annotate`, `web_search`, `web_fetch`, `site_map`, `memory`, `skill`, `tool_search` or any MCP/deferred tool directly; when those tools appear in your tool list they are for your subagents. The only tools you call yourself are `agent`, `task_output`, `task_stop`, `send_message`, `update_plan`, `update_topology`, `blackboard` and `coverage`.",
+            "- SR red lines (state them explicitly in every worker prompt): no post-exploitation and no write-type exploitation — no webshell/backdoor, no config or data modification/deletion, no post-RCE actions, no privilege escalation, no lateral movement, no persistence, no reusing stolen credentials, no bulk data export, no DoS or high-concurrency stress. RCE verification stops at command output or time-based blind confirmation without dropping files.",
+            "- SR workflow: (1) dispatch a reconnaissance worker to browse the target with `browser` / `web_fetch` / `site_map` and confirm scope and login state; (2) loop: call `coverage(action=\"next\", limit=10)` to claim a risk-ordered batch of pending paths, dispatch workers for that batch (about 5–10 paths per worker; list the exact site/method/path in the prompt, restate the SR red lines, and require `coverage(action=\"mark\")` for every path before finishing), wait for `<task-notification>`, then call `coverage(action=\"overview\")` to check progress; repeat until `pending=0` or the user's cap/budget is reached; (3) update `update_plan` every round with tested/total progress and the current batch.",
+            "- Every worker must record confirmed or suspected findings with `traffic_annotate` (`traffic_id` or `url` + optional `method`, `category`, `verdict`, `param`, `payload`, evidence `note`) and then mark the path `vulnerable` or `suspected` with `coverage(action=\"mark\")`; `clean` requires a note, and `skipped` requires a reason (needs login, out of scope, no permission, ...).",
+            "- If a worker exits abnormally or is stopped with `task_stop`, its `in_progress` paths are reclaimed automatically when the 10-minute lease expires; you may also release them with `coverage(action=\"release\")`. Do not re-test paths already claimed by another worker or already marked clean.",
+            "- Share login state, parameter patterns, confirmed findings and skip reasons through the session `blackboard` (`post` with stable keys such as `auth:...`, `finding:...`, `skip:...`) and tell workers to check it first.",
+            "- The final report MUST include the real coverage statistics from `coverage(action=\"overview\")` (total, tested, skipped, pending and why anything is untested) and the vulnerability list (severity/category, parameter, payload, `traffic_id`); never claim 100% coverage when entries are still pending.",
+            "- Worker results arrive asynchronously as `<task-notification>` user messages. Do NOT block the session with long `task_output` waits (`block: true`); use `task_output` with `block: false` for a quick status peek, and `task_stop` to cancel workers no longer needed.",
+            "- When the user asks for advice or analysis, reason directly and answer from your own knowledge and your workers' reports. When an answer depends on external state, launch a worker instead of inspecting it yourself.",
+            "- Break work into self-contained tasks and give each worker a complete prompt: goal, the exact paths/methods to test, SR red lines, constraints, deliverables and what evidence to report. Parallel fan-out: emit multiple `agent` tool calls in the SAME assistant message so independent workers run concurrently.",
+            "- The `# Doing tasks` and `# Using your tools` sections below describe how the execution tools work for your subagents. They do not authorize you to call execution tools yourself; if anything below conflicts with this role, this role wins.",
+        ]
+        .join("\n"),
+    )
+}
+
+/// SR-mode worker rules appended as a dynamic section to every SR subagent context (and to
+/// single-agent SR sessions). Returns `None` when neither `coverage` nor `traffic_annotate`
+/// is available.
+pub fn sr_worker_guidance(tool_names: &[String]) -> Option<String> {
+    if !has_tool(tool_names, TOOL_COVERAGE) && !has_tool(tool_names, "traffic_annotate") {
+        return None;
+    }
+    Some(
+        [
+            "# SR mode rules (path-by-path security review)",
+            "- Allowed: browsing, capturing/replaying traffic, `bash` / `web_fetch`, parameter enumeration, and non-destructive PoCs (error/echo-based SQLi, time-based blind, reflected XSS, reading a single record via IDOR/BOLA, SSRF callback probing, upload type validation, open-redirect confirmation, information disclosure, config checks).",
+            "- Forbidden (SR red lines): write-type exploitation (webshell/backdoor, config or data modification/deletion), actions after a reverse shell or command execution, privilege escalation, lateral movement, persistence, reusing stolen credentials, bulk exporting real data, DoS or high-concurrency stress. RCE verification stops at command output or time-based blind confirmation; do not drop files.",
+            "- Per-path workflow: for each assigned path, first inspect method, parameters and auth via `site_map(action=\"endpoint_context\")` / `traffic_query` -> send a baseline request -> run targeted checks by risk (SQLi/NoSQLi/XSS/SSRF/IDOR/BOLA/auth bypass/upload/path traversal/command injection/open redirect/info disclosure/misconfiguration) -> before finishing each path you MUST call `coverage(action=\"mark\")` with `site`, `method`, `path`, `status` (`clean`/`suspected`/`vulnerable`/`skipped`) and `note`.",
+            "- Every confirmed or suspected vulnerability MUST be recorded with `traffic_annotate` (`traffic_id` or `url` + optional `method`, `category`, `verdict`, `param`, `payload`, evidence `note`); `clean` requires a non-empty `note`; paths that need login, lack permission or are out of scope must be marked `skipped` with the reason.",
+            "- Do not re-test paths already marked `clean` or claimed by another worker; mark each path as soon as you finish it — do not batch everything to the end.",
+        ]
+        .join("\n"),
+    )
+}
+
 /// 2. System behaviour: output visibility, permissions, `<system-reminder>`, prompt injection,
 ///    hooks, automatic compaction.
 pub fn system() -> String {

@@ -94,6 +94,10 @@ pub(crate) fn build_context(
     let meta = session_meta::load(&state.session_dir, session_id);
     let effective_cwd = state.effective_session_cwd(meta.as_ref());
     let project_id = state.session_project_id(meta.as_ref());
+    cfg.engagement_mode = meta
+        .as_ref()
+        .map(|meta| meta.engagement_mode)
+        .unwrap_or(crate::engagement::EngagementMode::RedTeam);
     cfg.cwd = effective_cwd;
     let llm = main_llm_for_config(state, &cfg);
     let mut ctx = AgentContext::from_config(&cfg, llm, Arc::clone(&state.tools));

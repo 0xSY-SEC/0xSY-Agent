@@ -1,0 +1,1116 @@
+//! SR-mode path coverage ledger (persisted per session as
+//! `<session_dir>/<session_id>.coverage.json`).
+//!
+//! The ledger is seeded from the site map's endpoint records (one entry per
+//! `site | METHOD | path`), handed out in risk order through [`claim_next`] (atomic claim with a
+//! 10-minute lease), and updated through [`mark_items`]. Static assets start as `skipped` and
+//! are only claimed when `include_assets` is requested.
+
+use crate::sitemap::index::EndpointRecord;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Lease duration for `in_progress` entries before `next` reclaims them.
+pub const LEASE_TTL_MS: u64 = 10 * 60 * 1000;
+/// Maximum number of ledger entries kept per session.
+pub const MAX_COVERAGE_ITEMS: usize = 5000;
+/// Ledger file format version.
+pub const COVERAGE_VERSION: u32 = 1;
+
+/// Risk keywords that boost a path in the `next` ordering.
+const RISK_KEYWORDS: &[&str] = &[
+    "admin",
+    "manage",
+    "console",
+    "dashboard",
+    "auth",
+    "login",
+    "logout",
+    "register",
+    "signup",
+    "upload",
+    "import",
+    "export",
+    "download",
+    "delete",
+    "remove",
+    "update",
+    "create",
+    "write",
+    "exec",
+    "cmd",
+    "shell",
+    "run",
+    "debug",
+    "internal",
+    "actuator",
+    "backup",
+    "config",
+    "token",
+    "key",
+    "secret",
+    "password",
+    "reset",
+    "verify",
+];
+
+/// Per-path coverage status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CoverageStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Clean,
+    Suspected,
+    Vulnerable,
+    Skipped,
+}
+
+impl CoverageStatus {
+    /// Canonical wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Clean => "clean",
+            Self::Suspected => "suspected",
+            Self::Vulnerable => "vulnerable",
+            Self::Skipped => "skipped",
+        }
+    }
+
+    /// Tolerant parser (accepts `in-progress`, `inprogress`, `done`, ...).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let normalized: String = raw
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| !matches!(c, '_' | '-' | ' '))
+            .collect();
+        match normalized.as_str() {
+            "pending" | "todo" => Some(Self::Pending),
+            "inprogress" | "claimed" | "testing" => Some(Self::InProgress),
+            "clean" | "safe" | "notvulnerable" => Some(Self::Clean),
+            "suspected" | "suspect" => Some(Self::Suspected),
+            "vulnerable" | "vuln" | "confirmed" => Some(Self::Vulnerable),
+            "skipped" | "skip" | "ignored" => Some(Self::Skipped),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for CoverageStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for CoverageStatus {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CoverageStatus {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid coverage status {raw:?}")))
+    }
+}
+
+/// One tracked endpoint in the coverage ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CoverageItem {
+    pub key: String,
+    pub site: String,
+    pub method: String,
+    pub path: String,
+    pub resolved_url: Option<String>,
+    pub status: CoverageStatus,
+    pub verdict: Option<String>,
+    pub categories: Vec<String>,
+    pub traffic_ids: Vec<u64>,
+    pub note: Option<String>,
+    pub claimed_by: Option<String>,
+    pub claimed_at_ms: Option<u64>,
+    pub updated_at_ms: u64,
+    pub asset: bool,
+    pub from_js: bool,
+    pub from_traffic: bool,
+    pub param_hints: Vec<String>,
+    pub query_keys: Vec<String>,
+}
+
+impl Default for CoverageItem {
+    fn default() -> Self {
+        Self {
+            key: String::new(),
+            site: String::new(),
+            method: "GET".to_string(),
+            path: String::new(),
+            resolved_url: None,
+            status: CoverageStatus::Pending,
+            verdict: None,
+            categories: Vec::new(),
+            traffic_ids: Vec::new(),
+            note: None,
+            claimed_by: None,
+            claimed_at_ms: None,
+            updated_at_ms: 0,
+            asset: false,
+            from_js: false,
+            from_traffic: false,
+            param_hints: Vec::new(),
+            query_keys: Vec::new(),
+        }
+    }
+}
+
+/// Persisted coverage ledger for one session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionCoverage {
+    pub version: u32,
+    pub items: Vec<CoverageItem>,
+    pub updated_at_ms: u64,
+}
+
+impl Default for SessionCoverage {
+    fn default() -> Self {
+        Self {
+            version: COVERAGE_VERSION,
+            items: Vec::new(),
+            updated_at_ms: 0,
+        }
+    }
+}
+
+/// Filter for [`claim_next`].
+#[derive(Debug, Clone, Default)]
+pub struct CoverageFilter {
+    pub site: Option<String>,
+    pub prefix: Option<String>,
+    pub include_assets: bool,
+    pub limit: usize,
+}
+
+/// Reference to one ledger entry (used by `release`).
+#[derive(Debug, Clone)]
+pub struct CoverageRef {
+    pub site: String,
+    pub method: String,
+    pub path: String,
+}
+
+/// One `mark` update.
+#[derive(Debug, Clone)]
+pub struct CoverageMarkInput {
+    pub site: String,
+    pub method: String,
+    pub path: String,
+    pub status: CoverageStatus,
+    pub verdict: Option<String>,
+    pub note: Option<String>,
+    pub traffic_ids: Vec<u64>,
+    pub categories: Vec<String>,
+}
+
+/// Result of one `mark` update.
+#[derive(Debug, Clone, Serialize)]
+pub struct CoverageMarkResult {
+    pub key: String,
+    pub ok: bool,
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Path of the persisted coverage ledger for `session_id` (`None` for an invalid session id).
+pub fn coverage_path(session_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    if crate::session::validate_session_id(session_id).is_err() {
+        return None;
+    }
+    Some(session_dir.join(format!("{session_id}.coverage.json")))
+}
+
+/// Load the persisted coverage ledger. Missing or unreadable/corrupt files yield `None`.
+pub fn load_coverage(session_dir: &Path, session_id: &str) -> Option<SessionCoverage> {
+    let path = coverage_path(session_dir, session_id)?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            tracing::warn!(session_id, %err, "failed to read session coverage ledger");
+            return None;
+        }
+    };
+    match serde_json::from_slice::<SessionCoverage>(&bytes) {
+        Ok(cov) => Some(cov),
+        Err(err) => {
+            tracing::warn!(session_id, %err, "ignoring corrupt session coverage ledger");
+            None
+        }
+    }
+}
+
+/// Persist `cov` atomically to `<session_dir>/<session_id>.coverage.json`.
+pub fn save_coverage(
+    session_dir: &Path,
+    session_id: &str,
+    cov: &SessionCoverage,
+) -> std::io::Result<()> {
+    let path = coverage_path(session_dir, session_id).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid session id `{session_id}`"),
+        )
+    })?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec_pretty(cov).map_err(std::io::Error::other)?;
+    crate::session::write_atomic(&path, &bytes)
+}
+
+/// Remove the persisted coverage ledger for a session (no-op when it does not exist).
+pub fn delete_coverage(session_dir: &Path, session_id: &str) -> std::io::Result<()> {
+    let Some(path) = coverage_path(session_dir, session_id) else {
+        return Ok(());
+    };
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Normalized site key (trimmed, lowercase, no trailing slash).
+pub fn normalize_site(site: &str) -> String {
+    site.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Normalized HTTP method (uppercase, empty → `GET`).
+pub fn normalize_method(method: &str) -> String {
+    let trimmed = method.trim();
+    if trimmed.is_empty() {
+        "GET".to_string()
+    } else {
+        trimmed.to_ascii_uppercase()
+    }
+}
+
+/// Normalized path (no query/fragment, leading slash).
+pub fn normalize_cover_path(path: &str) -> String {
+    crate::sitemap::normalize::normalize_path(path)
+}
+
+/// Stable ledger key: `{site}|{METHOD}|{path}` (site normalized lowercase, method uppercase).
+pub fn coverage_key(site: &str, method: &str, path: &str) -> String {
+    format!(
+        "{}|{}|{}",
+        normalize_site(site),
+        normalize_method(method),
+        normalize_cover_path(path)
+    )
+}
+
+fn merge_unique<T: PartialEq + Clone>(target: &mut Vec<T>, extra: &[T]) {
+    for value in extra {
+        if !target.contains(value) {
+            target.push(value.clone());
+        }
+    }
+}
+
+/// Seed/refresh the ledger from site-map endpoints. Returns the number of newly added entries.
+/// Existing entries only have their metadata refreshed — status, verdict, note and claim are
+/// never overwritten.
+pub fn sync_endpoints(cov: &mut SessionCoverage, endpoints: &[EndpointRecord]) -> usize {
+    let now = crate::session_meta::now_unix_ms();
+    let mut added = 0usize;
+    for ep in endpoints {
+        let site = {
+            let resolved = ep.resolved_origin.trim();
+            if resolved.is_empty() {
+                ep.site_origin.trim()
+            } else {
+                resolved
+            }
+        };
+        if site.is_empty() || ep.path.trim().is_empty() {
+            continue;
+        }
+        let mut methods: Vec<String> = ep
+            .methods
+            .iter()
+            .map(|m| normalize_method(m))
+            .filter(|m| !m.is_empty())
+            .collect();
+        if methods.is_empty() {
+            methods.push(normalize_method(ep.inferred_method.as_deref().unwrap_or("GET")));
+        }
+        methods.sort();
+        methods.dedup();
+        let query_keys: Vec<String> = ep.query_keys.iter().cloned().collect();
+        for method in methods {
+            let key = coverage_key(site, &method, &ep.path);
+            if let Some(existing) = cov.items.iter_mut().find(|it| it.key == key) {
+                if !ep.resolved_url.trim().is_empty() {
+                    existing.resolved_url = Some(ep.resolved_url.clone());
+                }
+                existing.asset = ep.asset;
+                existing.from_js = ep.from_js;
+                existing.from_traffic = ep.from_traffic;
+                merge_unique(&mut existing.param_hints, &ep.param_hints);
+                merge_unique(&mut existing.query_keys, &query_keys);
+                continue;
+            }
+            if cov.items.len() >= MAX_COVERAGE_ITEMS {
+                tracing::warn!(
+                    max = MAX_COVERAGE_ITEMS,
+                    "coverage ledger is full; ignoring additional endpoints"
+                );
+                break;
+            }
+            let asset = ep.asset;
+            cov.items.push(CoverageItem {
+                key,
+                site: site.to_string(),
+                method,
+                path: ep.path.clone(),
+                resolved_url: (!ep.resolved_url.trim().is_empty())
+                    .then(|| ep.resolved_url.clone()),
+                status: if asset {
+                    CoverageStatus::Skipped
+                } else {
+                    CoverageStatus::Pending
+                },
+                verdict: None,
+                categories: Vec::new(),
+                traffic_ids: ep.traffic_ids.iter().copied().take(20).collect(),
+                note: asset.then(|| "static asset".to_string()),
+                claimed_by: None,
+                claimed_at_ms: None,
+                updated_at_ms: now,
+                asset,
+                from_js: ep.from_js,
+                from_traffic: ep.from_traffic,
+                param_hints: ep.param_hints.clone(),
+                query_keys: query_keys.clone(),
+            });
+            added += 1;
+        }
+    }
+    if added > 0 {
+        cov.updated_at_ms = now;
+    }
+    added
+}
+
+/// Risk score used to order `next` claims (higher = tested first).
+pub fn risk_score(item: &CoverageItem) -> u8 {
+    let mut score: i16 = match item.method.as_str() {
+        "GET" => 0,
+        "POST" => 3,
+        "PUT" | "PATCH" | "DELETE" => 4,
+        _ => 1,
+    };
+    let path_lower = item.path.to_ascii_lowercase();
+    let mut keyword_score: i16 = 0;
+    for word in RISK_KEYWORDS {
+        if path_lower.contains(word) {
+            keyword_score += 2;
+            if keyword_score >= 8 {
+                break;
+            }
+        }
+    }
+    score += keyword_score;
+    if !item.param_hints.is_empty() || !item.query_keys.is_empty() || item.path.contains('{') {
+        score += 2;
+    }
+    if item.from_js && !item.from_traffic {
+        score += 3;
+    }
+    if item.from_traffic {
+        score += 1;
+    }
+    if item.asset {
+        score -= 5;
+    }
+    score.clamp(0, 255) as u8
+}
+
+/// Release `in_progress` claims whose lease expired. Returns how many entries were reclaimed.
+pub fn reclaim_expired(cov: &mut SessionCoverage, now_ms: u64) -> usize {
+    let mut reclaimed = 0usize;
+    for item in &mut cov.items {
+        if item.status != CoverageStatus::InProgress {
+            continue;
+        }
+        let expired = item
+            .claimed_at_ms
+            .is_some_and(|claimed| claimed.saturating_add(LEASE_TTL_MS) < now_ms);
+        if expired {
+            item.status = CoverageStatus::Pending;
+            item.claimed_by = None;
+            item.claimed_at_ms = None;
+            item.updated_at_ms = now_ms;
+            reclaimed += 1;
+        }
+    }
+    if reclaimed > 0 {
+        cov.updated_at_ms = now_ms;
+    }
+    reclaimed
+}
+
+/// Reclaim expired leases, then atomically claim up to `filter.limit` pending entries in risk
+/// order (highest risk first, then path/method ascending) for `caller`.
+pub fn claim_next(
+    cov: &mut SessionCoverage,
+    filter: &CoverageFilter,
+    caller: &str,
+    now_ms: u64,
+) -> Vec<CoverageItem> {
+    reclaim_expired(cov, now_ms);
+    let site_filter = filter
+        .site
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let prefix_filter = filter
+        .prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = filter.limit.max(1);
+
+    let mut candidates: Vec<(u8, String, String, usize)> = Vec::new();
+    for (idx, item) in cov.items.iter().enumerate() {
+        let eligible = match item.status {
+            CoverageStatus::Pending => true,
+            CoverageStatus::Skipped => {
+                filter.include_assets && item.asset && item.claimed_by.is_none()
+            }
+            _ => false,
+        };
+        if !eligible {
+            continue;
+        }
+        if let Some(site) = &site_filter {
+            let site_l = item.site.to_ascii_lowercase();
+            let host_l = crate::sitemap::normalize::host_of(&item.site).to_ascii_lowercase();
+            if !site_l.contains(site.as_str()) && !host_l.contains(site.as_str()) {
+                continue;
+            }
+        }
+        if let Some(prefix) = prefix_filter
+            && !item.path.starts_with(prefix)
+        {
+            continue;
+        }
+        candidates.push((risk_score(item), item.path.clone(), item.method.clone(), idx));
+    }
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let caller = if caller.trim().is_empty() { "agent" } else { caller.trim() };
+    let mut claimed = Vec::new();
+    for (_, _, _, idx) in candidates.into_iter().take(limit) {
+        let item = &mut cov.items[idx];
+        item.status = CoverageStatus::InProgress;
+        item.claimed_by = Some(caller.to_string());
+        item.claimed_at_ms = Some(now_ms);
+        item.updated_at_ms = now_ms;
+        claimed.push(item.clone());
+    }
+    if !claimed.is_empty() {
+        cov.updated_at_ms = now_ms;
+    }
+    claimed
+}
+
+/// Apply `mark` updates. Unknown keys are created (so paths outside the site map can be
+/// recorded). `clean` requires a non-empty note. Returns one result per input.
+pub fn mark_items(
+    cov: &mut SessionCoverage,
+    updates: &[CoverageMarkInput],
+    _caller: &str,
+    now_ms: u64,
+) -> Vec<CoverageMarkResult> {
+    let mut results = Vec::with_capacity(updates.len());
+    let mut changed = false;
+    for update in updates {
+        let site = update.site.trim();
+        let path = update.path.trim();
+        if site.is_empty() || path.is_empty() {
+            results.push(CoverageMarkResult {
+                key: String::new(),
+                ok: false,
+                status: update.status.as_str(),
+                message: Some("site 和 path 不能为空".to_string()),
+            });
+            continue;
+        }
+        let method = normalize_method(&update.method);
+        let key = coverage_key(site, &method, path);
+        let note = update
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if update.status == CoverageStatus::Clean && note.is_none() {
+            results.push(CoverageMarkResult {
+                key,
+                ok: false,
+                status: update.status.as_str(),
+                message: Some("clean 必须填写 note 说明验证结论".to_string()),
+            });
+            continue;
+        }
+        let idx = match cov.items.iter().position(|it| it.key == key) {
+            Some(idx) => idx,
+            None => {
+                if cov.items.len() >= MAX_COVERAGE_ITEMS {
+                    results.push(CoverageMarkResult {
+                        key,
+                        ok: false,
+                        status: update.status.as_str(),
+                        message: Some(format!("coverage 条目已达上限 {MAX_COVERAGE_ITEMS}")),
+                    });
+                    continue;
+                }
+                cov.items.push(CoverageItem {
+                    key: key.clone(),
+                    site: site.to_string(),
+                    method: method.clone(),
+                    path: normalize_cover_path(path),
+                    resolved_url: None,
+                    status: CoverageStatus::Pending,
+                    verdict: None,
+                    categories: Vec::new(),
+                    traffic_ids: Vec::new(),
+                    note: None,
+                    claimed_by: None,
+                    claimed_at_ms: None,
+                    updated_at_ms: now_ms,
+                    asset: false,
+                    from_js: false,
+                    from_traffic: false,
+                    param_hints: Vec::new(),
+                    query_keys: Vec::new(),
+                });
+                cov.items.len() - 1
+            }
+        };
+        let item = &mut cov.items[idx];
+        item.status = update.status;
+        if let Some(verdict) = update
+            .verdict
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            item.verdict = Some(verdict.to_string());
+        }
+        if let Some(note) = note {
+            item.note = Some(note);
+        }
+        merge_unique(&mut item.categories, &update.categories);
+        merge_unique(&mut item.traffic_ids, &update.traffic_ids);
+        item.updated_at_ms = now_ms;
+        if update.status != CoverageStatus::InProgress {
+            item.claimed_by = None;
+            item.claimed_at_ms = None;
+        }
+        changed = true;
+        let message = if matches!(
+            update.status,
+            CoverageStatus::Vulnerable | CoverageStatus::Suspected
+        ) {
+            Some("记得调用 traffic_annotate 将该漏洞入库".to_string())
+        } else {
+            None
+        };
+        results.push(CoverageMarkResult {
+            key,
+            ok: true,
+            status: update.status.as_str(),
+            message,
+        });
+    }
+    if changed {
+        cov.updated_at_ms = now_ms;
+    }
+    results
+}
+
+/// Release `in_progress` claims back to `pending`. Returns how many entries were released.
+pub fn release_items(cov: &mut SessionCoverage, refs: &[CoverageRef], now_ms: u64) -> usize {
+    let mut released = 0usize;
+    for r in refs {
+        let key = coverage_key(&r.site, &r.method, &r.path);
+        if let Some(item) = cov.items.iter_mut().find(|it| it.key == key)
+            && item.status == CoverageStatus::InProgress
+        {
+            item.status = CoverageStatus::Pending;
+            item.claimed_by = None;
+            item.claimed_at_ms = None;
+            item.updated_at_ms = now_ms;
+            released += 1;
+        }
+    }
+    if released > 0 {
+        cov.updated_at_ms = now_ms;
+    }
+    released
+}
+
+/// Clear every ledger entry.
+pub fn reset_items(cov: &mut SessionCoverage, now_ms: u64) {
+    cov.items.clear();
+    cov.updated_at_ms = now_ms;
+}
+
+#[derive(Default)]
+struct StatusCounts {
+    total: usize,
+    pending: usize,
+    in_progress: usize,
+    clean: usize,
+    suspected: usize,
+    vulnerable: usize,
+    skipped: usize,
+}
+
+impl StatusCounts {
+    fn add(&mut self, item: &CoverageItem) {
+        self.total += 1;
+        match item.status {
+            CoverageStatus::Pending => self.pending += 1,
+            CoverageStatus::InProgress => self.in_progress += 1,
+            CoverageStatus::Clean => self.clean += 1,
+            CoverageStatus::Suspected => self.suspected += 1,
+            CoverageStatus::Vulnerable => self.vulnerable += 1,
+            CoverageStatus::Skipped => self.skipped += 1,
+        }
+    }
+
+    fn tested(&self) -> usize {
+        self.clean + self.suspected + self.vulnerable
+    }
+
+    fn percent(&self) -> f64 {
+        coverage_percent(self.tested(), self.total, self.skipped)
+    }
+
+    fn to_json(&self, site: Option<&str>) -> Value {
+        let mut v = json!({
+            "total": self.total,
+            "pending": self.pending,
+            "in_progress": self.in_progress,
+            "clean": self.clean,
+            "suspected": self.suspected,
+            "vulnerable": self.vulnerable,
+            "skipped": self.skipped,
+            "tested": self.tested(),
+            "coverage_percent": self.percent(),
+        });
+        if let Some(site) = site
+            && let Some(obj) = v.as_object_mut()
+        {
+            obj.insert("site".to_string(), json!(site));
+            obj.insert("percent".to_string(), json!(self.percent()));
+        }
+        v
+    }
+}
+
+fn coverage_percent(tested: usize, total: usize, skipped: usize) -> f64 {
+    let denom = total.saturating_sub(skipped);
+    if denom == 0 {
+        0.0
+    } else {
+        ((tested as f64 * 1000.0) / denom as f64).round() / 10.0
+    }
+}
+
+/// Aggregate overview (`total`/`pending`/... counts, `assets`, `tested`, `coverage_percent` and
+/// per-site breakdown).
+pub fn coverage_overview(cov: &SessionCoverage) -> Value {
+    let mut overall = StatusCounts::default();
+    let mut assets = 0usize;
+    let mut per_site: BTreeMap<String, StatusCounts> = BTreeMap::new();
+    for item in &cov.items {
+        overall.add(item);
+        if item.asset {
+            assets += 1;
+        }
+        per_site.entry(item.site.clone()).or_default().add(item);
+    }
+    let sites: Vec<Value> = per_site
+        .iter()
+        .map(|(site, counts)| counts.to_json(Some(site.as_str())))
+        .collect();
+    let mut v = overall.to_json(None);
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("assets".to_string(), json!(assets));
+        obj.insert("sites".to_string(), Value::Array(sites));
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "oxsy-coverage-{tag}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn endpoint(site: &str, path: &str, methods: &[&str], asset: bool) -> EndpointRecord {
+        EndpointRecord {
+            key: format!("{site}{path}"),
+            node_id: format!("ep-{path}"),
+            site_origin: site.to_string(),
+            browser_instance_key: "inst".to_string(),
+            resolved_origin: site.to_string(),
+            path: path.to_string(),
+            resolved_url: format!("{site}{path}"),
+            raw_samples: Vec::new(),
+            methods: methods.iter().map(|m| m.to_string()).collect::<BTreeSet<_>>(),
+            query_keys: BTreeSet::new(),
+            statuses: BTreeSet::new(),
+            last_status: None,
+            last_seen: 0,
+            first_seen: 0,
+            from_js: false,
+            from_traffic: true,
+            confidence: "traffic".to_string(),
+            inferred_method: None,
+            param_hints: Vec::new(),
+            asset,
+            js_set: BTreeSet::new(),
+            traffic_ids: Vec::new(),
+            owners: BTreeSet::new(),
+            session_ids: BTreeSet::new(),
+            snippets: Vec::new(),
+            origin_guessed: false,
+        }
+    }
+
+    #[test]
+    fn key_normalization_ignores_site_case_and_trailing_slash() {
+        assert_eq!(
+            coverage_key("HTTPS://Target.test/", "post", "api/user?id=1"),
+            "https://target.test|POST|/api/user"
+        );
+        assert_eq!(coverage_key("https://a.test", "", "/x"), "https://a.test|GET|/x");
+        assert_eq!(normalize_site(" https://A.test/// "), "https://a.test");
+    }
+
+    #[test]
+    fn sync_adds_pending_endpoints_marks_assets_skipped_and_preserves_status() {
+        let mut cov = SessionCoverage::default();
+        let endpoints = vec![
+            endpoint("https://a.test", "/api/login", &["GET", "POST"], false),
+            endpoint("https://a.test", "/static/app.js", &["GET"], true),
+            endpoint("https://a.test", "/api/user/{id}", &[], false),
+        ];
+        let added = sync_endpoints(&mut cov, &endpoints);
+        assert_eq!(added, 4, "GET+POST login, asset, inferred GET template");
+        let login_get = cov.items.iter().find(|i| i.key == "https://a.test|GET|/api/login").unwrap();
+        assert_eq!(login_get.status, CoverageStatus::Pending);
+        let asset = cov.items.iter().find(|i| i.path == "/static/app.js").unwrap();
+        assert_eq!(asset.status, CoverageStatus::Skipped);
+        assert_eq!(asset.note.as_deref(), Some("static asset"));
+        let template = cov.items.iter().find(|i| i.path == "/api/user/{id}").unwrap();
+        assert_eq!(template.method, "GET");
+
+        // Mark one clean, then resync: status/note/claim must be preserved.
+        let results = mark_items(
+            &mut cov,
+            &[CoverageMarkInput {
+                site: "https://a.test".into(),
+                method: "POST".into(),
+                path: "/api/login".into(),
+                status: CoverageStatus::Clean,
+                verdict: Some("safe".into()),
+                note: Some("tested SQLi/XSS, no issue".into()),
+                traffic_ids: vec![7],
+                categories: vec!["sqli".into()],
+            }],
+            "w1",
+            100,
+        );
+        assert!(results[0].ok, "{:?}", results[0]);
+        let before = cov.items.iter().find(|i| i.key == "https://a.test|POST|/api/login").unwrap().clone();
+        assert_eq!(sync_endpoints(&mut cov, &endpoints), 0);
+        let after = cov.items.iter().find(|i| i.key == "https://a.test|POST|/api/login").unwrap();
+        assert_eq!(after.status, CoverageStatus::Clean);
+        assert_eq!(after.note, before.note);
+        assert_eq!(after.verdict.as_deref(), Some("safe"));
+        assert_eq!(after.traffic_ids, vec![7]);
+    }
+
+    #[test]
+    fn risk_score_prefers_write_admin_hidden_param_paths() {
+        let mut high = CoverageItem::default();
+        high.method = "POST".into();
+        high.path = "/api/admin/user/update".into();
+        high.param_hints = vec!["id".into()];
+        high.from_js = true;
+        let mut low = CoverageItem::default();
+        low.method = "GET".into();
+        low.path = "/about".into();
+        low.from_traffic = true;
+        assert!(risk_score(&high) > risk_score(&low), "{} vs {}", risk_score(&high), risk_score(&low));
+        let mut asset = CoverageItem::default();
+        asset.asset = true;
+        asset.from_traffic = true;
+        assert_eq!(risk_score(&asset), 0, "assets are pushed to the bottom");
+    }
+
+    #[test]
+    fn claim_next_orders_by_risk_and_never_double_claims() {
+        let mut cov = SessionCoverage::default();
+        sync_endpoints(
+            &mut cov,
+            &[
+                endpoint("https://a.test", "/about", &["GET"], false),
+                endpoint("https://a.test", "/api/admin/delete", &["POST"], false),
+                endpoint("https://a.test", "/api/user", &["GET"], false),
+                endpoint("https://a.test", "/static/x.css", &["GET"], true),
+            ],
+        );
+        let filter = CoverageFilter { limit: 2, ..CoverageFilter::default() };
+        let first = claim_next(&mut cov, &filter, "w1", 1_000);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].path, "/api/admin/delete", "highest risk first");
+        assert!(first.iter().all(|i| i.status == CoverageStatus::InProgress && i.claimed_by.as_deref() == Some("w1")));
+        let second = claim_next(&mut cov, &filter, "w2", 1_001);
+        assert_eq!(second.len(), 1, "only one pending non-asset left");
+        assert_eq!(second[0].path, "/api/user", "first batch took /api/admin/delete and /about");
+        let third = claim_next(&mut cov, &filter, "w3", 1_002);
+        assert!(third.is_empty(), "assets are skipped by default");
+        assert_eq!(cov.items.iter().filter(|i| i.status == CoverageStatus::InProgress).count(), 3);
+
+        // include_assets claims the skipped asset entry.
+        let with_assets = CoverageFilter { include_assets: true, limit: 5, ..CoverageFilter::default() };
+        let assets = claim_next(&mut cov, &with_assets, "w4", 1_003);
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].path, "/static/x.css");
+    }
+
+    #[test]
+    fn claim_next_filters_site_prefix_and_reclaims_expired_leases() {
+        let mut cov = SessionCoverage::default();
+        sync_endpoints(
+            &mut cov,
+            &[
+                endpoint("https://a.test", "/api/a", &["GET"], false),
+                endpoint("https://b.test", "/api/b", &["GET"], false),
+            ],
+        );
+        let claimed = claim_next(
+            &mut cov,
+            &CoverageFilter { site: Some("B.TEST".into()), prefix: Some("/api".into()), limit: 5, include_assets: false },
+            "w1",
+            10,
+        );
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].site, "https://b.test");
+
+        // Still within lease: not reclaimed and not handed out again.
+        let again = claim_next(&mut cov, &CoverageFilter { limit: 5, ..CoverageFilter::default() }, "w2", 10 + LEASE_TTL_MS - 1);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].site, "https://a.test");
+
+        // After lease expiry both in_progress entries are reclaimed and re-claimable.
+        let reclaimed = reclaim_expired(&mut cov, 10 + 2 * LEASE_TTL_MS + 5);
+        assert_eq!(reclaimed, 2);
+        let all = claim_next(&mut cov, &CoverageFilter { limit: 5, ..CoverageFilter::default() }, "w3", 10 + 2 * LEASE_TTL_MS + 6);
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn mark_validates_clean_note_creates_unknown_paths_and_releases_claims() {
+        let mut cov = SessionCoverage::default();
+        sync_endpoints(&mut cov, &[endpoint("https://a.test", "/api/x", &["GET"], false)]);
+        let claimed = claim_next(&mut cov, &CoverageFilter { limit: 5, ..CoverageFilter::default() }, "w1", 100);
+        assert_eq!(claimed.len(), 1);
+
+        let results = mark_items(
+            &mut cov,
+            &[
+                CoverageMarkInput {
+                    site: "https://a.test".into(),
+                    method: "GET".into(),
+                    path: "/api/x".into(),
+                    status: CoverageStatus::Clean,
+                    verdict: None,
+                    note: None,
+                    traffic_ids: vec![],
+                    categories: vec![],
+                },
+                CoverageMarkInput {
+                    site: "https://a.test".into(),
+                    method: "post".into(),
+                    path: "/outside/found".into(),
+                    status: CoverageStatus::Vulnerable,
+                    verdict: Some("confirmed".into()),
+                    note: Some("sqli in id".into()),
+                    traffic_ids: vec![42],
+                    categories: vec!["sqli".into()],
+                },
+                CoverageMarkInput {
+                    site: "https://a.test".into(),
+                    method: "GET".into(),
+                    path: "/api/x".into(),
+                    status: CoverageStatus::Clean,
+                    verdict: None,
+                    note: Some("baseline 200, no injection".into()),
+                    traffic_ids: vec![],
+                    categories: vec![],
+                },
+            ],
+            "w1",
+            200,
+        );
+        assert!(!results[0].ok, "clean without note must fail");
+        assert!(results[0].message.as_deref().unwrap().contains("note"));
+        assert!(results[1].ok);
+        assert!(results[1].message.as_deref().unwrap().contains("traffic_annotate"));
+        assert!(results[2].ok);
+        let x = cov.items.iter().find(|i| i.path == "/api/x").unwrap();
+        assert_eq!(x.status, CoverageStatus::Clean);
+        assert!(x.claimed_by.is_none() && x.claimed_at_ms.is_none());
+        assert_eq!(x.note.as_deref(), Some("baseline 200, no injection"));
+        let outside = cov.items.iter().find(|i| i.path == "/outside/found").unwrap();
+        assert_eq!(outside.method, "POST");
+        assert_eq!(outside.status, CoverageStatus::Vulnerable);
+        assert_eq!(outside.traffic_ids, vec![42]);
+
+        // Release a claimed entry back to pending.
+        let mut cov2 = SessionCoverage::default();
+        sync_endpoints(&mut cov2, &[endpoint("https://a.test", "/api/y", &["GET"], false)]);
+        claim_next(&mut cov2, &CoverageFilter { limit: 5, ..CoverageFilter::default() }, "w1", 300);
+        let released = release_items(
+            &mut cov2,
+            &[CoverageRef { site: "https://a.test".into(), method: "GET".into(), path: "/api/y".into() }],
+            301,
+        );
+        assert_eq!(released, 1);
+        let y = &cov2.items[0];
+        assert_eq!(y.status, CoverageStatus::Pending);
+        assert!(y.claimed_by.is_none());
+    }
+
+    #[test]
+    fn overview_reports_counts_and_percentages() {
+        let mut cov = SessionCoverage::default();
+        sync_endpoints(
+            &mut cov,
+            &[
+                endpoint("https://a.test", "/one", &["GET"], false),
+                endpoint("https://a.test", "/two", &["GET"], false),
+                endpoint("https://a.test", "/asset.js", &["GET"], true),
+                endpoint("https://b.test", "/three", &["GET"], false),
+            ],
+        );
+        mark_items(
+            &mut cov,
+            &[
+                CoverageMarkInput {
+                    site: "https://a.test".into(),
+                    method: "GET".into(),
+                    path: "/one".into(),
+                    status: CoverageStatus::Clean,
+                    verdict: None,
+                    note: Some("ok".into()),
+                    traffic_ids: vec![],
+                    categories: vec![],
+                },
+                CoverageMarkInput {
+                    site: "https://b.test".into(),
+                    method: "GET".into(),
+                    path: "/three".into(),
+                    status: CoverageStatus::Vulnerable,
+                    verdict: Some("confirmed".into()),
+                    note: Some("xss".into()),
+                    traffic_ids: vec![1],
+                    categories: vec!["xss".into()],
+                },
+            ],
+            "w1",
+            10,
+        );
+        let ov = coverage_overview(&cov);
+        assert_eq!(ov["total"], 4);
+        assert_eq!(ov["clean"], 1);
+        assert_eq!(ov["vulnerable"], 1);
+        assert_eq!(ov["pending"], 1);
+        assert_eq!(ov["skipped"], 1);
+        assert_eq!(ov["assets"], 1);
+        assert_eq!(ov["tested"], 2);
+        // tested 2 / (4 - 1 skipped) = 66.7%
+        assert_eq!(ov["coverage_percent"], 66.7);
+        assert_eq!(ov["sites"].as_array().unwrap().len(), 2);
+
+        reset_items(&mut cov, 11);
+        assert!(cov.items.is_empty());
+        let empty = coverage_overview(&cov);
+        assert_eq!(empty["total"], 0);
+        assert_eq!(empty["coverage_percent"], 0.0);
+    }
+
+    #[test]
+    fn persistence_roundtrip_corrupt_file_and_invalid_session_id() {
+        let dir = temp_dir("persist");
+        let sid = "sess-cov-1";
+        let mut cov = SessionCoverage::default();
+        sync_endpoints(&mut cov, &[endpoint("https://a.test", "/api/x", &["GET"], false)]);
+        save_coverage(&dir, sid, &cov).unwrap();
+        let loaded = load_coverage(&dir, sid).unwrap();
+        assert_eq!(loaded, cov);
+        assert!(coverage_path(&dir, "../evil").is_none());
+        assert!(save_coverage(&dir, "a/b", &cov).is_err());
+        assert!(load_coverage(&dir, "a/b").is_none());
+
+        std::fs::write(coverage_path(&dir, sid).unwrap(), b"{not json").unwrap();
+        assert!(load_coverage(&dir, sid).is_none());
+        delete_coverage(&dir, sid).unwrap();
+        assert!(load_coverage(&dir, sid).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_parse_and_serde_are_tolerant() {
+        assert_eq!(CoverageStatus::parse("in-progress"), Some(CoverageStatus::InProgress));
+        assert_eq!(CoverageStatus::parse("IN_PROGRESS"), Some(CoverageStatus::InProgress));
+        assert_eq!(CoverageStatus::parse("not_vulnerable"), Some(CoverageStatus::Clean));
+        assert_eq!(CoverageStatus::parse("vuln"), Some(CoverageStatus::Vulnerable));
+        assert_eq!(CoverageStatus::parse("bogus"), None);
+        let json = serde_json::to_string(&CoverageStatus::Skipped).unwrap();
+        assert_eq!(json, "\"skipped\"");
+        let back: CoverageStatus = serde_json::from_str("\"in-progress\"").unwrap();
+        assert_eq!(back, CoverageStatus::InProgress);
+    }
+}

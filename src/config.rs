@@ -11,6 +11,7 @@
 //! Credentials and endpoints have **no defaults**: `base_url` and `api_key` are only
 //! populated from the environment, never hard-coded.
 
+use crate::engagement::EngagementMode;
 use crate::hooks::HookSettings;
 use crate::mcp::config::McpServerConfig;
 use crate::permissions::{PermissionMode, PermissionSettings};
@@ -228,6 +229,9 @@ pub struct FileSettings {
     pub session_dir: Option<PathBuf>,
     /// Coordinator mode: the root agent only delegates to background workers (default false).
     pub coordinator_mode: Option<bool>,
+    /// Default engagement mode for new sessions (`red_team` default; `sr` for path-by-path
+    /// security review). Per-session override via session creation API / CLI.
+    pub engagement_mode: Option<EngagementMode>,
     /// Enable the native `browser` tool (default true; `OXSY_BROWSER_ENABLED`).
     pub browser_enabled: Option<bool>,
     /// Directory of the browser sidecar project (`oxsy_browser` + `.venv`; `OXSY_BROWSER_DIR`).
@@ -401,6 +405,10 @@ pub struct Config {
     /// Whether the root agent runs in coordinator mode (only delegates to background
     /// workers; `OXSY_COORDINATOR_MODE=1`, settings `coordinator_mode`, or `--coordinator`).
     pub coordinator_mode: bool,
+    /// Default engagement workflow mode for new sessions (`red_team` default; `sr` enables
+    /// path-by-path coverage). `OXSY_ENGAGEMENT_MODE`, settings `engagement_mode`, or
+    /// `--engagement-mode`.
+    pub engagement_mode: EngagementMode,
     /// Whether the native `browser` tool and sidecar are enabled (default true).
     pub browser_enabled: bool,
     /// Explicit browser sidecar directory override (`None` -> auto-discover `<cwd>/browser`, etc.).
@@ -524,6 +532,7 @@ impl Default for Config {
             tool_output_keep_files: DEFAULT_TOOL_OUTPUT_KEEP_FILES,
             session_dir: None,
             coordinator_mode: false,
+            engagement_mode: EngagementMode::RedTeam,
             browser_enabled: DEFAULT_BROWSER_ENABLED,
             browser_dir: None,
             browser_python: None,
@@ -977,6 +986,9 @@ impl Config {
             if let Some(coordinator_mode) = layer.coordinator_mode {
                 cfg.coordinator_mode = coordinator_mode;
             }
+            if let Some(mode) = layer.engagement_mode {
+                cfg.engagement_mode = mode;
+            }
             if let Some(nested) = &layer.browser {
                 if let Some(v) = nested.enabled {
                     cfg.browser_enabled = v;
@@ -1314,6 +1326,13 @@ impl Config {
         }
         if let Some(value) = parse_env_bool(&env, "OXSY_COORDINATOR_MODE")? {
             cfg.coordinator_mode = value;
+        }
+        if let Some(raw) = env_str("OXSY_ENGAGEMENT_MODE") {
+            cfg.engagement_mode = raw.parse::<EngagementMode>().map_err(|_| ConfigError::InvalidEnv {
+                name: "OXSY_ENGAGEMENT_MODE",
+                value: raw.clone(),
+                expected: "one of red_team, sr",
+            })?;
         }
         if let Some(value) = parse_env_bool(&env, "OXSY_BROWSER_ENABLED")? {
             cfg.browser_enabled = value;
@@ -2304,6 +2323,37 @@ mod tests {
         std::fs::write(&path, r#"{"coordinator_mode":true}"#).unwrap();
         let parsed = read_settings_file(&path).unwrap().unwrap();
         assert_eq!(parsed.coordinator_mode, Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engagement_mode_loads_from_settings_and_env() {
+        let cfg = Config::resolve(Path::new("/tmp"), None, None, no_env).unwrap();
+        assert_eq!(cfg.engagement_mode, EngagementMode::RedTeam, "default is red_team");
+
+        let user = FileSettings { engagement_mode: Some(EngagementMode::Sr), ..FileSettings::default() };
+        let project = FileSettings { engagement_mode: Some(EngagementMode::RedTeam), ..FileSettings::default() };
+        let cfg = Config::resolve(Path::new("/tmp/proj"), Some(&user), Some(&project), no_env).unwrap();
+        assert_eq!(cfg.engagement_mode, EngagementMode::RedTeam, "project setting wins over user setting");
+        let cfg = Config::resolve(Path::new("/tmp/proj"), Some(&user), None, no_env).unwrap();
+        assert_eq!(cfg.engagement_mode, EngagementMode::Sr, "user setting enables SR mode");
+
+        let env = |name: &str| (name == "OXSY_ENGAGEMENT_MODE").then(|| "sr".to_string());
+        let cfg = Config::resolve(Path::new("/tmp/proj"), Some(&user), Some(&project), env).unwrap();
+        assert_eq!(cfg.engagement_mode, EngagementMode::Sr, "env overrides settings");
+        let env = |name: &str| (name == "OXSY_ENGAGEMENT_MODE").then(|| "RED-TEAM".to_string());
+        let cfg = Config::resolve(Path::new("/tmp/proj"), Some(&user), None, env).unwrap();
+        assert_eq!(cfg.engagement_mode, EngagementMode::RedTeam, "aliases are tolerated");
+        let env = |name: &str| (name == "OXSY_ENGAGEMENT_MODE").then(|| "bogus".to_string());
+        let err = Config::resolve(Path::new("/tmp/proj"), None, None, env).unwrap_err();
+        assert!(err.to_string().contains("OXSY_ENGAGEMENT_MODE"), "{err}");
+
+        let dir = std::env::temp_dir().join(format!("oxsy-config-mode-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"engagement_mode":"sr"}"#).unwrap();
+        let parsed = read_settings_file(&path).unwrap().unwrap();
+        assert_eq!(parsed.engagement_mode, Some(EngagementMode::Sr));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

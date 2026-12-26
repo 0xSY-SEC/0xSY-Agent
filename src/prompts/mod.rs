@@ -17,16 +17,19 @@ mod dynamic_sections;
 mod static_sections;
 mod system_prompt;
 
-pub use coordinator::{COORDINATOR_TOOL_NAMES, coordinator_system_prompt};
+pub use coordinator::{
+    COORDINATOR_TOOL_NAMES, coordinator_system_prompt, coordinator_system_prompt_with_mode,
+};
 pub use dynamic_sections::{EnvInfo, available_skills, deferred_tools, env_info};
 pub use static_sections::{
     TOOL_AGENT, TOOL_BASH, TOOL_BLACKBOARD, TOOL_BROWSER, TOOL_BROWSER_GUIDANCE, TOOL_EDIT,
     TOOL_GLOB, TOOL_GREP, TOOL_READ, TOOL_SEND_MESSAGE, TOOL_SKILL, TOOL_TASK_OUTPUT,
     TOOL_TASK_STOP, TOOL_UPDATE_PLAN, TOOL_UPDATE_TOPOLOGY, TOOL_WRITE, blackboard_guidance,
-    browser_tool_guidance, vulnerability_recording_guidance,
+    browser_tool_guidance, sr_main_agent_role, sr_worker_guidance, vulnerability_recording_guidance,
 };
 pub use system_prompt::{SYSTEM_PROMPT_DYNAMIC_BOUNDARY, SystemPrompt};
 
+use crate::engagement::EngagementMode;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -49,6 +52,8 @@ pub struct SystemPromptInput {
     pub platform: String,
     pub shell: String,
     pub os_version: String,
+    /// Engagement workflow mode (`red_team` default; SR adds the coverage workflow prompt).
+    pub engagement_mode: EngagementMode,
 }
 
 impl SystemPromptInput {
@@ -66,6 +71,7 @@ impl SystemPromptInput {
             platform: current_platform(),
             shell: current_shell(),
             os_version: current_os_version(),
+            engagement_mode: EngagementMode::RedTeam,
         }
     }
 }
@@ -77,7 +83,14 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> SystemPrompt {
     // Static, cacheable prefix — order is fixed (design doc §3.2 table, rows 1–7).
     prompt.push_static(static_sections::intro());
     // Root agents that can delegate get the main-agent "dispatch and advise only" role.
-    if let Some(role) = static_sections::main_agent_role(&input.tool_names) {
+    // SR sessions get the SR role (or worker rules for single-agent sessions) instead.
+    if input.engagement_mode.is_sr() {
+        if let Some(role) = static_sections::sr_main_agent_role(&input.tool_names) {
+            prompt.push_static(role);
+        } else if let Some(guidance) = static_sections::sr_worker_guidance(&input.tool_names) {
+            prompt.push_static(guidance);
+        }
+    } else if let Some(role) = static_sections::main_agent_role(&input.tool_names) {
         prompt.push_static(role);
     }
     prompt.push_static(static_sections::system());
@@ -320,5 +333,37 @@ mod tests {
         // gitStatus is the last dynamic section.
         assert!(prompt.dynamic_sections().last().unwrap().starts_with("# gitStatus"));
         assert!(rendered.contains("Is a git repository: Yes"));
+    }
+
+    #[test]
+    fn sr_mode_uses_sr_prompts_and_red_team_stays_unchanged() {
+        let mut input = test_input();
+        input.tool_names = vec![
+            "agent".into(),
+            "coverage".into(),
+            "traffic_annotate".into(),
+            "blackboard".into(),
+        ];
+        let red = build_system_prompt(&input).render();
+        assert!(red.contains("# Main agent role: dispatch and advise only"), "{red}");
+        assert!(!red.contains("# SR mode rules"), "{red}");
+
+        input.engagement_mode = EngagementMode::Sr;
+        let prompt = build_system_prompt(&input);
+        let sr = prompt.render();
+        assert!(sr.contains("# Main agent role: SR mode"), "{sr}");
+        assert!(sr.contains("coverage(action=\"next\""), "{sr}");
+        assert!(sr.contains("coverage(action=\"mark\""), "{sr}");
+        assert!(sr.contains("webshell"), "{sr}");
+        assert!(sr.contains("traffic_annotate"), "{sr}");
+        assert_eq!(prompt.static_sections().len(), 8, "SR main role replaces main-agent role");
+
+        // Single-agent SR session (no `agent` tool) gets the worker rules.
+        let mut solo = test_input();
+        solo.tool_names = vec!["bash".into(), "coverage".into(), "traffic_annotate".into()];
+        solo.engagement_mode = EngagementMode::Sr;
+        let solo_prompt = build_system_prompt(&solo);
+        assert!(solo_prompt.render().contains("# SR mode rules (path-by-path security review)"));
+        assert_eq!(solo_prompt.static_sections().len(), 8, "worker rules occupy the role slot");
     }
 }

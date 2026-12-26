@@ -19,6 +19,7 @@ import { toast } from "sonner";
 import { useAppStore } from "@/components/app-store";
 import { BLANK_BROWSER_PAGE_TITLE, BrowserViewSheet, normalizeBrowserPageTitle } from "@/components/browser-view-sheet";
 import { BlackboardPanel } from "@/components/chat/blackboard-panel";
+import { EngagementModeBadge } from "@/components/engagement-mode-badge";
 import { ProjectBadge } from "@/components/projects/project-badge";
 import { SitemapPanel } from "@/components/sitemap/sitemap-panel";
 import { SitemapWorkbench } from "@/components/sitemap/sitemap-workbench";
@@ -64,6 +65,7 @@ import {
   revokePendingAttachmentPreview,
 } from "@/lib/attachments";
 import { type BrowserStatus, browserStatusForSession, getBrowserStatus } from "@/lib/browser";
+import { normalizeEngagementMode } from "@/lib/engagement";
 import { formatElapsed, formatTokens } from "@/lib/format";
 import { historyToTimeline, isContinuePromptText, resolveMessageIndex } from "@/lib/history";
 import { normalizePlan } from "@/lib/plan";
@@ -85,6 +87,7 @@ import {
 } from "@/lib/subagent";
 import type {
   AgentTask,
+  EngagementMode,
   SessionPlan,
   SessionSummary,
   SseEvent,
@@ -288,6 +291,8 @@ export function ChatPage() {
     selectedEffort,
     modelExplicit,
     effortExplicit,
+    engagementMode,
+    selectEngagementMode,
     pendingChatFiles,
     clearPendingChatFiles,
     pendingChatDraft,
@@ -300,6 +305,8 @@ export function ChatPage() {
 
   const [activeId, setActiveId] = React.useState<string | null>(null);
   const [detailTitle, setDetailTitle] = React.useState("");
+  /** Session detail's engagement mode (from GET /api/sessions/{id}); null while unknown. */
+  const [detailEngagementMode, setDetailEngagementMode] = React.useState<string | null>(null);
   const [loadingSession, setLoadingSession] = React.useState<boolean>(() => Boolean(paramSession));
   const [loadError, setLoadError] = React.useState<string | null>(null);
 
@@ -633,6 +640,7 @@ export function ChatPage() {
         dispatch({ type: "reconcile", items });
         setNotifications(extractTaskNotifications(detail.messages));
         setPlan(detail.plan ?? null);
+        setDetailEngagementMode(detail.engagement_mode ?? null);
       } catch {
         // Best-effort resync: the live timeline stays as-is when the snapshot cannot be fetched.
       }
@@ -847,6 +855,7 @@ export function ChatPage() {
     setActiveId(null);
     setEventsSince(null);
     setDetailTitle("");
+    setDetailEngagementMode(null);
     setLoadError(null);
     setLoadingSession(false);
     setSubagentKey(null);
@@ -885,6 +894,7 @@ export function ChatPage() {
       setEventsGen((n) => n + 1);
       setActiveChatSessionId(id);
       setDetailTitle("");
+      setDetailEngagementMode(null);
       setLoadError(null);
       setLoadingSession(true);
       setSubagentKey(null);
@@ -907,6 +917,7 @@ export function ChatPage() {
         setNotifications(extractTaskNotifications(detail.messages));
         setPlan(detail.plan ?? null);
         setDetailTitle(detail.title);
+        setDetailEngagementMode(detail.engagement_mode ?? null);
         setContextTokens(detail.context_tokens ?? null);
         setCompactThreshold(
           typeof detail.compact_threshold === "number" && detail.compact_threshold > 0
@@ -1144,6 +1155,7 @@ export function ChatPage() {
       setEventsSince(0);
       setEventsGen((n) => n + 1);
       setDetailTitle(session.title);
+      setDetailEngagementMode(session.engagement_mode ?? null);
       setActiveChatSessionId(id);
       replaceUrl(id, projectId ?? undefined);
       void refreshSessions();
@@ -1260,7 +1272,7 @@ export function ChatPage() {
         // then attach the events stream with since=0 so run events are replayed even if they race.
         const projectId = activeProjectIdRef.current;
         if (!projectId) throw new ApiError(400, "请先创建或选择项目，再开始对话");
-        const created = await createProjectSession(projectId);
+        const created = await createProjectSession(projectId, engagementMode);
         if (sendSeqRef.current !== seq) {
           // Session switched / composer reset while creating — discard the orphan.
           if (created.id) void deleteSession(created.id).catch(() => {});
@@ -1273,6 +1285,7 @@ export function ChatPage() {
           updated_at: Math.floor(Date.now() / 1000),
           message_count: 0,
           project_id: created.project_id || projectId,
+          engagement_mode: created.engagement_mode ?? engagementMode,
         });
         createdSessionId = adoptedId;
         return adoptedId;
@@ -1477,6 +1490,7 @@ export function ChatPage() {
       selectedEffort,
       modelExplicit,
       effortExplicit,
+      engagementMode,
     ],
   );
 
@@ -1846,6 +1860,10 @@ export function ChatPage() {
     [activeId, sessions],
   );
   const title = activeId ? activeSession?.title || detailTitle || "新对话" : "新对话";
+  /** Active session's mode (detail first, then list summary); drafts use the mode chosen for the next session. */
+  const sessionEngagementMode: EngagementMode = activeId
+    ? normalizeEngagementMode(detailEngagementMode ?? activeSession?.engagement_mode)
+    : engagementMode;
 
   React.useEffect(() => {
     document.title = activeId ? `${title} · 0xSY Agent` : "对话 · 0xSY Agent";
@@ -2105,6 +2123,7 @@ export function ChatPage() {
               className="max-w-28 shrink-0 bg-background/70 sm:max-w-40"
               title={activeProject?.cwd ? `工作目录：${activeProject.cwd}` : undefined}
             />
+            <EngagementModeBadge mode={sessionEngagementMode} className="shrink-0" />
             <div className="ml-auto flex shrink-0 items-center gap-1.5">
               <Button
                 type="button"
@@ -2219,6 +2238,8 @@ export function ChatPage() {
                   onPick={(prompt) => void send(prompt)}
                   disabled={running || posting || !canChat}
                   project={activeProject}
+                  engagementMode={sessionEngagementMode}
+                  onEngagementModeChange={activeId ? undefined : selectEngagementMode}
                 />
               ) : (
                 <ChatTranscript

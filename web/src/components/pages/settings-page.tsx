@@ -5,6 +5,7 @@ import { useTheme } from "next-themes";
 import * as React from "react";
 import { useAppStore } from "@/components/app-store";
 import { BrandMark } from "@/components/brand-mark";
+import { EngagementModeBadge } from "@/components/engagement-mode-badge";
 import { PageContainer, PageHeader } from "@/components/page-chrome";
 import { ConfigForm } from "@/components/settings/config-form";
 import { THEME_OPTIONS } from "@/components/theme-toggle";
@@ -15,6 +16,7 @@ import { Kbd } from "@/components/ui/kbd";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ApiError } from "@/lib/api";
 import { type AppConfig, getConfig } from "@/lib/config-api";
+import { engagementModeDescription, normalizeEngagementMode } from "@/lib/engagement";
 import { cn, errorMessage } from "@/lib/utils";
 
 function InfoRow({ label, children }: { label: string; children: React.ReactNode }) {
@@ -123,6 +125,7 @@ export function SettingsPage() {
   }, [formDirty, loadConfig]);
 
   const meta = store.meta;
+  const defaultEngagementMode = normalizeEngagementMode(meta?.engagement_mode);
   const modelOptions = React.useMemo(() => {
     const list = store.meta?.models.map((item) => item.id) ?? [];
     return Array.from(new Set(list));
@@ -240,6 +243,18 @@ export function SettingsPage() {
                     >
                       {meta.coordinator_mode ? "已启用" : "未启用"}
                     </Badge>
+                  ) : (
+                    <span className="text-muted-foreground">—</span>
+                  )}
+                </InfoRow>
+                <InfoRow label="默认模式">
+                  {meta ? (
+                    <div className="flex flex-col gap-1 sm:items-end">
+                      <EngagementModeBadge mode={defaultEngagementMode} />
+                      <p className="max-w-md text-[11px] leading-relaxed text-muted-foreground">
+                        {engagementModeDescription(defaultEngagementMode)}（新建会话时可选择，默认取此值）
+                      </p>
+                    </div>
                   ) : (
                     <span className="text-muted-foreground">—</span>
                   )}

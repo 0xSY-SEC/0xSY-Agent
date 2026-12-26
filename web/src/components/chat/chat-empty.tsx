@@ -3,8 +3,15 @@
 import { ArrowUpRight, BookOpen, Bug, FolderKanban, FolderSearch, Terminal } from "lucide-react";
 import { AppLink } from "@/components/app-link";
 import { Button } from "@/components/ui/button";
+import {
+  ENGAGEMENT_MODES,
+  engagementModeBadgeClass,
+  engagementModeDescription,
+  engagementModeLabel,
+} from "@/lib/engagement";
 import { projectColorHex, projectInitial } from "@/lib/projects";
-import type { ProjectSummary } from "@/lib/types";
+import type { EngagementMode, ProjectSummary } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 const SUGGESTIONS = [
   { icon: FolderSearch, text: "分析这个项目的目录结构" },
@@ -17,10 +24,15 @@ export function ChatEmpty({
   onPick,
   disabled,
   project,
+  engagementMode = "red_team",
+  onEngagementModeChange,
 }: {
   onPick: (prompt: string) => void;
   disabled?: boolean;
   project?: ProjectSummary | null;
+  /** Engagement mode used when the draft session is created (locked once the session exists). */
+  engagementMode?: EngagementMode;
+  onEngagementModeChange?: (mode: EngagementMode) => void;
 }) {
   if (!project) {
     return (
@@ -73,6 +85,36 @@ export function ChatEmpty({
             工作目录：{project.cwd}
           </p>
         ) : null}
+        <div className="mt-2 flex w-full max-w-md flex-col items-center gap-1.5">
+          <fieldset className="inline-flex items-center rounded-lg border bg-card p-0.5 shadow-xs">
+            <legend className="sr-only">新建会话模式</legend>
+            {ENGAGEMENT_MODES.map((mode) => {
+              const selected = engagementMode === mode;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  disabled={disabled || !onEngagementModeChange}
+                  aria-pressed={selected}
+                  title={engagementModeDescription(mode)}
+                  data-testid={`engagement-mode-option-${mode}`}
+                  onClick={() => onEngagementModeChange?.(mode)}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50",
+                    selected
+                      ? engagementModeBadgeClass(mode)
+                      : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+                  )}
+                >
+                  {engagementModeLabel(mode)}
+                </button>
+              );
+            })}
+          </fieldset>
+          <p className="text-[11px] leading-relaxed text-muted-foreground" data-testid="engagement-mode-description">
+            {engagementModeDescription(engagementMode)}
+          </p>
+        </div>
         <div className="mt-3 grid w-full grid-cols-1 gap-2.5 sm:grid-cols-2">
           {SUGGESTIONS.map(({ icon: Icon, text }) => (
             <button

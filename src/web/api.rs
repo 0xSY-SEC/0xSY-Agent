@@ -147,6 +147,8 @@ async fn meta(State(state): State<Arc<WebState>>) -> Response {
         "models": models,
         "permission_mode": cfg.permission_mode.as_str(),
         "coordinator_mode": cfg.coordinator_mode,
+        "engagement_mode": cfg.engagement_mode.as_str(),
+        "engagement_modes": crate::engagement::ENGAGEMENT_MODES,
         "tools": tools,
         "skills": skills,
         "agents": agents,
@@ -355,6 +357,7 @@ fn session_summary(
     project_id: Option<&str>,
     project_name: Option<&str>,
     corrupt: bool,
+    engagement_mode: &str,
 ) -> Value {
     json!({
         "id": id,
@@ -364,6 +367,7 @@ fn session_summary(
         "custom_title": custom_title,
         "project_id": project_id,
         "project_name": project_name,
+        "engagement_mode": engagement_mode,
         "corrupt": corrupt,
     })
 }
@@ -409,7 +413,8 @@ async fn list_sessions(
         }
     }
 
-    let mut sessions: Vec<(String, String, u64, usize, bool, Option<String>, bool)> = Vec::new();
+    let mut sessions: Vec<(String, String, u64, usize, bool, Option<String>, bool, String)> =
+        Vec::new();
     for id in &ids {
         let transcript_path = match session::transcript_path(&state.session_dir, id) {
             Ok(path) => path,
@@ -471,6 +476,11 @@ async fn list_sessions(
             }
             None => (derived_title(), mtime, false),
         };
+        let engagement_mode = meta
+            .as_ref()
+            .map(|m| m.engagement_mode.as_str())
+            .unwrap_or("red_team")
+            .to_string();
         sessions.push((
             id.clone(),
             title,
@@ -479,25 +489,29 @@ async fn list_sessions(
             custom_title,
             effective_project_id,
             corrupt,
+            engagement_mode,
         ));
     }
 
     sessions.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
     let rows: Vec<Value> = sessions
         .iter()
-        .map(|(id, title, updated_at, count, custom_title, project_id, corrupt)| {
-            let project_name = state.project_name(project_id.as_deref());
-            session_summary(
-                id,
-                title.clone(),
-                *updated_at,
-                *count,
-                *custom_title,
-                project_id.as_deref(),
-                project_name.as_deref(),
-                *corrupt,
-            )
-        })
+        .map(
+            |(id, title, updated_at, count, custom_title, project_id, corrupt, engagement_mode)| {
+                let project_name = state.project_name(project_id.as_deref());
+                session_summary(
+                    id,
+                    title.clone(),
+                    *updated_at,
+                    *count,
+                    *custom_title,
+                    project_id.as_deref(),
+                    project_name.as_deref(),
+                    *corrupt,
+                    engagement_mode,
+                )
+            },
+        )
         .collect();
     Json(json!({ "sessions": rows })).into_response()
 }
@@ -506,6 +520,9 @@ async fn list_sessions(
 struct CreateSessionRequest {
     #[serde(default)]
     project_id: Option<String>,
+    /// Optional engagement mode override (`red_team` | `sr`); defaults to the configured mode.
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 /// `POST /api/sessions` — compatibility alias for `POST /api/projects/{project_id}/sessions`.
@@ -532,13 +549,26 @@ async fn create_session(
     let Some(project) = state.projects.get(project_id) else {
         return json_error(StatusCode::NOT_FOUND, format!("project not found: {project_id}"));
     };
-    match super::project_api::create_session_for_project(&state, &project) {
+    let mode = match body.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        Some(raw) => match raw.parse::<crate::engagement::EngagementMode>() {
+            Ok(mode) => mode,
+            Err(_) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid mode `{raw}` (expected red_team or sr)"),
+                );
+            }
+        },
+        None => state.config_snapshot().engagement_mode,
+    };
+    match super::project_api::create_session_for_project(&state, &project, mode) {
         Ok(meta) => Json(json!({
             "ok": true,
             "id": meta.id,
             "title": meta.title,
             "project_id": meta.project_id,
             "cwd": meta.cwd,
+            "engagement_mode": meta.engagement_mode.as_str(),
         }))
         .into_response(),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
@@ -557,6 +587,10 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
     let project_id = state.session_project_id(meta.as_ref());
     let project_name = state.project_name(project_id.as_deref());
     let cwd = state.effective_session_cwd(meta.as_ref()).to_string_lossy().into_owned();
+    let engagement_mode = meta
+        .as_ref()
+        .map(|m| m.engagement_mode.as_str())
+        .unwrap_or("red_team");
     // Main agent's numbered task plan (persisted separately from the transcript; `null` when
     // the session has no plan).
     let plan = crate::plan::load_plan(&state.session_dir, &id);
@@ -639,6 +673,7 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
                 "messages": messages,
                 "project_id": project_id.clone(),
                 "project_name": project_name.clone(),
+                "engagement_mode": engagement_mode,
                 "cwd": cwd.clone(),
                 "plan": plan.clone(),
                 "topology": topology.clone(),
@@ -685,6 +720,7 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
                 "messages": [],
                 "project_id": project_id,
                 "project_name": project_name,
+                "engagement_mode": engagement_mode,
                 "cwd": cwd,
                 "plan": plan,
                 "topology": topology,
@@ -810,6 +846,7 @@ pub(crate) async fn delete_session_core(
     let plan_file = crate::plan::plan_path(&state.session_dir, id);
     let topology_file = crate::topology::topology_path(&state.session_dir, id);
     let blackboard_file = crate::blackboard::blackboard_path(&state.session_dir, id);
+    let coverage_file = crate::coverage::coverage_path(&state.session_dir, id);
     {
         let _guard = super::lock_meta_io();
         for path in [
@@ -819,6 +856,7 @@ pub(crate) async fn delete_session_core(
             plan_file,
             topology_file,
             blackboard_file,
+            coverage_file,
         ]
         .into_iter()
         .flatten()
@@ -1278,6 +1316,7 @@ pub(crate) fn ensure_initial_meta_before_first_run(
             .unwrap_or_else(|| state.cwd.to_string_lossy().into_owned());
         session_meta::SessionMeta::fresh(id, title, cwd)
             .with_project_id(project.map(|project| project.id.clone()))
+            .with_engagement_mode(state.config_snapshot().engagement_mode)
     } else {
         let messages = session::load_session_tolerant(&state.session_dir, id).unwrap_or_default();
         let visible = visible_messages_for_text(&messages);

@@ -19,6 +19,9 @@ export interface ModelInfo {
   context_window?: number;
 }
 
+/** Session engagement mode: full red-team workflow vs per-path SR security review. */
+export type EngagementMode = "red_team" | "sr";
+
 export interface Meta {
   name: string;
   version: string;
@@ -26,6 +29,9 @@ export interface Meta {
   model: string;
   permission_mode: string;
   coordinator_mode?: boolean;
+  /** Global default engagement mode (`GET /api/meta`; absent on older backends). */
+  engagement_mode?: string;
+  engagement_modes?: string[];
   tools?: ToolInfo[];
   skills?: ToolInfo[];
   agents?: ToolInfo[];
@@ -76,6 +82,7 @@ export interface CreatedProjectSession {
   title: string;
   project_id: string;
   cwd: string;
+  engagement_mode?: string;
 }
 
 export interface SessionSummary {
@@ -87,6 +94,7 @@ export interface SessionSummary {
   custom_title?: boolean;
   project_id?: string | null;
   project_name?: string | null;
+  engagement_mode?: string;
 }
 
 /** A raw Anthropic MessageParam content block (we keep it open-ended on purpose). */
@@ -113,6 +121,7 @@ export interface SessionDetail {
   interrupted_reason?: string | null;
   project_id?: string | null;
   project_name?: string | null;
+  engagement_mode?: string;
   cwd?: string | null;
   /** True while the session has an in-flight run (backend `GET /api/sessions/{id}`). */
   running?: boolean;

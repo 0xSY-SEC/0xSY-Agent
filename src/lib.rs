@@ -29,6 +29,8 @@ pub mod cli;
 pub mod config;
 pub mod context;
 pub mod core;
+pub mod coverage;
+pub mod engagement;
 pub mod fetch;
 pub mod hooks;
 pub mod mcp;

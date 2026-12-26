@@ -38,6 +38,7 @@ use crate::context::user_context::UserContext;
 use crate::core::agent_loop::{AgentLoopError, CANCELLED_ERROR_MESSAGE, run_agent_loop};
 use crate::core::context::AgentContext;
 use crate::core::events::{AgentEvent, AssistantTurn, TurnDone, UsageTotals};
+use crate::engagement::EngagementMode;
 use crate::hooks::HookRunner;
 use crate::permissions::{PermissionChecker, PermissionPrompter};
 use crate::prompts::{self, EnvInfo, SystemPrompt};
@@ -115,6 +116,9 @@ pub struct ParentAgentState {
     pub system_prompt: SystemPrompt,
     /// Whether the parent runs in coordinator mode (forces every worker to launch async).
     pub coordinator_mode: bool,
+    /// Engagement workflow mode inherited by derived child contexts (`red_team` default; SR
+    /// appends the SR worker rules to every child system prompt).
+    pub engagement_mode: EngagementMode,
     /// Token usage store inherited by derived child contexts.
     pub usage_store: Option<Arc<crate::usage::UsageStore>>,
     /// Parent agent type for usage attribution (`"main"` for the root agent).
@@ -173,6 +177,7 @@ impl ParentAgentState {
             messages: ctx.messages.clone(),
             system_prompt: ctx.system_prompt.clone(),
             coordinator_mode: ctx.coordinator_mode,
+            engagement_mode: ctx.engagement_mode,
             usage_store: ctx.usage_store.clone(),
             agent_type: ctx.agent_type.clone(),
             run_id: ctx.run_id.clone(),
@@ -588,6 +593,12 @@ fn derive_fresh_child_context(
     };
 
     let mut system_prompt = build_child_system_prompt(parent, def, &model, &cwd, &tools);
+    if parent.engagement_mode.is_sr() {
+        let child_tool_names = tools.names();
+        if let Some(guidance) = prompts::sr_worker_guidance(&child_tool_names) {
+            system_prompt.push_dynamic(guidance);
+        }
+    }
     if let Some(worktree) = worktree {
         system_prompt.push_dynamic(worktree_notice(worktree));
     }
@@ -654,6 +665,7 @@ fn derive_fresh_child_context(
         cancel_flag: parent.cancel_flag.clone(),
         inbox: None,
         coordinator_mode: parent.coordinator_mode,
+        engagement_mode: parent.engagement_mode,
         async_task_wait_timeout_ms: parent.async_task_wait_timeout_ms,
         agent_background_default: parent.agent_background_default,
         subagent_max_turns: parent.subagent_max_turns,
@@ -691,6 +703,12 @@ fn derive_fork_child_context(
     // appended when isolated.
     let mut system_prompt = parent.system_prompt.clone();
     system_prompt.push_dynamic(FORK_ROLE_OVERRIDE_SECTION);
+    if parent.engagement_mode.is_sr() {
+        let child_tool_names = tools.names();
+        if let Some(guidance) = prompts::sr_worker_guidance(&child_tool_names) {
+            system_prompt.push_dynamic(guidance);
+        }
+    }
     if let Some(worktree) = worktree {
         system_prompt.push_dynamic(worktree_notice(worktree));
     }
@@ -745,6 +763,7 @@ fn derive_fork_child_context(
         cancel_flag: parent.cancel_flag.clone(),
         inbox: None,
         coordinator_mode: parent.coordinator_mode,
+        engagement_mode: parent.engagement_mode,
         async_task_wait_timeout_ms: parent.async_task_wait_timeout_ms,
         agent_background_default: parent.agent_background_default,
         subagent_max_turns: parent.subagent_max_turns,
@@ -2463,6 +2482,63 @@ mod tests {
         assert!(
             sdk_names(&custom_child.tools).contains(&"mcp__fake__echo".to_string()),
             "explicitly allowlisted deferred tool is active"
+        );
+    }
+
+    #[test]
+    fn sr_mode_child_inherits_mode_and_worker_rules() {
+        let dir = TempDir::new("sr-child");
+        let mut registry = ToolRegistry::new();
+        for tool in crate::tools::builtin_tools() {
+            registry.register(tool);
+        }
+        let scripted = Arc::new(ScriptedProvider::new(Vec::new()));
+        let mut parent = parent_context(
+            scripted as Arc<dyn LlmProvider>,
+            registry,
+            dir.path(),
+            AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        let def = parent.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
+
+        // Red-team parent: children stay red-team and receive no SR rules.
+        let red_snap = snapshot(&parent);
+        let red_child = derive_child_context(&red_snap, &def, "task", "a-red");
+        assert_eq!(red_child.engagement_mode, EngagementMode::RedTeam);
+        assert!(
+            !red_child.system_prompt.render().contains("# SR mode rules"),
+            "{}",
+            red_child.system_prompt.render()
+        );
+
+        // SR parent: fresh child inherits SR and gets the worker rules.
+        parent.engagement_mode = EngagementMode::Sr;
+        let sr_snap = snapshot(&parent);
+        let child = derive_child_context(&sr_snap, &def, "task", "a-sr");
+        assert_eq!(child.engagement_mode, EngagementMode::Sr);
+        let rendered = child.system_prompt.render();
+        assert!(rendered.contains("# SR mode rules (path-by-path security review)"), "{rendered}");
+        assert!(rendered.contains("coverage(action=\"mark\")"), "{rendered}");
+        assert!(rendered.contains("webshell"), "{rendered}");
+        assert!(tool_names(&child).contains(&"coverage".to_string()), "{:?}", tool_names(&child));
+
+        // Fork child inherits SR too and gets the worker rules after the fork override.
+        let fork_child = derive_child_context_for_run(
+            &sr_snap,
+            &def,
+            "task",
+            "a-fork",
+            None,
+            None,
+            SubagentContextMode::Fork,
+            None,
+        );
+        assert_eq!(fork_child.engagement_mode, EngagementMode::Sr);
+        let fork_rendered = fork_child.system_prompt.render();
+        assert!(fork_rendered.contains("# Fork subagent execution role"), "{fork_rendered}");
+        assert!(
+            fork_rendered.contains("# SR mode rules (path-by-path security review)"),
+            "{fork_rendered}"
         );
     }
 

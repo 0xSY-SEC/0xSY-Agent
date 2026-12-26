@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::engagement::EngagementMode;
 use crate::session;
 
 /// Fallback title when a session has no user text yet.
@@ -67,6 +68,10 @@ pub struct SessionMeta {
     /// files; startup migration assigns legacy sessions to the default project.
     #[serde(default)]
     pub project_id: Option<String>,
+    /// Engagement workflow mode (`red_team` default; SR enables path-by-path coverage and
+    /// forbids post-exploitation). Missing in older meta files falls back to `red_team`.
+    #[serde(default)]
+    pub engagement_mode: EngagementMode,
 }
 
 impl Default for SessionMeta {
@@ -82,6 +87,7 @@ impl Default for SessionMeta {
             updated_at_ms: 0,
             forked_from: None,
             project_id: None,
+            engagement_mode: EngagementMode::RedTeam,
         }
     }
 }
@@ -102,6 +108,7 @@ impl SessionMeta {
             updated_at_ms: now,
             forked_from: None,
             project_id: None,
+            engagement_mode: EngagementMode::RedTeam,
         }
     }
 
@@ -114,6 +121,12 @@ impl SessionMeta {
     /// Attach an owning project id from any string-like value.
     pub fn in_project(mut self, project_id: impl Into<String>) -> Self {
         self.project_id = Some(project_id.into());
+        self
+    }
+
+    /// Attach the engagement workflow mode (builder style).
+    pub fn with_engagement_mode(mut self, engagement_mode: EngagementMode) -> Self {
+        self.engagement_mode = engagement_mode;
         self
     }
 }
@@ -209,6 +222,7 @@ pub fn load_or_derive(
         updated_at_ms: now,
         forked_from: None,
         project_id: None,
+        engagement_mode: EngagementMode::RedTeam,
     }
 }
 
@@ -968,6 +982,7 @@ mod tests {
         assert!(!derived.custom_title);
         assert!(derived.title_auto);
         assert_eq!(derived.title_user_messages, 0);
+        assert_eq!(derived.engagement_mode, EngagementMode::RedTeam);
 
         let mut custom = derived.clone();
         custom.title = "手动标题".to_string();
@@ -975,6 +990,7 @@ mod tests {
         custom.title_auto = true;
         custom.title_user_messages = 3;
         custom.forked_from = Some("origin".to_string());
+        custom.engagement_mode = EngagementMode::Sr;
         save(&dir, &custom).unwrap();
         let loaded = load(&dir, sid).unwrap();
         assert_eq!(loaded, custom);
@@ -991,6 +1007,11 @@ mod tests {
         assert!(!partial.custom_title);
         assert!(partial.title_auto);
         assert_eq!(partial.title_user_messages, 0);
+        assert_eq!(
+            partial.engagement_mode,
+            EngagementMode::RedTeam,
+            "older meta without engagement_mode falls back to red_team"
+        );
 
         // Corrupt JSON derives cleanly without failing.
         std::fs::write(meta_path(&dir, sid), "{not json").unwrap();

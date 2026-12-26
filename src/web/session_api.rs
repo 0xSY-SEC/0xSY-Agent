@@ -486,6 +486,7 @@ async fn fork_session(
         updated_at_ms: now,
         forked_from: Some(id.clone()),
         project_id,
+        engagement_mode: orig_meta.engagement_mode,
     };
     if let Err(err) = session_meta::save(&state.session_dir, &meta) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
@@ -497,6 +498,7 @@ async fn fork_session(
         "copied_messages": prefix.len(),
         "project_id": meta.project_id,
         "cwd": meta.cwd,
+        "engagement_mode": meta.engagement_mode.as_str(),
     }))
     .into_response()
 }
@@ -1020,6 +1022,7 @@ mod tests {
             updated_at_ms: now,
             forked_from: None,
             project_id: state.projects.default_project_id(),
+            engagement_mode: crate::engagement::EngagementMode::RedTeam,
         };
         session_meta::save(&state.session_dir, &meta).unwrap();
 

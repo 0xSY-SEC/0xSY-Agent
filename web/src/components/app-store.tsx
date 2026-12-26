@@ -10,6 +10,7 @@ import {
   listProjects,
   listSessions,
 } from "@/lib/api";
+import { normalizeEngagementMode, readStoredEngagementMode, writeStoredEngagementMode } from "@/lib/engagement";
 import {
   clampReasoningLevel,
   defaultEffortFor,
@@ -25,7 +26,15 @@ import {
   readUrlProjectId,
   resolveActiveProjectId,
 } from "@/lib/projects";
-import type { Meta, ModelInfo, ProjectInput, ProjectSummary, SessionSummary, UpdateProjectInput } from "@/lib/types";
+import type {
+  EngagementMode,
+  Meta,
+  ModelInfo,
+  ProjectInput,
+  ProjectSummary,
+  SessionSummary,
+  UpdateProjectInput,
+} from "@/lib/types";
 
 export interface SetActiveProjectOptions {
   /** Mirror the selection into `?project=` via history.replaceState (default true). */
@@ -90,6 +99,9 @@ interface AppStoreValue {
   effortExplicit: boolean;
   selectModel: (id: string) => void;
   selectEffort: (level: string) => void;
+  /** Engagement mode for the next new session (persisted; defaults to meta.engagement_mode). */
+  engagementMode: EngagementMode;
+  selectEngagementMode: (mode: EngagementMode) => void;
 }
 
 const AppStoreContext = React.createContext<AppStoreValue | null>(null);
@@ -109,6 +121,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   const [runningSessionId, setRunningSessionId] = React.useState<string | null>(null);
   const [storedModel, setStoredModel] = React.useState<string | null>(null);
   const [storedEffort, setStoredEffort] = React.useState<string | null>(null);
+  const [storedEngagementMode, setStoredEngagementMode] = React.useState<EngagementMode | null>(null);
   const storedModelRef = React.useRef<string | null>(null);
   const storedEffortRef = React.useRef<string | null>(null);
   const metaRef = React.useRef<Meta | null>(null);
@@ -130,6 +143,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     storedEffortRef.current = effort;
     setStoredModel(model);
     setStoredEffort(effort);
+    setStoredEngagementMode(readStoredEngagementMode());
   }, []);
 
   const clearStoredSelection = React.useCallback((key: "model" | "effort") => {
@@ -471,6 +485,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
   const modelExplicit = Boolean(storedModel && meta?.models.some((entry) => entry.id === storedModel));
   const effortExplicit = Boolean(storedEffort && selectedLevels.includes(storedEffort));
+  const engagementMode: EngagementMode = storedEngagementMode ?? normalizeEngagementMode(meta?.engagement_mode);
 
   const selectModel = React.useCallback(
     (id: string) => {
@@ -499,6 +514,12 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     },
     [meta, selectedLevels],
   );
+
+  const selectEngagementMode = React.useCallback((mode: EngagementMode) => {
+    const next = normalizeEngagementMode(mode);
+    setStoredEngagementMode(next);
+    writeStoredEngagementMode(next);
+  }, []);
 
   const activeProject = React.useMemo<ProjectSummary | null>(
     () => (activeProjectId ? (projects.find((project) => project.id === activeProjectId) ?? null) : null),
@@ -543,6 +564,8 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       effortExplicit,
       selectModel,
       selectEffort,
+      engagementMode,
+      selectEngagementMode,
     }),
     [
       meta,
@@ -577,6 +600,8 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       effortExplicit,
       selectModel,
       selectEffort,
+      engagementMode,
+      selectEngagementMode,
     ],
   );
 

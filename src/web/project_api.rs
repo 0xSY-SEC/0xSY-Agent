@@ -22,9 +22,11 @@
 
 use super::api::{delete_session_core, json_error, DEFAULT_TITLE};
 use super::WebState;
+use crate::engagement::EngagementMode;
 use crate::projects::{Project, ProjectError, ProjectInput, ProjectPatch};
 use crate::session;
 use crate::session_meta::{self, SessionMeta};
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -156,6 +158,7 @@ pub(crate) fn project_session_ids(state: &WebState, project_id: &str) -> Vec<Str
 pub(crate) fn create_session_for_project(
     state: &WebState,
     project: &Project,
+    mode: EngagementMode,
 ) -> Result<SessionMeta, String> {
     let id = session::new_session_id();
     let cwd = if project.cwd.trim().is_empty() {
@@ -163,7 +166,9 @@ pub(crate) fn create_session_for_project(
     } else {
         project.cwd.clone()
     };
-    let meta = SessionMeta::fresh(id, DEFAULT_TITLE, cwd).with_project_id(Some(project.id.clone()));
+    let meta = SessionMeta::fresh(id, DEFAULT_TITLE, cwd)
+        .with_project_id(Some(project.id.clone()))
+        .with_engagement_mode(mode);
     let _guard = super::lock_meta_io();
     session_meta::save(&state.session_dir, &meta)?;
     Ok(meta)
@@ -345,9 +350,17 @@ async fn delete_project(
     }
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct CreateProjectSessionRequest {
+    #[serde(default)]
+    mode: Option<String>,
+}
+
 async fn create_project_session(
     State(state): State<Arc<WebState>>,
     Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
 ) -> Response {
     if let Err(response) = validate_project_id(&id) {
         return response;
@@ -355,13 +368,48 @@ async fn create_project_session(
     let Some(project) = state.projects.get(&id) else {
         return json_error(StatusCode::NOT_FOUND, format!("project not found: {id}"));
     };
-    match create_session_for_project(&state, &project) {
+    let parsed: CreateProjectSessionRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        CreateProjectSessionRequest::default()
+    } else {
+        match serde_json::from_slice::<CreateProjectSessionRequest>(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return json_error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {err}"));
+            }
+        }
+    };
+    let raw_mode = parsed
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            query
+                .get("mode")
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+        });
+    let mode = match raw_mode {
+        Some(raw) => match raw.parse::<EngagementMode>() {
+            Ok(mode) => mode,
+            Err(_) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid mode `{raw}` (expected red_team or sr)"),
+                );
+            }
+        },
+        None => state.config_snapshot().engagement_mode,
+    };
+    match create_session_for_project(&state, &project, mode) {
         Ok(meta) => Json(json!({
             "ok": true,
             "id": meta.id,
             "title": meta.title,
             "project_id": meta.project_id,
             "cwd": meta.cwd,
+            "engagement_mode": meta.engagement_mode.as_str(),
         }))
         .into_response(),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
@@ -1212,5 +1260,122 @@ mod tests {
         assert_eq!(defaults.len(), 1);
         assert_eq!(defaults[0].id, new_id);
         assert_eq!(defaults[0].name, "新默认项目");
+    }
+
+    #[tokio::test]
+    async fn session_creation_accepts_engagement_mode_and_defaults_to_config() {
+        use crate::engagement::EngagementMode;
+
+        let dir = TempDir::new("project-api-mode");
+        // Global default from config: SR when configured.
+        let mut cfg = test_config(&dir);
+        cfg.engagement_mode = EngagementMode::Sr;
+        let state = Arc::new(WebState::new(
+            cfg,
+            Arc::new(ScriptedProvider::new(vec![])),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        ));
+        let app = crate::web::router(Arc::clone(&state));
+        let project = create_project(&app, "M", None).await;
+        let project_id = project["id"].as_str().unwrap().to_string();
+
+        // No mode → config default (sr).
+        let created = create_project_session(&app, &project_id).await;
+        assert_eq!(created["engagement_mode"], "sr", "{created}");
+        let default_id = created["id"].as_str().unwrap().to_string();
+        let meta = session_meta::load(&state.session_dir, &default_id).unwrap();
+        assert_eq!(meta.engagement_mode, EngagementMode::Sr);
+
+        // Explicit body mode wins over the config default.
+        let (st, red) = send(
+            &app,
+            post_json(&format!("/api/projects/{project_id}/sessions"), json!({"mode": "red_team"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{red}");
+        assert_eq!(red["engagement_mode"], "red_team", "{red}");
+        let red_id = red["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            session_meta::load(&state.session_dir, &red_id).unwrap().engagement_mode,
+            EngagementMode::RedTeam
+        );
+
+        // Query parameter also selects the mode.
+        let (st, q) = send(
+            &app,
+            post_empty(&format!("/api/projects/{project_id}/sessions?mode=sr")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{q}");
+        assert_eq!(q["engagement_mode"], "sr", "{q}");
+        let sr_id = q["id"].as_str().unwrap().to_string();
+
+        // Invalid mode → 400.
+        let (st, bad) = send(
+            &app,
+            post_json(&format!("/api/projects/{project_id}/sessions"), json!({"mode": "bogus"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}");
+        assert!(bad["error"].as_str().unwrap().contains("invalid mode"), "{bad}");
+
+        // Legacy POST /api/sessions alias also accepts mode.
+        let (st, alias) = send(
+            &app,
+            post_json("/api/sessions", json!({"project_id": project_id, "mode": "sr"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{alias}");
+        assert_eq!(alias["engagement_mode"], "sr", "{alias}");
+
+        // List and detail expose engagement_mode.
+        session::save_session(
+            &state.session_dir,
+            &red_id,
+            &[MessageParam::user("hi"), MessageParam::assistant("ok")],
+        )
+        .unwrap();
+        let (st, list) = send(&app, get("/api/sessions")).await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        let rows = list["sessions"].as_array().unwrap();
+        let row_red = rows.iter().find(|r| r["id"] == red_id.as_str()).unwrap();
+        assert_eq!(row_red["engagement_mode"], "red_team", "{row_red}");
+        let row_sr = rows.iter().find(|r| r["id"] == default_id.as_str()).unwrap();
+        assert_eq!(row_sr["engagement_mode"], "sr", "{row_sr}");
+        let (st, detail) = send(&app, get(&format!("/api/sessions/{red_id}"))).await;
+        assert_eq!(st, StatusCode::OK, "{detail}");
+        assert_eq!(detail["engagement_mode"], "red_team", "{detail}");
+        let (st, detail_sr) = send(&app, get(&format!("/api/sessions/{default_id}"))).await;
+        assert_eq!(st, StatusCode::OK, "{detail_sr}");
+        assert_eq!(detail_sr["engagement_mode"], "sr", "{detail_sr}");
+
+        // Fork inherits the source session mode (red-team and SR).
+        let (st, forked) = send(
+            &app,
+            post_json(&format!("/api/sessions/{red_id}/fork"), json!({"message_index": 1})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{forked}");
+        assert_eq!(forked["engagement_mode"], "red_team", "{forked}");
+        let fork_id = forked["session_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            session_meta::load(&state.session_dir, &fork_id).unwrap().engagement_mode,
+            EngagementMode::RedTeam
+        );
+        session::save_session(
+            &state.session_dir,
+            &sr_id,
+            &[MessageParam::user("sr q"), MessageParam::assistant("ok")],
+        )
+        .unwrap();
+        let (st, forked_sr) = send(
+            &app,
+            post_json(&format!("/api/sessions/{sr_id}/fork"), json!({"message_index": 1})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{forked_sr}");
+        assert_eq!(forked_sr["engagement_mode"], "sr", "{forked_sr}");
     }
 }

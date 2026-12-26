@@ -21,7 +21,7 @@
 //!   manual traffic_id). Optional `project_id` (validated; falls back to traffic project →
 //!   session project → default project); `poc` is a directly reproducible proof of concept and
 //!   is auto-generated from the traffic capture as a raw HTTP/1.1 request packet (curl when the
-//!   body is binary/partial), or as a minimal curl in manual url mode, when omitted; returns `{"ok":true,"item":{...},"updated":bool}`.
+//!   body is binary/partial), or as a minimal HTTP request packet in manual url mode, when omitted; returns `{"ok":true,"item":{...},"updated":bool}`.
 //! * `PATCH /api/vulns/{id}` — partial update (`verdict`, `confidence`, `param`, `payload`,
 //!   `poc`, `note`, `related_traffic_ids`, `category`, `project_id`); null clears optional text fields;
 //!   returns the updated record or 404. A `category` change that collides with another record
@@ -383,7 +383,7 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
     // Every new vulnerability record carries a directly reproducible PoC: an explicit `poc` is
     // preserved; otherwise it is generated from the linked traffic capture (raw HTTP/1.1 request
     // packet, or curl when the captured body cannot be embedded as text) or, for manual records,
-    // as a minimal curl command.
+    // as a minimal HTTP request packet built from the method and URL.
     let snapshot = if let Some(traffic_id) = traffic_id_opt {
         let Some(detail) = state.traffic.get(traffic_id) else {
             return json_error(
@@ -399,7 +399,7 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
         if new.poc.is_none()
             && let Some(url) = new.url.as_deref()
         {
-            new.poc = Some(crate::vulns::minimal_curl_poc(
+            new.poc = Some(crate::vulns::manual_poc_for(
                 new.method.as_deref().unwrap_or("GET"),
                 url,
             ));
@@ -588,7 +588,8 @@ async fn clear_vulns(State(state): State<Arc<WebState>>) -> Response {
 /// when the request can be represented as text, otherwise a curl command. Previously
 /// auto-generated PoCs (minimal curl / captured curl / raw HTTP packet) are upgraded in place;
 /// hand-written PoCs are kept. Records without traffic detail keep their existing PoC, or get
-/// a minimal curl when empty and a `url` is known. Idempotent: a second call updates nothing.
+/// a minimal HTTP request packet when empty or still a legacy minimal curl and a `url` is
+/// known. Idempotent: a second call updates nothing.
 async fn backfill_vuln_pocs(State(state): State<Arc<WebState>>) -> Response {
     let store = state.browser_pool.vuln_store();
     let traffic = Arc::clone(&state.traffic);
@@ -625,16 +626,35 @@ async fn backfill_vuln_pocs(State(state): State<Arc<WebState>>) -> Response {
             from_traffic += 1;
             return Some(poc);
         }
-        if existing.is_some() {
-            skipped += 1;
-            return None;
-        }
+        // Records without captured traffic: upgrade legacy auto-generated curl to a minimal
+        // HTTP request packet skeleton (non-HTTP schemes keep/get a minimal curl); keep existing
+        // HTTP packets and hand-written PoCs.
+        let legacy_curl = existing.is_some_and(|poc| {
+            poc.starts_with("# 手动记录：") || poc.starts_with("curl ")
+        });
         if let Some(url) = record.url.as_deref().map(str::trim).filter(|url| !url.is_empty()) {
+            let is_http = crate::vulns::is_http_url(url);
+            let looks_http_packet = existing.is_some_and(|poc| {
+                poc.lines()
+                    .next()
+                    .is_some_and(|line| line.trim_end().ends_with(" HTTP/1.1"))
+            });
+            let replaceable = existing.is_none()
+                || legacy_curl
+                || (!is_http
+                    && (crate::vulns::poc_looks_auto_generated(existing.unwrap_or(""))
+                        || looks_http_packet));
+            if !replaceable {
+                skipped += 1;
+                return None;
+            }
+            let poc = crate::vulns::manual_poc_for(record.method.as_deref().unwrap_or("GET"), url);
+            if existing == Some(poc.trim()) {
+                skipped += 1;
+                return None;
+            }
             minimal += 1;
-            return Some(crate::vulns::minimal_curl_poc(
-                record.method.as_deref().unwrap_or("GET"),
-                url,
-            ));
+            return Some(poc);
         }
         skipped += 1;
         None
@@ -1736,7 +1756,11 @@ mod tests {
         assert_eq!(items.iter().find(|r| r.traffic_id == t3).unwrap().poc.as_deref(), Some(custom_poc));
         let manual = items.iter().find(|r| r.traffic_id == manual_tid).unwrap();
         let manual_poc = manual.poc.as_deref().expect("minimal PoC");
-        assert!(manual_poc.contains("curl -i -sS -X GET 'https://legacy.test/x?id=1'"), "{manual_poc}");
+        assert_eq!(
+            manual_poc,
+            "GET /x?id=1 HTTP/1.1\r\nHost: legacy.test\r\n\r\n",
+            "{manual_poc:?}"
+        );
         let skipped = items.iter().find(|r| r.traffic_id == 987_654).unwrap();
         assert_eq!(skipped.poc, None);
 

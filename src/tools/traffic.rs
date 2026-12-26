@@ -17,7 +17,7 @@ use crate::traffic::{
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
 use crate::vulns::{
     VULN_CATEGORY_KEYS, VULN_CONFIDENCES, VULN_VERDICT_KEYS, NewVuln, TrafficSnapshot, VulnFilter,
-    VulnRecord, manual_traffic_id, minimal_curl_poc, repro_poc_from_detail, validate_category,
+    VulnRecord, manual_poc_for, manual_traffic_id, repro_poc_from_detail, validate_category,
     validate_confidence, validate_verdict,
 };
 use async_trait::async_trait;
@@ -1025,8 +1025,8 @@ use a curl command or standalone script (full URL, method, headers/cookies and b
 can be produced. In `traffic_id` mode `poc` is auto-generated as a raw HTTP/1.1 request packet from the \
 captured request when omitted (falling back to curl when the body is binary/partial); for manual `url` \
 records include the full HTTP request packet (or curl) yourself because captured headers/body cannot be \
-reconstructed. Upserts per (traffic_id or url) + category: \
-re-recording the same target and category updates the existing record and merges `related_traffic_ids`. \
+reconstructed — when omitted in manual `url` mode a minimal HTTP packet skeleton (request line + Host) is generated. \
+Upserts per (traffic_id or url) + category: re-recording the same target and category updates the existing record and merges `related_traffic_ids`. \
 Use verdict `confirmed` only when response evidence proves the vulnerability, `not_vulnerable` when tested \
 with a negative result, and `suspected` when evidence is unclear."
     }
@@ -1195,7 +1195,7 @@ record a finding verified outside the traffic store"
                     project_id: ctx.project_id.clone(),
                     owner: ctx.caller_id.clone(),
                 };
-                let auto_poc = minimal_curl_poc(&method, &url);
+                let auto_poc = manual_poc_for(&method, &url);
                 let new = NewVuln {
                     traffic_id,
                     related_traffic_ids: fields.related_traffic_ids,
@@ -2288,9 +2288,13 @@ mod tests {
         assert_eq!(vuln["project_id"], "proj-curl");
         assert_eq!(vuln["owner"], "subagent-curl");
         assert_eq!(vuln["author"], "subagent-curl");
-        // Manual url mode auto-fills a minimal curl PoC when none was supplied.
+        // Manual url mode auto-fills a minimal raw HTTP request packet when none was supplied.
         let auto_poc = vuln["poc"].as_str().expect("auto-generated PoC");
-        assert!(auto_poc.contains("curl -i -sS -X POST 'https://target.test/api/item?id=1'"), "{auto_poc}");
+        assert_eq!(
+            auto_poc,
+            "POST /api/item?id=1 HTTP/1.1\r\nHost: target.test\r\n\r\n",
+            "{auto_poc:?}"
+        );
         assert_eq!(pool.vuln_store().len(), 1);
 
         // Same url+category+param -> upsert (updated=true, no new record); an explicit `poc`

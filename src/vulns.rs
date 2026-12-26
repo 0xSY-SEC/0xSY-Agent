@@ -107,6 +107,46 @@ pub fn poc_looks_auto_generated(poc: &str) -> bool {
         && version.starts_with("HTTP/1.")
 }
 
+/// Minimal raw HTTP/1.1 request packet for a record without a captured request (manual mode).
+///
+/// Produces a valid, pasteable packet skeleton (`METHOD /path?query HTTP/1.1`, `Host`, blank
+/// line) from only the method and URL so it can be dropped into Burp Repeater / Yakit and
+/// completed with the headers/cookies/body of the actual request when needed.
+pub fn minimal_http_poc(method: &str, url: &str) -> String {
+    let method = {
+        let m = method.trim().to_ascii_uppercase();
+        if m.is_empty() { "GET".to_string() } else { m }
+    };
+    let url = url.trim();
+    let path = http_path_from_url(url);
+    let host = http_host_from_url(url);
+    let mut out = format!("{method} {path} HTTP/1.1\r\n");
+    if !host.is_empty() {
+        out.push_str(&format!("Host: {host}\r\n"));
+    }
+    out.push_str("\r\n");
+    out
+}
+
+/// Whether `url` uses the HTTP or HTTPS scheme (or has no scheme at all, treated as HTTP).
+pub fn is_http_url(url: &str) -> bool {
+    match url.trim().split_once("://") {
+        Some((scheme, _)) => scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"),
+        None => true,
+    }
+}
+
+/// Minimal directly reproducible PoC for a manual record without captured traffic: a raw
+/// HTTP/1.1 packet skeleton for http(s) URLs ([`minimal_http_poc`]), or a minimal curl command
+/// ([`minimal_curl_poc`]) for non-HTTP schemes (ldap://, smb://, ws://, ...).
+pub fn manual_poc_for(method: &str, url: &str) -> String {
+    if is_http_url(url) {
+        minimal_http_poc(method, url)
+    } else {
+        minimal_curl_poc(method, url)
+    }
+}
+
 /// Build a raw HTTP/1.1 request packet from a captured traffic entry that can be pasted
 /// directly into Burp Suite Repeater / Yakit Repeater: request line, headers (with `Host` and
 /// an accurate `Content-Length`), a blank line and the request body.
@@ -2341,6 +2381,24 @@ mod tests {
         // Minimal PoC for manual records + explicit PoC is preserved.
         let minimal = minimal_curl_poc("post", "https://target.test/api?id=1");
         assert!(minimal.contains("curl -i -sS -X POST 'https://target.test/api?id=1'"), "{minimal}");
+        // Manual records get a minimal pasteable HTTP packet skeleton (request line + Host).
+        let minimal_http = minimal_http_poc("post", "https://target.test:8443/api/items?id=1#frag");
+        assert_eq!(
+            minimal_http,
+            "POST /api/items?id=1 HTTP/1.1\r\nHost: target.test:8443\r\n\r\n"
+        );
+        assert_eq!(
+            minimal_http_poc("GET", "http://example.test"),
+            "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n"
+        );
+        // Non-HTTP schemes keep a minimal curl instead of an invalid HTTP packet.
+        assert_eq!(manual_poc_for("GET", "https://target.test/a"), minimal_http_poc("GET", "https://target.test/a"));
+        assert_eq!(
+            manual_poc_for("LDAP", "ldap://192.168.111.10/CN=AD"),
+            minimal_curl_poc("LDAP", "ldap://192.168.111.10/CN=AD")
+        );
+        assert!(!is_http_url("smb://host/share"));
+        assert!(is_http_url("HTTP://host/"));
 
         let path = temp_path("poc");
         let store = VulnStore::new(Some(path.clone()));

@@ -93,25 +93,15 @@ fn fs_error(not_found_message: &str, err: &std::io::Error) -> Response {
     }
 }
 
-fn canonical_project_root(
-    state: &WebState,
-    project: &crate::projects::Project,
-) -> Result<PathBuf, Response> {
-    let raw = match project.cwd.trim() {
-        "" => state.cwd.clone(),
-        cwd => {
-            let path = PathBuf::from(cwd);
-            if !path.is_absolute() {
-                return Err(json_error(
-                    StatusCode::BAD_REQUEST,
-                    "project root must be an absolute path",
-                ));
-            }
-            path
-        }
-    };
+fn canonical_dir_root(raw: &Path) -> Result<PathBuf, Response> {
+    if !raw.is_absolute() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "project root must be an absolute path",
+        ));
+    }
     let canonical =
-        std::fs::canonicalize(&raw).map_err(|err| fs_error("project root not found", &err))?;
+        std::fs::canonicalize(raw).map_err(|err| fs_error("project root not found", &err))?;
     let metadata =
         std::fs::metadata(&canonical).map_err(|err| fs_error("project root not found", &err))?;
     if !metadata.is_dir() {
@@ -121,6 +111,44 @@ fn canonical_project_root(
         ));
     }
     Ok(canonical)
+}
+
+fn canonical_project_root(
+    state: &WebState,
+    project: &crate::projects::Project,
+) -> Result<PathBuf, Response> {
+    let raw = match project.cwd.trim() {
+        "" => state.cwd.clone(),
+        cwd => PathBuf::from(cwd),
+    };
+    canonical_dir_root(&raw)
+}
+
+/// Resolve the file-browser root: an explicit `session_id` uses the session's effective cwd
+/// (`meta.cwd` → owning project's cwd → global cwd); otherwise the project cwd is used.
+fn resolve_file_root(
+    state: &WebState,
+    query: &HashMap<String, String>,
+) -> Result<(PathBuf, String, String), Response> {
+    let session_id = query
+        .get("session_id")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty());
+    if let Some(session_id) = session_id {
+        crate::session::validate_session_id(session_id)
+            .map_err(|err| json_error(StatusCode::BAD_REQUEST, err.to_string()))?;
+        let meta = crate::session_meta::load(&state.session_dir, session_id);
+        let raw = state.effective_session_cwd(meta.as_ref());
+        let root = canonical_dir_root(&raw)?;
+        let project_id = state.session_project_id(meta.as_ref()).unwrap_or_default();
+        let project_name = state
+            .project_name(Some(project_id.as_str()))
+            .unwrap_or_else(|| "会话工作目录".to_string());
+        return Ok((root, project_id, project_name));
+    }
+    let project = resolve_project(state, query.get("project_id").map(String::as_str))?;
+    let root = canonical_project_root(state, &project)?;
+    Ok((root, project.id, project.name))
 }
 
 /// Normalize a user-supplied relative path to `/`-separated segments without `.`/empty parts.
@@ -232,12 +260,8 @@ async fn list_files(
     State(state): State<Arc<WebState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let project = match resolve_project(&state, query.get("project_id").map(String::as_str)) {
-        Ok(project) => project,
-        Err(response) => return response,
-    };
-    let root = match canonical_project_root(&state, &project) {
-        Ok(root) => root,
+    let (root, project_id, project_name) = match resolve_file_root(&state, &query) {
+        Ok(resolved) => resolved,
         Err(response) => return response,
     };
     let rel = match normalize_rel_path(query.get("path").map(String::as_str).unwrap_or("")) {
@@ -294,8 +318,8 @@ async fn list_files(
     });
     Json(json!({
         "ok": true,
-        "project_id": project.id,
-        "project_name": project.name,
+        "project_id": project_id,
+        "project_name": project_name,
         "root": root.to_string_lossy(),
         "path": rel,
         "parent": parent_rel(&rel),
@@ -308,12 +332,8 @@ async fn read_file(
     State(state): State<Arc<WebState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let project = match resolve_project(&state, query.get("project_id").map(String::as_str)) {
-        Ok(project) => project,
-        Err(response) => return response,
-    };
-    let root = match canonical_project_root(&state, &project) {
-        Ok(root) => root,
+    let (root, _project_id, _project_name) = match resolve_file_root(&state, &query) {
+        Ok(resolved) => resolved,
         Err(response) => return response,
     };
     let rel = match normalize_rel_path(query.get("path").map(String::as_str).unwrap_or("")) {
@@ -1072,5 +1092,65 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["content"], "hi");
+    }
+
+    #[tokio::test]
+    async fn session_id_uses_effective_session_cwd() {
+        let dir = TempDir::new("files-api-session");
+        let project_root = dir.path().join("project");
+        let session_root = dir.path().join("session-root");
+        std::fs::create_dir_all(&project_root).unwrap();
+        std::fs::create_dir_all(&session_root).unwrap();
+        std::fs::write(project_root.join("project.txt"), "p").unwrap();
+        std::fs::write(session_root.join("session.txt"), "session file").unwrap();
+
+        let state = test_state(&dir, None);
+        let app = crate::web::router(Arc::clone(&state));
+        let project = create_project(&app, "Work", &project_root).await;
+        let project_id = project["id"].as_str().unwrap().to_string();
+
+        let session_id = "files-session-1";
+        let meta = crate::session_meta::SessionMeta::fresh(session_id, "t", session_root.to_string_lossy())
+            .in_project(&project_id);
+        crate::session_meta::save(&state.session_dir, &meta).unwrap();
+
+        let (status, body) = get_json(
+            &app,
+            &format!("/api/files/list?session_id={session_id}&project_id={project_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["root"],
+            std::fs::canonicalize(&session_root).unwrap().display().to_string()
+        );
+        assert_eq!(body["project_id"], project_id);
+        assert_eq!(body["project_name"], "Work");
+        let names: Vec<&str> = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["session.txt"], "session cwd wins over the project cwd: {body}");
+
+        let (status, body) = get_json(
+            &app,
+            &format!("/api/files/read?session_id={session_id}&path=session.txt"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["content"], "session file");
+
+        // Invalid session ids are rejected; a valid id without meta falls back to the
+        // owning/default project cwd instead of exposing arbitrary paths.
+        let (status, body) = get_json(&app, "/api/files/list?session_id=../evil").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, body) = get_json(&app, "/api/files/list?session_id=no-such-session").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["root"],
+            std::fs::canonicalize(dir.path()).unwrap().display().to_string()
+        );
     }
 }

@@ -113,9 +113,10 @@ async function readFileError(res: Response): Promise<string> {
   return message;
 }
 
-function buildQuery(projectId: string | null, path: string): string {
+function buildQuery(projectId: string | null, path: string, sessionId?: string): string {
   const params = new URLSearchParams();
   if (projectId) params.set("project_id", projectId);
+  if (sessionId) params.set("session_id", sessionId);
   if (path) params.set("path", path);
   const query = params.toString();
   return query ? `?${query}` : "";
@@ -139,18 +140,24 @@ async function fetchJson<T>(url: string, normalize: (raw: unknown) => T, signal?
   return normalize(raw);
 }
 
-/** GET /api/files/list — list one directory under the project's cwd. */
-export function fetchFileList(projectId: string | null, path: string, signal?: AbortSignal): Promise<FileListResponse> {
-  return fetchJson(`/api/files/list${buildQuery(projectId, path)}`, normalizeList, signal);
+/** GET /api/files/list — list one directory under the project's (or session's effective) cwd. */
+export function fetchFileList(
+  projectId: string | null,
+  path: string,
+  signal?: AbortSignal,
+  sessionId?: string,
+): Promise<FileListResponse> {
+  return fetchJson(`/api/files/list${buildQuery(projectId, path, sessionId)}`, normalizeList, signal);
 }
 
-/** GET /api/files/read — read a text file under the project's cwd (binary/oversize safe). */
+/** GET /api/files/read — read a text file under the project's (or session's effective) cwd. */
 export function fetchFileContent(
   projectId: string | null,
   path: string,
   signal?: AbortSignal,
+  sessionId?: string,
 ): Promise<FileReadResponse> {
-  return fetchJson(`/api/files/read${buildQuery(projectId, path)}`, normalizeRead, signal);
+  return fetchJson(`/api/files/read${buildQuery(projectId, path, sessionId)}`, normalizeRead, signal);
 }
 
 export function isMarkdownFile(name: string): boolean {

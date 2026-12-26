@@ -102,6 +102,7 @@ import { ChatEmpty } from "./chat-empty";
 import { ChatTrafficPanel } from "./chat-traffic-panel";
 import { ChatTranscript } from "./chat-transcript";
 import { ChatModelBadges } from "./model-selector";
+import { SessionFilesSheet } from "./session-files-sheet";
 import { SubagentBar } from "./subagent-bar";
 import { SubagentSheet } from "./subagent-sheet";
 
@@ -342,6 +343,7 @@ export function ChatPage() {
   const [retryNotice, setRetryNotice] = React.useState<RetryNotice | null>(null);
   const [browserViewOpen, setBrowserViewOpen] = React.useState(false);
   const [trafficOpen, setTrafficOpen] = React.useState(false);
+  const [filesOpen, setFilesOpen] = React.useState(false);
   const [sideTab, setSideTab] = React.useState<"traffic" | "sitemap" | "blackboard">("traffic");
   const sitemapUi = useSitemapUi();
   const prevSitemapDockNonceRef = React.useRef<number | null>(null);
@@ -2158,14 +2160,9 @@ export function ChatPage() {
             {effectiveCwd ? (
               <button
                 type="button"
-                onClick={() => {
-                  void navigator.clipboard
-                    ?.writeText(effectiveCwd)
-                    .then(() => toast.success("已复制工作目录"))
-                    .catch(() => toast.error("复制失败，请手动选择路径"));
-                }}
+                onClick={() => setFilesOpen(true)}
                 className="hidden h-5 min-w-0 shrink items-center gap-1 rounded-md border border-border/70 bg-background/70 px-1.5 font-mono text-[10px] font-normal text-muted-foreground outline-none hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring sm:inline-flex"
-                title={`当前对话工作目录：${effectiveCwd}（点击复制）`}
+                title={`当前对话工作目录：${effectiveCwd}（点击查看文件）`}
                 data-testid="chat-cwd-chip"
               >
                 <FolderGit2 className="size-3 shrink-0" aria-hidden="true" />
@@ -2457,6 +2454,14 @@ export function ChatPage() {
           </aside>
         ) : null}
       </div>
+
+      <SessionFilesSheet
+        open={filesOpen}
+        onOpenChange={setFilesOpen}
+        projectId={activeProjectId}
+        sessionId={activeId}
+        rootHint={effectiveCwd}
+      />
 
       {!isDesktopSplit ? (
         <Sheet open={trafficOpen} onOpenChange={setTrafficOpen}>

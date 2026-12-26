@@ -39,7 +39,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       }
     >
       <AppSidebar />
-      <SidebarInset className="h-svh overflow-hidden md:h-[calc(100svh-1rem)] md:ring-1 md:ring-border/70">
+      <SidebarInset className="h-svh overflow-hidden md:h-[calc(100svh-1rem)]">
         <SiteHeader onOpenCommand={() => setCommandOpen(true)} />
         <div
           className={cn(

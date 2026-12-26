@@ -2161,7 +2161,7 @@ export function ChatPage() {
         </div>
       ) : null}
       {meta ? (
-        <div className="flex shrink-0 items-center border-b bg-background/95 px-4 py-1.5 md:px-6">
+        <div className="glass-bar flex shrink-0 items-center border-b px-4 py-1.5 md:px-6">
           <div className="mx-auto flex w-full max-w-3xl items-center gap-2">
             <ChatModelBadges />
             <ProjectBadge
@@ -2330,7 +2330,7 @@ export function ChatPage() {
             ) : null}
           </div>
 
-          <div className="shrink-0 bg-background px-4 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6 md:pb-4">
+          <div className="shrink-0 bg-transparent px-4 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6 md:pb-4">
             <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
               {retryNotice ? (
                 <div
@@ -2459,7 +2459,7 @@ export function ChatPage() {
 
         {trafficOpen && isDesktopSplit ? (
           <aside
-            className="flex min-h-0 w-[400px] shrink-0 flex-col border-l bg-background xl:w-[440px] 2xl:w-[460px]"
+            className="glass-bar flex min-h-0 w-[400px] shrink-0 flex-col border-l xl:w-[440px] 2xl:w-[460px]"
             data-testid="chat-traffic-aside"
           >
             {chatSideTabsBar}

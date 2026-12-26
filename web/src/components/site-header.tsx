@@ -37,7 +37,7 @@ export function SiteHeader({ onOpenCommand }: { onOpenCommand: () => void }) {
   }, []);
 
   return (
-    <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center gap-2 border-b bg-background/95 px-3 backdrop-blur supports-[backdrop-filter]:bg-background/80 sm:px-4">
+    <header className="glass-bar sticky top-0 z-20 flex h-14 shrink-0 items-center gap-2 border-b px-3 sm:px-4">
       <SidebarTrigger className="-ml-0.5" />
       <Separator orientation="vertical" className="mr-1 h-4" />
       <Breadcrumb className="min-w-0 flex-1">

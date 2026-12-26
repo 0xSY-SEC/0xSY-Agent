@@ -36,6 +36,20 @@
   --sidebar-accent-foreground: oklch(0.205 0 0);
   --sidebar-border: oklch(0.922 0 0);
   --sidebar-ring: oklch(0.708 0 0);
+  /* Frosted glass surfaces */
+  --glass-bg: oklch(1 0 0 / 58%);
+  --glass-bg-strong: oklch(1 0 0 / 80%);
+  --glass-bar-bg: oklch(1 0 0 / 45%);
+  --glass-input-bg: oklch(1 0 0 / 42%);
+  --glass-border: oklch(1 0 0 / 70%);
+  --glass-edge: oklch(0.2 0.02 260 / 10%);
+  --glass-highlight: oklch(1 0 0 / 55%);
+  --glass-shadow: 0 8px 32px oklch(0.25 0.03 260 / 10%), 0 0 0 1px var(--glass-edge), inset 0 1px 0 oklch(1 0 0 / 65%);
+  --glass-shadow-strong:
+    0 16px 48px oklch(0.2 0.03 260 / 18%), 0 0 0 1px var(--glass-edge), inset 0 1px 0 oklch(1 0 0 / 70%);
+  --backdrop-a: oklch(0.84 0.09 250 / 55%);
+  --backdrop-b: oklch(0.88 0.08 315 / 45%);
+  --backdrop-c: oklch(0.9 0.07 190 / 42%);
 }
 
 .dark {
@@ -70,6 +84,19 @@
   --sidebar-accent-foreground: oklch(0.985 0 0);
   --sidebar-border: oklch(1 0 0 / 10%);
   --sidebar-ring: oklch(0.556 0 0);
+  /* Frosted glass surfaces */
+  --glass-bg: oklch(0.24 0.012 265 / 56%);
+  --glass-bg-strong: oklch(0.21 0.012 265 / 82%);
+  --glass-bar-bg: oklch(0.2 0.012 265 / 45%);
+  --glass-input-bg: oklch(1 0 0 / 5%);
+  --glass-border: oklch(1 0 0 / 12%);
+  --glass-edge: oklch(0 0 0 / 35%);
+  --glass-highlight: oklch(1 0 0 / 7%);
+  --glass-shadow: 0 10px 36px oklch(0 0 0 / 42%), 0 0 0 1px var(--glass-edge), inset 0 1px 0 oklch(1 0 0 / 8%);
+  --glass-shadow-strong: 0 20px 60px oklch(0 0 0 / 55%), 0 0 0 1px var(--glass-edge), inset 0 1px 0 oklch(1 0 0 / 10%);
+  --backdrop-a: oklch(0.42 0.16 265 / 42%);
+  --backdrop-b: oklch(0.4 0.14 315 / 34%);
+  --backdrop-c: oklch(0.42 0.11 195 / 30%);
 }
 
 @theme inline {
@@ -126,7 +153,13 @@
   }
 
   body {
-    @apply bg-background text-foreground;
+    @apply text-foreground;
+    background-color: var(--background);
+    background-image:
+      radial-gradient(64rem 64rem at 6% -12%, var(--backdrop-a), transparent 62%),
+      radial-gradient(56rem 56rem at 102% 0%, var(--backdrop-b), transparent 60%),
+      radial-gradient(52rem 52rem at 50% 112%, var(--backdrop-c), transparent 62%);
+    background-attachment: fixed;
     font-feature-settings:
       "rlig" 1,
       "calt" 1;
@@ -156,6 +189,50 @@
 
   .scrollbar-thin::-webkit-scrollbar-track {
     background: transparent;
+  }
+}
+
+/* Frosted glass surfaces: main panel, cards, sidebar, overlays and controls.
+   Declared outside @layer so they win over Tailwind utility backgrounds. */
+.glass,
+.glass-strong {
+  background-color: var(--glass-bg);
+  background-image: linear-gradient(135deg, var(--glass-highlight), transparent 58%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow);
+  @apply backdrop-blur-lg backdrop-saturate-150;
+}
+
+.glass-strong {
+  background-color: var(--glass-bg-strong);
+  box-shadow: var(--glass-shadow-strong);
+  @apply backdrop-blur-2xl backdrop-saturate-150;
+}
+
+.glass-bar {
+  background-color: var(--glass-bar-bg);
+  border-color: var(--glass-border);
+  @apply backdrop-blur-lg backdrop-saturate-150;
+}
+
+.glass-input {
+  background-color: var(--glass-input-bg);
+  border-color: var(--glass-border);
+  @apply backdrop-blur-md;
+}
+
+.glass-overlay {
+  background-color: oklch(0.1 0.01 260 / 32%);
+  @apply backdrop-blur-sm;
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .glass {
+    background-color: color-mix(in oklab, var(--card) 88%, transparent);
+  }
+
+  .glass-strong {
+    background-color: var(--card);
   }
 }
 

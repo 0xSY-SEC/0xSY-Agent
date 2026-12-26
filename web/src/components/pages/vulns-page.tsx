@@ -1389,7 +1389,7 @@ export function VulnsPage() {
                 </section>
               </div>
 
-              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-background px-4 py-3">
+              <div className="glass-bar flex shrink-0 flex-wrap items-center justify-between gap-2 border-t px-4 py-3">
                 <div className="flex flex-wrap items-center gap-1" data-testid="vulns-verdict-edit">
                   <span className="mr-1 text-[11px] text-muted-foreground">标记为</span>
                   {VULN_VERDICTS.map((verdict) => {

@@ -305,7 +305,7 @@ flowchart TD
 
 ## Web 控制台与页面
 
-基于 shadcn 官方 Dashboard 风格搭建的多模块控制台，深浅色主题跟随 `next-themes`，`Ctrl+K` 打开命令面板快速跳转。
+基于 shadcn 官方 Dashboard 风格搭建的多模块控制台，深浅色主题跟随 `next-themes`，`Ctrl+K` 打开命令面板快速跳转。界面采用**磨砂玻璃（Glassmorphism）**视觉：主面板与侧栏为半透明磨砂背景（`backdrop-filter` 模糊 + 饱和度增强 + 渐变高光/描边），卡片、弹窗、抽屉、下拉/选择/命令面板、输入框等 UI 模块统一为玻璃质感（`globals.css` 中 `--glass-*` 令牌与 `.glass` / `.glass-strong` / `.glass-bar` / `.glass-input` / `.glass-overlay` 工具类，深色/浅色两套配色，并在不支持 `backdrop-filter` 的浏览器自动回退为不透明背景）；同时适配手机与平板（`width=device-width` viewport、<768px 侧栏切换为抽屉、响应式网格/全宽详情抽屉/表格横向滚动）。
 
 | 路由 | 模块 | 主要功能 |
 |---|---|---|

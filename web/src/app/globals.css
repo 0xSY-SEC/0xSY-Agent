@@ -37,19 +37,21 @@
   --sidebar-border: oklch(0.922 0 0);
   --sidebar-ring: oklch(0.708 0 0);
   /* Frosted glass surfaces */
-  --glass-bg: oklch(1 0 0 / 58%);
-  --glass-bg-strong: oklch(1 0 0 / 80%);
-  --glass-bar-bg: oklch(1 0 0 / 45%);
-  --glass-input-bg: oklch(1 0 0 / 42%);
-  --glass-border: oklch(1 0 0 / 70%);
-  --glass-edge: oklch(0.2 0.02 260 / 10%);
-  --glass-highlight: oklch(1 0 0 / 55%);
-  --glass-shadow: 0 8px 32px oklch(0.25 0.03 260 / 10%), 0 0 0 1px var(--glass-edge), inset 0 1px 0 oklch(1 0 0 / 65%);
+  --glass-bg: oklch(1 0 0 / 42%);
+  --glass-bg-strong: oklch(1 0 0 / 76%);
+  --glass-bar-bg: oklch(1 0 0 / 34%);
+  --glass-input-bg: oklch(1 0 0 / 32%);
+  --glass-border: oklch(1 0 0 / 90%);
+  --glass-edge: oklch(0.32 0.07 265 / 18%);
+  --glass-highlight: oklch(1 0 0 / 78%);
+  --glass-shadow: 0 12px 40px oklch(0.3 0.09 265 / 18%), 0 0 0 1px var(--glass-edge), inset 0 1px 0 oklch(1 0 0 / 88%);
   --glass-shadow-strong:
-    0 16px 48px oklch(0.2 0.03 260 / 18%), 0 0 0 1px var(--glass-edge), inset 0 1px 0 oklch(1 0 0 / 70%);
-  --backdrop-a: oklch(0.84 0.09 250 / 55%);
-  --backdrop-b: oklch(0.88 0.08 315 / 45%);
-  --backdrop-c: oklch(0.9 0.07 190 / 42%);
+    0 22px 64px oklch(0.25 0.1 265 / 30%), 0 0 0 1px var(--glass-edge), inset 0 1px 0 oklch(1 0 0 / 92%);
+  --backdrop-a: oklch(0.68 0.19 255 / 80%);
+  --backdrop-b: oklch(0.72 0.19 315 / 72%);
+  --backdrop-c: oklch(0.78 0.15 190 / 68%);
+  --backdrop-d: oklch(0.8 0.17 55 / 52%);
+  --backdrop-grid: oklch(0.32 0.06 265 / 14%);
 }
 
 .dark {
@@ -85,18 +87,20 @@
   --sidebar-border: oklch(1 0 0 / 10%);
   --sidebar-ring: oklch(0.556 0 0);
   /* Frosted glass surfaces */
-  --glass-bg: oklch(0.24 0.012 265 / 56%);
-  --glass-bg-strong: oklch(0.21 0.012 265 / 82%);
-  --glass-bar-bg: oklch(0.2 0.012 265 / 45%);
-  --glass-input-bg: oklch(1 0 0 / 5%);
-  --glass-border: oklch(1 0 0 / 12%);
-  --glass-edge: oklch(0 0 0 / 35%);
-  --glass-highlight: oklch(1 0 0 / 7%);
-  --glass-shadow: 0 10px 36px oklch(0 0 0 / 42%), 0 0 0 1px var(--glass-edge), inset 0 1px 0 oklch(1 0 0 / 8%);
-  --glass-shadow-strong: 0 20px 60px oklch(0 0 0 / 55%), 0 0 0 1px var(--glass-edge), inset 0 1px 0 oklch(1 0 0 / 10%);
-  --backdrop-a: oklch(0.42 0.16 265 / 42%);
-  --backdrop-b: oklch(0.4 0.14 315 / 34%);
-  --backdrop-c: oklch(0.42 0.11 195 / 30%);
+  --glass-bg: oklch(0.2 0.02 265 / 44%);
+  --glass-bg-strong: oklch(0.17 0.02 265 / 72%);
+  --glass-bar-bg: oklch(0.17 0.02 265 / 36%);
+  --glass-input-bg: oklch(1 0 0 / 7%);
+  --glass-border: oklch(1 0 0 / 24%);
+  --glass-edge: oklch(0 0 0 / 55%);
+  --glass-highlight: oklch(1 0 0 / 16%);
+  --glass-shadow: 0 14px 44px oklch(0 0 0 / 58%), 0 0 0 1px var(--glass-edge), inset 0 1px 0 oklch(1 0 0 / 18%);
+  --glass-shadow-strong: 0 24px 72px oklch(0 0 0 / 68%), 0 0 0 1px var(--glass-edge), inset 0 1px 0 oklch(1 0 0 / 22%);
+  --backdrop-a: oklch(0.5 0.24 265 / 68%);
+  --backdrop-b: oklch(0.48 0.22 315 / 58%);
+  --backdrop-c: oklch(0.52 0.17 195 / 52%);
+  --backdrop-d: oklch(0.55 0.18 55 / 30%);
+  --backdrop-grid: oklch(1 0 0 / 8%);
 }
 
 @theme inline {
@@ -156,9 +160,17 @@
     @apply text-foreground;
     background-color: var(--background);
     background-image:
-      radial-gradient(64rem 64rem at 6% -12%, var(--backdrop-a), transparent 62%),
-      radial-gradient(56rem 56rem at 102% 0%, var(--backdrop-b), transparent 60%),
-      radial-gradient(52rem 52rem at 50% 112%, var(--backdrop-c), transparent 62%);
+      radial-gradient(var(--backdrop-grid) 1px, transparent 1.4px),
+      radial-gradient(60rem 60rem at 0% -8%, var(--backdrop-a), transparent 66%),
+      radial-gradient(54rem 54rem at 104% 4%, var(--backdrop-b), transparent 64%),
+      radial-gradient(56rem 56rem at 46% 116%, var(--backdrop-c), transparent 66%),
+      radial-gradient(40rem 40rem at 86% 88%, var(--backdrop-d), transparent 60%);
+    background-size:
+      22px 22px,
+      auto,
+      auto,
+      auto,
+      auto;
     background-attachment: fixed;
     font-feature-settings:
       "rlig" 1,

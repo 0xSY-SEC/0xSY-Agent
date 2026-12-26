@@ -9,7 +9,7 @@
 //! Live mutations are broadcast on a bounded channel as [`VulnStreamEvent`] frames
 //! (`{"type":"vulns","action":"new"|"update"|"delete"|"clear","item":...,"id":...}`).
 
-use crate::traffic::{TrafficDetail, TrafficSummary, now_unix_ms};
+use crate::traffic::{BodyEncoding, TrafficDetail, TrafficSummary, base64_decode, now_unix_ms};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
@@ -41,6 +41,184 @@ pub fn minimal_curl_poc(method: &str, url: &str) -> String {
         method,
         crate::traffic::export::shell_single_quote(url.trim())
     )
+}
+
+/// Request path (+ query) derived from a URL when the summary lacks a usable `path`.
+fn http_path_from_url(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    match rest.find(['/', '?', '#']) {
+        Some(idx) => {
+            let tail = &rest[idx..];
+            let tail = tail.split('#').next().unwrap_or(tail);
+            if tail.is_empty() || tail == "?" {
+                "/".to_string()
+            } else if tail.starts_with('?') {
+                format!("/{tail}")
+            } else {
+                tail.to_string()
+            }
+        }
+        None => "/".to_string(),
+    }
+}
+
+/// Query string (without `?`) from a URL, when present and non-empty.
+fn http_query_from_url(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let no_frag = rest.split('#').next().unwrap_or(rest);
+    let (_, query) = no_frag.split_once('?')?;
+    (!query.is_empty()).then(|| query.to_string())
+}
+
+/// Host (with optional port) derived from a URL when the captured headers lack `Host`.
+fn http_host_from_url(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map(|(_, host)| host).unwrap_or(authority);
+    authority.trim().to_string()
+}
+
+/// Whether a stored PoC looks like one the system generated automatically (minimal curl,
+/// captured-traffic curl, or a raw HTTP request packet), as opposed to a hand-written script.
+/// Only auto-generated PoCs are upgraded in place by the backfill endpoint; manual/scripted
+/// PoCs are preserved.
+pub fn poc_looks_auto_generated(poc: &str) -> bool {
+    let trimmed = poc.trim_start();
+    if trimmed.is_empty()
+        || trimmed.starts_with("# 手动记录：")
+        || trimmed.starts_with("# NOTE:")
+        || trimmed.starts_with("curl ")
+    {
+        return true;
+    }
+    // Raw HTTP/1.1 request packet: first line is `METHOD path HTTP/1.1`.
+    let first_line = trimmed.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let (Some(method), Some(path), Some(version), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    method.bytes().all(|b| b.is_ascii_uppercase())
+        && path.starts_with('/')
+        && version.starts_with("HTTP/1.")
+}
+
+/// Build a raw HTTP/1.1 request packet from a captured traffic entry that can be pasted
+/// directly into Burp Suite Repeater / Yakit Repeater: request line, headers (with `Host` and
+/// an accurate `Content-Length`), a blank line and the request body.
+///
+/// Returns `None` when no pasteable packet can be built: no captured request, an incomplete or
+/// unavailable body, an undecodable/non-UTF-8/binary (NUL-containing) body, or a truncated
+/// capture. Callers fall back to [`curl_poc_from_detail`] in that case.
+pub fn http_request_poc_from_detail(detail: &TrafficDetail) -> Option<String> {
+    let req = detail.request.as_ref()?;
+    if req.body_unavailable || req.body_partial {
+        return None;
+    }
+    let method = {
+        let m = detail.summary.method.trim().to_ascii_uppercase();
+        if m.is_empty() { "GET".to_string() } else { m }
+    };
+    let mut path = {
+        let raw = detail.summary.path.trim();
+        if raw.is_empty() || raw.starts_with("http://") || raw.starts_with("https://") {
+            http_path_from_url(&detail.summary.url)
+        } else if raw.starts_with('/') {
+            raw.to_string()
+        } else {
+            format!("/{raw}")
+        }
+    };
+    // Ensure the request target carries the query string even if the stored path omitted it.
+    if !path.contains('?')
+        && let Some(query) = http_query_from_url(&detail.summary.url)
+    {
+        path.push('?');
+        path.push_str(&query);
+    }
+    // Decode the request body; binary or non-UTF-8 bodies cannot be embedded in a text packet.
+    let body_text: Option<String> = match (&req.body, req.body_encoding) {
+        (Some(raw), _) if raw.is_empty() => None,
+        (Some(raw), BodyEncoding::Text) => {
+            if raw.contains('\0') {
+                return None;
+            }
+            Some(raw.clone())
+        }
+        (Some(raw), BodyEncoding::Base64) => {
+            let bytes = base64_decode(raw).ok()?;
+            if bytes.is_empty() {
+                None
+            } else {
+                let text = String::from_utf8(bytes).ok()?;
+                if text.contains('\0') {
+                    return None;
+                }
+                Some(text)
+            }
+        }
+        (None, _) => None,
+    };
+
+    let mut headers: Vec<String> = Vec::new();
+    let mut host: Option<String> = None;
+    for (name, value) in &req.headers {
+        let name = name.trim();
+        if name.is_empty() || name.starts_with(':') {
+            continue;
+        }
+        // Content-Length is recomputed from the body; a captured chunked encoding header would
+        // make an unchunked raw packet invalid, so both are replaced by an exact length.
+        if name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+        {
+            continue;
+        }
+        let clean = value.replace(['\r', '\n'], " ");
+        let line = format!("{name}: {}", clean.trim());
+        if name.eq_ignore_ascii_case("host") {
+            host = Some(line);
+        } else {
+            headers.push(line);
+        }
+    }
+    let host = host.or_else(|| {
+        let from_url = http_host_from_url(&detail.summary.url);
+        let host = if from_url.is_empty() {
+            detail.summary.host.trim().to_string()
+        } else {
+            from_url
+        };
+        (!host.is_empty()).then(|| format!("Host: {host}"))
+    });
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!("{method} {path} HTTP/1.1"));
+    if let Some(host) = host {
+        lines.push(host);
+    }
+    lines.extend(headers);
+    if let Some(body) = &body_text {
+        lines.push(format!("Content-Length: {}", body.len()));
+    }
+    let mut out = lines.join("\r\n");
+    out.push_str("\r\n\r\n");
+    if let Some(body) = body_text {
+        out.push_str(&body);
+    }
+    Some(out)
+}
+
+/// Build a directly reproducible PoC from a captured traffic entry: prefer a raw HTTP/1.1
+/// request packet ([`http_request_poc_from_detail`], pasteable into Burp Repeater / Yakit and
+/// other HTTP clients); fall back to a runnable curl command ([`curl_poc_from_detail`]) when no
+/// text HTTP packet can be built (missing/partial/binary body).
+pub fn repro_poc_from_detail(detail: &TrafficDetail) -> String {
+    http_request_poc_from_detail(detail).unwrap_or_else(|| curl_poc_from_detail(detail))
 }
 
 /// Build a directly reproducible curl PoC from a captured traffic entry (method, URL, request
@@ -1038,6 +1216,43 @@ impl VulnStore {
             let Some(poc) = build(record).and_then(|value| clean_opt(Some(value))) else {
                 continue;
             };
+            record.poc = Some(poc);
+            changed.push(record.clone());
+        }
+        if !changed.is_empty() {
+            persist_records(&self.persist_path, &guard.records);
+        }
+        drop(guard);
+        for record in &changed {
+            self.emit("update", Some(record.clone()), Some(record.id));
+        }
+        changed.len()
+    }
+
+    /// Refresh/upgrade PoCs across the whole library in a single pass.
+    ///
+    /// `build` receives every record and returns the PoC it should have now (or `None` to leave
+    /// it alone). A record is only rewritten when the generated value differs from the stored
+    /// one, so repeated calls are idempotent and return `0`. `updated_at` is not changed so
+    /// library ordering stays stable. The file is rewritten once; every changed record is
+    /// broadcast as an `update` event. Returns the number of updated records.
+    pub fn refresh_poc<F>(&self, mut build: F) -> usize
+    where
+        F: FnMut(&VulnRecord) -> Option<String>,
+    {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut changed: Vec<VulnRecord> = Vec::new();
+        for record in guard.records.iter_mut() {
+            let Some(poc) = build(record).and_then(|value| clean_opt(Some(value))) else {
+                continue;
+            };
+            if record
+                .poc
+                .as_deref()
+                .is_some_and(|existing| existing.trim() == poc.trim())
+            {
+                continue;
+            }
             record.poc = Some(poc);
             changed.push(record.clone());
         }
@@ -2112,6 +2327,17 @@ mod tests {
         assert!(poc.contains("--data-raw 'user=admin'\\''--pass'"), "{poc}");
         assert!(poc.contains("'http://10.0.0.5/login?next=/'"), "{poc}");
 
+        // Preferred PoC is a raw HTTP/1.1 request packet (Burp Repeater / Yakit pasteable).
+        let http = http_request_poc_from_detail(&detail).expect("raw HTTP packet");
+        assert!(http.starts_with("POST /login?next=/ HTTP/1.1\r\n"), "{http:?}");
+        assert!(http.contains("\r\nHost: app.target.test\r\n"), "{http:?}");
+        assert!(http.contains("\r\nContent-Type: application/x-www-form-urlencoded\r\n"), "{http:?}");
+        assert!(http.contains("\r\nCookie: sid=abc\r\n"), "{http:?}");
+        assert!(http.contains("\r\nContent-Length: 17\r\n"), "{http:?}");
+        assert_eq!(http.matches("Content-Length").count(), 1, "length recomputed once: {http:?}");
+        assert!(http.ends_with("\r\n\r\nuser=admin'--pass"), "{http:?}");
+        assert_eq!(repro_poc_from_detail(&detail), http);
+
         // Minimal PoC for manual records + explicit PoC is preserved.
         let minimal = minimal_curl_poc("post", "https://target.test/api?id=1");
         assert!(minimal.contains("curl -i -sS -X POST 'https://target.test/api?id=1'"), "{minimal}");
@@ -2141,6 +2367,193 @@ mod tests {
             .unwrap();
         assert_eq!(cleared.poc, None);
 
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn http_request_packet_edge_cases_and_curl_fallback() {
+        use crate::traffic::{BodyEncoding, TrafficBody, TrafficState, TrafficSummary};
+
+        fn detail_with(
+            method: &str,
+            url: &str,
+            host: &str,
+            path: &str,
+            headers: BTreeMap<String, String>,
+            body: Option<String>,
+            encoding: BodyEncoding,
+            partial: bool,
+            unavailable: bool,
+        ) -> TrafficDetail {
+            TrafficDetail {
+                summary: TrafficSummary {
+                    id: 9,
+                    key: "k9".into(),
+                    time: 1_700_000_000_000,
+                    method: method.into(),
+                    url: url.into(),
+                    host: host.into(),
+                    path: path.into(),
+                    status: Some(200),
+                    status_text: None,
+                    mime: None,
+                    size: 0,
+                    body_bytes: 0,
+                    wire_bytes: 0,
+                    duration_ms: None,
+                    ttfb_ms: None,
+                    resource_type: None,
+                    state: TrafficState::Complete,
+                    session_id: None,
+                    project_id: None,
+                    instance_key: None,
+                    source: "browser".into(),
+                    owner: None,
+                    tab_id: None,
+                },
+                request: Some(TrafficBody {
+                    headers,
+                    body,
+                    body_encoding: encoding,
+                    body_truncated: false,
+                    body_unavailable: unavailable,
+                    body_partial: partial,
+                }),
+                response: None,
+                error: None,
+                frames: Vec::new(),
+                replayed_from: None,
+            }
+        }
+
+        // Base64-encoded UTF-8 body is decoded and embedded; pseudo-headers dropped, Host
+        // derived from URL when missing, path from URL when empty.
+        let b64 = "YT0xJmI9Mg=="; // "a=1&b=2"
+        let d = detail_with(
+            "post",
+            "https://api.target.test:8443/v1/items?id=7#frag",
+            "",
+            "",
+            BTreeMap::from([
+                (":authority".into(), "ignored".into()),
+                ("X-Test".into(), "1".into()),
+                ("Transfer-Encoding".into(), "chunked".into()),
+            ]),
+            Some(b64.into()),
+            BodyEncoding::Base64,
+            false,
+            false,
+        );
+        let http = http_request_poc_from_detail(&d).expect("text base64 body → HTTP packet");
+        assert!(http.starts_with("POST /v1/items?id=7 HTTP/1.1\r\n"), "{http:?}");
+        assert!(http.contains("\r\nHost: api.target.test:8443\r\n"), "{http:?}");
+        assert!(http.contains("\r\nX-Test: 1\r\n"), "{http:?}");
+        assert!(!http.contains("authority"), "pseudo headers dropped: {http:?}");
+        assert!(!http.contains("Transfer-Encoding"), "replaced by Content-Length: {http:?}");
+        assert!(http.contains("\r\nContent-Length: 7\r\n"), "{http:?}");
+        assert!(http.ends_with("\r\n\r\na=1&b=2"), "{http:?}");
+
+        // GET without body has no Content-Length and ends with the blank line.
+        let get = detail_with(
+            "GET",
+            "https://target.test/a",
+            "target.test",
+            "/a",
+            BTreeMap::from([("Host".into(), "target.test".into())]),
+            None,
+            BodyEncoding::Text,
+            false,
+            false,
+        );
+        let http = http_request_poc_from_detail(&get).expect("GET packet");
+        assert_eq!(http, "GET /a HTTP/1.1\r\nHost: target.test\r\n\r\n");
+        assert!(!http.contains("Content-Length"));
+
+        // Binary / non-UTF-8 / NUL bodies, partial or unavailable captures cannot be pasted as
+        // text → HTTP packet is None and repro falls back to curl with a warning when needed.
+        let binary_b64 = "AP8="; // [0x00, 0xff]
+        let cases = [
+            (Some(binary_b64.into()), BodyEncoding::Base64, false, false),
+            (Some("a=1\u{0}b=2".into()), BodyEncoding::Text, false, false),
+            (Some("a=1".into()), BodyEncoding::Text, true, false),
+            (Some("a=1".into()), BodyEncoding::Text, false, true),
+        ];
+        for (body, encoding, partial, unavailable) in cases {
+            let d = detail_with(
+                "POST",
+                "https://target.test/up",
+                "target.test",
+                "/up",
+                BTreeMap::from([("Host".into(), "target.test".into())]),
+                body,
+                encoding,
+                partial,
+                unavailable,
+            );
+            assert!(http_request_poc_from_detail(&d).is_none(), "binary/partial body must fall back");
+            let repro = repro_poc_from_detail(&d);
+            assert!(repro.contains("curl -X 'POST'"), "{repro:?}");
+            if partial || unavailable {
+                assert!(repro.starts_with("# NOTE:"), "incomplete capture warns: {repro:?}");
+            }
+        }
+
+        // No captured request at all → no HTTP packet; curl fallback notes the missing detail.
+        let mut no_req = detail_with(
+            "GET",
+            "https://target.test/x",
+            "target.test",
+            "/x",
+            BTreeMap::new(),
+            None,
+            BodyEncoding::Text,
+            false,
+            false,
+        );
+        no_req.request = None;
+        assert!(http_request_poc_from_detail(&no_req).is_none());
+        assert!(repro_poc_from_detail(&no_req).starts_with("# NOTE:"));
+
+        // Auto-generated PoC detection (used to upgrade legacy curl PoCs in place).
+        assert!(poc_looks_auto_generated("# 手动记录：...\ncurl -i -sS -X GET 'https://x.test'"));
+        assert!(poc_looks_auto_generated("curl -X 'POST' 'https://x.test'"));
+        assert!(poc_looks_auto_generated("POST /login HTTP/1.1\r\nHost: x.test\r\n\r\n"));
+        assert!(!poc_looks_auto_generated("#!/usr/bin/env python3\nprint('exploit')"));
+        assert!(!poc_looks_auto_generated("import requests\nrequests.get('https://x.test')"));
+    }
+
+    #[test]
+    fn refresh_poc_upgrades_changed_values_and_is_idempotent() {
+        let path = temp_path("refresh-poc");
+        let store = VulnStore::new(Some(path.clone()));
+        let snapshot = snap("https://target.test/a", "GET", "/a", None, None);
+        let mut legacy = new_vuln(1, "sqli", "confirmed");
+        legacy.poc = Some("# 手动记录：旧 curl".into());
+        store.add_or_update(legacy, snapshot.clone()).unwrap();
+        let mut manual = new_vuln(2, "xss", "confirmed");
+        manual.poc = Some("#!/bin/sh\necho custom".into());
+        store.add_or_update(manual, snapshot).unwrap();
+        let updated_at_before = store.get(1).unwrap().updated_at;
+
+        let upgraded = "GET /a HTTP/1.1\r\nHost: target.test\r\n\r\n";
+        let updated = store.refresh_poc(|record| {
+            if record.id == 1 {
+                Some(upgraded.into())
+            } else {
+                None
+            }
+        });
+        assert_eq!(updated, 1);
+        assert_eq!(store.get(1).unwrap().poc.as_deref(), Some(upgraded));
+        assert_eq!(store.get(1).unwrap().updated_at, updated_at_before, "updated_at stays stable");
+        assert_eq!(store.get(2).unwrap().poc.as_deref(), Some("#!/bin/sh\necho custom"));
+
+        let reloaded = VulnStore::new(Some(path.clone()));
+        assert_eq!(reloaded.get(1).unwrap().poc.as_deref(), Some(upgraded));
+
+        // Same candidate → no rewrite.
+        let again = store.refresh_poc(|record| (record.id == 1).then(|| upgraded.to_string()));
+        assert_eq!(again, 0);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

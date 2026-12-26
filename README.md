@@ -105,10 +105,10 @@ flowchart LR
 - **对话内嵌 + 一键分析**：流量面板内嵌在 `/chat/` 右侧分栏（窄屏自动抽屉），实时计数徽章不中断对话；「发给 Agent 分析」一键把抓到的响应体转成附件交给模型分析。
 
 ### 4. 漏洞库与 AI 测试结论沉淀
-- **AI 自己写标注**：内置工具 `traffic_annotate`（以及 `traffic_replay` 可选 `annotate` / `annotate_target`）把漏洞类型（SQL 注入、XSS、SSRF、IDOR/越权、认证绕过、命令注入、路径穿越、文件上传、信息泄露、CSRF、其他）、结论（已确认 / 可疑 / 未发现 / 跳过）、参数、Payload、**可直接复现的 PoC**、证据说明写入漏洞库；固定枚举 + 按 `(traffic_id, category)` upsert，`related_traffic_ids` 关联重放请求。`poc` 优先使用模型传入的完整 curl/HTTP 请求或脚本；未传时 `traffic_id` 模式自动从抓包请求生成完整 curl（含方法、URL、请求头/Cookie/请求体与 Host，二进制 body 走 base64 管道），url 模式生成最小 curl 并提示补全；`POST/PATCH /api/vulns` 同样支持 `poc`；`POST /api/vulns/backfill-poc` 为旧记录批量补生成 PoC（优先用关联抓包生成完整 curl，其次按记录 url/method 生成最小 curl，无法补的跳过，幂等、可重复调用）。
+- **AI 自己写标注**：内置工具 `traffic_annotate`（以及 `traffic_replay` 可选 `annotate` / `annotate_target`）把漏洞类型（SQL 注入、XSS、SSRF、IDOR/越权、认证绕过、命令注入、路径穿越、文件上传、信息泄露、CSRF、其他）、结论（已确认 / 可疑 / 未发现 / 跳过）、参数、Payload、**可直接复现的 PoC**、证据说明写入漏洞库；固定枚举 + 按 `(traffic_id, category)` upsert，`related_traffic_ids` 关联重放请求。`poc` 优先使用模型传入的原始 HTTP/1.1 请求报文（可直接粘贴到 Burp Repeater / Yakit 重放）；未传时 `traffic_id` 模式自动从抓包请求生成**原始 HTTP 请求报文**（请求行 `METHOD /path?query HTTP/1.1` + `Host` + 原始请求头 + 按实际 body 重算的 `Content-Length` + 空行 + 请求体，CRLF 分隔；text/可解码为 UTF-8 的 base64 body 直接嵌入），仅在无法构造文本报文（无请求详情、body 不完整/未捕获、二进制/非 UTF-8/含 NUL）时才退回完整 curl（含方法、URL、请求头/Cookie/请求体与 Host，二进制 body 走 base64 管道）；url 手动模式生成最小 curl 并提示补全；`POST/PATCH /api/vulns` 同样支持 `poc`；`POST /api/vulns/backfill-poc` 为旧记录补生成/升级 PoC（关联抓包优先升级为 HTTP 报文，仅有旧自动 curl 且抓包可构造报文时原地替换，手写 PoC 保留，无抓包且为空时按 url/method 补最小 curl，其余跳过，幂等、可重复调用）。
 - **无抓包记录也能入库（url 模式）**：`traffic_annotate` 的 `traffic_id` 可选，无 id 时传 `url`（可选 `method` 默认 GET、`path`）即可记录——子 Agent 用 `bash` / `curl` 测出的漏洞也能入库；按 `method+url+category+param` FNV-1a 合成确定性 id（≥ `MANUAL_TRAFFIC_ID_BASE = 1_000_000_000_000`，< 2^53）幂等 upsert，`POST /api/vulns` 同样支持 url 模式；前端对手动记录显示「手动记录」。
 - **流量页即时可见**：流量表格请求路径后显示 `SQL 注入·确认`、`XSS·可疑` 等徽标；工具栏按结论/类型筛选（含「跳过」与「未测试」），详情抽屉新增「AI 测试记录」卡片。
-- **漏洞库页面 `/vulns/`**：侧栏「漏洞库」，实时 SSE 看板统计全部/已确认/可疑/未发现/跳过与各类型数量（分面计数：选类型不影响其它类型计数、选结论不影响类型分布）；支持结论/类型/会话/项目/未归属/关键词筛选、详情抽屉查看完整证据（含独立的「PoC（可直接复现）」代码块与一键复制）与关联请求、改结论与删除；流量详情/对话内的漏洞标注卡片同样展示可复制的 PoC；数据持久化在 `<OXSY_HOME>/vulns/vulns.jsonl`，清空流量不会删除漏洞库记录。
+- **漏洞库页面 `/vulns/`**：侧栏「漏洞库」，实时 SSE 看板统计全部/已确认/可疑/未发现/跳过与各类型数量（分面计数：选类型不影响其它类型计数、选结论不影响类型分布）；支持结论/类型/会话/项目/未归属/关键词筛选、详情抽屉查看完整证据（含独立的「PoC（HTTP 报文 / curl，可直接粘贴到 Burp / Yakit 重放）」代码块与一键复制）与关联请求、改结论与删除；流量详情/对话内的漏洞标注卡片同样展示可复制的 PoC；数据持久化在 `<OXSY_HOME>/vulns/vulns.jsonl`，清空流量不会删除漏洞库记录。
 - **REST / SSE**：`GET /api/vulns`（过滤 + 分页 + `counts` / `categories` 分面 + `unassigned`）、`POST/PATCH/DELETE /api/vulns/{id}`（`POST` 需 `traffic_id` 或 `url`；修改 category 时同 `(traffic_id, category)` 冲突或合成 manual id 返回 409）、`GET /api/vulns/stream` 实时事件。
 
 ### 5. 浏览器 JS URL 路径路线图（Site Map）
@@ -293,7 +293,7 @@ flowchart TD
 | 17 | `web_search` | 多源联网搜索（Parallel/Exa/AnySearch 免 Key + Tavily/Brave/SearXNG 配 Key），支持 `domains`/`exclude_domains`/`site:`/`recency`/`mode(failover/merge)`，带熔断与域名防截胡 |
 | 18 | `web_fetch` | 网页抓取（GitHub/X/arXiv/公众号专用解析 + 本地正文提取 + BM25 `objective` 抽取 + `offset` 分页 + ETag 缓存 + 远程 reader 与浏览器池兜底），`include_images` 可附图给模型看 |
 | 19 | `site_map` | 路径路线图只读查询：`overview` / `list_groups`（按 `prefix` 目录聚合下钻）/ `list_endpoints`（`source="js_only"` 找仅在 JS 出现的隐藏接口）/ `list_scripts` / `endpoint_context`（来源 JS 代码片段）；24KB 输出上限，默认按会话隔离 |
-| 20 | `traffic_annotate` | 记录 AI 对某条请求的安全测试结论：`traffic_id`（可选）或 `url`（+ 可选 `method` 默认 GET、`path`，用于未进抓包的手动测试，合成确定性 id 幂等 upsert）+ `category`（`sqli/xss/ssrf/idor/auth_bypass/cmd_injection/path_traversal/upload/info_leak/csrf/other`）+ `verdict`（`confirmed/suspected/not_vulnerable/skipped`），可带 `confidence/param/payload/poc/note/related_traffic_ids`；`poc` 为可直接复现的 curl/脚本（`traffic_id` 模式缺省自动从抓包生成完整 curl，url 模式自动补最小 curl）；按 `(traffic_id, category)` upsert 并持久化到 `<OXSY_HOME>/vulns/vulns.jsonl` |
+| 20 | `traffic_annotate` | 记录 AI 对某条请求的安全测试结论：`traffic_id`（可选）或 `url`（+ 可选 `method` 默认 GET、`path`，用于未进抓包的手动测试，合成确定性 id 幂等 upsert）+ `category`（`sqli/xss/ssrf/idor/auth_bypass/cmd_injection/path_traversal/upload/info_leak/csrf/other`）+ `verdict`（`confirmed/suspected/not_vulnerable/skipped`），可带 `confidence/param/payload/poc/note/related_traffic_ids`；`poc` 优先为可直接粘贴到 Burp / Yakit 的原始 HTTP/1.1 请求报文，无法构造时报文才退回 curl/脚本（`traffic_id` 模式缺省自动从抓包生成 HTTP 报文或 curl，url 模式自动补最小 curl）；按 `(traffic_id, category)` upsert 并持久化到 `<OXSY_HOME>/vulns/vulns.jsonl` |
 | 21 | `update_plan` | 主 Agent 维护编号任务计划（仅主 Agent 可用）：`plan` 为完整有序步骤数组（每项 `step`、`status: pending/in_progress/completed`、可选 `note`），每次调用整体替换（`plan: []` 清空）；最多 50 步、最多一个 `in_progress`；发出 `plan` SSE 事件并持久化到 `<session_dir>/<session_id>.plan.json`，前端子 Agent 胶囊与弹层展示 1..N 清单、当前进行中步骤与完成进度 |
 | 22 | `update_topology` | 主 Agent 维护会话网络/攻击拓扑（仅主 Agent 可用）：`nodes` 按 `id` 增量 upsert（`kind`: domain/dc/host/network/user/group/credential/vuln/flag/other；可选 `ip`/`hostname`/`domain`/`os`/`services`/`status`/`notes`/`tags`），`edges` 按 `(from, to, label)` 增量 upsert（`kind`: attack/network/membership/trust/other；`status`: confirmed/potential/attempted/failed），支持 `remove_nodes` / `remove_edges` / `clear` / `title`；发出 `topology` SSE 事件并持久化到 `<session_dir>/<session_id>.topology.json`，前端路径图「网络拓扑」视图渲染交互拓扑图 |
 | 23 | `blackboard` | 会话共享黑板（主 Agent 与所有子 Agent 可用）：`action`: `post`（按 `key` upsert；`title`/`content`/`kind`/`tags`，记录 author/updated_by/version）/ `read`（`key`）/ `list`（`kind`/`limit`/`full`/`since_version`）/ `search`（`query`）/ `delete`（`key`）/ `clear`（仅主 Agent）；持久化 `<session_dir>/<session_id>.blackboard.json`（进程级锁并发安全、最多 200 条、正文 ≤20000 字），`GET /api/sessions/{id}/blackboard` 只读查看，对话侧栏「黑板」页签展示 |
@@ -584,7 +584,7 @@ cd ..
 ## 测试与验收
 
 ```bash
-# 1. Rust 全量单元与集成测试（当前主干 1141 lib + 4 bin = 1145 测试全绿，全部离线 mock 不依赖外网）
+# 1. Rust 全量单元与集成测试（当前主干 1143 lib + 4 bin = 1147 测试全绿，全部离线 mock 不依赖外网）
 cargo test
 
 # 2. Sidecar Python 冒烟测试（Linux/WSL，需先 uv sync）

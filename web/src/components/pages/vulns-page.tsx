@@ -1311,7 +1311,9 @@ export function VulnsPage() {
 
                 <section className="space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-xs font-medium text-muted-foreground">PoC（可直接复现）</h3>
+                    <h3 className="text-xs font-medium text-muted-foreground">
+                      PoC（HTTP 报文 / curl，可直接粘贴到 Burp / Yakit 重放）
+                    </h3>
                     {selectedRecord.poc ? <CopyIconButton text={selectedRecord.poc} label="复制 PoC" /> : null}
                   </div>
                   {selectedRecord.poc ? (

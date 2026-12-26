@@ -132,7 +132,9 @@ export function TrafficVulnSection({ vulns, currentTrafficId, onOpenEntry, class
                 {poc ? (
                   <div className="space-y-1">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[10px] font-medium text-muted-foreground">PoC（可直接复现）</span>
+                      <span className="text-[10px] font-medium text-muted-foreground">
+                        PoC（HTTP 报文 / curl，可直接粘贴重放）
+                      </span>
                       <CopyIconButton text={poc} label="复制 PoC" />
                     </div>
                     <pre

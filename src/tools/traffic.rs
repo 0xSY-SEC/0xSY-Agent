@@ -17,7 +17,7 @@ use crate::traffic::{
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
 use crate::vulns::{
     VULN_CATEGORY_KEYS, VULN_CONFIDENCES, VULN_VERDICT_KEYS, NewVuln, TrafficSnapshot, VulnFilter,
-    VulnRecord, curl_poc_from_detail, manual_traffic_id, minimal_curl_poc, validate_category,
+    VulnRecord, manual_traffic_id, minimal_curl_poc, repro_poc_from_detail, validate_category,
     validate_confidence, validate_verdict,
 };
 use async_trait::async_trait;
@@ -749,8 +749,10 @@ body that is incomplete (`body_partial`, e.g. multipart file content not capture
 its Content-Length is rejected with 400 unless you provide an explicit `body`. Result is recorded as a new \
 repeater entry attributed to the calling agent (`owner`). \
 Optional `annotate` (category + verdict + confidence/param/payload/poc/note/related_traffic_ids) records a \
-vulnerability annotation after a successful replay; `poc` is a directly reproducible PoC (copy-pasteable curl or \
-script) and is auto-generated from the replayed/captured request when omitted; `annotate_target` chooses original, \
+vulnerability annotation after a successful replay; `poc` is a directly reproducible PoC — prefer a raw HTTP/1.1 \
+request packet (request line + headers + blank line + body, pasteable directly into Burp Repeater / Yakit), and \
+only use a curl command or script when no HTTP packet can be produced; it is auto-generated (HTTP packet from the \
+captured request, falling back to curl when the body is binary/partial) when omitted; `annotate_target` chooses original, \
 replay or both (default both links the original and replay entries)."
     }
 
@@ -778,7 +780,7 @@ replay or both (default both links the original and replay entries)."
                         "confidence": { "type": "string", "enum": VULN_CONFIDENCES, "description": "Confidence level." },
                         "param": { "type": "string", "description": "Vulnerable parameter name." },
                         "payload": { "type": "string", "description": "Payload used." },
-                        "poc": { "type": "string", "description": "Directly reproducible proof of concept (copy-pasteable curl/HTTP request or standalone script including full URL, method, headers/cookies and body). Omit to auto-generate a full curl command from the replayed request." },
+                        "poc": { "type": "string", "description": "Directly reproducible proof of concept. Prefer the raw HTTP/1.1 request packet (request line, headers, blank line, body) so it can be pasted straight into Burp Repeater / Yakit; use a curl command or standalone script only when no HTTP packet can be provided. Omit to auto-generate from the replayed request (raw HTTP packet, or curl when the body is binary/partial)." },
                         "note": { "type": "string", "description": "Evidence note." },
                         "related_traffic_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": "Extra related traffic ids." }
                     },
@@ -909,7 +911,7 @@ replay or both (default both links the original and replay entries)."
                         .traffic_store()
                         .get(replay_id)
                         .or_else(|| pool.traffic_store().get(primary));
-                    let auto_poc = detail_for_poc.as_ref().map(curl_poc_from_detail);
+                    let auto_poc = detail_for_poc.as_ref().map(repro_poc_from_detail);
                     let snapshot = pool
                         .traffic_store()
                         .get(primary)
@@ -1017,11 +1019,13 @@ to the vulnerability library. Two modes: (1) when the request was captured in th
 outside the capture store (bash/curl/web_fetch/repeater scripts), omit `traffic_id` and pass `url` \
 (optional `method`, default GET, and optional `path`); it is stored as a manual record with a \
 synthetic traffic_id. Always give `category`, `verdict` and evidence (`param`, `payload`, `note`, \
-optional `confidence`) AND `poc`: a directly reproducible proof of concept (copy-pasteable curl / HTTP \
-request or standalone script with full URL, method, headers/cookies and body) so the finding can be \
-reproduced from the vulnerability library. In `traffic_id` mode `poc` is auto-generated as a full curl \
-command from the captured request when omitted; for manual `url` records include the full curl/script \
-yourself because captured headers/body cannot be reconstructed. Upserts per (traffic_id or url) + category: \
+optional `confidence`) AND `poc`: a directly reproducible proof of concept — prefer a raw HTTP/1.1 request \
+packet (request line + headers + blank line + body, copy-pasteable straight into Burp Repeater / Yakit), and \
+use a curl command or standalone script (full URL, method, headers/cookies and body) only when no HTTP packet \
+can be produced. In `traffic_id` mode `poc` is auto-generated as a raw HTTP/1.1 request packet from the \
+captured request when omitted (falling back to curl when the body is binary/partial); for manual `url` \
+records include the full HTTP request packet (or curl) yourself because captured headers/body cannot be \
+reconstructed. Upserts per (traffic_id or url) + category: \
 re-recording the same target and category updates the existing record and merges `related_traffic_ids`. \
 Use verdict `confirmed` only when response evidence proves the vulnerability, `not_vulnerable` when tested \
 with a negative result, and `suspected` when evidence is unclear."
@@ -1040,7 +1044,7 @@ with a negative result, and `suspected` when evidence is unclear."
                 "confidence": { "type": "string", "enum": VULN_CONFIDENCES, "description": "Confidence level (optional)." },
                 "param": { "type": "string", "description": "Vulnerable parameter name (optional)." },
                 "payload": { "type": "string", "description": "Payload used (optional)." },
-                "poc": { "type": "string", "description": "Directly reproducible proof of concept (copy-pasteable curl/HTTP request or standalone script with full URL, method, headers/cookies and body). Strongly recommended; auto-generated from the captured request in traffic_id mode when omitted." },
+                "poc": { "type": "string", "description": "Directly reproducible proof of concept. Prefer the raw HTTP/1.1 request packet (request line, headers, blank line, body) so it can be pasted straight into Burp Repeater / Yakit; use a curl command or standalone script only when no HTTP packet can be provided. Strongly recommended; in traffic_id mode it is auto-generated from the captured request (raw HTTP packet, or curl when the body is binary/partial) when omitted." },
                 "note": { "type": "string", "description": "Evidence / reasoning note (optional)." },
                 "related_traffic_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": "Related traffic entry ids (optional)." }
             },
@@ -1122,7 +1126,7 @@ record a finding verified outside the traffic store"
                     .with_summary(format!("traffic_annotate → traffic #{traffic_id} not found")));
                 };
                 let snapshot = TrafficSnapshot::from_detail(&detail);
-                let auto_poc = curl_poc_from_detail(&detail);
+                let auto_poc = repro_poc_from_detail(&detail);
                 let new = NewVuln {
                     traffic_id,
                     related_traffic_ids: fields.related_traffic_ids,
@@ -2179,10 +2183,12 @@ mod tests {
         assert_eq!(vuln["related_traffic_ids"], json!([99]));
         // Untagged traffic inherits the calling agent's project.
         assert_eq!(vuln["project_id"], "proj-ctx");
-        // A reproducible PoC is always stored: auto-generated from the captured request here.
+        // A reproducible PoC is always stored: a raw HTTP/1.1 request packet is auto-generated
+        // from the captured request so it can be pasted straight into Burp Repeater / Yakit.
         let poc = vuln["poc"].as_str().expect("auto-generated PoC");
-        assert!(poc.contains("curl -X 'POST'"), "{poc}");
-        assert!(poc.contains("https://target.test/api/login?x=1"), "{poc}");
+        assert!(poc.starts_with("POST /api/login?x=1 HTTP/1.1\r\n"), "{poc:?}");
+        assert!(poc.contains("\r\nHost: target.test\r\n"), "{poc:?}");
+        assert!(poc.contains("\r\n\r\n"), "{poc:?}");
 
         // Upsert same traffic + category -> update, preserve id and untouched fields.
         let res2 = tool
@@ -2427,10 +2433,12 @@ mod tests {
         assert_eq!(record1.author.as_deref(), Some("main"));
         assert_eq!(record1.param.as_deref(), Some("id"));
         assert_eq!(record1.confidence.as_deref(), Some("high"));
-        // Replay annotations also auto-generate a reproducible curl PoC from the replayed request.
+        // Replay annotations also auto-generate a raw HTTP/1.1 request packet from the replayed
+        // request (curl only when the body cannot be embedded as text).
         let record1_poc = record1.poc.as_deref().expect("auto-generated PoC");
-        assert!(record1_poc.contains("curl -X 'GET'"), "{record1_poc}");
-        assert!(record1_poc.contains(&url), "{record1_poc}");
+        assert!(record1_poc.starts_with("GET /vuln HTTP/1.1\r\n"), "{record1_poc:?}");
+        assert!(record1_poc.contains(&format!("\r\nHost: 127.0.0.1:{port}\r\n")), "{record1_poc:?}");
+        assert!(record1_poc.ends_with("\r\n\r\n"), "{record1_poc:?}");
         assert_eq!(pool.vuln_store().list_for_traffic(2).len(), 1);
 
         // 2) target `replay`: primary replay entry, related original.

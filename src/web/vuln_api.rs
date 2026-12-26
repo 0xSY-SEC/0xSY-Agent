@@ -20,8 +20,8 @@
 //!   and optional `path`) to record a finding verified outside the traffic store (synthetic
 //!   manual traffic_id). Optional `project_id` (validated; falls back to traffic project →
 //!   session project → default project); `poc` is a directly reproducible proof of concept and
-//!   is auto-generated from the traffic capture (or a minimal curl in manual url mode) when
-//!   omitted; returns `{"ok":true,"item":{...},"updated":bool}`.
+//!   is auto-generated from the traffic capture as a raw HTTP/1.1 request packet (curl when the
+//!   body is binary/partial), or as a minimal curl in manual url mode, when omitted; returns `{"ok":true,"item":{...},"updated":bool}`.
 //! * `PATCH /api/vulns/{id}` — partial update (`verdict`, `confidence`, `param`, `payload`,
 //!   `poc`, `note`, `related_traffic_ids`, `category`, `project_id`); null clears optional text fields;
 //!   returns the updated record or 404. A `category` change that collides with another record
@@ -381,8 +381,9 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };
     // Every new vulnerability record carries a directly reproducible PoC: an explicit `poc` is
-    // preserved; otherwise it is generated from the linked traffic capture (full curl command)
-    // or, for manual records, as a minimal curl command.
+    // preserved; otherwise it is generated from the linked traffic capture (raw HTTP/1.1 request
+    // packet, or curl when the captured body cannot be embedded as text) or, for manual records,
+    // as a minimal curl command.
     let snapshot = if let Some(traffic_id) = traffic_id_opt {
         let Some(detail) = state.traffic.get(traffic_id) else {
             return json_error(
@@ -391,7 +392,7 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
             );
         };
         if new.poc.is_none() {
-            new.poc = Some(crate::vulns::curl_poc_from_detail(&detail));
+            new.poc = Some(crate::vulns::repro_poc_from_detail(&detail));
         }
         TrafficSnapshot::from_detail(&detail)
     } else {
@@ -582,28 +583,51 @@ async fn clear_vulns(State(state): State<Arc<WebState>>) -> Response {
     Json(json!({ "ok": true })).into_response()
 }
 
-/// Backfill a reproducible PoC on existing records that have none: prefer the full curl
-/// command generated from the linked captured traffic entry (primary, then related entries),
-/// fall back to a minimal curl from the record's `url`/`method`, and skip records with no
-/// traffic detail and no URL.
+/// Backfill/upgrade reproducible PoCs on existing records. Records with a linked captured
+/// traffic entry get a raw HTTP/1.1 request packet (pasteable into Burp Repeater / Yakit)
+/// when the request can be represented as text, otherwise a curl command. Previously
+/// auto-generated PoCs (minimal curl / captured curl / raw HTTP packet) are upgraded in place;
+/// hand-written PoCs are kept. Records without traffic detail keep their existing PoC, or get
+/// a minimal curl when empty and a `url` is known. Idempotent: a second call updates nothing.
 async fn backfill_vuln_pocs(State(state): State<Arc<WebState>>) -> Response {
     let store = state.browser_pool.vuln_store();
     let traffic = Arc::clone(&state.traffic);
     let mut from_traffic = 0usize;
     let mut minimal = 0usize;
     let mut skipped = 0usize;
-    let updated = store.backfill_poc(|record| {
-        if !crate::vulns::is_manual_traffic_id(record.traffic_id)
-            && let Some(detail) = traffic.get(record.traffic_id)
-        {
-            from_traffic += 1;
-            return Some(crate::vulns::curl_poc_from_detail(&detail));
+    let updated = store.refresh_poc(|record| {
+        let existing = record
+            .poc
+            .as_deref()
+            .map(str::trim)
+            .filter(|poc| !poc.is_empty());
+        let detail = if crate::vulns::is_manual_traffic_id(record.traffic_id) {
+            None
+        } else {
+            traffic.get(record.traffic_id)
         }
-        for related in &record.related_traffic_ids {
-            if let Some(detail) = traffic.get(*related) {
-                from_traffic += 1;
-                return Some(crate::vulns::curl_poc_from_detail(&detail));
+        .or_else(|| {
+            record
+                .related_traffic_ids
+                .iter()
+                .find_map(|related| traffic.get(*related))
+        });
+        if let Some(detail) = detail {
+            if existing.is_some_and(|poc| !crate::vulns::poc_looks_auto_generated(poc)) {
+                skipped += 1;
+                return None;
             }
+            let poc = crate::vulns::repro_poc_from_detail(&detail);
+            if existing == Some(poc.trim()) {
+                skipped += 1;
+                return None;
+            }
+            from_traffic += 1;
+            return Some(poc);
+        }
+        if existing.is_some() {
+            skipped += 1;
+            return None;
         }
         if let Some(url) = record.url.as_deref().map(str::trim).filter(|url| !url.is_empty()) {
             minimal += 1;
@@ -850,10 +874,13 @@ mod tests {
         assert_eq!(item["owner"], "main");
         assert_eq!(item["author"], "manual");
         assert!(item["created_at"].as_u64().unwrap() > 0);
-        // Every new record carries a reproducible PoC (auto-generated from the traffic capture).
+        // Every new record carries a directly reproducible PoC: a raw HTTP/1.1 request packet
+        // auto-generated from the traffic capture (Burp Repeater / Yakit pasteable).
         let poc = item["poc"].as_str().expect("generated PoC");
-        assert!(poc.contains("curl -X 'POST'"), "{poc}");
-        assert!(poc.contains("https://alpha.test/login"), "{poc}");
+        assert!(poc.starts_with("POST /login HTTP/1.1\r\n"), "{poc:?}");
+        assert!(poc.contains("\r\nHost: alpha.test\r\n"), "{poc:?}");
+        assert!(poc.contains("\r\nX-Test: 1\r\n"), "{poc:?}");
+        assert!(poc.ends_with("\r\n\r\n"), "{poc:?}");
 
         // Same (traffic_id, category) upserts and preserves id/created_at.
         let (st, _, body) = send(
@@ -896,10 +923,12 @@ mod tests {
         assert_eq!(second["item"]["session_id"], "override");
         assert_eq!(second["item"]["owner"], "sub");
         assert_eq!(second["item"]["method"], "GET");
-        // Records linked to traffic get a copy-pasteable curl PoC even when `poc` is omitted.
+        // Records linked to traffic get a raw HTTP request packet PoC even when `poc` is omitted.
         let second_poc = second["item"]["poc"].as_str().expect("generated PoC");
-        assert!(second_poc.contains("curl -X 'GET'"), "{second_poc}");
-        assert!(second_poc.contains("https://beta.test/item?id=1"), "{second_poc}");
+        assert!(second_poc.starts_with("GET /item?id=1 HTTP/1.1\r\n"), "{second_poc:?}");
+        assert!(second_poc.contains("\r\nHost: beta.test\r\n"), "{second_poc:?}");
+        assert!(second_poc.contains("\r\nX-Test: 1\r\n"), "{second_poc:?}");
+        assert!(second_poc.ends_with("\r\n\r\n"), "{second_poc:?}");
 
         // Validation errors -> 400 JSON {"error": ...}.
         for bad in [
@@ -1606,6 +1635,8 @@ mod tests {
         let state = make_state(&dir);
         let t1 = feed_traffic(&state.traffic, "b1", "POST", "https://alpha.test/login", "sess-b", "main");
         let snapshot = TrafficSnapshot::from_detail(&state.traffic.get(t1).unwrap());
+        let t2 = feed_traffic(&state.traffic, "b2", "GET", "https://alpha.test/item?id=2", "sess-b", "main");
+        let t3 = feed_traffic(&state.traffic, "b3", "GET", "https://alpha.test/custom", "sess-b", "main");
         let store = state.browser_pool.vuln_store();
         // Legacy record linked to captured traffic, stored without a PoC.
         store
@@ -1614,6 +1645,36 @@ mod tests {
                     traffic_id: t1,
                     category: "sqli".into(),
                     verdict: "confirmed".into(),
+                    author: Some("main".into()),
+                    ..Default::default()
+                },
+                snapshot.clone(),
+            )
+            .unwrap();
+        // Legacy record with an auto-generated minimal curl PoC and captured traffic: upgraded
+        // in place to the raw HTTP request packet.
+        store
+            .add_or_update(
+                NewVuln {
+                    traffic_id: t2,
+                    category: "sqli".into(),
+                    verdict: "confirmed".into(),
+                    poc: Some("# 手动记录：旧 curl\ncurl -i -sS -X GET 'https://alpha.test/item?id=2'".into()),
+                    author: Some("main".into()),
+                    ..Default::default()
+                },
+                snapshot.clone(),
+            )
+            .unwrap();
+        // Hand-written PoC on a traffic-backed record is preserved verbatim.
+        let custom_poc = "#!/bin/sh\necho custom-exploit";
+        store
+            .add_or_update(
+                NewVuln {
+                    traffic_id: t3,
+                    category: "xss".into(),
+                    verdict: "confirmed".into(),
+                    poc: Some(custom_poc.into()),
                     author: Some("main".into()),
                     ..Default::default()
                 },
@@ -1656,16 +1717,23 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "{body}");
         let v = body_json(&body);
         assert_eq!(v["ok"], true);
-        assert_eq!(v["updated"], 2);
-        assert_eq!(v["from_traffic"], 1);
+        assert_eq!(v["updated"], 3);
+        assert_eq!(v["from_traffic"], 2);
         assert_eq!(v["minimal"], 1);
-        assert_eq!(v["skipped"], 1);
+        assert_eq!(v["skipped"], 2);
 
         let items = store.list(&VulnFilter::default()).0;
         let captured = items.iter().find(|r| r.traffic_id == t1).unwrap();
         let poc = captured.poc.as_deref().expect("captured PoC");
-        assert!(poc.contains("curl -X 'POST'"), "{poc}");
-        assert!(poc.contains("https://alpha.test/login"), "{poc}");
+        assert!(poc.starts_with("POST /login HTTP/1.1\r\n"), "{poc:?}");
+        assert!(poc.contains("\r\nHost: alpha.test\r\n"), "{poc:?}");
+        assert!(poc.contains("\r\nX-Test: 1\r\n"), "{poc:?}");
+        assert!(poc.ends_with("\r\n\r\n"), "{poc:?}");
+        let upgraded = items.iter().find(|r| r.traffic_id == t2).unwrap();
+        let upgraded_poc = upgraded.poc.as_deref().expect("upgraded PoC");
+        assert!(upgraded_poc.starts_with("GET /item?id=2 HTTP/1.1\r\n"), "{upgraded_poc:?}");
+        assert!(upgraded_poc.contains("\r\nHost: alpha.test\r\n"), "{upgraded_poc:?}");
+        assert_eq!(items.iter().find(|r| r.traffic_id == t3).unwrap().poc.as_deref(), Some(custom_poc));
         let manual = items.iter().find(|r| r.traffic_id == manual_tid).unwrap();
         let manual_poc = manual.poc.as_deref().expect("minimal PoC");
         assert!(manual_poc.contains("curl -i -sS -X GET 'https://legacy.test/x?id=1'"), "{manual_poc}");

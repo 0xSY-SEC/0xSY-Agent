@@ -1077,7 +1077,7 @@ export function VulnsPage() {
                               ) : null}
                             </TableCell>
                             <TableCell className="hidden max-w-[240px] py-2.5 align-top md:table-cell">
-                              {item.param || item.payload ? (
+                              {item.param || item.payload || item.poc ? (
                                 <div className="space-y-0.5">
                                   {item.param ? (
                                     <div
@@ -1095,6 +1095,15 @@ export function VulnsPage() {
                                       data-testid={`vulns-cell-payload-${item.id}`}
                                     >
                                       {item.payload}
+                                    </div>
+                                  ) : null}
+                                  {item.poc ? (
+                                    <div
+                                      className="truncate font-mono text-[10px] text-emerald-700 dark:text-emerald-300"
+                                      title={item.poc}
+                                      data-testid={`vulns-cell-poc-${item.id}`}
+                                    >
+                                      含可复现 PoC
                                     </div>
                                   ) : null}
                                 </div>
@@ -1297,6 +1306,23 @@ export function VulnsPage() {
                     </span>
                   ) : (
                     <p className="text-xs text-muted-foreground">（未记录参数）</p>
+                  )}
+                </section>
+
+                <section className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-medium text-muted-foreground">PoC（可直接复现）</h3>
+                    {selectedRecord.poc ? <CopyIconButton text={selectedRecord.poc} label="复制 PoC" /> : null}
+                  </div>
+                  {selectedRecord.poc ? (
+                    <pre
+                      className="scrollbar-thin max-h-80 overflow-auto rounded-lg border bg-muted/30 p-2.5 font-mono text-[11.5px] leading-relaxed break-all whitespace-pre-wrap select-text"
+                      data-testid="vulns-detail-poc"
+                    >
+                      {selectedRecord.poc}
+                    </pre>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">（未记录 PoC）</p>
                   )}
                 </section>
 

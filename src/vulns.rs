@@ -30,6 +30,56 @@ pub fn is_manual_traffic_id(id: u64) -> bool {
     id >= MANUAL_TRAFFIC_ID_BASE
 }
 
+/// Minimal copy-pasteable curl PoC for a record without a captured request (manual mode).
+pub fn minimal_curl_poc(method: &str, url: &str) -> String {
+    let method = {
+        let m = method.trim().to_ascii_uppercase();
+        if m.is_empty() { "GET".to_string() } else { m }
+    };
+    format!(
+        "# 手动记录：如复现需要请求头 / Cookie / 请求体，请按实际请求补全后执行\ncurl -i -sS -X {} {}",
+        method,
+        crate::traffic::export::shell_single_quote(url.trim())
+    )
+}
+
+/// Build a directly reproducible curl PoC from a captured traffic entry (method, URL, request
+/// headers and body, including a preserved `Host` header for virtual-host targets). Reuses the
+/// traffic export's [`crate::traffic::export::curl_command`] so binary bodies are handled the
+/// same way; incomplete/unavailable request bodies get a prepended warning comment.
+pub fn curl_poc_from_detail(detail: &TrafficDetail) -> String {
+    let mut cmd = crate::traffic::export::curl_command(detail);
+    let mut notes: Vec<&str> = Vec::new();
+    match &detail.request {
+        Some(req) => {
+            // `curl_command` drops `Host`; a PoC against a virtual host needs it to reproduce
+            // the same virtual host even when the URL uses an IP address.
+            if let Some((_, host)) = req
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+            {
+                let clean = host.replace(['\r', '\n'], " ");
+                cmd.push_str(&format!(
+                    " -H {}",
+                    crate::traffic::export::shell_single_quote(&format!("Host: {}", clean.trim()))
+                ));
+            }
+            if req.body_partial || req.body_unavailable {
+                notes.push("# NOTE: 抓包请求体不完整或未捕获，执行前请补全请求体");
+            }
+        }
+        None => {
+            notes.push("# NOTE: 该流量条目没有捕获到请求详情（headers/body），执行前请补全");
+        }
+    }
+    if notes.is_empty() {
+        cmd
+    } else {
+        format!("{}\n{cmd}", notes.join("\n"))
+    }
+}
+
 fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in bytes {
@@ -202,6 +252,12 @@ pub struct VulnRecord {
     pub param: Option<String>,
     #[serde(default)]
     pub payload: Option<String>,
+    /// Ready-to-run proof of concept (copy-pasteable curl command or standalone script) that
+    /// reproduces the finding against the target. Always populated for new records: an
+    /// explicit `poc` is preserved, otherwise it is generated from the captured traffic
+    /// request (full method/URL/headers/body) or a minimal curl for manual records.
+    #[serde(default)]
+    pub poc: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
     #[serde(default)]
@@ -231,6 +287,7 @@ pub struct NewVuln {
     pub confidence: Option<String>,
     pub param: Option<String>,
     pub payload: Option<String>,
+    pub poc: Option<String>,
     pub note: Option<String>,
     pub url: Option<String>,
     pub method: Option<String>,
@@ -297,13 +354,14 @@ pub struct VulnPatch {
     pub confidence: Option<String>,
     pub param: Option<String>,
     pub payload: Option<String>,
+    pub poc: Option<String>,
     pub note: Option<String>,
     pub related_traffic_ids: Option<Vec<u64>>,
     /// Set a new owning project id (v1 UI does not send this; used for manual corrections).
     pub project_id: Option<String>,
     /// Reset `project_id` to `None` (record becomes unattributed).
     pub clear_project: bool,
-    /// Optional field names explicitly cleared (`confidence`, `param`, `payload`, `note`).
+    /// Optional field names explicitly cleared (`confidence`, `param`, `payload`, `poc`, `note`).
     pub clear: Vec<String>,
 }
 
@@ -469,6 +527,7 @@ fn record_search_text(record: &VulnRecord) -> String {
         &record.confidence,
         &record.param,
         &record.payload,
+        &record.poc,
         &record.note,
         &record.url,
         &record.method,
@@ -723,6 +782,7 @@ impl VulnStore {
 
         let param = clean_opt(new.param.clone());
         let payload = clean_opt(new.payload.clone());
+        let poc = clean_opt(new.poc.clone());
         let note = clean_opt(new.note.clone());
         let author = clean_opt(new.author.clone());
         let explicit_session = clean_opt(new.session_id.clone());
@@ -750,6 +810,9 @@ impl VulnStore {
                 }
                 if let Some(v) = payload {
                     record.payload = Some(v);
+                }
+                if let Some(v) = poc {
+                    record.poc = Some(v);
                 }
                 if let Some(v) = note {
                     record.note = Some(v);
@@ -811,6 +874,7 @@ impl VulnStore {
             confidence,
             param,
             payload,
+            poc,
             note,
             url: explicit_url.or_else(|| snapshot.url.clone()),
             method: explicit_method.or_else(|| snapshot.method.clone()),
@@ -861,6 +925,7 @@ impl VulnStore {
             || confidence.is_some()
             || patch.param.is_some()
             || patch.payload.is_some()
+            || patch.poc.is_some()
             || patch.note.is_some()
             || patch.related_traffic_ids.is_some()
             || patch.project_id.is_some()
@@ -868,6 +933,7 @@ impl VulnStore {
             || clear("confidence")
             || clear("param")
             || clear("payload")
+            || clear("poc")
             || clear("note");
         if !has_change {
             return Ok(Some(guard.records[idx].clone()));
@@ -920,6 +986,11 @@ impl VulnStore {
             record.payload = None;
         } else if let Some(v) = patch.payload {
             record.payload = clean_opt(Some(v));
+        }
+        if clear("poc") {
+            record.poc = None;
+        } else if let Some(v) = patch.poc {
+            record.poc = clean_opt(Some(v));
         }
         if clear("note") {
             record.note = None;
@@ -1949,6 +2020,94 @@ mod tests {
         assert_eq!(reloaded.remove_by_project("proj-keep"), 1);
         assert!(reloaded.get(1).is_none());
         assert_eq!(reloaded.len(), 2);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn poc_generation_from_capture_and_patch_roundtrip() {
+        use crate::traffic::{BodyEncoding, TrafficBody, TrafficState, TrafficSummary};
+
+        let detail = TrafficDetail {
+            summary: TrafficSummary {
+                id: 7,
+                key: "k7".into(),
+                time: 1_700_000_000_123,
+                method: "POST".into(),
+                url: "http://10.0.0.5/login?next=/".into(),
+                host: "app.target.test".into(),
+                path: "/login".into(),
+                status: Some(200),
+                status_text: Some("OK".into()),
+                mime: Some("text/plain".into()),
+                size: 5,
+                body_bytes: 5,
+                wire_bytes: 5,
+                duration_ms: None,
+                ttfb_ms: None,
+                resource_type: None,
+                state: TrafficState::Complete,
+                session_id: None,
+                project_id: None,
+                instance_key: None,
+                source: "browser".into(),
+                owner: None,
+                tab_id: None,
+            },
+            request: Some(TrafficBody {
+                headers: BTreeMap::from([
+                    ("Host".into(), "app.target.test".into()),
+                    ("Content-Type".into(), "application/x-www-form-urlencoded".into()),
+                    ("Cookie".into(), "sid=abc".into()),
+                    ("Content-Length".into(), "17".into()),
+                ]),
+                body: Some("user=admin'--pass".into()),
+                body_encoding: BodyEncoding::Text,
+                body_truncated: false,
+                body_unavailable: false,
+                body_partial: false,
+            }),
+            response: None,
+            error: None,
+            frames: Vec::new(),
+            replayed_from: None,
+        };
+        let poc = curl_poc_from_detail(&detail);
+        assert!(poc.starts_with("curl -X 'POST'"), "{poc}");
+        assert!(poc.contains("-H 'Cookie: sid=abc'"), "{poc}");
+        assert!(poc.contains("-H 'Host: app.target.test'"), "virtual host kept: {poc}");
+        assert!(!poc.contains("Content-Length"), "curl computes content length: {poc}");
+        assert!(poc.contains("--data-raw 'user=admin'\\''--pass'"), "{poc}");
+        assert!(poc.contains("'http://10.0.0.5/login?next=/'"), "{poc}");
+
+        // Minimal PoC for manual records + explicit PoC is preserved.
+        let minimal = minimal_curl_poc("post", "https://target.test/api?id=1");
+        assert!(minimal.contains("curl -i -sS -X POST 'https://target.test/api?id=1'"), "{minimal}");
+
+        let path = temp_path("poc");
+        let store = VulnStore::new(Some(path.clone()));
+        let mut new = new_vuln(1, "sqli", "confirmed");
+        new.poc = Some("curl 'https://target.test/item?id=1%27' ".into());
+        let (rec, _) = store.add_or_update(new, snap("https://target.test/item", "GET", "/item", None, None)).unwrap();
+        assert_eq!(rec.poc.as_deref(), Some("curl 'https://target.test/item?id=1%27' "));
+
+        let updated = store
+            .update(
+                rec.id,
+                VulnPatch {
+                    poc: Some("curl -X POST 'https://target.test/login' --data-raw 'a=1'".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.poc.as_deref(), Some("curl -X POST 'https://target.test/login' --data-raw 'a=1'"));
+
+        let cleared = store
+            .update(rec.id, VulnPatch { clear: vec!["poc".into()], ..Default::default() })
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared.poc, None);
+
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

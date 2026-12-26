@@ -4439,6 +4439,7 @@ fn legacy_new_vuln(traffic_id: u64, session_id: Option<&str>, category: &str) ->
         confidence: None,
         param: None,
         payload: None,
+        poc: None,
         note: None,
         url: None,
         method: None,

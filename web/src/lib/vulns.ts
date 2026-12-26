@@ -36,6 +36,8 @@ export interface VulnRecord {
   confidence: string | null;
   param: string | null;
   payload: string | null;
+  /** Directly reproducible proof of concept (copy-pasteable curl/HTTP request or script). */
+  poc: string | null;
   note: string | null;
   url: string | null;
   method: string | null;
@@ -242,6 +244,7 @@ export function vulnChipTitle(record: VulnRecord): string {
   const lines: string[] = [record.confidence ? `${head} · 置信度 ${record.confidence}` : head];
   if (record.param) lines.push(`参数: ${record.param}`);
   if (record.payload) lines.push(`Payload: ${truncateForTitle(record.payload, 2000)}`);
+  if (record.poc) lines.push(`PoC: ${truncateForTitle(record.poc, 2000)}`);
   if (record.note) lines.push(`说明: ${truncateForTitle(record.note, 2000)}`);
   if (record.updated_at) lines.push(`更新: ${formatDateTime(record.updated_at)}`);
   return lines.join("\n");
@@ -300,6 +303,7 @@ export function normalizeVulnRecord(raw: unknown): VulnRecord | null {
     confidence: nullableString(raw.confidence),
     param: nullableString(raw.param),
     payload: nullableString(raw.payload),
+    poc: nullableString(raw.poc),
     note: nullableString(raw.note),
     url: nullableString(raw.url),
     method: nullableString(raw.method),
@@ -487,6 +491,7 @@ export interface VulnPatch {
   verdict?: VulnVerdict;
   note?: string | null;
   payload?: string | null;
+  poc?: string | null;
   param?: string | null;
   confidence?: string | null;
   related_traffic_ids?: number[];
@@ -721,6 +726,7 @@ export function vulnMatchesFilters(item: VulnRecord, filters: VulnFilterMatch): 
     item.verdict,
     item.param ?? "",
     item.payload ?? "",
+    item.poc ?? "",
     item.note ?? "",
     item.url ?? "",
     item.path ?? "",

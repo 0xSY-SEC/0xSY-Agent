@@ -60,6 +60,7 @@ export function TrafficVulnSection({ vulns, currentTrafficId, onOpenEntry, class
               (id) => id !== currentTrafficId,
             );
             const payload = vuln.payload?.trim() ? vuln.payload : null;
+            const poc = vuln.poc?.trim() ? vuln.poc : null;
             const note = vuln.note?.trim() ? vuln.note : null;
             const categoryText = vuln.category_label || vulnCategoryLabel(vuln.category);
             return (
@@ -124,6 +125,21 @@ export function TrafficVulnSection({ vulns, currentTrafficId, onOpenEntry, class
                       data-testid={`traffic-vuln-payload-${vuln.id}`}
                     >
                       {payload}
+                    </pre>
+                  </div>
+                ) : null}
+
+                {poc ? (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-medium text-muted-foreground">PoC（可直接复现）</span>
+                      <CopyIconButton text={poc} label="复制 PoC" />
+                    </div>
+                    <pre
+                      className="scrollbar-thin max-h-48 overflow-auto rounded border bg-muted/30 px-2 py-1.5 font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap select-text"
+                      data-testid={`traffic-vuln-poc-${vuln.id}`}
+                    >
+                      {poc}
                     </pre>
                   </div>
                 ) : null}

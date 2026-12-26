@@ -17,7 +17,8 @@ use crate::traffic::{
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
 use crate::vulns::{
     VULN_CATEGORY_KEYS, VULN_CONFIDENCES, VULN_VERDICT_KEYS, NewVuln, TrafficSnapshot, VulnFilter,
-    VulnRecord, manual_traffic_id, validate_category, validate_confidence, validate_verdict,
+    VulnRecord, curl_poc_from_detail, manual_traffic_id, minimal_curl_poc, validate_category,
+    validate_confidence, validate_verdict,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
@@ -602,6 +603,7 @@ struct AnnotateFields {
     confidence: Option<String>,
     param: Option<String>,
     payload: Option<String>,
+    poc: Option<String>,
     note: Option<String>,
     related_traffic_ids: Vec<u64>,
 }
@@ -672,6 +674,7 @@ fn parse_annotate_fields(obj: &Map<String, Value>, prefix: &str) -> Result<Annot
     };
     let param = opt_annotate_string(obj, "param").map_err(|e| format!("{prefix}: {e}"))?;
     let payload = opt_annotate_string(obj, "payload").map_err(|e| format!("{prefix}: {e}"))?;
+    let poc = opt_annotate_string(obj, "poc").map_err(|e| format!("{prefix}: {e}"))?;
     let note = opt_annotate_string(obj, "note").map_err(|e| format!("{prefix}: {e}"))?;
     let related_traffic_ids =
         parse_annotate_related(obj).map_err(|e| format!("{prefix}: {e}"))?;
@@ -681,6 +684,7 @@ fn parse_annotate_fields(obj: &Map<String, Value>, prefix: &str) -> Result<Annot
         confidence,
         param,
         payload,
+        poc,
         note,
         related_traffic_ids,
     })
@@ -744,9 +748,10 @@ rejects redirects because they cannot be policy-checked — use `via:\"reqwest\"
 body that is incomplete (`body_partial`, e.g. multipart file content not captured) or inconsistent with \
 its Content-Length is rejected with 400 unless you provide an explicit `body`. Result is recorded as a new \
 repeater entry attributed to the calling agent (`owner`). \
-Optional `annotate` (category + verdict + confidence/param/payload/note/related_traffic_ids) records a \
-vulnerability annotation after a successful replay; `annotate_target` chooses original, replay or both \
-(default both links the original and replay entries)."
+Optional `annotate` (category + verdict + confidence/param/payload/poc/note/related_traffic_ids) records a \
+vulnerability annotation after a successful replay; `poc` is a directly reproducible PoC (copy-pasteable curl or \
+script) and is auto-generated from the replayed/captured request when omitted; `annotate_target` chooses original, \
+replay or both (default both links the original and replay entries)."
     }
 
     fn input_schema(&self) -> Value {
@@ -773,6 +778,7 @@ vulnerability annotation after a successful replay; `annotate_target` chooses or
                         "confidence": { "type": "string", "enum": VULN_CONFIDENCES, "description": "Confidence level." },
                         "param": { "type": "string", "description": "Vulnerable parameter name." },
                         "payload": { "type": "string", "description": "Payload used." },
+                        "poc": { "type": "string", "description": "Directly reproducible proof of concept (copy-pasteable curl/HTTP request or standalone script including full URL, method, headers/cookies and body). Omit to auto-generate a full curl command from the replayed request." },
                         "note": { "type": "string", "description": "Evidence note." },
                         "related_traffic_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": "Extra related traffic ids." }
                     },
@@ -899,6 +905,11 @@ vulnerability annotation after a successful replay; `annotate_target` chooses or
                         }
                     };
                     related.extend(fields.related_traffic_ids.iter().copied());
+                    let detail_for_poc = pool
+                        .traffic_store()
+                        .get(replay_id)
+                        .or_else(|| pool.traffic_store().get(primary));
+                    let auto_poc = detail_for_poc.as_ref().map(curl_poc_from_detail);
                     let snapshot = pool
                         .traffic_store()
                         .get(primary)
@@ -918,6 +929,7 @@ vulnerability annotation after a successful replay; `annotate_target` chooses or
                         confidence: fields.confidence,
                         param: fields.param,
                         payload: fields.payload,
+                        poc: fields.poc.or(auto_poc),
                         note: fields.note,
                         url: None,
                         method: None,
@@ -1005,10 +1017,14 @@ to the vulnerability library. Two modes: (1) when the request was captured in th
 outside the capture store (bash/curl/web_fetch/repeater scripts), omit `traffic_id` and pass `url` \
 (optional `method`, default GET, and optional `path`); it is stored as a manual record with a \
 synthetic traffic_id. Always give `category`, `verdict` and evidence (`param`, `payload`, `note`, \
-optional `confidence`). Upserts per (traffic_id or url) + category: re-recording the same target and \
-category updates the existing record and merges `related_traffic_ids`. Use verdict `confirmed` only \
-when response evidence proves the vulnerability, `not_vulnerable` when tested with a negative result, \
-and `suspected` when evidence is unclear."
+optional `confidence`) AND `poc`: a directly reproducible proof of concept (copy-pasteable curl / HTTP \
+request or standalone script with full URL, method, headers/cookies and body) so the finding can be \
+reproduced from the vulnerability library. In `traffic_id` mode `poc` is auto-generated as a full curl \
+command from the captured request when omitted; for manual `url` records include the full curl/script \
+yourself because captured headers/body cannot be reconstructed. Upserts per (traffic_id or url) + category: \
+re-recording the same target and category updates the existing record and merges `related_traffic_ids`. \
+Use verdict `confirmed` only when response evidence proves the vulnerability, `not_vulnerable` when tested \
+with a negative result, and `suspected` when evidence is unclear."
     }
 
     fn input_schema(&self) -> Value {
@@ -1024,6 +1040,7 @@ and `suspected` when evidence is unclear."
                 "confidence": { "type": "string", "enum": VULN_CONFIDENCES, "description": "Confidence level (optional)." },
                 "param": { "type": "string", "description": "Vulnerable parameter name (optional)." },
                 "payload": { "type": "string", "description": "Payload used (optional)." },
+                "poc": { "type": "string", "description": "Directly reproducible proof of concept (copy-pasteable curl/HTTP request or standalone script with full URL, method, headers/cookies and body). Strongly recommended; auto-generated from the captured request in traffic_id mode when omitted." },
                 "note": { "type": "string", "description": "Evidence / reasoning note (optional)." },
                 "related_traffic_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": "Related traffic entry ids (optional)." }
             },
@@ -1105,6 +1122,7 @@ record a finding verified outside the traffic store"
                     .with_summary(format!("traffic_annotate → traffic #{traffic_id} not found")));
                 };
                 let snapshot = TrafficSnapshot::from_detail(&detail);
+                let auto_poc = curl_poc_from_detail(&detail);
                 let new = NewVuln {
                     traffic_id,
                     related_traffic_ids: fields.related_traffic_ids,
@@ -1131,6 +1149,7 @@ record a finding verified outside the traffic store"
                     confidence: fields.confidence,
                     param: fields.param,
                     payload: fields.payload,
+                    poc: fields.poc.or(Some(auto_poc)),
                     note: fields.note,
                     url: Some(detail.summary.url.clone()),
                     method: Some(detail.summary.method.clone()),
@@ -1172,6 +1191,7 @@ record a finding verified outside the traffic store"
                     project_id: ctx.project_id.clone(),
                     owner: ctx.caller_id.clone(),
                 };
+                let auto_poc = minimal_curl_poc(&method, &url);
                 let new = NewVuln {
                     traffic_id,
                     related_traffic_ids: fields.related_traffic_ids,
@@ -1183,6 +1203,7 @@ record a finding verified outside the traffic store"
                     confidence: fields.confidence,
                     param: fields.param,
                     payload: fields.payload,
+                    poc: fields.poc.or(Some(auto_poc)),
                     note: fields.note,
                     url: Some(url),
                     method: Some(method),
@@ -2158,6 +2179,10 @@ mod tests {
         assert_eq!(vuln["related_traffic_ids"], json!([99]));
         // Untagged traffic inherits the calling agent's project.
         assert_eq!(vuln["project_id"], "proj-ctx");
+        // A reproducible PoC is always stored: auto-generated from the captured request here.
+        let poc = vuln["poc"].as_str().expect("auto-generated PoC");
+        assert!(poc.contains("curl -X 'POST'"), "{poc}");
+        assert!(poc.contains("https://target.test/api/login?x=1"), "{poc}");
 
         // Upsert same traffic + category -> update, preserve id and untouched fields.
         let res2 = tool
@@ -2257,9 +2282,14 @@ mod tests {
         assert_eq!(vuln["project_id"], "proj-curl");
         assert_eq!(vuln["owner"], "subagent-curl");
         assert_eq!(vuln["author"], "subagent-curl");
+        // Manual url mode auto-fills a minimal curl PoC when none was supplied.
+        let auto_poc = vuln["poc"].as_str().expect("auto-generated PoC");
+        assert!(auto_poc.contains("curl -i -sS -X POST 'https://target.test/api/item?id=1'"), "{auto_poc}");
         assert_eq!(pool.vuln_store().len(), 1);
 
-        // Same url+category+param -> upsert (updated=true, no new record).
+        // Same url+category+param -> upsert (updated=true, no new record); an explicit `poc`
+        // is preserved verbatim.
+        let explicit_poc = "curl -X POST 'https://target.test/api/item?id=1' --data-raw 'id=1 OR 1=1--'";
         let res2 = tool
             .call(
                 json!({
@@ -2268,6 +2298,7 @@ mod tests {
                     "category": "sqli",
                     "verdict": "confirmed",
                     "param": "ID",
+                    "poc": explicit_poc,
                     "note": "re-verified"
                 }),
                 &ctx,
@@ -2279,6 +2310,7 @@ mod tests {
         assert_eq!(v2["updated"], true);
         assert_eq!(v2["vuln"]["id"], vuln["id"]);
         assert_eq!(v2["vuln"]["note"], "re-verified");
+        assert_eq!(v2["vuln"]["poc"], explicit_poc);
         assert_eq!(pool.vuln_store().len(), 1);
 
         // Different url -> new record; default method GET and derived path.
@@ -2395,6 +2427,10 @@ mod tests {
         assert_eq!(record1.author.as_deref(), Some("main"));
         assert_eq!(record1.param.as_deref(), Some("id"));
         assert_eq!(record1.confidence.as_deref(), Some("high"));
+        // Replay annotations also auto-generate a reproducible curl PoC from the replayed request.
+        let record1_poc = record1.poc.as_deref().expect("auto-generated PoC");
+        assert!(record1_poc.contains("curl -X 'GET'"), "{record1_poc}");
+        assert!(record1_poc.contains(&url), "{record1_poc}");
         assert_eq!(pool.vuln_store().list_for_traffic(2).len(), 1);
 
         // 2) target `replay`: primary replay entry, related original.

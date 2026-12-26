@@ -19,9 +19,11 @@
 //!   `traffic_id` of an existing traffic entry, or give `url` (+ optional `method`, default GET,
 //!   and optional `path`) to record a finding verified outside the traffic store (synthetic
 //!   manual traffic_id). Optional `project_id` (validated; falls back to traffic project →
-//!   session project → default project); returns `{"ok":true,"item":{...},"updated":bool}`.
+//!   session project → default project); `poc` is a directly reproducible proof of concept and
+//!   is auto-generated from the traffic capture (or a minimal curl in manual url mode) when
+//!   omitted; returns `{"ok":true,"item":{...},"updated":bool}`.
 //! * `PATCH /api/vulns/{id}` — partial update (`verdict`, `confidence`, `param`, `payload`,
-//!   `note`, `related_traffic_ids`, `category`, `project_id`); null clears optional text fields;
+//!   `poc`, `note`, `related_traffic_ids`, `category`, `project_id`); null clears optional text fields;
 //!   returns the updated record or 404. A `category` change that collides with another record
 //!   for the same primary `traffic_id` -> 409 `{"error":...,"code":"category_conflict"}`;
 //!   changing `category` on a manual (synthetic traffic_id) record -> 409
@@ -309,6 +311,7 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
         };
         let param = parse_optional_string(&obj, "param")?;
         let payload = parse_optional_string(&obj, "payload")?;
+        let poc = parse_optional_string(&obj, "poc")?;
         let note = parse_optional_string(&obj, "note")?;
         let related_traffic_ids = parse_related_ids(&obj, "related_traffic_ids")?.unwrap_or_default();
         let session_id = parse_optional_string(&obj, "session_id")?.map(|s| s.trim().to_string());
@@ -359,6 +362,7 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
                 confidence,
                 param,
                 payload,
+                poc,
                 note,
                 url,
                 method,
@@ -375,6 +379,9 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
         Ok(v) => v,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };
+    // Every new vulnerability record carries a directly reproducible PoC: an explicit `poc` is
+    // preserved; otherwise it is generated from the linked traffic capture (full curl command)
+    // or, for manual records, as a minimal curl command.
     let snapshot = if let Some(traffic_id) = traffic_id_opt {
         let Some(detail) = state.traffic.get(traffic_id) else {
             return json_error(
@@ -382,8 +389,19 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
                 format!("traffic entry {traffic_id} not found"),
             );
         };
+        if new.poc.is_none() {
+            new.poc = Some(crate::vulns::curl_poc_from_detail(&detail));
+        }
         TrafficSnapshot::from_detail(&detail)
     } else {
+        if new.poc.is_none()
+            && let Some(url) = new.url.as_deref()
+        {
+            new.poc = Some(crate::vulns::minimal_curl_poc(
+                new.method.as_deref().unwrap_or("GET"),
+                url,
+            ));
+        }
         TrafficSnapshot {
             url: new.url.clone(),
             method: new.method.clone(),
@@ -483,7 +501,7 @@ async fn patch_vuln(
                 _ => return Err("`confidence` must be a string".into()),
             }
         }
-        for key in ["param", "payload", "note"] {
+        for key in ["param", "payload", "poc", "note"] {
             if let Some(v) = obj.get(key) {
                 match v {
                     Value::Null => patch.clear.push(key.to_string()),
@@ -493,6 +511,7 @@ async fn patch_vuln(
                         match key {
                             "param" => patch.param = value,
                             "payload" => patch.payload = value,
+                            "poc" => patch.poc = value,
                             _ => patch.note = value,
                         }
                     }
@@ -787,6 +806,10 @@ mod tests {
         assert_eq!(item["owner"], "main");
         assert_eq!(item["author"], "manual");
         assert!(item["created_at"].as_u64().unwrap() > 0);
+        // Every new record carries a reproducible PoC (auto-generated from the traffic capture).
+        let poc = item["poc"].as_str().expect("generated PoC");
+        assert!(poc.contains("curl -X 'POST'"), "{poc}");
+        assert!(poc.contains("https://alpha.test/login"), "{poc}");
 
         // Same (traffic_id, category) upserts and preserves id/created_at.
         let (st, _, body) = send(
@@ -829,6 +852,10 @@ mod tests {
         assert_eq!(second["item"]["session_id"], "override");
         assert_eq!(second["item"]["owner"], "sub");
         assert_eq!(second["item"]["method"], "GET");
+        // Records linked to traffic get a copy-pasteable curl PoC even when `poc` is omitted.
+        let second_poc = second["item"]["poc"].as_str().expect("generated PoC");
+        assert!(second_poc.contains("curl -X 'GET'"), "{second_poc}");
+        assert!(second_poc.contains("https://beta.test/item?id=1"), "{second_poc}");
 
         // Validation errors -> 400 JSON {"error": ...}.
         for bad in [

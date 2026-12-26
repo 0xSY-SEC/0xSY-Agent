@@ -4,4 +4,4 @@
 :HL["/_next/static/media/Geist_Variable-s.p.268jyhz2b6sa1.woff2","font",{"crossOrigin":"","type":"font/woff2"}]
 2:[["children",{"s":"__PAGE__","h":160}]]
 1:[["children",{"s":"settings","h":96,"c":"$Q2"}]]
-0:{"b":"inWlyQEM2sSA99gjd095M","t":{"t":{"s":"","h":80,"c":"$Q1"}}}
+0:{"b":"tSLgv3QYgeDl39NiUamKt","t":{"t":{"s":"","h":80,"c":"$Q1"}}}

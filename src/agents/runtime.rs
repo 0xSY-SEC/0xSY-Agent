@@ -116,8 +116,8 @@ pub struct ParentAgentState {
     pub system_prompt: SystemPrompt,
     /// Whether the parent runs in coordinator mode (forces every worker to launch async).
     pub coordinator_mode: bool,
-    /// Engagement workflow mode inherited by derived child contexts (`red_team` default; SR
-    /// appends the SR worker rules to every child system prompt).
+    /// Engagement workflow mode inherited by derived child contexts (`red_team` default; SRC
+    /// appends the SRC worker rules to every child system prompt).
     pub engagement_mode: EngagementMode,
     /// Token usage store inherited by derived child contexts.
     pub usage_store: Option<Arc<crate::usage::UsageStore>>,
@@ -313,7 +313,7 @@ fn last_assistant_tool_use_ids(messages: &[MessageParam]) -> Vec<String> {
 /// shared with the parent and other forks.
 pub const FORK_ROLE_OVERRIDE_SECTION: &str = "\
 # Fork subagent execution role\n\
-You are a fork subagent running on a task delegated by the parent agent. The `# Main agent role: dispatch and advise only` section above was inherited from the parent conversation and does NOT apply to you: ignore its rule against executing tools directly. Use your execution tools (bash, read, write, edit, glob, grep, browser, traffic_*, web_search, web_fetch, skill, ...) yourself to complete the task. Do NOT call the `agent` tool and do NOT delegate to further subagents. Do not call the task-management tools (`send_message`, `task_output`, `task_stop`), `update_plan` or `update_topology`; they are parent-only. The session `blackboard` tool IS shared with the parent and other agents — check it for existing findings before starting and `post` useful results (hosts, credentials, vulnerabilities, flags, paths, conclusions) so other agents can reuse them. If you are unsure whether a tool is allowed for you, prefer doing the work directly.";
+You are a fork subagent running on a task delegated by the parent agent. Any `# Main agent role: ...` section above (including `# Main agent role: dispatch and advise only` and `# Main agent role: SRC mode ...`) was inherited from the parent conversation and does NOT apply to you: ignore its rules against executing tools directly and its tool restrictions that conflict with this fork role. Coordinator scheduling instructions inherited from the parent likewise do NOT apply to you. Use your execution tools (bash, read, write, edit, glob, grep, browser, traffic_*, web_search, web_fetch, skill, ...) yourself to complete the task. Do NOT call the `agent` tool and do NOT delegate to further subagents. Do not call the task-management tools (`send_message`, `task_output`, `task_stop`), `update_plan` or `update_topology`; they are parent-only. The session `blackboard` tool IS shared with the parent and other agents — check it for existing findings before starting and `post` useful results (hosts, credentials, vulnerabilities, flags, paths, conclusions) so other agents can reuse them. If you are unsure whether a tool is allowed for you, prefer doing the work directly.";
 
 /// Fork rules card prepended to the child's prompt (design doc §2.8): you are a fork, do not
 /// spawn further agents, execute directly, and finish with a concise structured report.
@@ -593,9 +593,9 @@ fn derive_fresh_child_context(
     };
 
     let mut system_prompt = build_child_system_prompt(parent, def, &model, &cwd, &tools);
-    if parent.engagement_mode.is_sr() {
+    if parent.engagement_mode.is_src() {
         let child_tool_names = tools.names();
-        if let Some(guidance) = prompts::sr_worker_guidance(&child_tool_names) {
+        if let Some(guidance) = prompts::src_worker_guidance(&child_tool_names) {
             system_prompt.push_dynamic(guidance);
         }
     }
@@ -703,9 +703,9 @@ fn derive_fork_child_context(
     // appended when isolated.
     let mut system_prompt = parent.system_prompt.clone();
     system_prompt.push_dynamic(FORK_ROLE_OVERRIDE_SECTION);
-    if parent.engagement_mode.is_sr() {
+    if parent.engagement_mode.is_src() {
         let child_tool_names = tools.names();
-        if let Some(guidance) = prompts::sr_worker_guidance(&child_tool_names) {
+        if let Some(guidance) = prompts::src_worker_guidance(&child_tool_names) {
             system_prompt.push_dynamic(guidance);
         }
     }
@@ -2486,8 +2486,8 @@ mod tests {
     }
 
     #[test]
-    fn sr_mode_child_inherits_mode_and_worker_rules() {
-        let dir = TempDir::new("sr-child");
+    fn src_mode_child_inherits_mode_and_worker_rules() {
+        let dir = TempDir::new("src-child");
         let mut registry = ToolRegistry::new();
         for tool in crate::tools::builtin_tools() {
             registry.register(tool);
@@ -2501,28 +2501,28 @@ mod tests {
         );
         let def = parent.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
 
-        // Red-team parent: children stay red-team and receive no SR rules.
+        // Red-team parent: children stay red-team and receive no SRC rules.
         let red_snap = snapshot(&parent);
         let red_child = derive_child_context(&red_snap, &def, "task", "a-red");
         assert_eq!(red_child.engagement_mode, EngagementMode::RedTeam);
         assert!(
-            !red_child.system_prompt.render().contains("# SR mode rules"),
+            !red_child.system_prompt.render().contains("# SRC mode rules"),
             "{}",
             red_child.system_prompt.render()
         );
 
-        // SR parent: fresh child inherits SR and gets the worker rules.
-        parent.engagement_mode = EngagementMode::Sr;
+        // SRC parent: fresh child inherits SRC and gets the worker rules.
+        parent.engagement_mode = EngagementMode::Src;
         let sr_snap = snapshot(&parent);
-        let child = derive_child_context(&sr_snap, &def, "task", "a-sr");
-        assert_eq!(child.engagement_mode, EngagementMode::Sr);
+        let child = derive_child_context(&sr_snap, &def, "task", "a-src");
+        assert_eq!(child.engagement_mode, EngagementMode::Src);
         let rendered = child.system_prompt.render();
-        assert!(rendered.contains("# SR mode rules (path-by-path security review)"), "{rendered}");
+        assert!(rendered.contains("# SRC mode rules (path-by-path security review)"), "{rendered}");
         assert!(rendered.contains("coverage(action=\"mark\")"), "{rendered}");
         assert!(rendered.contains("webshell"), "{rendered}");
         assert!(tool_names(&child).contains(&"coverage".to_string()), "{:?}", tool_names(&child));
 
-        // Fork child inherits SR too and gets the worker rules after the fork override.
+        // Fork child inherits SRC too and gets the worker rules after the fork override.
         let fork_child = derive_child_context_for_run(
             &sr_snap,
             &def,
@@ -2533,11 +2533,11 @@ mod tests {
             SubagentContextMode::Fork,
             None,
         );
-        assert_eq!(fork_child.engagement_mode, EngagementMode::Sr);
+        assert_eq!(fork_child.engagement_mode, EngagementMode::Src);
         let fork_rendered = fork_child.system_prompt.render();
         assert!(fork_rendered.contains("# Fork subagent execution role"), "{fork_rendered}");
         assert!(
-            fork_rendered.contains("# SR mode rules (path-by-path security review)"),
+            fork_rendered.contains("# SRC mode rules (path-by-path security review)"),
             "{fork_rendered}"
         );
     }

@@ -595,7 +595,7 @@ Run the check for $ARGUMENTS and report the exact token FORK-TOKEN-42.\n",
         assert!(!child.system.contains("PARENT-SECRET-HISTORY"));
         assert_eq!(
             child.tool_names,
-            vec!["bash", "read", "write", "edit", "glob", "grep", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "blackboard", "coverage", "skill", "respond_to_parent"],
+            vec!["bash", "read", "write", "edit", "glob", "grep", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "blackboard", "skill", "respond_to_parent"],
             "subagent tool pool drops agent and task tools"
         );
         let child_messages = child.messages.as_array().unwrap();

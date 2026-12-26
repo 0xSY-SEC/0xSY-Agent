@@ -291,6 +291,7 @@ export function ChatPage() {
     selectedEffort,
     modelExplicit,
     effortExplicit,
+    engagementModes,
     engagementMode,
     selectEngagementMode,
     pendingChatFiles,
@@ -894,7 +895,9 @@ export function ChatPage() {
       setEventsGen((n) => n + 1);
       setActiveChatSessionId(id);
       setDetailTitle("");
-      setDetailEngagementMode(null);
+      // Seed the mode from the loaded list when available so the header badge does not flash
+      // red-team while the session detail request is in flight.
+      setDetailEngagementMode(listed?.engagement_mode ?? null);
       setLoadError(null);
       setLoadingSession(true);
       setSubagentKey(null);
@@ -1025,7 +1028,14 @@ export function ChatPage() {
       return;
     }
     if (!openId && !loadingId) {
-      // Already on a draft in the new project; nothing to close.
+      // A first send may still be creating the session in the old project (`activeId` is not
+      // set until creation returns); invalidate it so it cannot be adopted into the new project.
+      if (postingRef.current) {
+        sendSeqRef.current += 1;
+        resetToDraft();
+        setInput("");
+        clearPendingAttachments();
+      }
       return;
     }
     // The live URL still targets a session (e.g. a cross-project navigation is still waiting for
@@ -1038,6 +1048,7 @@ export function ChatPage() {
         description: "原会话仍在后台运行，未终止；已在新项目中打开新对话",
       });
     }
+    sendSeqRef.current += 1;
     resetToDraft();
     setInput("");
     clearPendingAttachments();
@@ -1273,8 +1284,9 @@ export function ChatPage() {
         const projectId = activeProjectIdRef.current;
         if (!projectId) throw new ApiError(400, "请先创建或选择项目，再开始对话");
         const created = await createProjectSession(projectId, engagementMode);
-        if (sendSeqRef.current !== seq) {
-          // Session switched / composer reset while creating — discard the orphan.
+        if (sendSeqRef.current !== seq || activeProjectIdRef.current !== projectId) {
+          // Session switched, project changed or composer reset while creating — discard the
+          // orphan so it cannot be adopted into another project's draft.
           if (created.id) void deleteSession(created.id).catch(() => {});
           return null;
         }
@@ -1285,7 +1297,8 @@ export function ChatPage() {
           updated_at: Math.floor(Date.now() / 1000),
           message_count: 0,
           project_id: created.project_id || projectId,
-          engagement_mode: created.engagement_mode ?? engagementMode,
+          // Trust only what the backend confirmed (old backends omit the field → red_team).
+          engagement_mode: created.engagement_mode,
         });
         createdSessionId = adoptedId;
         return adoptedId;
@@ -1299,6 +1312,7 @@ export function ChatPage() {
         dispatch({ type: "send", text, clientId, intent });
 
         let sessionId = options?.sessionId ?? activeIdRef.current;
+        const draftCreation = !sessionId;
         try {
           if (!sessionId) sessionId = await ensureTargetSessionId();
           if (!sessionId || sendSeqRef.current !== seq) {
@@ -1327,6 +1341,14 @@ export function ChatPage() {
           const info = describeSendError(error);
           if (await discardCreatedSession(restoreSentInput)) {
             toast.error(info.title, { description: info.message });
+            return false;
+          }
+          if (draftCreation) {
+            // Session creation failed before any session existed: restore the text, drop the
+            // optimistic failed bubble and return to the empty state (mode selector stays usable).
+            restoreSentInput();
+            dispatch({ type: "reset", items: [] });
+            toast.error("创建对话失败", { description: info.message });
             return false;
           }
           dispatch({ type: "fail", message: info.message, clientId });
@@ -1623,6 +1645,7 @@ export function ChatPage() {
         // 3. Open the new branch (sets activeIdRef, ?session=<newId>, and activeChatSessionId).
         await openSession(newId, true);
         if (activeIdRef.current !== newId) return;
+        if (forked.engagement_mode) setDetailEngagementMode(forked.engagement_mode);
 
         if (mode === "fork") {
           toast.success("已创建分支会话", forked.title ? { description: forked.title } : undefined);
@@ -2239,6 +2262,7 @@ export function ChatPage() {
                   disabled={running || posting || !canChat}
                   project={activeProject}
                   engagementMode={sessionEngagementMode}
+                  availableModes={engagementModes}
                   onEngagementModeChange={activeId ? undefined : selectEngagementMode}
                 />
               ) : (

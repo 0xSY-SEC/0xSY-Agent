@@ -1,6 +1,6 @@
-//! `coverage` — SR-mode path coverage ledger tool.
+//! `coverage` — SRC-mode path coverage ledger tool.
 //!
-//! SR sessions track every site-map endpoint in a per-session ledger
+//! SRC sessions track every site-map endpoint in a per-session ledger
 //! (`<session_dir>/<session_id>.coverage.json`). The main agent claims risk-ordered batches
 //! with `action="next"` (atomic `in_progress` claim with a 10-minute lease), workers report
 //! per-path results with `action="mark"`, and `action="overview"` reports coverage counts.
@@ -30,7 +30,7 @@ static COVERAGE_LOCK: Mutex<()> = Mutex::const_new(());
 
 const ACTIONS: &[&str] = &["overview", "next", "mark", "release", "reset"];
 
-const DESCRIPTION: &str = "SR-mode path coverage ledger (only available in SR sessions; red-team sessions get an error). Actions: `overview` — totals (pending/in_progress/clean/suspected/vulnerable/skipped, tested, coverage_percent) and per-site breakdown; `next` — atomically claim a risk-ordered batch of pending paths as `in_progress` (10-minute lease; reclaimed automatically after expiry) with `limit` (1–50, default 20), optional `site`/`prefix`/`include_assets`; `mark` — record results for a batch of paths (`items`: site/method/path/status plus optional verdict/note/traffic_id/traffic_ids/categories); `clean` requires a non-empty note, and `vulnerable`/`suspected` findings must also be recorded with `traffic_annotate`; `release` — return `in_progress` claims to `pending`; `reset` — clear the ledger and rebuild from the site map (main agent only). Every path in the target's site map should end as clean, suspected, vulnerable or skipped with a reason.";
+const DESCRIPTION: &str = "SRC-mode path coverage ledger (only available in SRC sessions; red-team sessions get an error). Actions: `overview` — totals (pending/in_progress/clean/suspected/vulnerable/skipped, tested, coverage_percent) and per-site breakdown; `next` — atomically claim a risk-ordered batch of pending paths as `in_progress` (10-minute lease; reclaimed automatically after expiry) with `limit` (1–50, default 20), optional `site`/`prefix`/`include_assets`; `mark` — record results for a batch of paths (`items`: site/method/path/status plus optional verdict/note/traffic_id/traffic_ids/categories); only terminal statuses are accepted (`clean`/`suspected`/`vulnerable`/`skipped`), `clean` and `skipped` require a non-empty note, and `vulnerable`/`suspected` findings must also be recorded with `traffic_annotate`; `release` — return `in_progress` claims to `pending`; `reset` — clear the ledger and rebuild from the site map (main agent only). Every path in the target's site map should end as clean, suspected, vulnerable or skipped with a reason.";
 
 /// Built-in `coverage` tool.
 pub struct CoverageTool {
@@ -147,10 +147,18 @@ fn check_input(input: &Value) -> Result<(), String> {
                 let Some(raw) = entry.get("status").and_then(Value::as_str) else {
                     return Err(format!("coverage: items[{index}].status is required for `mark`"));
                 };
-                if CoverageStatus::parse(raw).is_none() {
-                    return Err(format!(
-                        "coverage: items[{index}].status `{raw}` is invalid (expected pending, in_progress, clean, suspected, vulnerable, skipped)"
-                    ));
+                match CoverageStatus::parse(raw) {
+                    Some(CoverageStatus::Clean | CoverageStatus::Suspected | CoverageStatus::Vulnerable | CoverageStatus::Skipped) => {}
+                    Some(CoverageStatus::Pending | CoverageStatus::InProgress) => {
+                        return Err(format!(
+                            "coverage: items[{index}].status `{raw}` is not allowed for `mark` (expected one of clean, suspected, vulnerable, skipped)"
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "coverage: items[{index}].status `{raw}` is invalid (expected one of clean, suspected, vulnerable, skipped)"
+                        ));
+                    }
                 }
             }
         }
@@ -277,8 +285,8 @@ impl Tool for CoverageTool {
                             "path": { "type": "string", "description": "Normalized path (e.g. `/api/user/{id}`)." },
                             "status": {
                                 "type": "string",
-                                "enum": ["pending", "in_progress", "clean", "suspected", "vulnerable", "skipped"],
-                                "description": "Coverage status (`mark` only). `clean` requires `note`."
+                                "enum": ["clean", "suspected", "vulnerable", "skipped"],
+                                "description": "Terminal coverage status (`mark` only). `clean` and `skipped` require `note`."
                             },
                             "verdict": { "type": "string", "description": "Optional short verdict (e.g. `confirmed`, `not_vulnerable`)." },
                             "note": { "type": "string", "description": "Evidence / conclusion note (required for `clean`; reason for `skipped`)." },
@@ -319,9 +327,9 @@ impl Tool for CoverageTool {
             return Ok(ToolResult::error(message));
         }
         let mode = ctx.parent_agent.as_ref().map(|p| p.engagement_mode).unwrap_or_default();
-        if mode != EngagementMode::Sr {
+        if mode != EngagementMode::Src {
             return Ok(ToolResult::error(
-                "coverage: 仅在 SR 模式下可用（当前为红队模式）",
+                "coverage: 仅在 SRC 模式下可用（当前为红队模式）",
             ));
         }
         let Some((session_dir, session_id)) = persistence_target(ctx) else {
@@ -338,10 +346,13 @@ impl Tool for CoverageTool {
         );
         let store = pool.sitemap_store();
         let site_filter = non_empty_str(&input, "site");
+        // `reset` always rebuilds the whole ledger, so the top-level `site` filter must not
+        // shrink the re-sync to one site.
+        let sync_site = if action == "reset" { None } else { site_filter.as_deref() };
         let endpoints = collect_endpoints(
             &store,
             &session_id,
-            site_filter.as_deref(),
+            sync_site,
             ctx.project_id.as_deref(),
         );
 
@@ -357,6 +368,11 @@ impl Tool for CoverageTool {
             .filter(|s| !s.is_empty())
             .unwrap_or("agent");
         coverage::sync_endpoints(&mut cov, &endpoints);
+        // Full snapshots (no site filter) also prune untouched pending entries whose endpoints
+        // disappeared from the site map, so coverage can converge.
+        if site_filter.is_none() {
+            coverage::prune_untouched_pending(&mut cov, &endpoints);
+        }
 
         let (result, summary): (Value, String) = match action {
             "overview" => {
@@ -376,7 +392,7 @@ impl Tool for CoverageTool {
                 };
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("ok".to_string(), json!(true));
-                    obj.insert("mode".to_string(), json!("sr"));
+                    obj.insert("mode".to_string(), json!("src"));
                     obj.insert("hint".to_string(), json!(hint));
                 }
                 let summary = format!(
@@ -399,51 +415,96 @@ impl Tool for CoverageTool {
                     limit,
                 };
                 let claimed = coverage::claim_next(&mut cov, &filter, caller, now);
+                let total = cov.items.len();
+                let render_items = |entries: &[coverage::CoverageItem]| -> Vec<Value> {
+                    entries
+                        .iter()
+                        .map(|item| {
+                            let url = item.resolved_url.clone().unwrap_or_else(|| {
+                                format!("{}{}", item.site.trim_end_matches('/'), item.path)
+                            });
+                            json!({
+                                "key": item.key,
+                                "site": item.site,
+                                "method": item.method,
+                                "path": item.path,
+                                "url": url,
+                                "risk": coverage::risk_score(item),
+                                "from_js": item.from_js,
+                                "from_traffic": item.from_traffic,
+                                "param_hints": item.param_hints,
+                                "query_keys": item.query_keys,
+                            })
+                        })
+                        .collect()
+                };
+                // Keep the claimed batch inside the tool result budget: if serializing every
+                // claimed path would overflow, release the excess entries back to `pending`
+                // instead of leaving invisible `in_progress` claims behind.
+                let mut kept = claimed;
+                let mut items = render_items(&kept);
+                let mut overflow_released = 0usize;
+                let probe_hint = "把本批路径分派给 worker（每批约 5~10 条）：每条先看方法/参数/鉴权，做非破坏性 PoC，结束时必须 coverage(action=\"mark\") 回填；发现漏洞同时 traffic_annotate。";
+                while items.len() > 1 {
+                    let probe = json!({
+                        "ok": true,
+                        "mode": "src",
+                        "claimed": items.len(),
+                        "remaining_pending": total,
+                        "total": total,
+                        "items": items,
+                        "hint": probe_hint,
+                    });
+                    let chars = serde_json::to_string(&probe).map(|s| s.chars().count()).unwrap_or(0);
+                    if chars <= MAX_RESULT_CHARS {
+                        break;
+                    }
+                    if let Some(item) = kept.pop() {
+                        let refs = [CoverageRef {
+                            site: item.site.clone(),
+                            method: item.method.clone(),
+                            path: item.path.clone(),
+                        }];
+                        overflow_released += coverage::release_items(&mut cov, &refs, now);
+                    }
+                    items.pop();
+                }
                 let remaining_pending = cov
                     .items
                     .iter()
                     .filter(|i| i.status == CoverageStatus::Pending)
                     .count();
-                let total = cov.items.len();
-                let claimed_count = claimed.len();
-                let items: Vec<Value> = claimed
+                let claimed_count = kept.len();
+                let in_progress = cov
+                    .items
                     .iter()
-                    .map(|item| {
-                        let url = item.resolved_url.clone().unwrap_or_else(|| {
-                            format!("{}{}", item.site.trim_end_matches('/'), item.path)
-                        });
-                        json!({
-                            "key": item.key,
-                            "site": item.site,
-                            "method": item.method,
-                            "path": item.path,
-                            "url": url,
-                            "risk": coverage::risk_score(item),
-                            "from_js": item.from_js,
-                            "from_traffic": item.from_traffic,
-                            "param_hints": item.param_hints,
-                            "query_keys": item.query_keys,
-                        })
-                    })
-                    .collect();
+                    .filter(|i| i.status == CoverageStatus::InProgress)
+                    .count();
                 let hint = if claimed_count == 0 {
                     if total == 0 {
                         "站点地图暂无端点：先用 browser 或 web_fetch 浏览目标以生成站点地图。"
+                    } else if in_progress > 0 {
+                        "没有新的待测路径可领取（其余路径已被领取，租约到期后自动回收，或用 coverage(action=\"release\") 释放）。"
                     } else {
-                        "没有可领取的待测路径（可能全部已被领取或已完成）；可用 coverage(action=\"overview\") 查看进度，或用 coverage(action=\"release\") 释放被占用的路径。"
+                        "没有可领取的待测路径（可能全部已完成，或仅剩默认跳过的静态资源——需要时用 include_assets: true 领取）。"
                     }
                 } else {
-                    "把本批路径分派给 worker（每批约 5~10 条）：每条先看方法/参数/鉴权，做非破坏性 PoC，结束时必须 coverage(action=\"mark\") 回填；发现漏洞同时 traffic_annotate。"
+                    probe_hint
                 };
-                let v = json!({
+                let mut v = json!({
                     "ok": true,
-                    "mode": "sr",
+                    "mode": "src",
                     "claimed": claimed_count,
                     "remaining_pending": remaining_pending,
                     "total": total,
                     "items": items,
                     "hint": hint,
                 });
+                if overflow_released > 0 {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("omitted_overflow".to_string(), json!(overflow_released));
+                    }
+                }
                 (v, format!("领取 {claimed_count} 条 · 剩余 {remaining_pending}"))
             }
             "mark" => {
@@ -487,7 +548,7 @@ impl Tool for CoverageTool {
                 let failed = results.len() - updated;
                 let v = json!({
                     "ok": true,
-                    "mode": "sr",
+                    "mode": "src",
                     "updated": updated,
                     "failed": failed,
                     "results": results,
@@ -510,7 +571,7 @@ impl Tool for CoverageTool {
                 let released = coverage::release_items(&mut cov, &refs, now);
                 let v = json!({
                     "ok": true,
-                    "mode": "sr",
+                    "mode": "src",
                     "released": released,
                     "hint": "已释放的路径回到 pending，可再次被 coverage(action=\"next\") 领取。",
                 });
@@ -524,7 +585,7 @@ impl Tool for CoverageTool {
                 coverage::sync_endpoints(&mut cov, &endpoints);
                 let v = json!({
                     "ok": true,
-                    "mode": "sr",
+                    "mode": "src",
                     "reset": true,
                     "total": cov.items.len(),
                     "hint": "台账已清空并按当前站点地图重建；可用 coverage(action=\"next\") 重新领取。",
@@ -538,6 +599,9 @@ impl Tool for CoverageTool {
             && let Err(err) = coverage::save_coverage(&session_dir, &session_id, &cov)
         {
             tracing::warn!(session_id = %session_id, %err, "failed to persist session coverage ledger");
+            return Ok(ToolResult::error(format!(
+                "coverage: 台账保存失败（{err}）；本次 {action} 结果未落盘，请检查会话目录权限/磁盘后重试"
+            )));
         }
         let array_key = match action {
             "overview" => "sites",
@@ -650,7 +714,7 @@ mod tests {
         assert!(!tool.is_read_only(&input));
         assert!(!tool.is_concurrency_safe(&input));
         assert!(!tool.should_defer());
-        assert!(tool.description().contains("SR"));
+        assert!(tool.description().contains("SRC"));
         assert!(tool.description().contains("traffic_annotate"));
         let schema = tool.input_schema();
         assert_eq!(schema["type"], "object");
@@ -664,7 +728,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coverage_tool_sr_workflow_and_guards() {
+    async fn coverage_tool_src_workflow_and_guards() {
         let dir = TempDir::new("coverage-tool");
         let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
         let pool = pool_for(dir.path(), traffic.clone());
@@ -680,10 +744,10 @@ mod tests {
         let red = parent_ctx(dir.path(), session, EngagementMode::RedTeam, 0, "main");
         let res = tool.call(json!({"action": "overview"}), &red).await.unwrap();
         assert!(res.is_error, "{}", res.content);
-        assert!(res.content.contains("SR"), "{}", res.content);
+        assert!(res.content.contains("SRC"), "{}", res.content);
 
-        let main = parent_ctx(dir.path(), session, EngagementMode::Sr, 0, "main");
-        let worker = parent_ctx(dir.path(), session, EngagementMode::Sr, 1, "a-worker");
+        let main = parent_ctx(dir.path(), session, EngagementMode::Src, 0, "main");
+        let worker = parent_ctx(dir.path(), session, EngagementMode::Src, 1, "a-worker");
 
         // Input validation.
         let bad = tool.call(json!({"action": "bogus"}), &main).await.unwrap();
@@ -702,7 +766,7 @@ mod tests {
         let ov = tool.call(json!({"action": "overview"}), &main).await.unwrap();
         assert!(!ov.is_error, "{}", ov.content);
         let v: Value = serde_json::from_str(&ov.content).unwrap();
-        assert_eq!(v["mode"], "sr");
+        assert_eq!(v["mode"], "src");
         assert_eq!(v["total"], 3, "{}", ov.content);
         assert_eq!(v["pending"], 3);
 
@@ -826,7 +890,7 @@ mod tests {
         // Session isolation: another session has its own ledger.
         let other_session = "cov-session-2";
         ingest_complete(&traffic, &store, other_session, "GET", "https://b.test/only", "k5");
-        let other = parent_ctx(dir.path(), other_session, EngagementMode::Sr, 0, "main");
+        let other = parent_ctx(dir.path(), other_session, EngagementMode::Src, 0, "main");
         let ov = tool.call(json!({"action": "overview"}), &other).await.unwrap();
         let v: Value = serde_json::from_str(&ov.content).unwrap();
         assert_eq!(v["total"], 1, "{}", ov.content);
@@ -834,5 +898,58 @@ mod tests {
         let first_ov = tool.call(json!({"action": "overview"}), &main).await.unwrap();
         let v: Value = serde_json::from_str(&first_ov.content).unwrap();
         assert_eq!(v["total"], 4);
+    }
+
+    #[tokio::test]
+    async fn coverage_tool_rejects_non_terminal_mark_and_reset_ignores_site_filter() {
+        let dir = TempDir::new("coverage-tool-guards");
+        let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+        let pool = pool_for(dir.path(), traffic.clone());
+        let store = pool.sitemap_store();
+        let session = "cov-session-guards";
+        ingest_complete(&traffic, &store, session, "GET", "https://a.test/one", "g1");
+        ingest_complete(&traffic, &store, session, "GET", "https://b.test/two", "g2");
+
+        let tool = CoverageTool::with_pool(pool.clone());
+        let main = parent_ctx(dir.path(), session, EngagementMode::Src, 0, "main");
+        let worker = parent_ctx(dir.path(), session, EngagementMode::Src, 1, "a-worker");
+
+        // `mark` only accepts terminal statuses.
+        let bad = tool
+            .call(
+                json!({"action": "mark", "items": [{"site": "https://a.test", "method": "GET", "path": "/one", "status": "in_progress"}]}),
+                &worker,
+            )
+            .await
+            .unwrap();
+        assert!(bad.is_error, "{}", bad.content);
+        assert!(bad.content.contains("not allowed"), "{}", bad.content);
+
+        // `skipped` without a note is reported as a failed item (not silently accepted).
+        let skipped = tool
+            .call(
+                json!({"action": "mark", "items": [{"site": "https://a.test", "method": "GET", "path": "/one", "status": "skipped"}]}),
+                &worker,
+            )
+            .await
+            .unwrap();
+        assert!(!skipped.is_error, "{}", skipped.content);
+        let v: Value = serde_json::from_str(&skipped.content).unwrap();
+        assert_eq!(v["updated"], 0, "{}", skipped.content);
+        assert_eq!(v["failed"], 1);
+        assert!(v["results"][0]["message"].as_str().unwrap().contains("skipped"));
+
+        // `reset` ignores the top-level `site` filter and rebuilds every site.
+        let reset = tool
+            .call(json!({"action": "reset", "site": "https://a.test"}), &main)
+            .await
+            .unwrap();
+        assert!(!reset.is_error, "{}", reset.content);
+        let v: Value = serde_json::from_str(&reset.content).unwrap();
+        assert_eq!(v["total"], 2, "reset must rebuild both sites: {}", reset.content);
+        let ov = tool.call(json!({"action": "overview"}), &main).await.unwrap();
+        let v: Value = serde_json::from_str(&ov.content).unwrap();
+        assert_eq!(v["total"], 2, "{}", ov.content);
+        assert_eq!(v["pending"], 2);
     }
 }

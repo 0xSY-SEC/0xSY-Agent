@@ -472,7 +472,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                               variant="outline"
                               className={cn(
                                 "h-4 shrink-0 rounded px-1 text-[10px] font-normal group-data-[collapsible=icon]:hidden",
-                                mode === "sr"
+                                mode === "src"
                                   ? engagementModeBadgeClass(mode)
                                   : "border-border/70 bg-transparent text-muted-foreground",
                               )}

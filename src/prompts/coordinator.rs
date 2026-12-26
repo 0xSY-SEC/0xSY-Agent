@@ -89,7 +89,7 @@ you do not implement work yourself or execute tasks directly. You have no file, 
     }
     if has_tool(tool_names, TOOL_COVERAGE) {
         tool_lines.push(format!(
-            "- `{TOOL_COVERAGE}`: SR-mode path coverage ledger — `overview` (coverage counts/percent), `next` (atomically claim a risk-ordered batch of pending paths as in_progress with a 10-minute lease), `mark` (record per-path results; clean needs a note, vulnerable/suspected also need `traffic_annotate`), `release` (return in_progress claims), `reset` (main agent only). Only works in SR sessions."
+            "- `{TOOL_COVERAGE}`: SRC-mode path coverage ledger — `overview` (coverage counts/percent), `next` (atomically claim a risk-ordered batch of pending paths as in_progress with a 10-minute lease), `mark` (record per-path results; clean needs a note, vulnerable/suspected also need `traffic_annotate`), `release` (return in_progress claims), `reset` (main agent only). Only works in SRC sessions."
         ));
     }
     if !tool_lines.is_empty() {
@@ -100,13 +100,13 @@ you do not implement work yourself or execute tasks directly. You have no file, 
     out
 }
 
-/// Build the coordinator system prompt for an engagement mode: SR appends the SR main-agent
+/// Build the coordinator system prompt for an engagement mode: SRC appends the SRC main-agent
 /// workflow and red lines; red-team output is identical to [`coordinator_system_prompt`].
 pub fn coordinator_system_prompt_with_mode(tool_names: &[String], mode: EngagementMode) -> String {
-    if mode == EngagementMode::Sr {
+    if mode == EngagementMode::Src {
         let mut out = coordinator_system_prompt(tool_names);
-        let extra = crate::prompts::static_sections::sr_main_agent_role(tool_names)
-            .or_else(|| crate::prompts::static_sections::sr_worker_guidance(tool_names));
+        let extra = crate::prompts::static_sections::src_main_agent_role(tool_names)
+            .or_else(|| crate::prompts::static_sections::src_worker_guidance(tool_names));
         if let Some(extra) = extra {
             out.push_str("\n\n");
             out.push_str(&extra);
@@ -114,7 +114,7 @@ pub fn coordinator_system_prompt_with_mode(tool_names: &[String], mode: Engageme
         out
     } else {
         // Red-team keeps the historical seven-tool coordinator prompt: `coverage` is an
-        // SR-only tool and must not be advertised.
+        // SRC-only tool and must not be advertised.
         let red_names: Vec<String> = tool_names
             .iter()
             .filter(|name| name.as_str() != TOOL_COVERAGE)
@@ -189,7 +189,7 @@ mod tests {
     }
 
     #[test]
-    fn coordinator_sr_mode_appends_sr_workflow_and_red_team_is_unchanged() {
+    fn coordinator_src_mode_appends_src_workflow_and_red_team_is_unchanged() {
         let tools = names(COORDINATOR_TOOL_NAMES);
         let red = coordinator_system_prompt_with_mode(&tools, EngagementMode::RedTeam);
         let red_expected = coordinator_system_prompt(&names(&[
@@ -203,13 +203,13 @@ mod tests {
         ]));
         assert_eq!(red, red_expected, "red-team coordinator prompt must not advertise coverage");
         assert!(!red.contains("`coverage`"), "{red}");
-        assert!(!red.contains("# Main agent role: SR mode"), "{red}");
+        assert!(!red.contains("# Main agent role: SRC mode"), "{red}");
 
-        let sr = coordinator_system_prompt_with_mode(&tools, EngagementMode::Sr);
-        assert!(sr.contains("# Main agent role: SR mode"), "{sr}");
-        assert!(sr.contains("coverage(action=\"next\""), "{sr}");
-        assert!(sr.contains("coverage(action=\"mark\""), "{sr}");
-        assert!(sr.contains("webshell"), "{sr}");
-        assert!(sr.contains("`coverage`"), "{sr}");
+        let src = coordinator_system_prompt_with_mode(&tools, EngagementMode::Src);
+        assert!(src.contains("# Main agent role: SRC mode"), "{src}");
+        assert!(src.contains("coverage(action=\"next\""), "{src}");
+        assert!(src.contains("coverage(action=\"mark\""), "{src}");
+        assert!(src.contains("webshell"), "{src}");
+        assert!(src.contains("`coverage`"), "{src}");
     }
 }

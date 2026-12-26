@@ -233,11 +233,19 @@ impl ToolRegistry {
     /// every non-deferred tool (or `always_load` tool) plus the deferred tools that have been
     /// activated via `tool_search`.
     pub fn to_sdk_tools(&self) -> Vec<ToolUnion> {
+        self.to_sdk_tools_filtered(|_| true)
+    }
+
+    /// Like [`Self::to_sdk_tools`], keeping only tools whose model-facing name satisfies
+    /// `include`. Used to hide SRC-only or coordinator-excluded tools from the request while
+    /// keeping the full registry available to workers.
+    pub fn to_sdk_tools_filtered<F: Fn(&str) -> bool>(&self, include: F) -> Vec<ToolUnion> {
         let tools = self.tools.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         let activated = self.activated.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         tools
             .iter()
             .filter(|tool| !self.is_deferred(tool.as_ref()) || activated.contains(tool.name()))
+            .filter(|tool| include(tool.name()))
             .map(|tool| {
                 let schema = ToolInputSchema::from_raw(tool.input_schema());
                 let sdk_tool = SdkTool::new(tool.name(), schema).description(tool.description());

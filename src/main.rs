@@ -68,7 +68,7 @@ struct Cli {
     coordinator: bool,
 
     /// Engagement workflow mode for new sessions: `red_team` (default: full exploitation and
-    /// post-exploitation) or `sr` (path-by-path security review with coverage tracking and
+    /// post-exploitation) or `src` (path-by-path security review with coverage tracking and
     /// no post-exploitation).
     #[arg(long = "engagement-mode", value_name = "MODE", global = true)]
     engagement_mode: Option<String>,
@@ -77,6 +77,7 @@ struct Cli {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    let cli_engagement_explicit = cli.engagement_mode.is_some();
     init_tracing();
 
     let cwd = match resolve_cwd(cli.cwd) {
@@ -159,6 +160,16 @@ async fn main() -> ExitCode {
         }
     };
 
+    // CLI `--resume` / `-c`: a persisted session keeps its own engagement mode (matching Web's
+    // per-session override). An explicit `--engagement-mode` flag still wins.
+    if !is_web
+        && !cli_engagement_explicit
+        && let Some((session_id, _)) = restored.as_ref()
+        && let Some(meta) = oxsy_agent::session_meta::load(&session_dir, session_id)
+    {
+        config.engagement_mode = meta.engagement_mode;
+    }
+
     let llm: Arc<dyn LlmProvider> = match build_llm_client_for_config(&config) {
         Ok(client) => client,
         Err(err) => {
@@ -190,13 +201,9 @@ async fn main() -> ExitCode {
         mcp
     };
 
-    // Coordinator mode: keep only the delegation/planning tools, preserving registration order.
-    // File, shell, search, skill, task-creation and MCP tools are all removed.
-    if config.coordinator_mode {
-        // Keep `coverage` registered: red-team sessions never advertise it (prompt + tool
-        // error) while per-session SR overrides in Web mode still need it.
-        registry = registry.filter_to_names(oxsy_agent::prompts::COORDINATOR_TOOL_NAMES);
-    }
+    // Coordinator mode keeps the full builtin registry: the root agent's request only
+    // advertises `COORDINATOR_TOOL_NAMES` (see `agent_loop`), while spawned workers still
+    // derive their execution tool pool (bash/browser/traffic_*/...) from this registry.
 
     // `oxsy web`: serve the chat UI and API; sessions are created/restored via HTTP.
     if let Some(Commands::Web(args)) = cli.command {
@@ -226,6 +233,21 @@ async fn main() -> ExitCode {
         ctx = ctx.with_session_id(session_id);
         ctx.messages = messages;
         eprintln!("resumed session {} ({} messages)", ctx.session_id, ctx.messages.len());
+    }
+
+    // CLI sessions have no pre-created meta (unlike Web project sessions); persist one so a
+    // session started with `--engagement-mode src` reopens with the same mode in Web/CLI.
+    if !is_web && oxsy_agent::session_meta::load(&ctx.session_dir, &ctx.session_id).is_none()
+    {
+        let meta = oxsy_agent::session_meta::SessionMeta::fresh(
+            &ctx.session_id,
+            "新对话",
+            ctx.cwd.to_string_lossy().into_owned(),
+        )
+        .with_engagement_mode(ctx.engagement_mode);
+        if let Err(err) = oxsy_agent::session_meta::save(&ctx.session_dir, &meta) {
+            tracing::warn!(session_id = %ctx.session_id, %err, "failed to persist CLI session meta");
+        }
     }
 
     // Attach the CLI usage ledger (`<session_dir>/usage/usage.jsonl`) for both headless `-p`
@@ -310,8 +332,8 @@ mod tests {
 
     #[test]
     fn cli_parses_engagement_mode_flag() {
-        let cli = Cli::try_parse_from(["oxsy", "--engagement-mode", "sr", "-p", "hi"]).unwrap();
-        assert_eq!(cli.engagement_mode.as_deref(), Some("sr"));
+        let cli = Cli::try_parse_from(["oxsy", "--engagement-mode", "src", "-p", "hi"]).unwrap();
+        assert_eq!(cli.engagement_mode.as_deref(), Some("src"));
         assert_eq!(cli.prompt.as_deref(), Some("hi"));
         let cli = Cli::try_parse_from(["oxsy", "web", "--engagement-mode", "red_team"]).unwrap();
         assert_eq!(cli.engagement_mode.as_deref(), Some("red_team"));

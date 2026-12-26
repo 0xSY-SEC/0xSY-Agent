@@ -16,7 +16,7 @@ use anthropic::types::messages::{
     Base64ImageSourceMediaType, ContentBlockParam, ImageBlockParam, ImageBlockParamSource,
     MessageContentParam, MessageParam, ToolResultBlockParam, ToolResultBlockParamContent,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -68,10 +68,24 @@ pub struct SessionMeta {
     /// files; startup migration assigns legacy sessions to the default project.
     #[serde(default)]
     pub project_id: Option<String>,
-    /// Engagement workflow mode (`red_team` default; SR enables path-by-path coverage and
-    /// forbids post-exploitation). Missing in older meta files falls back to `red_team`.
-    #[serde(default)]
+    /// Engagement workflow mode (`red_team` default; SRC enables path-by-path coverage and
+    /// forbids post-exploitation). Missing in older meta files falls back to `red_team`; an
+    /// unknown/corrupt value is tolerated and falls back to `red_team` instead of rejecting the
+    /// whole meta file (which would lose the title/project/fork metadata).
+    #[serde(default, deserialize_with = "deserialize_engagement_mode_lenient")]
     pub engagement_mode: EngagementMode,
+}
+
+fn deserialize_engagement_mode_lenient<'de, D>(deserializer: D) -> Result<EngagementMode, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(raw
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(EngagementMode::parse)
+        .unwrap_or_default())
 }
 
 impl Default for SessionMeta {
@@ -990,7 +1004,7 @@ mod tests {
         custom.title_auto = true;
         custom.title_user_messages = 3;
         custom.forked_from = Some("origin".to_string());
-        custom.engagement_mode = EngagementMode::Sr;
+        custom.engagement_mode = EngagementMode::Src;
         save(&dir, &custom).unwrap();
         let loaded = load(&dir, sid).unwrap();
         assert_eq!(loaded, custom);
@@ -1012,6 +1026,23 @@ mod tests {
             EngagementMode::RedTeam,
             "older meta without engagement_mode falls back to red_team"
         );
+
+        // Unknown engagement_mode values are tolerated without discarding the rest of the meta.
+        std::fs::write(
+            meta_path(&dir, sid),
+            json!({
+                "id": sid,
+                "title": "weird-mode",
+                "custom_title": true,
+                "engagement_mode": "bogus"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let weird = load(&dir, sid).unwrap();
+        assert_eq!(weird.title, "weird-mode");
+        assert!(weird.custom_title, "other metadata must survive an invalid mode value");
+        assert_eq!(weird.engagement_mode, EngagementMode::RedTeam);
 
         // Corrupt JSON derives cleanly without failing.
         std::fs::write(meta_path(&dir, sid), "{not json").unwrap();

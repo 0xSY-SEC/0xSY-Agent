@@ -19,8 +19,8 @@ export interface ModelInfo {
   context_window?: number;
 }
 
-/** Session engagement mode: full red-team workflow vs per-path SR security review. */
-export type EngagementMode = "red_team" | "sr";
+/** Session engagement mode: full red-team workflow vs per-path SRC security review. */
+export type EngagementMode = "red_team" | "src";
 
 export interface Meta {
   name: string;

@@ -25,6 +25,7 @@ export function ChatEmpty({
   disabled,
   project,
   engagementMode = "red_team",
+  availableModes = ENGAGEMENT_MODES,
   onEngagementModeChange,
 }: {
   onPick: (prompt: string) => void;
@@ -32,6 +33,8 @@ export function ChatEmpty({
   project?: ProjectSummary | null;
   /** Engagement mode used when the draft session is created (locked once the session exists). */
   engagementMode?: EngagementMode;
+  /** Modes the connected backend reports as supported. */
+  availableModes?: EngagementMode[];
   onEngagementModeChange?: (mode: EngagementMode) => void;
 }) {
   if (!project) {
@@ -88,7 +91,7 @@ export function ChatEmpty({
         <div className="mt-2 flex w-full max-w-md flex-col items-center gap-1.5">
           <fieldset className="inline-flex items-center rounded-lg border bg-card p-0.5 shadow-xs">
             <legend className="sr-only">新建会话模式</legend>
-            {ENGAGEMENT_MODES.map((mode) => {
+            {availableModes.map((mode) => {
               const selected = engagementMode === mode;
               return (
                 <button

@@ -241,7 +241,21 @@ pub async fn run_agent_loop(
 
         // Recompute the tool list every turn: `tool_search` can activate deferred tools while
         // the loop runs, and they must appear in the very next request (design doc §5.6).
-        let mut sdk_tools = ctx.tools.to_sdk_tools();
+        // Visibility filters are request-only: `ctx.tools` keeps the full registry so derived
+        // workers still inherit execution tools (notably in coordinator mode), while the model
+        // never sees `coverage` outside SRC sessions and a coordinator root only sees its
+        // delegation/planning tool set.
+        let coordinator_root = ctx.coordinator_mode && ctx.agent_depth == 0;
+        let src_mode = ctx.engagement_mode.is_src();
+        let mut sdk_tools = ctx.tools.to_sdk_tools_filtered(|name| {
+            if name == crate::tools::COVERAGE_TOOL_NAME && !src_mode {
+                return false;
+            }
+            if coordinator_root {
+                return crate::prompts::COORDINATOR_TOOL_NAMES.contains(&name);
+            }
+            true
+        });
         // Structured output: append the schema instructions to a per-request clone of the
         // system prompt (leaving `ctx.system_prompt` untouched) and advertise the virtual
         // `structured_output` tool. Neither touches normal runs when `output_schema` is None.
@@ -1414,6 +1428,27 @@ mod tests {
         async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
             let text = input["text"].as_str().unwrap_or("").to_string();
             Ok(ToolResult::ok(format!("echo:{text}")).with_summary(format!("echo {text} → exit 0, 0.0s")))
+        }
+    }
+
+    struct NamedTool(&'static str);
+
+    #[async_trait]
+    impl Tool for NamedTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "named test tool"
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object", "properties": {}})
+        }
+        async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::ok("ok"))
+        }
+        fn is_read_only(&self, _input: &Value) -> bool {
+            true
         }
     }
 
@@ -4287,5 +4322,67 @@ mod tests {
         let events = drain_events(&mut rx);
         assert!(matches!(events.last(), Some(AgentEvent::Error { message, .. }) if message == "agent was cancelled"));
         assert_eq!(ctx.messages.len(), 1, "cancelled reply is not persisted");
+    }
+
+    async fn advertised_tools(
+        names: &[&'static str],
+        mode: crate::engagement::EngagementMode,
+        coordinator_mode: bool,
+    ) -> Vec<String> {
+        let provider = ScriptedProvider::new(vec![end_turn_text("ok")]);
+        let mut registry = ToolRegistry::new();
+        for name in names {
+            registry.register(Arc::new(NamedTool(name)));
+        }
+        let cfg = crate::config::Config {
+            model: "test-model".into(),
+            cwd: PathBuf::from("."),
+            coordinator_mode,
+            engagement_mode: mode,
+            ..crate::config::Config::default()
+        };
+        let mut ctx = AgentContext::from_config(&cfg, Arc::new(provider.clone()), Arc::new(registry));
+        ctx.system_prompt = "test system prompt".into();
+        ctx.user_context = UserContext::date_only("2026-01-01");
+        ctx.tool_ctx.tool_output_dir = std::env::temp_dir().join("oxsy-agent-loop-visibility");
+        isolate_session(&mut ctx);
+        ctx.push_user_message("hi");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        run_agent_loop(&mut ctx, tx).await.unwrap();
+        provider.seen()[0].tool_names.clone()
+    }
+
+    #[tokio::test]
+    async fn request_tool_visibility_hides_coverage_in_red_team_and_limits_coordinator_root() {
+        use crate::engagement::EngagementMode;
+        let names = ["agent", "bash", "blackboard", "coverage"];
+
+        let red = advertised_tools(&names, EngagementMode::RedTeam, false).await;
+        assert_eq!(red, vec!["agent", "bash", "blackboard"], "red-team never advertises coverage");
+
+        let src = advertised_tools(&names, EngagementMode::Src, false).await;
+        assert_eq!(src, vec!["agent", "bash", "blackboard", "coverage"], "SRC advertises coverage");
+
+        let coord_red = advertised_tools(&names, EngagementMode::RedTeam, true).await;
+        assert_eq!(
+            coord_red,
+            vec!["agent", "blackboard"],
+            "coordinator root keeps only coordinator tools and hides coverage in red-team"
+        );
+
+        let coord_src = advertised_tools(&names, EngagementMode::Src, true).await;
+        assert_eq!(
+            coord_src,
+            vec!["agent", "blackboard", "coverage"],
+            "coordinator root keeps its tools plus coverage in SRC"
+        );
+
+        // The registry itself stays complete so coordinator workers can still derive
+        // execution tools (bash etc.) from the parent pool.
+        let mut registry = ToolRegistry::new();
+        for name in names {
+            registry.register(Arc::new(NamedTool(name)));
+        }
+        assert!(registry.get("bash").is_some());
     }
 }

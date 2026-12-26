@@ -9,7 +9,7 @@ import {
 import type { EngagementMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-/** Compact session engagement mode chip (red-team / SR), with a descriptive tooltip. */
+/** Compact session engagement mode chip (red-team / SRC), with a descriptive tooltip. */
 export function EngagementModeBadge({
   mode,
   short = false,

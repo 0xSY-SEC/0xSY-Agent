@@ -394,7 +394,8 @@ export function OverviewPage() {
                   <div className="flex flex-col gap-1 sm:items-end">
                     <EngagementModeBadge mode={defaultEngagementMode} />
                     <span className="max-w-56 text-[11px] leading-relaxed text-muted-foreground">
-                      {engagementModeDescription(defaultEngagementMode)}（新建会话时可选择，默认取此值）
+                      {engagementModeDescription(defaultEngagementMode)}
+                      （后端默认模式；新建会话时可选择，未手动选择时使用）
                     </span>
                   </div>
                 </EnvRow>

@@ -1,4 +1,4 @@
-//! SR-mode path coverage ledger (persisted per session as
+//! SRC-mode path coverage ledger (persisted per session as
 //! `<session_dir>/<session_id>.coverage.json`).
 //!
 //! The ledger is seeded from the site map's endpoint records (one entry per
@@ -82,7 +82,7 @@ impl CoverageStatus {
         }
     }
 
-    /// Tolerant parser (accepts `in-progress`, `inprogress`, `done`, ...).
+    /// Tolerant parser (accepts `in-progress`, `inprogress`, `not_vulnerable`, ...).
     pub fn parse(raw: &str) -> Option<Self> {
         let normalized: String = raw
             .trim()
@@ -336,11 +336,12 @@ pub fn sync_endpoints(cov: &mut SessionCoverage, endpoints: &[EndpointRecord]) -
     for ep in endpoints {
         let site = {
             let resolved = ep.resolved_origin.trim();
-            if resolved.is_empty() {
+            let raw = if resolved.is_empty() {
                 ep.site_origin.trim()
             } else {
                 resolved
-            }
+            };
+            normalize_site(raw)
         };
         if site.is_empty() || ep.path.trim().is_empty() {
             continue;
@@ -358,14 +359,35 @@ pub fn sync_endpoints(cov: &mut SessionCoverage, endpoints: &[EndpointRecord]) -
         methods.dedup();
         let query_keys: Vec<String> = ep.query_keys.iter().cloned().collect();
         for method in methods {
-            let key = coverage_key(site, &method, &ep.path);
+            let key = coverage_key(&site, &method, &ep.path);
             if let Some(existing) = cov.items.iter_mut().find(|it| it.key == key) {
                 if !ep.resolved_url.trim().is_empty() {
                     existing.resolved_url = Some(ep.resolved_url.clone());
                 }
-                existing.asset = ep.asset;
+                existing.site = site.clone();
                 existing.from_js = ep.from_js;
                 existing.from_traffic = ep.from_traffic;
+                if !ep.traffic_ids.is_empty() {
+                    let ids: Vec<u64> = ep.traffic_ids.iter().copied().take(20).collect();
+                    merge_unique(&mut existing.traffic_ids, &ids);
+                }
+                if existing.asset != ep.asset {
+                    existing.asset = ep.asset;
+                    if ep.asset
+                        && existing.status == CoverageStatus::Pending
+                        && existing.claimed_by.is_none()
+                        && existing.note.is_none()
+                    {
+                        existing.status = CoverageStatus::Skipped;
+                        existing.note = Some("static asset".to_string());
+                    } else if !ep.asset
+                        && existing.status == CoverageStatus::Skipped
+                        && existing.note.as_deref() == Some("static asset")
+                    {
+                        existing.status = CoverageStatus::Pending;
+                        existing.note = None;
+                    }
+                }
                 merge_unique(&mut existing.param_hints, &ep.param_hints);
                 merge_unique(&mut existing.query_keys, &query_keys);
                 continue;
@@ -380,7 +402,7 @@ pub fn sync_endpoints(cov: &mut SessionCoverage, endpoints: &[EndpointRecord]) -
             let asset = ep.asset;
             cov.items.push(CoverageItem {
                 key,
-                site: site.to_string(),
+                site: site.clone(),
                 method,
                 path: ep.path.clone(),
                 resolved_url: (!ep.resolved_url.trim().is_empty())
@@ -410,6 +432,67 @@ pub fn sync_endpoints(cov: &mut SessionCoverage, endpoints: &[EndpointRecord]) -
         cov.updated_at_ms = now;
     }
     added
+}
+
+/// Remove untouched `pending` entries (never claimed or marked) that are no longer present in
+/// the provided full endpoint snapshot, but only for sites that still appear in that snapshot.
+/// This keeps the ledger convergent after JS-bundle/endpoint deletions without wiping entries
+/// when the site map is temporarily empty or disabled. Returns how many entries were removed.
+pub fn prune_untouched_pending(cov: &mut SessionCoverage, endpoints: &[EndpointRecord]) -> usize {
+    let mut current_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut current_sites: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for ep in endpoints {
+        let site = {
+            let resolved = ep.resolved_origin.trim();
+            let raw = if resolved.is_empty() {
+                ep.site_origin.trim()
+            } else {
+                resolved
+            };
+            normalize_site(raw)
+        };
+        if site.is_empty() || ep.path.trim().is_empty() {
+            continue;
+        }
+        current_sites.insert(site.clone());
+        let mut methods: Vec<String> = ep
+            .methods
+            .iter()
+            .map(|m| normalize_method(m))
+            .filter(|m| !m.is_empty())
+            .collect();
+        if methods.is_empty() {
+            methods.push(normalize_method(ep.inferred_method.as_deref().unwrap_or("GET")));
+        }
+        methods.sort();
+        methods.dedup();
+        for method in methods {
+            current_keys.insert(coverage_key(&site, &method, &ep.path));
+        }
+    }
+    if current_sites.is_empty() {
+        return 0;
+    }
+    let before = cov.items.len();
+    cov.items.retain(|it| {
+        let untouched_pending = it.status == CoverageStatus::Pending
+            && it.claimed_by.is_none()
+            && it.claimed_at_ms.is_none()
+            && it.note.is_none()
+            && it.verdict.is_none()
+            && it.traffic_ids.is_empty()
+            && it.categories.is_empty();
+        if untouched_pending && current_sites.contains(&normalize_site(&it.site)) {
+            current_keys.contains(&it.key)
+        } else {
+            true
+        }
+    });
+    let removed = before - cov.items.len();
+    if removed > 0 {
+        cov.updated_at_ms = crate::session_meta::now_unix_ms();
+    }
+    removed
 }
 
 /// Risk score used to order `next` claims (higher = tested first).
@@ -455,9 +538,16 @@ pub fn reclaim_expired(cov: &mut SessionCoverage, now_ms: u64) -> usize {
         }
         let expired = item
             .claimed_at_ms
-            .is_some_and(|claimed| claimed.saturating_add(LEASE_TTL_MS) < now_ms);
+            .is_none_or(|claimed| claimed.saturating_add(LEASE_TTL_MS) < now_ms);
         if expired {
-            item.status = CoverageStatus::Pending;
+            if item.asset {
+                item.status = CoverageStatus::Skipped;
+                if item.note.is_none() {
+                    item.note = Some("static asset".to_string());
+                }
+            } else {
+                item.status = CoverageStatus::Pending;
+            }
             item.claimed_by = None;
             item.claimed_at_ms = None;
             item.updated_at_ms = now_ms;
@@ -484,7 +574,7 @@ pub fn claim_next(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase());
+        .map(normalize_site);
     let prefix_filter = filter
         .prefix
         .as_deref()
@@ -495,9 +585,13 @@ pub fn claim_next(
     let mut candidates: Vec<(u8, String, String, usize)> = Vec::new();
     for (idx, item) in cov.items.iter().enumerate() {
         let eligible = match item.status {
-            CoverageStatus::Pending => true,
+            // Assets skipped by default are only claimable when explicitly requested.
+            CoverageStatus::Pending => filter.include_assets || !item.asset,
             CoverageStatus::Skipped => {
-                filter.include_assets && item.asset && item.claimed_by.is_none()
+                filter.include_assets
+                    && item.asset
+                    && item.claimed_by.is_none()
+                    && item.note.as_deref() == Some("static asset")
             }
             _ => false,
         };
@@ -505,8 +599,8 @@ pub fn claim_next(
             continue;
         }
         if let Some(site) = &site_filter {
-            let site_l = item.site.to_ascii_lowercase();
-            let host_l = crate::sitemap::normalize::host_of(&item.site).to_ascii_lowercase();
+            let site_l = normalize_site(&item.site);
+            let host_l = crate::sitemap::normalize::host_of(&site_l).to_ascii_lowercase();
             if !site_l.contains(site.as_str()) && !host_l.contains(site.as_str()) {
                 continue;
             }
@@ -541,7 +635,8 @@ pub fn claim_next(
 }
 
 /// Apply `mark` updates. Unknown keys are created (so paths outside the site map can be
-/// recorded). `clean` requires a non-empty note. Returns one result per input.
+/// recorded). Only terminal statuses are accepted (`clean`/`suspected`/`vulnerable`/`skipped`);
+/// `clean` and `skipped` require a non-empty note. Returns one result per input.
 pub fn mark_items(
     cov: &mut SessionCoverage,
     updates: &[CoverageMarkInput],
@@ -551,7 +646,7 @@ pub fn mark_items(
     let mut results = Vec::with_capacity(updates.len());
     let mut changed = false;
     for update in updates {
-        let site = update.site.trim();
+        let site = normalize_site(update.site.as_str());
         let path = update.path.trim();
         if site.is_empty() || path.is_empty() {
             results.push(CoverageMarkResult {
@@ -563,19 +658,40 @@ pub fn mark_items(
             continue;
         }
         let method = normalize_method(&update.method);
-        let key = coverage_key(site, &method, path);
+        let key = coverage_key(&site, &method, path);
         let note = update
             .note
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        if matches!(update.status, CoverageStatus::Pending | CoverageStatus::InProgress) {
+            results.push(CoverageMarkResult {
+                key,
+                ok: false,
+                status: update.status.as_str(),
+                message: Some(
+                    "mark 仅支持终态 clean/suspected/vulnerable/skipped；待测路径请用 coverage(action=\"next\") 领取"
+                        .to_string(),
+                ),
+            });
+            continue;
+        }
         if update.status == CoverageStatus::Clean && note.is_none() {
             results.push(CoverageMarkResult {
                 key,
                 ok: false,
                 status: update.status.as_str(),
                 message: Some("clean 必须填写 note 说明验证结论".to_string()),
+            });
+            continue;
+        }
+        if update.status == CoverageStatus::Skipped && note.is_none() {
+            results.push(CoverageMarkResult {
+                key,
+                ok: false,
+                status: update.status.as_str(),
+                message: Some("skipped 必须填写 note 说明跳过原因".to_string()),
             });
             continue;
         }
@@ -593,7 +709,7 @@ pub fn mark_items(
                 }
                 cov.items.push(CoverageItem {
                     key: key.clone(),
-                    site: site.to_string(),
+                    site: site.clone(),
                     method: method.clone(),
                     path: normalize_cover_path(path),
                     resolved_url: None,
@@ -615,6 +731,7 @@ pub fn mark_items(
             }
         };
         let item = &mut cov.items[idx];
+        item.site = site.clone();
         item.status = update.status;
         if let Some(verdict) = update
             .verdict
@@ -630,10 +747,8 @@ pub fn mark_items(
         merge_unique(&mut item.categories, &update.categories);
         merge_unique(&mut item.traffic_ids, &update.traffic_ids);
         item.updated_at_ms = now_ms;
-        if update.status != CoverageStatus::InProgress {
-            item.claimed_by = None;
-            item.claimed_at_ms = None;
-        }
+        item.claimed_by = None;
+        item.claimed_at_ms = None;
         changed = true;
         let message = if matches!(
             update.status,
@@ -656,7 +771,8 @@ pub fn mark_items(
     results
 }
 
-/// Release `in_progress` claims back to `pending`. Returns how many entries were released.
+/// Release `in_progress` claims back to `pending` (assets return to their default `skipped`
+/// state). Returns how many entries were released.
 pub fn release_items(cov: &mut SessionCoverage, refs: &[CoverageRef], now_ms: u64) -> usize {
     let mut released = 0usize;
     for r in refs {
@@ -664,7 +780,14 @@ pub fn release_items(cov: &mut SessionCoverage, refs: &[CoverageRef], now_ms: u6
         if let Some(item) = cov.items.iter_mut().find(|it| it.key == key)
             && item.status == CoverageStatus::InProgress
         {
-            item.status = CoverageStatus::Pending;
+            if item.asset {
+                item.status = CoverageStatus::Skipped;
+                if item.note.is_none() {
+                    item.note = Some("static asset".to_string());
+                }
+            } else {
+                item.status = CoverageStatus::Pending;
+            }
             item.claimed_by = None;
             item.claimed_at_ms = None;
             item.updated_at_ms = now_ms;
@@ -738,9 +861,13 @@ impl StatusCounts {
 }
 
 fn coverage_percent(tested: usize, total: usize, skipped: usize) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
     let denom = total.saturating_sub(skipped);
     if denom == 0 {
-        0.0
+        // Everything was skipped (e.g. only static assets): there is no testable work left.
+        100.0
     } else {
         ((tested as f64 * 1000.0) / denom as f64).round() / 10.0
     }
@@ -757,7 +884,7 @@ pub fn coverage_overview(cov: &SessionCoverage) -> Value {
         if item.asset {
             assets += 1;
         }
-        per_site.entry(item.site.clone()).or_default().add(item);
+        per_site.entry(normalize_site(&item.site)).or_default().add(item);
     }
     let sites: Vec<Value> = per_site
         .iter()
@@ -1112,5 +1239,147 @@ mod tests {
         assert_eq!(json, "\"skipped\"");
         let back: CoverageStatus = serde_json::from_str("\"in-progress\"").unwrap();
         assert_eq!(back, CoverageStatus::InProgress);
+    }
+
+    fn mark_input(site: &str, path: &str, status: CoverageStatus, note: Option<&str>) -> CoverageMarkInput {
+        CoverageMarkInput {
+            site: site.into(),
+            method: "GET".into(),
+            path: path.into(),
+            status,
+            verdict: None,
+            note: note.map(str::to_string),
+            traffic_ids: vec![],
+            categories: vec![],
+        }
+    }
+
+    #[test]
+    fn mark_rejects_non_terminal_statuses_requires_skip_note_and_normalizes_site() {
+        let mut cov = SessionCoverage::default();
+        sync_endpoints(&mut cov, &[endpoint("https://a.test", "/api/x", &["GET"], false)]);
+        let results = mark_items(
+            &mut cov,
+            &[
+                mark_input("https://a.test", "/api/x", CoverageStatus::InProgress, None),
+                mark_input("https://a.test", "/api/x", CoverageStatus::Pending, None),
+                mark_input("https://a.test", "/api/x", CoverageStatus::Skipped, None),
+                mark_input("HTTPS://A.TEST/", "/api/x", CoverageStatus::Clean, Some("baseline only, no issue")),
+            ],
+            "w1",
+            10,
+        );
+        assert!(!results[0].ok, "mark must reject in_progress: {:?}", results[0]);
+        assert!(results[0].message.as_deref().unwrap().contains("终态"), "{:?}", results[0]);
+        assert!(!results[1].ok, "mark must reject pending: {:?}", results[1]);
+        assert!(!results[2].ok, "skipped without note must fail: {:?}", results[2]);
+        assert!(results[2].message.as_deref().unwrap().contains("skipped"), "{:?}", results[2]);
+        assert!(results[3].ok, "{:?}", results[3]);
+        assert_eq!(results[3].key, "https://a.test|GET|/api/x");
+        let item = cov.items.iter().find(|i| i.path == "/api/x").unwrap();
+        assert_eq!(item.site, "https://a.test", "site is normalized on mark");
+        assert_eq!(item.status, CoverageStatus::Clean);
+        let ov = coverage_overview(&cov);
+        assert_eq!(ov["sites"].as_array().unwrap().len(), 1, "one normalized site bucket: {ov}");
+    }
+
+    #[test]
+    fn asset_claims_release_and_expiry_return_to_default_skipped() {
+        let mut cov = SessionCoverage::default();
+        sync_endpoints(&mut cov, &[endpoint("https://a.test", "/static/app.js", &["GET"], true)]);
+        let with_assets = CoverageFilter { include_assets: true, limit: 5, ..CoverageFilter::default() };
+        let claimed = claim_next(&mut cov, &with_assets, "w1", 100);
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].status, CoverageStatus::InProgress);
+        assert_eq!(release_items(&mut cov, &[CoverageRef {
+            site: "https://a.test".into(),
+            method: "GET".into(),
+            path: "/static/app.js".into(),
+        }], 101), 1);
+        assert_eq!(cov.items[0].status, CoverageStatus::Skipped, "released asset returns to skipped, not pending");
+        assert_eq!(cov.items[0].note.as_deref(), Some("static asset"));
+        assert!(claim_next(&mut cov, &CoverageFilter { limit: 5, ..CoverageFilter::default() }, "w2", 102).is_empty());
+
+        // Expired asset lease also returns to skipped (default `next` must not hand it out).
+        assert_eq!(claim_next(&mut cov, &with_assets, "w3", 200).len(), 1);
+        assert_eq!(reclaim_expired(&mut cov, 200 + LEASE_TTL_MS + 1), 1);
+        assert_eq!(cov.items[0].status, CoverageStatus::Skipped);
+        assert!(claim_next(&mut cov, &CoverageFilter { limit: 5, ..CoverageFilter::default() }, "w4", 200 + LEASE_TTL_MS + 2).is_empty());
+
+        // Once an asset is explicitly processed, include_assets must not claim it again.
+        assert_eq!(claim_next(&mut cov, &with_assets, "w5", 300).len(), 1);
+        let results = mark_items(
+            &mut cov,
+            &[mark_input("https://a.test", "/static/app.js", CoverageStatus::Clean, Some("bundle only, no secrets"))],
+            "w5",
+            301,
+        );
+        assert!(results[0].ok, "{:?}", results[0]);
+        assert!(claim_next(&mut cov, &with_assets, "w6", 302).is_empty(), "processed asset must not be re-claimed");
+    }
+
+    #[test]
+    fn claim_filters_normalize_site_and_stale_in_progress_is_reclaimed() {
+        let mut cov = SessionCoverage::default();
+        sync_endpoints(&mut cov, &[endpoint("https://a.test", "/api/a", &["GET"], false)]);
+        let claimed = claim_next(
+            &mut cov,
+            &CoverageFilter { site: Some("HTTPS://A.TEST/".into()), limit: 5, ..CoverageFilter::default() },
+            "w1",
+            10,
+        );
+        assert_eq!(claimed.len(), 1, "trailing-slash/case site filter must match");
+        // Legacy in_progress row without a lease timestamp is treated as expired.
+        cov.items[0].claimed_at_ms = None;
+        assert_eq!(reclaim_expired(&mut cov, 11), 1);
+        assert_eq!(cov.items[0].status, CoverageStatus::Pending);
+    }
+
+    #[test]
+    fn prune_removes_untouched_pending_for_missing_endpoints_but_keeps_marked_and_other_sites() {
+        let mut cov = SessionCoverage::default();
+        sync_endpoints(
+            &mut cov,
+            &[
+                endpoint("https://a.test", "/keep", &["GET"], false),
+                endpoint("https://a.test", "/gone", &["GET"], false),
+                endpoint("https://b.test", "/other", &["GET"], false),
+            ],
+        );
+        let results = mark_items(
+            &mut cov,
+            &[
+                mark_input("https://a.test", "/keep", CoverageStatus::Clean, Some("tested")),
+                mark_input("https://b.test", "/other", CoverageStatus::Clean, Some("tested")),
+            ],
+            "w1",
+            10,
+        );
+        assert!(results.iter().all(|r| r.ok));
+
+        // Site map for a.test now only has /keep (JS bundle changed); b.test is absent from
+        // this snapshot, so its ledger entries are left untouched.
+        let removed = prune_untouched_pending(
+            &mut cov,
+            &[endpoint("https://a.test", "/keep", &["GET"], false)],
+        );
+        assert_eq!(removed, 1);
+        assert!(cov.items.iter().all(|i| i.path != "/gone"), "stale untouched pending removed");
+        assert!(cov.items.iter().any(|i| i.path == "/keep"));
+        assert!(cov.items.iter().any(|i| i.path == "/other"), "sites missing from snapshot are kept");
+
+        // Empty snapshot never prunes.
+        assert_eq!(prune_untouched_pending(&mut cov, &[]), 0);
+        assert_eq!(cov.items.len(), 2);
+    }
+
+    #[test]
+    fn overview_all_skipped_is_full_coverage_and_empty_is_zero() {
+        let mut cov = SessionCoverage::default();
+        sync_endpoints(&mut cov, &[endpoint("https://a.test", "/static/app.js", &["GET"], true)]);
+        let ov = coverage_overview(&cov);
+        assert_eq!(ov["coverage_percent"], 100.0);
+        let empty = coverage_overview(&SessionCoverage::default());
+        assert_eq!(empty["coverage_percent"], 0.0);
     }
 }

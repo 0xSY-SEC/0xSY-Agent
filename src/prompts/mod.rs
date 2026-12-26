@@ -25,7 +25,7 @@ pub use static_sections::{
     TOOL_AGENT, TOOL_BASH, TOOL_BLACKBOARD, TOOL_BROWSER, TOOL_BROWSER_GUIDANCE, TOOL_EDIT,
     TOOL_GLOB, TOOL_GREP, TOOL_READ, TOOL_SEND_MESSAGE, TOOL_SKILL, TOOL_TASK_OUTPUT,
     TOOL_TASK_STOP, TOOL_UPDATE_PLAN, TOOL_UPDATE_TOPOLOGY, TOOL_WRITE, blackboard_guidance,
-    browser_tool_guidance, sr_main_agent_role, sr_worker_guidance, vulnerability_recording_guidance,
+    browser_tool_guidance, src_main_agent_role, src_worker_guidance, vulnerability_recording_guidance,
 };
 pub use system_prompt::{SYSTEM_PROMPT_DYNAMIC_BOUNDARY, SystemPrompt};
 
@@ -52,7 +52,7 @@ pub struct SystemPromptInput {
     pub platform: String,
     pub shell: String,
     pub os_version: String,
-    /// Engagement workflow mode (`red_team` default; SR adds the coverage workflow prompt).
+    /// Engagement workflow mode (`red_team` default; SRC adds the coverage workflow prompt).
     pub engagement_mode: EngagementMode,
 }
 
@@ -83,11 +83,11 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> SystemPrompt {
     // Static, cacheable prefix — order is fixed (design doc §3.2 table, rows 1–7).
     prompt.push_static(static_sections::intro());
     // Root agents that can delegate get the main-agent "dispatch and advise only" role.
-    // SR sessions get the SR role (or worker rules for single-agent sessions) instead.
-    if input.engagement_mode.is_sr() {
-        if let Some(role) = static_sections::sr_main_agent_role(&input.tool_names) {
+    // SRC sessions get the SRC role (or worker rules for single-agent sessions) instead.
+    if input.engagement_mode.is_src() {
+        if let Some(role) = static_sections::src_main_agent_role(&input.tool_names) {
             prompt.push_static(role);
-        } else if let Some(guidance) = static_sections::sr_worker_guidance(&input.tool_names) {
+        } else if let Some(guidance) = static_sections::src_worker_guidance(&input.tool_names) {
             prompt.push_static(guidance);
         }
     } else if let Some(role) = static_sections::main_agent_role(&input.tool_names) {
@@ -336,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn sr_mode_uses_sr_prompts_and_red_team_stays_unchanged() {
+    fn src_mode_uses_src_prompts_and_red_team_stays_unchanged() {
         let mut input = test_input();
         input.tool_names = vec![
             "agent".into(),
@@ -346,24 +346,34 @@ mod tests {
         ];
         let red = build_system_prompt(&input).render();
         assert!(red.contains("# Main agent role: dispatch and advise only"), "{red}");
-        assert!(!red.contains("# SR mode rules"), "{red}");
+        assert!(!red.contains("# SRC mode rules"), "{red}");
 
-        input.engagement_mode = EngagementMode::Sr;
+        input.engagement_mode = EngagementMode::Src;
         let prompt = build_system_prompt(&input);
-        let sr = prompt.render();
-        assert!(sr.contains("# Main agent role: SR mode"), "{sr}");
-        assert!(sr.contains("coverage(action=\"next\""), "{sr}");
-        assert!(sr.contains("coverage(action=\"mark\""), "{sr}");
-        assert!(sr.contains("webshell"), "{sr}");
-        assert!(sr.contains("traffic_annotate"), "{sr}");
-        assert_eq!(prompt.static_sections().len(), 8, "SR main role replaces main-agent role");
+        let src = prompt.render();
+        assert!(src.contains("# Main agent role: SRC mode"), "{src}");
+        assert!(src.contains("coverage(action=\"next\""), "{src}");
+        assert!(src.contains("coverage(action=\"mark\""), "{src}");
+        assert!(src.contains("webshell"), "{src}");
+        assert!(src.contains("traffic_annotate"), "{src}");
+        assert_eq!(prompt.static_sections().len(), 8, "SRC main role replaces main-agent role");
 
-        // Single-agent SR session (no `agent` tool) gets the worker rules.
+        // Single-agent SRC session (no `agent` tool) gets the worker rules.
         let mut solo = test_input();
         solo.tool_names = vec!["bash".into(), "coverage".into(), "traffic_annotate".into()];
-        solo.engagement_mode = EngagementMode::Sr;
+        solo.engagement_mode = EngagementMode::Src;
         let solo_prompt = build_system_prompt(&solo);
-        assert!(solo_prompt.render().contains("# SR mode rules (path-by-path security review)"));
+        assert!(solo_prompt.render().contains("# SRC mode rules (path-by-path security review)"));
         assert_eq!(solo_prompt.static_sections().len(), 8, "worker rules occupy the role slot");
+
+        // Tools without `coverage`/`traffic_annotate` (e.g. a narrow custom worker) still get
+        // the non-destructive SRC red lines, but are not told to call unavailable tools.
+        let mut narrow = test_input();
+        narrow.tool_names = vec!["bash".into()];
+        narrow.engagement_mode = EngagementMode::Src;
+        let narrow_rendered = build_system_prompt(&narrow).render();
+        assert!(narrow_rendered.contains("# SRC mode rules (path-by-path security review)"));
+        assert!(narrow_rendered.contains("webshell"), "red lines must still be present");
+        assert!(!narrow_rendered.contains("coverage(action="), "unavailable coverage must not be required");
     }
 }

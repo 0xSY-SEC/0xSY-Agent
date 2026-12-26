@@ -115,7 +115,7 @@ pub struct AgentContext {
     /// `agent` tool always launches asynchronously). Subagent contexts inherit this flag;
     /// it has no effect for them because nested `agent` calls are rejected at depth >= 1.
     pub coordinator_mode: bool,
-    /// Engagement workflow mode (`red_team` default; SR adds the path-by-path coverage
+    /// Engagement workflow mode (`red_team` default; SRC adds the path-by-path coverage
     /// workflow and forbids post-exploitation). Chosen per session and inherited by subagents.
     pub engagement_mode: EngagementMode,
     /// Optional JSON Schema constraining this agent's final structured result (set via
@@ -1010,7 +1010,7 @@ mod tests {
     }
 
     #[test]
-    fn coordinator_prompt_hides_coverage_in_red_team_and_shows_it_in_sr() {
+    fn coordinator_prompt_hides_coverage_in_red_team_and_shows_it_in_src() {
         let dir = TempDir::new("coordinator-mode-coverage");
         let mut registry = ToolRegistry::new();
         for tool in crate::tools::builtin_tools() {
@@ -1029,21 +1029,21 @@ mod tests {
             !red_prompt.contains("`coverage`"),
             "red-team coordinator must not advertise coverage: {red_prompt}"
         );
-        assert!(!red_prompt.contains("# Main agent role: SR mode"), "{red_prompt}");
+        assert!(!red_prompt.contains("# Main agent role: SRC mode"), "{red_prompt}");
 
-        let sr = AgentContext::from_config(
+        let src = AgentContext::from_config(
             &Config {
                 coordinator_mode: true,
-                engagement_mode: EngagementMode::Sr,
+                engagement_mode: EngagementMode::Src,
                 ..cfg_for(dir.path())
             },
             Arc::new(NoopProvider),
             registry,
         );
-        assert_eq!(sr.engagement_mode, EngagementMode::Sr);
-        let sr_prompt = sr.system_prompt.render();
+        assert_eq!(src.engagement_mode, EngagementMode::Src);
+        let sr_prompt = src.system_prompt.render();
         assert!(sr_prompt.contains("`coverage`"), "{sr_prompt}");
-        assert!(sr_prompt.contains("# Main agent role: SR mode"), "{sr_prompt}");
+        assert!(sr_prompt.contains("# Main agent role: SRC mode"), "{sr_prompt}");
         assert!(sr_prompt.contains("coverage(action=\"next\""), "{sr_prompt}");
     }
 

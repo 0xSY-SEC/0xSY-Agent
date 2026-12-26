@@ -10,7 +10,12 @@ import {
   listProjects,
   listSessions,
 } from "@/lib/api";
-import { normalizeEngagementMode, readStoredEngagementMode, writeStoredEngagementMode } from "@/lib/engagement";
+import {
+  ENGAGEMENT_MODES,
+  normalizeEngagementMode,
+  readStoredEngagementMode,
+  writeStoredEngagementMode,
+} from "@/lib/engagement";
 import {
   clampReasoningLevel,
   defaultEffortFor,
@@ -99,6 +104,8 @@ interface AppStoreValue {
   effortExplicit: boolean;
   selectModel: (id: string) => void;
   selectEffort: (level: string) => void;
+  /** Modes supported by the connected backend (falls back to red_team on older backends). */
+  engagementModes: EngagementMode[];
   /** Engagement mode for the next new session (persisted; defaults to meta.engagement_mode). */
   engagementMode: EngagementMode;
   selectEngagementMode: (mode: EngagementMode) => void;
@@ -485,7 +492,20 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
   const modelExplicit = Boolean(storedModel && meta?.models.some((entry) => entry.id === storedModel));
   const effortExplicit = Boolean(storedEffort && selectedLevels.includes(storedEffort));
-  const engagementMode: EngagementMode = storedEngagementMode ?? normalizeEngagementMode(meta?.engagement_mode);
+  const engagementModes = React.useMemo<EngagementMode[]>(() => {
+    const raw = meta?.engagement_modes;
+    if (!Array.isArray(raw) || raw.length === 0) return ["red_team"];
+    const supported = new Set(raw.map((entry) => normalizeEngagementMode(entry)));
+    const ordered = ENGAGEMENT_MODES.filter((mode) => supported.has(mode));
+    return ordered.length > 0 ? ordered : ["red_team"];
+  }, [meta]);
+  const backendDefaultMode = normalizeEngagementMode(meta?.engagement_mode);
+  const engagementMode: EngagementMode =
+    storedEngagementMode && engagementModes.includes(storedEngagementMode)
+      ? storedEngagementMode
+      : engagementModes.includes(backendDefaultMode)
+        ? backendDefaultMode
+        : engagementModes[0];
 
   const selectModel = React.useCallback(
     (id: string) => {
@@ -564,6 +584,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       effortExplicit,
       selectModel,
       selectEffort,
+      engagementModes,
       engagementMode,
       selectEngagementMode,
     }),
@@ -600,6 +621,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       effortExplicit,
       selectModel,
       selectEffort,
+      engagementModes,
       engagementMode,
       selectEngagementMode,
     ],

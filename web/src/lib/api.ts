@@ -283,7 +283,7 @@ export async function createProjectSession(projectId: string, mode?: EngagementM
   const id = typeof data.id === "string" ? data.id.trim() : "";
   if (!id) throw new ApiError(500, "后端未返回会话 ID");
   const engagementMode =
-    typeof data.engagement_mode === "string" && data.engagement_mode.trim() ? data.engagement_mode.trim() : mode;
+    typeof data.engagement_mode === "string" && data.engagement_mode.trim() ? data.engagement_mode.trim() : undefined;
   return {
     id,
     title: typeof data.title === "string" && data.title.trim() ? data.title.trim() : "新对话",
@@ -315,8 +315,7 @@ export async function createSession(projectId: string, mode?: EngagementMode): P
     body: JSON.stringify(body),
   });
   const session = normalizeSession(await readJson<unknown>(res));
-  if (!mode || session.engagement_mode) return session;
-  return { ...session, engagement_mode: mode };
+  return session;
 }
 
 export async function getSession(id: string): Promise<SessionDetail> {
@@ -602,7 +601,7 @@ export interface ForkSessionOptions {
 export async function forkSession(
   id: string,
   options: ForkSessionOptions,
-): Promise<{ session_id: string; title: string; copied_messages: number }> {
+): Promise<{ session_id: string; title: string; copied_messages: number; engagement_mode?: string }> {
   const body: Record<string, unknown> = {
     message_index: options.message_index,
     include_message: options.include_message,
@@ -613,13 +612,21 @@ export async function forkSession(
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify(body),
   });
-  const data = await readJson<{ session_id?: unknown; title?: unknown; copied_messages?: unknown }>(res);
+  const data = await readJson<{
+    session_id?: unknown;
+    title?: unknown;
+    copied_messages?: unknown;
+    engagement_mode?: unknown;
+  }>(res);
   const sessionId = typeof data.session_id === "string" && data.session_id ? data.session_id : "";
   if (!sessionId) throw new ApiError(500, "后端未返回新分支会话 ID");
+  const engagementMode =
+    typeof data.engagement_mode === "string" && data.engagement_mode.trim() ? data.engagement_mode.trim() : undefined;
   return {
     session_id: sessionId,
     title: typeof data.title === "string" ? data.title : "",
     copied_messages: Number(data.copied_messages) || 0,
+    ...(engagementMode ? { engagement_mode: engagementMode } : {}),
   };
 }
 

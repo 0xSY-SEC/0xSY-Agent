@@ -520,22 +520,31 @@ async fn list_sessions(
 struct CreateSessionRequest {
     #[serde(default)]
     project_id: Option<String>,
-    /// Optional engagement mode override (`red_team` | `sr`); defaults to the configured mode.
+    /// Optional engagement mode override (`red_team` | `src`); defaults to the configured mode.
     #[serde(default)]
     mode: Option<String>,
 }
 
 /// `POST /api/sessions` — compatibility alias for `POST /api/projects/{project_id}/sessions`.
 /// A `project_id` is required: creating a session without a project is rejected with 400.
+/// `mode` is accepted from the JSON body (`{ "mode": "src" | "red_team" }`) or `?mode=`
+/// (body wins), matching the project-scoped endpoint.
 async fn create_session(
     State(state): State<Arc<WebState>>,
-    payload: Result<Json<CreateSessionRequest>, JsonRejection>,
+    Query(query): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
 ) -> Response {
-    let body = match payload {
-        Ok(Json(body)) => body,
-        Err(_) => CreateSessionRequest::default(),
+    let parsed: CreateSessionRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        CreateSessionRequest::default()
+    } else {
+        match serde_json::from_slice::<CreateSessionRequest>(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return json_error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {err}"));
+            }
+        }
     };
-    let Some(project_id) = body
+    let Some(project_id) = parsed
         .project_id
         .as_deref()
         .map(str::trim)
@@ -549,13 +558,25 @@ async fn create_session(
     let Some(project) = state.projects.get(project_id) else {
         return json_error(StatusCode::NOT_FOUND, format!("project not found: {project_id}"));
     };
-    let mode = match body.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+    let raw_mode = parsed
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            query
+                .get("mode")
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+        });
+    let mode = match raw_mode {
         Some(raw) => match raw.parse::<crate::engagement::EngagementMode>() {
             Ok(mode) => mode,
             Err(_) => {
                 return json_error(
                     StatusCode::BAD_REQUEST,
-                    format!("invalid mode `{raw}` (expected red_team or sr)"),
+                    format!("invalid mode `{raw}` (expected red_team or src)"),
                 );
             }
         },

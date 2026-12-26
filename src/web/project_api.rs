@@ -396,7 +396,7 @@ async fn create_project_session(
             Err(_) => {
                 return json_error(
                     StatusCode::BAD_REQUEST,
-                    format!("invalid mode `{raw}` (expected red_team or sr)"),
+                    format!("invalid mode `{raw}` (expected red_team or src)"),
                 );
             }
         },
@@ -1267,9 +1267,9 @@ mod tests {
         use crate::engagement::EngagementMode;
 
         let dir = TempDir::new("project-api-mode");
-        // Global default from config: SR when configured.
+        // Global default from config: SRC when configured.
         let mut cfg = test_config(&dir);
-        cfg.engagement_mode = EngagementMode::Sr;
+        cfg.engagement_mode = EngagementMode::Src;
         let state = Arc::new(WebState::new(
             cfg,
             Arc::new(ScriptedProvider::new(vec![])),
@@ -1281,12 +1281,12 @@ mod tests {
         let project = create_project(&app, "M", None).await;
         let project_id = project["id"].as_str().unwrap().to_string();
 
-        // No mode → config default (sr).
+        // No mode → config default (src).
         let created = create_project_session(&app, &project_id).await;
-        assert_eq!(created["engagement_mode"], "sr", "{created}");
+        assert_eq!(created["engagement_mode"], "src", "{created}");
         let default_id = created["id"].as_str().unwrap().to_string();
         let meta = session_meta::load(&state.session_dir, &default_id).unwrap();
-        assert_eq!(meta.engagement_mode, EngagementMode::Sr);
+        assert_eq!(meta.engagement_mode, EngagementMode::Src);
 
         // Explicit body mode wins over the config default.
         let (st, red) = send(
@@ -1305,11 +1305,11 @@ mod tests {
         // Query parameter also selects the mode.
         let (st, q) = send(
             &app,
-            post_empty(&format!("/api/projects/{project_id}/sessions?mode=sr")),
+            post_empty(&format!("/api/projects/{project_id}/sessions?mode=src")),
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{q}");
-        assert_eq!(q["engagement_mode"], "sr", "{q}");
+        assert_eq!(q["engagement_mode"], "src", "{q}");
         let sr_id = q["id"].as_str().unwrap().to_string();
 
         // Invalid mode → 400.
@@ -1324,11 +1324,34 @@ mod tests {
         // Legacy POST /api/sessions alias also accepts mode.
         let (st, alias) = send(
             &app,
-            post_json("/api/sessions", json!({"project_id": project_id, "mode": "sr"})),
+            post_json("/api/sessions", json!({"project_id": project_id, "mode": "src"})),
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{alias}");
-        assert_eq!(alias["engagement_mode"], "sr", "{alias}");
+        assert_eq!(alias["engagement_mode"], "src", "{alias}");
+
+        // The alias also accepts the mode as a query parameter when the body omits it.
+        let (st, alias_q) = send(
+            &app,
+            post_json("/api/sessions?mode=src", json!({"project_id": project_id})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{alias_q}");
+        assert_eq!(alias_q["engagement_mode"], "src", "{alias_q}");
+
+        // Malformed JSON is rejected instead of silently falling back to the default mode.
+        let (st, bad_json) = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from("{not json"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_json}");
+        assert!(bad_json["error"].as_str().unwrap().contains("invalid JSON"), "{bad_json}");
 
         // List and detail expose engagement_mode.
         session::save_session(
@@ -1342,16 +1365,16 @@ mod tests {
         let rows = list["sessions"].as_array().unwrap();
         let row_red = rows.iter().find(|r| r["id"] == red_id.as_str()).unwrap();
         assert_eq!(row_red["engagement_mode"], "red_team", "{row_red}");
-        let row_sr = rows.iter().find(|r| r["id"] == default_id.as_str()).unwrap();
-        assert_eq!(row_sr["engagement_mode"], "sr", "{row_sr}");
+        let row_src = rows.iter().find(|r| r["id"] == default_id.as_str()).unwrap();
+        assert_eq!(row_src["engagement_mode"], "src", "{row_src}");
         let (st, detail) = send(&app, get(&format!("/api/sessions/{red_id}"))).await;
         assert_eq!(st, StatusCode::OK, "{detail}");
         assert_eq!(detail["engagement_mode"], "red_team", "{detail}");
-        let (st, detail_sr) = send(&app, get(&format!("/api/sessions/{default_id}"))).await;
-        assert_eq!(st, StatusCode::OK, "{detail_sr}");
-        assert_eq!(detail_sr["engagement_mode"], "sr", "{detail_sr}");
+        let (st, detail_src) = send(&app, get(&format!("/api/sessions/{default_id}"))).await;
+        assert_eq!(st, StatusCode::OK, "{detail_src}");
+        assert_eq!(detail_src["engagement_mode"], "src", "{detail_src}");
 
-        // Fork inherits the source session mode (red-team and SR).
+        // Fork inherits the source session mode (red-team and SRC).
         let (st, forked) = send(
             &app,
             post_json(&format!("/api/sessions/{red_id}/fork"), json!({"message_index": 1})),
@@ -1367,15 +1390,15 @@ mod tests {
         session::save_session(
             &state.session_dir,
             &sr_id,
-            &[MessageParam::user("sr q"), MessageParam::assistant("ok")],
+            &[MessageParam::user("src q"), MessageParam::assistant("ok")],
         )
         .unwrap();
-        let (st, forked_sr) = send(
+        let (st, forked_src) = send(
             &app,
             post_json(&format!("/api/sessions/{sr_id}/fork"), json!({"message_index": 1})),
         )
         .await;
-        assert_eq!(st, StatusCode::OK, "{forked_sr}");
-        assert_eq!(forked_sr["engagement_mode"], "sr", "{forked_sr}");
+        assert_eq!(st, StatusCode::OK, "{forked_src}");
+        assert_eq!(forked_src["engagement_mode"], "src", "{forked_src}");
     }
 }

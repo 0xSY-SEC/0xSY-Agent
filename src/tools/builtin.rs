@@ -9,7 +9,7 @@
 //! `traffic_annotate` (20th), `update_plan` (21st, the main agent's visible task plan),
 //! `update_topology` (22nd, the main agent's network/attack topology graph), `blackboard`
 //! (23rd, the session-wide shared findings board for the main agent and all subagents), and
-//! `coverage` (24th, the SR-mode path coverage ledger).
+//! `coverage` (24th, the SRC-mode path coverage ledger).
 
 use crate::fetch::WebFetchTool;
 use crate::search::WebSearchTool;

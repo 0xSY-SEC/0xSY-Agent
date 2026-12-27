@@ -655,10 +655,13 @@ async fn get_config(
 }
 
 /// Apply a runtime config change to idle slot contexts immediately. Busy slots (context held
-/// by the supervisor) are synchronized at the start of their next run. Returns one error
-/// message per slot whose hot reload failed (e.g. the new model's provider could not be built;
-/// that slot keeps its previous model/provider pair).
-async fn apply_runtime_config_to_slots(state: &Arc<WebState>) -> Vec<String> {
+/// by the supervisor) are synchronized at the start of their next run. Returns
+/// `(applied, errors)`: `applied` is true when at least one slot whose persisted
+/// `config_seen` was stale successfully synchronized (this includes retrying a previously
+/// failed hot reload), and `errors` holds one message per slot whose hot reload failed (e.g.
+/// the new model's provider could not be built; that slot keeps its previous
+/// model/provider pair and remains stale for the next attempt).
+async fn apply_runtime_config_to_slots(state: &Arc<WebState>) -> (bool, Vec<String>) {
     let slots: Vec<Arc<super::SessionSlot>> = {
         state
             .sessions
@@ -668,24 +671,35 @@ async fn apply_runtime_config_to_slots(state: &Arc<WebState>) -> Vec<String> {
             .cloned()
             .collect()
     };
+    let current = state.config_snapshot();
+    let mut applied = false;
     let mut errors = Vec::new();
     for slot in slots {
         if slot.is_deleted() {
             continue;
         }
+        let stale = slot
+            .config_seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            != Some(&current);
         let mut guard = slot.ctx.lock().await;
         if let Some(ctx) = guard.as_mut() {
             if slot.is_deleted() {
                 continue;
             }
-            if let Err(err) =
-                super::runner::sync_ctx_with_runtime_config_checked(state, &slot, ctx)
-            {
-                errors.push(err);
+            match super::runner::sync_ctx_with_runtime_config_checked(state, &slot, ctx) {
+                Ok(()) => {
+                    if stale {
+                        applied = true;
+                    }
+                }
+                Err(err) => errors.push(err),
             }
         }
     }
-    errors
+    (applied, errors)
 }
 
 async fn put_config(
@@ -719,12 +733,14 @@ async fn put_config(
     }
     let cfg = effective_config(&before, &settings_path);
     let changed = cfg != before_effective;
-    let mut runtime_errors = Vec::new();
     if changed {
         state.set_config(cfg.clone());
-        runtime_errors = apply_runtime_config_to_slots(&state).await;
     }
-    let runtime_updated = changed && runtime_errors.is_empty();
+    // Always sweep idle slots: when the config itself did not change this is a cheap retry
+    // for slots whose previous hot reload failed (their `config_seen` stayed stale), so a
+    // repaired provider takes effect on the next PUT of the same value.
+    let (runtime_applied, runtime_errors) = apply_runtime_config_to_slots(&state).await;
+    let runtime_updated = (changed || runtime_applied) && runtime_errors.is_empty();
     let mut out = serde_json::to_value(ConfigJson::from_config(&cfg)).unwrap_or_else(|_| json!({}));
     if let Some(m) = out.as_object_mut() {
         m.insert("saved".to_string(), Value::Bool(true));
@@ -1359,6 +1375,70 @@ mod tests {
                 "failed hot reload must keep the old provider"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn put_config_retries_failed_hot_model_and_applies_when_factory_recovers() {
+        let dir = TempDir::new("cfg-hot-retry");
+        let settings_path = dir.path().join("home").join("settings.json");
+        let primary: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let secondary: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let recover = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let recover_for_factory = Arc::clone(&recover);
+        let secondary_for_factory = Arc::clone(&secondary);
+        let factory: LlmFactory = Arc::new(move |model: &str| {
+            if recover_for_factory.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(Arc::clone(&secondary_for_factory))
+            } else {
+                Err(LlmError::new(format!("provider unavailable for {model}")))
+            }
+        });
+        let state = Arc::new(
+            WebState::new(
+                base_config(&dir),
+                Arc::clone(&primary),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(McpManager::empty()),
+                None,
+            )
+            .with_llm_factory(factory),
+        );
+        let app = router_with_path(settings_path).with_state(Arc::clone(&state));
+
+        let slot = state.slot("cfg-hot-retry-session");
+        let ctx = super::super::runner::build_context(&state, "cfg-hot-retry-session", &slot).unwrap();
+        assert_eq!(ctx.model, "runtime-model");
+        *slot.ctx.lock().await = Some(ctx);
+
+        // First PUT fails to build the provider: the slot must not record the new config as
+        // seen, keeping the old model/provider pair.
+        let (st, v) = req(&app, "PUT", "/api/config", br#"{"model":"recovered-model"}"#).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["runtime_updated"], false, "{v}");
+        {
+            let guard = slot.ctx.lock().await;
+            let ctx = guard.as_ref().unwrap();
+            assert_eq!(ctx.model, "runtime-model");
+            assert!(Arc::ptr_eq(&ctx.llm, &primary));
+        }
+
+        // Once the provider can be built, re-sending the SAME config retries stale slots and
+        // applies the hot reload (even though the effective config did not change).
+        recover.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (st, v) = req(&app, "PUT", "/api/config", br#"{"model":"recovered-model"}"#).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["runtime_updated"], true, "retried hot reload must apply: {v}");
+        assert!(v.get("runtime_error").is_none(), "{v}");
+        {
+            let guard = slot.ctx.lock().await;
+            let ctx = guard.as_ref().unwrap();
+            assert_eq!(ctx.model, "recovered-model");
+            assert!(Arc::ptr_eq(&ctx.llm, &secondary));
+        }
+        // A subsequent run does not re-apply (config_seen now matches the current config).
+        let (st, v) = req(&app, "PUT", "/api/config", br#"{"model":"recovered-model"}"#).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["runtime_updated"], false, "already-synced slot is not re-applied: {v}");
     }
 
     #[tokio::test]

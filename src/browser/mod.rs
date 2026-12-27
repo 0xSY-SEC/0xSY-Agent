@@ -17,7 +17,10 @@ pub(crate) mod fake;
 mod tests;
 
 pub use manager::{BrowserManager, BrowserManagerConfig, binary_exists};
-pub use policy::{BrowserPolicyConfig, check_url_policy, check_url_policy_async};
+pub use policy::{
+    BrowserPolicyConfig, check_url_policy, check_url_policy_async, resolve_url_for_connect_async,
+    resolve_url_policy_async,
+};
 pub use pool::{BrowserInstance, BrowserPool, pool_key};
 
 /// Whether a bare executable name exists in one of the directories on `PATH`.

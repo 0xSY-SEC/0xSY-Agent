@@ -294,6 +294,28 @@ pub fn update_session_index(
     })
 }
 
+/// Drop every `cwd -> session_id` entry that points at `session_id` from the session index.
+///
+/// Used when a session is deleted so `--continue` never resolves to a removed transcript.
+/// Other cwd entries are preserved; a missing or corrupt index is treated as a no-op.
+pub fn remove_session_from_index(session_dir: &Path, session_id: &str) -> Result<(), SessionError> {
+    validate_session_id(session_id)?;
+    let _guard = session_index_lock().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut index = read_index(session_dir);
+    let before = index.len();
+    index.retain(|_, value| value != session_id);
+    if index.len() == before {
+        return Ok(());
+    }
+    let path = session_dir.join(SESSION_INDEX_FILE);
+    let content = serde_json::to_string_pretty(&index)
+        .map_err(|err| SessionError::Serialize(err.to_string()))?;
+    write_atomic(&path, content.as_bytes()).map_err(|source| SessionError::Io {
+        path: path.clone(),
+        source,
+    })
+}
+
 /// The most recent session id recorded for `cwd`, if any (`--continue`).
 pub fn latest_session_for_cwd(session_dir: &Path, cwd: &Path) -> Option<String> {
     read_index(session_dir).get(&cwd_key(cwd)).cloned()
@@ -669,6 +691,37 @@ mod tests {
         // Path traversal in --resume is rejected.
         let err = select_session(false, Some("../sess-1"), &sessions, &cwd).unwrap_err();
         assert!(matches!(err, SessionError::InvalidId(_)), "{err}");
+    }
+
+    #[test]
+    fn remove_session_from_index_drops_only_entries_for_the_deleted_session() {
+        let dir = TempDir::new("session-index-remove");
+        let a = dir.path().join("project-a");
+        let b = dir.path().join("project-b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+
+        update_session_index(dir.path(), &a, "sess-1").unwrap();
+        update_session_index(dir.path(), &b, "sess-2").unwrap();
+        // A second cwd that also points at the deleted session must be cleared too.
+        let c = dir.path().join("project-c");
+        std::fs::create_dir_all(&c).unwrap();
+        update_session_index(dir.path(), &c, "sess-1").unwrap();
+
+        remove_session_from_index(dir.path(), "sess-1").unwrap();
+        assert_eq!(latest_session_for_cwd(dir.path(), &a), None);
+        assert_eq!(latest_session_for_cwd(dir.path(), &c), None);
+        assert_eq!(latest_session_for_cwd(dir.path(), &b).as_deref(), Some("sess-2"));
+        let index: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(SESSION_INDEX_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(index.as_object().unwrap().len(), 1, "{index}");
+
+        // No-op when nothing references the id; missing index is fine too.
+        remove_session_from_index(dir.path(), "not-indexed").unwrap();
+        let empty = TempDir::new("session-index-remove-missing");
+        remove_session_from_index(empty.path(), "sess-x").unwrap();
+        assert!(!empty.path().join(SESSION_INDEX_FILE).exists());
     }
 
     #[test]

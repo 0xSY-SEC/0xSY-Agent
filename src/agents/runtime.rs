@@ -53,7 +53,9 @@ use anthropic::types::messages::{
     ContentBlockParam, MessageContentParam, MessageParam, ThinkingBlockParam,
     ToolResultBlockParam, ToolUseBlockParam,
 };
+use futures_util::FutureExt;
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1234,7 +1236,20 @@ async fn execute_subagent_loop(
             flush_pending_live_results(live, &mut pending_tool_results);
         }
     };
-    let (loop_result, ()) = tokio::join!(run_agent_loop(child, tx), drain);
+    let (loop_result, ()) = tokio::join!(
+        AssertUnwindSafe(run_agent_loop(child, tx)).catch_unwind(),
+        drain
+    );
+    let loop_result = match loop_result {
+        Ok(result) => result,
+        Err(payload) => {
+            let detail = panic_payload_text(payload.as_ref());
+            tracing::error!(panic = %detail, "subagent agent loop panicked");
+            let message = format!("subagent agent loop panicked: {detail}");
+            error_event.get_or_insert_with(|| message.clone());
+            Err(AgentLoopError::new(turns, message))
+        }
+    };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let usage = done_usage.unwrap_or(accumulated_usage);
@@ -1754,27 +1769,39 @@ fn spawn_background_agent(
         for message in &claimed.pending_messages {
             child.begin_user_turn(wrap_child_inbox_message(message));
         }
-        tasks.clear_pending_messages(&agent_id);
+        tasks.clear_pending_messages_exact(&agent_id, &claimed.pending_messages);
     }
 
     let runner_tasks = Arc::clone(&tasks);
     let runner_def = def.clone();
     let runner_options = SubagentOptions { transcript_dir: Some(transcript_dir), ..options };
     let runner_agent_id = agent_id.clone();
+    let runner_agent_type = def.name.clone();
     let launch_worktree = worktree.clone();
     let run_generation = claimed.generation;
     handle.spawn(async move {
-        run_background_subagent(
+        let tasks_for_runner = Arc::clone(&runner_tasks);
+        let agent_id_for_runner = runner_agent_id.clone();
+        run_guarded_background_runner(
             runner_tasks,
-            runner_def,
-            runner_options,
-            prompt,
-            child,
-            started,
             runner_agent_id,
-            cancel_flag,
-            worktree,
+            runner_agent_type,
             run_generation,
+            async move {
+                run_background_subagent(
+                    tasks_for_runner,
+                    runner_def,
+                    runner_options,
+                    prompt,
+                    child,
+                    started,
+                    agent_id_for_runner,
+                    cancel_flag,
+                    worktree,
+                    run_generation,
+                )
+                .await;
+            },
         )
         .await;
     });
@@ -1793,6 +1820,46 @@ const MAX_INBOX_CONTINUATIONS: u32 = 8;
 /// Retries of the atomic "drained?" check when a `send_message` push is still in flight while
 /// the runner finalizes.
 const MAX_DRAIN_RETRIES: u32 = 4;
+
+fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+/// Run one background runner future with a panic boundary. A panic anywhere in the runner
+/// (loop, persistence, mailbox handling) must not leave the task stuck in `Running`: the
+/// run is finalized as `Failed` for its generation (a superseded generation is ignored by
+/// [`TaskRegistry::finalize_agent_run`]).
+async fn run_guarded_background_runner<F>(
+    tasks: Arc<TaskRegistry>,
+    agent_id: String,
+    agent_type: String,
+    generation: u64,
+    future: F,
+) where
+    F: std::future::Future<Output = ()>,
+{
+    if let Err(payload) = AssertUnwindSafe(future).catch_unwind().await {
+        let detail = panic_payload_text(payload.as_ref());
+        tracing::error!(
+            task_id = %agent_id,
+            panic = %detail,
+            "background subagent runner panicked"
+        );
+        let message = format!("subagent `{agent_type}` panicked: {detail}");
+        let _ = tasks.finalize_agent_run(
+            &agent_id,
+            generation,
+            RunTerminal::Failed(message),
+            false,
+        );
+    }
+}
 
 /// Background runner: execute the child loop, persist the transcript **before** publishing a
 /// terminal status (so a resumed transcript is always readable as soon as the task looks
@@ -2165,16 +2232,18 @@ async fn deliver_queued_child_messages(child: &mut AgentContext) -> usize {
         std::mem::take(&mut *guard)
     };
     let count = queued.len();
-    for message in queued {
+    for message in &queued {
         // Use the same history-repair/merge path as a normal user turn: the child loop may
         // have ended on a tool_result or dangling tool_use, and a raw push could create two
         // consecutive user messages or leave an unpaired tool_use.
-        child.begin_user_turn(wrap_child_inbox_message(&message));
+        child.begin_user_turn(wrap_child_inbox_message(message));
     }
     if count > 0
         && let Some(task_id) = &child.task_id
     {
-        child.tasks.clear_pending_messages(task_id);
+        // Precise removal: a message queued concurrently after we took the inbox must stay
+        // recorded in `pending_messages` so it is not silently dropped.
+        child.tasks.clear_pending_messages_exact(task_id, &queued);
     }
     count
 }
@@ -2273,8 +2342,9 @@ mod tests {
     };
     use crate::context::user_context::UserContext;
     use crate::providers::{LlmError, LlmTurnRequest, LlmTurnResponse, TextCallback, ThinkingCallback};
+    use crate::tools::contract::{Tool, ToolError, ToolResult};
     use async_trait::async_trait;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -4086,5 +4156,174 @@ mod tests {
         assert_eq!(complete.len(), 4, "{complete:?}");
         assert_eq!(complete[3]["role"], "assistant");
         assert!(serde_json::to_string(&complete[3]).unwrap().contains("final child answer"));
+    }
+
+    struct PanicOnCallTool;
+
+    #[async_trait]
+    impl Tool for PanicOnCallTool {
+        fn name(&self) -> &str {
+            "panic_tool"
+        }
+        fn description(&self) -> &str {
+            "panics during execution"
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object", "properties": {}})
+        }
+        async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+            panic!("tool call exploded");
+        }
+        fn is_concurrency_safe(&self, _input: &Value) -> bool {
+            false
+        }
+        fn is_read_only(&self, _input: &Value) -> bool {
+            true
+        }
+    }
+
+    struct PanicProvider;
+
+    #[async_trait]
+    impl LlmProvider for PanicProvider {
+        async fn stream_turn<'a>(
+            &'a self,
+            _req: LlmTurnRequest<'a>,
+            _on_text: TextCallback<'a>,
+            _on_thinking: ThinkingCallback<'a>,
+        ) -> Result<LlmTurnResponse, LlmError> {
+            panic!("provider exploded");
+        }
+    }
+
+    #[tokio::test]
+    async fn background_agent_panicking_tool_yields_paired_error_and_failed_task() {
+        let dir = TempDir::new("bg-tool-panic");
+        let transcripts = dir.path().join("transcripts");
+        let provider = Arc::new(ScriptedProvider::new(vec![tool_use_reply(&[(
+            "t1",
+            "panic_tool",
+            json!({}),
+        )])]));
+        let mut tools = fake_tool_registry();
+        tools.register(Arc::new(PanicOnCallTool));
+        let parent = parent_context(
+            provider.clone() as Arc<dyn LlmProvider>,
+            tools,
+            dir.path(),
+            AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        let snap = snapshot(&parent);
+        let def = parent.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
+        let launch = launch_async_subagent(
+            &snap,
+            &def,
+            "call the panicking tool",
+            SubagentOptions {
+                description: "panic tool".into(),
+                transcript_dir: Some(transcripts.clone()),
+                ..SubagentOptions::default()
+            },
+        )
+        .unwrap();
+        let state = snap
+            .tasks
+            .wait_for_terminal(&launch.agent_id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(state.status, TaskStatus::Failed, "{state:?}");
+        // The panic became a normal paired error tool_result, so the loop continued to the
+        // next model call (which failed only because the scripted provider is exhausted).
+        let seen = provider.seen();
+        assert!(seen.len() >= 2, "loop should continue after the caught tool panic: {}", seen.len());
+        let results = tool_results_in_messages(&seen[1].messages);
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].0, "t1");
+        assert!(results[0].1, "panic result must be flagged as an error");
+        assert!(results[0].2.contains("panicked"), "{}", results[0].2);
+        assert!(results[0].2.contains("tool call exploded"), "{}", results[0].2);
+    }
+
+    #[tokio::test]
+    async fn background_agent_loop_panic_finalizes_task_failed() {
+        let dir = TempDir::new("bg-loop-panic");
+        let transcripts = dir.path().join("transcripts");
+        let provider = Arc::new(PanicProvider);
+        let parent = parent_context(
+            provider as Arc<dyn LlmProvider>,
+            fake_tool_registry(),
+            dir.path(),
+            AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        let snap = snapshot(&parent);
+        let def = parent.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
+
+        // Background: a panic escaping the loop is caught and the task is finalized Failed
+        // instead of staying Running forever.
+        let launch = launch_async_subagent(
+            &snap,
+            &def,
+            "explode",
+            SubagentOptions {
+                description: "panic loop".into(),
+                transcript_dir: Some(transcripts.clone()),
+                ..SubagentOptions::default()
+            },
+        )
+        .unwrap();
+        let state = snap
+            .tasks
+            .wait_for_terminal(&launch.agent_id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(state.status, TaskStatus::Failed);
+        let error = state.error.clone().unwrap_or_default();
+        assert!(error.contains("panicked"), "{error}");
+        assert!(error.contains("provider exploded"), "{error}");
+
+        // Synchronous path returns an error instead of unwinding into the caller.
+        let err = run_subagent(
+            &snap,
+            &def,
+            "explode",
+            SubagentOptions {
+                description: "panic sync".into(),
+                transcript_dir: Some(transcripts),
+                ..SubagentOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("panicked"), "{}", err.message);
+        assert!(err.message.contains("provider exploded"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn guarded_background_runner_finalizes_escaped_panic_as_failed() {
+        let tasks = Arc::new(TaskRegistry::new());
+        let state = TaskState::new_agent(
+            "arunnerpanic",
+            "runner panic",
+            "general-purpose",
+            "test-model",
+            PathBuf::from("/tmp/arunnerpanic.jsonl"),
+        );
+        let ClaimOutcome::Claimed(claimed) = tasks.claim_run(state) else {
+            panic!("claim failed");
+        };
+        run_guarded_background_runner(
+            Arc::clone(&tasks),
+            "arunnerpanic".to_string(),
+            "general-purpose".to_string(),
+            claimed.generation,
+            async {
+                panic!("escaped runner panic");
+            },
+        )
+        .await;
+        let state = tasks.get("arunnerpanic").unwrap();
+        assert_eq!(state.status, TaskStatus::Failed);
+        let error = state.error.clone().unwrap_or_default();
+        assert!(error.contains("escaped runner panic"), "{error}");
     }
 }

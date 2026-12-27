@@ -3,7 +3,7 @@
 import { ArrowDown, ArrowUp } from "lucide-react";
 import * as React from "react";
 import { Button } from "@/components/ui/button";
-import { formatClockTime, type TrafficWsFrame } from "@/lib/traffic";
+import { formatClockTime, MAX_WS_FRAMES, type TrafficWsFrame } from "@/lib/traffic";
 import { cn } from "@/lib/utils";
 
 const COLLAPSE_CHARS = 240;
@@ -16,6 +16,7 @@ interface KeyedFrame {
   direction: "sent" | "received";
   opcode: number;
   data: string;
+  truncated: boolean;
 }
 
 export function WsFramesPanel({ frames }: { frames: TrafficWsFrame[] }) {
@@ -23,7 +24,8 @@ export function WsFramesPanel({ frames }: { frames: TrafficWsFrame[] }) {
   const [expanded, setExpanded] = React.useState<Set<string>>(() => new Set());
 
   const keyed = React.useMemo<KeyedFrame[]>(
-    () => frames.map((f, index) => ({ ...f, key: `f-${index}-${f.time}-${f.opcode}` })),
+    () =>
+      frames.map((f, index) => ({ ...f, truncated: Boolean(f.truncated), key: `f-${index}-${f.time}-${f.opcode}` })),
     [frames],
   );
   const sentCount = React.useMemo(() => keyed.filter((f) => f.direction === "sent").length, [keyed]);
@@ -73,6 +75,16 @@ export function WsFramesPanel({ frames }: { frames: TrafficWsFrame[] }) {
         </span>
       </div>
 
+      {frames.length >= MAX_WS_FRAMES ? (
+        <div
+          className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+          data-testid="ws-frames-cap-notice"
+          role="status"
+        >
+          已达到 {MAX_WS_FRAMES} 帧上限：仅保留最近 {MAX_WS_FRAMES} 帧，更早的帧已丢弃
+        </div>
+      ) : null}
+
       {frames.length === 0 ? (
         <p className="rounded-lg border border-dashed bg-muted/15 px-3 py-8 text-center text-xs text-muted-foreground">
           （暂无 WebSocket 帧数据）
@@ -113,6 +125,15 @@ export function WsFramesPanel({ frames }: { frames: TrafficWsFrame[] }) {
                   <span className="font-mono text-muted-foreground" title="WebSocket opcode">
                     opcode {frame.opcode}
                   </span>
+                  {frame.truncated ? (
+                    <span
+                      className="rounded border border-amber-500/30 bg-amber-500/10 px-1 py-0.5 font-mono text-[10px] leading-none font-semibold text-amber-700 dark:text-amber-300"
+                      data-testid="ws-frame-truncated-badge"
+                      title="该帧内容在抓包时已被截断，仅包含前段数据"
+                    >
+                      已截断
+                    </span>
+                  ) : null}
                   {isLong ? (
                     <Button
                       type="button"

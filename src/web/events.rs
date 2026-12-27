@@ -100,6 +100,27 @@ impl SessionEvents {
             .collect()
     }
 
+    /// Like [`SessionEvents::replay_since`], but also reports whether the returned events are
+    /// contiguous with `since` (the first replayed event is exactly `since + 1`). `false`
+    /// means events in `(since, ..]` were evicted from the ring buffer and the caller should
+    /// signal a reset/close instead of silently delivering a gap.
+    pub fn replay_since_checked(&self, since: u64) -> (Vec<Value>, bool) {
+        let log = self.lock();
+        let last_seq = log.next_seq.saturating_sub(1);
+        let events: Vec<Value> = log
+            .buffer
+            .iter()
+            .filter(|value| event_seq(value).is_some_and(|seq| seq > since))
+            .cloned()
+            .collect();
+        let contiguous = match events.first().and_then(event_seq) {
+            Some(first) => first == since.saturating_add(1),
+            // No newer event exists: nothing was missed (`since` at/after the tip).
+            None => since >= last_seq,
+        };
+        (events, contiguous)
+    }
+
     /// Number of events currently retained in the ring buffer.
     pub fn len(&self) -> usize {
         self.lock().buffer.len()
@@ -227,6 +248,32 @@ mod tests {
             Err(RecvError::Lagged(skipped)) => assert!(skipped >= 1, "skipped {skipped}"),
             other => panic!("expected Lagged, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn replay_since_checked_reports_whether_evicted_events_created_a_gap() {
+        let events = SessionEvents::new(3);
+        for n in 1..=6 {
+            events.publish(json!({"type": "x", "n": n}));
+        }
+        // Buffer retains seq 4..=6.
+        let (replay, contiguous) = events.replay_since_checked(0);
+        let seqs: Vec<u64> = replay.iter().map(|v| v["seq"].as_u64().unwrap()).collect();
+        assert_eq!(seqs, vec![4, 5, 6]);
+        assert!(!contiguous, "since=0 missed events 1..=3 that were evicted");
+
+        let (replay, contiguous) = events.replay_since_checked(3);
+        let seqs: Vec<u64> = replay.iter().map(|v| v["seq"].as_u64().unwrap()).collect();
+        assert_eq!(seqs, vec![4, 5, 6]);
+        assert!(contiguous, "since=3 is exactly adjacent to the oldest retained event");
+
+        let (replay, contiguous) = events.replay_since_checked(6);
+        assert!(replay.is_empty());
+        assert!(contiguous, "at the tip nothing is missing");
+
+        let (replay, contiguous) = events.replay_since_checked(9);
+        assert!(replay.is_empty());
+        assert!(contiguous, "ahead of the tip is handled by the hello reset path");
     }
 
     #[test]

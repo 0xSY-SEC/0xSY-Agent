@@ -318,6 +318,8 @@ async fn delete_project(
             if let Err(response) = delete_session_core(&state, session_id).await {
                 return response;
             }
+            // Session deletion stops its pooled browser instance(s) (Chrome/sidecar) too.
+            let _ = state.browser_pool.stop_session(session_id).await;
         }
     }
     // Associated vulnerabilities / traffic / site-map records: by default detach them from the
@@ -345,7 +347,11 @@ async fn delete_project(
         })
     };
     match state.projects.delete(&id) {
-        Ok(()) => Json(json!({ "ok": true, "data": detached })).into_response(),
+        Ok(()) => {
+            // Stop any remaining browser instances attributed to the deleted project.
+            let _ = state.browser_pool.stop_project(&id).await;
+            Json(json!({ "ok": true, "data": detached })).into_response()
+        }
         Err(err) => project_error_response(err),
     }
 }

@@ -58,12 +58,15 @@ function textByteSize(text: string): number {
   return new TextEncoder().encode(text).length;
 }
 
-/** Count lines that differ between the original and new response bodies (for a subtle diff hint). */
-function countDiffLines(origText: string, newText: string): number {
-  if (origText.length > 200_000 || newText.length > 200_000) return 0;
+/**
+ * Count lines that differ between the original and new response bodies.
+ * Returns `null` when either body is too large to compare cheaply (not "identical").
+ */
+function countDiffLines(origText: string, newText: string): number | null {
+  if (origText.length > 200_000 || newText.length > 200_000) return null;
   const origLines = origText.split("\n");
   const newLines = newText.split("\n");
-  if (origLines.length > 1000 || newLines.length > 1000) return 0;
+  if (origLines.length > 1000 || newLines.length > 1000) return null;
   const max = Math.max(origLines.length, newLines.length);
   let diff = 0;
   for (let i = 0; i < max; i++) {
@@ -71,6 +74,8 @@ function countDiffLines(origText: string, newText: string): number {
   }
   return diff;
 }
+
+type ResponseDiffStatus = "binary" | "too_large" | "different" | "same";
 
 function ReplayResponseCard({
   title,
@@ -83,6 +88,7 @@ function ReplayResponseCard({
   metaExtra,
   bodyTestId,
   otherBodyText,
+  otherBodyEncoding,
   children,
 }: {
   title: string;
@@ -95,12 +101,33 @@ function ReplayResponseCard({
   metaExtra?: React.ReactNode;
   bodyTestId: string;
   otherBodyText?: string;
+  otherBodyEncoding?: "text" | "base64";
   children?: React.ReactNode;
 }) {
   const displayBody = bodyEncoding === "base64" ? bodyText || "" : prettyMaybeJson(bodyText);
   const headerEntries = Object.entries(headers);
-  const diffCount =
-    bodyEncoding !== "base64" && otherBodyText !== undefined ? countDiffLines(otherBodyText, displayBody) : 0;
+  const hasComparison = otherBodyText !== undefined;
+  const binaryComparison = hasComparison && (bodyEncoding === "base64" || otherBodyEncoding === "base64");
+  const diffCount = hasComparison && !binaryComparison ? countDiffLines(otherBodyText, displayBody) : null;
+  const diffStatus: ResponseDiffStatus | null = !hasComparison
+    ? null
+    : binaryComparison
+      ? "binary"
+      : diffCount === null
+        ? "too_large"
+        : diffCount > 0
+          ? "different"
+          : "same";
+  const diffLabel =
+    diffStatus === "binary"
+      ? "二进制响应未比较"
+      : diffStatus === "too_large"
+        ? "响应过大未比较"
+        : diffStatus === "different"
+          ? `${diffCount ?? 0} 行不同`
+          : diffStatus === "same"
+            ? "内容一致"
+            : null;
 
   return (
     <div
@@ -129,12 +156,30 @@ function ReplayResponseCard({
               : formatBytes(textByteSize(displayBody))}
           </span>
           {metaExtra}
-          {diffCount > 0 ? (
-            <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-400">
-              {diffCount} 行不同
+          {diffStatus && diffLabel ? (
+            <span
+              data-testid="repeater-diff-status"
+              data-diff={diffStatus}
+              title={
+                diffStatus === "binary"
+                  ? "响应为 Base64/二进制内容，未进行行级对比"
+                  : diffStatus === "too_large"
+                    ? "响应超过 200KB 或 1000 行，未进行行级对比"
+                    : diffStatus === "different"
+                      ? "对比原响应与新响应（已格式化）的逐行差异"
+                      : "与原响应正文一致"
+              }
+              className={cn(
+                "rounded px-1.5 py-0.5",
+                diffStatus === "different"
+                  ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                  : diffStatus === "same"
+                    ? "text-muted-foreground/70"
+                    : "bg-amber-500/10 text-amber-700 dark:text-amber-300",
+              )}
+            >
+              {diffLabel}
             </span>
-          ) : otherBodyText !== undefined ? (
-            <span className="text-muted-foreground/70">内容一致</span>
           ) : null}
         </div>
       </div>
@@ -649,6 +694,7 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
               bodyEncoding={result.response.body_encoding}
               durationMs={result.response.duration_ms}
               otherBodyText={originalBodyText}
+              otherBodyEncoding={detail.response?.body_encoding ?? "text"}
               metaExtra={
                 result.replayed_from !== null ? (
                   <span className="font-mono text-muted-foreground/80">(原 #{result.replayed_from})</span>

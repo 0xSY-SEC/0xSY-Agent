@@ -18,7 +18,7 @@
 //! * Credential-bearing headers (`Authorization`, `Cookie`, ...) are redacted and captured
 //!   header/body sizes are bounded.
 
-use crate::browser::policy::{BrowserPolicyConfig, check_url_policy_async};
+use crate::browser::policy::{BrowserPolicyConfig, resolve_url_for_connect_async};
 use crate::traffic::{
     NewTrafficExchange, TrafficStore, TrafficState, bash_proxy_owner, build_body_from_bytes,
     infer_resource_type, is_script_resource, sanitize_captured_headers,
@@ -765,27 +765,32 @@ async fn handle_http(
         return Ok(());
     }
 
-    if let Err(reason) = check_url_policy_async(url.as_str(), &ctx.config.policy).await {
-        let message = format!("blocked by policy: {reason}");
-        let _ = respond_simple(&mut client, 403, "Forbidden", &message).await;
-        let exchange = NewTrafficExchange {
-            owner: Some(ctx.config.owner.clone()),
-            session_id: ctx.config.session_id.clone(),
-            project_id: ctx.config.project_id.clone(),
-            method: request.method.clone(),
-            url: url_str,
-            status: Some(403),
-            status_text: Some("Forbidden".to_string()),
-            resource_type: Some("Other".to_string()),
-            state: TrafficState::Failed,
-            duration_ms: Some(started.elapsed().as_secs_f64() * 1000.0),
-            request: Some(empty_body(requested_headers)),
-            error: Some(message),
-            ..NewTrafficExchange::default()
-        };
-        store_record(Arc::clone(&ctx.store), exchange).await;
-        return Ok(());
-    }
+    // Policy check + DNS resolution (fail closed): the validated addresses are pinned for the
+    // actual TCP connection below, preventing DNS rebinding between check and connect.
+    let resolved_addrs = match resolve_url_for_connect_async(url.as_str(), &ctx.config.policy).await {
+        Ok(addrs) => addrs,
+        Err(reason) => {
+            let message = format!("blocked by policy: {reason}");
+            let _ = respond_simple(&mut client, 403, "Forbidden", &message).await;
+            let exchange = NewTrafficExchange {
+                owner: Some(ctx.config.owner.clone()),
+                session_id: ctx.config.session_id.clone(),
+                project_id: ctx.config.project_id.clone(),
+                method: request.method.clone(),
+                url: url_str,
+                status: Some(403),
+                status_text: Some("Forbidden".to_string()),
+                resource_type: Some("Other".to_string()),
+                state: TrafficState::Failed,
+                duration_ms: Some(started.elapsed().as_secs_f64() * 1000.0),
+                request: Some(empty_body(requested_headers)),
+                error: Some(message),
+                ..NewTrafficExchange::default()
+            };
+            store_record(Arc::clone(&ctx.store), exchange).await;
+            return Ok(());
+        }
+    };
 
     // Read request body framing before connecting so malformed requests can get a 400.
     let req_chunked = is_chunked(&request.headers);
@@ -799,10 +804,18 @@ async fn handle_http(
     let expect_continue = header_value_ci(&request.headers, "expect")
         .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
 
-    let connect_result = tokio::time::timeout(
-        ctx.config.connect_timeout,
-        TcpStream::connect((target_host.as_str(), target_port)),
-    )
+    let connect_result = tokio::time::timeout(ctx.config.connect_timeout, async {
+        let mut last_err: Option<std::io::Error> = None;
+        for addr in &resolved_addrs {
+            match TcpStream::connect(*addr).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::Other, "no validated upstream address")
+        }))
+    })
     .await;
     let upstream_stream = match connect_result {
         Ok(Ok(stream)) => {
@@ -1168,18 +1181,29 @@ async fn handle_connect(
         store_record(Arc::clone(&ctx.store), exchange).await;
         return Ok(());
     }
-    if let Err(reason) = check_url_policy_async(&policy_url, &ctx.config.policy).await {
-        let message = format!("blocked by policy: {reason}");
-        let _ = respond_simple(&mut client, 403, "Forbidden", &message).await;
-        let exchange = connect_failure(403, "Forbidden", message);
-        store_record(Arc::clone(&ctx.store), exchange).await;
-        return Ok(());
-    }
+    let resolved_addrs = match resolve_url_for_connect_async(&policy_url, &ctx.config.policy).await {
+        Ok(addrs) => addrs,
+        Err(reason) => {
+            let message = format!("blocked by policy: {reason}");
+            let _ = respond_simple(&mut client, 403, "Forbidden", &message).await;
+            let exchange = connect_failure(403, "Forbidden", message);
+            store_record(Arc::clone(&ctx.store), exchange).await;
+            return Ok(());
+        }
+    };
 
-    let connect_result = tokio::time::timeout(
-        ctx.config.connect_timeout,
-        TcpStream::connect((host.as_str(), port)),
-    )
+    let connect_result = tokio::time::timeout(ctx.config.connect_timeout, async {
+        let mut last_err: Option<std::io::Error> = None;
+        for addr in &resolved_addrs {
+            match TcpStream::connect(*addr).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::Other, "no validated upstream address")
+        }))
+    })
     .await;
     let upstream_stream = match connect_result {
         Ok(Ok(stream)) => {

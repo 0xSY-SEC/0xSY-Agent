@@ -218,6 +218,11 @@ pub struct WebState {
     pub projects: Arc<crate::projects::ProjectStore>,
     /// Token usage ledger (`<session_dir>/usage/usage.jsonl`) served by `/api/usage/*`.
     pub usage: Arc<crate::usage::UsageStore>,
+    /// Bind host passed to `run_web` (e.g. `127.0.0.1`). When it is a loopback address the CORS
+    /// guard also rejects requests whose `Host` header is not a loopback name, defeating DNS
+    /// rebinding (`Host: evil.example` resolving to 127.0.0.1). `None` disables the check
+    /// (unit tests that send relative-URI requests without a `Host` header).
+    pub bind_host: Option<String>,
 }
 
 impl WebState {
@@ -285,6 +290,7 @@ impl WebState {
             browser_files_dir,
             projects,
             usage,
+            bind_host: None,
         };
         // Backfill project attribution for legacy vulnerabilities / traffic / sitemap sites
         // (idempotent; failures never block startup).
@@ -772,6 +778,20 @@ fn is_loopback_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
+/// Whether the configured bind host is a loopback address (`localhost`, `127.0.0.0/8`, `::1`).
+fn is_loopback_bind_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    is_loopback_host(&h) || h.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+}
+
+/// Host-header allow check for a loopback-bound server: only localhost / loopback IPs pass.
+fn loopback_host_header_allowed(host_header: Option<&str>) -> bool {
+    let Some(raw) = host_header else {
+        return false;
+    };
+    parse_host_header(raw).is_some_and(|(host, _)| is_loopback_bind_host(&host))
+}
+
 /// Whether the request `Host` header names the same authority as `origin`
 /// (treating `localhost`, `127.0.0.1` and `::1` as equivalent on the same port).
 fn origin_matches_host(origin: &OriginParts, host_header: Option<&str>) -> bool {
@@ -895,7 +915,12 @@ fn cors_preflight_response(origin: &str, requested_headers: Option<&str>) -> Res
 ///   (localhost / 127.0.0.1 / ::1 treated as equivalent on the same port).
 ///
 /// Every other cross-origin request is rejected with 403 JSON and never receives CORS headers.
-async fn cors_guard(allowed: Arc<Vec<OriginParts>>, req: Request, next: Next) -> Response {
+async fn cors_guard(
+    allowed: Arc<Vec<OriginParts>>,
+    loopback_bind: bool,
+    req: Request,
+    next: Next,
+) -> Response {
     let method = req.method().clone();
     let origin_header = req
         .headers()
@@ -927,6 +952,11 @@ async fn cors_guard(allowed: Arc<Vec<OriginParts>>, req: Request, next: Next) ->
         if is_cross_site {
             return cross_origin_rejected();
         }
+        // DNS rebinding guard: a loopback-bound server only answers requests addressed to a
+        // loopback Host (an attacker domain resolving to 127.0.0.1 still sends Host: evil.example).
+        if loopback_bind && !loopback_host_header_allowed(host_header.as_deref()) {
+            return cross_origin_rejected();
+        }
         return next.run(req).await;
     };
 
@@ -944,6 +974,10 @@ async fn cors_guard(allowed: Arc<Vec<OriginParts>>, req: Request, next: Next) ->
         }
         append_vary(&mut response, "Origin");
         return response;
+    }
+
+    if loopback_bind && !loopback_host_header_allowed(host_header.as_deref()) {
+        return cross_origin_rejected();
     }
 
     let same_origin = parsed
@@ -967,11 +1001,15 @@ pub(crate) fn router_with_cors_origins(
     state: Arc<WebState>,
     allowed_origins: Vec<String>,
 ) -> Router {
+    let loopback_bind = state
+        .bind_host
+        .as_deref()
+        .is_some_and(is_loopback_bind_host);
     let app = build_app_router(state);
     let allowed = Arc::new(parse_allowed_origins(&allowed_origins));
     app.layer(middleware::from_fn(move |req, next| {
         let allowed = Arc::clone(&allowed);
-        async move { cors_guard(allowed, req, next).await }
+        async move { cors_guard(allowed, loopback_bind, req, next).await }
     }))
 }
 
@@ -1073,7 +1111,9 @@ pub async fn run_web(
     let idle_timeout_ms = config.browser_idle_timeout_ms;
     mcp.attach_tool_registry(&tools);
     crate::mcp::slash::register_active_manager(Arc::clone(&mcp));
-    let state = Arc::new(WebState::new(config, llm, tools, mcp, static_dir).with_models(models));
+    let mut state = WebState::new(config, llm, tools, mcp, static_dir).with_models(models);
+    state.bind_host = Some(host.clone());
+    let state = Arc::new(state);
     state.browser_pool.spawn_idle_sweeper(idle_timeout_ms);
     let app = router(Arc::clone(&state));
     let addr = format!("{host}:{port}");
@@ -1104,4 +1144,75 @@ async fn missing_frontend(uri: Uri) -> Response {
         "frontend not built; run `cd web && npm run build:static`, or use `npm run dev` on :3000\n",
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod loopback_host_guard_tests {
+    use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    fn guard_app() -> Router {
+        let allowed: Arc<Vec<OriginParts>> = Arc::new(Vec::new());
+        Router::new()
+            .route("/ping", axum::routing::get(|| async { "ok" }))
+            .layer(middleware::from_fn(move |req, next| {
+                let allowed = Arc::clone(&allowed);
+                async move { cors_guard(allowed, true, req, next).await }
+            }))
+    }
+
+    #[test]
+    fn loopback_host_helper_accepts_only_loopback_names() {
+        assert!(loopback_host_header_allowed(Some("localhost:8080")));
+        assert!(loopback_host_header_allowed(Some("127.0.0.1:8080")));
+        assert!(loopback_host_header_allowed(Some("[::1]:8080")));
+        assert!(loopback_host_header_allowed(Some("127.0.0.2")));
+        assert!(!loopback_host_header_allowed(Some("evil.example:8080")));
+        assert!(!loopback_host_header_allowed(Some("10.0.0.1:8080")));
+        assert!(!loopback_host_header_allowed(None));
+        assert!(is_loopback_bind_host("127.0.0.1"));
+        assert!(is_loopback_bind_host("localhost"));
+        assert!(is_loopback_bind_host("::1"));
+        assert!(!is_loopback_bind_host("0.0.0.0"));
+        assert!(!is_loopback_bind_host("192.168.1.10"));
+    }
+
+    #[tokio::test]
+    async fn loopback_bind_rejects_non_loopback_host_including_same_origin_rebinding() {
+        let app = guard_app();
+        for host in ["evil.example:8080", "rebind.test:18080"] {
+            // No Origin (plain curl/rebind fetch): rejected.
+            let req = Request::builder()
+                .uri("/ping")
+                .header("host", host)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "host {host}");
+
+            // Same-origin-looking Origin matching the attacker Host (DNS rebinding): rejected.
+            let req = Request::builder()
+                .uri("/ping")
+                .header("host", host)
+                .header("origin", format!("http://{host}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "rebinding {host}");
+        }
+        for host in ["localhost:8080", "127.0.0.1:8080", "[::1]:8080"] {
+            let req = Request::builder()
+                .uri("/ping")
+                .header("host", host)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "loopback host {host}");
+        }
+        // Missing Host on a loopback-bound server is rejected too.
+        let req = Request::builder().uri("/ping").body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
 }

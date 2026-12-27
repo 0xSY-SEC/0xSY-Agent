@@ -711,15 +711,18 @@ async def run_main_phase(checks: Checks, tmp: Path, base: str, ws_port: int, sit
         )
         cb = await c.request("act", {"action": "close_tab", "owner": "alice", "tab_handle": "alice-tab"})
         tabs_after_close = cb.get("tabs") or []
+        all_tabs_after_close = (await c.request("act", {"action": "tabs"})).get("tabs") or []
         checks.check(
             "close_tab(owner) closes only that owner's bound tab; others untouched",
             cb.get("ok") is True and cb.get("tab_id") is None
-            and len(tabs_after_close) == len(tabs_mid) - 1
-            and all(t["tab_id"] != old_alice_tab for t in tabs_after_close)
-            and any(t["tab_id"] == bob_tid for t in tabs_after_close)
-            and any(t["tab_id"] == shared_tid for t in tabs_after_close)
-            and any(t["tab_id"] == new_alice_tid for t in tabs_after_close),
-            f"closed={old_alice_tab} remaining={[t['tab_id'] for t in tabs_after_close]}",
+            and [t["tab_id"] for t in tabs_after_close] == [new_alice_tid]
+            and len(all_tabs_after_close) == len(tabs_mid) - 1
+            and all(t["tab_id"] != old_alice_tab for t in all_tabs_after_close)
+            and any(t["tab_id"] == bob_tid for t in all_tabs_after_close)
+            and any(t["tab_id"] == shared_tid for t in all_tabs_after_close)
+            and any(t["tab_id"] == new_alice_tid for t in all_tabs_after_close),
+            f"closed={old_alice_tab} owner_remaining={[t['tab_id'] for t in tabs_after_close]} "
+            f"all_remaining={[t['tab_id'] for t in all_tabs_after_close]}",
         )
         # next call for the closed owner auto-creates/rebinds a tab
         reb = await c.request("act", {"action": "get_state", "owner": "alice", "tab_handle": "alice-tab"})
@@ -815,7 +818,12 @@ async def run_max_tabs_phase(checks: Checks, tmp: Path, base: str) -> None:
         tabs = (await c.request("act", {"action": "tabs"})).get("tabs") or []
         checks.check("still exactly 2 tabs after rejected requests", len(tabs) == 2, str(len(tabs)))
         cb = await c.request("act", {"action": "close_tab", "owner": "o2"})
-        checks.check("o2 close_tab frees a slot", cb.get("ok") is True and len(cb.get("tabs") or []) == 1, str(len(cb.get("tabs") or [])))
+        all_after = (await c.request("act", {"action": "tabs"})).get("tabs") or []
+        checks.check(
+            "o2 close_tab frees a slot",
+            cb.get("ok") is True and len(cb.get("tabs") or []) == 0 and len(all_after) == 1,
+            f"owner={len(cb.get('tabs') or [])} all={len(all_after)}",
+        )
         r3 = await c.request("act", {"action": "get_state", "owner": "o3"})
         checks.check(
             "third owner now gets a fresh about:blank tab",

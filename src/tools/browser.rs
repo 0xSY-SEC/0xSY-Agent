@@ -183,6 +183,9 @@ impl Tool for BrowserTool {
                     "browser `type` with `submit=true` submits a form (presses Enter)".to_string(),
                 )
             }
+            Some("upload_file") => PermissionDecision::Ask(
+                "browser `upload_file` reads local files and submits them to the page".to_string(),
+            ),
             _ => PermissionDecision::Allow,
         }
     }
@@ -270,6 +273,17 @@ impl Tool for BrowserTool {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let (method, mut params) = build_sidecar_request(&action, &input, &ctx.cwd);
+        if action == "upload_file" {
+            let paths = match validated_upload_paths(&input, Some(ctx)) {
+                Ok(p) => p,
+                Err(msg) => return Ok(ToolResult::error(msg).with_summary("browser upload_file: invalid input")),
+            };
+            if let Some(obj) = params.as_object_mut() {
+                let files: Vec<String> =
+                    paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                obj.insert("file_paths".to_string(), json!(files));
+            }
+        }
         if let Some(obj) = params.as_object_mut() {
             obj.insert("owner".to_string(), json!(owner));
             if let Some(th) = &tab_handle {
@@ -576,21 +590,12 @@ fn validate_browser_input_with_ctx(input: &Value, ctx: Option<&ToolContext>) -> 
                 .get("file_paths")
                 .and_then(Value::as_array)
                 .filter(|arr| !arr.is_empty() && arr.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())));
-            let Some(paths) = paths else {
+            let Some(_paths) = paths else {
                 return Err("browser: `upload_file` requires non-empty string list `file_paths`".to_string());
             };
-            // Existence check against cwd-resolved paths (also repeated in build_sidecar_request).
-            for p in paths {
-                let raw = p.as_str().unwrap_or("");
-                let resolved = resolve_upload_path(raw, ctx);
-                if !resolved.is_file() {
-                    return Err(format!(
-                        "browser: `upload_file` file not found: `{}` (resolved to {})",
-                        raw,
-                        resolved.display()
-                    ));
-                }
-            }
+            // Canonicalize + confine every path to the working directory (rejects traversal /
+            // symlink escape / sensitive files such as `.ssh` / `.env`).
+            validated_upload_paths(input, ctx)?;
         }
         "evaluate_js" => {
             if non_empty_str(input, "script").is_none() {
@@ -657,6 +662,92 @@ fn resolve_upload_path(raw: &str, ctx: Option<&ToolContext>) -> PathBuf {
         let base = ctx.map(|c| c.cwd.as_path()).unwrap_or_else(|| Path::new("."));
         base.join(p)
     }
+}
+
+fn is_sensitive_upload_component(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with(".env") {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        ".ssh"
+            | ".aws"
+            | ".gnupg"
+            | ".kube"
+            | ".docker"
+            | ".git"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | ".git-credentials"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | "authorized_keys"
+            | "known_hosts"
+            | "credentials"
+            | "credentials.json"
+            | "secrets.json"
+            | "master.key"
+    )
+}
+
+/// Canonicalize `raw` relative to the tool cwd and require it to be a regular file inside that
+/// directory, with no sensitive path component (e.g. `.ssh`, `.env`). Symlinks are resolved
+/// first, so a link inside cwd pointing outside (or into a sensitive dir) is rejected.
+pub(crate) fn validate_upload_path(raw: &str, ctx: Option<&ToolContext>) -> Result<PathBuf, String> {
+    let Some(cwd) = ctx.map(|c| c.cwd.as_path()) else {
+        return Err("browser: `upload_file` requires a working directory context".to_string());
+    };
+    let cwd_canon = std::fs::canonicalize(cwd).map_err(|e| {
+        format!(
+            "browser: cannot resolve working directory `{}` for `upload_file`: {e}",
+            cwd.display()
+        )
+    })?;
+    let candidate = resolve_upload_path(raw, ctx);
+    let canon = std::fs::canonicalize(&candidate).map_err(|e| {
+        format!(
+            "browser: `upload_file` file not found: `{raw}` (resolved to {}): {e}",
+            candidate.display()
+        )
+    })?;
+    let meta = std::fs::metadata(&canon).map_err(|e| {
+        format!("browser: `upload_file` cannot stat `{raw}`: {e}")
+    })?;
+    if !meta.is_file() {
+        return Err(format!("browser: `upload_file` path is not a regular file: `{raw}`"));
+    }
+    if !canon.starts_with(&cwd_canon) {
+        return Err(format!(
+            "browser: `upload_file` path escapes the working directory: `{raw}`"
+        ));
+    }
+    for comp in canon.components() {
+        if let std::path::Component::Normal(part) = comp {
+            let name = part.to_string_lossy();
+            if is_sensitive_upload_component(&name) {
+                return Err(format!(
+                    "browser: `upload_file` refuses sensitive path component `{name}` in `{raw}`"
+                ));
+            }
+        }
+    }
+    Ok(canon)
+}
+
+fn validated_upload_paths(input: &Value, ctx: Option<&ToolContext>) -> Result<Vec<PathBuf>, String> {
+    let Some(arr) = input.get("file_paths").and_then(Value::as_array) else {
+        return Err("browser: `upload_file` requires non-empty string list `file_paths`".to_string());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        let raw = v.as_str().unwrap_or("");
+        out.push(validate_upload_path(raw, ctx)?);
+    }
+    Ok(out)
 }
 
 fn build_sidecar_request(action: &str, input: &Value, cwd: &Path) -> (&'static str, Value) {
@@ -1040,6 +1131,51 @@ mod tests {
             tool.check_permissions(&json!({"action": "type", "index": 1, "text": "hi"}), &ctx),
             PermissionDecision::Allow
         );
+        assert!(matches!(
+            tool.check_permissions(&json!({"action": "upload_file", "index": 1, "file_paths": ["a.txt"]}), &ctx),
+            PermissionDecision::Ask(_)
+        ));
+    }
+
+    #[test]
+    fn upload_file_paths_are_confined_to_cwd_and_reject_sensitive_files() {
+        let tool = BrowserTool::new();
+        let dir = TempDir::new("browser-upload");
+        let ctx = dir.ctx();
+        let ok_file = dir.path().join("upload.txt");
+        std::fs::write(&ok_file, b"hello").unwrap();
+        assert!(tool.validate_input(&json!({"action": "upload_file", "index": 0, "file_paths": [ok_file.to_string_lossy()]}), &ctx).is_ok());
+
+        // Relative path inside cwd works.
+        assert!(tool.validate_input(&json!({"action": "upload_file", "index": 0, "file_paths": ["upload.txt"]}), &ctx).is_ok());
+
+        // Path outside cwd (absolute or relative `..`) is rejected.
+        let outside = TempDir::new("browser-upload-outside");
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, b"outside").unwrap();
+        let err = tool.validate_input(&json!({"action": "upload_file", "index": 0, "file_paths": [secret.to_string_lossy()]}), &ctx).unwrap_err();
+        assert!(err.contains("escapes the working directory"), "{err}");
+
+        // Sensitive filenames / directories are refused.
+        let env_file = dir.path().join(".env");
+        std::fs::write(&env_file, b"TOKEN=1").unwrap();
+        let err = tool.validate_input(&json!({"action": "upload_file", "index": 0, "file_paths": [env_file.to_string_lossy()]}), &ctx).unwrap_err();
+        assert!(err.contains("sensitive"), "{err}");
+        let ssh_dir = dir.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        let key = ssh_dir.join("id_rsa");
+        std::fs::write(&key, b"key").unwrap();
+        let err = tool.validate_input(&json!({"action": "upload_file", "index": 0, "file_paths": [key.to_string_lossy()]}), &ctx).unwrap_err();
+        assert!(err.contains("sensitive"), "{err}");
+
+        // Symlink inside cwd pointing outside is rejected after canonicalization.
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            let err = tool.validate_input(&json!({"action": "upload_file", "index": 0, "file_paths": [link.to_string_lossy()]}), &ctx).unwrap_err();
+            assert!(err.contains("escapes the working directory"), "{err}");
+        }
     }
 
     #[test]

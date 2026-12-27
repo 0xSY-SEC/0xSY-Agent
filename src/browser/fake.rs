@@ -627,6 +627,38 @@ for raw in sys.stdin:
                 send({"id": mid, "result": act_result(json.dumps(inner), {"state_text": state_text()})})
             else:
                 send({"id": mid, "result": act_result(json.dumps({"value": 42}), {"state_text": state_text()})})
+        elif action == "evaluate_js_raw":
+            # Dedicated replay RPC: raw JSON result string (no 10k truncation).
+            script = params.get("script") or ""
+            if "fail-fetch.test" in script:
+                inner_fail = json.dumps({"ok": False, "error": "TypeError: Failed to fetch"})
+                send({"id": mid, "result": act_result(inner_fail)})
+            elif "large-fetch.test" in script:
+                big = b'{"big":"' + b"X" * 20000 + b'"}'
+                inner = json.dumps({
+                    "ok": True,
+                    "status": 200,
+                    "status_text": "OK",
+                    "headers": {"content-type": "application/json"},
+                    "body_base64": base64.b64encode(big).decode(),
+                    "body_truncated": False,
+                    "body_bytes": len(big),
+                })
+                send({"id": mid, "result": act_result(inner)})
+            elif "fetch(" in script:
+                payload = b'{"via":"browser-fetch","ok":1}'
+                inner = json.dumps({
+                    "ok": True,
+                    "status": 200,
+                    "status_text": "OK",
+                    "headers": {"content-type": "application/json"},
+                    "body_base64": base64.b64encode(payload).decode(),
+                    "body_truncated": False,
+                    "body_bytes": len(payload),
+                })
+                send({"id": mid, "result": act_result(inner)})
+            else:
+                send({"id": mid, "result": act_result(json.dumps({"value": 42}))})
         elif action == "extract":
             send({"id": mid, "result": act_result(json.dumps([{"text": "extracted", "selector": params.get("selector")}]))})
         elif action == "download":

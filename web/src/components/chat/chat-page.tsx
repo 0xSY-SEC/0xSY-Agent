@@ -58,6 +58,7 @@ import {
 import {
   buildPendingAttachment,
   fileToDataUrl,
+  imagesToPendingAttachments,
   isImageFile,
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENTS,
@@ -1675,7 +1676,23 @@ export function ChatPage() {
 
         // 4. Retry / Edit & Resend: explicitly pass the new session id (avoids stale closure ids).
         const textToSend = overrideText !== undefined ? overrideText : item.kind === "user" ? item.text : "";
-        await send(textToSend, false, { sessionId: newId, attachments: [] });
+        // Restore the original bubble's images as uploadable attachments (pure-image messages
+        // are allowed to be re-sent with an empty text body).
+        const imageSources = item.kind === "user" ? (item.images ?? []) : [];
+        const attachments = imageSources.length > 0 ? await imagesToPendingAttachments(imageSources) : [];
+        if (activeIdRef.current !== newId) return;
+        if (imageSources.length > 0 && attachments.length === 0 && !textToSend.trim()) {
+          toast.error("无法恢复原消息中的图片附件", {
+            description: "请使用「编辑并重发」重新添加图片后再发送",
+          });
+          return;
+        }
+        if (imageSources.length > 0 && attachments.length < imageSources.length) {
+          toast.warning("部分原消息图片未能恢复为附件", {
+            description: `已恢复 ${attachments.length}/${imageSources.length} 张图片`,
+          });
+        }
+        await send(textToSend, false, { sessionId: newId, attachments });
       } catch (error) {
         toast.error("创建分支失败", { description: errorMessage(error) });
       } finally {
@@ -1695,8 +1712,8 @@ export function ChatPage() {
 
   const handleRetryMessage = React.useCallback(
     (item: UserItem) => {
-      if (!item.text.trim()) {
-        toast.info("该消息没有文本内容，请使用「编辑并重发」补充文字");
+      if (!item.text.trim() && (item.images?.length ?? 0) === 0) {
+        toast.info("该消息没有可重试的内容");
         return;
       }
       void runBranchAction("retry", item);
@@ -1712,7 +1729,8 @@ export function ChatPage() {
   const handleSubmitEditResend = React.useCallback(async () => {
     const target = editTarget;
     const text = editText.trim();
-    if (!target || !text || branchBusyRef.current) return;
+    const hasImages = (target?.images?.length ?? 0) > 0;
+    if (!target || (!text && !hasImages) || branchBusyRef.current) return;
     setEditTarget(null);
     await runBranchAction("edit", target, text);
   }, [editTarget, editText, runBranchAction]);
@@ -2530,7 +2548,7 @@ export function ChatPage() {
             <Button
               type="button"
               onClick={() => void handleSubmitEditResend()}
-              disabled={!editText.trim() || branchBusy}
+              disabled={(!editText.trim() && (editTarget?.images?.length ?? 0) === 0) || branchBusy}
               data-testid="edit-resend-submit"
             >
               {branchBusy ? <Loader2 className="animate-spin" /> : <GitBranch />}

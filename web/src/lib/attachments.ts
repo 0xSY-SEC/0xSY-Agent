@@ -117,3 +117,71 @@ export function fileToDataUrl(file: Blob): Promise<string> {
     reader.readAsDataURL(file);
   });
 }
+
+const IMAGE_DATA_URL_RE = /^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/i;
+const IMAGE_MIME_EXT = new Map<string, string>([
+  ["image/png", "png"],
+  ["image/jpeg", "jpg"],
+  ["image/webp", "webp"],
+  ["image/gif", "gif"],
+]);
+
+function imageAttachmentFilename(mime: string, index: number): string {
+  const ext = IMAGE_MIME_EXT.get(mime.trim().toLowerCase()) ?? "png";
+  return `image-${index + 1}.${ext}`;
+}
+
+/**
+ * Decode a `data:image/...;base64,...` URI back into a File so a user bubble's optimistic
+ * image can be re-uploaded as an attachment (Retry / Edit & Resend). Returns null when the URI
+ * is not a supported base64 image or exceeds the attachment size limit.
+ */
+export function dataUrlImageToFile(src: string, index: number): File | null {
+  const match = IMAGE_DATA_URL_RE.exec(src.trim());
+  if (!match) return null;
+  const mime = match[1].toLowerCase();
+  const base64 = match[2].replace(/\s+/g, "");
+  if (!base64) return null;
+  try {
+    const binary = atob(base64);
+    if (binary.length === 0 || binary.length > MAX_ATTACHMENT_BYTES) return null;
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return new File([bytes], imageAttachmentFilename(mime, index), { type: mime });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve a user message image source (data URI, same-origin attachment URL, or absolute http(s)
+ * URL) into a File. Returns null on unsupported schemes, fetch failures, or oversized payloads.
+ */
+export async function imageSrcToFile(src: string, index: number): Promise<File | null> {
+  const trimmed = src.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("data:")) return dataUrlImageToFile(trimmed, index);
+  // Only fetch same-origin paths or absolute http(s) URLs (never javascript:/blob: etc.).
+  if (!/^(?:https?:\/\/|\/(?!\/))/i.test(trimmed)) return null;
+  try {
+    const res = await fetch(trimmed, { cache: "no-store" });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    if (blob.size === 0 || blob.size > MAX_ATTACHMENT_BYTES) return null;
+    const mime = blob.type || "image/png";
+    return new File([blob], imageAttachmentFilename(mime, index), { type: mime });
+  } catch {
+    return null;
+  }
+}
+
+/** Build composer-style pending attachments from user bubble image sources (capped at MAX_ATTACHMENTS). */
+export async function imagesToPendingAttachments(sources: readonly string[]): Promise<PendingAttachment[]> {
+  const out: PendingAttachment[] = [];
+  for (const src of sources) {
+    if (out.length >= MAX_ATTACHMENTS) break;
+    const file = await imageSrcToFile(src, out.length);
+    if (file) out.push(buildPendingAttachment(file));
+  }
+  return out;
+}

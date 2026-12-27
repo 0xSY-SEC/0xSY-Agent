@@ -402,7 +402,42 @@ impl BrowserManager {
         Ok(res)
     }
 
+    /// Per-request budget for a sidecar call. The sidecar enforces its own (shorter) per-action
+    /// timeouts and returns a JSON-RPC error, so the Rust timeout is always at least the sidecar
+    /// budget + a grace margin: ordinary action timeouts never kill Chrome, only a truly wedged
+    /// sidecar hits the hard Rust timeout.
+    fn effective_timeout(&self, method: &str, params: &Value) -> Duration {
+        let base = self.config.action_timeout;
+        let budget = match method {
+            "act" => match params.get("action").and_then(Value::as_str).unwrap_or("") {
+                "wait" => {
+                    let secs = params
+                        .get("seconds")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(2.0)
+                        .clamp(0.0, 300.0);
+                    Duration::from_secs_f64(secs) + Duration::from_secs(20)
+                }
+                "evaluate_js" | "evaluate_js_raw" | "extract" => Duration::from_secs(45),
+                "download" | "screenshot" => Duration::from_secs(75),
+                "get_state" => Duration::from_secs(75),
+                _ => Duration::from_secs(105),
+            },
+            "state" => Duration::from_secs(75),
+            "view" => Duration::from_secs(40),
+            "takeover" => Duration::from_secs(35),
+            "start" => self.config.start_timeout,
+            "bindings" | "ping" | "screencast_stop" => Duration::from_secs(10),
+            _ => Duration::from_secs(45),
+        };
+        base.max(budget)
+    }
+
     /// Run one sidecar JSON Lines method (`act`, `state`, `tabs`, ...) with optional timeout.
+    ///
+    /// The lifecycle mutex is only held while resolving/starting the sidecar client; concurrent
+    /// requests (e.g. HITL `view`/`input`/`takeover` while a long `wait` action is running) share
+    /// the same client and are correlated by request id.
     pub async fn request(
         &self,
         method: &str,
@@ -419,77 +454,116 @@ impl BrowserManager {
                 ));
             }
         }
-        let timeout = timeout.unwrap_or(self.config.action_timeout);
-        let mut inner = self.inner.lock().await;
-        self.ensure_started(&mut inner).await?;
-
-        let client = inner.client.clone().expect("ensure_started populated client");
+        let timeout = timeout.unwrap_or_else(|| self.effective_timeout(method, &params));
+        let client = {
+            let mut inner = self.inner.lock().await;
+            self.ensure_started(&mut inner).await?;
+            inner.client.clone().expect("ensure_started populated client")
+        };
         let req_owner = params.get("owner").and_then(Value::as_str).map(str::to_string);
         match client.request(method, params.clone(), timeout).await {
             Ok(res) => match check_act_ok(res) {
                 Ok(value) => {
-                    self.record_success(&inner, &value);
-                    if matches!(method, "act" | "state" | "view") {
-                        update_tabs_cache_from_act(&self.tabs_snapshot, &value, req_owner.as_deref());
-                        if matches!(method, "act" | "state") {
-                            refresh_bindings_via_client(&client, &self.tabs_snapshot, req_owner.as_deref()).await;
-                        }
-                    }
-                    return Ok(value);
+                    self.after_success(&client, method, &value, req_owner.as_deref()).await;
+                    Ok(value)
                 }
-                Err(err) => return Err(err),
+                Err(err) => Err(err),
             },
             Err(first_err) => {
                 if !matches!(first_err, BrowserError::Transport(_)) {
                     if matches!(first_err, BrowserError::Timeout { .. }) {
-                        self.mark_not_running(Some(first_err.to_string()));
-                        inner.client = None;
-                        inner.started = false;
-                        inner.cdp_url = None;
+                        // Last-resort hard timeout (sidecar wedged past its own budget): drop the
+                        // client so the next call starts a clean sidecar/Chrome.
+                        let mut inner = self.inner.lock().await;
+                        if inner.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
+                            self.mark_not_running(Some(first_err.to_string()));
+                            inner.client = None;
+                            inner.started = false;
+                            inner.cdp_url = None;
+                        }
                     }
                     return Err(first_err);
                 }
-                // Sidecar crashed / pipe closed: restart at most once for this call.
-                self.mark_not_running(Some(format!("browser sidecar crashed: {first_err}")));
-                if let Some(dead) = inner.client.take() {
-                    dead.kill("sidecar crashed");
-                }
-                inner.started = false;
-                inner.cdp_url = None;
-                if let Err(restart_err) = self.ensure_started(&mut inner).await {
-                    let msg = format!(
-                        "browser sidecar crashed ({first_err}) and failed to restart: {restart_err}"
-                    );
-                    self.mark_not_running(Some(msg.clone()));
-                    return Err(BrowserError::Transport(msg));
-                }
-                let restarted_client = inner.client.clone().expect("restarted client");
-                let req_owner2 = req_owner.clone();
+                // Sidecar crashed / pipe closed: restart at most once for this call. Another
+                // concurrent request may already have replaced the client, in which case reuse it.
+                let restarted_client = {
+                    let mut inner = self.inner.lock().await;
+                    if inner.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
+                        self.mark_not_running(Some(format!("browser sidecar crashed: {first_err}")));
+                        if let Some(dead) = inner.client.take() {
+                            dead.kill("sidecar crashed");
+                        }
+                        inner.started = false;
+                        inner.cdp_url = None;
+                        match self.ensure_started(&mut inner).await {
+                            Ok(()) => Ok(inner.client.clone().expect("restarted client")),
+                            Err(restart_err) => {
+                                let msg = format!(
+                                    "browser sidecar crashed ({first_err}) and failed to restart: {restart_err}"
+                                );
+                                self.mark_not_running(Some(msg.clone()));
+                                Err(BrowserError::Transport(msg))
+                            }
+                        }
+                    } else if let Some(current) = inner.client.clone() {
+                        Ok(current)
+                    } else {
+                        Err(BrowserError::Transport(format!(
+                            "browser sidecar crashed ({first_err}) and no replacement is running"
+                        )))
+                    }
+                };
+                let restarted_client = match restarted_client {
+                    Ok(c) => c,
+                    Err(e) => return Err(e),
+                };
                 match restarted_client.request(method, params, timeout).await {
                     Ok(res) => match check_act_ok(res) {
                         Ok(value) => {
-                            self.record_success(&inner, &value);
-                            if matches!(method, "act" | "state" | "view") {
-                                update_tabs_cache_from_act(&self.tabs_snapshot, &value, req_owner2.as_deref());
-                                if matches!(method, "act" | "state") {
-                                    refresh_bindings_via_client(&restarted_client, &self.tabs_snapshot, req_owner2.as_deref()).await;
-                                }
-                            }
+                            self.after_success(&restarted_client, method, &value, req_owner.as_deref())
+                                .await;
                             Ok(value)
                         }
                         Err(err) => Err(err),
                     },
                     Err(second_err) => {
-                        self.mark_not_running(Some(second_err.to_string()));
-                        inner.client = None;
-                        inner.started = false;
-                        inner.cdp_url = None;
+                        let mut inner = self.inner.lock().await;
+                        if inner
+                            .client
+                            .as_ref()
+                            .is_some_and(|c| Arc::ptr_eq(c, &restarted_client))
+                        {
+                            self.mark_not_running(Some(second_err.to_string()));
+                            inner.client = None;
+                            inner.started = false;
+                            inner.cdp_url = None;
+                        }
                         let msg = format!(
                             "browser sidecar crashed and was restarted, but `{method}` still failed: {second_err}"
                         );
                         Err(BrowserError::Transport(msg))
                     }
                 }
+            }
+        }
+    }
+
+    async fn after_success(
+        &self,
+        client: &Arc<SidecarClient>,
+        method: &str,
+        value: &Value,
+        owner: Option<&str>,
+    ) {
+        let cdp_url = {
+            let inner = self.inner.lock().await;
+            inner.cdp_url.clone()
+        };
+        self.record_success(cdp_url.as_deref(), value);
+        if matches!(method, "act" | "state" | "view") {
+            update_tabs_cache_from_act(&self.tabs_snapshot, value, owner);
+            if matches!(method, "act" | "state") {
+                refresh_bindings_via_client(client, &self.tabs_snapshot, owner).await;
             }
         }
     }
@@ -503,10 +577,10 @@ impl BrowserManager {
         }
     }
 
-    fn record_success(&self, inner: &Inner, res: &Value) {
+    fn record_success(&self, cdp_url: Option<&str>, res: &Value) {
         let mut s = self.status.lock().unwrap_or_else(|p| p.into_inner());
         s.running = true;
-        s.cdp_url = inner.cdp_url.clone().or_else(|| s.cdp_url.clone());
+        s.cdp_url = cdp_url.map(str::to_string).or_else(|| s.cdp_url.clone());
         if let Some(url) = res.get("url").and_then(Value::as_str) {
             s.url = Some(url.to_string());
         }
@@ -696,17 +770,21 @@ impl BrowserManager {
                 }
             }
         }
+        let upload_root = std::fs::canonicalize(&self.config.cwd)
+            .unwrap_or_else(|_| self.config.cwd.clone());
         let start_params = json!({
             "headless": self.config.headless,
             "cdp_url": self.config.cdp_url,
             "user_data_dir": user_data_dir,
             "screenshot_dir": screenshot_dir,
+            "upload_root": upload_root,
             "capture_traffic": true,
             "script_max_body_bytes": self.config.traffic.script_max_body_bytes,
             "window_size": [1280, 800],
             "allow_domains": self.config.policy.allow_domains,
             "block_domains": self.config.policy.block_domains,
             "block_private": self.config.policy.block_private,
+            "allow_metadata": self.config.policy.allow_metadata,
             "sensitive_data": secrets,
             "max_tabs": max_tabs,
         });
@@ -808,7 +886,11 @@ async fn refresh_bindings_via_client(
     cache: &Arc<StdMutex<Vec<Value>>>,
     default_owner: Option<&str>,
 ) {
-    if let Ok(bres) = client.request("bindings", json!({}), Duration::from_secs(3)).await {
+    let params = match default_owner {
+        Some(owner) if !owner.is_empty() => json!({"owner": owner}),
+        _ => json!({}),
+    };
+    if let Ok(bres) = client.request("bindings", params, Duration::from_secs(3)).await {
         if let Some(arr) = bres.get("bindings").and_then(Value::as_array) {
             let normalized = normalize_tabs_snapshot(arr, default_owner);
             *cache.lock().unwrap_or_else(|p| p.into_inner()) = normalized;

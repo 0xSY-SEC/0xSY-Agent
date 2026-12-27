@@ -842,6 +842,23 @@ async fn browser_view_action(State(state): State<Arc<WebState>>, body: Bytes) ->
 
     match inst.manager.request("view", params, Some(timeout)).await {
         Ok(val) => {
+            // Defense in depth: never surface view state whose URL violates the URL/SSRF policy
+            // (e.g. after back/forward/reload or an external navigation).
+            if let Some(resp_url) = val
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("about:blank"))
+            {
+                if let Err(reason) =
+                    crate::browser::policy::check_url_policy_async(resp_url, &pool.policy_config()).await
+                {
+                    return json_error(
+                        StatusCode::FORBIDDEN,
+                        format!("blocked by policy: {reason}"),
+                    );
+                }
+            }
             let mut obj = match val {
                 Value::Object(m) => m,
                 _ => serde_json::Map::new(),

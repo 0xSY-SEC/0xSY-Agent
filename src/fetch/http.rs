@@ -1,5 +1,6 @@
 //! HTTP download helpers with browser-like headers, 5 MiB body cap and charset decoding (§4.3.1).
 
+use crate::browser::policy::{BrowserPolicyConfig, resolve_url_for_connect_async};
 use crate::traffic::{
     AGENT_TRAFFIC_SOURCE, BodyEncoding, NewTrafficExchange, TrafficBody, TrafficState,
     TrafficStore, build_body_from_bytes, infer_resource_type, is_script_resource,
@@ -7,10 +8,11 @@ use crate::traffic::{
 };
 use encoding_rs::{Encoding, GB18030};
 use regex::Regex;
-use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
+use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION, PROXY_AUTHORIZATION, USER_AGENT};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use url::Url;
 
 pub const CHROME_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -140,7 +142,9 @@ pub fn build_http_client() -> reqwest::Client {
         .user_agent(CHROME_UA)
         .timeout(Duration::from_secs(25))
         .connect_timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::limited(10))
+        // Redirects are followed manually in `download_inner` so every hop is re-validated by the
+        // repository URL/SSRF policy before any request is sent to it.
+        .redirect(reqwest::redirect::Policy::none())
         .gzip(true)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
@@ -270,12 +274,25 @@ fn header_string(headers: &reqwest::header::HeaderMap, name: &str) -> Option<Str
     headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
 }
 
+/// Maximum redirect hops followed manually (each hop is policy-checked before sending).
+const MAX_FETCH_REDIRECTS: usize = 10;
+
 pub async fn download(
     client: &reqwest::Client,
     url: &str,
     extra_headers: &[(String, String)],
 ) -> Result<DownloadedPage, String> {
-    download_inner(client, url, extra_headers, None, None).await
+    download_with_policy(client, url, extra_headers, &BrowserPolicyConfig::default()).await
+}
+
+/// [`download`] with an explicit URL/SSRF policy (initial URL + every redirect hop validated).
+pub async fn download_with_policy(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &[(String, String)],
+    policy: &BrowserPolicyConfig,
+) -> Result<DownloadedPage, String> {
+    download_inner(client, url, extra_headers, None, None, policy).await
 }
 
 /// [`download`] that also records the real network exchange into `traffic` (when present)
@@ -288,7 +305,28 @@ pub async fn download_recorded(
     traffic: Option<&FetchTrafficRecorder>,
     resource_type_hint: Option<&str>,
 ) -> Result<DownloadedPage, String> {
-    download_inner(client, url, extra_headers, traffic, resource_type_hint).await
+    download_recorded_with_policy(
+        client,
+        url,
+        extra_headers,
+        traffic,
+        resource_type_hint,
+        &BrowserPolicyConfig::default(),
+    )
+    .await
+}
+
+/// [`download_recorded`] with an explicit URL/SSRF policy (initial URL + every redirect hop
+/// validated; DNS failures/timeouts fail closed).
+pub async fn download_recorded_with_policy(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &[(String, String)],
+    traffic: Option<&FetchTrafficRecorder>,
+    resource_type_hint: Option<&str>,
+    policy: &BrowserPolicyConfig,
+) -> Result<DownloadedPage, String> {
+    download_inner(client, url, extra_headers, traffic, resource_type_hint, policy).await
 }
 
 async fn download_inner(
@@ -297,6 +335,7 @@ async fn download_inner(
     extra_headers: &[(String, String)],
     traffic: Option<&FetchTrafficRecorder>,
     resource_type_hint: Option<&str>,
+    policy: &BrowserPolicyConfig,
 ) -> Result<DownloadedPage, String> {
     let started = Instant::now();
     let mut headers = HeaderMap::new();
@@ -316,19 +355,34 @@ async fn download_inner(
             headers.insert(name, val);
         }
     }
-    let request_headers = reqwest_headers_map(&headers);
-
-    let mut resp = match client.get(url).headers(headers).send().await {
-        Ok(resp) => resp,
-        Err(e) => {
-            let message = format!("request failed for {}: {}", redact_url(url), e.without_url());
+    let mut request_headers = reqwest_headers_map(&headers);
+    let mut current_url = Url::parse(url)
+        .map_err(|e| format!("invalid URL `{}`: {e}", redact_url(url)))?;
+    if current_url.scheme() != "http" && current_url.scheme() != "https" {
+        return Err(format!(
+            "blocked by policy: scheme `{}` is not allowed (only http and https are permitted)",
+            current_url.scheme()
+        ));
+    }
+    let mut redirects = 0usize;
+    let mut resp;
+    let final_url;
+    loop {
+        // Validate this hop (initial URL and every redirect target) before sending. DNS
+        // resolution errors/timeouts fail closed.
+        if let Err(reason) = resolve_url_for_connect_async(current_url.as_str(), policy).await {
+            let message = if redirects == 0 {
+                format!("blocked by policy: {reason}")
+            } else {
+                format!("blocked by policy on redirect: {reason}")
+            };
             if let Some(rec) = traffic {
                 record_fetch_exchange(
                     rec,
                     "GET",
                     url,
                     None,
-                    request_headers,
+                    request_headers.clone(),
                     BTreeMap::new(),
                     None,
                     None,
@@ -344,13 +398,91 @@ async fn download_inner(
             }
             return Err(message);
         }
-    };
+        request_headers = reqwest_headers_map(&headers);
+        let sent = client
+            .get(current_url.clone())
+            .headers(headers.clone())
+            .send()
+            .await;
+        let resp_now = match sent {
+            Ok(r) => r,
+            Err(e) => {
+                let message = format!(
+                    "request failed for {}: {}",
+                    redact_url(current_url.as_str()),
+                    e.without_url()
+                );
+                if let Some(rec) = traffic {
+                    record_fetch_exchange(
+                        rec,
+                        "GET",
+                        url,
+                        None,
+                        request_headers.clone(),
+                        BTreeMap::new(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        0,
+                        false,
+                        started.elapsed().as_secs_f64() * 1000.0,
+                        None,
+                        resource_type_hint,
+                        Some(message.clone()),
+                    );
+                }
+                return Err(message);
+            }
+        };
+        let hop_status = resp_now.status().as_u16();
+        if matches!(hop_status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(location) = resp_now
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            {
+                if redirects >= MAX_FETCH_REDIRECTS {
+                    return Err(format!(
+                        "too many redirects (max {MAX_FETCH_REDIRECTS}) for {}",
+                        redact_url(url)
+                    ));
+                }
+                let next = current_url.join(&location).map_err(|e| {
+                    format!("invalid redirect location `{location}`: {e}")
+                })?;
+                if next.scheme() != "http" && next.scheme() != "https" {
+                    return Err(format!(
+                        "blocked by policy on redirect: scheme `{}` is not allowed",
+                        next.scheme()
+                    ));
+                }
+                let same_origin = next.scheme() == current_url.scheme()
+                    && next.host_str() == current_url.host_str()
+                    && next.port_or_known_default() == current_url.port_or_known_default();
+                if !same_origin {
+                    // Never forward credentials cross-origin.
+                    headers.remove(AUTHORIZATION);
+                    headers.remove(COOKIE);
+                    headers.remove(PROXY_AUTHORIZATION);
+                }
+                current_url = next;
+                redirects += 1;
+                continue;
+            }
+        }
+        resp = resp_now;
+        final_url = current_url.to_string();
+        break;
+    }
     let ttfb_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     let status = resp.status();
     let status_u16 = status.as_u16();
     let status_text = status.canonical_reason().map(str::to_string);
-    let final_url = resp.url().to_string();
     let content_type = header_string(resp.headers(), CONTENT_TYPE.as_str()).unwrap_or_default();
     let mime_type = content_type
         .split(';')
@@ -576,7 +708,9 @@ mod tests {
 
         let client = build_http_client();
         let base = format!("http://{addr}");
-        let ok = download(&client, &format!("{base}/ok"), &[("If-None-Match".into(), "\"old\"".into())])
+        // Local mock servers are loopback; opt out of block_private for this transport test.
+        let policy = BrowserPolicyConfig { block_private: false, ..Default::default() };
+        let ok = download_with_policy(&client, &format!("{base}/ok"), &[("If-None-Match".into(), "\"old\"".into())], &policy)
             .await
             .unwrap();
         assert_eq!(ok.status, 200);
@@ -585,11 +719,11 @@ mod tests {
         assert!(ok.is_textual());
         assert!(!ok.truncated);
 
-        let nm = download(&client, &format!("{base}/nm"), &[]).await.unwrap();
+        let nm = download_with_policy(&client, &format!("{base}/nm"), &[], &policy).await.unwrap();
         assert_eq!(nm.status, 304);
         assert!(nm.body.is_empty());
 
-        let err = download(&client, &format!("{base}/fail?token=supersecret123"), &[])
+        let err = download_with_policy(&client, &format!("{base}/fail?token=supersecret123"), &[], &policy)
             .await
             .unwrap_err();
         assert!(err.contains("HTTP 403"), "{err}");

@@ -35,6 +35,8 @@ from typing import Any, Callable
 
 from websockets.asyncio.client import connect
 
+from .security import sanitize_traffic_payload
+
 logger = logging.getLogger("oxsy_browser.traffic")
 
 MAX_BODY_BYTES = 256 * 1024  # 262144 bytes
@@ -635,12 +637,14 @@ class TrafficCapture:
         owner_lookup: Callable[[str], str | None] | None = None,
         script_max_body_bytes: int | None = None,
         upload_registry: Any | None = None,
+        secrets: dict[str, str] | None = None,
     ):
         self._ws_url = ws_url
         self._emit = emit
         self._emit_ws = emit_ws
         self._owner_lookup = owner_lookup
         self._upload_registry = upload_registry
+        self._secrets = dict(secrets or {})
         if script_max_body_bytes is None:
             try:
                 script_max_body_bytes = int(os.environ.get("OXSY_TRAFFIC_SCRIPT_MAX_BODY_BYTES", ""))
@@ -1011,7 +1015,11 @@ class TrafficCapture:
         A brand-new owner tab starts loading before its binding is registered, so notifications for a
         target without an owner yet are buffered briefly (in order) and flushed as soon as the owner
         becomes known or after a short grace period (truly unbound tabs keep owner=null).
+
+        Secret values and credential-bearing headers (Authorization/Cookie/Set-Cookie/...) are
+        redacted here, before the payload is buffered or handed to the Rust backend.
         """
+        payload = sanitize_traffic_payload(payload, self._secrets)
         tab_id, owner = self._attribution(session_id)
         if tab_id is not None and owner is None:
             self._pending_attr.setdefault(tab_id, []).append((kind, payload))

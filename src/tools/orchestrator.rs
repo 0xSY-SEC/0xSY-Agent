@@ -18,8 +18,11 @@ use anthropic::types::messages::{
     Base64ImageSourceMediaType, ImageBlockParamSource, ToolResultBlockParam,
     ToolResultBlockParamContent, ToolResultBlockParamContentItem, ToolUseBlock,
 };
+use futures_util::FutureExt;
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -123,19 +126,68 @@ pub async fn execute_tool_uses_with_pre_errors(
         }
     }
 
+    let cancel_flag = env.tool_ctx.cancel_flag();
+    let cancelled_now = || {
+        cancel_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    };
+    let mut cancelled = false;
     let batches = partition_tool_calls(&executable_blocks, tools);
     for batch in batches {
         match batch {
             ToolBatch::Serial(index) => {
                 let original = executable_positions[index];
                 let block = &executable_blocks[index];
-                let call_env = env_for_call(env, block, tx);
-                let outcome = execute_tool(block, tools, &call_env).await;
+                let outcome = if cancelled || cancelled_now() {
+                    cancelled = true;
+                    cancelled_outcome()
+                } else {
+                    let call_env = env_for_call(env, block, tx);
+                    // A panicking tool must become a paired error result instead of unwinding
+                    // the agent loop (and potentially the whole background runner task).
+                    match AssertUnwindSafe(execute_tool(block, tools, &call_env))
+                        .catch_unwind()
+                        .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(payload) => {
+                            let message = panic_payload_text(payload.as_ref());
+                            tracing::warn!(
+                                tool = %block.name,
+                                id = %block.id,
+                                panic = %message,
+                                "tool execution panicked"
+                            );
+                            panic_outcome(&message)
+                        }
+                    }
+                };
                 emit_tool_result(tx, turn, block, &outcome);
                 outcomes[original] = Some(outcome);
             }
             ToolBatch::Concurrent(indices) => {
-                let mut results = run_concurrent_batch(&indices, &executable_blocks, tools, env, tx).await;
+                let mut results = if cancelled || cancelled_now() {
+                    cancelled = true;
+                    indices
+                        .iter()
+                        .map(|&index| (index, cancelled_outcome()))
+                        .collect()
+                } else {
+                    let (results, was_cancelled) = run_concurrent_batch(
+                        &indices,
+                        &executable_blocks,
+                        tools,
+                        env,
+                        tx,
+                        cancel_flag.clone(),
+                    )
+                    .await;
+                    if was_cancelled {
+                        cancelled = true;
+                    }
+                    results
+                };
                 // Results are emitted in the original tool_use order, not completion order.
                 results.sort_by_key(|(index, _)| *index);
                 for (index, outcome) in results {
@@ -211,6 +263,45 @@ fn emit_tool_result(
     });
 }
 
+/// Error outcome used for tool calls skipped because the agent run was cancelled. Keeps a
+/// paired `tool_result` for every remaining `tool_use` so history stays valid.
+fn cancelled_outcome() -> ToolExecutionOutcome {
+    let message = "tool execution cancelled";
+    ToolExecutionOutcome {
+        content: format!("<tool_use_error>{message}</tool_use_error>"),
+        is_error: true,
+        summary: format!("error: {message}"),
+        duration_ms: 0,
+        images: Vec::new(),
+    }
+}
+
+/// Error outcome for a tool that panicked while executing.
+fn panic_outcome(detail: &str) -> ToolExecutionOutcome {
+    let message = if detail.trim().is_empty() {
+        "tool execution panicked".to_string()
+    } else {
+        format!("tool execution panicked: {}", one_line_error(detail))
+    };
+    ToolExecutionOutcome {
+        content: format!("<tool_use_error>{message}</tool_use_error>"),
+        is_error: true,
+        summary: format!("error: {message}"),
+        duration_ms: 0,
+        images: Vec::new(),
+    }
+}
+
+fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
 /// Per-call execution env: the base env plus the parent `tool_use` id of this call and the
 /// parent event channel (used by the `agent` tool to forward synchronous subagent events).
 fn env_for_call(
@@ -225,72 +316,123 @@ fn env_for_call(
 }
 
 /// Run one concurrent batch with a bounded number of in-flight tasks. Returns
-/// `(original index, outcome)` pairs in completion order; the caller re-sorts them.
+/// `(original index, outcome)` pairs in completion order plus whether cancellation cut the
+/// batch short. The caller re-sorts the pairs and fills the remaining batches.
+///
+/// When `cancel` is set, in-flight tasks are aborted and every index still receives a result
+/// (completed tasks keep their outcome, aborted/not-yet-spawned calls get a cancelled error)
+/// so `tool_use` / `tool_result` pairing is preserved.
 async fn run_concurrent_batch(
     indices: &[usize],
     tool_uses: &[ToolUseBlock],
     tools: &Arc<ToolRegistry>,
     env: &ToolExecutionEnv,
     tx: &mpsc::UnboundedSender<AgentEvent>,
-) -> Vec<(usize, ToolExecutionOutcome)> {
+    cancel: Option<Arc<AtomicBool>>,
+) -> (Vec<(usize, ToolExecutionOutcome)>, bool) {
     let mut set: JoinSet<(usize, ToolExecutionOutcome)> = JoinSet::new();
     let mut task_indices: HashMap<tokio::task::Id, usize> = HashMap::new();
     let mut results: Vec<(usize, ToolExecutionOutcome)> = Vec::with_capacity(indices.len());
     let mut next = 0usize;
+    let mut cancelled = false;
+
+    let flag_set = |cancel: &Option<Arc<AtomicBool>>| {
+        cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    };
 
     while next < indices.len() || !set.is_empty() {
-        while next < indices.len() && set.len() < MAX_CONCURRENT_TOOL_CALLS {
-            let index = indices[next];
-            next += 1;
-            let block = tool_uses[index].clone();
-            let tools = Arc::clone(tools);
-            let call_env = env_for_call(env, &block, tx);
-            let handle = set.spawn(async move {
-                let outcome = execute_tool(&block, &tools, &call_env).await;
-                (index, outcome)
-            });
-            task_indices.insert(handle.id(), index);
+        if cancelled {
+            set.abort_all();
+        } else if flag_set(&cancel) {
+            cancelled = true;
+            set.abort_all();
         }
-
-        let Some(joined) = set.join_next().await else { break };
+        if !cancelled {
+            while next < indices.len() && set.len() < MAX_CONCURRENT_TOOL_CALLS {
+                if flag_set(&cancel) {
+                    cancelled = true;
+                    set.abort_all();
+                    break;
+                }
+                let index = indices[next];
+                next += 1;
+                let block = tool_uses[index].clone();
+                let tools = Arc::clone(tools);
+                let call_env = env_for_call(env, &block, tx);
+                let handle = set.spawn(async move {
+                    let outcome = execute_tool(&block, &tools, &call_env).await;
+                    (index, outcome)
+                });
+                task_indices.insert(handle.id(), index);
+            }
+        }
+        if set.is_empty() {
+            break;
+        }
+        let joined = match &cancel {
+            Some(flag) if !cancelled => {
+                tokio::select! {
+                    biased;
+                    _ = crate::providers::llm::wait_for_cancel(Arc::clone(flag)) => {
+                        cancelled = true;
+                        set.abort_all();
+                        continue;
+                    }
+                    joined = set.join_next() => joined,
+                }
+            }
+            _ => set.join_next().await,
+        };
+        let Some(joined) = joined else { break };
         match joined {
             Ok(pair) => results.push(pair),
             Err(join_err) => {
                 tracing::warn!(%join_err, "a concurrent tool task failed to join");
                 if let Some(index) = task_indices.remove(&join_err.id()) {
-                    let message = if join_err.is_panic() {
-                        "tool execution panicked"
-                    } else {
-                        "tool execution was cancelled"
-                    };
-                    results.push((
-                        index,
+                    let outcome = if join_err.is_panic() {
+                        let message = "tool execution panicked";
                         ToolExecutionOutcome {
                             content: format!("<tool_use_error>{message}</tool_use_error>"),
                             is_error: true,
                             summary: format!("error: {message}"),
                             duration_ms: 0,
                             images: Vec::new(),
-                        },
-                    ));
+                        }
+                    } else {
+                        cancelled_outcome()
+                    };
+                    results.push((index, outcome));
                 }
             }
         }
     }
-    results
+    // Calls that were never spawned because cancellation arrived first still need a paired
+    // result.
+    if next < indices.len() {
+        for &index in &indices[next..] {
+            results.push((index, cancelled_outcome()));
+        }
+    }
+    (results, cancelled)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::testing::ScriptedProvider;
+    use crate::config::Config;
+    use crate::core::AgentContext;
     use crate::hooks::HookRunner;
     use crate::permissions::{DenyPrompter, PermissionChecker, PermissionMode, PermissionSettings};
+    use crate::providers::LlmProvider;
     use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
     use crate::tools::util::test_support::TempDir;
     use async_trait::async_trait;
     use serde_json::{Value, json};
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     /// Fake tool with configurable concurrency safety, latency and failure behavior.
@@ -303,6 +445,7 @@ mod tests {
         max_running: Arc<AtomicUsize>,
         log: Option<Arc<Mutex<Vec<String>>>>,
         calls: Arc<AtomicUsize>,
+        started: Option<Arc<tokio::sync::Notify>>,
     }
 
     impl FakeTool {
@@ -316,6 +459,7 @@ mod tests {
                 max_running: Arc::new(AtomicUsize::new(0)),
                 log: None,
                 calls: Arc::new(AtomicUsize::new(0)),
+                started: None,
             }
         }
         fn failing(mut self) -> Self {
@@ -324,6 +468,10 @@ mod tests {
         }
         fn with_log(mut self, log: Arc<Mutex<Vec<String>>>) -> Self {
             self.log = Some(log);
+            self
+        }
+        fn with_started(mut self, started: Arc<tokio::sync::Notify>) -> Self {
+            self.started = Some(started);
             self
         }
         fn max_running(&self) -> usize {
@@ -356,6 +504,9 @@ mod tests {
             let current = self.running.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_running.fetch_max(current, Ordering::SeqCst);
             self.note(format!("start {id}"));
+            if let Some(started) = &self.started {
+                started.notify_one();
+            }
             if self.delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
             }
@@ -399,6 +550,74 @@ mod tests {
             permissions: Arc::new(PermissionChecker::new(PermissionMode::BypassPermissions, &PermissionSettings::default())),
             prompter: Arc::new(DenyPrompter),
             hooks: Arc::new(HookRunner::disabled()),
+        }
+    }
+
+    /// Build an execution env carrying a cooperative cancel flag via the parent-agent snapshot,
+    /// matching what `AgentContext::execution_env` attaches during a real run.
+    fn env_with_cancel(dir: &TempDir, flag: Arc<AtomicBool>) -> ToolExecutionEnv {
+        let cfg = Config {
+            cwd: dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let tools = Arc::new(ToolRegistry::new());
+        let mut ctx = AgentContext::from_config(&cfg, provider, tools);
+        ctx.cancel_flag = Some(flag);
+        ctx.execution_env()
+    }
+
+    /// Serial tool that flips the shared cancel flag as soon as it runs.
+    struct FlagSettingTool {
+        name: &'static str,
+        flag: Arc<AtomicBool>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for FlagSettingTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "sets the cancel flag"
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object", "properties": {}})
+        }
+        async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.flag.store(true, Ordering::SeqCst);
+            Ok(ToolResult::ok("flag set"))
+        }
+    }
+
+    struct PanickingTool {
+        name: &'static str,
+        concurrency_safe: bool,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for PanickingTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "panics"
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object", "properties": {}})
+        }
+        async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            panic!("boom from tool");
+        }
+        fn is_concurrency_safe(&self, _input: &Value) -> bool {
+            self.concurrency_safe
+        }
+        fn is_read_only(&self, _input: &Value) -> bool {
+            true
         }
     }
 
@@ -766,6 +985,145 @@ mod tests {
         assert_eq!(results[1].content_text(), "<tool_use_error>Unknown tool: nope</tool_use_error>");
         assert_eq!(results[1].is_error, Some(true));
         assert_eq!(results[2].content_text(), "done b");
+    }
+
+    #[tokio::test]
+    async fn cancelled_serial_batch_skips_remaining_calls_and_keeps_results_paired() {
+        let dir = TempDir::new("orch-cancel-serial");
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_tool = Arc::new(FlagSettingTool {
+            name: "flag",
+            flag: Arc::clone(&flag),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let after = Arc::new(FakeTool::new("after", false, 0));
+        let mut registry = ToolRegistry::new();
+        registry.register(flag_tool.clone());
+        register(&mut registry, &after);
+        let registry = Arc::new(registry);
+        let env = env_with_cancel(&dir, flag);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let calls = vec![
+            tool_use("1", "flag", json!({})),
+            tool_use("2", "after", json!({"id": "a"})),
+            tool_use("3", "after", json!({"id": "b"})),
+        ];
+        let results = execute_tool_uses(&calls, &registry, &env, 1, &tx).await;
+
+        assert_eq!(results.len(), 3, "every tool_use must keep a paired tool_result");
+        assert_eq!(results[0].content_text(), "flag set");
+        assert_ne!(results[0].is_error, Some(true));
+        for result in &results[1..] {
+            assert_eq!(result.is_error, Some(true), "{:?}", result.content_text());
+            assert!(result.content_text().contains("cancelled"), "{}", result.content_text());
+        }
+        assert_eq!(after.calls(), 0, "remaining serial tools must not execute after cancel");
+
+        let events = drain(&mut rx);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::ToolUseStart { .. }))
+                .count(),
+            3
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::ToolResult { .. }))
+                .count(),
+            3,
+            "cancelled calls still emit paired ToolResult events"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_batch_cancellation_aborts_in_flight_tools_promptly() {
+        let dir = TempDir::new("orch-cancel-concurrent");
+        let flag = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let safe = Arc::new(
+            FakeTool::new("safe", true, 1_500).with_started(Arc::clone(&started)),
+        );
+        let mut registry = ToolRegistry::new();
+        register(&mut registry, &safe);
+        let registry = Arc::new(registry);
+        let env = env_with_cancel(&dir, Arc::clone(&flag));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let calls = vec![
+            tool_use("a", "safe", json!({"id": "a"})),
+            tool_use("b", "safe", json!({"id": "b"})),
+        ];
+        let cancel = async {
+            started.notified().await;
+            flag.store(true, Ordering::SeqCst);
+        };
+        let started_at = Instant::now();
+        let (results, ()) = tokio::join!(
+            execute_tool_uses(&calls, &registry, &env, 1, &tx),
+            cancel
+        );
+        let elapsed = started_at.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "cancellation must abort long-running concurrent tools promptly, took {elapsed:?}"
+        );
+        assert_eq!(results.len(), 2, "both calls keep paired results");
+        for result in &results {
+            assert_eq!(result.is_error, Some(true), "{}", result.content_text());
+            assert!(result.content_text().contains("cancelled"), "{}", result.content_text());
+        }
+        let events = drain(&mut rx);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::ToolResult { .. }))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn panicking_serial_tool_becomes_error_result_and_does_not_abort_batch() {
+        let dir = TempDir::new("orch-panic-serial");
+        let panicking = Arc::new(PanickingTool {
+            name: "boom",
+            concurrency_safe: false,
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let after = Arc::new(FakeTool::new("after", false, 0));
+        let mut registry = ToolRegistry::new();
+        registry.register(panicking.clone());
+        register(&mut registry, &after);
+        let registry = Arc::new(registry);
+        let env = env_for(&dir);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let calls = vec![
+            tool_use("1", "boom", json!({})),
+            tool_use("2", "after", json!({"id": "ok"})),
+        ];
+        let results = execute_tool_uses(&calls, &registry, &env, 1, &tx).await;
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].is_error, Some(true));
+        assert!(results[0].content_text().contains("panicked"), "{}", results[0].content_text());
+        assert_eq!(results[1].content_text(), "done ok");
+        assert_eq!(panicking.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(after.calls(), 1);
+
+        let events = drain(&mut rx);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::ToolResult { .. }))
+                .count(),
+            2,
+            "panic and follow-up result are both emitted"
+        );
     }
 
     fn drain(rx: &mut mpsc::UnboundedReceiver<AgentEvent>) -> Vec<AgentEvent> {

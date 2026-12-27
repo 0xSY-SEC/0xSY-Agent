@@ -363,7 +363,7 @@ class RequestBodyRecoveryTests(_FakeCaptureMixin, unittest.IsolatedAsyncioTestCa
             req_payload["headers"].get("Content-Type"),
             "multipart/form-data; boundary=" + MULTIPART_BOUNDARY,
         )
-        self.assertEqual(req_payload["headers"].get("Cookie"), "a=1")
+        self.assertEqual(req_payload["headers"].get("Cookie"), "***")
         self.assertEqual(req_payload["headers"].get("X-Extra"), "yes")
 
         resp_payload = emitted[1]["response"]
@@ -434,7 +434,7 @@ class RequestBodyRecoveryTests(_FakeCaptureMixin, unittest.IsolatedAsyncioTestCa
         self.assertFalse(req_payload["body_truncated"])
         self.assertTrue(req_payload["body_unavailable"])
         self.assertEqual(req_payload["body_bytes"], 0)
-        self.assertEqual(req_payload["headers"].get("Cookie"), "t=1")
+        self.assertEqual(req_payload["headers"].get("Cookie"), "***")
         # Timer (0.25s) must not emit a second request.
         await asyncio.sleep(0.15)
         self.assertEqual(len(emitted), 1)
@@ -558,7 +558,7 @@ class RequestBodyRecoveryTests(_FakeCaptureMixin, unittest.IsolatedAsyncioTestCa
         self.assertEqual(emitted[0]["request"]["url"], "http://127.0.0.1/start")
         self.assertEqual(emitted[0]["request"]["body_encoding"], "base64")
         self.assertEqual(base64.b64decode(emitted[0]["request"]["body"]), MULTIPART_RAW)
-        self.assertEqual(emitted[0]["request"]["headers"].get("Cookie"), "r=1")
+        self.assertEqual(emitted[0]["request"]["headers"].get("Cookie"), "***")
         self.assertEqual(emitted[1]["phase"], "response")
         self.assertEqual(emitted[1]["response"]["status"], 307)
         self.assertIsNone(emitted[1]["response"]["body"])

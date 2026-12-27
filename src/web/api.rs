@@ -27,7 +27,7 @@ use super::runner::{
 };
 use super::{InterruptMessage, QueuedMeta, WebState};
 use crate::agents::AgentRegistry;
-use crate::core::AgentEvent;
+use crate::core::{AgentContext, AgentEvent};
 use crate::session;
 use crate::session_meta::{self, AttachmentInput};
 use crate::skills::{SkillRegistry, expand_slash_command_with_traffic};
@@ -44,9 +44,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
-use std::path::Path as FsPath;
-use std::sync::Arc;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
@@ -107,6 +107,26 @@ fn now_unix_secs() -> u64 {
 fn validate_id(id: &str) -> Result<(), Response> {
     session::validate_session_id(id)
         .map_err(|err| json_error(StatusCode::BAD_REQUEST, err.to_string()))
+}
+
+/// Per-session async lock serializing destructive deletion with slot creation/claiming
+/// (`POST /messages`, `POST /continue`). Keyed by `(session_dir, session_id)` so separate
+/// test/client directories never contend. Weak entries are pruned on each lookup.
+pub(crate) fn session_operation_lock(session_dir: &FsPath, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<(PathBuf, String), Weak<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let map = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let key = (session_dir.to_path_buf(), id.to_string());
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(key, Arc::downgrade(&lock));
+    lock
 }
 
 // ---------------------------------------------------------------------------
@@ -380,6 +400,20 @@ async fn list_sessions(
         .get("project_id")
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
+    // Listing reads every session transcript/meta file; keep that blocking filesystem work
+    // off the async executor workers.
+    match tokio::task::spawn_blocking(move || list_sessions_blocking(&state, project_filter))
+        .await
+    {
+        Ok(response) => response,
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("list sessions task failed: {err}"),
+        ),
+    }
+}
+
+fn list_sessions_blocking(state: &Arc<WebState>, project_filter: Option<String>) -> Response {
     let read_dir = match std::fs::read_dir(&state.session_dir) {
         Ok(read_dir) => read_dir,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -771,6 +805,31 @@ async fn delete_session(State(state): State<Arc<WebState>>, Path(id): Path<Strin
     }
 }
 
+/// Removes a slot from the shared session map when the function scope exits (success or
+/// error), provided the map still holds this exact slot. Keeps a deleted tombstone visible
+/// during file removal and guarantees cleanup on early returns.
+struct SessionSlotRemovalGuard<'a> {
+    state: &'a Arc<WebState>,
+    id: &'a str,
+    slot: Arc<super::SessionSlot>,
+}
+
+impl Drop for SessionSlotRemovalGuard<'_> {
+    fn drop(&mut self) {
+        let mut sessions = self
+            .state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if sessions
+            .get(self.id)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.slot))
+        {
+            sessions.remove(self.id);
+        }
+    }
+}
+
 /// Shared session deletion logic (used by `DELETE /api/sessions/{id}` and project force
 /// deletion): removes the runtime slot, stops/kills background tasks, clears pending work,
 /// and deletes transcript, memory, meta and uploaded attachments. Returns 409 when the
@@ -782,82 +841,92 @@ pub(crate) async fn delete_session_core(
     if let Err(response) = validate_id(id) {
         return Err(response);
     }
-    let existing_slot = {
-        state
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(id)
-            .cloned()
-    };
-    if let Some(slot) = existing_slot {
-        // Serialize deletion with POST /messages, /continue and the supervisor. Only an
-        // active main run/supervisor blocks deletion with 409; background tasks are stopped
-        // below instead of leaking events/auto-continue into a deleted session.
-        let mut coord = slot.coord.lock().await;
-        if slot.is_busy() {
-            return Err(json_error(StatusCode::CONFLICT, "session is already running"));
-        }
-        slot.deleted.store(true, Ordering::SeqCst);
-        {
-            let mut sessions = state
-                .sessions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if sessions
-                .get(id)
-                .is_some_and(|current| Arc::ptr_eq(current, &slot))
-            {
-                sessions.remove(id);
-            }
-        }
-        slot.cancel.store(true, Ordering::SeqCst);
-        slot.inbox.lock().await.clear();
-        coord.interrupts.clear();
-        coord.pending_model = None;
-        coord.pending_effort = None;
-        slot.queued_meta
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        *slot
-            .pending_output_format
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        clear_pending_rich(&slot);
-        // Stop every active background task: set its cooperative cancel flag, terminate
-        // bash process trees, and mark the registry entry killed (dedup notifications).
-        for task_id in slot.tasks.active_ids() {
-            if let Some(task) = slot.tasks.get(&task_id) {
-                if let Some(flag) = &task.cancel_flag {
-                    flag.store(true, Ordering::SeqCst);
-                }
-                if task.kind == crate::tasks::TaskKind::Bash {
-                    crate::tools::task_stop::stop_bash_task_process(&task).await;
-                }
-            }
-            let _ = slot.tasks.kill(&task_id);
-        }
-        // Drop any pending task/subagent notifications so nothing can auto-continue or emit
-        // a late message for the removed session.
-        let _ = slot.tasks.drain_notifications();
-        let _ = slot.tasks.drain_parent_messages();
-        drop(coord);
-        // Release any idle context held by the deleted slot; in-flight supervisors observe
-        // `deleted` and exit without publishing events or auto-continuing.
-        let _ = slot.ctx.lock().await.take();
-    } else {
+    // Serialize deletion with slot creation/claim (`POST /messages`, `POST /continue`):
+    // either the request wins and starts a run (then deletion sees busy -> 409), or deletion
+    // wins and the request observes the removed session instead of resurrecting it.
+    let op_lock = session_operation_lock(&state.session_dir, id);
+    let _op_guard = op_lock.lock().await;
+
+    enum SlotEntry {
+        Existing(Arc<super::SessionSlot>),
+        Tombstone(Arc<super::SessionSlot>),
+    }
+    // Atomic lookup-or-tombstone under the sessions map lock: while files are being removed,
+    // any concurrent `state.slot()` observes a deleted slot instead of creating a new live one.
+    let entry = {
         let mut sessions = state
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if sessions
-            .get(id)
-            .is_some_and(|slot| !slot.is_busy())
-        {
-            sessions.remove(id);
+        match sessions.get(id) {
+            Some(slot) => SlotEntry::Existing(Arc::clone(slot)),
+            None => {
+                let tombstone = Arc::new(super::SessionSlot::new());
+                tombstone.deleted.store(true, Ordering::SeqCst);
+                tombstone.cancel.store(true, Ordering::SeqCst);
+                tombstone.attach_state(state, id);
+                sessions.insert(id.to_string(), Arc::clone(&tombstone));
+                SlotEntry::Tombstone(tombstone)
+            }
         }
-    }
+    };
+    let slot = match entry {
+        SlotEntry::Existing(slot) => {
+            // Serialize with idle/busy transitions. Only an active main run/supervisor blocks
+            // deletion with 409; background tasks are stopped below instead of leaking
+            // events/auto-continue into a deleted session.
+            let mut coord = slot.coord.lock().await;
+            if slot.is_busy() {
+                return Err(json_error(StatusCode::CONFLICT, "session is already running"));
+            }
+            slot.deleted.store(true, Ordering::SeqCst);
+            slot.cancel.store(true, Ordering::SeqCst);
+            slot.inbox.lock().await.clear();
+            coord.interrupts.clear();
+            coord.pending_model = None;
+            coord.pending_effort = None;
+            slot.queued_meta
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            *slot
+                .pending_output_format
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            clear_pending_rich(&slot);
+            // Stop every active background task: set its cooperative cancel flag, terminate
+            // bash process trees, and mark the registry entry killed (dedup notifications).
+            for task_id in slot.tasks.active_ids() {
+                if let Some(task) = slot.tasks.get(&task_id) {
+                    if let Some(flag) = &task.cancel_flag {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    if task.kind == crate::tasks::TaskKind::Bash {
+                        crate::tools::task_stop::stop_bash_task_process(&task).await;
+                    }
+                }
+                let _ = slot.tasks.kill(&task_id);
+            }
+            // Drop any pending task/subagent notifications so nothing can auto-continue or
+            // emit a late message for the removed session.
+            let _ = slot.tasks.drain_notifications();
+            let _ = slot.tasks.drain_parent_messages();
+            drop(coord);
+            // Release any idle context held by the deleted slot; in-flight supervisors
+            // observe `deleted` and exit without publishing events or auto-continuing.
+            let _ = slot.ctx.lock().await.take();
+            slot
+        }
+        SlotEntry::Tombstone(slot) => slot,
+    };
+    // From here on the slot is marked deleted and remains in the map (as a tombstone) until
+    // this guard drops, so concurrent requests never see a live replacement mid-deletion.
+    let _removal_guard = SessionSlotRemovalGuard {
+        state,
+        id,
+        slot: Arc::clone(&slot),
+    };
+
     let transcript = match session::transcript_path(&state.session_dir, id) {
         Ok(path) => path,
         Err(err) => return Err(json_error(StatusCode::BAD_REQUEST, err.to_string())),
@@ -896,6 +965,11 @@ pub(crate) async fn delete_session_core(
             }
         }
     }
+    // Drop index.json entries pointing at the removed session so `--continue` never resolves
+    // to a deleted transcript.
+    if let Err(err) = session::remove_session_from_index(&state.session_dir, id) {
+        tracing::warn!(session_id = %id, %err, "failed to remove deleted session from index");
+    }
     // Remove uploaded attachments for this session (best effort, never blocks deletion).
     let attachments_dir = session_meta::attachments_root_dir().join(id);
     match std::fs::remove_dir_all(&attachments_dir) {
@@ -909,6 +983,12 @@ pub(crate) async fn delete_session_core(
                 "failed to remove session attachments"
             );
         }
+    }
+    // Stop browser instances (Chrome/sidecar) started for this session so deletion never
+    // leaves logged-in browser processes running in the background.
+    let stopped_browsers = state.browser_pool.stop_session(id).await;
+    if stopped_browsers > 0 {
+        tracing::info!(session_id = %id, stopped = stopped_browsers, "stopped browser instances for deleted session");
     }
     Ok(())
 }
@@ -952,6 +1032,49 @@ struct SendMessageRequest {
 enum MessageMode {
     Queue,
     Interrupt,
+}
+
+/// RAII guard for an idle `POST /messages` run that has taken the slot context out while
+/// preparing it. If the request future is cancelled (client disconnect) or errors/panics
+/// before the supervisor is spawned, the guard puts the context back and clears the
+/// `active`/`running` flags it may have set, so the session can never get stuck busy.
+struct PendingIdleRun {
+    slot: Arc<super::SessionSlot>,
+    ctx: Option<AgentContext>,
+    flags_set: bool,
+    committed: bool,
+}
+
+impl Drop for PendingIdleRun {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if self.flags_set {
+            self.slot.running.store(false, Ordering::SeqCst);
+            self.slot.active.store(false, Ordering::SeqCst);
+        }
+        if let Some(ctx) = self.ctx.take() {
+            match self.slot.ctx.try_lock() {
+                Ok(mut guard) => {
+                    if guard.is_none() {
+                        *guard = Some(ctx);
+                    }
+                }
+                Err(_) => {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let slot = Arc::clone(&self.slot);
+                        handle.spawn(async move {
+                            let mut guard = slot.ctx.lock().await;
+                            if guard.is_none() {
+                                *guard = Some(ctx);
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn post_message(
@@ -1045,6 +1168,13 @@ async fn post_message(
             );
         }
     }
+
+    // Serialize with session deletion (and concurrent posts) before touching meta/session
+    // state: a delete in progress removes files first, so after waiting we observe the
+    // removed session; if we win the lock, deletion waits until our slot/run is committed
+    // and then answers 409 instead of deleting a running session.
+    let op_lock = session_operation_lock(&state.session_dir, &id);
+    let _op_guard = op_lock.lock().await;
 
     // "Project first, then session": a session must have been created under a project (its
     // `.meta.json` carries `project_id`) before messages are accepted. Compatibility path:
@@ -1169,69 +1299,66 @@ async fn post_message(
         return Json(json!({ "accepted": "queued", "session_id": id })).into_response();
     }
 
-    // Idle: claim the slot and start a `trigger:"user"` run immediately. Set `running` and
-    // clear `cancel` before the async setup so an abort arriving after this point is honored
-    // rather than overwritten by the supervisor.
-    slot.active.store(true, Ordering::SeqCst);
-    slot.cancel.store(false, Ordering::SeqCst);
-    slot.running.store(true, Ordering::SeqCst);
+    // Idle: prepare the context and expanded prompt while holding `coord`, then set the
+    // slot flags only immediately before spawning the supervisor. All slow awaits (context
+    // build, slash expansion including embedded shell commands, MCP prompt lookup) happen
+    // before `active/running` are set, and `PendingIdleRun` restores the context/clears the
+    // flags if the request is cancelled or fails before `spawn_supervisor`.
     let existing = { slot.ctx.lock().await.take() };
-    let mut ctx = match existing {
+    let ctx = match existing {
         Some(ctx) => ctx,
         None => match build_context(&state, &id, &slot) {
             Ok(ctx) => ctx,
-            Err(err) => {
-                slot.running.store(false, Ordering::SeqCst);
-                slot.active.store(false, Ordering::SeqCst);
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
-            }
+            Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
         },
     };
-    configure_ctx(&state, &id, &slot, &mut ctx);
-    // Apply hot-reloaded runtime settings to a reused context before this run's explicit
-    // per-request overrides (which must win for this session).
-    sync_ctx_with_runtime_config(&state, &slot, &mut ctx);
-    // Session overrides stay on the slot's in-memory context so subsequent turns keep them.
-    apply_effort_override(&mut ctx, reasoning_effort);
-    if let Some(model) = requested_model {
-        if let Err(err) = apply_model_override(&mut ctx, &model) {
-            *slot.ctx.lock().await = Some(ctx);
-            slot.running.store(false, Ordering::SeqCst);
-            slot.active.store(false, Ordering::SeqCst);
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+    let mut pending = PendingIdleRun {
+        slot: Arc::clone(&slot),
+        ctx: Some(ctx),
+        flags_set: false,
+        committed: false,
+    };
+    {
+        let ctx = pending.ctx.as_mut().expect("pending run context");
+        configure_ctx(&state, &id, &slot, ctx);
+        // Apply hot-reloaded runtime settings to a reused context before this run's explicit
+        // per-request overrides (which must win for this session).
+        sync_ctx_with_runtime_config(&state, &slot, ctx);
+        // Session overrides stay on the slot's in-memory context so subsequent turns keep them.
+        apply_effort_override(ctx, reasoning_effort);
+        if let Some(model) = requested_model.as_deref() {
+            if let Err(err) = apply_model_override(ctx, model) {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+            }
+        }
+        if let Some(message) = rich_message {
+            // A brand-new user turn starts a fresh task; clear a fully-completed plan before
+            // the new run so a stale checklist does not linger in the console.
+            clear_completed_plan_for_new_turn(&state, &id, &slot);
+            ctx.begin_user_turn_param(message);
+        } else {
+            let shell_traffic = crate::tools::bash::shell_traffic_from_ctx(&ctx.tool_ctx);
+            let expanded = match expand_slash_command_with_traffic(
+                &ctx.skills,
+                &ctx.cwd,
+                &content,
+                shell_traffic.as_ref(),
+            )
+            .await
+            {
+                Some(expanded) => expanded,
+                None => content,
+            };
+            clear_completed_plan_for_new_turn(&state, &id, &slot);
+            ctx.begin_user_turn(expanded);
         }
     }
-    if let Some(message) = rich_message {
-        // A brand-new user turn starts a fresh task; clear a fully-completed plan before
-        // the new run so a stale checklist does not linger in the console.
-        clear_completed_plan_for_new_turn(&state, &id, &slot);
-        ctx.begin_user_turn_param(message);
-        let spec = user_run_spec(client_id);
-        drop(coord);
-        spawn_supervisor(
-            Arc::clone(&state),
-            id.clone(),
-            Arc::clone(&slot),
-            ctx,
-            Some(spec),
-        );
-        return Json(json!({ "accepted": "started", "session_id": id })).into_response();
-    }
-    let shell_traffic = crate::tools::bash::shell_traffic_from_ctx(&ctx.tool_ctx);
-    let expanded = match expand_slash_command_with_traffic(
-        &ctx.skills,
-        &ctx.cwd,
-        &content,
-        shell_traffic.as_ref(),
-    )
-    .await
-    {
-        Some(expanded) => expanded,
-        None => content,
-    };
-    clear_completed_plan_for_new_turn(&state, &id, &slot);
-    ctx.begin_user_turn(expanded);
     let spec = user_run_spec(client_id);
+    let ctx = pending.ctx.take().expect("pending run context");
+    slot.active.store(true, Ordering::SeqCst);
+    slot.cancel.store(false, Ordering::SeqCst);
+    slot.running.store(true, Ordering::SeqCst);
+    pending.flags_set = true;
     drop(coord);
     spawn_supervisor(
         Arc::clone(&state),
@@ -1240,6 +1367,7 @@ async fn post_message(
         ctx,
         Some(spec),
     );
+    pending.committed = true;
     Json(json!({ "accepted": "started", "session_id": id })).into_response()
 }
 
@@ -1681,6 +1809,9 @@ async fn session_events(
     }
     // Creating the slot also kicks off its task watcher (initial `tasks` snapshot).
     let slot = state.slot(&id);
+    if slot.is_deleted() {
+        return json_error(StatusCode::NOT_FOUND, "session not found");
+    }
     // Subscribe before reading the replay snapshot; dedupe by sequence below.
     let mut rx = slot.events.subscribe();
     let (server_last_seq, replay) = slot.events.snapshot_since(since);
@@ -1689,8 +1820,17 @@ async fn session_events(
         .get("epoch")
         .map(|value| value.trim())
         .filter(|value| !value.is_empty());
+    // A replay whose first event is not `since + 1` means older events fell out of the
+    // ring buffer: flag reset so the client knows the stream is not contiguous.
+    let replay_gap = since.is_some_and(|since_seq| {
+        replay
+            .first()
+            .and_then(|value| value.get("seq").and_then(Value::as_u64))
+            .is_some_and(|first| first != since_seq.saturating_add(1))
+    });
     let reset = since.is_some_and(|seq| seq > server_last_seq)
-        || client_epoch.is_some_and(|client| client != epoch);
+        || client_epoch.is_some_and(|client| client != epoch)
+        || replay_gap;
     let mut hello = json!({
         "type": "hello",
         "epoch": epoch,
@@ -1743,7 +1883,28 @@ async fn session_events(
                         // `rx` that were just replayed. `replay_since` and broadcast share capacity,
                         // so events newer than last_seq cannot be lost in both buffers at once.
                         tracing::debug!(session_id = %id, skipped, "session event subscriber lagged; recovering from ring buffer");
-                        for value in events_log.replay_since(last_seq) {
+                        let (recovered, contiguous) = events_log.replay_since_checked(last_seq);
+                        if !contiguous {
+                            // The receiver fell further behind than the ring buffer can cover.
+                            // Send a mid-stream `hello` with `reset: true` (the frame shape the
+                            // frontend already understands) before the recovered suffix so the
+                            // gap is surfaced instead of silently dropping events.
+                            let reset_frame = json!({
+                                "type": "hello",
+                                "epoch": super::events::process_epoch(),
+                                "last_seq": events_log.last_seq(),
+                                "reset": true,
+                                "skipped": skipped,
+                            });
+                            if out_tx
+                                .send(Ok(Event::default().data(reset_frame.to_string())))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        for value in recovered {
                             if let Some(item) = emit(value, &mut last_seq)
                                 && out_tx.send(item).await.is_err()
                             {
@@ -1915,7 +2076,8 @@ mod tests {
     use crate::config::Config;
     use crate::mcp::McpManager;
     use crate::providers::{
-        LlmError, LlmProvider, LlmTurnRequest, LlmTurnResponse, TextCallback, ThinkingCallback,
+        LlmError, LlmFactory, LlmProvider, LlmTurnRequest, LlmTurnResponse, TextCallback,
+        ThinkingCallback,
     };
     use crate::tools::ToolRegistry;
     use axum::body::Body;
@@ -2008,6 +2170,27 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(serde_json::to_vec(&body).unwrap()))
             .unwrap()
+    }
+
+    fn delete_request(uri: &str) -> Request<Body> {
+        Request::builder()
+            .method("DELETE")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    /// Write a project skill whose slash expansion runs a slow shell command (creating
+    /// `marker` first) so tests can cancel a POST while it is still in the slow await.
+    #[cfg(unix)]
+    fn write_slow_slash_skill(dir: &TempDir, marker: &std::path::Path) {
+        let skill_dir = dir.path().join(".0xsy").join("skills").join("slowcmd");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let body = format!(
+            "---\nname: slowcmd\ndescription: slow slash command for tests\n---\n!`sh -c 'printf started > \"{}\"; sleep 1'`\n",
+            marker.display()
+        );
+        std::fs::write(skill_dir.join("SKILL.md"), body).unwrap();
     }
 
     async fn send(app: &Router, request: Request<Body>) -> (StatusCode, String) {
@@ -2410,5 +2593,347 @@ mod tests {
             seen[1].messages.to_string().contains(session_meta::CONTINUE_PROMPT),
             "continuation turn should still receive the synthetic prompt"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_model_override_restores_context_and_clears_busy_flags() {
+        let dir = TempDir::new("api-model-override-fail");
+        let primary: Arc<dyn LlmProvider> =
+            Arc::new(ScriptedProvider::new(vec![end_turn_reply("unused")]));
+        let factory: LlmFactory = Arc::new(|model: &str| {
+            Err(LlmError::new(format!("provider unavailable for {model}")))
+        });
+        let state = Arc::new(
+            WebState::new(
+                test_config(&dir),
+                Arc::clone(&primary),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(McpManager::empty()),
+                None,
+            )
+            .with_llm_factory(factory),
+        );
+        let app = crate::web::router(Arc::clone(&state));
+        let id = write_session_meta(&state, "override-fail-sess", None);
+        let slot = state.slot(&id);
+        let ctx = build_context(&state, &id, &slot).unwrap();
+        assert_eq!(ctx.model, "test-model");
+        *slot.ctx.lock().await = Some(ctx);
+
+        let (status, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "hello", "model": "bad-model"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(!slot.is_busy(), "failed override must not leave the session busy");
+        assert!(!slot.is_deleted());
+        let guard = slot.ctx.lock().await;
+        let ctx = guard.as_ref().expect("context restored after failed override");
+        assert_eq!(ctx.model, "test-model", "failed override must keep the old model");
+        assert!(Arc::ptr_eq(&ctx.llm, &primary));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_idle_post_during_slow_slash_expansion_does_not_stick_busy() {
+        let dir = TempDir::new("api-cancel-prep");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            end_turn_reply("normal reply"),
+            end_turn_reply("title reply"),
+        ]));
+        let state = state_with(&dir, provider);
+        let app = crate::web::router(Arc::clone(&state));
+        let id = write_session_meta(&state, "cancel-prep-sess", None);
+        let marker = dir.path().join("slow-slash-started.marker");
+        // Write the skill before building the context so its skill registry includes it.
+        write_slow_slash_skill(&dir, &marker);
+        let slot = state.slot(&id);
+        let ctx = build_context(&state, &id, &slot).unwrap();
+        *slot.ctx.lock().await = Some(ctx);
+
+        let request = post_json_request(
+            &format!("/api/sessions/{id}/messages"),
+            json!({"content": "/slowcmd"}),
+        );
+        let mut fut = Box::pin(app.clone().oneshot(request));
+        tokio::select! {
+            result = &mut fut => panic!(
+                "POST completed before cancellation: {:?}",
+                result.map(|response| response.status())
+            ),
+            _ = async {
+                while !marker.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        // Client disconnects mid-preparation: dropping the request future must release the
+        // slot and restore its context.
+        drop(fut);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!slot.is_busy(), "cancelled POST must not leave active/running set");
+        assert!(slot.ctx.lock().await.is_some(), "context must be restored on cancellation");
+
+        // The session must still accept and complete a normal message.
+        let (status, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "normal message"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["accepted"], "started", "{body}");
+        let log = wait_for_done_count(&state, &id, 1).await;
+        assert!(
+            log.iter().any(|event| event["type"] == "done" && event["ok"] == true),
+            "{log:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_waits_for_slow_first_message_then_rejects_running_session() {
+        let dir = TempDir::new("api-delete-slow-post");
+        let provider = Arc::new(BlockingProvider::new(vec![
+            end_turn_reply("finished"),
+            end_turn_reply("title"),
+        ]));
+        let state = state_with(&dir, provider.clone());
+        let app = crate::web::router(Arc::clone(&state));
+        let id = write_session_meta(&state, "delete-slow-post-sess", None);
+        let marker = dir.path().join("slow-slash-delete.marker");
+        write_slow_slash_skill(&dir, &marker);
+
+        let app_post = app.clone();
+        let id_post = id.clone();
+        let post_task = tokio::spawn(async move {
+            send_json(
+                &app_post,
+                post_json_request(
+                    &format!("/api/sessions/{id_post}/messages"),
+                    json!({"content": "/slowcmd"}),
+                ),
+            )
+            .await
+        });
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let app_delete = app.clone();
+        let id_delete = id.clone();
+        let mut delete_task = tokio::spawn(async move {
+            send_json(&app_delete, delete_request(&format!("/api/sessions/{id_delete}"))).await
+        });
+        // DELETE is serialized behind the in-flight POST (still expanding the slow slash).
+        let early = tokio::time::timeout(Duration::from_millis(120), &mut delete_task).await;
+        assert!(early.is_err(), "DELETE must wait for the in-flight POST: {early:?}");
+
+        let (post_status, post_body) = post_task.await.unwrap();
+        assert_eq!(post_status, StatusCode::OK, "{post_body}");
+        assert_eq!(post_body["accepted"], "started", "{post_body}");
+        let (delete_status, delete_body) = delete_task.await.unwrap();
+        assert_eq!(delete_status, StatusCode::CONFLICT, "{delete_body}");
+        assert!(!state.slot(&id).is_deleted(), "running session must not be deleted");
+        assert!(
+            state.session_dir.join(format!("{id}.jsonl")).exists()
+                || post_body.is_object(),
+            "session remains alive"
+        );
+
+        // Let the blocked provider finish so the run completes normally.
+        provider.release.notify_one();
+        let log = wait_for_done_count(&state, &id, 1).await;
+        assert!(log.iter().any(|event| event["type"] == "done" && event["ok"] == true));
+    }
+
+    #[tokio::test]
+    async fn delete_and_first_post_are_serialized_and_delete_cleans_index() {
+        let dir = TempDir::new("api-delete-first-post");
+        let state = state_with(
+            &dir,
+            Arc::new(ScriptedProvider::new(vec![end_turn_reply("unused")])),
+        );
+        let app = crate::web::router(Arc::clone(&state));
+        let id = write_session_meta(&state, "delete-first-post-sess", None);
+        session::save_session(
+            &state.session_dir,
+            &id,
+            &[anthropic::types::messages::MessageParam::user("old")],
+        )
+        .unwrap();
+        session::update_session_index(&state.session_dir, &state.cwd, &id).unwrap();
+        assert_eq!(
+            session::latest_session_for_cwd(&state.session_dir, &state.cwd).as_deref(),
+            Some(id.as_str())
+        );
+
+        // Hold the per-session operation lock to force a deterministic delete-then-post
+        // ordering: both requests queue behind us, delete first (FIFO).
+        let lock = session_operation_lock(&state.session_dir, &id);
+        let guard = lock.lock().await;
+
+        let app_delete = app.clone();
+        let id_delete = id.clone();
+        let delete_task = tokio::spawn(async move {
+            send_json(&app_delete, delete_request(&format!("/api/sessions/{id_delete}"))).await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let app_post = app.clone();
+        let id_post = id.clone();
+        let post_task = tokio::spawn(async move {
+            send_json(
+                &app_post,
+                post_json_request(
+                    &format!("/api/sessions/{id_post}/messages"),
+                    json!({"content": "first message"}),
+                ),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(guard);
+
+        let (delete_status, delete_body) = delete_task.await.unwrap();
+        assert_eq!(delete_status, StatusCode::OK, "{delete_body}");
+        let (post_status, post_body) = post_task.await.unwrap();
+        assert!(
+            matches!(post_status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND),
+            "post after deletion must be rejected, got {post_status}: {post_body}"
+        );
+
+        let transcript = session::transcript_path(&state.session_dir, &id).unwrap();
+        let meta = session_meta::meta_path(&state.session_dir, &id);
+        assert!(!transcript.exists(), "deleted transcript must stay deleted");
+        assert!(!meta.exists(), "deleted meta must not be recreated");
+        assert!(
+            !state
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&id),
+            "no slot may be recreated after deletion"
+        );
+        assert!(
+            session::latest_session_for_cwd(&state.session_dir, &state.cwd).is_none(),
+            "index.json entry for the deleted session must be cleared"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!transcript.exists() && !meta.exists(), "no files recreated later");
+    }
+
+    struct TestSseReader {
+        body: Body,
+        buffer: String,
+    }
+
+    impl TestSseReader {
+        async fn open(app: &Router, uri: &str) -> Self {
+            let response = app.clone().oneshot(get_request(uri)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "GET {uri}");
+            Self { body: response.into_body(), buffer: String::new() }
+        }
+
+        async fn next_event(&mut self) -> (Option<String>, Value) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(position) = self.buffer.find("\n\n") {
+                    let block: String = self.buffer.drain(..position + 2).collect();
+                    let mut frame_id = None;
+                    let mut data = None;
+                    for line in block.lines() {
+                        if let Some(value) = line.strip_prefix("id:") {
+                            frame_id = Some(value.trim().to_string());
+                        } else if let Some(value) = line.strip_prefix("data:") {
+                            data = Some(value.trim().to_string());
+                        }
+                    }
+                    if let Some(data) = data {
+                        return (frame_id, serde_json::from_str(&data).unwrap());
+                    }
+                    continue;
+                }
+                let frame = tokio::time::timeout_at(deadline, self.body.frame())
+                    .await
+                    .expect("timed out waiting for SSE frame")
+                    .expect("SSE stream closed before expected event")
+                    .expect("SSE body frame error");
+                if let Some(data) = frame.data_ref() {
+                    self.buffer.push_str(&String::from_utf8_lossy(data));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_sse_lag_beyond_ring_buffer_emits_reset_frame_and_recovers_suffix() {
+        let dir = TempDir::new("api-sse-lag-reset");
+        let state = state_with(
+            &dir,
+            Arc::new(ScriptedProvider::new(vec![])),
+        );
+        let id = "sse-lag-reset-sess";
+        let mut custom_slot = crate::web::SessionSlot::new();
+        custom_slot.events = Arc::new(crate::web::SessionEvents::new(4));
+        let slot = Arc::new(custom_slot);
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id.to_string(), Arc::clone(&slot));
+        // Start the watcher and wait for its initial tasks snapshot so event ordering is
+        // deterministic (no tasks frame interleaved with our probe flood).
+        let slot = state.slot(id);
+        let ready = wait_until(|| slot.events.last_seq() >= 1, Duration::from_secs(2)).await;
+        assert!(ready, "task watcher did not publish initial snapshot");
+
+        let app = crate::web::router(Arc::clone(&state));
+        let mut reader = TestSseReader::open(&app, &format!("/api/sessions/{id}/events?since=0")).await;
+        // Publish 20 probes in one synchronous burst: the 4-slot broadcast/ring buffers
+        // overflow and the forwarder sees Lagged with events evicted from the ring buffer.
+        for n in 1..=20u64 {
+            slot.events.publish(json!({"type": "probe", "n": n}));
+        }
+
+        let mut reset_seen = false;
+        let mut recovered = Vec::new();
+        for _ in 0..20 {
+            let (_, data) = reader.next_event().await;
+            match data["type"].as_str() {
+                Some("hello") => {
+                    if data["reset"] == true {
+                        reset_seen = true;
+                    }
+                }
+                Some("probe") => {
+                    let n = data["n"].as_u64().unwrap();
+                    if n >= 16 {
+                        recovered.push(n);
+                    }
+                    if n == 20 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(reset_seen, "lag past ring capacity must emit a hello reset frame");
+        assert_eq!(recovered, vec![17, 18, 19, 20], "suffix retained by the 4-event ring");
+
+        // A brand-new live event after recovery arrives on the same stream.
+        slot.events.publish(json!({"type": "probe", "n": 21}));
+        let live = loop {
+            let (_, data) = reader.next_event().await;
+            if data["type"] == "probe" {
+                break data;
+            }
+        };
+        assert_eq!(live["n"], 21);
     }
 }

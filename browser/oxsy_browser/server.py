@@ -44,7 +44,7 @@ from .chrome import (
 )
 from .control import CdpControl, ControlError
 from .engine import BrowserEngine, EngineError
-from .security import DomainPolicy, redact_obj, redact_text, secret_values
+from .security import DomainPolicy, redact_obj, redact_text, sanitize_traffic_payload, secret_values
 from .tabscope import TabScopeError
 from .traffic import TrafficCapture
 from .upload_registry import UploadRegistry
@@ -178,10 +178,18 @@ class Sidecar:
         self._started_at: float | None = None
         self._screencast_pinned = False
         self._screencast_prev_target: str | None = None
+        # Serializes stateful browser operations; lightweight control/HITL RPCs (view/input/
+        # takeover/screencast/bindings/ping) bypass this lock so a long action (e.g. wait) never
+        # blocks the human control channel.
+        self._browser_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------ plumbing
 
+    _SERIALIZED_METHODS = frozenset({"start", "stop", "state", "act"})
+
     def notify(self, method: str, params: dict) -> None:
+        if method in ("traffic", "traffic_ws"):
+            params = sanitize_traffic_payload(params, self._secrets)
         self._write_line({"method": method, "params": params})
 
     def redact(self, value: Any) -> Any:
@@ -193,6 +201,9 @@ class Sidecar:
 
     async def handle(self, method: str, params: dict) -> dict:
         try:
+            if method in self._SERIALIZED_METHODS:
+                async with self._browser_lock:
+                    return await self._dispatch(method, params)
             return await self._dispatch(method, params)
         except RpcError as exc:
             message = self.redact_text_value(str(exc))
@@ -309,9 +320,18 @@ class Sidecar:
         allow_domains = _string_list(params.get("allow_domains"), "allow_domains")
         block_domains = _string_list(params.get("block_domains"), "block_domains")
         block_private = bool(params.get("block_private", False))
+        allow_metadata = bool(params.get("allow_metadata", False))
+        upload_root = params.get("upload_root") or params.get("cwd") or os.getcwd()
         max_tabs = _coerce_int(params.get("max_tabs"), "max_tabs", default=16, lo=1, hi=1000)
-        policy = DomainPolicy(allow_domains=allow_domains, block_domains=block_domains, block_private=block_private)
+        policy = DomainPolicy(
+            allow_domains=allow_domains,
+            block_domains=block_domains,
+            block_private=block_private,
+            allow_metadata=allow_metadata,
+        )
         secrets = self._collect_secrets(params.get("sensitive_data"))
+        # Available immediately so traffic notifications emitted during startup are redacted.
+        self._secrets = secrets
 
         try:
             screenshot_path = Path(str(screenshot_dir)).expanduser().resolve()
@@ -394,7 +414,12 @@ class Sidecar:
                 await control.start()
                 await control.wait_connected(timeout=10.0)
             download_backend: str | Path = download_dir if (not external or stored_udd) else Path(DEFAULT_DOWNLOAD_DIR)
-            engine = BrowserEngine(screenshot_path, download_backend, upload_registry=upload_registry)
+            engine = BrowserEngine(
+                screenshot_path,
+                download_backend,
+                upload_registry=upload_registry,
+                upload_root=upload_root,
+            )
             await engine.attach(
                 emitted_cdp_url,
                 headless=headless,
@@ -412,6 +437,7 @@ class Sidecar:
                         owner_lookup=self.owner_for_target,
                         script_max_body_bytes=params.get("script_max_body_bytes"),
                         upload_registry=upload_registry,
+                        secrets=secrets,
                     )
                     await traffic.start()
                     await traffic.wait_ready(timeout=10.0)
@@ -443,6 +469,7 @@ class Sidecar:
                 terminate_process(chrome_proc)
             if temp_udd:
                 _remove_profile_dir(temp_udd)
+            self._secrets = {}
             message = str(exc) or f"failed to start browser: {type(exc).__name__}"
             raise RpcError(message) from exc
 
@@ -548,8 +575,9 @@ class Sidecar:
         engine = self._engine
         if engine is None or not engine.started:
             return {"bindings": []}
+        owner, tab_handle = self._owner_params(params)
         try:
-            return {"bindings": await engine.bindings()}
+            return {"bindings": await engine.bindings(owner=owner, tab_handle=tab_handle)}
         except EngineError as exc:
             raise RpcError(str(exc)) from exc
 
@@ -574,7 +602,9 @@ class Sidecar:
         if owner is not None:
             try:
                 state = await engine.owner_state(owner, tab_handle)
-                state["bindings"] = await engine.bindings()
+                # Enforce URL policy on the owner tab before returning any DOM state.
+                await engine.verify_target_url_policy(state.get("tab_id"), state.get("url") or "")
+                state["bindings"] = await engine.bindings(owner=owner, tab_handle=tab_handle)
             except EngineError as exc:
                 raise RpcError(str(exc)) from exc
             return self.redact(state)
@@ -610,6 +640,7 @@ class Sidecar:
                     result[key] = state[key]
         else:
             loc = await engine.get_location()
+            await engine.verify_url_policy(loc["url"])
             result["url"] = loc["url"]
             result["title"] = loc["title"]
             result["tabs"] = loc["tabs"]
@@ -845,6 +876,17 @@ class Sidecar:
                 message = await engine.evaluate_js(script)
                 return await self._act_result(engine, message, with_state=True, sensitive=True)
 
+            if action == "evaluate_js_raw":
+                script = params.get("script")
+                if not isinstance(script, str) or not script.strip():
+                    raise RpcError("evaluate_js_raw requires a non-empty 'script'")
+                message = await engine.evaluate_js_raw(
+                    script,
+                    max_chars=params.get("max_chars"),
+                    timeout_ms=params.get("timeout_ms"),
+                )
+                return await self._act_result(engine, message, with_state=False, sensitive=True)
+
             if action == "extract":
                 selector = params.get("selector")
                 if not isinstance(selector, str) or not selector.strip():
@@ -997,6 +1039,18 @@ class Sidecar:
 
     # ------------------------------------------------------------------ E4: view (live HITL page state + navigation)
 
+    async def _enforce_view_target_policy(self, engine: BrowserEngine, target_id: str | None) -> None:
+        """Validate a live-view tab URL against the URL policy (aborts to about:blank on block)."""
+        if not target_id:
+            return
+        scope = getattr(engine, "scope", None)
+        if scope is None:
+            return
+        try:
+            await scope._enforce_target_policy(target_id)
+        except TabScopeError as exc:
+            raise RpcError(str(exc)) from exc
+
     async def _view(self, params: dict) -> dict:
         if not isinstance(params, dict):
             raise RpcError("'params' must be a JSON object")
@@ -1059,6 +1113,7 @@ class Sidecar:
             if fresh is not None and tab_id not in [t["target_id"] for t in fresh]:
                 raise RpcError(f"tab target not found: {tab_id}")
             await self._focus_view_target(engine, tab_id, "view_activate_tab")
+            await self._enforce_view_target_policy(engine, tab_id)
             if control.screencast_active:
                 try:
                     await control.screencast_retarget(tab_id)
@@ -1068,6 +1123,7 @@ class Sidecar:
 
         if action == "new_tab":
             new_target_id = await self._view_new_tab(engine, control, norm_url or "about:blank")
+            await self._enforce_view_target_policy(engine, new_target_id)
             return await self._view_state(engine, control, selected_override=new_target_id)
 
         # Remaining actions act on a single resolved page target.
@@ -1085,6 +1141,7 @@ class Sidecar:
                 raise RpcError("navigate timed out") from exc
             await asyncio.sleep(0.6)
             await self._ensure_view_on_screen(engine, control, target_id)
+            await self._enforce_view_target_policy(engine, target_id)
             extra: dict[str, Any] = {}
             if isinstance(res, dict) and isinstance(res.get("errorText"), str) and res["errorText"]:
                 extra["warning"] = res["errorText"]
@@ -1121,6 +1178,7 @@ class Sidecar:
                 raise RpcError(f"{action} timed out") from exc
             await asyncio.sleep(0.4)
             await self._ensure_view_on_screen(engine, control, target_id)
+            await self._enforce_view_target_policy(engine, target_id)
             return await self._view_state(engine, control, preferred_target=target_id)
 
         if action == "reload":
@@ -1138,6 +1196,7 @@ class Sidecar:
                 raise RpcError("reload timed out") from exc
             await asyncio.sleep(0.4)
             await self._ensure_view_on_screen(engine, control, target_id)
+            await self._enforce_view_target_policy(engine, target_id)
             return await self._view_state(engine, control, preferred_target=target_id)
 
         # action == "close_tab"
@@ -1325,6 +1384,14 @@ class Sidecar:
             except Exception as exc:
                 logger.debug("view getNavigationHistory failed: %s", exc)
 
+        # Never return live-view state for a tab whose URL violates the policy.
+        enforce_target = (
+            active_target_id
+            if active_target_id in item_ids
+            else (focus_tid if focus_tid in item_ids else (item_ids[0] if item_ids else None))
+        )
+        if enforce_target:
+            await self._enforce_view_target_policy(engine, enforce_target)
         result: dict[str, Any] = {
             "ok": True,
             "running": True,
@@ -1584,14 +1651,17 @@ async def _serve(out) -> None:
 
     threading.Thread(target=_stdin_reader, daemon=True, name="oxsy-stdin").start()
 
-    current: dict[str, asyncio.Task | None] = {"task": None}
+    tasks: set[asyncio.Task] = set()
+
+    def _cancel_tasks() -> None:
+        for task in list(tasks):
+            if not task.done():
+                task.cancel()
 
     def _on_signal(signum: int) -> None:
         logger.info("received signal %s; shutting down", signum)
         shutdown.set()
-        task = current["task"]
-        if task is not None and not task.done():
-            task.cancel()
+        _cancel_tasks()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
@@ -1669,16 +1739,17 @@ async def _serve(out) -> None:
             break  # EOF on stdin
         if shutdown.is_set():
             break
-        task = asyncio.create_task(handle_line(line))
-        current["task"] = task
-        try:
-            await task
-        except asyncio.CancelledError:
-            if shutdown.is_set():
-                break
-            raise
-        finally:
-            current["task"] = None
+        if line.strip():
+            # Handle requests concurrently: stateful browser methods are serialized inside
+            # Sidecar.handle via _browser_lock, while HITL control RPCs (view/input/takeover/
+            # screencast/bindings) bypass it so a long `wait` action never blocks the user.
+            task = asyncio.create_task(handle_line(line))
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+
+    _cancel_tasks()
+    if tasks:
+        await asyncio.wait(list(tasks), timeout=5.0)
 
     # Graceful teardown: stop capture/control, disconnect browser-use, kill self-launched Chromium.
     try:

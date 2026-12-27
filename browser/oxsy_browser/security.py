@@ -1,16 +1,20 @@
-"""URL policy (SSRF / domain allow-block) and secret redaction helpers.
+"""URL policy (SSRF / domain allow-block), upload confinement and secret redaction helpers.
 
 Sidecar-side defense line (the Rust backend performs the same checks before
 calling the sidecar):
 
 * scheme allow-list: ``http``/``https`` only (``about:blank`` allowed where noted)
 * ``block_domains`` globs (blocklist takes precedence)
-* non-empty ``allow_domains``: the host must match one of them; an explicit
-  allow-list match also exempts the host from ``block_private`` so local test
-  targets can be allow-listed deliberately
+* non-empty ``allow_domains``: the host must match one of them
+* cloud metadata (``metadata.google.internal`` and ``169.254.0.0/16``) is always
+  blocked unless ``allow_metadata`` is explicitly enabled; an exact host in
+  ``allow_domains`` never opens metadata
 * ``block_private``: rejects private/loopback/link-local/unspecified literal IPs,
-  ``localhost`` / ``metadata.google.internal`` and any hostname that resolves
-  (``socket.getaddrinfo``) to one of those ranges (anti DNS-rebinding)
+  ``localhost`` and any hostname that resolves (``socket.getaddrinfo``) to one of
+  those ranges (anti DNS-rebinding). Only an **exact** hostname (no ``*`` wildcard)
+  in ``allow_domains`` exempts a host from ``block_private``; wildcard rules such
+  as ``*`` or ``*.example.com`` never bypass private/metadata SSRF protection.
+* DNS resolution failures/timeouts fail closed.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ import asyncio
 import fnmatch
 import ipaddress
 import socket
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -27,19 +32,22 @@ class UrlBlockedError(RuntimeError):
     """Raised when a URL violates the configured navigation policy."""
 
 
+# Private/loopback ranges blocked by block_private. 169.254.0.0/16 (cloud metadata /
+# link-local) is handled separately so only allow_metadata can open it.
 _BLOCKED_NETWORKS = (
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("169.254.0.0/16"),
     ipaddress.ip_network("0.0.0.0/32"),
     ipaddress.ip_network("::1/128"),
     ipaddress.ip_network("::/128"),
     ipaddress.ip_network("fc00::/7"),
     ipaddress.ip_network("fe80::/10"),
 )
-_BLOCKED_HOSTNAMES = frozenset({"localhost", "metadata.google.internal"})
+_METADATA_NETWORK = ipaddress.ip_network("169.254.0.0/16")
+_BLOCKED_HOSTNAMES = frozenset({"localhost"})
+_METADATA_HOSTNAMES = frozenset({"metadata.google.internal"})
 _DNS_TIMEOUT = 5.0
 
 
@@ -54,19 +62,37 @@ def _parse_ip(value: str):
         return None
 
 
+def _canonical_ips(ip) -> list:
+    candidates = [ip]
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        candidates.append(mapped)
+    sixtofour = getattr(ip, "sixtofour", None)
+    if sixtofour is not None:
+        candidates.append(sixtofour)
+    return candidates
+
+
 def is_private_ip(value: str) -> bool:
     """True when ``value`` is an IP in one of the blocked private/loopback ranges."""
     ip = _parse_ip(value)
     if ip is None:
         return False
-    candidates = [ip]
-    mapped = getattr(ip, "ipv4_mapped", None)
-    if mapped is not None:
-        candidates.append(mapped)
-    for candidate in candidates:
+    for candidate in _canonical_ips(ip):
         for network in _BLOCKED_NETWORKS:
             if candidate.version == network.version and candidate in network:
                 return True
+    return False
+
+
+def is_metadata_ip(value: str) -> bool:
+    """True when ``value`` is a cloud-metadata / link-local IP (169.254.0.0/16)."""
+    ip = _parse_ip(value)
+    if ip is None:
+        return False
+    for candidate in _canonical_ips(ip):
+        if candidate.version == _METADATA_NETWORK.version and candidate in _METADATA_NETWORK:
+            return True
     return False
 
 
@@ -93,6 +119,34 @@ def host_matches(pattern: str, host: str, url: str | None = None) -> bool:
     return False
 
 
+def _pattern_host(pattern: str) -> str:
+    pat = (pattern or "").strip().lower()
+    for prefix in ("http://", "https://"):
+        if pat.startswith(prefix):
+            pat = pat[len(prefix) :]
+            break
+    pat = pat.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if pat.startswith("[") and "]" in pat:
+        return pat[1 : pat.index("]")]
+    if pat.count(":") == 1:
+        pat = pat.split(":", 1)[0]
+    return pat.rstrip(".")
+
+
+def is_exact_allow_host(host: str, allow_domains: list[str]) -> bool:
+    """True when ``host`` exactly equals a non-wildcard ``allow_domains`` entry."""
+    normalized = _normalize_host(host)
+    if not normalized:
+        return False
+    for pattern in allow_domains or []:
+        pat = (pattern or "").strip()
+        if not pat or "*" in pat or "?" in pat or "[" in pat:
+            continue
+        if _pattern_host(pat) == normalized:
+            return True
+    return False
+
+
 def _resolve_host(host: str) -> list[str]:
     infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
     addresses: list[str] = []
@@ -109,15 +163,22 @@ def _resolve_host(host: str) -> list[str]:
 class DomainPolicy:
     """Navigation policy built from ``start`` params."""
 
-    def __init__(self, allow_domains: Any = None, block_domains: Any = None, block_private: Any = False):
+    def __init__(
+        self,
+        allow_domains: Any = None,
+        block_domains: Any = None,
+        block_private: Any = False,
+        allow_metadata: Any = False,
+    ):
         self.allow_domains = [str(x).strip() for x in (allow_domains or []) if str(x).strip()]
         self.block_domains = [str(x).strip() for x in (block_domains or []) if str(x).strip()]
         self.block_private = bool(block_private)
+        self.allow_metadata = bool(allow_metadata)
 
     @property
     def active(self) -> bool:
         """True when any rule beyond the scheme allow-list is configured."""
-        return bool(self.allow_domains or self.block_domains or self.block_private)
+        return bool(self.allow_domains or self.block_domains or self.block_private or self.allow_metadata)
 
     def _allowed(self, url: str, host: str) -> bool:
         return any(host_matches(pattern, host, url) for pattern in self.allow_domains)
@@ -147,6 +208,10 @@ class DomainPolicy:
             raise UrlBlockedError("URL has no host")
         return raw, host
 
+    @staticmethod
+    def _is_metadata_hostname(host: str) -> bool:
+        return host in _METADATA_HOSTNAMES or host.endswith(".metadata.google.internal")
+
     def validate_sync(self, url: Any, *, allow_about_blank: bool = False) -> str:
         """Checks that do not need DNS (scheme, blocklist, allow-list, literal IPs)."""
         raw, host = self.check_scheme(url, allow_about_blank=allow_about_blank)
@@ -158,7 +223,15 @@ class DomainPolicy:
         allowed = self._allowed(raw, host)
         if self.allow_domains and not allowed:
             raise UrlBlockedError(f"host '{host}' is not in allow_domains")
-        if self.block_private and not allowed:
+        exact_allowed = is_exact_allow_host(host, self.allow_domains)
+        # Cloud metadata is always blocked unless allow_metadata is explicitly enabled;
+        # an exact allow_domains entry never opens metadata.
+        if not self.allow_metadata:
+            if self._is_metadata_hostname(host):
+                raise UrlBlockedError(f"cloud metadata hostname '{host}' is blocked")
+            if is_metadata_ip(host):
+                raise UrlBlockedError(f"cloud metadata address '{host}' is blocked")
+        if self.block_private and not exact_allowed:
             if host in _BLOCKED_HOSTNAMES:
                 raise UrlBlockedError(f"host '{host}' is a local/private address (block_private)")
             if _parse_ip(host) is not None and is_private_ip(host):
@@ -166,13 +239,16 @@ class DomainPolicy:
         return raw
 
     async def validate_url(self, url: Any, *, allow_about_blank: bool = False) -> str:
-        """Full validation, including DNS resolution when ``block_private`` applies."""
+        """Full validation, including DNS resolution checks (fail closed)."""
         raw = self.validate_sync(url, allow_about_blank=allow_about_blank)
         if raw == "about:blank":
             return raw
         host = _normalize_host(urlparse(raw).hostname or "")
-        allowed = self._allowed(raw, host)
-        if self.block_private and not allowed and _parse_ip(host) is None:
+        exact_allowed = is_exact_allow_host(host, self.allow_domains)
+        need_dns = _parse_ip(host) is None and (
+            (self.block_private and not exact_allowed) or not self.allow_metadata
+        )
+        if need_dns:
             try:
                 addresses = await asyncio.wait_for(
                     asyncio.get_running_loop().run_in_executor(None, _resolve_host, host),
@@ -185,11 +261,97 @@ class DomainPolicy:
             if not addresses:
                 raise UrlBlockedError(f"DNS resolution returned no addresses for host '{host}'")
             for address in addresses:
-                if is_private_ip(address):
+                if not self.allow_metadata and is_metadata_ip(address):
+                    raise UrlBlockedError(
+                        f"host '{host}' resolves to blocked metadata address '{address}'"
+                    )
+                if self.block_private and not exact_allowed and is_private_ip(address):
                     raise UrlBlockedError(
                         f"host '{host}' resolves to blocked private address '{address}' (block_private)"
                     )
         return raw
+
+
+# --------------------------------------------------------------------------- upload confinement
+
+_SENSITIVE_UPLOAD_COMPONENTS = frozenset(
+    {
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".docker",
+        ".git",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".git-credentials",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "authorized_keys",
+        "known_hosts",
+        "credentials",
+        "credentials.json",
+        "secrets.json",
+        "master.key",
+    }
+)
+
+
+def is_sensitive_upload_component(name: str) -> bool:
+    lower = (name or "").strip().lower()
+    if not lower:
+        return False
+    if lower.startswith(".env"):
+        return True
+    return lower in _SENSITIVE_UPLOAD_COMPONENTS
+
+
+def validate_upload_paths(file_paths: Any, upload_root: str | Path | None) -> list[str]:
+    """Resolve and validate ``upload_file`` paths against the allowed root directory.
+
+    Every path must canonicalize (symlinks resolved) to a regular file inside
+    ``upload_root`` and must not contain sensitive path components (``.ssh``, ``.env``,
+    private keys, ...). Raises ``ValueError`` on rejection.
+    """
+    if not isinstance(file_paths, (list, tuple)) or not file_paths:
+        raise ValueError("upload_file requires a non-empty 'file_paths' list")
+    if upload_root is None or not str(upload_root).strip():
+        raise ValueError("upload_file is disabled: upload_root is not configured")
+    try:
+        root = Path(str(upload_root)).expanduser().resolve(strict=True)
+    except Exception as exc:
+        raise ValueError(f"upload_root is not accessible: {exc}") from exc
+    if not root.is_dir():
+        raise ValueError("upload_root is not a directory")
+    resolved_paths: list[str] = []
+    for raw in file_paths:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"invalid file path: {raw!r}")
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        try:
+            resolved = candidate.resolve(strict=True)
+        except FileNotFoundError:
+            raise ValueError(f"file not found: {raw}") from None
+        except Exception as exc:
+            raise ValueError(f"cannot resolve file path {raw!r}: {exc}") from exc
+        if not resolved.is_file():
+            raise ValueError(f"not a regular file: {raw}")
+        try:
+            inside = resolved.is_relative_to(root)
+        except AttributeError:  # pragma: no cover - Python < 3.9
+            inside = str(resolved).startswith(str(root) + str(Path.sep)) or resolved == root
+        if not inside:
+            raise ValueError(f"path escapes the allowed upload directory: {raw}")
+        for part in resolved.parts:
+            if is_sensitive_upload_component(part):
+                raise ValueError(f"sensitive path component '{part}' is not allowed: {raw}")
+        resolved_paths.append(str(resolved))
+    return resolved_paths
 
 
 # --------------------------------------------------------------------------- secret redaction
@@ -221,3 +383,54 @@ def redact_obj(obj: Any, values: list[str]) -> Any:
     if isinstance(obj, dict):
         return {key: redact_obj(value, values) for key, value in obj.items()}
     return obj
+
+
+SENSITIVE_TRAFFIC_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "x-auth-token",
+        "x-access-token",
+        "api-key",
+    }
+)
+REDACTED_VALUE = "***"
+
+
+def sanitize_traffic_headers(headers: Any) -> Any:
+    """Mask credential-bearing HTTP headers (Authorization/Cookie/Set-Cookie/...)."""
+    if not isinstance(headers, dict):
+        return headers
+    out: dict[str, Any] = {}
+    for key, value in headers.items():
+        name = str(key)
+        if name.strip().lower() in SENSITIVE_TRAFFIC_HEADERS:
+            out[name] = REDACTED_VALUE
+        else:
+            out[name] = value
+    return out
+
+
+def sanitize_traffic_payload(payload: Any, secrets: dict[str, str] | None = None) -> Any:
+    """Redact configured secret values and sensitive headers in a traffic notification."""
+    values = secret_values(secrets) if isinstance(secrets, dict) else []
+
+    def walk(obj: Any, key: str | None = None) -> Any:
+        if isinstance(obj, dict):
+            if key == "headers":
+                sanitized = sanitize_traffic_headers(obj)
+                return {
+                    k: (redact_text(v, values) if isinstance(v, str) else walk(v, str(k)))
+                    for k, v in sanitized.items()
+                }
+            return {k: walk(v, str(k)) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [walk(item) for item in obj]
+        if isinstance(obj, str):
+            return redact_text(obj, values)
+        return obj
+
+    return walk(payload)

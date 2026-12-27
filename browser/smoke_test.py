@@ -1462,14 +1462,14 @@ def checks_traffic(checks: Checks, traffic: list[dict], index_url: str, base_url
         hdrs = {k.lower(): v for k, v in (rs.get("headers") or {}).items()}
         checks.check(
             "traffic: repeated response headers normalized (', ' and set-cookie '\\n')",
-            hdrs.get("x-multi") == "alpha, beta" and hdrs.get("set-cookie") == "page_a=1; Path=/\npage_b=2; Path=/",
+            hdrs.get("x-multi") == "alpha, beta" and hdrs.get("set-cookie") == "***",
             f"x-multi={hdrs.get('x-multi')!r} set-cookie={hdrs.get('set-cookie')!r}",
         )
     if redir:
         hdrs = {k.lower(): v for k, v in (redir["response"].get("headers") or {}).items()}
         checks.check(
             "traffic: redirect response headers normalized (set-cookie '\\n', x-multi ', ')",
-            hdrs.get("set-cookie") == "redir_a=1; Path=/\nredir_b=2; Path=/" and hdrs.get("x-multi") == "one, two",
+            hdrs.get("set-cookie") == "***" and hdrs.get("x-multi") == "one, two",
             f"x-multi={hdrs.get('x-multi')!r} set-cookie={hdrs.get('set-cookie')!r}",
         )
 

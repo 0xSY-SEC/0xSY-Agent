@@ -766,6 +766,11 @@ export function parseSseFrame(frame: string): SseEvent | null {
 export interface SessionEventsOptions {
   /** Resume cursor: replays buffered events with `seq > since`, then live. Omit for live-only. */
   since?: number | null;
+  /**
+   * Last observed server event-log epoch. Forwarded as `?epoch=...` so the server sets
+   * `hello.reset` when the backend restarted (new epoch) even if `since` still fits the new log.
+   */
+  epoch?: string | null;
   signal?: AbortSignal;
   /** Called for each parsed event with its sequence number (from JSON `seq` or the SSE `id:` line). */
   onEvent: (event: SseEvent, seq: number | null) => void;
@@ -776,14 +781,20 @@ export interface SessionEventsOptions {
 }
 
 /**
- * Open the long-lived session event stream (`GET /sessions/{id}/events[?since=N]`) and dispatch
- * parsed events until the stream ends, errors, or `signal` aborts. Resolves when the server closes
- * the stream cleanly; rejects on fetch/stream errors (rethrow of the error passed to `onError`).
+ * Open the long-lived session event stream (`GET /sessions/{id}/events[?since=N&epoch=E]`) and
+ * dispatch parsed events until the stream ends, errors, or `signal` aborts. Resolves when the
+ * server closes the stream cleanly; rejects on fetch/stream errors (rethrow of the error passed to
+ * `onError`).
  */
 export async function openSessionEvents(sessionId: string, options: SessionEventsOptions): Promise<void> {
-  const { since, signal, onEvent, onOpen, onError } = options;
+  const { since, epoch, signal, onEvent, onOpen, onError } = options;
   const cursor = typeof since === "number" && Number.isFinite(since) ? Math.max(0, Math.floor(since)) : null;
-  const query = cursor !== null ? `?since=${cursor}` : "";
+  const params = new URLSearchParams();
+  if (cursor !== null) params.set("since", String(cursor));
+  const epochValue = typeof epoch === "string" ? epoch.trim() : "";
+  if (epochValue) params.set("epoch", epochValue);
+  const encodedParams = params.toString();
+  const query = encodedParams ? `?${encodedParams}` : "";
 
   let res: Response;
   try {

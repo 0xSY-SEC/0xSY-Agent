@@ -23,10 +23,13 @@ use super::{
     BodyEncoding, TrafficBody, TrafficStore, base64_decode, base64_encode, build_body_for_limit,
     is_textual_mime,
 };
-use crate::browser::policy::{BrowserPolicyConfig, check_url_policy_async, parse_url_parts};
+use crate::browser::policy::{
+    BrowserPolicyConfig, check_url_policy_async, parse_url_parts, resolve_url_policy_async,
+};
 use crate::browser::pool::BrowserPool;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -354,6 +357,18 @@ fn resolve_input(
         ),
         None => None,
     };
+    // Cross-project isolation: a caller scoped to project A cannot replay a traffic entry owned
+    // by project B by referencing its id. (Unscoped CLI callers without project_id may still.)
+    if let (Some(entry), Some(req_project)) = (orig.as_ref(), input.project_id.as_deref()) {
+        if let Some(orig_project) = entry.summary.project_id.as_deref().filter(|p| !p.is_empty()) {
+            if orig_project != req_project {
+                return Err(ReplayError::forbidden(format!(
+                    "cross-project traffic access denied: entry {} belongs to project `{orig_project}`",
+                    entry.summary.id
+                )));
+            }
+        }
+    }
 
     let url = match input.url.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
         Some(u) => u.to_string(),
@@ -594,27 +609,54 @@ async fn validate_redirect_target(
     Ok(next)
 }
 
-async fn execute_reqwest(
-    pool: &Arc<BrowserPool>,
-    resolved: ResolvedReplay,
-) -> Result<ReplaySuccess, ReplayError> {
+fn build_replay_client(
+    insecure_tls: bool,
+    timeout_ms: u64,
+    pins: &[(String, Vec<SocketAddr>)],
+) -> Result<reqwest::Client, ReplayError> {
     // Always disable reqwest's automatic redirects: redirects are followed manually below so
     // every hop target is re-validated against the SSRF/domain policy.
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_millis(resolved.timeout_ms))
+        .timeout(Duration::from_millis(timeout_ms))
         .no_proxy();
-    if resolved.insecure_tls {
+    if insecure_tls {
         builder = builder.danger_accept_invalid_certs(true);
     }
-    let client = builder
+    // Pin each hostname to the exact addresses already validated by the policy, so the connection
+    // cannot be re-pointed by a second DNS lookup (DNS rebinding TOCTOU).
+    for (host, addrs) in pins {
+        if !addrs.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+    }
+    builder
         .build()
-        .map_err(|e| ReplayError::internal(format!("failed to build HTTP client: {e}")))?;
+        .map_err(|e| ReplayError::internal(format!("failed to build HTTP client: {e}")))
+}
 
+async fn execute_reqwest(
+    pool: &Arc<BrowserPool>,
+    resolved: ResolvedReplay,
+) -> Result<ReplaySuccess, ReplayError> {
     let policy = pool.policy_config();
     let deadline = Instant::now() + Duration::from_millis(resolved.timeout_ms);
     let mut current_url = reqwest::Url::parse(resolved.url.trim())
         .map_err(|e| ReplayError::bad_request(format!("invalid `url`: {e}")))?;
+    let mut pins: Vec<(String, Vec<SocketAddr>)> = Vec::new();
+    let initial_addrs = resolve_url_policy_async(
+        current_url.as_str(),
+        &policy,
+        policy.block_private,
+    )
+    .await
+    .map_err(|reason| ReplayError::forbidden(format!("blocked by policy: {reason}")))?;
+    if let Some(host) = current_url.host_str() {
+        if !initial_addrs.is_empty() {
+            pins.push((host.to_string(), initial_addrs));
+        }
+    }
+    let mut client = build_replay_client(resolved.insecure_tls, resolved.timeout_ms, &pins)?;
     let mut current_method = reqwest::Method::from_bytes(resolved.method.as_bytes())
         .map_err(|_| ReplayError::bad_request("invalid HTTP method"))?;
     let mut current_headers = resolved.headers.clone();
@@ -661,6 +703,28 @@ async fn execute_reqwest(
                     )));
                 }
                 let next_url = validate_redirect_target(&current_url, &location, &policy).await?;
+                // Resolve + pin the redirect target too (validated addresses from the same
+                // strict policy pass that cleared the hop).
+                let next_addrs = resolve_url_policy_async(
+                    next_url.as_str(),
+                    &policy,
+                    policy.block_private,
+                )
+                .await
+                .map_err(|reason| {
+                    ReplayError::forbidden(format!("blocked by policy on redirect: {reason}"))
+                })?;
+                if let Some(next_host) = next_url.host_str() {
+                    if !next_addrs.is_empty() {
+                        pins.retain(|(h, _)| !h.eq_ignore_ascii_case(next_host));
+                        pins.push((next_host.to_string(), next_addrs));
+                        client = build_replay_client(
+                            resolved.insecure_tls,
+                            resolved.timeout_ms,
+                            &pins,
+                        )?;
+                    }
+                }
                 // Standard redirect semantics: 307/308 preserve method + body; 303 switches to
                 // GET (except HEAD); 301/302 switch POST to GET.
                 let code = status.as_u16();
@@ -791,15 +855,21 @@ async fn execute_reqwest(
 /// Build the in-page `fetch` script. `redirect: "manual"` prevents the browser from silently
 /// following redirects past the SSRF policy (an opaque redirect response is reported as a
 /// policy error instead; callers that need redirects should use `via: "reqwest"`).
+///
+/// The response body is truncated to `max_body_bytes` inside the script (marking
+/// `body_truncated` and keeping the original `body_bytes` length) so large responses never hit
+/// the 10k `evaluate_js` cap or an RPC size limit.
 fn browser_fetch_script(
     url: &str,
     method: &str,
     headers: &BTreeMap<String, String>,
     body: Option<&ResolvedBody>,
+    max_body_bytes: usize,
 ) -> String {
     let url_lit = serde_json::to_string(url).unwrap_or_default();
     let method_lit = serde_json::to_string(method).unwrap_or_default();
     let headers_lit = serde_json::to_string(headers).unwrap_or_else(|_| "{}".into());
+    let cap = max_body_bytes.max(1);
     let (body_lit, body_is_base64) = match body {
         None => ("null".to_string(), false),
         Some(b) if b.encoding == BodyEncoding::Text && std::str::from_utf8(&b.bytes).is_ok() => {
@@ -812,7 +882,7 @@ fn browser_fetch_script(
         ),
     };
     format!(
-        r#"(async () => {{ try {{ const __b = {body_lit}; const __b64 = {body_is_base64}; const __init = {{ method: {method_lit}, headers: {headers_lit}, credentials: "include", redirect: "manual" }}; if (__b !== null) __init.body = __b64 ? Uint8Array.from(atob(__b), c => c.charCodeAt(0)) : __b; const r = await fetch({url_lit}, __init); if (r.type === "opaqueredirect" || (r.status === 0 && r.type !== "opaque")) {{ return JSON.stringify({{ ok: false, redirect: true, error: "redirect blocked: browser replay cannot validate redirect targets; use via=reqwest" }}); }} const buf = await r.arrayBuffer(); const u8 = new Uint8Array(buf); let bin = ""; for (let i = 0; i < u8.length; i += 32768) {{ bin += String.fromCharCode.apply(null, u8.subarray(i, i + 32768)); }} const hs = {{}}; r.headers.forEach((v, k) => {{ hs[k] = hs[k] ? (hs[k] + ", " + v) : v; }}); return JSON.stringify({{ ok: true, status: r.status, status_text: r.statusText || "", headers: hs, body_base64: btoa(bin) }}); }} catch (e) {{ return JSON.stringify({{ ok: false, error: String((e && e.message) ? e.message : e) }}); }} }})()"#
+        r#"(async () => {{ try {{ const __b = {body_lit}; const __b64 = {body_is_base64}; const __cap = {cap}; const __init = {{ method: {method_lit}, headers: {headers_lit}, credentials: "include", redirect: "manual" }}; if (__b !== null) __init.body = __b64 ? Uint8Array.from(atob(__b), c => c.charCodeAt(0)) : __b; const r = await fetch({url_lit}, __init); if (r.type === "opaqueredirect" || (r.status === 0 && r.type !== "opaque")) {{ return JSON.stringify({{ ok: false, redirect: true, error: "redirect blocked: browser replay cannot validate redirect targets; use via=reqwest" }}); }} const buf = await r.arrayBuffer(); const full = new Uint8Array(buf); const fullLen = full.length; const truncated = fullLen > __cap; const u8 = truncated ? full.subarray(0, __cap) : full; let bin = ""; for (let i = 0; i < u8.length; i += 32768) {{ bin += String.fromCharCode.apply(null, u8.subarray(i, i + 32768)); }} const hs = {{}}; r.headers.forEach((v, k) => {{ hs[k] = hs[k] ? (hs[k] + ", " + v) : v; }}); return JSON.stringify({{ ok: true, status: r.status, status_text: r.statusText || "", headers: hs, body_base64: btoa(bin), body_truncated: truncated, body_bytes: fullLen }}); }} catch (e) {{ return JSON.stringify({{ ok: false, error: String((e && e.message) ? e.message : e) }}); }} }})()"#
     )
 }
 
@@ -829,19 +899,28 @@ async fn execute_in_browser(
         .map_err(|msg| ReplayError { status: 409, message: msg })?;
     inst.manager.touch_last_used();
 
+    let max_body_bytes = pool.traffic_store().config().max_body_bytes.max(1);
     let script = browser_fetch_script(
         &resolved.url,
         &resolved.method,
         &resolved.headers,
         resolved.body.as_ref(),
+        max_body_bytes,
     );
 
     let start = Instant::now();
+    // Dedicated evaluate_js_raw action: no 10k truncation, bounded by max_chars, and the
+    // timeout_ms budget is passed through to _runtime_evaluate; the Rust timeout adds margin.
     let res = inst
         .manager
         .request(
             "act",
-            json!({"action": "evaluate_js", "script": script}),
+            json!({
+                "action": "evaluate_js_raw",
+                "script": script,
+                "max_chars": max_body_bytes.saturating_mul(2).saturating_add(65_536),
+                "timeout_ms": resolved.timeout_ms,
+            }),
             Some(Duration::from_millis(resolved.timeout_ms.saturating_add(15_000))),
         )
         .await
@@ -907,14 +986,21 @@ async fn execute_in_browser(
     let b64 = obj.get("body_base64").and_then(Value::as_str).unwrap_or("");
     let bytes = base64_decode(b64)
         .map_err(|e| ReplayError::bad_gateway(format!("invalid base64 body from browser fetch: {e}")))?;
-    let full_body_bytes = bytes.len() as u64;
+    let body_truncated = obj
+        .get("body_truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let full_body_bytes = obj
+        .get("body_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(bytes.len() as u64);
     let (body_text, enc) = bytes_to_text_or_base64(&bytes, content_type.as_deref());
     let max_body = pool.traffic_store().config().max_body_bytes;
     let resp_body = build_body_for_limit(
         resp_headers.clone(),
         Some(body_text),
         enc,
-        false,
+        body_truncated,
         false,
         false,
         max_body,
@@ -1043,10 +1129,86 @@ mod tests {
             "POST",
             &BTreeMap::from([("X-Test".to_string(), "1".to_string())]),
             None,
+            4096,
         );
         assert!(script.contains("redirect: \"manual\""), "{script}");
         assert!(script.contains("opaqueredirect"), "{script}");
         assert!(script.contains("credentials: \"include\""), "{script}");
         assert!(script.contains("fetch(\"http://example.com/api\""), "{script}");
+        assert!(script.contains("const __cap = 4096"), "{script}");
+        assert!(script.contains("body_truncated"), "{script}");
+        assert!(script.contains("body_bytes"), "{script}");
+    }
+
+    #[tokio::test]
+    async fn browser_replay_large_response_is_not_truncated_to_10k_or_502() {
+        use crate::browser::fake::FakeSidecar;
+        use crate::traffic::TrafficConfig;
+        let fake = FakeSidecar::new("replay-large-browser");
+        let mut cfg = fake.config();
+        cfg.policy.block_private = false;
+        let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+        let root = std::env::temp_dir().join(format!("oxsy-replay-large-{}", uuid::Uuid::new_v4()));
+        let pool = Arc::new(BrowserPool::new(
+            cfg,
+            traffic,
+            root.join("profiles"),
+            root.join("shots"),
+        ));
+        let input = parse_replay_input(&json!({
+            "url": "http://large-fetch.test/big",
+            "via": "browser",
+            "timeout_ms": 5000
+        }))
+        .unwrap();
+        let res = execute_replay(&pool, &input).await.expect("large browser replay must not 502");
+        let body = res.response_json["body"].as_str().unwrap_or("");
+        assert!(body.len() > 20_000, "body truncated: {} chars", body.len());
+        assert!(body.contains("XXXX"));
+        assert_eq!(res.response_json["body_truncated"], false);
+        assert_eq!(res.response_json["status"], 200);
+        if let Some(inst) = pool.most_recent_instance() {
+            inst.manager.shutdown().await;
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cross_project_replay_by_id_is_rejected() {
+        use crate::traffic::TrafficConfig;
+        let store = crate::traffic::TrafficStore::new(TrafficConfig::default());
+        store.handle_notification_for_project(
+            &json!({
+                "key": "k1", "phase": "request",
+                "request": {"method": "GET", "url": "http://127.0.0.1:1/private-a", "headers": {}, "timestamp_ms": 1}
+            }),
+            Some("s1"), Some("s1"), Some("proj-a"),
+        );
+        store.handle_notification_for_project(
+            &json!({
+                "key": "k1", "phase": "response",
+                "response": {"status": 200, "status_text": "OK", "headers": {}, "body": "ok", "body_encoding": "text", "body_bytes": 2, "resource_type": "Document", "timing": {"ttfb_ms": 1.0, "duration_ms": 2.0, "started_at_ms": 1}}
+            }),
+            Some("s1"), Some("s1"), Some("proj-a"),
+        );
+        let rows = store.query(&crate::traffic::TrafficFilter::default());
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let id = rows[0].id;
+        // Another project attempting to replay by id is denied before any request is sent.
+        let input = parse_replay_input(&json!({
+            "id": id, "project_id": "proj-b", "url": "http://127.0.0.1:1/private-a"
+        })).unwrap();
+        let err = match resolve_input(&input, &store) {
+            Err(err) => err,
+            Ok(_) => panic!("expected cross-project replay rejection"),
+        };
+        assert_eq!(err.status, 403, "{err}");
+        assert!(err.message.contains("cross-project"), "{err}");
+        // Same project is allowed.
+        let ok = parse_replay_input(&json!({
+            "id": id, "project_id": "proj-a", "url": "http://127.0.0.1:1/private-a"
+        })).unwrap();
+        let resolved = resolve_input(&ok, &store).unwrap();
+        assert_eq!(resolved.url, "http://127.0.0.1:1/private-a");
     }
 }

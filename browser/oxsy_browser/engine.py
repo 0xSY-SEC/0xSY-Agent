@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from .security import DomainPolicy, UrlBlockedError
+from .security import DomainPolicy, UrlBlockedError, validate_upload_paths
 from .state_summary import (
     MAX_FIND_LIMIT,
     compact_elements,
@@ -164,10 +164,12 @@ class BrowserEngine:
         screenshot_dir: str | Path,
         download_dir: str | Path | None = None,
         upload_registry: Any | None = None,
+        upload_root: str | Path | None = None,
     ):
         self.screenshot_dir = Path(screenshot_dir).expanduser().resolve()
         self.screenshot_dir.mkdir(parents=True, exist_ok=True)
         self._upload_registry = upload_registry
+        self.upload_root = upload_root
         if download_dir is not None:
             self.download_dir = Path(download_dir).expanduser().resolve()
         else:
@@ -251,6 +253,7 @@ class BrowserEngine:
             download_dir=self.download_dir,
             max_tabs=max_tabs,
             upload_registry=self._upload_registry,
+            upload_root=self.upload_root,
         )
         logger.info("browser-use attached to %s in %.2fs (max_tabs=%d)", cdp_url, time.monotonic() - started, max_tabs)
 
@@ -310,11 +313,11 @@ class BrowserEngine:
         except TabScopeError as exc:
             raise EngineError(str(exc)) from exc
 
-    async def bindings(self) -> list[dict[str, Any]]:
+    async def bindings(self, owner: str | None = None, tab_handle: str | None = None) -> list[dict[str, Any]]:
         if self.scope is None:
             return []
         try:
-            return await self.scope.bindings()
+            return await self.scope.bindings(owner=owner, tab_handle=tab_handle)
         except TabScopeError as exc:
             raise EngineError(str(exc)) from exc
 
@@ -525,6 +528,16 @@ class BrowserEngine:
         """Validate a URL already reported in a fresh state capture (no extra CDP round-trip)."""
         await self._validate_or_abort(url)
 
+    async def verify_target_url_policy(self, target_id: str | None, url: str) -> None:
+        """Validate a specific owner tab URL; aborts that tab to about:blank on violation."""
+        if self.scope is not None and target_id:
+            try:
+                await self.scope._check_target_url(target_id, url)
+            except TabScopeError as exc:
+                raise EngineError(str(exc)) from exc
+            return
+        await self._validate_or_abort(url)
+
     async def validate_target_url(self, url: Any) -> str:
         """Pre-navigation validation for navigate/new_tab/download URLs."""
         try:
@@ -584,6 +597,8 @@ class BrowserEngine:
                 url = fresh["url"]
             if fresh.get("title"):
                 title = fresh["title"]
+        # Never return DOM state for a page whose URL violates the policy (aborts to about:blank).
+        await self._validate_or_abort(url)
         tabs = await self.get_tabs()
 
         result: dict[str, Any] = {"url": url, "title": title, "tabs": tabs}
@@ -1011,16 +1026,10 @@ class BrowserEngine:
 
     async def upload_file(self, index: int, file_paths: Any) -> str:
         session = self._require_session()
-        if not isinstance(file_paths, list) or not file_paths:
-            raise EngineError("upload_file requires a non-empty 'file_paths' list")
-        resolved: list[str] = []
-        for raw in file_paths:
-            if not isinstance(raw, str) or not raw.strip():
-                raise EngineError(f"invalid file path: {raw!r}")
-            path = Path(raw).expanduser().resolve()
-            if not path.is_file():
-                raise EngineError(f"file not found: {raw}")
-            resolved.append(str(path))
+        try:
+            resolved = validate_upload_paths(file_paths, self.upload_root)
+        except ValueError as exc:
+            raise EngineError(str(exc)) from exc
         node = await self._require_element(index)
         try:
             cdp_session = await session.cdp_client_for_node(node)
@@ -1061,6 +1070,46 @@ class BrowserEngine:
         if len(text) > MAX_EVAL_CHARS:
             text = text[:MAX_EVAL_CHARS]
         await self._enforce_url_policy()
+        return text
+
+    async def evaluate_js_raw(
+        self,
+        script: str,
+        *,
+        max_chars: int | None = None,
+        timeout_ms: float | None = None,
+    ) -> str:
+        """Dedicated replay RPC: evaluate JS without the 10k evaluate_js truncation.
+
+        The caller supplies a byte cap (``max_chars``) and the browser replay script itself
+        truncates large response bodies to ``max_body_bytes`` (marking ``body_truncated``), so
+        the returned text stays bounded and valid JSON.
+        """
+        self._require_session()
+        if not isinstance(script, str) or not script.strip():
+            raise EngineError("evaluate_js_raw requires a non-empty 'script'")
+        cap = 8 * 1024 * 1024 if max_chars is None else int(max_chars)
+        cap = max(1, min(cap, 32 * 1024 * 1024))
+        timeout = 30.0
+        if timeout_ms is not None:
+            try:
+                timeout = max(0.05, min(float(timeout_ms) / 1000.0, 300.0))
+            except (TypeError, ValueError) as exc:
+                raise EngineError(f"evaluate_js_raw 'timeout_ms' must be a number, got {timeout_ms!r}") from exc
+        value = await self._runtime_evaluate(script, await_promise=True, timeout=timeout)
+        if isinstance(value, str):
+            text = value
+        else:
+            try:
+                text = json.dumps(value, ensure_ascii=False)
+            except (TypeError, ValueError):
+                text = json.dumps(str(value), ensure_ascii=False)
+        truncated = len(text) > cap
+        if truncated:
+            text = text[:cap]
+        await self._enforce_url_policy()
+        if truncated:
+            return text
         return text
 
     async def extract(self, selector: str, attribute: str | None = None, limit: Any = 50) -> str:

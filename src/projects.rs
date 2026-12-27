@@ -554,24 +554,39 @@ fn normalize_default_cwd(default_cwd: &Path) -> String {
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    write_atomic_with(path, content, |from, to| std::fs::rename(from, to))
+}
+
+/// Shared atomic-write core with an injectable rename operation (for deterministic tests).
+/// Retries only the rename; the destination is never deleted, so a failed write leaves the
+/// previous file intact and cleans up the temporary file.
+fn write_atomic_with<F>(path: &Path, content: &[u8], mut rename: F) -> std::io::Result<()>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    const ATTEMPTS: u32 = 5;
     let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(format!(".{}.{}.tmp", std::process::id(), counter));
     let tmp = path.with_file_name(tmp_name);
-    std::fs::write(&tmp, content)?;
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = std::fs::remove_file(path);
-            match std::fs::rename(&tmp, path) {
-                Ok(()) => Ok(()),
-                Err(err) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    Err(err)
+    if let Err(err) = std::fs::write(&tmp, content) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let mut last_err = None;
+    for attempt in 0..ATTEMPTS {
+        match rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(5 * u64::from(attempt + 1)));
                 }
             }
         }
     }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
 }
 
 /// Summary of a [`migrate_legacy_sessions`] run.
@@ -1041,5 +1056,35 @@ mod tests {
             store.project_for_session(&session_dir, dangling).as_deref(),
             Some(default.id.as_str())
         );
+    }
+
+    #[test]
+    fn write_atomic_failure_keeps_existing_projects_file_and_cleans_temp() {
+        let dir = TempDir::new("projects-atomic-failure");
+        let path = dir.path().join("projects.json");
+        std::fs::write(&path, b"{\"version\":1,\"projects\":[]}").unwrap();
+
+        let err = write_atomic_with(&path, b"{\"version\":2}", |_from, _to| {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename denied"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{\"version\":1,\"projects\":[]}",
+            "failed write must keep the previous file content"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files must be cleaned up: {leftovers:?}");
+
+        // Real write still succeeds.
+        write_atomic(&path, b"{\"version\":2}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"version\":2}");
     }
 }

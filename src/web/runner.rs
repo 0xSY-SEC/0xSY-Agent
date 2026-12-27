@@ -322,7 +322,12 @@ pub(crate) fn sync_ctx_with_runtime_config_checked(
         Some(old) => apply_config_diff_to_ctx(state, ctx, old, &current),
         None => Ok(()),
     };
-    slot.record_config_seen(current);
+    // Only mark the new config as applied when the diff actually succeeded. On a provider
+    // build failure the slot keeps its old `config_seen`, so a later run (or a retried PUT)
+    // re-attempts the hot reload once the model can be built.
+    if result.is_ok() {
+        slot.record_config_seen(current);
+    }
     result
 }
 

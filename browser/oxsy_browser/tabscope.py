@@ -19,13 +19,13 @@ import base64
 import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from .control import CdpControl
-from .security import DomainPolicy, UrlBlockedError
+from .security import DomainPolicy, UrlBlockedError, validate_upload_paths
 from .state_summary import (
     MAX_FIND_LIMIT,
     compact_elements,
@@ -37,6 +37,7 @@ from .state_summary import (
 logger = logging.getLogger("oxsy_browser.tabscope")
 
 MAX_EVAL_CHARS = 10000
+MAX_RAW_EVAL_CHARS = 8 * 1024 * 1024
 EXTRACT_MAX_CHARS = 10000
 DOWNLOAD_TIMEOUT = 60.0
 
@@ -175,6 +176,8 @@ class Binding:
     owner: str | None
     tab_handle: str | None
     target_id: str
+    # Additional owners explicitly granted access through a shared ``tab_handle``.
+    shared_owners: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -242,6 +245,7 @@ class TabScope:
         download_dir: Path,
         max_tabs: int = 16,
         upload_registry: Any | None = None,
+        upload_root: str | Path | None = None,
     ):
         self.session = session
         self._policy = policy
@@ -250,7 +254,11 @@ class TabScope:
         self.download_dir = Path(download_dir)
         self.max_tabs = max(1, int(max_tabs))
         self._upload_registry = upload_registry
+        self.upload_root = upload_root
         self._bindings: dict[str, Binding] = {}
+        # Owner -> target ids the owner explicitly owns or shares via a tab_handle (including
+        # previously bound tabs, so `switch_tab` can move back to an owner's own old tab).
+        self._owner_targets: dict[str, set[str]] = {}
         self._snapshots: dict[str, TabSnapshot] = {}
         self._versions: dict[str, int] = {}
         self._shot_seq = 0
@@ -312,8 +320,43 @@ class TabScope:
             self._bindings.pop(key, None)
         self._snapshots.pop(target_id, None)
 
-    async def bindings(self) -> list[dict]:
+    def _record_owner_target(self, owner: str | None, target_id: str | None) -> None:
+        if owner and target_id:
+            self._owner_targets.setdefault(owner, set()).add(target_id)
+
+    def _startup_owners(self, owner: str, target_id: str, tab_handle: str | None) -> None:
+        self._record_owner_target(owner, target_id)
+        if tab_handle:
+            binding = self._bindings.get(f"handle:{tab_handle}")
+            if binding is not None and binding.owner != owner:
+                binding.shared_owners.add(owner)
+
+    def _visible_target_ids(self, owner: str | None, tab_handle: str | None = None) -> set[str]:
+        """Targets an owner may see: its own bindings/history plus explicitly shared handles."""
+        if not owner:
+            return set()
+        allowed = set(self._owner_targets.get(owner, set()))
+        if tab_handle:
+            binding = self._bindings.get(f"handle:{tab_handle}")
+            if binding is not None and binding.target_id:
+                allowed.add(binding.target_id)
+        for binding in self._bindings.values():
+            if binding.owner == owner or owner in binding.shared_owners:
+                allowed.add(binding.target_id)
+        return allowed
+
+    def _target_accessible(
+        self, owner: str | None, target_id: str, tab_handle: str | None = None
+    ) -> bool:
+        if not owner:
+            return True
+        return target_id in self._visible_target_ids(owner, tab_handle)
+
+    async def bindings(
+        self, owner: str | None = None, tab_handle: str | None = None
+    ) -> list[dict]:
         infos = await self._page_target_infos()
+        visible = self._visible_target_ids(owner, tab_handle) if owner else None
         out: list[dict] = []
         for key in list(self._bindings.keys()):
             binding = self._bindings.get(key)
@@ -323,6 +366,15 @@ class TabScope:
             if info is None:
                 self._drop_binding(key)
                 continue
+            if visible is not None:
+                owner_match = (
+                    binding.key == f"owner:{owner}"
+                    or binding.owner == owner
+                    or owner in binding.shared_owners
+                    or binding.target_id in visible
+                )
+                if not owner_match:
+                    continue
             out.append(
                 {
                     "key": binding.key,
@@ -342,6 +394,13 @@ class TabScope:
         for k in [k for k, b in self._bindings.items() if b.target_id not in infos]:
             self._drop_binding(k)
         binding = self._bindings.get(key)
+        if binding is not None:
+            if tab_handle and binding.key.startswith("handle:"):
+                self._record_owner_target(owner, binding.target_id)
+                if binding.owner != owner:
+                    binding.shared_owners.add(owner)
+            elif binding.key == f"owner:{owner}" or binding.owner == owner or owner in binding.shared_owners:
+                self._record_owner_target(owner, binding.target_id)
         return binding
 
     async def ensure_binding(
@@ -366,6 +425,7 @@ class TabScope:
         binding = self._bindings.get(key)
         if binding is not None:
             if binding.target_id in infos:
+                self._startup_owners(owner, binding.target_id, tab_handle)
                 return binding, False
             self._drop_binding(key)
         for k in [k for k, b in self._bindings.items() if b.target_id not in infos]:
@@ -376,6 +436,7 @@ class TabScope:
             if active and active in infos:
                 binding = Binding(key=key, owner=owner, tab_handle=tab_handle, target_id=active)
                 self._bindings[key] = binding
+                self._record_owner_target(owner, active)
                 return binding, False
         if len(infos) >= self.max_tabs:
             raise TabScopeError(
@@ -386,6 +447,7 @@ class TabScope:
         # WebSocket frames) is attributed to this owner as soon as it starts loading.
         binding = Binding(key=key, owner=owner, tab_handle=tab_handle, target_id=target_id)
         self._bindings[key] = binding
+        self._record_owner_target(owner, target_id)
         try:
             await self._prepare_new_target(target_id, create_url or "about:blank")
         except Exception:
@@ -555,22 +617,28 @@ class TabScope:
         except Exception as exc:
             logger.warning("failed to abort blocked tab navigation to about:blank: %s", exc)
 
-    async def _enforce_target_policy(self, target_id: str) -> None:
-        try:
-            info = await self._doc_info(target_id)
-        except TabScopeError:
+    async def _check_target_url(self, target_id: str, url: str | None) -> None:
+        """Validate a tab's URL against the navigation policy; abort the tab to about:blank."""
+        cleaned = (url or "").strip()
+        if not cleaned or cleaned.lower() == "about:blank":
             return
-        url = (info.get("url") or "").strip()
-        if not url or url.lower() == "about:blank":
-            return
-        scheme = urlparse(url).scheme.lower()
+        scheme = urlparse(cleaned).scheme.lower()
         if scheme in ("chrome-error", "chrome", "devtools", "chrome-extension"):
             return
         try:
-            await self._policy.validate_url(url)
+            await self._policy.validate_url(cleaned)
         except UrlBlockedError as exc:
             await self._abort_target_to_blank(target_id)
             raise TabScopeError(f"Navigation blocked by URL policy: {exc}") from exc
+
+    async def _enforce_target_policy(self, target_id: str) -> None:
+        try:
+            info = await self._doc_info(target_id)
+        except TabScopeError as exc:
+            # Fail closed: if the document URL cannot be verified, do not serve DOM state/actions.
+            await self._abort_target_to_blank(target_id)
+            raise TabScopeError(f"cannot verify tab URL policy: {exc}") from exc
+        await self._check_target_url(target_id, info.get("url") or "")
 
     async def _navigate_target(self, target_id: str, url: str, timeout: float = 20.0) -> None:
         cdp = await self._cdp(target_id)
@@ -637,6 +705,8 @@ class TabScope:
         info = await self._doc_info(target_id)
         url = info.get("url") or ""
         title = info.get("title") or ""
+        # Enforce URL policy before extracting/returning any DOM for this tab.
+        await self._check_target_url(target_id, url)
         selector_map: dict[int, Any] = {}
         elements: list[dict] = []
         state_text = ""
@@ -711,13 +781,18 @@ class TabScope:
                     f"stale state: page changed since state_version {state_version} "
                     f"(now at {info.get('url') or 'about:blank'}); call get_state to refresh"
                 )
+            await self._check_target_url(target_id, info.get("url") or "")
         else:
             valid = False
             if snap is not None:
                 try:
                     info = await self._doc_info(target_id)
                     valid = (info.get("url") or "") == snap.doc_url and info.get("timeOrigin") == snap.doc_time_origin
-                except TabScopeError:
+                    if valid:
+                        await self._check_target_url(target_id, info.get("url") or "")
+                except TabScopeError as exc:
+                    if "URL policy" in str(exc):
+                        raise
                     valid = False
             if not valid:
                 if snap is not None:
@@ -872,7 +947,9 @@ class TabScope:
 
     # ------------------------------------------------------------------ tabs list
 
-    async def tabs_list(self) -> list[dict]:
+    async def tabs_list(
+        self, owner: str | None = None, tab_handle: str | None = None
+    ) -> list[dict]:
         try:
             cached = await self.session.get_tabs()
         except Exception as exc:
@@ -905,6 +982,9 @@ class TabScope:
                     "tab_id": target_id,
                 }
             )
+        if owner:
+            visible = self._visible_target_ids(owner, tab_handle)
+            out = [t for t in out if t["tab_id"] in visible]
         return out
 
     # ------------------------------------------------------------------ public API: state
@@ -943,7 +1023,7 @@ class TabScope:
         return {
             "url": snap.url,
             "title": snap.title,
-            "tabs": await self.tabs_list(),
+            "tabs": await self.tabs_list(owner, binding.tab_handle),
             "state_text": snap.state_text,
             "state_version": snap.version,
             "tab_id": binding.target_id,
@@ -1001,19 +1081,20 @@ class TabScope:
                 {
                     "url": snap.url,
                     "title": snap.title,
-                    "tabs": await self.tabs_list(),
+                    "tabs": await self.tabs_list(owner, binding.tab_handle),
                     "state_text": snap.state_text,
                     "state_version": snap.version,
                     **element_meta,
                 }
             )
         else:
-            try:
-                info = await self._doc_info(binding.target_id)
-                url, title = info.get("url") or "", info.get("title") or ""
-            except TabScopeError:
-                url, title = "", ""
-            result.update({"url": url, "title": title, "tabs": await self.tabs_list()})
+            # Fail closed: _doc_info errors or URL policy violations abort the tab and raise.
+            info = await self._doc_info(binding.target_id)
+            url, title = info.get("url") or "", info.get("title") or ""
+            await self._check_target_url(binding.target_id, url)
+            result.update(
+                {"url": url, "title": title, "tabs": await self.tabs_list(owner, binding.tab_handle)}
+            )
         if extra:
             result.update(extra)
         return result
@@ -1065,14 +1146,14 @@ class TabScope:
 
         if action == "tabs":
             binding = await self.find_binding(owner, tab_handle)
-            tabs = await self.tabs_list()
+            tabs = await self.tabs_list(owner, tab_handle)
             result: dict[str, Any] = {
                 "ok": True,
                 "message": f"{len(tabs)} tab(s) open",
                 "url": "",
                 "title": "",
                 "tabs": tabs,
-                "bindings": await self.bindings(),
+                "bindings": await self.bindings(owner, tab_handle),
                 "owner": owner,
                 "tab_handle": tab_handle,
             }
@@ -1142,7 +1223,7 @@ class TabScope:
                 "message": message,
                 "url": snap.url,
                 "title": snap.title,
-                "tabs": await self.tabs_list(),
+                "tabs": await self.tabs_list(owner, binding.tab_handle),
                 "elements": matches,
                 "total_matches": total,
                 "truncated": truncated,
@@ -1219,6 +1300,7 @@ class TabScope:
                 error = value.get("error") if isinstance(value, dict) else None
                 raise TabScopeError(str(error or "select_option failed"))
             labels = value.get("labels") or value.get("selected") or []
+            await self._enforce_target_policy(tid)
             return await self._with_state(binding, owner, f"Selected option(s): {', '.join(str(x) for x in labels)}")
 
         if action == "hover":
@@ -1244,6 +1326,7 @@ class TabScope:
                 )
             except Exception as exc:
                 raise TabScopeError(f"hover failed: {exc}") from exc
+            await self._enforce_target_policy(tid)
             return await self._with_state(binding, owner, f"Hovered at ({cx:.0f}, {cy:.0f})")
 
         if action == "press_key":
@@ -1270,14 +1353,10 @@ class TabScope:
                 file_paths = [params["file_path"]]
             if not isinstance(file_paths, list) or not file_paths:
                 raise TabScopeError("upload_file requires a non-empty 'file_paths' list")
-            resolved: list[str] = []
-            for raw in file_paths:
-                if not isinstance(raw, str) or not raw.strip():
-                    raise TabScopeError(f"invalid file path: {raw!r}")
-                path = Path(raw).expanduser().resolve()
-                if not path.is_file():
-                    raise TabScopeError(f"file not found: {raw}")
-                resolved.append(str(path))
+            try:
+                resolved = validate_upload_paths(file_paths, self.upload_root)
+            except ValueError as exc:
+                raise TabScopeError(str(exc)) from exc
             snap, node = await self._prepare_index(tid, index, state_version)
             cdp = await self._node_session(node)
             try:
@@ -1312,6 +1391,41 @@ class TabScope:
                 text = text[:MAX_EVAL_CHARS]
             await self._enforce_target_policy(tid)
             return await self._with_state(binding, owner, text, extra={"sensitive": True})
+
+        if action == "evaluate_js_raw":
+            script = params.get("script")
+            if not isinstance(script, str) or not script.strip():
+                raise TabScopeError("evaluate_js_raw requires a non-empty 'script'")
+            try:
+                max_chars = int(params.get("max_chars", MAX_RAW_EVAL_CHARS))
+            except (TypeError, ValueError) as exc:
+                raise TabScopeError("evaluate_js_raw 'max_chars' must be an integer") from exc
+            max_chars = max(1, min(max_chars, 32 * 1024 * 1024))
+            timeout = 30.0
+            if params.get("timeout_ms") is not None:
+                try:
+                    timeout = max(0.05, min(float(params["timeout_ms"]) / 1000.0, 300.0))
+                except (TypeError, ValueError) as exc:
+                    raise TabScopeError("evaluate_js_raw 'timeout_ms' must be a number") from exc
+            cdp = await self._cdp(tid)
+            value = await self._eval_cdp(cdp, script, await_promise=True, timeout=timeout)
+            if isinstance(value, str):
+                text = value
+            else:
+                try:
+                    text = json.dumps(value, ensure_ascii=False)
+                except (TypeError, ValueError):
+                    text = json.dumps(str(value), ensure_ascii=False)
+            if len(text) > max_chars:
+                text = text[:max_chars]
+            await self._enforce_target_policy(tid)
+            return await self._with_state(
+                binding,
+                owner,
+                text,
+                with_state=False,
+                extra={"sensitive": True, "evaluate_raw": True},
+            )
 
         if action == "extract":
             selector = params.get("selector")
@@ -1420,12 +1534,23 @@ class TabScope:
         if action == "switch_tab":
             if index is None:
                 raise TabScopeError("switch_tab requires integer 'index'")
-            tabs = await self.tabs_list()
+            # Index resolves only against the tabs visible to this owner (own bindings +
+            # explicitly shared tab_handle), never the global tab list of every owner.
+            tabs = await self.tabs_list(owner, tab_handle or binding.tab_handle)
             if not tabs:
                 raise TabScopeError("no tabs available")
             if index < 0 or index >= len(tabs):
-                raise TabScopeError(f"tab index {index} out of range (0..{len(tabs) - 1})")
-            binding.target_id = tabs[index]["tab_id"]
+                raise TabScopeError(
+                    f"tab index {index} out of range for this owner's tabs (0..{len(tabs) - 1})"
+                )
+            target_id = tabs[index]["tab_id"]
+            if not self._target_accessible(owner, target_id, tab_handle or binding.tab_handle):
+                raise TabScopeError("switch_tab target is not owned by or shared with this owner")
+            binding.target_id = target_id
+            self._record_owner_target(binding.owner or owner, target_id)
+            for extra_owner in binding.shared_owners:
+                self._record_owner_target(extra_owner, target_id)
+            binding.shared_owners.clear()
             await self._enforce_target_policy(binding.target_id)
             return await self._with_state(binding, owner, f"Switched to tab {index}")
 
@@ -1444,6 +1569,9 @@ class TabScope:
         old_target = binding.target_id
         target_id = await self._create_target_only("about:blank")
         binding.target_id = target_id  # rebind immediately so traffic from the new tab is attributed
+        self._record_owner_target(binding.owner, target_id)
+        for extra_owner in binding.shared_owners:
+            self._record_owner_target(extra_owner, target_id)
         try:
             await self._prepare_new_target(target_id, target_url)
         except Exception:
@@ -1459,23 +1587,32 @@ class TabScope:
         infos = await self._page_target_infos()
         target_id: str | None = None
         if tab_index is not None:
-            tabs = await self.tabs_list()
+            # Owner-scoped index: only tabs owned by / shared with this owner are addressable.
+            tabs = await self.tabs_list(owner, tab_handle)
             if tab_index < 0 or tab_index >= len(tabs):
-                raise TabScopeError(f"tab index {tab_index} out of range (0..{len(tabs) - 1})")
+                raise TabScopeError(
+                    f"tab index {tab_index} out of range for this owner's tabs (0..{len(tabs) - 1})"
+                )
             target_id = tabs[tab_index]["tab_id"]
+            if not self._target_accessible(owner, target_id, tab_handle):
+                raise TabScopeError("close_tab target is not owned by or shared with this owner")
         elif binding is not None and binding.target_id in infos:
             target_id = binding.target_id
+        if target_id is not None and target_id in infos and not self._target_accessible(
+            owner, target_id, tab_handle
+        ):
+            raise TabScopeError("close_tab target is not owned by or shared with this owner")
         if target_id is None or target_id not in infos:
             if binding is not None:
                 self._remove_bindings_for_target(binding.target_id)
-            tabs = await self.tabs_list()
+            tabs = await self.tabs_list(owner, tab_handle)
             return {
                 "ok": True,
                 "message": "No bound tab to close" if target_id is None else "Tab was already closed",
                 "url": "",
                 "title": "",
                 "tabs": tabs,
-                "bindings": await self.bindings(),
+                "bindings": await self.bindings(owner, tab_handle),
                 "tab_id": None,
                 "owner": owner,
                 "tab_handle": tab_handle,
@@ -1493,14 +1630,14 @@ class TabScope:
             raise TabScopeError("failed to close tab")
         self._remove_bindings_for_target(target_id)
         await asyncio.sleep(0.2)
-        tabs = await self.tabs_list()
+        tabs = await self.tabs_list(owner, tab_handle)
         return {
             "ok": True,
             "message": "Closed tab",
             "url": "",
             "title": "",
             "tabs": tabs,
-            "bindings": await self.bindings(),
+            "bindings": await self.bindings(owner, tab_handle),
             "tab_id": None,
             "owner": owner,
             "tab_handle": tab_handle,

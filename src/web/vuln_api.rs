@@ -380,10 +380,10 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
         Ok(v) => v,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };
-    // Every new vulnerability record carries a directly reproducible PoC: an explicit `poc` is
-    // preserved; otherwise it is generated from the linked traffic capture (raw HTTP/1.1 request
-    // packet, or curl when the captured body cannot be embedded as text) or, for manual records,
-    // as a minimal HTTP request packet built from the method and URL.
+    // Whether `poc` was omitted (auto-generated below) rather than explicitly supplied. An
+    // explicit PoC always overwrites on upsert; an auto-generated one only fills a new record
+    // or a record whose stored PoC is empty.
+    let poc_is_auto = new.poc.is_none();
     let snapshot = if let Some(traffic_id) = traffic_id_opt {
         let Some(detail) = state.traffic.get(traffic_id) else {
             return json_error(
@@ -448,7 +448,12 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
         })
         .or_else(|| state.projects.default_project_id());
     let store = state.browser_pool.vuln_store();
-    match store.add_or_update(new, snapshot) {
+    let result = if poc_is_auto {
+        store.add_or_update_auto_poc(new, snapshot)
+    } else {
+        store.add_or_update(new, snapshot)
+    };
+    match result {
         Ok((item, updated)) => {
             Json(json!({ "ok": true, "item": item, "updated": updated })).into_response()
         }
@@ -626,24 +631,12 @@ async fn backfill_vuln_pocs(State(state): State<Arc<WebState>>) -> Response {
             from_traffic += 1;
             return Some(poc);
         }
-        // Records without captured traffic: upgrade legacy auto-generated curl to a minimal
-        // HTTP request packet skeleton (non-HTTP schemes keep/get a minimal curl); keep existing
-        // HTTP packets and hand-written PoCs.
-        let legacy_curl = existing.is_some_and(|poc| {
-            poc.starts_with("# 手动记录：") || poc.starts_with("curl ")
-        });
+        // Records without captured traffic: upgrade legacy auto-generated PoCs (minimal curl /
+        // minimal HTTP skeleton / captured curl) to the current minimal PoC; hand-written curl
+        // commands (with -H/--data) and HTTP packets with extra headers/body are preserved.
+        let replaceable = existing.is_none()
+            || existing.is_some_and(crate::vulns::poc_looks_auto_generated);
         if let Some(url) = record.url.as_deref().map(str::trim).filter(|url| !url.is_empty()) {
-            let is_http = crate::vulns::is_http_url(url);
-            let looks_http_packet = existing.is_some_and(|poc| {
-                poc.lines()
-                    .next()
-                    .is_some_and(|line| line.trim_end().ends_with(" HTTP/1.1"))
-            });
-            let replaceable = existing.is_none()
-                || legacy_curl
-                || (!is_http
-                    && (crate::vulns::poc_looks_auto_generated(existing.unwrap_or(""))
-                        || looks_http_packet));
             if !replaceable {
                 skipped += 1;
                 return None;
@@ -680,6 +673,7 @@ async fn vuln_stream(State(state): State<Arc<WebState>>) -> Response {
         counts: Some(store.counts(&VulnFilter::default())),
     };
     let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(256);
+    let reset_store = Arc::clone(&store);
     tokio::spawn(async move {
         if let Ok(text) = serde_json::to_string(&hello)
             && out_tx.send(Ok(Event::default().data(text))).await.is_err()
@@ -697,7 +691,48 @@ async fn vuln_stream(State(state): State<Arc<WebState>>) -> Response {
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::debug!(skipped, "vuln stream lagged; continuing from next event");
+                    // Updates were dropped: emit a reset sequence built from existing stream
+                    // actions (`clear` + `update` for every current record). The vuln page
+                    // resets and refetches on `clear`; `useTrafficVulns` rebuilds the list from
+                    // the following `update` frames; no new action type is needed.
+                    tracing::warn!(skipped, "vuln stream lagged; sending full snapshot reset");
+                    let reset = VulnStreamEvent {
+                        event_type: "vulns".to_string(),
+                        action: "clear".to_string(),
+                        item: None,
+                        id: None,
+                        counts: Some(reset_store.counts(&VulnFilter::default())),
+                    };
+                    let Ok(text) = serde_json::to_string(&reset) else {
+                        continue;
+                    };
+                    if out_tx.send(Ok(Event::default().data(text))).await.is_err() {
+                        break;
+                    }
+                    let (records, _, _) = reset_store.list(&VulnFilter {
+                        limit: usize::MAX,
+                        ..VulnFilter::default()
+                    });
+                    let mut client_gone = false;
+                    for record in records {
+                        let ev = VulnStreamEvent {
+                            event_type: "vulns".to_string(),
+                            action: "update".to_string(),
+                            item: Some(record),
+                            id: None,
+                            counts: None,
+                        };
+                        let Ok(text) = serde_json::to_string(&ev) else {
+                            continue;
+                        };
+                        if out_tx.send(Ok(Event::default().data(text))).await.is_err() {
+                            client_gone = true;
+                            break;
+                        }
+                    }
+                    if client_gone {
+                        break;
+                    }
                     continue;
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
@@ -925,6 +960,50 @@ mod tests {
         assert_eq!(upsert["item"]["note"], "proven by UNION");
         assert_eq!(upsert["item"]["param"], "username", "omitted fields kept");
         assert_eq!(upsert["item"]["author"], "manual");
+        assert_eq!(
+            upsert["item"]["poc"], item["poc"],
+            "omitted poc must not regenerate/overwrite the stored PoC"
+        );
+
+        // An explicit `poc` always overwrites; a later upsert without `poc` keeps it.
+        let explicit_poc = "curl -X POST 'https://alpha.test/login' --data-raw 'user=admin'";
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({
+                    "traffic_id": t1,
+                    "category": "sqli",
+                    "verdict": "confirmed",
+                    "poc": explicit_poc
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body_json(&body)["item"]["poc"], explicit_poc);
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({
+                    "traffic_id": t1,
+                    "category": "sqli",
+                    "verdict": "confirmed",
+                    "note": "second pass"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let kept = body_json(&body);
+        assert_eq!(kept["updated"], true);
+        assert_eq!(
+            kept["item"]["poc"], explicit_poc,
+            "omitted poc must not overwrite an explicit PoC"
+        );
 
         // Another record.
         let (st, _, body) = send(
@@ -1090,6 +1169,47 @@ mod tests {
         assert_eq!(upsert["item"]["id"], item["id"]);
         assert_eq!(upsert["item"]["note"], "re-verified");
         assert_eq!(state.browser_pool.vuln_store().len(), 2);
+
+        // URL mode: an explicit `poc` overwrites, then an omitted-poc upsert preserves it.
+        let explicit_poc = "GET /api/item?id=1 HTTP/1.1\r\nHost: target.test\r\nX-Extra: 1\r\n\r\n";
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({
+                    "url": "https://target.test/api/item?id=1",
+                    "method": "GET",
+                    "category": "sqli",
+                    "verdict": "confirmed",
+                    "param": "id",
+                    "poc": explicit_poc
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body_json(&body)["item"]["poc"], explicit_poc);
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({
+                    "url": "https://target.test/api/item?id=1",
+                    "method": "GET",
+                    "category": "sqli",
+                    "verdict": "suspected",
+                    "param": "id"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(
+            body_json(&body)["item"]["poc"], explicit_poc,
+            "omitted poc must not overwrite an explicit PoC in url mode"
+        );
 
         // Different url -> new record.
         let (st, _, body) = send(
@@ -1650,6 +1770,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_lagged_sends_reset_snapshot() {
+        let dir = TempDir::new("vuln-api-sse-lag");
+        let state = make_state(&dir);
+        let app = router(state.clone());
+        let response = app.clone().oneshot(get("/api/vulns/stream")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+
+        async fn next_data_frame(body: &mut Body) -> Value {
+            let mut raw = String::new();
+            loop {
+                let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+                    .await
+                    .expect("timed out waiting for SSE frame")
+                    .expect("stream ended unexpectedly")
+                    .expect("body error");
+                let data = frame.into_data().map(|d| d.to_vec()).unwrap_or_default();
+                raw.push_str(&String::from_utf8_lossy(&data));
+                if let Some(pos) = raw.find("\n\n") {
+                    let chunk = raw[..pos].to_string();
+                    let data_lines: Vec<&str> = chunk
+                        .lines()
+                        .filter_map(|l| l.strip_prefix("data:").map(str::trim_start))
+                        .collect();
+                    if !data_lines.is_empty() {
+                        let payload = data_lines.join("\n");
+                        return serde_json::from_str(&payload).unwrap();
+                    }
+                    raw.clear();
+                }
+            }
+        }
+
+        let hello = next_data_frame(&mut body).await;
+        assert_eq!(hello["action"], "hello");
+
+        // Overflow the broadcast ring before reading any further frame: the stream task is not
+        // polled during this synchronous loop, so the next `recv` returns `Lagged`.
+        let store = state.browser_pool.vuln_store();
+        let total = (crate::vulns::VULN_EVENT_CHANNEL_CAP + 44) as u64;
+        for i in 0..total {
+            let new = NewVuln {
+                traffic_id: 1_000_000 + i,
+                category: "sqli".into(),
+                verdict: "suspected".into(),
+                author: Some("main".into()),
+                ..Default::default()
+            };
+            store.add_or_update(new, TrafficSnapshot::default()).unwrap();
+        }
+
+        // First frame after the lag is the reset signal (`clear`), followed by `update` frames
+        // rebuilding the full snapshot using only actions the frontend already handles.
+        let reset = next_data_frame(&mut body).await;
+        assert_eq!(reset["type"], "vulns");
+        assert_eq!(reset["action"], "clear", "{reset}");
+        assert!(reset.get("item").is_none());
+        assert_eq!(reset["counts"]["total"], total, "{reset}");
+        let update = next_data_frame(&mut body).await;
+        assert_eq!(update["type"], "vulns");
+        assert_eq!(update["action"], "update", "{update}");
+        assert!(update["item"]["id"].is_number(), "{update}");
+        assert_eq!(update["item"]["category"], "sqli");
+    }
+
+    #[tokio::test]
     async fn backfill_poc_endpoint_fills_legacy_records_once() {
         let dir = TempDir::new("vuln-api-backfill-poc");
         let state = make_state(&dir);
@@ -1657,6 +1843,7 @@ mod tests {
         let snapshot = TrafficSnapshot::from_detail(&state.traffic.get(t1).unwrap());
         let t2 = feed_traffic(&state.traffic, "b2", "GET", "https://alpha.test/item?id=2", "sess-b", "main");
         let t3 = feed_traffic(&state.traffic, "b3", "GET", "https://alpha.test/custom", "sess-b", "main");
+        let t4 = feed_traffic(&state.traffic, "b4", "POST", "https://alpha.test/upload", "sess-b", "main");
         let store = state.browser_pool.vuln_store();
         // Legacy record linked to captured traffic, stored without a PoC.
         store
@@ -1698,7 +1885,60 @@ mod tests {
                     author: Some("main".into()),
                     ..Default::default()
                 },
+                snapshot.clone(),
+            )
+            .unwrap();
+        // Hand-written curl with -H/--data on a traffic-backed record is preserved (not auto).
+        let handwritten_curl =
+            "curl -X POST 'https://alpha.test/upload' -H 'X-Token: abc' --data-raw 'file=1'";
+        store
+            .add_or_update(
+                NewVuln {
+                    traffic_id: t4,
+                    category: "upload".into(),
+                    verdict: "confirmed".into(),
+                    poc: Some(handwritten_curl.into()),
+                    author: Some("main".into()),
+                    ..Default::default()
+                },
                 snapshot,
+            )
+            .unwrap();
+        // Hand-written curl on a manual (no-traffic) record is preserved.
+        let manual_curl_tid = manual_traffic_id("POST", "https://manual.test/handwritten", "sqli", None);
+        store
+            .add_or_update(
+                NewVuln {
+                    traffic_id: manual_curl_tid,
+                    category: "sqli".into(),
+                    verdict: "confirmed".into(),
+                    poc: Some(handwritten_curl.into()),
+                    url: Some("https://manual.test/handwritten".into()),
+                    method: Some("POST".into()),
+                    path: Some("/handwritten".into()),
+                    author: Some("manual".into()),
+                    ..Default::default()
+                },
+                TrafficSnapshot::default(),
+            )
+            .unwrap();
+        // Hand-written HTTP packet with extra headers/body on a manual record is preserved.
+        let handwritten_http = "POST /handwritten-http HTTP/1.1\r\nHost: manual.test\r\nX-Extra: 1\r\nContent-Length: 5\r\n\r\nhello";
+        let manual_http_tid = manual_traffic_id("POST", "https://manual.test/handwritten-http", "xss", None);
+        store
+            .add_or_update(
+                NewVuln {
+                    traffic_id: manual_http_tid,
+                    category: "xss".into(),
+                    verdict: "suspected".into(),
+                    poc: Some(handwritten_http.into()),
+                    url: Some("https://manual.test/handwritten-http".into()),
+                    method: Some("POST".into()),
+                    path: Some("/handwritten-http".into()),
+                    author: Some("manual".into()),
+                    ..Default::default()
+                },
+                TrafficSnapshot::default(),
             )
             .unwrap();
         // Legacy manual record with url but no PoC.
@@ -1740,7 +1980,7 @@ mod tests {
         assert_eq!(v["updated"], 3);
         assert_eq!(v["from_traffic"], 2);
         assert_eq!(v["minimal"], 1);
-        assert_eq!(v["skipped"], 2);
+        assert_eq!(v["skipped"], 5);
 
         let items = store.list(&VulnFilter::default()).0;
         let captured = items.iter().find(|r| r.traffic_id == t1).unwrap();
@@ -1754,6 +1994,21 @@ mod tests {
         assert!(upgraded_poc.starts_with("GET /item?id=2 HTTP/1.1\r\n"), "{upgraded_poc:?}");
         assert!(upgraded_poc.contains("\r\nHost: alpha.test\r\n"), "{upgraded_poc:?}");
         assert_eq!(items.iter().find(|r| r.traffic_id == t3).unwrap().poc.as_deref(), Some(custom_poc));
+        assert_eq!(
+            items.iter().find(|r| r.traffic_id == t4).unwrap().poc.as_deref(),
+            Some(handwritten_curl),
+            "hand-written curl on traffic record must be preserved"
+        );
+        assert_eq!(
+            items.iter().find(|r| r.traffic_id == manual_curl_tid).unwrap().poc.as_deref(),
+            Some(handwritten_curl),
+            "hand-written curl on manual record must be preserved"
+        );
+        assert_eq!(
+            items.iter().find(|r| r.traffic_id == manual_http_tid).unwrap().poc.as_deref(),
+            Some(handwritten_http),
+            "hand-written HTTP packet must be preserved"
+        );
         let manual = items.iter().find(|r| r.traffic_id == manual_tid).unwrap();
         let manual_poc = manual.poc.as_deref().expect("minimal PoC");
         assert_eq!(

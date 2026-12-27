@@ -384,6 +384,60 @@ impl BrowserPool {
         self.get_or_create_checked(session_id, browser_session).await
     }
 
+    /// Stop and remove every pooled instance owned by `session_id` (its default instance and any
+    /// named `browser_session` handles: keys `<session_id>` / `<session_id>:<handle>`). Profile
+    /// data on disk is kept. Returns the number of stopped instances.
+    ///
+    /// Call this when a chat session is deleted so its Chrome processes do not linger until the
+    /// idle sweeper (or process exit). The HTTP session-delete handler lives in `web/api.rs`.
+    pub async fn stop_session(&self, session_id: &str) -> usize {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return 0;
+        }
+        let prefix = format!("{sid}:");
+        let targets: Vec<Arc<BrowserInstance>> = self
+            .instances
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .filter(|inst| {
+                inst.session_id.as_deref() == Some(sid)
+                    || inst.key == sid
+                    || inst.key.starts_with(&prefix)
+            })
+            .cloned()
+            .collect();
+        self.stop_instances(targets).await
+    }
+
+    /// Stop and remove every pooled instance tagged with `project_id`. Returns the count.
+    pub async fn stop_project(&self, project_id: &str) -> usize {
+        let pid = project_id.trim();
+        if pid.is_empty() {
+            return 0;
+        }
+        let targets: Vec<Arc<BrowserInstance>> = self
+            .all_instances()
+            .into_iter()
+            .filter(|inst| inst.manager.project_id().as_deref() == Some(pid))
+            .collect();
+        self.stop_instances(targets).await
+    }
+
+    async fn stop_instances(&self, targets: Vec<Arc<BrowserInstance>>) -> usize {
+        let mut stopped = 0usize;
+        for inst in targets {
+            // Remove from the map first so concurrent lookups create a fresh instance instead of
+            // racing the shutdown of this one.
+            if self.remove_arc(&inst) {
+                inst.manager.stop().await;
+                stopped += 1;
+            }
+        }
+        stopped
+    }
+
     /// Evict instances idle for at least `idle_timeout_ms` that are not in human takeover mode.
     /// Stops sidecar + Chrome and removes the instance shell from the pool (profile stays on
     /// disk for reuse on the next start). `idle_timeout_ms == 0` disables sweeping.

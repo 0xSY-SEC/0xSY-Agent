@@ -65,11 +65,16 @@ export interface TrafficMessageBody {
   body_partial?: boolean;
 }
 
+/** Backend cap on retained WebSocket frames per entry (`MAX_WS_FRAMES_PER_ENTRY`); older frames are dropped. */
+export const MAX_WS_FRAMES = 500;
+
 export interface TrafficWsFrame {
   time: number;
   direction: "sent" | "received";
   opcode: number;
   data: string;
+  /** True when the frame payload was truncated at capture time. */
+  truncated?: boolean;
 }
 
 export interface TrafficDetail extends TrafficSummary {
@@ -245,6 +250,7 @@ function normalizeWsFrames(raw: unknown): TrafficWsFrame[] {
       direction: item.direction === "received" ? "received" : "sent",
       opcode: nullableNumber(item.opcode) ?? 1,
       data: typeof item.data === "string" ? item.data : "",
+      truncated: Boolean(item.truncated),
     });
   }
   return frames;
@@ -750,16 +756,16 @@ const STATIC_RESOURCE_TYPES = new Set(["image", "stylesheet", "font", "media"]);
 const STATIC_EXT_RE =
   /\.(png|jpe?g|gif|webp|ico|svg|bmp|avif|css|woff2?|ttf|otf|eot|mp4|webm|ogg|mp3|wav|m4a|mov)(?:$|\?)/i;
 
-const TRAFFIC_OWNER_TOOL_LABELS: Record<string, string> = {
-  "web-fetch": "web_fetch",
-  "bash-proxy": "bash 代理",
-};
+const TRAFFIC_OWNER_TOOL_LABELS = new Map<string, string>([
+  ["web-fetch", "web_fetch"],
+  ["bash-proxy", "bash 代理"],
+]);
 
 function parseTrafficOwner(owner: string): { caller: string; tool: string; suffix: string } | null {
   const separator = owner.lastIndexOf(":");
   if (separator <= 0) return null;
   const suffix = owner.slice(separator + 1);
-  const tool = TRAFFIC_OWNER_TOOL_LABELS[suffix];
+  const tool = TRAFFIC_OWNER_TOOL_LABELS.get(suffix);
   return tool ? { caller: owner.slice(0, separator), tool, suffix } : null;
 }
 

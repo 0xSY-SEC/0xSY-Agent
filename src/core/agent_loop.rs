@@ -1140,12 +1140,12 @@ async fn drain_inbox(ctx: &mut AgentContext, tx: &mpsc::UnboundedSender<AgentEve
         return 0;
     }
     let count = queued.len();
-    for message in queued {
+    for message in &queued {
         if ctx.agent_depth == 0 {
             let _ = tx.send(AgentEvent::InboxMessage { text: message.clone() });
             // Merge into a trailing user message (for example a `tool_result` message) so the
             // history never contains two consecutive user messages.
-            ctx.begin_user_turn_content(MessageContentParam::Text(message));
+            ctx.begin_user_turn_content(MessageContentParam::Text(message.clone()));
         } else {
             // Child inbox: messages come from the main agent's `send_message`. Mark the
             // channel clearly (ZCode's "Message from coordinator") so the subagent treats it
@@ -1157,7 +1157,10 @@ async fn drain_inbox(ctx: &mut AgentContext, tx: &mpsc::UnboundedSender<AgentEve
         }
     }
     if let Some(task_id) = &ctx.task_id {
-        ctx.tasks.clear_pending_messages(task_id);
+        // Only clear the messages actually drained above: a `send_message` racing with the
+        // drain stays in `pending_messages` (and its inbox push is still in flight), so the
+        // runner/finalizer will observe and deliver it instead of losing it.
+        ctx.tasks.clear_pending_messages_exact(task_id, &queued);
     }
     count
 }

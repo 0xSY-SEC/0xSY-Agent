@@ -2,6 +2,7 @@
 
 import { GripVertical, Minus, Waypoints, X } from "lucide-react";
 import * as React from "react";
+import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
 import {
   defaultSitemapFloatPos,
@@ -20,9 +21,15 @@ function clampNum(n: number, min: number, max: number): number {
 export function SitemapWorkbench({ sessionId }: { sessionId: string | null }) {
   const { floatingOpen, minimized, floatPos, floatSize } = useSitemapUi();
   const cleanupDragRef = React.useRef<(() => void) | null>(null);
+  // Portal target only exists on the client (Next static export renders on the server first).
+  const [portalReady, setPortalReady] = React.useState(false);
 
   const handleRequestDock = React.useCallback(() => {
     sitemapUiActions.requestDockToSidebar();
+  }, []);
+
+  React.useEffect(() => {
+    setPortalReady(true);
   }, []);
 
   React.useEffect(() => {
@@ -35,10 +42,10 @@ export function SitemapWorkbench({ sessionId }: { sessionId: string | null }) {
     };
   }, []);
 
-  if (!floatingOpen) return null;
+  if (!portalReady || !floatingOpen || typeof document === "undefined") return null;
 
   if (minimized) {
-    return (
+    return createPortal(
       <div className="fixed right-5 bottom-5 z-[70]">
         <button
           type="button"
@@ -50,7 +57,8 @@ export function SitemapWorkbench({ sessionId }: { sessionId: string | null }) {
           <Waypoints className="size-4 text-sky-500" aria-hidden="true" />
           <span>路径路线图</span>
         </button>
-      </div>
+      </div>,
+      document.body,
     );
   }
 
@@ -131,7 +139,9 @@ export function SitemapWorkbench({ sessionId }: { sessionId: string | null }) {
     cleanupDragRef.current = onUp;
   };
 
-  return (
+  // Render into <body>: the app shell's `.glass` backdrop-filter makes it a fixed-containing
+  // block and its `overflow-hidden` clips a viewport-positioned fixed child (see app-shell).
+  return createPortal(
     <div
       data-testid="sitemap-workbench"
       style={windowStyle}
@@ -191,7 +201,8 @@ export function SitemapWorkbench({ sessionId }: { sessionId: string | null }) {
       >
         <div className="pointer-events-none absolute right-1 bottom-1 size-2.5 border-r-2 border-b-2 border-muted-foreground/45" />
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

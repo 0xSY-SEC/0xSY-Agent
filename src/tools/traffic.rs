@@ -9,10 +9,10 @@
 //! findings into the pool's persistent [`crate::vulns::VulnStore`].
 
 use crate::browser::{BrowserPool, resolve_pool_for_tool};
-use crate::traffic::replay::{execute_replay, parse_replay_input};
+use crate::traffic::replay::{ReplayInput, execute_replay, parse_replay_input};
 use crate::traffic::{
-    BodyEncoding, TrafficBody, TrafficDetail, TrafficFilter, base64_decode, base64_encode,
-    is_textual_mime,
+    BodyEncoding, TrafficBody, TrafficDetail, TrafficFilter, TrafficStore, base64_decode,
+    base64_encode, is_textual_mime,
 };
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
 use crate::vulns::{
@@ -704,6 +704,37 @@ impl TrafficReplayTool {
     }
 }
 
+/// Effective method/URL a replay sends (mirrors `traffic::replay::resolve_input`). Used to
+/// build a manual traffic id / PoC when the replay itself is not stored (`entry_id == 0`).
+fn resolved_replay_target(parsed: &ReplayInput, store: &TrafficStore) -> (String, String) {
+    let orig = parsed.id.and_then(|id| store.get(id));
+    let url = parsed
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            orig.as_ref()
+                .map(|d| d.summary.url.trim().to_string())
+                .filter(|u| !u.is_empty())
+        })
+        .unwrap_or_default();
+    let raw_method = parsed
+        .method
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            orig.as_ref()
+                .filter(|d| !d.summary.method.is_empty() && d.summary.method != "WS")
+                .map(|d| d.summary.method.clone())
+        })
+        .unwrap_or_else(|| "GET".to_string());
+    (raw_method.to_ascii_uppercase(), url)
+}
+
 /// Parse optional `annotate` + `annotate_target` from a `traffic_replay` input.
 fn parse_replay_annotate(input: &Value) -> Result<Option<(AnnotateFields, String)>, String> {
     let target = match input.get("annotate_target").filter(|v| !v.is_null()) {
@@ -894,38 +925,100 @@ replay or both (default both links the original and replay entries)."
                 if let Some((fields, target)) = annotation {
                     let replay_id = res.entry_id;
                     let orig_id = res.replayed_from.or(parsed.id);
+                    let stored_replay = replay_id != 0;
+                    // Storage disabled/exhausted (`entry_id == 0`): the replay has no traffic
+                    // entry. Anchor the annotation on a synthetic manual id built from the
+                    // resolved request instead of a ghost `traffic_id = 0` record.
+                    let (resolved_method, resolved_url) = if stored_replay {
+                        (String::new(), String::new())
+                    } else {
+                        resolved_replay_target(&parsed, pool.traffic_store().as_ref())
+                    };
+                    let manual_id = (!stored_replay).then(|| {
+                        manual_traffic_id(
+                            &resolved_method,
+                            &resolved_url,
+                            &fields.category,
+                            fields.param.as_deref(),
+                        )
+                    });
                     let (primary, mut related): (u64, Vec<u64>) = match target.as_str() {
-                        "replay" => (replay_id, orig_id.into_iter().collect()),
+                        "replay" => {
+                            let primary = if stored_replay {
+                                replay_id
+                            } else {
+                                manual_id.unwrap_or(replay_id)
+                            };
+                            (primary, orig_id.filter(|id| *id != 0).into_iter().collect())
+                        }
                         _ => {
                             // "both" and "original" attach to the original entry and link the replay.
-                            let primary = orig_id.unwrap_or(replay_id);
+                            let primary = orig_id.filter(|id| *id != 0).unwrap_or_else(|| {
+                                if stored_replay {
+                                    replay_id
+                                } else {
+                                    manual_id.unwrap_or(replay_id)
+                                }
+                            });
                             let mut rel = Vec::new();
-                            if primary != replay_id {
+                            if stored_replay && primary != replay_id {
                                 rel.push(replay_id);
                             }
                             (primary, rel)
                         }
                     };
                     related.extend(fields.related_traffic_ids.iter().copied());
-                    let detail_for_poc = pool
-                        .traffic_store()
-                        .get(replay_id)
-                        .or_else(|| pool.traffic_store().get(primary));
-                    let auto_poc = detail_for_poc.as_ref().map(repro_poc_from_detail);
-                    let snapshot = pool
-                        .traffic_store()
-                        .get(primary)
-                        .map(|detail| TrafficSnapshot::from_detail(&detail))
-                        .unwrap_or_default();
+                    if !stored_replay {
+                        related.retain(|id| *id != 0);
+                    }
+                    let primary_detail = pool.traffic_store().get(primary);
+                    let replay_detail = pool.traffic_store().get(replay_id);
+                    let attr_summary = primary_detail
+                        .as_ref()
+                        .map(|d| &d.summary)
+                        .or_else(|| replay_detail.as_ref().map(|d| &d.summary));
+                    let snapshot = if let Some(detail) = primary_detail.as_ref() {
+                        TrafficSnapshot::from_detail(detail)
+                    } else if !stored_replay {
+                        TrafficSnapshot {
+                            url: (!resolved_url.is_empty()).then(|| resolved_url.clone()),
+                            method: (!resolved_method.is_empty()).then(|| resolved_method.clone()),
+                            path: (!resolved_url.is_empty()).then(|| path_from_url(&resolved_url)),
+                            session_id: None,
+                            project_id: None,
+                            owner: None,
+                        }
+                    } else {
+                        TrafficSnapshot::default()
+                    };
+                    let auto_poc = if stored_replay {
+                        replay_detail
+                            .as_ref()
+                            .or(primary_detail.as_ref())
+                            .map(repro_poc_from_detail)
+                    } else {
+                        Some(manual_poc_for(&resolved_method, &resolved_url))
+                    };
+                    // Match `traffic_annotate` attribution: prefer the primary traffic summary
+                    // (falling back to the replay summary), then the calling context.
+                    let session_id = attr_summary
+                        .and_then(|s| s.session_id.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| ctx.session_id.clone());
+                    let owner = attr_summary
+                        .and_then(|s| s.owner.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| ctx.caller_id.clone());
+                    let poc_is_auto = fields.poc.is_none();
                     let new = NewVuln {
                         traffic_id: primary,
                         related_traffic_ids: related,
-                        session_id: ctx.session_id.clone(),
+                        session_id,
                         project_id: ctx
                             .project_id
                             .clone()
                             .or_else(|| snapshot.project_id.clone()),
-                        owner: ctx.caller_id.clone(),
+                        owner,
                         category: fields.category,
                         verdict: fields.verdict,
                         confidence: fields.confidence,
@@ -941,7 +1034,13 @@ replay or both (default both links the original and replay entries)."
                             .clone()
                             .or_else(|| Some("main".to_string())),
                     };
-                    match pool.vuln_store().add_or_update(new, snapshot) {
+                    let record_result = if poc_is_auto {
+                        pool.vuln_store().add_or_update_auto_poc(new, snapshot)
+                    } else {
+                        pool.vuln_store().add_or_update(new, snapshot)
+                    };
+                    let display_entry = if stored_replay { replay_id } else { primary };
+                    match record_result {
                         Ok((record, updated)) => {
                             text.push_str(&format!(
                                 "\nAnnotation recorded: #{} {} {} (updated: {})",
@@ -951,14 +1050,14 @@ replay or both (default both links the original and replay entries)."
                             text.push_str(&serde_json::to_string(&record).unwrap_or_default());
                             summary = format!(
                                 "traffic_replay → entry #{} · annotation #{} {} {}",
-                                res.entry_id, record.id, record.category, record.verdict
+                                display_entry, record.id, record.category, record.verdict
                             );
                         }
                         Err(e) => {
                             text.push_str(&format!("\nAnnotation failed: {e}"));
                             summary = format!(
                                 "traffic_replay → entry #{} · annotation failed",
-                                res.entry_id
+                                display_entry
                             );
                         }
                     }
@@ -1116,7 +1215,7 @@ with a negative result, and `suspected` when evidence is unclear."
             Err(e) => return Ok(ToolResult::error(e)),
         };
         let pool = pool_for(&self.pool, ctx);
-        let (snapshot, new) = match obj.get("traffic_id").and_then(Value::as_u64) {
+        let (snapshot, new, poc_is_auto) = match obj.get("traffic_id").and_then(Value::as_u64) {
             Some(traffic_id) => {
                 let Some(detail) = pool.traffic_store().get(traffic_id) else {
                     return Ok(ToolResult::error(format!(
@@ -1127,6 +1226,7 @@ record a finding verified outside the traffic store"
                 };
                 let snapshot = TrafficSnapshot::from_detail(&detail);
                 let auto_poc = repro_poc_from_detail(&detail);
+                let poc_is_auto = fields.poc.is_none();
                 let new = NewVuln {
                     traffic_id,
                     related_traffic_ids: fields.related_traffic_ids,
@@ -1163,7 +1263,7 @@ record a finding verified outside the traffic store"
                         .clone()
                         .or_else(|| Some("main".to_string())),
                 };
-                (snapshot, new)
+                (snapshot, new, poc_is_auto)
             }
             None => {
                 let url = obj
@@ -1196,6 +1296,7 @@ record a finding verified outside the traffic store"
                     owner: ctx.caller_id.clone(),
                 };
                 let auto_poc = manual_poc_for(&method, &url);
+                let poc_is_auto = fields.poc.is_none();
                 let new = NewVuln {
                     traffic_id,
                     related_traffic_ids: fields.related_traffic_ids,
@@ -1217,10 +1318,15 @@ record a finding verified outside the traffic store"
                         .clone()
                         .or_else(|| Some("main".to_string())),
                 };
-                (snapshot, new)
+                (snapshot, new, poc_is_auto)
             }
         };
-        match pool.vuln_store().add_or_update(new, snapshot) {
+        let record_result = if poc_is_auto {
+            pool.vuln_store().add_or_update_auto_poc(new, snapshot)
+        } else {
+            pool.vuln_store().add_or_update(new, snapshot)
+        };
+        match record_result {
             Ok((record, updated)) => {
                 let summary = format!(
                     "traffic_annotate → {} {} #{}",
@@ -2209,6 +2315,7 @@ mod tests {
         assert_eq!(v2["vuln"]["note"], "proven by error");
         assert_eq!(v2["vuln"]["param"], "user");
         assert_eq!(v2["vuln"]["related_traffic_ids"], json!([99, 100]));
+        assert_eq!(v2["vuln"]["poc"], poc, "auto PoC must not overwrite the stored PoC");
 
         // Untagged traffic: session_id / owner fall back to ctx, author = caller or main.
         let res3 = tool
@@ -2233,6 +2340,32 @@ mod tests {
         assert_eq!(v4["vuln"]["session_id"], Value::Null);
         assert_eq!(pool.vuln_store().len(), 3);
 
+        // Explicit `poc` on traffic_id mode overwrites; a later update omitting `poc` preserves it.
+        let explicit_poc = "curl -X GET 'http://plain.test/x' -H 'X-Test: 1'";
+        let res5 = tool
+            .call(
+                json!({
+                    "traffic_id": plain_id, "category": "info_leak", "verdict": "suspected",
+                    "poc": explicit_poc
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res5.is_error, "{}", res5.content);
+        assert_eq!(serde_json::from_str::<Value>(&res5.content).unwrap()["vuln"]["poc"], explicit_poc);
+        let res6 = tool
+            .call(
+                json!({"traffic_id": plain_id, "category": "info_leak", "verdict": "confirmed"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let v6: Value = serde_json::from_str(&res6.content).unwrap();
+        assert_eq!(v6["updated"], true);
+        assert_eq!(v6["vuln"]["poc"], explicit_poc, "omitted poc keeps explicit PoC");
+        assert_eq!(pool.vuln_store().len(), 4);
+
         let miss = tool
             .call(json!({"traffic_id": 4242, "category": "sqli", "verdict": "confirmed"}), &ctx)
             .await
@@ -2245,7 +2378,7 @@ mod tests {
             .await
             .unwrap();
         assert!(invalid.is_error);
-        assert_eq!(pool.vuln_store().len(), 3);
+        assert_eq!(pool.vuln_store().len(), 4);
     }
 
     #[tokio::test]
@@ -2321,6 +2454,26 @@ mod tests {
         assert_eq!(v2["vuln"]["id"], vuln["id"]);
         assert_eq!(v2["vuln"]["note"], "re-verified");
         assert_eq!(v2["vuln"]["poc"], explicit_poc);
+        assert_eq!(pool.vuln_store().len(), 1);
+
+        // Re-annotating without `poc` (auto minimal HTTP packet) keeps the stored explicit PoC.
+        let res2b = tool
+            .call(
+                json!({
+                    "url": "https://target.test/api/item?id=1",
+                    "method": "POST",
+                    "category": "sqli",
+                    "verdict": "suspected",
+                    "param": "id"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res2b.is_error, "{}", res2b.content);
+        let v2b: Value = serde_json::from_str(&res2b.content).unwrap();
+        assert_eq!(v2b["updated"], true);
+        assert_eq!(v2b["vuln"]["poc"], explicit_poc);
         assert_eq!(pool.vuln_store().len(), 1);
 
         // Different url -> new record; default method GET and derived path.
@@ -2486,6 +2639,11 @@ mod tests {
         assert_eq!(record1b.related_traffic_ids[0], 2);
         assert_ne!(record1b.related_traffic_ids[1], 2);
         assert_eq!(record1b.param.as_deref(), Some("id"), "prior fields preserved");
+        assert_eq!(
+            record1b.poc.as_deref(),
+            record1.poc.as_deref(),
+            "auto PoC preserved on update"
+        );
         assert_eq!(pool.vuln_store().len(), 2);
 
         // 4) url-only replay (no original id): target both -> primary is the replay entry.
@@ -2543,6 +2701,178 @@ mod tests {
             .unwrap();
         assert!(res.is_error, "{}", res.content);
         assert_eq!(pool.vuln_store().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn replay_annotate_unstored_entry_uses_manual_id_and_manual_poc() {
+        let (port, rx) = spawn_capture_server(1).await;
+        let policy = BrowserPolicyConfig { block_private: false, ..Default::default() };
+        let dir_tmp = std::env::temp_dir().join(format!("oxsy-tp-unstored-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_tmp).unwrap();
+        let traffic = Arc::new(TrafficStore::new(TrafficConfig {
+            max_entries: 0,
+            ..TrafficConfig::default()
+        }));
+        let base = BrowserManagerConfig {
+            screenshot_dir: dir_tmp.join("browser"),
+            policy,
+            ..Default::default()
+        };
+        let pool = Arc::new(BrowserPool::new(
+            base,
+            Arc::clone(&traffic),
+            dir_tmp.join("profiles"),
+            dir_tmp.join("browser"),
+        ));
+        let url = format!("http://127.0.0.1:{port}/unstored?x=1");
+        let dir = TempDir::new("replay-unstored-annotate");
+        let mut ctx = dir.ctx();
+        ctx.session_id = Some("ctx-sess".into());
+        ctx.caller_id = Some("ctx-agent".into());
+        ctx.project_id = Some("proj-ctx".into());
+        let tool = TrafficReplayTool::with_pool(pool.clone());
+
+        let res = tool
+            .call(
+                json!({
+                    "url": url,
+                    "method": "POST",
+                    "annotate": {
+                        "category": "sqli", "verdict": "confirmed", "param": "x",
+                        "note": "unstored replay finding"
+                    }
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        assert!(res.content.contains("not recorded"), "{}", res.content);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(traffic.is_empty(), "storage disabled: replay not stored");
+
+        let records = pool.vuln_store().list(&VulnFilter::default()).0;
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        let expected_tid = manual_traffic_id("POST", &url, "sqli", Some("x"));
+        assert!(
+            crate::vulns::is_manual_traffic_id(record.traffic_id),
+            "synthetic id: {}",
+            record.traffic_id
+        );
+        assert_eq!(record.traffic_id, expected_tid);
+        assert_ne!(record.traffic_id, 0, "no ghost traffic_id 0");
+        assert!(
+            record.related_traffic_ids.is_empty(),
+            "0 must not be linked: {:?}",
+            record.related_traffic_ids
+        );
+        let expected_poc = manual_poc_for("POST", &url);
+        assert_eq!(record.poc.as_deref(), Some(expected_poc.as_str()));
+        assert!(expected_poc.starts_with("POST /unstored?x=1 HTTP/1.1\r\n"), "{expected_poc:?}");
+        assert_eq!(record.url.as_deref(), Some(url.as_str()));
+        assert_eq!(record.method.as_deref(), Some("POST"));
+        assert_eq!(record.path.as_deref(), Some("/unstored"));
+        assert_eq!(record.session_id.as_deref(), Some("ctx-sess"));
+        assert_eq!(record.owner.as_deref(), Some("ctx-agent"));
+        assert_eq!(record.project_id.as_deref(), Some("proj-ctx"));
+        let _ = std::fs::remove_dir_all(&dir_tmp);
+    }
+
+    #[tokio::test]
+    async fn replay_annotate_uses_primary_attribution_and_keeps_explicit_poc() {
+        let (port, _rx) = spawn_capture_server(3).await;
+        let policy = BrowserPolicyConfig { block_private: false, ..Default::default() };
+        let (store, pool) = make_pool(policy);
+        let url = format!("http://127.0.0.1:{port}/attr");
+        // Original entry attributed to sess-orig / orig-owner.
+        store.handle_notification_tagged(
+            &json!({
+                "key": "orig-attr", "phase": "request", "owner": "orig-owner",
+                "request": {"method": "GET", "url": url, "headers": {}, "timestamp_ms": 1}
+            }),
+            Some("sess-orig"),
+            Some("inst"),
+        );
+        store.handle_notification(&json!({
+            "key": "orig-attr", "phase": "response",
+            "response": {
+                "status": 200, "status_text": "OK", "mime": "text/plain", "headers": {},
+                "body": "ok", "body_encoding": "text", "body_truncated": false,
+                "encoded_data_length": 2
+            }
+        }));
+        let orig_id = store.query(&TrafficFilter::default())[0].id;
+        let dir = TempDir::new("replay-annotate-attribution");
+        let mut ctx = dir.ctx();
+        ctx.session_id = Some("ctx-sess".into());
+        ctx.caller_id = Some("ctx-agent".into());
+        ctx.project_id = Some("proj-ctx".into());
+        let tool = TrafficReplayTool::with_pool(pool.clone());
+
+        // Primary original: session/owner come from the original summary (consistent with
+        // `traffic_annotate`), not from the calling context. Explicit PoC is stored.
+        let explicit = "curl -X GET 'http://127.0.0.1/attr' -H 'X-Test: 1'";
+        let res = tool
+            .call(
+                json!({
+                    "id": orig_id,
+                    "annotate": {"category": "xss", "verdict": "confirmed", "poc": explicit},
+                    "annotate_target": "original"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        let record = pool.vuln_store().get(1).unwrap();
+        assert_eq!(record.session_id.as_deref(), Some("sess-orig"));
+        assert_eq!(record.owner.as_deref(), Some("orig-owner"));
+        assert_eq!(record.poc.as_deref(), Some(explicit));
+
+        // Same target without `poc`: the auto PoC must not overwrite the stored explicit one.
+        let res = tool
+            .call(
+                json!({
+                    "id": orig_id,
+                    "annotate": {"category": "xss", "verdict": "suspected"},
+                    "annotate_target": "original"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        let record2 = pool.vuln_store().get(1).unwrap();
+        assert_eq!(record2.poc.as_deref(), Some(explicit));
+        assert_eq!(record2.verdict, "suspected");
+
+        // Target replay: attribution follows the replay entry's stored summary.
+        let res = tool
+            .call(
+                json!({
+                    "id": orig_id,
+                    "annotate": {"category": "sqli", "verdict": "confirmed"},
+                    "annotate_target": "replay"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        let replay_rec = pool
+            .vuln_store()
+            .list(&VulnFilter { category: Some("sqli".into()), ..Default::default() })
+            .0;
+        assert_eq!(replay_rec.len(), 1);
+        assert_eq!(replay_rec[0].session_id.as_deref(), Some("ctx-sess"));
+        assert_eq!(replay_rec[0].owner.as_deref(), Some("ctx-agent"));
+        assert!(replay_rec[0].related_traffic_ids.contains(&orig_id));
+        assert_ne!(replay_rec[0].traffic_id, 0);
+        assert_ne!(replay_rec[0].traffic_id, orig_id);
     }
 
     #[tokio::test]

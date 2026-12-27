@@ -197,8 +197,16 @@ fn mock_client() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap()
+}
+
+/// Config for local-mock tests: loopback mock servers are explicitly allowed.
+fn local_cfg() -> crate::config::Config {
+    let mut cfg = crate::config::Config::default();
+    cfg.browser_block_private = false;
+    cfg
 }
 
 fn mock_site_ctx(base: &str) -> SiteContext {
@@ -212,6 +220,10 @@ fn mock_site_ctx(base: &str) -> SiteContext {
         cache: None,
         allow_remote_for_local_test: false,
         traffic: None,
+        policy: Some(crate::browser::policy::BrowserPolicyConfig {
+            block_private: false,
+            ..Default::default()
+        }),
     }
 }
 
@@ -519,7 +531,7 @@ async fn fxtwitter_tweet_with_quote_article_photos_and_images_inline() {
     let tmp = TempDir::new("x-images");
     let cache = PageCache::new(tmp.path().join("cache"), 600);
     let engine = FetchEngine::with_components(mock_client(), cache, ctx.clone());
-    let cfg = crate::config::Config::default();
+    let cfg = local_cfg();
     let opts = FetchOptions {
         url: u.to_string(),
         include_images: true,
@@ -646,7 +658,7 @@ async fn engine_local_html_skips_jina_and_caches_for_objective_and_offset() {
     sctx.jina_base = jina_srv.base().to_string();
     sctx.allow_remote_for_local_test = true;
     let engine = FetchEngine::with_components(mock_client(), cache, sctx);
-    let cfg = crate::config::Config::default();
+    let cfg = local_cfg();
 
     // 1. Local static HTML works -> source local-html, jina never called.
     let u = local_srv.base().to_string() + "/article";
@@ -717,7 +729,7 @@ async fn engine_private_thin_url_skips_remote_reader() {
     sctx.jina_base = jina_srv.base().to_string();
     sctx.allow_remote_for_local_test = false; // privacy guard active
     let engine = FetchEngine::with_components(mock_client(), cache, sctx);
-    let cfg = crate::config::Config::default();
+    let cfg = local_cfg();
 
     let u = format!("{}/thin", local_srv.base());
     let out = engine
@@ -759,7 +771,7 @@ async fn engine_jina_remote_fallback_success_and_jina_failure_fallback() {
     sctx.jina_base = jina_srv.base().to_string();
     sctx.allow_remote_for_local_test = true; // test-only switch so 127.0.0.1 target may use mock jina
     let engine = FetchEngine::with_components(mock_client(), cache, sctx);
-    let cfg = crate::config::Config::default();
+    let cfg = local_cfg();
 
     let u_ok = format!("{}/OK_PAGE", local_srv.base());
     let out = engine
@@ -796,7 +808,7 @@ async fn engine_etag_304_revalidation_uses_stale_cache() {
     let cache = PageCache::new(tmp.path().join("cache"), 600);
     let sctx = mock_site_ctx("http://127.0.0.1:1");
     let mut engine = FetchEngine::with_components(mock_client(), cache, sctx);
-    let cfg = crate::config::Config::default();
+    let cfg = local_cfg();
     let u = format!("{}/etag-page", srv.base());
 
     let first = engine
@@ -831,7 +843,7 @@ async fn engine_binary_pdf_saved_to_tool_downloads_dir() {
     let tmp = TempDir::new("engine-bin");
     let cache = PageCache::new(tmp.path().join("cache"), 600);
     let engine = FetchEngine::with_components(mock_client(), cache, mock_site_ctx("http://127.0.0.1:1"));
-    let cfg = crate::config::Config::default();
+    let cfg = local_cfg();
     let u = format!("{}/files/specification", srv.base()); // no extension -> guessed .pdf
 
     let ctx = tool_ctx_in(tmp.path());
@@ -872,7 +884,7 @@ async fn engine_raw_json_pretty_and_hard_errors() {
     let tmp = TempDir::new("engine-raw");
     let cache = PageCache::new(tmp.path().join("cache"), 600);
     let engine = FetchEngine::with_components(mock_client(), cache, mock_site_ctx("http://127.0.0.1:1"));
-    let cfg = crate::config::Config::default();
+    let cfg = local_cfg();
 
     let j = engine
         .fetch(&cfg, FetchOptions { url: format!("{}/data.json", srv.base()), use_browser: UseBrowserMode::Never, ..Default::default() }, None)
@@ -937,7 +949,7 @@ async fn web_fetch_records_success_cache_hit_and_404_as_agent_traffic() {
     ctx.caller_id = Some("researcher-7".to_string());
     // Traffic store is injected through ToolContext (no global state; CLI ctx has None).
     ctx.traffic = Some(Arc::clone(&store));
-    let cfg = crate::config::Config::default();
+    let cfg = local_cfg();
 
     let ok_url = format!("{}/ok", srv.base());
     let out = engine
@@ -1042,12 +1054,14 @@ async fn http_download_recorded_redacts_authorization_header() {
     );
     let client = mock_client();
     let url = format!("{}/secret", srv.base());
-    let dl = crate::fetch::http::download_recorded(
+    let policy = crate::browser::policy::BrowserPolicyConfig { block_private: false, ..Default::default() };
+    let dl = crate::fetch::http::download_recorded_with_policy(
         &client,
         &url,
         &[("Authorization".to_string(), "Bearer super-secret-token".to_string())],
         Some(&rec),
         None,
+        &policy,
     )
     .await
     .unwrap();
@@ -1068,4 +1082,111 @@ async fn http_download_recorded_redacts_authorization_header() {
     assert_eq!(auth, crate::traffic::REDACTED_HEADER_VALUE);
     let json = serde_json::to_string(&detail).unwrap();
     assert!(!json.contains("super-secret-token"), "raw credential must not be persisted");
+}
+
+// ---------------------------------------------------------------------------
+// SSRF / URL policy enforcement (web_fetch)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn engine_blocks_private_loopback_and_metadata_by_default() {
+    let srv = MockServer::start(|_| MockResp::ok_html("<html><head><title>local</title></head><body><article><p>local secret</p></article></body></html>")).await;
+    let tmp = TempDir::new("engine-ssrf-default");
+    let cache = PageCache::new(tmp.path().join("cache"), 600);
+    let engine = FetchEngine::with_components(mock_client(), cache, mock_site_ctx("http://127.0.0.1:1"));
+    let cfg = crate::config::Config::default(); // block_private=true by default
+
+    for url in [
+        format!("{}/internal", srv.base()),
+        "http://169.254.169.254/latest/meta-data/".to_string(),
+        "http://metadata.google.internal/computeMetadata/v1/".to_string(),
+    ] {
+        let err = engine
+            .fetch(&cfg, FetchOptions { url, use_browser: UseBrowserMode::Never, ..Default::default() }, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("blocked by policy"), "expected policy block, got: {err}");
+    }
+    assert_eq!(srv.count(), 0, "blocked local target must never be requested");
+}
+
+#[tokio::test]
+async fn engine_redirect_to_private_or_metadata_is_blocked_before_request() {
+    let srv = MockServer::start(|req| match req.path() {
+        "/redir-private" => MockResp::with_status(302, "text/plain", "")
+            .header("Location", "http://10.1.2.3/secret"),
+        "/redir-meta" => MockResp::with_status(302, "text/plain", "")
+            .header("Location", "http://169.254.169.254/latest/meta-data/"),
+        "/redir-ok" => MockResp::with_status(302, "text/plain", "")
+            .header("Location", "/final"),
+        "/final" => MockResp::ok_html("<html><head><title>Final</title></head><body><article><h1>Final Page</h1><p>redirect followed to an allowed public/local-exact target with enough text content for extraction.</p></article></body></html>"),
+        _ => MockResp::with_status(404, "text/plain", "nf"),
+    })
+    .await;
+    let tmp = TempDir::new("engine-ssrf-redir");
+    let cache = PageCache::new(tmp.path().join("cache"), 600);
+    let engine = FetchEngine::with_components(mock_client(), cache, mock_site_ctx("http://127.0.0.1:1"));
+    // Exact allow for the local mock (and metadata IP to prove exact allow does not open metadata).
+    let mut cfg = crate::config::Config::default();
+    cfg.browser_block_private = true;
+    cfg.browser_allow_domains = vec!["127.0.0.1".into(), "169.254.169.254".into()];
+
+    for path in ["/redir-private", "/redir-meta"] {
+        let err = engine
+            .fetch(
+                &cfg,
+                FetchOptions { url: format!("{}{path}", srv.base()), use_browser: UseBrowserMode::Never, ..Default::default() },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("blocked by policy on redirect"), "{path}: {err}");
+    }
+    let paths: Vec<String> = srv.snapshot().into_iter().map(|r| r.path().to_string()).collect();
+    assert_eq!(paths, vec!["/redir-private", "/redir-meta"], "redirect targets must never be fetched: {paths:?}");
+
+    // Same-origin redirect to an allowed target is followed manually.
+    let ok = engine
+        .fetch(
+            &cfg,
+            FetchOptions { url: format!("{}/redir-ok", srv.base()), use_browser: UseBrowserMode::Never, ..Default::default() },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(ok.text.contains("Final Page"), "{}", ok.text);
+    assert!(ok.final_url.ends_with("/final"), "{}", ok.final_url);
+}
+
+#[tokio::test]
+async fn image_urls_are_policy_checked_and_private_metadata_rejected() {
+    let png_bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7];
+    let png_for_srv = png_bytes.clone();
+    let srv = MockServer::start(move |req| {
+        if req.path() == "/ok.png" {
+            MockResp::with_status(200, "image/png", png_for_srv.clone())
+        } else {
+            MockResp::with_status(404, "text/plain", "nf")
+        }
+    })
+    .await;
+    let tmp = TempDir::new("engine-ssrf-img");
+    let cache = PageCache::new(tmp.path().join("cache"), 600);
+    let engine = FetchEngine::with_components(mock_client(), cache, mock_site_ctx("http://127.0.0.1:1"));
+    // block_private=false so the local image is allowed, but metadata is still always blocked.
+    let policy = crate::browser::policy::BrowserPolicyConfig { block_private: false, ..Default::default() };
+    let urls = vec![
+        "http://169.254.169.254/secret.png".to_string(),
+        format!("{}/ok.png", srv.base()),
+    ];
+    let images = engine.fetch_images(&urls, true, None, &policy).await;
+    assert_eq!(images.len(), 1, "metadata image URL must be skipped");
+    assert_eq!(images[0].media_type, "image/png");
+    assert_eq!(srv.count(), 1, "only the allowed local image is requested");
+
+    // Strict policy rejects the local image URL too.
+    let strict = crate::browser::policy::BrowserPolicyConfig { block_private: true, ..Default::default() };
+    let none = engine.fetch_images(&urls, true, None, &strict).await;
+    assert!(none.is_empty(), "loopback image blocked when block_private=true");
+    assert_eq!(srv.count(), 1);
 }

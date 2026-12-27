@@ -8,7 +8,10 @@
 //! This router contains only brand-new paths and must be merged before `api::router()`
 //! (which ends with a `/api/{*rest}` fallback).
 
-use super::api::{extract_title, json_error, load_transcript_values, visible_messages_for_text};
+use super::api::{
+    extract_title, json_error, load_transcript_values, session_operation_lock,
+    visible_messages_for_text,
+};
 use super::runner::{
     build_context, configure_ctx, run_spec, spawn_supervisor, sync_ctx_with_runtime_config,
     wake_if_idle,
@@ -74,6 +77,10 @@ async fn rename_session(
     if let Err(response) = validate_id(&id) {
         return response;
     }
+    // Serialize rename with session deletion so a rename can never recreate meta after the
+    // session was removed.
+    let op_lock = session_operation_lock(&state.session_dir, &id);
+    let _op_guard = op_lock.lock().await;
     let Json(body) = match payload {
         Ok(json) => json,
         Err(rejection) => return json_error(StatusCode::BAD_REQUEST, rejection.body_text()),
@@ -515,6 +522,10 @@ async fn continue_session(
     if let Err(response) = validate_id(&id) {
         return response;
     }
+    // Serialize with session deletion (and first-message claims) so continue cannot start a
+    // run while files are being removed or resurrect a deleted session.
+    let op_lock = session_operation_lock(&state.session_dir, &id);
+    let _op_guard = op_lock.lock().await;
     let path = match session::transcript_path(&state.session_dir, &id) {
         Ok(path) => path,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),

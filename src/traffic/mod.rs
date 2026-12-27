@@ -65,9 +65,38 @@ fn parse_jsonl_meta_next_id(line: &str) -> Option<u64> {
     value.get(JSONL_META_KEY)?.get("next_id")?.as_u64()
 }
 
-fn write_jsonl_meta(file: &mut std::fs::File, next_id: u64) {
-    let _ = writeln!(file, "{}", jsonl_meta_line(next_id));
-    let _ = file.flush();
+/// Atomically replace `path` with `content`: write a same-directory temp file, `sync_all`, then
+/// `rename` it over `path`. On any failure the existing file at `path` is left untouched and the
+/// temp file is removed.
+fn write_jsonl_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("traffic.jsonl");
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.tmp-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let written = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Keep `next_id` inside the auto-id space (`1..MANUAL_TRAFFIC_ID_BASE`).
@@ -944,18 +973,23 @@ impl TrafficStore {
         }
         guard.next_id = normalize_next_id(max_id.saturating_add(1).max(persisted_next_id));
 
-        // Compact on disk so snapshot lines do not accumulate across restarts.
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(mut f) = std::fs::File::create(path) {
-            for (_, entry) in &guard.entries {
-                if let Ok(json) = serde_json::to_string(&entry.to_detail()) {
-                    let _ = f.write_all(json.as_bytes());
-                    let _ = f.write_all(b"\n");
-                }
+        // Compact on disk atomically so snapshot lines do not accumulate across restarts and a
+        // failed rewrite never truncates the previous snapshot.
+        let mut content = String::new();
+        for (_, entry) in &guard.entries {
+            if let Ok(json) = serde_json::to_string(&entry.to_detail()) {
+                content.push_str(&json);
+                content.push('\n');
             }
-            write_jsonl_meta(&mut f, guard.next_id);
+        }
+        content.push_str(&jsonl_meta_line(guard.next_id));
+        content.push('\n');
+        if let Err(err) = write_jsonl_atomic(path, &content) {
+            tracing::warn!(
+                path = %path.display(),
+                %err,
+                "failed to compact traffic JSONL; keeping existing file"
+            );
         }
         guard.file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
     }
@@ -1656,13 +1690,19 @@ impl TrafficStore {
             guard.file = None;
             guard.next_id = normalize_next_id(guard.next_id);
             if let Some(path) = &self.persist_path {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                let content = format!("{}\n", jsonl_meta_line(guard.next_id));
+                if let Err(err) = write_jsonl_atomic(path, &content) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %err,
+                        "failed to reset traffic JSONL; keeping existing file"
+                    );
                 }
-                match std::fs::File::create(path) {
-                    Ok(mut f) => write_jsonl_meta(&mut f, guard.next_id),
-                    Err(err) => tracing::debug!(path = %path.display(), %err, "failed to reset traffic JSONL"),
-                }
+                guard.file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .ok();
             }
         }
         let _ = self.events.send(TrafficStreamEvent {
@@ -1869,31 +1909,34 @@ impl TrafficStore {
         }
     }
 
-    /// Rewrite the whole JSONL snapshot from the current in-memory entries (used after bulk
-    /// project mutations). Truncates and rewrites; reopens the append handle afterwards.
+    /// Rewrite the whole JSONL snapshot from the current in-memory entries atomically (temp
+    /// file + fsync + rename; the previous file is kept on failure) and reopens the append
+    /// handle afterwards.
     fn rewrite_snapshot(guard: &mut StoreInner, path: &Option<PathBuf>) {
         guard.file = None;
         guard.next_id = normalize_next_id(guard.next_id);
         let Some(path) = path else { return };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        match std::fs::File::create(path) {
-            Ok(mut f) => {
-                for (_, entry) in &guard.entries {
-                    if let Ok(json) = serde_json::to_string(&entry.to_detail()) {
-                        let _ = f.write_all(json.as_bytes());
-                        let _ = f.write_all(b"\n");
-                    }
-                }
-                write_jsonl_meta(&mut f, guard.next_id);
-            }
-            Err(err) => {
-                tracing::debug!(path = %path.display(), %err, "failed to rewrite traffic JSONL");
-                return;
+        let mut content = String::new();
+        for (_, entry) in &guard.entries {
+            if let Ok(json) = serde_json::to_string(&entry.to_detail()) {
+                content.push_str(&json);
+                content.push('\n');
             }
         }
-        guard.file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
+        content.push_str(&jsonl_meta_line(guard.next_id));
+        content.push('\n');
+        if let Err(err) = write_jsonl_atomic(path, &content) {
+            tracing::warn!(
+                path = %path.display(),
+                %err,
+                "failed to rewrite traffic JSONL; keeping existing file"
+            );
+        }
+        guard.file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok();
     }
 }
 
@@ -2082,14 +2125,12 @@ fn build_body(
 ) -> TrafficBody {
     let mut header_map = BTreeMap::new();
     if let Some(obj) = headers.and_then(Value::as_object) {
-        for (k, v) in obj {
-            let val = match v {
-                Value::String(s) => s.clone(),
-                Value::Null => continue,
-                other => other.to_string(),
-            };
-            header_map.insert(k.clone(), val);
-        }
+        let pairs = obj.iter().filter_map(|(k, v)| match v {
+            Value::Null => None,
+            Value::String(s) => Some((k.clone(), s.clone())),
+            other => Some((k.clone(), other.to_string())),
+        });
+        header_map = sanitize_captured_headers(pairs);
     }
     let enc = BodyEncoding::parse(encoding);
     let raw_body = body.and_then(Value::as_str);
@@ -3620,5 +3661,147 @@ mod tests {
         assert_eq!(infer_resource_type(None, "http://h/logo.png").as_deref(), Some("Image"));
         assert_eq!(infer_resource_type(Some("application/json"), "http://h/api").as_deref(), Some("XHR"));
         assert_eq!(infer_resource_type(None, "http://h/unknown").as_deref(), Some("Other"));
+    }
+
+    #[test]
+    fn build_body_sanitizes_captured_headers() {
+        let store = TrafficStore::new(TrafficConfig::default());
+        let long = "a".repeat(MAX_CAPTURED_HEADER_VALUE_BYTES + 64);
+        store.handle_notification(&json!({
+            "key": "hdr", "phase": "request",
+            "request": {
+                "method": "POST", "url": "http://h.test/",
+                "headers": {
+                    "Authorization": "Bearer secret-token",
+                    "Cookie": "sid=secret",
+                    "X-Trace": "ok",
+                    "X-Long": long,
+                },
+                "body": "x", "body_encoding": "text", "timestamp_ms": 1
+            }
+        }));
+        store.handle_notification(&json!({
+            "key": "hdr", "phase": "response",
+            "response": {
+                "status": 200,
+                "headers": {"Set-Cookie": "sid=1", "X-Ok": "1"},
+                "body": "ok", "body_encoding": "text"
+            }
+        }));
+        let detail = store.get(1).unwrap();
+        let req = detail.request.unwrap();
+        assert_eq!(
+            req.headers.get("Authorization").map(String::as_str),
+            Some(REDACTED_HEADER_VALUE)
+        );
+        assert_eq!(
+            req.headers.get("Cookie").map(String::as_str),
+            Some(REDACTED_HEADER_VALUE)
+        );
+        assert_eq!(req.headers.get("X-Trace").map(String::as_str), Some("ok"));
+        let truncated = req.headers.get("X-Long").unwrap();
+        assert!(truncated.ends_with("…[truncated]"), "{truncated}");
+        assert!(truncated.len() <= MAX_CAPTURED_HEADER_VALUE_BYTES + 32);
+        let resp = detail.response.unwrap();
+        assert_eq!(
+            resp.headers.get("Set-Cookie").map(String::as_str),
+            Some(REDACTED_HEADER_VALUE)
+        );
+        assert_eq!(resp.headers.get("X-Ok").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn jsonl_rewrites_are_atomic_and_leave_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("oxsy-traffic-atomic-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("traffic.jsonl");
+
+        let has_temp_leftover = |dir: &std::path::Path| -> Option<String> {
+            std::fs::read_dir(dir).ok()?.find_map(|entry| {
+                let name = entry.ok()?.file_name().to_string_lossy().into_owned();
+                name.contains(".tmp-").then_some(name)
+            })
+        };
+
+        // Duplicate/stale snapshot lines compacted on load via atomic rewrite, then append works.
+        {
+            let s = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
+            s.handle_notification(&req("k1", "GET", "http://a.test/1", 1));
+            s.handle_notification(&req("k2", "GET", "http://a.test/2", 2));
+            s.handle_notification(&req("k1", "GET", "http://a.test/1", 3));
+        }
+        // Simulate stale duplicate lines + junk line directly on disk.
+        let existing = std::fs::read_to_string(&path).unwrap();
+        let first_line = existing.lines().next().unwrap().to_string();
+        std::fs::write(&path, format!("{first_line}\n{first_line}\nnot-json\n{existing}")).unwrap();
+        let reopened = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
+        assert_eq!(
+            reopened.query(&TrafficFilter::default()).len(),
+            2,
+            "deduped by key on load"
+        );
+        let compacted = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(compacted.lines().count(), 3, "2 entries + meta: {compacted}");
+        assert!(!compacted.contains("not-json"));
+        assert!(
+            compacted.lines().last().unwrap().contains("__meta"),
+            "{compacted}"
+        );
+        assert!(has_temp_leftover(&dir).is_none(), "temp files cleaned up");
+
+        // Append handle is reopened after compaction: a new entry lands on disk and survives reload.
+        reopened.handle_notification(&req("k3", "GET", "http://a.test/3", 4));
+        let reloaded = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
+        let keys: Vec<String> = reloaded
+            .query(&TrafficFilter::default())
+            .into_iter()
+            .map(|s| s.key)
+            .collect();
+        assert!(keys.contains(&"k3".to_string()), "{keys:?}");
+        assert!(has_temp_leftover(&dir).is_none());
+
+        // clear() is atomic (meta only) and reopens append: next entry persists and no temp stays.
+        reloaded.clear();
+        let cleared = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(cleared.lines().count(), 1, "{cleared}");
+        assert!(cleared.trim().contains("__meta"), "{cleared}");
+        assert!(has_temp_leftover(&dir).is_none());
+        reloaded.handle_notification(&req("k4", "GET", "http://a.test/4", 5));
+        let after_clear = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
+        let keys: Vec<String> = after_clear
+            .query(&TrafficFilter::default())
+            .into_iter()
+            .map(|s| s.key)
+            .collect();
+        assert_eq!(keys, vec!["k4".to_string()]);
+        assert!(has_temp_leftover(&dir).is_none());
+
+        // rewrite_snapshot (triggered by project removal) leaves no temp files and persists.
+        after_clear.handle_notification_for_project(
+            &req("p1", "GET", "http://p.test/1", 6),
+            Some("s"),
+            Some("i"),
+            Some("proj-a"),
+        );
+        after_clear.handle_notification(&req("p0", "GET", "http://p.test/0", 7));
+        assert_eq!(after_clear.remove_by_project("proj-a"), 1);
+        let after_purge = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
+        let keys: Vec<String> = after_purge
+            .query(&TrafficFilter::default())
+            .into_iter()
+            .map(|s| s.key)
+            .collect();
+        assert_eq!(keys, vec!["p0".to_string(), "k4".to_string()]);
+        assert!(has_temp_leftover(&dir).is_none());
+
+        // Failure path: target is an existing directory -> rename fails, temp cleaned, old kept.
+        let target_dir = dir.join("as-dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(target_dir.join("keep.txt"), "old").unwrap();
+        assert!(write_jsonl_atomic(&target_dir, "new-content").is_err());
+        assert_eq!(std::fs::read_to_string(target_dir.join("keep.txt")).unwrap(), "old");
+        assert!(has_temp_leftover(&dir).is_none(), "failed write cleans its temp file");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

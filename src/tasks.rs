@@ -1082,6 +1082,35 @@ impl TaskRegistry {
         }
     }
 
+    /// Remove exactly the messages that were drained from the inbox, keeping any message
+    /// pushed concurrently after the drain started (which must stay recorded so finalization
+    /// still observes it and delivers it instead of dropping it). Duplicate contents are
+    /// matched one-for-one by occurrence. Returns the number of pending messages remaining.
+    pub fn clear_pending_messages_exact(&self, id: &str, drained: &[String]) -> usize {
+        let mut inner = self.lock();
+        let Some(state) = inner.tasks.get_mut(id) else {
+            return 0;
+        };
+        let before = state.pending_messages.len();
+        if before == 0 || drained.is_empty() {
+            return before;
+        }
+        for message in drained {
+            if let Some(position) = state
+                .pending_messages
+                .iter()
+                .position(|pending| pending == message)
+            {
+                state.pending_messages.remove(position);
+            }
+        }
+        let remaining = state.pending_messages.len();
+        if remaining != before {
+            self.bump(&mut inner);
+        }
+        remaining
+    }
+
     /// Subscribe to task-registry version bumps (used by the web session watcher to publish
     /// task snapshots and wake the supervisor when a background task completes).
     pub fn subscribe(&self) -> watch::Receiver<u64> {
@@ -1711,6 +1740,71 @@ mod tests {
         };
         assert_eq!(next.pending_messages, vec!["undelivered message".to_string()]);
         assert!(next.generation > claimed.generation);
+    }
+
+    #[tokio::test]
+    async fn exact_pending_removal_keeps_messages_queued_after_the_drain() {
+        let registry = TaskRegistry::new();
+        let mut state = agent_task("a-exact", "drain race");
+        state.pending_messages = vec![
+            "m1".to_string(),
+            "m2".to_string(),
+            "m1".to_string(),
+        ];
+        state.inbox = Some(Arc::new(tokio::sync::Mutex::new(Vec::new())));
+        let ClaimOutcome::Claimed(claimed) = registry.claim_run(state) else {
+            panic!("claim");
+        };
+        // `claim_run` keeps pending_messages as-is.
+        assert_eq!(claimed.pending_messages.len(), 3);
+
+        // The inbox drain took ["m1", "m2"]; a concurrent push added "m3" before the exact
+        // removal runs. Only the drained occurrences may be cleared.
+        assert!(matches!(
+            registry.push_message_active("a-exact", "m3").await,
+            PushMessageOutcome::Queued(4)
+        ));
+        let remaining = registry.clear_pending_messages_exact(
+            "a-exact",
+            &["m1".to_string(), "m2".to_string()],
+        );
+        assert_eq!(remaining, 2, "leftover m1 and concurrently queued m3 stay recorded");
+        assert_eq!(
+            registry.get("a-exact").unwrap().pending_messages,
+            vec!["m1".to_string(), "m3".to_string()]
+        );
+        // Because pending messages remain, finalization must refuse to finish (NotDrained)
+        // instead of treating the drain as having consumed everything.
+        if let Some(inbox) = registry.get("a-exact").and_then(|state| state.inbox) {
+            inbox.lock().await.clear();
+        }
+        assert!(matches!(
+            registry.finalize_agent_run(
+                "a-exact",
+                claimed.generation,
+                RunTerminal::Completed("done".into()),
+                true
+            ),
+            FinalizeOutcome::NotDrained
+        ));
+        // Clearing the exact drained snapshot again removes the duplicate m1, then m3.
+        assert_eq!(
+            registry.clear_pending_messages_exact("a-exact", &["m1".to_string()]),
+            1
+        );
+        assert_eq!(
+            registry.clear_pending_messages_exact("a-exact", &["m3".to_string()]),
+            0
+        );
+        assert!(matches!(
+            registry.finalize_agent_run(
+                "a-exact",
+                claimed.generation,
+                RunTerminal::Completed("done".into()),
+                true
+            ),
+            FinalizeOutcome::Applied(_)
+        ));
     }
 
     #[tokio::test]

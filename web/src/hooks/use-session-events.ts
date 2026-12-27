@@ -73,9 +73,11 @@ export function applyHelloFrame(state: EventCursorState, hello: HelloFrameInfo, 
   const reset = hello.reset || epochChanged;
   if (hello.epoch !== null) state.epoch = hello.epoch;
   if (reset) {
-    // New epoch / expired `since`: rewind to the greeting's last seq so events from the fresh log
-    // (seq > last_seq) are accepted instead of being swallowed by the stale pre-restart cursor.
-    state.cursor = hello.lastSeq ?? 0;
+    // New epoch / expired `since`: drop the stale cursor to the start of the log. Rewinding to
+    // `last_seq` instead would swallow the replayed frames that follow this greeting (their
+    // seq <= last_seq) as "already seen". The hook additionally reconnects with `since=0` on an
+    // epoch change so the whole new-epoch log is replayed rather than filtered by the old cursor.
+    state.cursor = 0;
     state.cursorEpoch = hello.epoch ?? state.epoch;
     return true;
   }
@@ -156,21 +158,38 @@ export function useSessionEvents({
 
     const connect = async (): Promise<void> => {
       while (!cancelled && !controller.signal.aborted) {
+        // Per-attempt abort: lets a `hello` with a new backend epoch end this stream and
+        // immediately reconnect from `since=0` with the new epoch.
+        const attemptController = new AbortController();
+        const onEffectAbort = () => attemptController.abort();
+        controller.signal.addEventListener("abort", onEffectAbort, { once: true });
+        let restartFromStart = false;
         try {
           await openSessionEvents(sessionId, {
             since: cursorState.cursor,
-            signal: controller.signal,
+            epoch: cursorState.epoch,
+            signal: attemptController.signal,
             onOpen: () => {
-              if (cancelled) return;
+              if (cancelled || attemptController.signal.aborted) return;
               attempt = 0;
               setState("connected");
               onOpenRef.current?.();
             },
             onEvent: (event, seq) => {
-              if (cancelled) return;
+              if (cancelled || attemptController.signal.aborted) return;
               const hello = parseHelloFrame(event);
               if (hello) {
+                const previousEpoch = cursorState.epoch;
+                const epochChanged = hello.epoch !== null && previousEpoch !== null && hello.epoch !== previousEpoch;
                 applyHelloFrame(cursorState, hello, liveOnly);
+                if (epochChanged) {
+                  // The backend restarted (new epoch): our `since` belongs to the old event log.
+                  // Reconnect from seq 0 so every new-epoch event is replayed, not just those
+                  // after the stale cursor (and not skipped before replay starts).
+                  restartFromStart = true;
+                  setState("connecting");
+                  attemptController.abort();
+                }
                 return;
               }
               const nextSeq =
@@ -187,10 +206,16 @@ export function useSessionEvents({
             },
           });
         } catch (error) {
-          if (cancelled || controller.signal.aborted || isAbortError(error)) return;
-          onErrorRef.current?.(error);
+          if (cancelled || controller.signal.aborted) return;
+          if (!restartFromStart) {
+            if (isAbortError(error)) return;
+            onErrorRef.current?.(error);
+          }
+        } finally {
+          controller.signal.removeEventListener("abort", onEffectAbort);
         }
         if (cancelled || controller.signal.aborted) return;
+        if (restartFromStart) continue;
 
         // Stream closed or failed: reconnect with exponential backoff from the last seen seq.
         attempt += 1;

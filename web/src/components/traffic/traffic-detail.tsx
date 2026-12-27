@@ -70,6 +70,25 @@ function looksLikeHtml(body: string, mime: string | null): boolean {
   return /<\s*(!doctype|html|head|body)\b/i.test(body);
 }
 
+const PREVIEW_CSP = "default-src 'none'; img-src data:; style-src 'unsafe-inline'";
+const PREVIEW_CSP_META = `<meta http-equiv="Content-Security-Policy" content="${PREVIEW_CSP}">`;
+
+/**
+ * Inject a restrictive CSP `<meta>` into an HTML response before previewing it in a sandboxed
+ * iframe so captured pages cannot fetch external subresources (scripts/images/frames/beacons).
+ */
+function withPreviewCsp(html: string): string {
+  if (/<head\b[^>]*>/i.test(html)) {
+    return html.replace(/<head\b[^>]*>/i, (match) => `${match}${PREVIEW_CSP_META}`);
+  }
+  if (/<html\b[^>]*>/i.test(html)) {
+    return html.replace(/<html\b[^>]*>/i, (match) => `${match}<head>${PREVIEW_CSP_META}</head>`);
+  }
+  const doctype = /^\s*<!doctype[^>]*>/i.exec(html);
+  if (doctype) return `${doctype[0]}${PREVIEW_CSP_META}${html.slice(doctype[0].length)}`;
+  return `${PREVIEW_CSP_META}${html}`;
+}
+
 function base64ByteLength(base64: string): number {
   const clean = base64.replace(/\s+/g, "");
   if (!clean) return 0;
@@ -359,7 +378,8 @@ export function BodySection({
       {showPreview ? (
         <iframe
           sandbox=""
-          srcDoc={raw}
+          referrerPolicy="no-referrer"
+          srcDoc={withPreviewCsp(raw)}
           title="HTML 响应预览"
           data-testid="traffic-html-preview"
           className="h-80 w-full rounded-lg border bg-white"

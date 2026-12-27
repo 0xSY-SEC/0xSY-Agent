@@ -7,13 +7,19 @@
 //! Commands are run with `git --no-optional-locks` so reading status does not take the
 //! index lock and disturb a concurrent git command.
 
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Maximum number of characters of `git status --short` output kept in the snapshot.
 pub const MAX_GIT_STATUS_CHARS: usize = 2000;
 /// Number of recent commits included in the snapshot.
 pub const RECENT_COMMIT_COUNT: usize = 5;
+/// Upper bound for each git command spawned by system-context collection. A command that
+/// does not finish in time is killed and skipped so a stuck git process (lock contention,
+/// slow hook, huge repo) can never block context building indefinitely.
+pub const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Result of system-context collection for one working directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -100,6 +106,8 @@ fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {
         .arg("-C")
         .arg(cwd)
         .args(args)
+        .env("GIT_PAGER", "cat")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -109,11 +117,50 @@ fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = command.output().ok()?;
-    if !output.status.success() {
+    let output = run_command_with_timeout(command, GIT_COMMAND_TIMEOUT)?;
+    Some(output.trim_end().to_string())
+}
+
+/// Run `command` capturing stdout with a hard wall-clock timeout. On timeout the child is
+/// killed and `None` is returned. Stdout is drained on a helper thread so a chatty child
+/// (`git status` in a huge repo) cannot block on a full pipe while we poll for exit.
+fn run_command_with_timeout(mut command: Command, timeout: Duration) -> Option<String> {
+    let mut child = command.spawn().ok()?;
+    let stdout = child.stdout.take();
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = stdout {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        let _ = stdout_tx.send(bytes);
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&output.stdout).trim_end().to_string())
+    // Bound the post-exit drain too: a stray descendant holding the stdout pipe must not
+    // block context building after the git process itself exited.
+    let stdout = stdout_rx.recv_timeout(Duration::from_secs(1)).ok()?;
+    Some(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 /// Helper for tests: make `dir` a fresh git repository with one commit.
@@ -240,5 +287,29 @@ mod tests {
         let ctx = collect_system_context(&nested);
         assert!(ctx.is_git_repo);
         assert!(ctx.git_status.unwrap().contains("initial commit"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_timeout_kills_slow_command_and_captures_fast_output() {
+        let mut slow = Command::new("sh");
+        slow.arg("-c").arg("sleep 10").stdout(Stdio::piped()).stderr(Stdio::null());
+        let started = Instant::now();
+        let out = run_command_with_timeout(slow, Duration::from_millis(120));
+        assert!(out.is_none(), "timed-out command must be skipped");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout should kill promptly, took {:?}",
+            started.elapsed()
+        );
+
+        let mut fast = Command::new("sh");
+        fast.arg("-c").arg("printf 'hello\\n'").stdout(Stdio::piped()).stderr(Stdio::null());
+        let out = run_command_with_timeout(fast, Duration::from_secs(2));
+        assert_eq!(out.as_deref(), Some("hello\n"));
+
+        let mut failing = Command::new("sh");
+        failing.arg("-c").arg("printf 'partial'; exit 3").stdout(Stdio::piped()).stderr(Stdio::null());
+        assert!(run_command_with_timeout(failing, Duration::from_secs(2)).is_none());
     }
 }

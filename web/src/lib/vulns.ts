@@ -80,14 +80,10 @@ export const VULN_VERDICTS: VulnVerdictMeta[] = [
   { value: "skipped", label: "跳过", shortLabel: "跳过" },
 ];
 
-const CATEGORY_LABEL_MAP: Record<string, string> = Object.fromEntries(VULN_CATEGORIES.map((c) => [c.value, c.label]));
-const CATEGORY_SHORT_LABEL_MAP: Record<string, string> = Object.fromEntries(
-  VULN_CATEGORIES.map((c) => [c.value, c.shortLabel]),
-);
-const VERDICT_LABEL_MAP: Record<string, string> = Object.fromEntries(VULN_VERDICTS.map((v) => [v.value, v.label]));
-const VERDICT_SHORT_LABEL_MAP: Record<string, string> = Object.fromEntries(
-  VULN_VERDICTS.map((v) => [v.value, v.shortLabel]),
-);
+const CATEGORY_LABEL_MAP = new Map<string, string>(VULN_CATEGORIES.map((c) => [c.value, c.label]));
+const CATEGORY_SHORT_LABEL_MAP = new Map<string, string>(VULN_CATEGORIES.map((c) => [c.value, c.shortLabel]));
+const VERDICT_LABEL_MAP = new Map<string, string>(VULN_VERDICTS.map((v) => [v.value, v.label]));
+const VERDICT_SHORT_LABEL_MAP = new Map<string, string>(VULN_VERDICTS.map((v) => [v.value, v.shortLabel]));
 
 export const VULN_CATEGORY_KEYS: VulnCategory[] = VULN_CATEGORIES.map((c) => c.value);
 export const VULN_VERDICT_KEYS: VulnVerdict[] = VULN_VERDICTS.map((v) => v.value);
@@ -108,35 +104,37 @@ export function isManualTrafficId(id: number): boolean {
 }
 
 export function isVulnCategory(value: unknown): value is VulnCategory {
-  return typeof value === "string" && value in CATEGORY_LABEL_MAP;
+  return typeof value === "string" && CATEGORY_LABEL_MAP.has(value);
 }
 
 export function isVulnVerdict(value: unknown): value is VulnVerdict {
-  return typeof value === "string" && value in VERDICT_LABEL_MAP;
+  return typeof value === "string" && VERDICT_LABEL_MAP.has(value);
 }
 
 export function vulnCategoryLabel(category: string | null | undefined, fallback?: string | null): string {
   const key = (category ?? "").trim();
-  if (key && CATEGORY_LABEL_MAP[key]) return CATEGORY_LABEL_MAP[key];
+  const label = key ? CATEGORY_LABEL_MAP.get(key) : undefined;
+  if (label) return label;
   if (typeof fallback === "string" && fallback.trim()) return fallback.trim();
   return key || "其他";
 }
 
 export function vulnCategoryShortLabel(category: string | null | undefined, fallback?: string | null): string {
   const key = (category ?? "").trim();
-  if (key && CATEGORY_SHORT_LABEL_MAP[key]) return CATEGORY_SHORT_LABEL_MAP[key];
+  const label = key ? CATEGORY_SHORT_LABEL_MAP.get(key) : undefined;
+  if (label) return label;
   if (typeof fallback === "string" && fallback.trim()) return fallback.trim();
-  return CATEGORY_LABEL_MAP[key] ?? key ?? "其他";
+  return CATEGORY_LABEL_MAP.get(key) ?? (key || "其他");
 }
 
 export function vulnVerdictLabel(verdict: string | null | undefined): string {
   const key = (verdict ?? "").trim();
-  return VERDICT_LABEL_MAP[key] ?? (key || "可疑");
+  return VERDICT_LABEL_MAP.get(key) ?? (key || "可疑");
 }
 
 export function vulnVerdictShortLabel(verdict: string | null | undefined): string {
   const key = (verdict ?? "").trim();
-  return VERDICT_SHORT_LABEL_MAP[key] ?? VERDICT_LABEL_MAP[key] ?? (key || "可疑");
+  return VERDICT_SHORT_LABEL_MAP.get(key) ?? VERDICT_LABEL_MAP.get(key) ?? (key || "可疑");
 }
 
 // ---------------------------------------------------------------------------
@@ -599,15 +597,15 @@ export function openVulnStream(handlers: VulnStreamHandlers): () => void {
 // List reconciliation & traffic grouping
 // ---------------------------------------------------------------------------
 
-const VERDICT_RANK: Record<string, number> = {
-  confirmed: 0,
-  suspected: 1,
-  not_vulnerable: 2,
-  skipped: 3,
-};
+const VERDICT_RANK = new Map<string, number>([
+  ["confirmed", 0],
+  ["suspected", 1],
+  ["not_vulnerable", 2],
+  ["skipped", 3],
+]);
 
 function verdictRank(verdict: string): number {
-  return VERDICT_RANK[verdict] ?? 4;
+  return VERDICT_RANK.get(verdict) ?? 4;
 }
 
 /**

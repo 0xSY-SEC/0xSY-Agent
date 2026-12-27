@@ -1,6 +1,6 @@
 "use client";
 
-import { ExternalLink, Loader2, Repeat, Search, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, ExternalLink, Loader2, Repeat, Search, X } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
 import { AppLink } from "@/components/app-link";
@@ -40,9 +40,11 @@ import {
   trafficWireBytes,
 } from "@/lib/traffic";
 import { cn, errorMessage } from "@/lib/utils";
-import { groupVulnsByTraffic } from "@/lib/vulns";
+import { groupVulnsByTraffic, type VulnRecord } from "@/lib/vulns";
 
 const DETAIL_CACHE_MAX = 50;
+/** Rows per page (matches TrafficTable) so 2000-entry captures stay light in the DOM. */
+const CHAT_TRAFFIC_PAGE_SIZE = 100;
 
 export interface ChatTrafficPanelProps {
   sessionId: string | null;
@@ -104,11 +106,91 @@ function CompactHeaders({ headers }: { headers: Record<string, string> | undefin
   );
 }
 
+const TrafficRow = React.memo(function TrafficRow({
+  entry,
+  selected,
+  vulns,
+  onSelect,
+}: {
+  entry: TrafficSummary;
+  selected: boolean;
+  vulns: VulnRecord[] | undefined;
+  onSelect: (id: number) => void;
+}) {
+  const isWs = isWebSocketTraffic(entry);
+  const source = normalizeTrafficSource(entry.source);
+  const bodyBytes = trafficBodyBytes(entry);
+  const wireBytes = trafficWireBytes(entry);
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(entry.id)}
+      aria-pressed={selected}
+      data-testid={`chat-traffic-row-${entry.id}`}
+      data-owner={entry.owner ?? undefined}
+      className={cn(
+        "flex w-full flex-col gap-0.5 border-b border-border/50 px-2.5 py-1.5 text-left outline-none transition-colors hover:bg-accent/40 focus-visible:bg-accent/50",
+        selected && "bg-accent/60 hover:bg-accent/60",
+      )}
+    >
+      <div className="flex min-w-0 items-center gap-1.5">
+        <span
+          className={cn(
+            "inline-flex shrink-0 items-center rounded border px-1 py-0.5 font-mono text-[10px] leading-none font-semibold",
+            methodBadgeClass(isWs ? "WS" : entry.method),
+          )}
+        >
+          {isWs ? "WS" : entry.method}
+        </span>
+        <span className="min-w-0 flex-1 truncate font-mono text-xs" title={entry.host || entry.url}>
+          {entry.host || entry.url}
+        </span>
+        <StatusInline entry={entry} />
+      </div>
+      <div className="flex min-w-0 items-center gap-1.5 text-[11px]">
+        <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground" title={entry.url || entry.path}>
+          {entry.path || entry.url}
+        </span>
+        <VulnChips entryId={entry.id} vulns={vulns} max={2} testIdPrefix="chat-traffic-vuln-chip" />
+        <span
+          className={cn(
+            "shrink-0 rounded border px-1 py-0.5 text-[10px] leading-none font-medium",
+            trafficSourceBadgeClass(source),
+          )}
+          data-testid={`chat-traffic-source-badge-${entry.id}`}
+          data-source={source}
+          title={trafficSourceTitle(source, entry.owner)}
+        >
+          {trafficSourceLabel(source)}
+        </span>
+        {entry.owner ? (
+          <span
+            className="inline-flex max-w-[96px] shrink-0 items-center gap-1 truncate font-mono text-[10px] text-muted-foreground"
+            title={`owner: ${entry.owner}`}
+          >
+            <span className={cn("size-1.5 shrink-0 rounded-full", trafficOwnerDotClass(entry.owner))} />
+            <span className="truncate">{shortTrafficOwner(entry.owner, 8)}</span>
+          </span>
+        ) : null}
+        <span
+          className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground/80"
+          title={`正文 ${formatBytes(bodyBytes)} · 网络传输 ${formatBytes(wireBytes)}`}
+        >
+          {formatBytes(bodyBytes)}
+          {entry.duration_ms !== null ? ` · ${Math.round(entry.duration_ms)}ms` : ""}
+        </span>
+      </div>
+    </button>
+  );
+});
+
 export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSendToAgent }: ChatTrafficPanelProps) {
   const [scope, setScope] = React.useState<"session" | "all">("session");
   const [ownerFilter, setOwnerFilter] = React.useState("all");
   const [sourceFilter, setSourceFilter] = React.useState<TrafficSourceFilter>("all");
   const [query, setQuery] = React.useState("");
+  const [page, setPage] = React.useState(0);
+  const listScrollRef = React.useRef<HTMLDivElement | null>(null);
 
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
   const [detail, setDetail] = React.useState<TrafficDetail | null>(null);
@@ -212,8 +294,10 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
   // If the selected row falls out of the current scope/filter, drop the stale detail pane.
   React.useEffect(() => {
     if (selectedId === null) return;
-    const scoped = scope === "all" || !sessionId ? entries : entries.filter((e) => e.session_id === sessionId);
-    if (scoped.some((e) => e.id === selectedId)) return;
+    const inScope = entries.some(
+      (e) => e.id === selectedId && (scope === "all" || !sessionId || e.session_id === sessionId),
+    );
+    if (inScope) return;
     if (entries.length === 0) return;
     resetSelection();
   }, [entries, selectedId, sessionId, scope, resetSelection]);
@@ -234,22 +318,25 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
     }
   }, [selectedId, selectedSignal, loadDetail]);
 
-  const handleSelectRow = (id: number) => {
-    replaySeqRef.current += 1;
-    setReplaying(false);
-    setSelectedId(id);
-    setReplayInfo(null);
-    setTab("request");
-    setDetailError(null);
-    const cached = detailCacheRef.current.get(id);
-    if (cached) {
-      cacheDetail(cached);
-      setDetail(cached);
-    } else {
-      setDetail(null);
-    }
-    void loadDetail(id, Boolean(cached));
-  };
+  const handleSelectRow = React.useCallback(
+    (id: number) => {
+      replaySeqRef.current += 1;
+      setReplaying(false);
+      setSelectedId(id);
+      setReplayInfo(null);
+      setTab("request");
+      setDetailError(null);
+      const cached = detailCacheRef.current.get(id);
+      if (cached) {
+        cacheDetail(cached);
+        setDetail(cached);
+      } else {
+        setDetail(null);
+      }
+      void loadDetail(id, Boolean(cached));
+    },
+    [cacheDetail, loadDetail],
+  );
 
   const handleReplay = async () => {
     if (!detail || replaying || detail.request?.body_unavailable || detail.request?.body_partial) return;
@@ -294,9 +381,20 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
     });
   }, [scopedEntries, ownerFilter]);
 
+  // Entries arrive newest-first from the traffic hook; only sort when that invariant is violated
+  // (checking an already-ordered list is O(n), avoiding a full sort on every SSE event).
+  const orderedScopedEntries = React.useMemo(() => {
+    for (let i = 1; i < scopedEntries.length; i += 1) {
+      if (scopedEntries[i - 1].id < scopedEntries[i].id) {
+        return [...scopedEntries].sort((a, b) => b.id - a.id);
+      }
+    }
+    return scopedEntries;
+  }, [scopedEntries]);
+
   const filteredEntries = React.useMemo(() => {
     const q = query.trim().toLowerCase();
-    const list = scopedEntries.filter((e) => {
+    return orderedScopedEntries.filter((e) => {
       if (ownerFilter !== "all" && e.owner !== ownerFilter) return false;
       if (sourceFilter !== "all" && normalizeTrafficSource(e.source) !== sourceFilter) return false;
       if (q) {
@@ -305,8 +403,54 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
       }
       return true;
     });
-    return list.sort((a, b) => b.id - a.id);
-  }, [scopedEntries, ownerFilter, sourceFilter, query]);
+  }, [orderedScopedEntries, ownerFilter, sourceFilter, query]);
+
+  const pageCount = Math.max(1, Math.ceil(filteredEntries.length / CHAT_TRAFFIC_PAGE_SIZE));
+  const safePage = Math.min(page, pageCount - 1);
+  const pageStart = safePage * CHAT_TRAFFIC_PAGE_SIZE;
+  const pageEntries = filteredEntries.slice(pageStart, pageStart + CHAT_TRAFFIC_PAGE_SIZE);
+  const rangeStart = filteredEntries.length > 0 ? pageStart + 1 : 0;
+  const rangeEnd = Math.min(pageStart + CHAT_TRAFFIC_PAGE_SIZE, filteredEntries.length);
+  const safePageRef = React.useRef(safePage);
+  safePageRef.current = safePage;
+  const prevSelectedIdRef = React.useRef<number | null>(null);
+
+  // Reset to page 1 whenever filters or scope change (adjust-state-during-render pattern).
+  const filterSignature = `${scope}\u0000${ownerFilter}\u0000${sourceFilter}\u0000${query.trim().toLowerCase()}`;
+  const [prevFilterSignature, setPrevFilterSignature] = React.useState(filterSignature);
+  if (prevFilterSignature !== filterSignature) {
+    setPrevFilterSignature(filterSignature);
+    setPage(0);
+  }
+
+  // Keep the stored page in range when entries shrink (clear / filters / live updates).
+  React.useEffect(() => {
+    if (page > pageCount - 1) setPage(pageCount - 1);
+  }, [page, pageCount]);
+
+  // Jump to the page containing a newly selected entry (e.g. linked from the vuln panel).
+  React.useEffect(() => {
+    if (selectedId === null) {
+      prevSelectedIdRef.current = null;
+      return;
+    }
+    if (prevSelectedIdRef.current === selectedId) return;
+    prevSelectedIdRef.current = selectedId;
+    const index = filteredEntries.findIndex((entry) => entry.id === selectedId);
+    if (index < 0) return;
+    const targetPage = Math.floor(index / CHAT_TRAFFIC_PAGE_SIZE);
+    if (targetPage !== safePageRef.current) {
+      setPage(targetPage);
+      listScrollRef.current?.scrollTo({ top: 0 });
+    }
+  }, [selectedId, filteredEntries]);
+
+  const goToPage = (next: number) => {
+    const clamped = Math.max(0, Math.min(pageCount - 1, next));
+    if (clamped === safePage) return;
+    setPage(clamped);
+    listScrollRef.current?.scrollTo({ top: 0 });
+  };
 
   const fullPageHref =
     scope === "session" && sessionId ? `/traffic/?session_id=${encodeURIComponent(sessionId)}` : "/traffic/";
@@ -438,130 +582,104 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
       </div>
 
       <div
-        className={cn(
-          "scrollbar-thin overflow-y-auto",
-          selectedId !== null ? "h-[38%] shrink-0 border-b" : "min-h-0 flex-1",
-        )}
-        data-testid="chat-traffic-list"
+        className={cn("flex min-h-0 flex-col", selectedId !== null ? "h-[38%] shrink-0 border-b" : "min-h-0 flex-1")}
       >
-        {filteredEntries.length === 0 ? (
-          <div className="flex h-full min-h-[150px] flex-col items-center justify-center gap-3 px-5 py-6 text-center">
-            {scope === "session" && !sessionId ? (
-              <>
-                <p className="text-xs leading-relaxed text-muted-foreground" data-testid="chat-traffic-empty-draft">
-                  发送消息或产生浏览器 / Agent 流量后，这里会实时显示当前会话的请求
+        <div
+          ref={listScrollRef}
+          className="scrollbar-thin min-h-0 flex-1 overflow-y-auto"
+          data-testid="chat-traffic-list"
+        >
+          {filteredEntries.length === 0 ? (
+            <div className="flex h-full min-h-[150px] flex-col items-center justify-center gap-3 px-5 py-6 text-center">
+              {scope === "session" && !sessionId ? (
+                <>
+                  <p className="text-xs leading-relaxed text-muted-foreground" data-testid="chat-traffic-empty-draft">
+                    发送消息或产生浏览器 / Agent 流量后，这里会实时显示当前会话的请求
+                  </p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() => setScope("all")}
+                    data-testid="chat-traffic-switch-all"
+                  >
+                    查看全部会话流量
+                  </Button>
+                </>
+              ) : filtersActive && scopedEntries.length > 0 ? (
+                <>
+                  <p className="text-xs text-muted-foreground">没有匹配的流量请求</p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() => {
+                      setQuery("");
+                      setOwnerFilter("all");
+                      setSourceFilter("all");
+                    }}
+                  >
+                    重置筛选
+                  </Button>
+                </>
+              ) : (
+                <p className="text-xs leading-relaxed text-muted-foreground" data-testid="chat-traffic-empty">
+                  执行浏览器操作、web_fetch 或 bash 命令后，流量会实时出现在这里（不影响你继续对话）
                 </p>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  onClick={() => setScope("all")}
-                  data-testid="chat-traffic-switch-all"
-                >
-                  查看全部会话流量
-                </Button>
-              </>
-            ) : filtersActive && scopedEntries.length > 0 ? (
-              <>
-                <p className="text-xs text-muted-foreground">没有匹配的流量请求</p>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  onClick={() => {
-                    setQuery("");
-                    setOwnerFilter("all");
-                    setSourceFilter("all");
-                  }}
-                >
-                  重置筛选
-                </Button>
-              </>
-            ) : (
-              <p className="text-xs leading-relaxed text-muted-foreground" data-testid="chat-traffic-empty">
-                执行浏览器操作、web_fetch 或 bash 命令后，流量会实时出现在这里（不影响你继续对话）
-              </p>
-            )}
-          </div>
-        ) : (
-          filteredEntries.map((entry) => {
-            const selected = entry.id === selectedId;
-            const isWs = isWebSocketTraffic(entry);
-            const source = normalizeTrafficSource(entry.source);
-            const bodyBytes = trafficBodyBytes(entry);
-            const wireBytes = trafficWireBytes(entry);
-            return (
-              <button
+              )}
+            </div>
+          ) : (
+            pageEntries.map((entry) => (
+              <TrafficRow
                 key={entry.id}
+                entry={entry}
+                selected={entry.id === selectedId}
+                vulns={vulnsByTraffic.get(entry.id)}
+                onSelect={handleSelectRow}
+              />
+            ))
+          )}
+        </div>
+        {filteredEntries.length > 0 ? (
+          <div
+            className="flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t px-2.5 py-1.5 text-[11px] text-muted-foreground"
+            data-testid="chat-traffic-pagination"
+          >
+            <span className="font-mono tabular-nums" data-testid="chat-traffic-pagination-info">
+              第 {safePage + 1} / {pageCount} 页 · 显示 {rangeStart}–{rangeEnd} / 共 {filteredEntries.length} 条
+            </span>
+            <div className="flex items-center gap-1">
+              <Button
                 type="button"
-                onClick={() => handleSelectRow(entry.id)}
-                aria-pressed={selected}
-                data-testid={`chat-traffic-row-${entry.id}`}
-                data-owner={entry.owner ?? undefined}
-                className={cn(
-                  "flex w-full flex-col gap-0.5 border-b border-border/50 px-2.5 py-1.5 text-left outline-none transition-colors hover:bg-accent/40 focus-visible:bg-accent/50",
-                  selected && "bg-accent/60 hover:bg-accent/60",
-                )}
+                variant="outline"
+                size="xs"
+                onClick={() => goToPage(safePage - 1)}
+                disabled={safePage <= 0}
+                aria-label="上一页"
+                title="上一页"
+                data-testid="chat-traffic-page-prev"
+                className="h-6 gap-0.5 px-1.5 text-[11px]"
               >
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span
-                    className={cn(
-                      "inline-flex shrink-0 items-center rounded border px-1 py-0.5 font-mono text-[10px] leading-none font-semibold",
-                      methodBadgeClass(isWs ? "WS" : entry.method),
-                    )}
-                  >
-                    {isWs ? "WS" : entry.method}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate font-mono text-xs" title={entry.host || entry.url}>
-                    {entry.host || entry.url}
-                  </span>
-                  <StatusInline entry={entry} />
-                </div>
-                <div className="flex min-w-0 items-center gap-1.5 text-[11px]">
-                  <span
-                    className="min-w-0 flex-1 truncate font-mono text-muted-foreground"
-                    title={entry.url || entry.path}
-                  >
-                    {entry.path || entry.url}
-                  </span>
-                  <VulnChips
-                    entryId={entry.id}
-                    vulns={vulnsByTraffic.get(entry.id)}
-                    max={2}
-                    testIdPrefix="chat-traffic-vuln-chip"
-                  />
-                  <span
-                    className={cn(
-                      "shrink-0 rounded border px-1 py-0.5 text-[10px] leading-none font-medium",
-                      trafficSourceBadgeClass(source),
-                    )}
-                    data-testid={`chat-traffic-source-badge-${entry.id}`}
-                    data-source={source}
-                    title={trafficSourceTitle(source, entry.owner)}
-                  >
-                    {trafficSourceLabel(source)}
-                  </span>
-                  {entry.owner ? (
-                    <span
-                      className="inline-flex max-w-[96px] shrink-0 items-center gap-1 truncate font-mono text-[10px] text-muted-foreground"
-                      title={`owner: ${entry.owner}`}
-                    >
-                      <span className={cn("size-1.5 shrink-0 rounded-full", trafficOwnerDotClass(entry.owner))} />
-                      <span className="truncate">{shortTrafficOwner(entry.owner, 8)}</span>
-                    </span>
-                  ) : null}
-                  <span
-                    className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground/80"
-                    title={`正文 ${formatBytes(bodyBytes)} · 网络传输 ${formatBytes(wireBytes)}`}
-                  >
-                    {formatBytes(bodyBytes)}
-                    {entry.duration_ms !== null ? ` · ${Math.round(entry.duration_ms)}ms` : ""}
-                  </span>
-                </div>
-              </button>
-            );
-          })
-        )}
+                <ChevronLeft className="size-3" aria-hidden="true" />
+                上一页
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => goToPage(safePage + 1)}
+                disabled={safePage >= pageCount - 1}
+                aria-label="下一页"
+                title="下一页"
+                data-testid="chat-traffic-page-next"
+                className="h-6 gap-0.5 px-1.5 text-[11px]"
+              >
+                下一页
+                <ChevronRight className="size-3" aria-hidden="true" />
+              </Button>
+            </div>
+          </div>
+        ) : null}
       </div>
 
       {selectedId !== null ? (

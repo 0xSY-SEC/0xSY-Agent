@@ -202,24 +202,39 @@ pub fn save(session_dir: &Path, meta: &SessionMeta) -> Result<(), String> {
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    write_atomic_with(path, content, |from, to| std::fs::rename(from, to))
+}
+
+/// Shared atomic-write core with an injectable rename operation (for deterministic tests).
+/// Retries only the rename; the destination is never deleted, so a failed write leaves the
+/// previous file intact and cleans up the temporary file.
+fn write_atomic_with<F>(path: &Path, content: &[u8], mut rename: F) -> std::io::Result<()>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    const ATTEMPTS: u32 = 5;
     let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(format!(".{}.{}.tmp", std::process::id(), counter));
     let tmp = path.with_file_name(tmp_name);
-    std::fs::write(&tmp, content)?;
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = std::fs::remove_file(path);
-            match std::fs::rename(&tmp, path) {
-                Ok(()) => Ok(()),
-                Err(err) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    Err(err)
+    if let Err(err) = std::fs::write(&tmp, content) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let mut last_err = None;
+    for attempt in 0..ATTEMPTS {
+        match rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(5 * u64::from(attempt + 1)));
                 }
             }
         }
     }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
 }
 
 /// Load `<id>.meta.json`, or derive default metadata from fallback messages when the file
@@ -257,6 +272,10 @@ pub fn load_or_derive(
 /// path). Writes are skipped when the stored value already matches, so the agent loop can
 /// call this on every transcript persist. Failures are logged and never interrupt the run.
 pub fn record_last_context_tokens(session_dir: &Path, session_id: &str, tokens: Option<usize>) {
+    // Serialize this read-modify-write with manual rename / auto-title / initial-meta
+    // persistence (all guarded by the shared web meta-I/O lock) so a concurrent title or
+    // project update is never clobbered by a stale snapshot.
+    let _guard = crate::web::lock_meta_io();
     let Some(mut meta) = load(session_dir, session_id) else { return };
     if meta.last_context_tokens == tokens {
         return;
@@ -1530,6 +1549,87 @@ mod tests {
         // Older meta files without the field still load with None.
         std::fs::write(meta_path(&dir, sid), json!({"id": sid, "title": "old"}).to_string()).unwrap();
         assert_eq!(load(&dir, sid).unwrap().last_context_tokens, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_last_context_tokens_preserves_concurrent_rename() {
+        let dir = temp_dir("context-tokens-race");
+        let sid = "s-ctx-race";
+        save(&dir, &SessionMeta::fresh(sid, "original", "/tmp/project")).unwrap();
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let rename_dir = dir.clone();
+        let renamer = std::thread::spawn(move || {
+            // Simulate a manual rename that loads the metadata, then writes it back while
+            // holding the shared meta-I/O lock.
+            let _guard = crate::web::lock_meta_io();
+            let mut meta = load(&rename_dir, sid).unwrap();
+            meta.title = "renamed by user".to_string();
+            meta.custom_title = true;
+            locked_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            save(&rename_dir, &meta).unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let write_dir = dir.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            record_last_context_tokens(&write_dir, sid, Some(777));
+        });
+        started_rx.recv().unwrap();
+        // Give the context-token writer a chance to run while the rename still holds the lock;
+        // if the writer ignored the shared lock it would save first and the stale rename
+        // snapshot would then wipe `last_context_tokens` back to None.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        go_tx.send(()).unwrap();
+        renamer.join().unwrap();
+        writer.join().unwrap();
+
+        let meta = load(&dir, sid).unwrap();
+        assert_eq!(meta.title, "renamed by user");
+        assert!(meta.custom_title);
+        assert_eq!(meta.last_context_tokens, Some(777));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_failure_keeps_existing_file_and_cleans_temp() {
+        let dir = temp_dir("write-atomic-failure");
+        let path = dir.join("session.meta.json");
+        std::fs::write(&path, b"old-content").unwrap();
+
+        let err = write_atomic_with(&path, b"new-content", |_from, _to| {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename denied"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // The previous destination content must be left untouched (never deleted first).
+        assert_eq!(std::fs::read(&path).unwrap(), b"old-content");
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files must be cleaned up: {leftovers:?}");
+
+        // A successful write replaces the destination and leaves no temp debris.
+        write_atomic(&path, b"fresh-content").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"fresh-content");
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

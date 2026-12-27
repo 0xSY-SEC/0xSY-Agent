@@ -16,6 +16,7 @@ mod tests;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use cache::{CachedPage, PageCache};
+use crate::browser::policy::{BrowserPolicyConfig, check_url_policy_async};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
@@ -173,6 +174,12 @@ impl FetchEngine {
         if url.scheme() != "http" && url.scheme() != "https" {
             return Err("only http and https URLs are supported".to_string());
         }
+        // URL/SSRF policy applies before cache lookup, site parsers, local HTTP, remote reader
+        // and browser rendering. Private/loopback/metadata targets are blocked by default.
+        let policy = BrowserPolicyConfig::from(cfg);
+        check_url_policy_async(&opts.url, &policy)
+            .await
+            .map_err(|reason| format!("blocked by policy: {reason}"))?;
         let max_chars = effective_max_chars(&opts, cfg);
         let cache_key = cache::cache_key(&opts.url, opts.raw, "default");
         let recorder = self.traffic_recorder(tool_ctx);
@@ -186,7 +193,7 @@ impl FetchEngine {
         if !(opts.use_browser == UseBrowserMode::Always && !opts.raw) {
             // Cache lookup (cache key already encodes `raw`).
             if let Some(cached) = self.cache.get(&cache_key) {
-                let images = self.fetch_images(&cached.image_urls, opts.include_images, recorder.as_ref()).await;
+                let images = self.fetch_images(&cached.image_urls, opts.include_images, recorder.as_ref(), &policy).await;
                 return Ok(build_output(&cached, &opts, max_chars, true, images, warnings, None));
             }
 
@@ -198,6 +205,7 @@ impl FetchEngine {
                     sctx.cache = Some(self.cache.clone());
                 }
                 sctx.traffic = recorder.clone();
+                sctx.policy = Some(policy.clone());
                 if let Some(res) = sites::try_site_parser(&sctx, &url).await {
                     match res {
                         Ok(site) if !site.content.trim().is_empty() => {
@@ -221,7 +229,7 @@ impl FetchEngine {
                                 content_type: String::new(),
                             };
                             self.cache.put(&cache_key, &page);
-                            let images = self.fetch_images(&page.image_urls, opts.include_images, recorder.as_ref()).await;
+                            let images = self.fetch_images(&page.image_urls, opts.include_images, recorder.as_ref(), &policy).await;
                             return Ok(build_output(
                                 &page, &opts, max_chars, from_cache, images, warnings, None,
                             ));
@@ -234,7 +242,7 @@ impl FetchEngine {
 
             // Local static HTTP fetch.
             match self
-                .fetch_local(&opts, &url, &cache_key, max_chars, warnings.clone(), tool_ctx, recorder.as_ref())
+                .fetch_local(&opts, &url, &cache_key, max_chars, warnings.clone(), tool_ctx, recorder.as_ref(), &policy)
                 .await
             {
                 LocalStep::Done(out) => return Ok(out),
@@ -253,10 +261,10 @@ impl FetchEngine {
                 if is_local_or_private_host(host) && !self.site_ctx.allow_remote_for_local_test {
                     warnings.push("skipped remote reader fallback for local/private URL".to_string());
                 } else {
-                    match self.try_jina(&opts.url, &cache_key, recorder.as_ref()).await {
+                    match self.try_jina(&opts.url, &cache_key, recorder.as_ref(), &policy).await {
                         Ok(page) => {
                             warnings.push("local fetch fell back to jina".to_string());
-                            let images = self.fetch_images(&page.image_urls, opts.include_images, recorder.as_ref()).await;
+                            let images = self.fetch_images(&page.image_urls, opts.include_images, recorder.as_ref(), &policy).await;
                             return Ok(build_output(
                                 &page, &opts, max_chars, false, images, warnings, None,
                             ));
@@ -376,7 +384,7 @@ impl FetchEngine {
                 ));
             }
             if let Some(best) = self
-                .local_best_effort(&opts, &url, &cache_key, max_chars, warnings.clone(), tool_ctx, recorder.as_ref())
+                .local_best_effort(&opts, &url, &cache_key, max_chars, warnings.clone(), tool_ctx, recorder.as_ref(), &policy)
                 .await
             {
                 return Ok(build_output(
@@ -456,8 +464,9 @@ Notes:
         warnings: Vec<String>,
         tool_ctx: Option<&ToolContext>,
         traffic: Option<&http::FetchTrafficRecorder>,
+        policy: &BrowserPolicyConfig,
     ) -> Option<CachedPage> {
-        match self.fetch_local(opts, url, cache_key, max_chars, warnings, tool_ctx, traffic).await {
+        match self.fetch_local(opts, url, cache_key, max_chars, warnings, tool_ctx, traffic, policy).await {
             LocalStep::Thin(page, _) => Some(page),
             _ => self.cache.get_stale(cache_key).filter(|p| !p.content.trim().is_empty()),
         }
@@ -473,6 +482,7 @@ Notes:
         warnings: Vec<String>,
         tool_ctx: Option<&ToolContext>,
         traffic: Option<&http::FetchTrafficRecorder>,
+        policy: &BrowserPolicyConfig,
     ) -> LocalStep {
         let stale = self.cache.get_stale(cache_key);
         let mut extra_headers: Vec<(String, String)> = Vec::new();
@@ -485,7 +495,16 @@ Notes:
             }
         }
 
-        let dl = match http::download_recorded(&self.client, &opts.url, &extra_headers, traffic, None).await {
+        let dl = match http::download_recorded_with_policy(
+            &self.client,
+            &opts.url,
+            &extra_headers,
+            traffic,
+            None,
+            policy,
+        )
+        .await
+        {
             Ok(d) => d,
             Err(e) => return LocalStep::Failed(e),
         };
@@ -542,7 +561,7 @@ Notes:
             if dl.truncated {
                 w.push("response body exceeded 5 MiB cap and was truncated".to_string());
             }
-            let images = self.fetch_images(&page.image_urls, opts.include_images, traffic).await;
+            let images = self.fetch_images(&page.image_urls, opts.include_images, traffic, policy).await;
             return LocalStep::Done(build_output(&page, opts, max_chars, false, images, w, None));
         }
 
@@ -569,7 +588,7 @@ Notes:
             if dl.truncated {
                 w.push("response body exceeded 5 MiB cap and was truncated".to_string());
             }
-            let images = self.fetch_images(&page.image_urls, opts.include_images, traffic).await;
+            let images = self.fetch_images(&page.image_urls, opts.include_images, traffic, policy).await;
             return LocalStep::Done(build_output(&page, opts, max_chars, false, images, w, None));
         }
 
@@ -669,6 +688,7 @@ Notes:
         target_url: &str,
         cache_key: &str,
         traffic: Option<&http::FetchTrafficRecorder>,
+        policy: &BrowserPolicyConfig,
     ) -> Result<CachedPage, String> {
         let req_url = if self.site_ctx.jina_base.contains("{url}") {
             self.site_ctx.jina_base.replace("{url}", target_url)
@@ -684,7 +704,7 @@ Notes:
         }
 
         // Hard 15s cap around the entire request + streaming body read.
-        let fut = http::download_recorded(&self.client, &req_url, &headers, traffic, Some("XHR"));
+        let fut = http::download_recorded_with_policy(&self.client, &req_url, &headers, traffic, Some("XHR"), policy);
         let dl = match tokio::time::timeout(Duration::from_secs(15), fut).await {
             Ok(Ok(d)) => d,
             Ok(Err(e)) => return Err(e),
@@ -734,13 +754,18 @@ Notes:
         urls: &[String],
         enabled: bool,
         traffic: Option<&http::FetchTrafficRecorder>,
+        policy: &BrowserPolicyConfig,
     ) -> Vec<ToolImage> {
         if !enabled || urls.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::new();
         for u in urls.iter().take(2) {
-            let fut = http::download_recorded(&self.client, u, &[], traffic, Some("Image"));
+            // Each image URL is validated by the same URL/SSRF policy before any request.
+            if check_url_policy_async(u, policy).await.is_err() {
+                continue;
+            }
+            let fut = http::download_recorded_with_policy(&self.client, u, &[], traffic, Some("Image"), policy);
             match tokio::time::timeout(Duration::from_secs(10), fut).await {
                 Ok(Ok(dl)) if dl.body.len() <= MAX_IMAGE_BYTES => {
                     let mime = dl.mime_type.as_str();

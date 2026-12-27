@@ -23,6 +23,8 @@ pub struct SiteContext {
     pub allow_remote_for_local_test: bool,
     /// Optional `web_fetch` traffic recorder set by `FetchEngine` for site-parser HTTP calls.
     pub traffic: Option<crate::fetch::http::FetchTrafficRecorder>,
+    /// URL/SSRF policy enforced for site-parser HTTP calls (set by `FetchEngine`).
+    pub policy: Option<crate::browser::policy::BrowserPolicyConfig>,
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -49,23 +51,34 @@ impl SiteContext {
             cache: None,
             allow_remote_for_local_test: false,
             traffic: None,
+            policy: None,
         }
     }
 
     /// Download through the shared `http::download_recorded` path so site-parser requests are
-    /// captured as `source: "agent"` traffic when a recorder is attached.
+    /// captured as `source: "agent"` traffic when a recorder is attached. The URL/SSRF policy
+    /// from `FetchEngine` is applied to the request and every redirect hop.
     pub async fn download(
         &self,
         url: &str,
         headers: &[(String, String)],
         resource_type: Option<&str>,
     ) -> Result<crate::fetch::http::DownloadedPage, String> {
-        crate::fetch::http::download_recorded(
+        let default_policy;
+        let policy = match &self.policy {
+            Some(p) => p,
+            None => {
+                default_policy = crate::browser::policy::BrowserPolicyConfig::default();
+                &default_policy
+            }
+        };
+        crate::fetch::http::download_recorded_with_policy(
             &self.client,
             url,
             headers,
             self.traffic.as_ref(),
             resource_type,
+            policy,
         )
         .await
     }

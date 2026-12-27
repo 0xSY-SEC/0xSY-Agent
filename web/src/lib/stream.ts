@@ -57,6 +57,8 @@ export interface RunState {
   phase: Phase;
   /** Token usage of the most recent model call (input/output shown under the composer). */
   usage: Usage | null;
+  /** Cumulative token usage summed across all turns of the current run (`turn_done.usage`). */
+  runUsage: Usage | null;
   /** Turn numbers for which at least one text_delta was received (avoids duplicating full text). */
   deltaTurns: number[];
   /** Turn numbers for which at least one thinking_delta was received (avoids duplicating full thinking). */
@@ -71,6 +73,7 @@ export const initialRunState: RunState = {
   items: [],
   phase: "idle",
   usage: null,
+  runUsage: null,
   deltaTurns: [],
   thinkingTurns: [],
   cancelledNoted: false,
@@ -93,7 +96,12 @@ export type RunAction =
   | { type: "reconcile"; items: TimelineItem[] }
   | { type: "idle" };
 
-const CANCEL_RE = /cancel/i;
+/**
+ * Exact cancellation messages emitted by the backend (`agent was cancelled`, provider
+ * `LLM request cancelled`) or user-facing compatibility aliases. Deliberately NOT a substring
+ * match: "operation was canceled" and similar are real errors and must stay visible.
+ */
+const CANCELLED_MESSAGE_RE = /^(?:agent was cancelled|llm request cancelled|cancelled by user|canceled by user)$/i;
 
 function turnKey(turn: unknown): number {
   return typeof turn === "number" && Number.isFinite(turn) ? turn : 0;
@@ -875,13 +883,17 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
     }
 
     case "turn_done": {
-      const usage = normalizeUsage(event.usage) ?? state.usage;
-      return { ...state, items: finalizeStreaming(state.items), usage, phase: "thinking" };
+      // `turn_done.usage` is the cumulative total across every model call of the run; keep the
+      // latest single-call usage (from `assistant_message`) for the composer meter and store the
+      // cumulative total separately in `runUsage`.
+      const runUsage = normalizeUsage(event.usage) ?? state.runUsage;
+      const usage = state.usage ?? runUsage;
+      return { ...state, items: finalizeStreaming(state.items), usage, runUsage, phase: "thinking" };
     }
 
     case "error": {
       const raw = typeof event.message === "string" && event.message.trim() ? event.message.trim() : "发生未知错误";
-      const cancelled = Boolean(event.cancelled) || CANCEL_RE.test(raw);
+      const cancelled = Boolean(event.cancelled) || CANCELLED_MESSAGE_RE.test(raw);
       const items = finalizeStreaming(state.items);
       if (cancelled) {
         if (state.cancelledNoted) return { ...state, items, phase: "idle" };
@@ -913,9 +925,22 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
       // Handled by ChatPage as a transient banner — never appended to the timeline.
       return state;
 
-    default:
+    default: {
+      // Explicit `cancelled` event type from newer/alternate backends: show the stop notice,
+      // never an error bubble.
+      if ((event as { type?: unknown }).type === "cancelled") {
+        const items = finalizeStreaming(state.items);
+        if (state.cancelledNoted) return { ...state, items, phase: "idle" };
+        return {
+          ...state,
+          items: [...items, { kind: "notice", id: nextId("notice"), text: "已停止生成" }],
+          phase: "idle",
+          cancelledNoted: true,
+        };
+      }
       // Unknown / future event types are ignored for forward compatibility.
       return state;
+    }
   }
 }
 

@@ -24,7 +24,7 @@ export function ExpandableText({ text, className, lines = 1 }: ExpandableTextPro
         aria-expanded={expanded}
         aria-label={expanded ? "收起" : "展开"}
         title={expanded ? "收起" : "展开"}
-        className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        className="relative mt-0.5 flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors after:absolute after:-inset-1 after:content-[''] hover:bg-accent hover:text-foreground"
       >
         {expanded ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
       </button>

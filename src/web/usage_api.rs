@@ -1,8 +1,12 @@
 //! HTTP routes for the Token usage ledger (`/api/usage*`, Token 用量监测方案 §5).
 //!
 //! * `GET /api/usage/overview` — filtered aggregated totals + `by_model` / `by_project` /
-//!   `by_session` / `by_agent` / `by_source` / `by_day`. Response:
-//!   `{"ok":true,"totals":{...},"by_model":[...],...}`.
+//!   `by_session` / `by_agent` / `by_source` / `by_day`, plus `by_session_total` /
+//!   `by_agent_total` (true group counts before the Top-100 cap). Every `by_project` row
+//!   carries `project_exists`; every `by_session` / `by_agent` row carries `session_exists`
+//!   and `project_exists` so the UI can mark deleted targets. `by_session.project_id` is
+//!   attributed from the newest matching record. Response:
+//!   `{"ok":true,"totals":{...},"by_model":[...],...,"by_session_total":N,"by_agent_total":N}`.
 //! * `GET /api/usage/records` — filtered detail records, newest first, paginated
 //!   (`?offset=&limit=`, default 50, max 500). Response:
 //!   `{"ok":true,"items":[...],"total":N,"offset":O,"limit":L}`.
@@ -32,14 +36,16 @@
 use super::WebState;
 use crate::session;
 use crate::session_meta;
-use crate::usage::{UsageFilter, UsageOverview, UsageRecord, UsageSource};
+use crate::usage::{
+    TOP_GROUP_LIMIT, UNKNOWN_AGENT, UsageFilter, UsageOverview, UsageRecord, UsageSource,
+};
 use axum::extract::{Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 const DEFAULT_RECORD_LIMIT: usize = 50;
@@ -264,6 +270,43 @@ fn record_json_with_current_names(record: &UsageRecord, names: &CurrentNames) ->
     value
 }
 
+/// True group counts (before the Top-100 cap) and newest-record project attribution per
+/// session, computed from the filtered records. `UsageStore::query_all` returns records
+/// sorted by `ts_ms` descending with equal timestamps keeping newest-appended first, so the
+/// first record seen for a session is its newest attribution.
+fn overview_group_stats(
+    state: &WebState,
+    filter: &UsageFilter,
+) -> (usize, usize, HashMap<String, Option<String>>) {
+    let records = state.usage.query_all(filter);
+    let mut latest_project: HashMap<String, Option<String>> = HashMap::new();
+    let mut sessions: HashSet<Option<String>> = HashSet::new();
+    let mut agents: HashSet<(String, String, Option<String>)> = HashSet::new();
+    for record in &records {
+        let session_id = non_blank_id(record.session_id.as_deref()).map(str::to_string);
+        if let Some(session_key) = &session_id {
+            latest_project.entry(session_key.clone()).or_insert_with(|| {
+                non_blank_id(record.project_id.as_deref()).map(str::to_string)
+            });
+        }
+        sessions.insert(session_id.clone());
+        let agent_id = non_blank_id(record.agent_id.as_deref())
+            .unwrap_or(UNKNOWN_AGENT)
+            .to_string();
+        let agent_type = non_blank_id(record.agent_type.as_deref())
+            .unwrap_or(UNKNOWN_AGENT)
+            .to_string();
+        agents.insert((agent_id, agent_type, session_id));
+    }
+    (sessions.len(), agents.len(), latest_project)
+}
+
+fn insert_row_bool(row: &mut Value, key: &str, value: bool) {
+    if let Some(object) = row.as_object_mut() {
+        object.insert(key.to_string(), Value::Bool(value));
+    }
+}
+
 async fn usage_overview(
     State(state): State<Arc<WebState>>,
     Query(query): Query<HashMap<String, String>>,
@@ -273,29 +316,98 @@ async fn usage_overview(
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
     let mut overview = state.usage.overview(&filter);
+    // `UsageStore::overview` caps by_session/by_agent at TOP_GROUP_LIMIT and keeps the first
+    // non-empty project_id per session. Recompute the true group totals and the newest
+    // project attribution from the filtered records when either can differ (any attributed
+    // session row, or a capped group list).
+    let has_attributed_sessions = overview
+        .by_session
+        .iter()
+        .any(|row| non_blank_id(row.session_id.as_deref()).is_some());
+    let maybe_truncated = overview.by_session.len() >= TOP_GROUP_LIMIT
+        || overview.by_agent.len() >= TOP_GROUP_LIMIT;
+    let (by_session_total, by_agent_total, latest_projects) =
+        if has_attributed_sessions || maybe_truncated {
+            overview_group_stats(&state, &filter)
+        } else {
+            (
+                overview.by_session.len(),
+                overview.by_agent.len(),
+                HashMap::new(),
+            )
+        };
+    if !latest_projects.is_empty() {
+        for row in &mut overview.by_session {
+            if let Some(session_id) = non_blank_id(row.session_id.as_deref())
+                && let Some(project_id) = latest_projects.get(session_id)
+            {
+                row.project_id = project_id.clone();
+            }
+        }
+    }
     let names = CurrentNames::resolve(
         &state,
         overview
             .by_project
             .iter()
-            .filter_map(|project| project.project_id.as_deref()),
+            .filter_map(|project| project.project_id.as_deref())
+            .chain(
+                overview
+                    .by_session
+                    .iter()
+                    .filter_map(|session| session.project_id.as_deref()),
+            )
+            .chain(
+                overview
+                    .by_agent
+                    .iter()
+                    .filter_map(|agent| agent.project_id.as_deref()),
+            ),
         overview
             .by_session
             .iter()
-            .filter_map(|session| session.session_id.as_deref()),
+            .filter_map(|session| session.session_id.as_deref())
+            .chain(
+                overview
+                    .by_agent
+                    .iter()
+                    .filter_map(|agent| agent.session_id.as_deref()),
+            ),
     );
     names.apply_overview(&mut overview);
-    Json(json!({
-        "ok": true,
-        "totals": overview.totals,
-        "by_model": overview.by_model,
-        "by_project": overview.by_project,
-        "by_session": overview.by_session,
-        "by_agent": overview.by_agent,
-        "by_source": overview.by_source,
-        "by_day": overview.by_day,
-    }))
-    .into_response()
+    let mut body = serde_json::to_value(&overview).unwrap_or_else(|_| json!({}));
+    if let Some(object) = body.as_object_mut() {
+        if let Some(rows) = object.get_mut("by_project").and_then(Value::as_array_mut) {
+            for row in rows {
+                let exists = names.project_exists(row.get("project_id").and_then(Value::as_str));
+                insert_row_bool(row, "project_exists", exists);
+            }
+        }
+        if let Some(rows) = object.get_mut("by_session").and_then(Value::as_array_mut) {
+            for row in rows {
+                let session_id = row.get("session_id").and_then(Value::as_str);
+                let project_id = row.get("project_id").and_then(Value::as_str);
+                let session_exists = names.session_exists(session_id);
+                let project_exists = names.project_exists(project_id);
+                insert_row_bool(row, "session_exists", session_exists);
+                insert_row_bool(row, "project_exists", project_exists);
+            }
+        }
+        if let Some(rows) = object.get_mut("by_agent").and_then(Value::as_array_mut) {
+            for row in rows {
+                let session_id = row.get("session_id").and_then(Value::as_str);
+                let project_id = row.get("project_id").and_then(Value::as_str);
+                let session_exists = names.session_exists(session_id);
+                let project_exists = names.project_exists(project_id);
+                insert_row_bool(row, "session_exists", session_exists);
+                insert_row_bool(row, "project_exists", project_exists);
+            }
+        }
+        object.insert("ok".to_string(), Value::Bool(true));
+        object.insert("by_session_total".to_string(), json!(by_session_total));
+        object.insert("by_agent_total".to_string(), json!(by_agent_total));
+    }
+    Json(body).into_response()
 }
 
 async fn usage_records(
@@ -1275,5 +1387,204 @@ mod tests {
         assert!(body.starts_with('\u{feff}'));
         assert!(body.contains("Old Project"), "{body}");
         assert!(body.contains("Old Session"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn overview_rows_expose_existence_totals_and_latest_session_project() {
+        let dir = TempDir::new("usage-api-flags");
+        let state = make_state(&dir);
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let project = |name: &str| {
+            state
+                .projects
+                .create(&crate::projects::ProjectInput {
+                    name: name.into(),
+                    description: None,
+                    color: None,
+                    cwd: Some(cwd.clone()),
+                })
+                .unwrap()
+                .id
+        };
+        let p1 = project("Project One");
+        let p2 = project("Project Two");
+        let live_session = "usage-live-session";
+        let live_meta =
+            crate::session_meta::SessionMeta::fresh(live_session, "Live Session", cwd.clone())
+                .with_project_id(Some(p2.clone()));
+        crate::session_meta::save(&state.session_dir, &live_meta).unwrap();
+        drop(state);
+
+        let base = base_ts();
+        let mut records = Vec::new();
+        // Same session attributed first to p1, then (newer) to p2.
+        let mut r1 = base_record(base);
+        r1.id = "r1".into();
+        r1.project_id = Some(p1.clone());
+        r1.project_name = Some("Project One".into());
+        r1.session_id = Some(live_session.into());
+        r1.session_title = Some("Old title".into());
+        records.push(r1);
+        let mut r2 = base_record(base + 1_000);
+        r2.id = "r2".into();
+        r2.project_id = Some(p2.clone());
+        r2.project_name = Some("Project Two".into());
+        r2.session_id = Some(live_session.into());
+        r2.session_title = Some("Live Session".into());
+        records.push(r2);
+        // Deleted session (no meta/transcript) whose project still exists.
+        let mut r3 = base_record(base + 2_000);
+        r3.id = "r3".into();
+        r3.project_id = Some(p1.clone());
+        r3.project_name = Some("Project One".into());
+        r3.session_id = Some("deleted-session".into());
+        r3.session_title = Some("Deleted Snapshot".into());
+        r3.agent_id = Some("agent-x".into());
+        r3.agent_type = Some("explore".into());
+        records.push(r3);
+        // Record whose project and session are both gone.
+        let mut r4 = base_record(base + 3_000);
+        r4.id = "r4".into();
+        r4.project_id = Some("gone-project".into());
+        r4.project_name = Some("Gone Project".into());
+        r4.session_id = Some("gone-session".into());
+        r4.session_title = Some("Gone Session".into());
+        r4.agent_id = Some("gone-agent".into());
+        r4.agent_type = Some("explore".into());
+        records.push(r4);
+        // Unassigned record (null session/project bucket).
+        let mut r5 = base_record(base + 4_000);
+        r5.id = "r5".into();
+        r5.project_id = None;
+        r5.project_name = None;
+        r5.session_id = None;
+        r5.session_title = None;
+        r5.agent_id = Some("memory-extractor".into());
+        r5.agent_type = Some("memory-extractor".into());
+        records.push(r5);
+        seed_records(&dir.path().join("sessions"), &records);
+        let state = make_state(&dir);
+
+        let app = crate::web::router(Arc::clone(&state));
+        let (status, _, body) = send(&app, get("/api/usage/overview")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let value = body_json(&body);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["by_session_total"], 4, "{value}");
+        assert_eq!(value["by_agent_total"], 4, "{value}");
+
+        // by_project rows carry project_exists.
+        let projects = value["by_project"].as_array().unwrap();
+        let row_p1 = projects.iter().find(|row| row["project_id"] == p1.as_str()).unwrap();
+        assert_eq!(row_p1["project_exists"], true, "{row_p1}");
+        let row_p2 = projects.iter().find(|row| row["project_id"] == p2.as_str()).unwrap();
+        assert_eq!(row_p2["project_exists"], true, "{row_p2}");
+        let row_gone = projects
+            .iter()
+            .find(|row| row["project_id"] == "gone-project")
+            .unwrap();
+        assert_eq!(row_gone["project_exists"], false, "{row_gone}");
+        let row_null = projects.iter().find(|row| row["project_id"].is_null()).unwrap();
+        assert_eq!(row_null["project_exists"], false, "{row_null}");
+
+        // by_session: newest record attribution (p2, not the earliest p1), live names and flags.
+        let sessions = value["by_session"].as_array().unwrap();
+        let live = sessions
+            .iter()
+            .find(|row| row["session_id"] == live_session)
+            .unwrap();
+        assert_eq!(live["project_id"], p2, "newest record attribution wins: {live}");
+        assert_eq!(live["session_title"], "Live Session", "{live}");
+        assert_eq!(live["session_exists"], true, "{live}");
+        assert_eq!(live["project_exists"], true, "{live}");
+        let deleted = sessions
+            .iter()
+            .find(|row| row["session_id"] == "deleted-session")
+            .unwrap();
+        assert_eq!(deleted["session_exists"], false, "{deleted}");
+        assert_eq!(deleted["project_exists"], true, "{deleted}");
+        let gone = sessions
+            .iter()
+            .find(|row| row["session_id"] == "gone-session")
+            .unwrap();
+        assert_eq!(gone["session_exists"], false, "{gone}");
+        assert_eq!(gone["project_exists"], false, "{gone}");
+        let null_session = sessions.iter().find(|row| row["session_id"].is_null()).unwrap();
+        assert_eq!(null_session["session_exists"], false, "{null_session}");
+        assert_eq!(null_session["project_exists"], false, "{null_session}");
+
+        // by_agent rows also carry both existence flags.
+        let agents = value["by_agent"].as_array().unwrap();
+        let main_agent = agents
+            .iter()
+            .find(|row| row["agent_id"] == "main" && row["session_id"] == live_session)
+            .unwrap();
+        assert_eq!(main_agent["session_exists"], true, "{main_agent}");
+        assert_eq!(main_agent["project_exists"], true, "{main_agent}");
+        let gone_agent = agents.iter().find(|row| row["agent_id"] == "gone-agent").unwrap();
+        assert_eq!(gone_agent["session_exists"], false, "{gone_agent}");
+        assert_eq!(gone_agent["project_exists"], false, "{gone_agent}");
+
+        // Delete the live session meta and project p2 -> flags flip to false while the
+        // latest ledger attribution (p2) is still reported so the UI can mark it deleted.
+        std::fs::remove_file(crate::session_meta::meta_path(&state.session_dir, live_session)).unwrap();
+        state.projects.delete(&p2).unwrap();
+        let (_, _, body) = send(&app, get("/api/usage/overview")).await;
+        let value = body_json(&body);
+        let live = value["by_session"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["session_id"] == live_session)
+            .unwrap();
+        assert_eq!(live["project_id"], p2, "{live}");
+        assert_eq!(live["session_exists"], false, "{live}");
+        assert_eq!(live["project_exists"], false, "{live}");
+        let row_p2 = value["by_project"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["project_id"] == p2.as_str())
+            .unwrap();
+        assert_eq!(row_p2["project_exists"], false, "{row_p2}");
+    }
+
+    #[tokio::test]
+    async fn overview_reports_true_group_totals_beyond_top_100_cap() {
+        let dir = TempDir::new("usage-api-totals-cap");
+        let base = base_ts();
+        let mut records = Vec::new();
+        for index in 0..105u64 {
+            let mut record = base_record(base + index);
+            record.id = format!("cap-{index}");
+            record.session_id = Some(format!("cap-session-{index}"));
+            record.session_title = Some(format!("Cap Session {index}"));
+            record.agent_id = Some(format!("cap-agent-{index}"));
+            record.agent_type = Some("explore".into());
+            records.push(record);
+        }
+        let app = crate::web::router(state_with_records(&dir, &records));
+        let (status, _, body) = send(&app, get("/api/usage/overview")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let value = body_json(&body);
+        let sessions = value["by_session"].as_array().unwrap();
+        let agents = value["by_agent"].as_array().unwrap();
+        assert_eq!(sessions.len(), crate::usage::TOP_GROUP_LIMIT, "rows stay capped");
+        assert_eq!(agents.len(), crate::usage::TOP_GROUP_LIMIT, "rows stay capped");
+        assert_eq!(value["by_session_total"], 105, "{value}");
+        assert_eq!(value["by_agent_total"], 105, "{value}");
+        let totals: Vec<u64> = sessions
+            .iter()
+            .map(|row| row["total_tokens"].as_u64().unwrap())
+            .collect();
+        assert!(totals.windows(2).all(|pair| pair[0] >= pair[1]), "rows sorted by tokens desc");
+        let agent_totals: Vec<u64> = agents
+            .iter()
+            .map(|row| row["total_tokens"].as_u64().unwrap())
+            .collect();
+        assert!(
+            agent_totals.windows(2).all(|pair| pair[0] >= pair[1]),
+            "agent rows sorted by tokens desc"
+        );
     }
 }

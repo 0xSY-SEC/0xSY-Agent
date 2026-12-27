@@ -353,6 +353,13 @@ impl SidecarClient {
             Err(_) => {
                 self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
                 let err = BrowserError::Timeout { method: method.to_string(), timeout_ms };
+                if is_soft_timeout_method(method) {
+                    // Ordinary control/view RPC timeouts must not kill the sidecar (and with it
+                    // the whole Chrome instance shared by every owner). The sidecar enforces its
+                    // own RPC deadline; the manager issues a best-effort `cancel` (stopLoading)
+                    // and keeps the browser alive.
+                    return Err(err);
+                }
                 self.terminate(&format!("{err} (shutting down hung sidecar)"), Duration::from_secs(4))
                     .await;
                 Err(err)
@@ -443,6 +450,13 @@ impl Drop for SidecarClient {
             });
         }
     }
+}
+
+/// Whether a timed-out RPC should leave the sidecar/Chrome running (view/input/cancel control
+/// RPCs) instead of killing it. Long data/action RPCs (`act`, `state`, `start`, ...) keep the
+/// hard-kill behaviour so a wedged action can be recovered by a clean restart.
+pub fn is_soft_timeout_method(method: &str) -> bool {
+    matches!(method, "view" | "input" | "cancel")
 }
 
 #[cfg(unix)]

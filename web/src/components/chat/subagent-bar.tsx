@@ -205,7 +205,12 @@ function SubagentRow({
         className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 py-2 text-left outline-none focus-visible:bg-accent focus-visible:ring-2 focus-visible:ring-ring/40"
       >
         <SubagentStatusIcon status={entry.status} className="size-4" />
-        <span className="min-w-0 flex-1 truncate text-[13px] leading-5 text-foreground">{title}</span>
+        <span className="min-w-0 flex-1 truncate text-[13px] leading-5 text-foreground">
+          {title}
+          {typeSuffix && entry.description ? (
+            <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">{typeSuffix.replace(/^ · /, "")}</span>
+          ) : null}
+        </span>
         <span
           className="shrink-0 text-xs tabular-nums text-muted-foreground"
           data-testid={`subagent-row-elapsed-${entry.key}`}
@@ -217,13 +222,13 @@ function SubagentRow({
         <Button
           type="button"
           variant="ghost"
-          size="icon-xs"
+          size="icon-sm"
           disabled={stopping}
           onClick={() => onStop(entry)}
           aria-label={`停止子智能体：${title}`}
           title="停止该子智能体"
           data-testid={`subagent-stop-${entry.key}`}
-          className="shrink-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+          className="relative size-7 shrink-0 text-muted-foreground after:absolute after:-inset-1 after:content-[''] hover:bg-destructive/10 hover:text-destructive"
         >
           {stopping ? <Loader2 className="animate-spin" /> : <Square className="fill-current" />}
         </Button>
@@ -281,7 +286,7 @@ function SubagentBarInner({
               type="button"
               data-testid="subagent-pill"
               aria-label={pillLabel}
-              className="inline-flex h-7 max-w-full items-center gap-1.5 rounded-full border bg-card/95 px-3 text-xs text-muted-foreground shadow-xs transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 data-[state=open]:bg-accent data-[state=open]:text-foreground"
+              className="glass inline-flex h-8 max-w-full items-center gap-1.5 rounded-full px-3 text-xs text-muted-foreground transition-colors outline-none hover:text-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 data-[state=open]:ring-2 data-[state=open]:ring-ring/40"
             >
               {hasPlan ? (
                 <ListTodo className="size-3.5 shrink-0" aria-hidden="true" />
@@ -322,7 +327,7 @@ function SubagentBarInner({
             collisionPadding={8}
             aria-label={hasPlan ? "任务计划与子智能体列表" : "子智能体列表"}
             data-testid="subagent-popover"
-            className="w-[min(92vw,380px)] rounded-xl border bg-popover p-1.5 text-popover-foreground shadow-lg"
+            className="glass-strong w-[min(92vw,380px)] rounded-xl p-1.5 text-popover-foreground"
           >
             <div className="scrollbar-thin max-h-[min(60vh,380px)] overflow-y-auto">
               {hasPlan && plan ? (
@@ -580,17 +585,15 @@ export function SubagentChip({ entry, now, active = false, onSelect }: SubagentC
       title={`${statusLabel} · ${entry.agentType}${entry.description ? ` · ${entry.description}` : ""} · ${elapsed}`}
       aria-label={`打开子 Agent 对话：${entry.agentType}${entry.description ? ` · ${entry.description}` : ""}`}
       className={cn(
-        "inline-flex max-w-[240px] shrink-0 items-center gap-1.5 rounded-full border bg-card px-2 py-0.5 text-left text-[11px] shadow-xs transition-colors outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring/50",
-        active
-          ? "border-primary/50 bg-accent text-foreground ring-2 ring-primary/15"
-          : "border-border text-foreground/90",
+        "glass inline-flex max-w-[260px] shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-left text-[11px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+        active ? "border-primary/60 text-foreground ring-2 ring-primary/20" : "text-foreground/90",
         entry.status === "failed" && !active && "border-destructive/40",
       )}
     >
       <SubagentStatusIcon status={entry.status} className="size-2.5" />
-      <span className="shrink-0 text-[11px] font-medium">{entry.agentType}</span>
+      <span className="shrink-0 font-mono text-[11px] font-semibold">{entry.agentType}</span>
       {entry.description ? (
-        <span className="max-w-[90px] min-w-0 truncate text-[10px] text-muted-foreground">{entry.description}</span>
+        <span className="max-w-[130px] min-w-0 truncate text-[11px] text-muted-foreground">{entry.description}</span>
       ) : null}
       <span
         className={cn(

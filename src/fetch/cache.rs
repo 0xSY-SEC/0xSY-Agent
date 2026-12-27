@@ -174,6 +174,52 @@ pub fn cache_key(url: &str, raw: bool, provider_mode: &str) -> String {
     format!("v1:{url}:{raw}:{provider_mode}")
 }
 
+/// Stable fingerprint of request headers that influence the fetched content (e.g. an
+/// `Authorization` bearer token). Header names are lowercased and sorted; values are hashed
+/// together with their names so credentials never appear in cache keys or file names.
+pub fn header_fingerprint(headers: &[(String, String)]) -> String {
+    if headers.is_empty() {
+        return "none".to_string();
+    }
+    let mut pairs: Vec<(String, String)> = headers
+        .iter()
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.clone()))
+        .collect();
+    pairs.sort();
+    let joined = pairs
+        .into_iter()
+        .map(|(name, value)| format!("{name}:{value}\n"))
+        .collect::<String>();
+    let digest = Sha256::digest(joined.as_bytes());
+    to_hex(&digest[..8])
+}
+
+/// Isolation scope for a fetch cache entry: owning project and session. Entries cached for
+/// one project/session are never served to another (private/signed URLs, logged-in browser
+/// renders, per-project content).
+pub fn cache_scope(project_id: Option<&str>, session_id: Option<&str>) -> String {
+    let pid = project_id.map(str::trim).unwrap_or("");
+    let sid = session_id.map(str::trim).unwrap_or("");
+    format!("p={pid};s={sid}")
+}
+
+/// Versioned, scoped cache key. Includes the project/session scope, the URL, `raw` mode,
+/// provider/source mode (`local`, `jina`, ...) and a fingerprint of content-affecting request
+/// headers so local extractions and remote-reader results (or different credentials) never
+/// overwrite or read each other's cache entries.
+pub fn scoped_cache_key(
+    url: &str,
+    raw: bool,
+    provider_mode: &str,
+    scope: &str,
+    headers: &[(String, String)],
+) -> String {
+    format!(
+        "v2:{scope}:{}:{provider_mode}:{url}:{raw}",
+        header_fingerprint(headers)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,6 +294,30 @@ mod tests {
         assert_eq!(stem.len(), 32);
         assert!(stem.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(cache_key("https://a.test", false, "default"), "v1:https://a.test:false:default");
+
+        // Scoped keys isolate projects/sessions, provider modes and request headers.
+        let scope_a = cache_scope(Some("proj-a"), Some("sess-1"));
+        let scope_b = cache_scope(Some("proj-b"), Some("sess-1"));
+        assert_ne!(scope_a, scope_b);
+        let key_a = scoped_cache_key("https://a.test", false, "local", &scope_a, &[]);
+        let key_b = scoped_cache_key("https://a.test", false, "local", &scope_b, &[]);
+        assert_ne!(key_a, key_b, "different projects must not share a cache key");
+        let key_jina = scoped_cache_key("https://a.test", false, "jina", &scope_a, &[]);
+        assert_ne!(key_a, key_jina, "jina and local extraction must not share a cache key");
+        let auth = vec![("Authorization".to_string(), "Bearer token-a".to_string())];
+        let auth2 = vec![("Authorization".to_string(), "Bearer token-b".to_string())];
+        assert_ne!(
+            scoped_cache_key("https://a.test", false, "jina", &scope_a, &auth),
+            scoped_cache_key("https://a.test", false, "jina", &scope_a, &auth2),
+            "different credentials must not share a cache key"
+        );
+        assert_eq!(
+            scoped_cache_key("https://a.test", false, "jina", &scope_a, &auth),
+            scoped_cache_key("https://a.test", false, "jina", &scope_a, &auth),
+            "fingerprint is deterministic"
+        );
+        assert_eq!(header_fingerprint(&[]), "none");
+        assert!(!header_fingerprint(&auth).contains("token-a"));
         let _ = fs::remove_dir_all(dir);
     }
 

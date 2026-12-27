@@ -56,11 +56,11 @@ export function CopyIconButton({ text, label }: { text: string; label: string })
     <Button
       type="button"
       variant="ghost"
-      size="icon-xs"
+      size="icon-sm"
       onClick={() => void handleCopy()}
       aria-label={label}
       title={label}
-      className="text-muted-foreground hover:text-foreground"
+      className="relative size-7 text-muted-foreground after:absolute after:-inset-1 after:content-[''] hover:text-foreground"
     >
       {copied ? <Check className="text-emerald-600 dark:text-emerald-500" /> : <Copy />}
     </Button>
@@ -179,8 +179,7 @@ function ToolCallCardInner({
         <div className="relative flex w-5 shrink-0 justify-center">
           <span
             className={cn(
-              "relative z-10 mt-2.5 flex size-5 shrink-0 items-center justify-center rounded-full border font-mono text-[10px] font-medium tabular-nums shadow-xs",
-              nested ? "bg-card" : "bg-background",
+              "relative z-10 mt-2.5 flex size-5 shrink-0 items-center justify-center rounded-full border bg-background/80 font-mono text-[10px] font-medium tabular-nums shadow-xs backdrop-blur-sm",
               isError
                 ? "border-destructive/40 text-destructive"
                 : running
@@ -207,9 +206,9 @@ function ToolCallCardInner({
         onOpenChange={setManualOpen}
         data-testid={`tool-card-${item.id}`}
         className={cn(
-          "group/tool min-w-0 flex-1 overflow-hidden border bg-card shadow-xs transition-colors",
+          "glass group/tool min-w-0 flex-1 overflow-hidden transition-colors",
           nested ? "rounded-lg" : "rounded-xl",
-          isError ? "border-destructive/35" : running ? "border-foreground/20" : "border-border",
+          isError ? "border-destructive/35" : running ? "border-foreground/20" : null,
         )}
       >
         <CollapsibleTrigger asChild>
@@ -274,7 +273,7 @@ function ToolCallCardInner({
         <ToolScreenshotStrip content={item.content} nested={nested} />
 
         {agentSummary && openSheet ? (
-          <div className="flex items-center gap-1.5 border-t border-border/70 bg-muted/20 py-1 pr-1.5 pl-2.5 text-[11px] text-muted-foreground">
+          <div className="flex items-center gap-1.5 border-t border-border/70 bg-muted/20 py-1.5 pr-1.5 pl-2.5 text-[11px] text-muted-foreground">
             <button
               type="button"
               onClick={openSheet}
@@ -313,7 +312,7 @@ function ToolCallCardInner({
               variant="ghost"
               size="xs"
               onClick={openSheet}
-              className="h-6 shrink-0 gap-1 px-1.5 text-[11px] font-normal text-muted-foreground hover:text-foreground"
+              className="h-8 shrink-0 gap-1 px-2 text-[11px] font-normal text-muted-foreground hover:text-foreground"
               aria-label={`查看对话：${agentRowTitle}`}
             >
               <MessageSquare className="size-3" />

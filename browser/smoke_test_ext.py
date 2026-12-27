@@ -512,8 +512,8 @@ def run_ext_actions(checks: Checks, client: ExtClient, base: str, ws_port: int, 
     if hover_el is not None:
         res = act(client, {"action": "hover", "index": hover_el["index"]})
         checks.check("hover by index ok + DOM mouseover fired", res.get("ok") is True and wait_extract_equals(client, "#hover-out", ["hover:yes"]), str(res.get("message")))
-        # move mouse away via raw input, then hover by x/y
-        client.request("input", {"kind": "mouse", "type": "mouseMoved", "x": 3, "y": 3})
+        # move mouse away via hover action (raw `input` is only accepted during human takeover)
+        act(client, {"action": "hover", "x": 3, "y": 3})
         js_eval(client, "document.getElementById('hover-out').textContent='hover:no'; 'x'")
         rect = json.loads(js_eval(client, "(() => { const el = document.getElementById('hover-btn'); el.scrollIntoView({block:'center'}); const r = el.getBoundingClientRect(); return {x: r.left + r.width/2, y: r.top + r.height/2}; })()"))
         res = act(client, {"action": "hover", "x": rect["x"], "y": rect["y"]})
@@ -681,7 +681,8 @@ def run_ext_actions(checks: Checks, client: ExtClient, base: str, ws_port: int, 
         "download by url -> file saved under <user_data_dir>/downloads",
         res.get("ok") is True
         and dl_path.is_absolute()
-        and dl_path.parent == downloads_dir
+        and downloads_dir in dl_path.parents
+        and dl_path.parent.name.startswith("tab-")
         and dl_path.is_file()
         and dl_path.read_text(encoding="utf-8") == "downloaded-by-url\n",
         f"path={res.get('file_path')} msg={res.get('message')!r}",
@@ -704,7 +705,8 @@ def run_ext_actions(checks: Checks, client: ExtClient, base: str, ws_port: int, 
             "download by index (click link) -> file saved",
             res.get("ok") is True
             and dl2.is_absolute()
-            and dl2.parent == downloads_dir
+            and downloads_dir in dl2.parents
+            and dl2.parent.name.startswith("tab-")
             and dl2.is_file()
             and dl2.read_text(encoding="utf-8") == "downloaded-by-click\n"
             and str(res.get("message", "")).startswith("下载完成: "),
@@ -828,8 +830,9 @@ def run_takeover(checks: Checks, client: ExtClient, base: str) -> None:
 
     human_rect = json.loads(js_eval(client, "(() => { const el = document.getElementById('human-btn'); el.scrollIntoView({block:'center'}); const r = el.getBoundingClientRect(); return {x: r.left + r.width/2, y: r.top + r.height/2}; })()"))
     key_rect = json.loads(js_eval(client, "(() => { const el = document.getElementById('key-input'); const r = el.getBoundingClientRect(); return {x: r.left + r.width/2, y: r.top + r.height/2}; })()"))
-    # move mouse away so hover/mouse state does not interfere
-    client.request("input", {"kind": "mouse", "type": "mouseMoved", "x": 2, "y": 2})
+    # raw `input` is rejected in agent mode (human takeover required)
+    err = expect_error(client, "input", {"kind": "mouse", "type": "mouseMoved", "x": 2, "y": 2})
+    checks.check("input rejected before human takeover", "human" in err.lower() or "control" in err.lower(), err)
 
     err = expect_error(client, "takeover", {"mode": "bogus"})
     checks.check("takeover invalid mode -> error", "invalid takeover mode" in err.lower(), err)
@@ -840,6 +843,8 @@ def run_takeover(checks: Checks, client: ExtClient, base: str) -> None:
         res.get("ok") is True and res.get("mode") == "human" and res.get("control_mode") == "human" and "state" not in res,
         str(res),
     )
+    # move mouse away so hover/mouse state does not interfere
+    client.request("input", {"kind": "mouse", "type": "mouseMoved", "x": 2, "y": 2})
 
     for label, params in (
         ("act click rejected in human mode", {"action": "click", "index": 1}),

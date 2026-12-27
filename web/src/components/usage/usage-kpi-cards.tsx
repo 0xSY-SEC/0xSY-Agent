@@ -23,8 +23,8 @@ interface KpiCardSpec {
   hint: string;
   title: string;
   icon: LucideIcon;
-  iconClass: string;
-  valueClass?: string;
+  /** Hero cards span two columns so labels and exact token counts never truncate. */
+  wide?: boolean;
 }
 
 function buildCards(totals: UsageTotals): KpiCardSpec[] {
@@ -36,7 +36,7 @@ function buildCards(totals: UsageTotals): KpiCardSpec[] {
       hint: `精确 ${formatInteger(totals.total_tokens)} tokens`,
       title: `${formatInteger(totals.total_tokens)} tokens`,
       icon: Coins,
-      iconClass: "border-blue-500/25 bg-blue-500/10 text-blue-600 dark:text-blue-400",
+      wide: true,
     },
     {
       key: "input",
@@ -45,7 +45,6 @@ function buildCards(totals: UsageTotals): KpiCardSpec[] {
       hint: `精确 ${formatInteger(totals.input_tokens)} tokens`,
       title: `${formatInteger(totals.input_tokens)} tokens`,
       icon: ArrowDownToLine,
-      iconClass: "border-sky-500/25 bg-sky-500/10 text-sky-600 dark:text-sky-400",
     },
     {
       key: "output",
@@ -54,7 +53,6 @@ function buildCards(totals: UsageTotals): KpiCardSpec[] {
       hint: `精确 ${formatInteger(totals.output_tokens)} tokens`,
       title: `${formatInteger(totals.output_tokens)} tokens`,
       icon: ArrowUpFromLine,
-      iconClass: "border-amber-500/25 bg-amber-500/10 text-amber-600 dark:text-amber-400",
     },
     {
       key: "cache-read",
@@ -63,7 +61,6 @@ function buildCards(totals: UsageTotals): KpiCardSpec[] {
       hint: `精确 ${formatInteger(totals.cache_read_input_tokens)} tokens`,
       title: `${formatInteger(totals.cache_read_input_tokens)} tokens`,
       icon: Database,
-      iconClass: "border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
     },
     {
       key: "cache-write",
@@ -72,7 +69,6 @@ function buildCards(totals: UsageTotals): KpiCardSpec[] {
       hint: `精确 ${formatInteger(totals.cache_creation_input_tokens)} tokens`,
       title: `${formatInteger(totals.cache_creation_input_tokens)} tokens`,
       icon: HardDrive,
-      iconClass: "border-violet-500/25 bg-violet-500/10 text-violet-600 dark:text-violet-400",
     },
     {
       key: "calls",
@@ -81,7 +77,6 @@ function buildCards(totals: UsageTotals): KpiCardSpec[] {
       hint: "成功模型响应次数",
       title: `${formatInteger(totals.calls)} 次调用`,
       icon: Activity,
-      iconClass: "border-border bg-muted/60 text-foreground",
     },
     {
       key: "cache-hit-rate",
@@ -90,8 +85,6 @@ function buildCards(totals: UsageTotals): KpiCardSpec[] {
       hint: "缓存读 / 全部输入 Token",
       title: `缓存命中率 ${formatCacheHitRate(totals.cache_hit_rate)}`,
       icon: Percent,
-      iconClass: "border-teal-500/25 bg-teal-500/10 text-teal-600 dark:text-teal-400",
-      valueClass: "text-teal-700 dark:text-teal-300",
     },
   ];
 }
@@ -110,28 +103,33 @@ export function UsageKpiCards({ totals, loading }: { totals: UsageTotals | null;
       });
 
   return (
-    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7" data-testid="usage-kpi-cards">
+    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4" data-testid="usage-kpi-cards">
       {cards.map((card) => {
         const Icon = card.icon;
         return (
-          <Card key={card.key} className="gap-0 rounded-xl py-0 shadow-xs" data-testid={`usage-kpi-${card.key}`}>
+          <Card
+            key={card.key}
+            className={cn("min-w-0 gap-0 rounded-xl py-0 shadow-xs", card.wide && "col-span-2")}
+            data-testid={`usage-kpi-${card.key}`}
+          >
             <div className="flex items-center justify-between gap-2 px-4 pt-3.5">
-              <span className="truncate text-xs font-medium text-muted-foreground">{card.label}</span>
-              <span
-                className={cn("flex size-7 shrink-0 items-center justify-center rounded-lg border", card.iconClass)}
-              >
+              <span className="min-w-0 truncate text-xs font-medium text-muted-foreground">{card.label}</span>
+              <span className="flex size-7 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/50 text-foreground">
                 <Icon className="size-3.5" aria-hidden="true" />
               </span>
             </div>
-            <div className="px-4 pb-3.5">
+            <div className="min-w-0 px-4 pb-3.5">
               <div
-                className={cn("text-2xl font-semibold tabular-nums tracking-tight", card.valueClass)}
+                className="truncate text-xl font-semibold tabular-nums tracking-tight sm:text-2xl"
                 title={loading ? undefined : card.title}
                 data-testid={`usage-kpi-value-${card.key}`}
               >
                 {loading ? <Skeleton className="h-7 w-16" /> : card.value}
               </div>
-              <div className="mt-1 truncate text-[11px] text-muted-foreground" title={loading ? undefined : card.hint}>
+              <div
+                className="mt-1 text-[11px] leading-snug break-words text-muted-foreground"
+                title={loading ? undefined : card.hint}
+              >
                 {loading ? <Skeleton className="h-3.5 w-24" /> : card.hint}
               </div>
             </div>

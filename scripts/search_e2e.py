@@ -348,8 +348,44 @@ def collect_sse_events(base_url, sid, out_list, stop_flag):
             pass
 
 
+_PROJECT_IDS = {}
+
+
+def ensure_project_id(base_url):
+    base = base_url.rstrip("/")
+    cached = _PROJECT_IDS.get(base)
+    if cached:
+        return cached
+    _, data = http_json(f"{base}/api/projects")
+    projects = data.get("projects") if isinstance(data, dict) else []
+    project_id = None
+    if isinstance(projects, list):
+        chosen = next(
+            (p for p in projects if isinstance(p, dict) and p.get("is_default")),
+            None,
+        )
+        if chosen is None:
+            chosen = projects[0] if projects and isinstance(projects[0], dict) else None
+        if isinstance(chosen, dict) and chosen.get("id"):
+            project_id = str(chosen["id"])
+    if not project_id:
+        _, created = http_json(
+            f"{base}/api/projects",
+            method="POST",
+            body={"name": "E2E Search"},
+        )
+        proj = created.get("project") if isinstance(created, dict) and isinstance(created.get("project"), dict) else created
+        project_id = str(proj.get("id") or "") if isinstance(proj, dict) else ""
+    assert project_id, "no project id available for POST /api/sessions"
+    _PROJECT_IDS[base] = project_id
+    return project_id
+
+
 def run_session_turn(base_url, prompt_text, timeout=90, since_idx=0):
-    _, sess = http_json(f"{base_url}/api/sessions", method="POST", body={})
+    project_id = ensure_project_id(base_url)
+    _, sess = http_json(
+        f"{base_url}/api/sessions", method="POST", body={"project_id": project_id}
+    )
     sid = sess.get("id")
     events, stop_flag = [], [False]
     t = threading.Thread(target=collect_sse_events, args=(base_url, sid, events, stop_flag), daemon=True)

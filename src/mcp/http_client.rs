@@ -27,17 +27,23 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
+use url::Url;
 
 const HTTP_STATUS_PREVIEW_CHARS: usize = 300;
 /// Idle wake-up interval of the background GET stream so it can notice `closed`.
 const LISTENER_IDLE_TICK: Duration = Duration::from_secs(30);
+/// Maximum redirect hops followed manually for one MCP HTTP request (each hop validated).
+const MAX_MCP_REDIRECTS: usize = 10;
+/// Maximum response/SSE body size accepted from an MCP HTTP server (16 MiB) so a hostile or
+/// broken server cannot exhaust client memory.
+pub const MAX_MCP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 enum PostOutcome {
     Value(Value),
-    /// HTTP 404 received while sending a session id (session expired on the server).
+    /// HTTP 400/401/404 received while sending a session id (session expired on the server).
     SessionExpired,
 }
 
@@ -54,10 +60,14 @@ pub struct HttpTransport {
     session_id: Mutex<Option<String>>,
     protocol_version: Mutex<Option<String>>,
     tools_list_version: Arc<AtomicU64>,
+    prompts_list_version: Arc<AtomicU64>,
     closed: Arc<AtomicBool>,
     io_lock: AsyncMutex<()>,
     listener_started: AtomicBool,
     listener_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Weak self handle so a re-initialized session can restart the background GET listener
+    /// (the listener captures the session id, which changes after re-initialize).
+    self_weak: Mutex<Option<Weak<HttpTransport>>>,
     /// Substrings that must never appear in error strings (tokens from header values).
     secrets: Vec<String>,
 }
@@ -109,6 +119,10 @@ impl HttpTransport {
         }
 
         let client = reqwest::Client::builder()
+            // Redirects are followed manually (one validated hop at a time) so cross-origin
+            // hops can strip custom headers / Mcp-Session-Id and every target is checked
+            // against the URL/SSRF policy before any request is sent.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| McpError::Transport(format!("failed to build HTTP client: {}", err.without_url())))?;
 
@@ -122,10 +136,12 @@ impl HttpTransport {
             session_id: Mutex::new(None),
             protocol_version: Mutex::new(None),
             tools_list_version: Arc::new(AtomicU64::new(0)),
+            prompts_list_version: Arc::new(AtomicU64::new(0)),
             closed: Arc::new(AtomicBool::new(false)),
             io_lock: AsyncMutex::new(()),
             listener_started: AtomicBool::new(false),
             listener_handle: Mutex::new(None),
+            self_weak: Mutex::new(None),
             secrets,
         })
     }
@@ -138,6 +154,11 @@ impl HttpTransport {
     /// Shared `notifications/tools/list_changed` counter (exposed via `McpTransport`).
     pub fn list_changed_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.tools_list_version)
+    }
+
+    /// Shared `notifications/prompts/list_changed` counter.
+    pub fn prompts_list_changed_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.prompts_list_version)
     }
 
     fn transport_err(&self, message: impl Into<String>) -> McpError {
@@ -159,40 +180,139 @@ impl HttpTransport {
         ))
     }
 
-    fn build_post(&self, payload: &Value) -> reqwest::RequestBuilder {
-        let mut req = self
-            .client
-            .post(&self.url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream");
-        for (key, value) in &self.headers {
+    fn map_send_error(&self, method: &str, url: &Url, err: reqwest::Error) -> McpError {
+        if err.is_timeout() {
+            McpError::Timeout { method: method.to_string(), timeout_ms: self.timeout_ms }
+        } else {
+            self.transport_err(format!(
+                "MCP server `{}` HTTP request `{method}` failed ({}): {}",
+                self.server_name,
+                redact_url(url.as_str()),
+                err.without_url()
+            ))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_request(
+        &self,
+        method: reqwest::Method,
+        url: &Url,
+        custom_headers: &HashMap<String, String>,
+        include_session: bool,
+        include_protocol: bool,
+        body: Option<&Value>,
+        accept: &str,
+    ) -> reqwest::RequestBuilder {
+        let mut req = self.client.request(method, url.clone()).header("Accept", accept);
+        if body.is_some() {
+            req = req.header("Content-Type", "application/json");
+        }
+        for (key, value) in custom_headers {
             req = req.header(key.as_str(), value.as_str());
         }
-        if let Some(session) = lock_std(&self.session_id).as_deref() {
+        if include_session && let Some(session) = lock_std(&self.session_id).as_deref() {
             req = req.header("Mcp-Session-Id", session);
         }
-        if let Some(version) = lock_std(&self.protocol_version).as_deref() {
+        if include_protocol
+            && let Some(version) = lock_std(&self.protocol_version).as_deref()
+        {
             req = req.header("MCP-Protocol-Version", version);
         }
-        req.timeout(Duration::from_millis(self.timeout_ms)).json(payload)
+        let req = req.timeout(Duration::from_millis(self.timeout_ms));
+        match body {
+            Some(payload) => req.json(payload),
+            None => req,
+        }
+    }
+
+    /// Send `payload` as a JSON-RPC POST, following redirects manually one hop at a time:
+    /// every target is validated by the URL/SSRF policy before it is contacted, and a
+    /// cross-origin hop strips all configured custom headers (e.g. `X-Api-Key`,
+    /// `Authorization`) plus `Mcp-Session-Id` and `MCP-Protocol-Version`.
+    async fn send_post_following_redirects(
+        &self,
+        payload: &Value,
+        rpc_method: &str,
+    ) -> Result<reqwest::Response, McpError> {
+        let initial = Url::parse(&self.url)
+            .map_err(|err| self.transport_err(format!("invalid MCP URL: {err}")))?;
+        let mut current = initial.clone();
+        let mut http_method = reqwest::Method::POST;
+        let mut body: Option<Value> = Some(payload.clone());
+        let mut custom_headers = self.headers.clone();
+        let mut include_session = true;
+        let mut include_protocol = true;
+        let mut redirects = 0usize;
+        loop {
+            let req = self.build_request(
+                http_method.clone(),
+                &current,
+                &custom_headers,
+                include_session,
+                include_protocol,
+                body.as_ref(),
+                "application/json, text/event-stream",
+            );
+            let resp = req
+                .send()
+                .await
+                .map_err(|err| self.map_send_error(rpc_method, &current, err))?;
+            let status = resp.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308)
+                && let Some(next_raw) = resp
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                if redirects >= MAX_MCP_REDIRECTS {
+                    return Err(self.transport_err(format!(
+                        "MCP server `{}` exceeded {MAX_MCP_REDIRECTS} redirects for `{rpc_method}` ({})",
+                        self.server_name,
+                        redact_url(current.as_str())
+                    )));
+                }
+                let next = current.join(next_raw).map_err(|err| {
+                    self.transport_err(format!(
+                        "MCP server `{}` invalid redirect location for `{rpc_method}`: {err}",
+                        self.server_name
+                    ))
+                })?;
+                validate_mcp_redirect_target(&initial, &next).await.map_err(|reason| {
+                    self.transport_err(format!(
+                        "MCP server `{}` redirect blocked for `{rpc_method}`: {reason}",
+                        self.server_name
+                    ))
+                })?;
+                if !same_origin(&current, &next) {
+                    // Never forward credentials, session ids or custom headers cross-origin.
+                    custom_headers.clear();
+                    include_session = false;
+                    include_protocol = false;
+                }
+                // 303, and 301/302 after POST, switch to GET without a body (RFC 9110);
+                // 307/308 preserve the POST body.
+                if status == 303
+                    || ((status == 301 || status == 302) && http_method == reqwest::Method::POST)
+                {
+                    http_method = reqwest::Method::GET;
+                    body = None;
+                }
+                current = next;
+                redirects += 1;
+                continue;
+            }
+            return Ok(resp);
+        }
     }
 
     /// Perform one POST for a JSON-RPC request; caller must hold `io_lock`.
     async fn post_rpc(&self, body: &Value, method: &str) -> Result<PostOutcome, McpError> {
         let expected_id = body.get("id").cloned();
         let sent_session = lock_std(&self.session_id).is_some();
-        let mut resp = self.build_post(body).send().await.map_err(|err| {
-            if err.is_timeout() {
-                McpError::Timeout { method: method.to_string(), timeout_ms: self.timeout_ms }
-            } else {
-                self.transport_err(format!(
-                    "MCP server `{}` HTTP request `{method}` failed ({}): {}",
-                    self.server_name,
-                    redact_url(&self.url),
-                    err.without_url()
-                ))
-            }
-        })?;
+        let mut resp = self.send_post_following_redirects(body, method).await?;
 
         if let Some(session) = resp
             .headers()
@@ -205,8 +325,9 @@ impl HttpTransport {
         }
 
         let status = resp.status();
-        if status.as_u16() == 404 && sent_session && method != "initialize" {
-            // Session expired on the server: signal caller to re-initialize and retry once.
+        if matches!(status.as_u16(), 400 | 401 | 404) && sent_session && method != "initialize" {
+            // Session expired on the server (some gateways return 400/401 instead of 404):
+            // signal caller to re-initialize and retry once.
             *lock_std(&self.session_id) = None;
             return Ok(PostOutcome::SessionExpired);
         }
@@ -235,7 +356,12 @@ impl HttpTransport {
 
         let bytes = read_body_bytes(&mut resp, self.timeout_ms)
             .await
-            .map_err(|err| self.transport_err(format!("MCP server `{}` read body failed: {err}", self.server_name)))?;
+            .map_err(|err| {
+                self.transport_err(format!(
+                    "MCP server `{}` read body failed: {err}",
+                    self.server_name
+                ))
+            })?;
         if bytes.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(PostOutcome::Value(Value::Null));
         }
@@ -243,7 +369,12 @@ impl HttpTransport {
         if content_type.contains("application/json") || !content_type.contains("text/event-stream") {
             match serde_json::from_slice::<Value>(&bytes) {
                 Ok(value) => {
-                    if let Some(result) = extract_json_rpc_result(&self.tools_list_version, &value, expected_id.as_ref())? {
+                    if let Some(result) = extract_json_rpc_result(
+                        &self.tools_list_version,
+                        &self.prompts_list_version,
+                        &value,
+                        expected_id.as_ref(),
+                    )? {
                         return Ok(PostOutcome::Value(result));
                     }
                     return Ok(PostOutcome::Value(Value::Null));
@@ -264,13 +395,23 @@ impl HttpTransport {
         let mut parser = SseParser::default();
         for line in text.lines() {
             if let Some(data) = parser.feed_line(line)
-                && let Some(value) = parse_sse_payload(&self.tools_list_version, &data, expected_id.as_ref())?
+                && let Some(value) = parse_sse_payload(
+                    &self.tools_list_version,
+                    &self.prompts_list_version,
+                    &data,
+                    expected_id.as_ref(),
+                )?
             {
                 return Ok(PostOutcome::Value(value));
             }
         }
         if let Some(data) = parser.flush()
-            && let Some(value) = parse_sse_payload(&self.tools_list_version, &data, expected_id.as_ref())?
+            && let Some(value) = parse_sse_payload(
+                &self.tools_list_version,
+                &self.prompts_list_version,
+                &data,
+                expected_id.as_ref(),
+            )?
         {
             return Ok(PostOutcome::Value(value));
         }
@@ -296,7 +437,12 @@ impl HttpTransport {
                 let line = String::from_utf8_lossy(&buf[consumed..end]);
                 consumed = end + 1;
                 if let Some(data) = parser.feed_line(&line)
-                    && let Some(value) = parse_sse_payload(&self.tools_list_version, &data, expected_id)?
+                    && let Some(value) = parse_sse_payload(
+                        &self.tools_list_version,
+                        &self.prompts_list_version,
+                        &data,
+                        expected_id,
+                    )?
                 {
                     return Ok(value);
                 }
@@ -323,20 +469,38 @@ impl HttpTransport {
             };
 
             match chunk {
-                Some(bytes) => buf.extend_from_slice(&bytes),
+                Some(bytes) => {
+                    if buf.len().saturating_add(bytes.len()) > MAX_MCP_RESPONSE_BYTES {
+                        return Err(self.transport_err(format!(
+                            "MCP server `{}` SSE response exceeded {MAX_MCP_RESPONSE_BYTES} bytes for `{method}`",
+                            self.server_name
+                        )));
+                    }
+                    buf.extend_from_slice(&bytes);
+                }
                 None => {
                     // Flush trailing bytes without a final newline, then close the event.
                     if !buf.is_empty() {
                         let line = String::from_utf8_lossy(&buf);
                         if let Some(data) = parser.feed_line(&line)
-                            && let Some(value) = parse_sse_payload(&self.tools_list_version, &data, expected_id)?
+                            && let Some(value) = parse_sse_payload(
+                                &self.tools_list_version,
+                                &self.prompts_list_version,
+                                &data,
+                                expected_id,
+                            )?
                         {
                             return Ok(value);
                         }
                         buf.clear();
                     }
                     if let Some(data) = parser.flush()
-                        && let Some(value) = parse_sse_payload(&self.tools_list_version, &data, expected_id)?
+                        && let Some(value) = parse_sse_payload(
+                            &self.tools_list_version,
+                            &self.prompts_list_version,
+                            &data,
+                            expected_id,
+                        )?
                     {
                         return Ok(value);
                     }
@@ -354,13 +518,7 @@ impl HttpTransport {
         if let Some(params) = params {
             message["params"] = params;
         }
-        let mut resp = self.build_post(&message).send().await.map_err(|err| {
-            self.transport_err(format!(
-                "MCP server `{}` notification `{method}` failed: {}",
-                self.server_name,
-                err.without_url()
-            ))
-        })?;
+        let mut resp = self.send_post_following_redirects(&message, method).await?;
         if let Some(session) = resp
             .headers()
             .get("mcp-session-id")
@@ -374,9 +532,9 @@ impl HttpTransport {
         if status.is_success() {
             return Ok(());
         }
-        if status.as_u16() == 404 {
+        if matches!(status.as_u16(), 400 | 401 | 404) {
             *lock_std(&self.session_id) = None;
-            tracing::debug!(server = %self.server_name, "MCP HTTP notification got 404 (session cleared)");
+            tracing::debug!(server = %self.server_name, status = status.as_u16(), "MCP HTTP notification got session-expired status (session cleared)");
             return Ok(());
         }
         let text = read_body_text(&mut resp, self.timeout_ms).await.unwrap_or_default();
@@ -393,6 +551,9 @@ impl HttpTransport {
             PostOutcome::Value(result) => {
                 self.store_protocol_version(&result);
                 let _ = self.send_notification("notifications/initialized", None).await;
+                // The background GET listener captured the old session id; restart it so
+                // list_changed notifications keep flowing on the new session.
+                self.restart_notification_listener();
                 Ok(())
             }
             PostOutcome::SessionExpired => Err(self.transport_err(format!(
@@ -408,28 +569,178 @@ impl HttpTransport {
         }
     }
 
+    /// Restart the background GET listener after the session id changed (re-initialize).
+    fn restart_notification_listener(&self) {
+        if !self.listener_started.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(transport) = lock_std(&self.self_weak).as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        if let Some(handle) = lock_std(&self.listener_handle).take() {
+            handle.abort();
+        }
+        self.listener_started.store(false, Ordering::SeqCst);
+        transport.spawn_notification_listener();
+    }
+
     /// Start a best-effort background `GET <url>` SSE stream to receive server-initiated
-    /// notifications (`notifications/tools/list_changed`). Safe to call once after the
-    /// handshake (subsequent calls are no-ops); any connection failure exits quietly.
+    /// notifications (`notifications/tools/list_changed` / `notifications/prompts/list_changed`).
+    /// Safe to call once after the handshake (subsequent calls are no-ops); any connection
+    /// failure exits quietly.
     pub fn spawn_notification_listener(self: &Arc<Self>) {
         if self.listener_started.swap(true, Ordering::SeqCst) {
             return;
         }
+        *lock_std(&self.self_weak) = Some(Arc::downgrade(self));
         let url = self.url.clone();
         let client = self.client.clone();
         let headers = self.headers.clone();
         let session_id = self.session_id();
         let protocol_version = lock_std(&self.protocol_version).clone();
         let tools_version = Arc::clone(&self.tools_list_version);
+        let prompts_version = Arc::clone(&self.prompts_list_version);
         let closed = Arc::clone(&self.closed);
 
         let handle = tokio::spawn(async move {
-            run_get_listener(url, client, headers, session_id, protocol_version, tools_version, closed).await;
+            run_get_listener(
+                url,
+                client,
+                headers,
+                session_id,
+                protocol_version,
+                tools_version,
+                prompts_version,
+                closed,
+            )
+            .await;
         });
-        *lock_std(&self.listener_handle) = Some(handle);
+        if let Some(old) = lock_std(&self.listener_handle).replace(handle) {
+            old.abort();
+        }
     }
 }
 
+/// Validate one manual redirect target for MCP HTTP requests: only http/https, never cloud
+/// metadata, and private/loopback targets are rejected unless they are the same host as the
+/// explicitly configured initial endpoint (local/private MCP deployments).
+async fn validate_mcp_redirect_target(initial: &Url, target: &Url) -> Result<(), String> {
+    if target.scheme() != "http" && target.scheme() != "https" {
+        return Err(format!(
+            "scheme `{}` is not allowed (only http and https are permitted)",
+            target.scheme()
+        ));
+    }
+    let policy = crate::browser::policy::BrowserPolicyConfig::default();
+    match crate::browser::policy::check_url_policy_async(target.as_str(), &policy).await {
+        Ok(()) => Ok(()),
+        Err(reason) => {
+            if reason.contains("cloud metadata") {
+                return Err(reason);
+            }
+            let same_host = initial
+                .host_str()
+                .zip(target.host_str())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+            if same_host && reason.contains("private/loopback") {
+                Ok(())
+            } else {
+                Err(reason)
+            }
+        }
+    }
+}
+
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Open the background GET SSE stream, following redirects manually with the same policy
+/// and cross-origin header stripping as POST requests. Returns `None` when the server does
+/// not offer a GET stream (non-2xx, non-SSE, network error) or a hop is blocked.
+async fn open_get_stream(
+    initial_url: &str,
+    client: &reqwest::Client,
+    headers: &HashMap<String, String>,
+    session_id: Option<&str>,
+    protocol_version: Option<&str>,
+) -> Option<reqwest::Response> {
+    let initial = Url::parse(initial_url).ok()?;
+    let mut current = initial.clone();
+    let mut custom_headers = headers.clone();
+    let mut include_session = session_id.is_some();
+    let mut include_protocol = protocol_version.is_some();
+    let mut redirects = 0usize;
+    loop {
+        let mut req = client
+            .get(current.clone())
+            .header("Accept", "text/event-stream");
+        for (key, value) in &custom_headers {
+            req = req.header(key.as_str(), value.as_str());
+        }
+        if include_session && let Some(session) = session_id {
+            req = req.header("Mcp-Session-Id", session);
+        }
+        if include_protocol && let Some(version) = protocol_version {
+            req = req.header("MCP-Protocol-Version", version);
+        }
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                tracing::debug!(error = %err.without_url(), "MCP HTTP GET stream connect failed (ignored)");
+                return None;
+            }
+        };
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308)
+            && let Some(next_raw) = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            if redirects >= MAX_MCP_REDIRECTS {
+                tracing::debug!("MCP HTTP GET stream exceeded redirect limit (ignored)");
+                return None;
+            }
+            let Ok(next) = current.join(next_raw) else {
+                tracing::debug!("MCP HTTP GET stream invalid redirect location (ignored)");
+                return None;
+            };
+            if let Err(reason) = validate_mcp_redirect_target(&initial, &next).await {
+                tracing::debug!(%reason, "MCP HTTP GET stream redirect blocked (ignored)");
+                return None;
+            }
+            if !same_origin(&current, &next) {
+                custom_headers.clear();
+                include_session = false;
+                include_protocol = false;
+            }
+            current = next;
+            redirects += 1;
+            continue;
+        }
+        if !resp.status().is_success() {
+            tracing::debug!(status = %resp.status(), "MCP HTTP GET stream not available (ignored)");
+            return None;
+        }
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !content_type.contains("text/event-stream") {
+            return None;
+        }
+        return Some(resp);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_get_listener(
     url: String,
     client: reqwest::Client,
@@ -437,48 +748,33 @@ async fn run_get_listener(
     session_id: Option<String>,
     protocol_version: Option<String>,
     tools_version: Arc<AtomicU64>,
+    prompts_version: Arc<AtomicU64>,
     closed: Arc<AtomicBool>,
 ) {
     if closed.load(Ordering::SeqCst) {
         return;
     }
-    let mut req = client.get(&url).header("Accept", "text/event-stream");
-    for (key, value) in &headers {
-        req = req.header(key.as_str(), value.as_str());
-    }
-    if let Some(session) = session_id {
-        req = req.header("Mcp-Session-Id", session);
-    }
-    if let Some(version) = protocol_version {
-        req = req.header("MCP-Protocol-Version", version);
-    }
-
-    let mut resp = match req.send().await {
-        Ok(resp) if resp.status().is_success() => resp,
-        Ok(resp) => {
-            tracing::debug!(status = %resp.status(), "MCP HTTP GET stream not available (ignored)");
-            return;
-        }
-        Err(err) => {
-            tracing::debug!(error = %err.without_url(), "MCP HTTP GET stream connect failed (ignored)");
-            return;
-        }
-    };
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !content_type.contains("text/event-stream") {
+    let Some(mut resp) = open_get_stream(
+        &url,
+        &client,
+        &headers,
+        session_id.as_deref(),
+        protocol_version.as_deref(),
+    )
+    .await
+    else {
         return;
-    }
+    };
 
     let mut parser = SseParser::default();
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     while !closed.load(Ordering::SeqCst) {
         match tokio::time::timeout(LISTENER_IDLE_TICK, resp.chunk()).await {
             Ok(Ok(Some(bytes))) => {
+                if buf.len().saturating_add(bytes.len()) > MAX_MCP_RESPONSE_BYTES {
+                    tracing::debug!("MCP HTTP GET stream overflowed buffer; stopping listener");
+                    break;
+                }
                 buf.extend_from_slice(&bytes);
                 let mut consumed = 0usize;
                 while let Some(rel) = buf[consumed..].iter().position(|&b| b == b'\n') {
@@ -486,11 +782,7 @@ async fn run_get_listener(
                     let line = String::from_utf8_lossy(&buf[consumed..end]);
                     consumed = end + 1;
                     if let Some(data) = parser.feed_line(&line) {
-                        if let Ok(value) = serde_json::from_str::<Value>(&data)
-                            && is_tools_list_changed(&value)
-                        {
-                            tools_version.fetch_add(1, Ordering::SeqCst);
-                        }
+                        note_sse_notification(&tools_version, &prompts_version, &data);
                     }
                 }
                 if consumed > 0 {
@@ -500,6 +792,23 @@ async fn run_get_listener(
             Ok(Ok(None)) | Ok(Err(_)) => break, // EOF or transport error → stop silently
             Err(_) => continue,                  // idle tick: re-check `closed`
         }
+    }
+}
+
+/// Inspect one SSE `data:` payload on the background GET stream and bump the matching
+/// list_changed counter. Non-JSON payloads are ignored.
+fn note_sse_notification(tools_version: &AtomicU64, prompts_version: &AtomicU64, data: &str) {
+    let trimmed = data.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+        return;
+    };
+    if is_tools_list_changed(&value) {
+        tools_version.fetch_add(1, Ordering::SeqCst);
+    } else if is_prompts_list_changed(&value) {
+        prompts_version.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -534,7 +843,7 @@ impl McpTransport for HttpTransport {
         let result = match self.post_rpc(&body, method).await? {
             PostOutcome::Value(value) => value,
             PostOutcome::SessionExpired => {
-                // 404 with an active session: re-initialize once and retry once.
+                // 400/401/404 with an active session: re-initialize once and retry once.
                 self.reinitialize_locked().await?;
                 let retry_id = self.next_id.fetch_add(1, Ordering::SeqCst);
                 let retry_body = request_body(retry_id, method, params);
@@ -542,7 +851,7 @@ impl McpTransport for HttpTransport {
                     PostOutcome::Value(value) => value,
                     PostOutcome::SessionExpired => {
                         return Err(self.transport_err(format!(
-                            "MCP server `{}` session still invalid after re-initialize (HTTP 404)",
+                            "MCP server `{}` session still invalid after re-initialize (HTTP 400/401/404)",
                             self.server_name
                         )));
                     }
@@ -552,6 +861,7 @@ impl McpTransport for HttpTransport {
 
         if method == "initialize" {
             self.store_protocol_version(&result);
+            self.restart_notification_listener();
         }
         Ok(result)
     }
@@ -576,6 +886,10 @@ impl McpTransport for HttpTransport {
     fn tools_list_version(&self) -> Option<Arc<AtomicU64>> {
         Some(Arc::clone(&self.tools_list_version))
     }
+
+    fn prompts_list_version(&self) -> Option<Arc<AtomicU64>> {
+        Some(Arc::clone(&self.prompts_list_version))
+    }
 }
 
 fn request_body(id: u64, method: &str, params: Option<Value>) -> Value {
@@ -594,6 +908,9 @@ async fn read_body_bytes(resp: &mut reqwest::Response, timeout_ms: u64) -> Resul
     let read = async {
         let mut out = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|err| err.without_url().to_string())? {
+            if out.len().saturating_add(chunk.len()) > MAX_MCP_RESPONSE_BYTES {
+                return Err(format!("body exceeded {MAX_MCP_RESPONSE_BYTES}-byte limit"));
+            }
             out.extend_from_slice(&chunk);
         }
         Ok(out)
@@ -621,10 +938,20 @@ fn is_tools_list_changed(value: &Value) -> bool {
     value.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed")
 }
 
-fn note_notification(tools_version: &AtomicU64, value: &Value) -> bool {
+fn is_prompts_list_changed(value: &Value) -> bool {
+    value.get("method").and_then(Value::as_str) == Some("notifications/prompts/list_changed")
+}
+
+fn note_notification(
+    tools_version: &AtomicU64,
+    prompts_version: &AtomicU64,
+    value: &Value,
+) -> bool {
     if value.get("method").is_some() {
         if is_tools_list_changed(value) {
             tools_version.fetch_add(1, Ordering::SeqCst);
+        } else if is_prompts_list_changed(value) {
+            prompts_version.fetch_add(1, Ordering::SeqCst);
         }
         return true;
     }
@@ -633,25 +960,35 @@ fn note_notification(tools_version: &AtomicU64, value: &Value) -> bool {
 
 /// Extract `result` from a single JSON-RPC response `Value` (or search a batch array for
 /// `expected_id`). Returns `Ok(None)` when `value` is a notification / unrelated response.
+///
+/// When `expected_id` is `Some`, the message MUST carry a matching non-null `id`: a malformed
+/// message without an `id` is never accepted as the current request's response (otherwise an
+/// SSE stream containing one could make later requests consume the wrong payload).
 fn extract_json_rpc_result(
     tools_version: &AtomicU64,
+    prompts_version: &AtomicU64,
     value: &Value,
     expected_id: Option<&Value>,
 ) -> Result<Option<Value>, McpError> {
     if let Some(items) = value.as_array() {
         for item in items {
-            if let Some(result) = extract_json_rpc_result(tools_version, item, expected_id)? {
+            if let Some(result) =
+                extract_json_rpc_result(tools_version, prompts_version, item, expected_id)?
+            {
                 return Ok(Some(result));
             }
         }
         return Ok(None);
     }
-    if note_notification(tools_version, value) {
+    if note_notification(tools_version, prompts_version, value) {
         return Ok(None);
     }
-    if let (Some(expected), Some(got)) = (expected_id, value.get("id"))
-        && expected != got
-    {
+    if let Some(expected) = expected_id {
+        match value.get("id") {
+            Some(got) if got == expected => {}
+            _ => return Ok(None),
+        }
+    } else if value.get("id").is_some() && value.get("result").is_none() && value.get("error").is_none() {
         return Ok(None);
     }
     if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
@@ -661,9 +998,11 @@ fn extract_json_rpc_result(
 }
 
 /// Parse one SSE `data:` payload. Returns `Ok(Some(result))` only when it is the matching
-/// JSON-RPC response; notifications (including `tools/list_changed`) bump counters and return `Ok(None)`.
+/// JSON-RPC response; notifications (including tools/prompts `list_changed`) bump counters
+/// and return `Ok(None)`.
 fn parse_sse_payload(
     tools_version: &AtomicU64,
+    prompts_version: &AtomicU64,
     data: &str,
     expected_id: Option<&Value>,
 ) -> Result<Option<Value>, McpError> {
@@ -678,7 +1017,7 @@ fn parse_sse_payload(
             return Ok(None);
         }
     };
-    extract_json_rpc_result(tools_version, &value, expected_id)
+    extract_json_rpc_result(tools_version, prompts_version, &value, expected_id)
 }
 
 /// Incremental SSE event parser (spec: fields separated by `:`, `data:` lines joined with
@@ -856,5 +1195,63 @@ mod tests {
         assert!(parser.feed_line("").is_none(), "empty buffer does not re-dispatch");
         assert!(parser.feed_line("data: {\"b\":2}\r").is_none());
         assert!(parser.feed_line("\r").is_some(), "CRLF blank line dispatches");
+    }
+
+    #[test]
+    fn json_rpc_response_matching_requires_exact_id_and_tracks_prompts_list_changed() {
+        let tools = AtomicU64::new(0);
+        let prompts = AtomicU64::new(0);
+        let expected = json!(7);
+
+        // Missing id / null id / wrong id are never accepted as the response.
+        let no_id = json!({"jsonrpc": "2.0", "result": {"ok": true}});
+        assert_eq!(
+            extract_json_rpc_result(&tools, &prompts, &no_id, Some(&expected)).unwrap(),
+            None
+        );
+        let null_id = json!({"jsonrpc": "2.0", "id": null, "result": {"ok": true}});
+        assert_eq!(
+            extract_json_rpc_result(&tools, &prompts, &null_id, Some(&expected)).unwrap(),
+            None
+        );
+        let wrong = json!({"jsonrpc": "2.0", "id": 8, "result": {"ok": true}});
+        assert_eq!(
+            extract_json_rpc_result(&tools, &prompts, &wrong, Some(&expected)).unwrap(),
+            None
+        );
+        let matching = json!({"jsonrpc": "2.0", "id": 7, "result": {"ok": true}});
+        assert_eq!(
+            extract_json_rpc_result(&tools, &prompts, &matching, Some(&expected)).unwrap(),
+            Some(json!({"ok": true}))
+        );
+
+        // An SSE payload with notifications bumps the right counters and yields no result.
+        let notify_tools = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}";
+        assert_eq!(
+            parse_sse_payload(&tools, &prompts, notify_tools, Some(&expected)).unwrap(),
+            None
+        );
+        assert_eq!(tools.load(Ordering::SeqCst), 1);
+        assert_eq!(prompts.load(Ordering::SeqCst), 0);
+
+        let notify_prompts = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/prompts/list_changed\"}";
+        assert_eq!(
+            parse_sse_payload(&tools, &prompts, notify_prompts, Some(&expected)).unwrap(),
+            None
+        );
+        assert_eq!(tools.load(Ordering::SeqCst), 1);
+        assert_eq!(prompts.load(Ordering::SeqCst), 1);
+
+        // A batch containing a notification and the real response returns the response only.
+        let batch = json!([
+            {"jsonrpc": "2.0", "method": "notifications/prompts/list_changed"},
+            {"jsonrpc": "2.0", "result": "stray no id"},
+            {"jsonrpc": "2.0", "id": 7, "result": {"ok": "batch"}}
+        ]);
+        assert_eq!(
+            extract_json_rpc_result(&tools, &prompts, &batch, Some(&expected)).unwrap(),
+            Some(json!({"ok": "batch"}))
+        );
+        assert_eq!(prompts.load(Ordering::SeqCst), 2);
     }
 }

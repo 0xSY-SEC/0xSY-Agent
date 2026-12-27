@@ -430,6 +430,28 @@ def _win_pid_alive(pid: int) -> bool:
         k32.CloseHandle(handle)
 
 
+def _proc_state_from_stat(text: str) -> str | None:
+    """Parse the single-letter process state from ``/proc/<pid>/stat`` content.
+
+    Format: ``pid (comm) state ...`` where ``comm`` may contain spaces/parentheses, so the
+    state is the first token after the last ``)``.
+    """
+    if not text:
+        return None
+    idx = text.rfind(")")
+    if idx == -1:
+        return None
+    rest = text[idx + 1 :].strip()
+    return rest[0] if rest else None
+
+
+def _linux_proc_state(pid: int) -> str | None:
+    try:
+        return _proc_state_from_stat(Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+
+
 def _pid_alive(pid: int) -> bool:
     if sys.platform == "win32":
         try:
@@ -438,11 +460,18 @@ def _pid_alive(pid: int) -> bool:
             return False
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
+    except Exception:
+        return False
+    # Zombies still answer kill(pid, 0) but are not running; treating them as alive made
+    # startup wait 3s and log warnings for already-exited Chrome children.
+    state = _linux_proc_state(pid)
+    if state in ("Z", "X", "x"):
+        return False
+    return True
 
 
 def _kill_pid_tree(pid: int, grace: float = _TERMINATE_GRACE_S) -> None:
@@ -568,6 +597,27 @@ Get-CimInstance Win32_Process -Filter "Name='chrome.exe' OR Name='chromium.exe' 
 """
 
 
+def _linux_argv_matches_profile(argv: list[str], target: str) -> bool:
+    """Exact argv match for ``--user-data-dir=<target>`` (never a raw substring match)."""
+    needle = f"--user-data-dir={target}"
+    for i, arg in enumerate(argv):
+        if arg == needle:
+            return True
+        if arg == "--user-data-dir" and i + 1 < len(argv) and argv[i + 1] == target:
+            return True
+    return False
+
+
+def _linux_exe_is_chrome(pid: int) -> bool:
+    """Whether ``/proc/<pid>/exe`` basename looks like a Chrome/Chromium executable."""
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe")
+    except Exception:
+        return False
+    name = os.path.basename(exe).lower()
+    return any(tok in name for tok in ("chrome", "chromium", "headless_shell", "headless-shell"))
+
+
 def find_processes_for_user_data_dir(user_data_dir: str) -> list[int]:
     """Return PIDs of Chrome processes whose command line uses ``--user-data-dir=<dir>``."""
     target = str(Path(user_data_dir).expanduser().resolve())
@@ -607,12 +657,18 @@ def find_processes_for_user_data_dir(user_data_dir: str) -> list[int]:
     proc_root = Path("/proc")
     if not proc_root.is_dir():
         return pids
-    needle = f"--user-data-dir={target}"
     for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
         if pid == os.getpid():
+            continue
+        # Never match zombie/dead processes or non-Chrome executables (e.g. an editor/script
+        # whose argv merely contains the --user-data-dir string).
+        state = _linux_proc_state(pid)
+        if state in ("Z", "X", "x"):
+            continue
+        if not _linux_exe_is_chrome(pid):
             continue
         try:
             raw = (entry / "cmdline").read_bytes()
@@ -620,19 +676,9 @@ def find_processes_for_user_data_dir(user_data_dir: str) -> list[int]:
             continue
         if not raw:
             continue
-        # Chrome rewrites its argv into a single space-separated string in /proc/<pid>/cmdline,
-        # so match the raw text with an argument boundary instead of NUL-split args.
-        text = raw.replace(b"\0", b" ").decode("utf-8", errors="replace")
-        start = 0
-        while True:
-            idx = text.find(needle, start)
-            if idx == -1:
-                break
-            end = idx + len(needle)
-            if end == len(text) or text[end] in (" ", "\t", "\n"):
-                pids.append(pid)
-                break
-            start = idx + 1
+        argv = [part.decode("utf-8", errors="replace") for part in raw.split(b"\0") if part]
+        if _linux_argv_matches_profile(argv, target):
+            pids.append(pid)
     return pids
 
 

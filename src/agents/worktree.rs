@@ -13,8 +13,10 @@
 //!   removed together with its branch.
 
 use crate::config::oxsy_home_dir;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 /// Directory name under `~/.0xsy` holding subagent worktrees.
 pub const WORKTREE_DIR_NAME: &str = "worktrees";
@@ -22,6 +24,9 @@ pub const WORKTREE_DIR_NAME: &str = "worktrees";
 pub const WORKTREE_BRANCH_PREFIX: &str = "oxsy-wt/";
 /// Number of leading agent-id characters used in the branch name.
 const BRANCH_ID_CHARS: usize = 8;
+/// Maximum time any git command (status / worktree add / remove / rev-list) may run before
+/// the process group is killed, so a wedged git process can never hang a subagent forever.
+pub const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A worktree created for one isolated subagent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,26 +71,104 @@ pub fn worktree_branch_for(agent_id: &str) -> String {
     format!("{WORKTREE_BRANCH_PREFIX}{short}")
 }
 
+/// Kill the child's whole process group (Unix) or process tree (Windows child) on timeout.
+#[cfg(unix)]
+fn kill_child_process_tree(child: &mut std::process::Child) {
+    let pid = child.id();
+    if pid != 0 && pid <= i32::MAX as u32 {
+        let pgid = nix::unistd::Pid::from_raw(pid as i32);
+        let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn kill_child_process_tree(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Run a command with piped stdout/stderr, a hard timeout and process-group kill on timeout.
+fn run_command_with_timeout(
+    mut command: Command,
+    display: &str,
+    timeout: Duration,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("failed to run {display}: {err}"))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_child_process_tree(&mut child);
+                    return Err(format!(
+                        "{display} timed out after {}ms",
+                        timeout.as_millis()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                kill_child_process_tree(&mut child);
+                return Err(format!("failed to wait for {display}: {err}"));
+            }
+        }
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Ok((status, stdout, stderr))
+}
+
 /// Run `git -C <cwd> <args>` and return trimmed stdout on success.
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| format!("failed to run git: {err}"))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    run_git_with_timeout(cwd, args, GIT_COMMAND_TIMEOUT)
+}
+
+fn run_git_with_timeout(cwd: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(cwd).args(args);
+    let display = format!("git {}", args.join(" "));
+    let (status, stdout, stderr) = run_command_with_timeout(command, &display, timeout)?;
+    if status.success() {
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&stdout).trim().to_string();
         let message = if !stderr.is_empty() {
             stderr
         } else if !stdout.is_empty() {
             stdout
         } else {
-            format!("git {} failed with status {}", args.join(" "), output.status)
+            format!("git {} failed with status {}", args.join(" "), status)
         };
         Err(message)
     }
@@ -138,12 +221,37 @@ pub fn create_worktree(
 }
 
 /// Whether the worktree has uncommitted changes (including untracked files), determined with
-/// `git -C <worktree> status --porcelain`. A missing/broken worktree counts as clean so it is
-/// cleaned up.
+/// `git -C <worktree> status --porcelain`. A failing `git status` (lock, corrupt repo, timeout)
+/// conservatively counts as "has changes" so the worktree is never force-deleted.
 pub fn worktree_has_changes(worktree_path: &Path) -> bool {
     match run_git(worktree_path, &["status", "--porcelain"]) {
         Ok(out) => !out.trim().is_empty(),
-        Err(_) => false,
+        Err(err) => {
+            tracing::warn!(
+                worktree = %worktree_path.display(),
+                %err,
+                "git status failed for worktree; keeping it conservatively"
+            );
+            true
+        }
+    }
+}
+
+/// Whether the worktree branch contains commits not reachable from the repository's current
+/// `HEAD` (i.e. work the subagent committed that has not been merged). Errors are treated
+/// conservatively as "has unmerged commits" so nothing is force-deleted.
+pub fn worktree_has_unmerged_commits(info: &WorktreeIsolation) -> bool {
+    let range = format!("HEAD..{}", info.branch);
+    match run_git(&info.repo_root, &["rev-list", "--count", &range]) {
+        Ok(out) => out.trim().parse::<u64>().map(|count| count > 0).unwrap_or(true),
+        Err(err) => {
+            tracing::warn!(
+                branch = %info.branch,
+                %err,
+                "cannot check worktree branch for unmerged commits; keeping it conservatively"
+            );
+            true
+        }
     }
 }
 
@@ -157,10 +265,11 @@ pub fn remove_worktree(info: &WorktreeIsolation) {
 }
 
 /// Finalize a worktree after the subagent finished (success, failure or cancellation):
-/// keep the worktree and its branch when `git status --porcelain` is non-empty, otherwise
-/// remove both.
+/// keep the worktree and its branch when the worktree is dirty (or `git status` fails) or the
+/// branch has commits not merged into the repository HEAD; only a clean worktree without
+/// unmerged commits is removed together with its branch.
 pub fn finalize_worktree(info: &WorktreeIsolation) -> WorktreeFinalize {
-    if worktree_has_changes(&info.path) {
+    if worktree_has_changes(&info.path) || worktree_has_unmerged_commits(info) {
         return WorktreeFinalize::Kept;
     }
     remove_worktree(info);
@@ -256,5 +365,77 @@ mod tests {
         let err = create_worktree(plain.path(), "c1234567890", &plain.path().join("wt")).unwrap_err();
         assert!(err.starts_with("not a git repository"), "{err}");
         assert!(!plain.path().join("wt").exists(), "failed creation leaves no worktree");
+    }
+
+    #[test]
+    fn committed_clean_worktree_with_unmerged_commits_is_kept() {
+        let repo = TempDir::new("wt-commit-repo");
+        if init_test_repo(repo.path()).is_none() {
+            eprintln!("skipping worktree test: git is not available");
+            return;
+        }
+        let base = TempDir::new("wt-commit-base");
+        let agent_id = "d1234567890abcdef";
+        let path = base.path().join(agent_id);
+        let info = create_worktree(repo.path(), agent_id, &path).unwrap();
+        std::fs::write(info.path.join("committed.txt"), "work done").unwrap();
+        run_git(&info.path, &["add", "committed.txt"]).unwrap();
+        run_git(
+            &info.path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "subagent work",
+            ],
+        )
+        .unwrap();
+        assert!(!worktree_has_changes(&info.path), "committed worktree is clean");
+        assert!(worktree_has_unmerged_commits(&info), "branch has an unmerged commit");
+
+        assert_eq!(
+            finalize_worktree(&info),
+            WorktreeFinalize::Kept,
+            "committed work must not be force-deleted as a clean worktree"
+        );
+        assert!(info.path.is_dir());
+        assert!(branch_exists(repo.path(), &info.branch), "branch with commits kept");
+        assert!(info.result_trailer().contains(&info.branch));
+
+        remove_worktree(&info);
+    }
+
+    #[test]
+    fn failing_git_status_is_treated_conservatively_as_dirty() {
+        let missing = TempDir::new("wt-status-fail-base").path().join("does-not-exist");
+        assert!(
+            worktree_has_changes(&missing),
+            "git status error (missing worktree) must conservatively count as changes"
+        );
+        let info = WorktreeIsolation {
+            repo_root: TempDir::new("wt-status-fail-repo").path().to_path_buf(),
+            path: missing,
+            branch: "oxsy-wt/missing".into(),
+        };
+        assert_eq!(finalize_worktree(&info), WorktreeFinalize::Kept);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_kills_the_process_group() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30"]);
+        let started = Instant::now();
+        let err = run_command_with_timeout(command, "test-sleep", Duration::from_millis(150))
+            .expect_err("sleeping command must time out");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout must kill the process group promptly (took {:?})",
+            started.elapsed()
+        );
     }
 }

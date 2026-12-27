@@ -340,10 +340,10 @@ export function TrafficToolbar({
             data-testid="traffic-method-filter"
             className="h-8 w-[116px] text-xs"
           >
-            <SelectValue placeholder="全部" />
+            <SelectValue placeholder="全部方法" />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="all">全部</SelectItem>
+            <SelectItem value="all">全部方法</SelectItem>
             {METHOD_OPTIONS.map((method) => (
               <SelectItem key={method} value={method}>
                 {method}
@@ -360,10 +360,10 @@ export function TrafficToolbar({
             data-testid="traffic-status-filter"
             className="h-8 w-[108px] text-xs"
           >
-            <SelectValue placeholder="全部" />
+            <SelectValue placeholder="全部状态" />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="all">全部</SelectItem>
+            <SelectItem value="all">全部状态</SelectItem>
             <SelectItem value="2xx">2xx</SelectItem>
             <SelectItem value="3xx">3xx</SelectItem>
             <SelectItem value="4xx">4xx</SelectItem>
@@ -439,7 +439,7 @@ export function TrafficToolbar({
             data-testid="traffic-vuln-filter"
             className="h-8 w-[124px] text-xs"
           >
-            <SelectValue placeholder="全部" />
+            <SelectValue placeholder="全部结论" />
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="all">全部结论</SelectItem>

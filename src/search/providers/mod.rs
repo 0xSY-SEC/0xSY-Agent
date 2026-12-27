@@ -324,7 +324,8 @@ pub(crate) fn parse_mcp_body(body: &str) -> Result<String, ProviderError> {
                 } else {
                     truncate_chars(&text, 600)
                 };
-                // RPC/tool-level isError (e.g. bad arguments) is FailureKind::Other, which never trips cooldown.
+                // RPC/tool-level isError (e.g. bad arguments) is FailureKind::Other; repeated
+                // Other failures still trip the breaker after two strikes in the window.
                 return Err(ProviderError::other(msg));
             }
             if had_content {

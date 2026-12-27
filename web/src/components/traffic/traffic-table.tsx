@@ -20,9 +20,7 @@ import {
   formatBytes,
   formatClockTime,
   isWebSocketTraffic,
-  methodBadgeClass,
   normalizeTrafficSource,
-  statusColorClass,
   type TrafficSummary,
   trafficBodyBytes,
   trafficOwnerDotClass,
@@ -67,22 +65,52 @@ interface ColumnDef {
 
 const COLUMNS: ColumnDef[] = [
   { key: "id", label: "#", className: "w-10" },
-  { key: "time", label: "Time", className: "w-[64px]" },
-  { key: "method", label: "Method", className: "w-[62px]" },
-  { key: "host", label: "Host", className: "w-[14%]" },
-  { key: "path", label: "Path" },
-  { key: "status", label: "Status", className: "w-[50px]" },
-  { key: "size", label: "Length", className: "w-[62px]", align: "right" },
-  { key: "mime", label: "Mime", className: "w-[72px]" },
-  { key: "duration_ms", label: "Duration", className: "w-[66px]", align: "right" },
+  { key: "time", label: "时间", className: "w-[64px]" },
+  { key: "method", label: "方法", className: "w-[64px]" },
+  { key: "host", label: "主机", className: "w-[15%]" },
+  { key: "path", label: "路径" },
+  { key: "status", label: "状态", className: "w-[52px]" },
+  { key: "size", label: "大小", className: "w-[62px]", align: "right" },
+  { key: "mime", label: "类型", className: "w-[84px]" },
+  { key: "duration_ms", label: "耗时", className: "w-[68px]", align: "right" },
 ];
+
+/** Higher-contrast semantic colours for light mode (report UI-P1 #6); dark keeps the softer tones. */
+function statusColorStrong(status: number | null): string {
+  if (status === null) return "text-muted-foreground";
+  if (status === 101) return "text-indigo-700 dark:text-indigo-400";
+  if (status >= 200 && status < 300) return "text-emerald-700 dark:text-emerald-400";
+  if (status >= 300 && status < 400) return "text-blue-700 dark:text-blue-400";
+  if (status >= 400 && status < 500) return "text-amber-800 dark:text-amber-400";
+  if (status >= 500) return "text-red-700 dark:text-red-400";
+  return "text-muted-foreground";
+}
+
+function methodBadgeStrong(method: string): string {
+  switch ((method || "").toUpperCase()) {
+    case "WS":
+      return "border-indigo-500/35 bg-indigo-500/10 text-indigo-800 dark:text-indigo-300";
+    case "GET":
+      return "border-teal-600/35 bg-teal-500/10 text-teal-800 dark:text-teal-300";
+    case "POST":
+      return "border-blue-600/35 bg-blue-500/10 text-blue-800 dark:text-blue-300";
+    case "PUT":
+      return "border-amber-600/35 bg-amber-500/10 text-amber-800 dark:text-amber-300";
+    case "PATCH":
+      return "border-violet-600/35 bg-violet-500/10 text-violet-800 dark:text-violet-300";
+    case "DELETE":
+      return "border-red-600/35 bg-red-500/10 text-red-800 dark:text-red-300";
+    default:
+      return "border-border bg-muted/50 text-muted-foreground";
+  }
+}
 
 function StatusCell({ entry }: { entry: TrafficSummary }) {
   const isWs = isWebSocketTraffic(entry);
   if (entry.state === "failed") {
     return (
       <span
-        className="font-mono text-xs font-semibold text-red-600 dark:text-red-400"
+        className="font-mono text-xs font-semibold text-red-700 dark:text-red-400"
         title={entry.status_text || "请求失败"}
         data-status-kind="failed"
       >
@@ -93,7 +121,7 @@ function StatusCell({ entry }: { entry: TrafficSummary }) {
   if (isWs) {
     if (entry.status !== null) {
       return (
-        <span className={cn("font-mono text-xs font-semibold tabular-nums", statusColorClass(entry.status))}>
+        <span className={cn("font-mono text-xs font-semibold tabular-nums", statusColorStrong(entry.status))}>
           {entry.status}
         </span>
       );
@@ -106,7 +134,7 @@ function StatusCell({ entry }: { entry: TrafficSummary }) {
   if (entry.status !== null) {
     return (
       <span
-        className={cn("font-mono text-xs font-semibold tabular-nums", statusColorClass(entry.status))}
+        className={cn("font-mono text-xs font-semibold tabular-nums", statusColorStrong(entry.status))}
         title={entry.status_text || undefined}
       >
         {entry.status}
@@ -318,7 +346,7 @@ export function TrafficTable({
                         <span
                           className={cn(
                             "inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10.5px] leading-none font-semibold",
-                            methodBadgeClass(isWs ? "WS" : entry.method),
+                            methodBadgeStrong(isWs ? "WS" : entry.method),
                           )}
                         >
                           {isWs ? "WS" : entry.method}
@@ -416,7 +444,7 @@ export function TrafficTable({
                 aria-label="上一页"
                 title="上一页"
                 data-testid="traffic-page-prev"
-                className="h-6 gap-0.5 px-1.5 text-[11px]"
+                className="h-7 gap-0.5 px-2 text-[11px]"
               >
                 <ChevronLeft className="size-3" aria-hidden="true" />
                 上一页
@@ -430,7 +458,7 @@ export function TrafficTable({
                 aria-label="下一页"
                 title="下一页"
                 data-testid="traffic-page-next"
-                className="h-6 gap-0.5 px-1.5 text-[11px]"
+                className="h-7 gap-0.5 px-2 text-[11px]"
               >
                 下一页
                 <ChevronRight className="size-3" aria-hidden="true" />

@@ -3222,55 +3222,59 @@ async fn session_sse_recovers_after_broadcast_lagged_without_closing_stream() {
         .insert(id.to_string(), Arc::clone(&slot));
 
     let app = router(state.clone());
-    // Open SSE at since=0; initial `tasks` watcher or nothing yet, publish first event after open.
+    // Open SSE at since=0; publish the first probe after the stream is subscribed.
     let mut reader = SseReader::open(&app, &format!("/api/sessions/{id}/events?since=0")).await;
 
     // Flood 50 events in one synchronous burst so the spawned SSE task cannot poll before the
-    // 8-slot broadcast channel overflows -> guaranteed RecvError::Lagged on next poll.
+    // 8-slot broadcast channel overflows -> guaranteed RecvError::Lagged on next poll, with the
+    // oldest events evicted from the ring buffer as well.
     let first_seq = slot.events.publish(json!({"type": "probe", "n": 1}));
-    assert_eq!(first_seq, 1);
+    assert!(first_seq >= 1);
     for n in 2..=50u64 {
         slot.events.publish(json!({"type": "probe", "n": n}));
     }
+    let latest_seq = slot.events.last_seq();
 
-    // With Lagged recovery from the ring buffer (8 newest retained: n=43..=50) plus live dedup
-    // of remaining broadcast backlog, the stream delivers a contiguous suffix ending at n=50
-    // and MUST remain open to deliver a subsequent live n=51 on the same connection.
-    // Read until we see n == 51 (bounded loop; stream closing or timeout fails the test).
-    // Collect recovered burst tail (excluding initial tasks snapshot frames if any) until the
-    // latest published probe (n=50) is reached. Must be contiguous and free of duplicates.
-    let mut seen_ns: Vec<u64> = Vec::new();
-    for _ in 0..40 {
+    // Unrecoverable gap recovery contract: the forwarder must emit a mid-stream reset `hello`
+    // (with the latest `last_seq`) and then close the stream, never stitching a non-contiguous
+    // suffix onto the client timeline.
+    let reset = loop {
         let (_frame_id, data) = tokio::time::timeout(Duration::from_secs(3), reader.next_event())
             .await
-            .unwrap_or_else(|_| panic!("SSE timed out or closed during lag recovery; seen_ns={seen_ns:?}"));
-        if data["type"].as_str() == Some("probe") {
-            let n = data["n"].as_u64().unwrap_or(0);
-            if n >= 40 {
-                seen_ns.push(n);
+            .unwrap_or_else(|_| panic!("SSE timed out waiting for reset hello"));
+        match data["type"].as_str() {
+            Some("hello") if data["reset"] == true => break data,
+            Some("probe") => {
+                panic!("non-contiguous suffix must not be delivered after a lag gap: {data}")
             }
-            if n == 50 {
-                break;
-            }
+            _ => {}
         }
-    }
-    assert_eq!(seen_ns.last().copied(), Some(50), "did not catch up to latest burst event n=50; seen={seen_ns:?}");
-    assert!(!seen_ns.is_empty());
-    assert!(seen_ns.windows(2).all(|w| w[1] == w[0] + 1), "non-contiguous or duplicate recovered events: {seen_ns:?}");
+    };
+    assert!(reset["last_seq"].as_u64().unwrap() >= latest_seq, "{reset}");
+    assert!(reset["skipped"].as_u64().is_some_and(|skipped| skipped >= 1), "{reset}");
+    let closed = tokio::time::timeout(Duration::from_secs(2), reader.body.frame()).await;
+    assert!(
+        matches!(closed, Ok(None)),
+        "SSE stream must close after an unrecoverable reset frame, got {closed:?}"
+    );
 
-    // Now publish a brand-new live event AFTER recovery: must arrive on the SAME open SSE stream.
+    // After reconciling full history the client reconnects from the reset `last_seq`: the new
+    // stream gets a non-reset hello and receives subsequent live events.
+    let reconnect_since = reset["last_seq"].as_u64().unwrap();
+    let mut reader2 = SseReader::open(
+        &app,
+        &format!("/api/sessions/{id}/events?since={reconnect_since}"),
+    )
+    .await;
+    let (_hello_id, hello) = reader2.next_event().await;
+    assert_eq!(hello["type"], "hello", "{hello}");
+    assert!(hello.get("reset").is_none(), "resuming at last_seq is contiguous: {hello}");
+    assert_eq!(hello["last_seq"], reconnect_since);
     let live_seq = slot.events.publish(json!({"type": "probe", "n": 51}));
-    let mut got_live = None;
-    for _ in 0..5 {
-        let (_fid, live_data) = tokio::time::timeout(Duration::from_secs(3), reader.next_event())
-            .await
-            .expect("SSE closed after lag recovery; failed to receive subsequent live event");
-        if live_data.get("type").and_then(|v| v.as_str()) == Some("probe") {
-            got_live = Some(live_data);
-            break;
-        }
-    }
-    let live_data = got_live.expect("did not receive live probe n=51 after recovery");
+    let (_fid, live_data) = tokio::time::timeout(Duration::from_secs(3), reader2.next_event())
+        .await
+        .expect("SSE closed after reconnect; failed to receive subsequent live event");
+    assert_eq!(live_data["type"], "probe", "{live_data}");
     assert_eq!(live_data["n"], 51);
     assert_eq!(live_data["seq"], live_seq);
 }

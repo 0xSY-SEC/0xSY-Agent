@@ -899,7 +899,7 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
       <SheetContent
         side="right"
         showCloseButton={false}
-        className="flex w-full max-w-none flex-col gap-0 p-0 sm:w-[60vw] sm:max-w-[880px] md:min-w-[640px]"
+        className="flex w-full max-w-none flex-col gap-0 p-0 sm:w-[calc(100vw-2rem)] sm:max-w-[880px]"
         data-testid="browser-view-sheet"
       >
         <div className="shrink-0 space-y-3 border-b px-4 py-3.5">
@@ -1195,7 +1195,7 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
                       e.stopPropagation();
                       void runViewAction("close_tab", { tab_id: tab.targetId });
                     }}
-                    className="rounded p-0.5 text-muted-foreground outline-none hover:bg-muted hover:text-foreground"
+                    className="relative rounded p-1 text-muted-foreground outline-none after:absolute after:-inset-1.5 after:content-[''] hover:bg-muted hover:text-foreground"
                   >
                     <X className="size-3" />
                   </button>
@@ -1229,7 +1229,7 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
               onClick={() => void handleTakeover("human")}
               disabled={pendingAction !== null}
               data-testid="browser-start-takeover-btn"
-              className="h-7 gap-1.5 bg-amber-600 px-2.5 text-xs text-white hover:bg-amber-700"
+              className="h-8 gap-1.5 bg-amber-500 px-2.5 text-xs text-amber-950 hover:bg-amber-400 dark:bg-amber-400 dark:text-amber-950 dark:hover:bg-amber-300"
             >
               <Hand className="size-3" />
               启动浏览器并接管
@@ -1245,6 +1245,37 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
           >
             当前是空白起始页（黑底旋转动画是 browser-use 的 about:blank
             待机屏保，不是故障）。在上方地址栏输入目标网址回车，即可打开网页。
+          </div>
+        ) : null}
+
+        {mode === "human" ? (
+          <div
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-600/40 bg-amber-500/15 px-4 py-2 text-xs font-medium text-amber-950 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-100"
+            data-testid="browser-human-banner"
+            role="status"
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <span className="relative flex size-2 shrink-0" aria-hidden="true">
+                <span className="absolute inline-flex size-full animate-ping rounded-full bg-amber-500 opacity-60" />
+                <span className="relative inline-flex size-2 rounded-full bg-amber-500" />
+              </span>
+              人工接管中 · Agent 已暂停，完成验证/操作后请交还控制权
+            </span>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => void handleTakeover("agent")}
+              disabled={pendingAction !== null}
+              data-testid="browser-human-banner-release"
+              className="h-8 gap-1.5 bg-amber-500 px-2.5 text-xs text-amber-950 hover:bg-amber-400 dark:bg-amber-400 dark:text-amber-950 dark:hover:bg-amber-300"
+            >
+              {pendingAction === "agent" ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Send className="size-3.5" />
+              )}
+              交还 Agent
+            </Button>
           </div>
         ) : null}
 

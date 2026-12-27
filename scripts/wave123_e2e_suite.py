@@ -310,9 +310,44 @@ def wait_done(sse, since_idx, timeout=60):
     raise AssertionError("timed out waiting for done event; events tail=%s" % sse.snapshot()[-5:])
 
 
+_PROJECT_IDS = {}
+
+
+def ensure_project_id(base):
+    """Return a project id for POST /api/sessions (current backend requires project_id)."""
+    base = base.rstrip("/")
+    cached = _PROJECT_IDS.get(base)
+    if cached:
+        return cached
+    try:
+        data = jget(base, "/api/projects")
+    except Exception:
+        data = {}
+    projects = data.get("projects") if isinstance(data, dict) else []
+    pid = None
+    if isinstance(projects, list) and projects:
+        chosen = next(
+            (p for p in projects if isinstance(p, dict) and p.get("is_default")),
+            None,
+        )
+        if chosen is None:
+            chosen = projects[0] if isinstance(projects[0], dict) else None
+        if isinstance(chosen, dict) and chosen.get("id"):
+            pid = str(chosen["id"])
+    if not pid:
+        st, created = jpost(base, "/api/projects", {"name": "E2E Wave123"})
+        assert st == 200 and isinstance(created, dict), (st, created)
+        project = created.get("project") if isinstance(created.get("project"), dict) else created
+        pid = str(project.get("id") or "")
+        assert pid, (st, created)
+    _PROJECT_IDS[base] = pid
+    return pid
+
+
 def make_session(instance):
     base = instance.base if hasattr(instance, "base") else instance
-    st, s = jpost(base, "/api/sessions", {})
+    pid = ensure_project_id(base)
+    st, s = jpost(base, "/api/sessions", {"project_id": pid})
     assert st == 200 and s.get("id"), (st, s)
     return s["id"]
 

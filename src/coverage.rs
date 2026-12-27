@@ -138,6 +138,10 @@ pub struct CoverageItem {
     pub note: Option<String>,
     pub claimed_by: Option<String>,
     pub claimed_at_ms: Option<u64>,
+    /// Last caller that wrote a terminal status via `mark` (used to reject stale
+    /// cross-worker overwrites while still allowing the owning main agent to correct entries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marked_by: Option<String>,
     pub updated_at_ms: u64,
     pub asset: bool,
     pub from_js: bool,
@@ -161,6 +165,7 @@ impl Default for CoverageItem {
             note: None,
             claimed_by: None,
             claimed_at_ms: None,
+            marked_by: None,
             updated_at_ms: 0,
             asset: false,
             from_js: false,
@@ -418,6 +423,7 @@ pub fn sync_endpoints(cov: &mut SessionCoverage, endpoints: &[EndpointRecord]) -
                 note: asset.then(|| "static asset".to_string()),
                 claimed_by: None,
                 claimed_at_ms: None,
+                marked_by: None,
                 updated_at_ms: now,
                 asset,
                 from_js: ep.from_js,
@@ -599,9 +605,16 @@ pub fn claim_next(
             continue;
         }
         if let Some(site) = &site_filter {
+            // Match either the normalized origin/original site string or the host extracted
+            // from the filter (so `site="example.com/api"`, `https://example.com/` and
+            // `EXAMPLE.COM` all select the site's endpoints).
             let site_l = normalize_site(&item.site);
             let host_l = crate::sitemap::normalize::host_of(&site_l).to_ascii_lowercase();
-            if !site_l.contains(site.as_str()) && !host_l.contains(site.as_str()) {
+            let filter_site = normalize_site(site);
+            let filter_host = crate::sitemap::normalize::host_of(&filter_site).to_ascii_lowercase();
+            let host_match = !filter_host.is_empty() && host_l.contains(&filter_host);
+            let site_match = site_l.contains(&filter_site) || host_l.contains(&filter_site);
+            if !host_match && !site_match {
                 continue;
             }
         }
@@ -634,15 +647,32 @@ pub fn claim_next(
     claimed
 }
 
-/// Apply `mark` updates. Unknown keys are created (so paths outside the site map can be
-/// recorded). Only terminal statuses are accepted (`clean`/`suspected`/`vulnerable`/`skipped`);
-/// `clean` and `skipped` require a non-empty note. Returns one result per input.
+/// Apply `mark` updates to existing ledger entries.
+///
+/// Only terminal statuses are accepted (`clean`/`suspected`/`vulnerable`/`skipped`);
+/// `clean` and `skipped` require a non-empty note. Unknown `site`/`method`/`path` keys are
+/// rejected (they must already be in the ledger, typically seeded from the site map) so a
+/// typo cannot silently pollute the coverage denominator.
+///
+/// Ownership/lease rules:
+/// * `in_progress` entries require an unexpired lease; workers may mark entries they claimed
+///   (or entries claimed by the main agent for their batch), while a claim held by another
+///   worker is rejected. The main agent may always override an entry.
+/// * `pending` entries (including entries whose lease expired and were reclaimed) can only be
+///   marked by the main agent; workers must claim them with `next` first.
+/// * Terminal entries can be re-marked by the same caller or by the main agent; a different
+///   worker cannot overwrite another worker's result.
+/// * Marking `clean` clears stale vulnerability verdict/traffic ids/categories unless the new
+///   call explicitly supplies them; marking `skipped` clears them unconditionally.
 pub fn mark_items(
     cov: &mut SessionCoverage,
     updates: &[CoverageMarkInput],
-    _caller: &str,
+    caller: &str,
     now_ms: u64,
 ) -> Vec<CoverageMarkResult> {
+    let caller = caller.trim();
+    let caller = if caller.is_empty() { "agent" } else { caller };
+    let caller_is_main = caller == "main";
     let mut results = Vec::with_capacity(updates.len());
     let mut changed = false;
     for update in updates {
@@ -695,60 +725,141 @@ pub fn mark_items(
             });
             continue;
         }
-        let idx = match cov.items.iter().position(|it| it.key == key) {
-            Some(idx) => idx,
-            None => {
-                if cov.items.len() >= MAX_COVERAGE_ITEMS {
+        let Some(idx) = cov.items.iter().position(|it| it.key == key) else {
+            results.push(CoverageMarkResult {
+                key,
+                ok: false,
+                status: update.status.as_str(),
+                message: Some(
+                    "未知路径：台账中没有该 site/method/path 条目；请先 coverage(action=\"next\") 领取，并核对 site/method/path 是否与站点地图一致"
+                        .to_string(),
+                ),
+            });
+            continue;
+        };
+        let item = &mut cov.items[idx];
+        let current_status = item.status;
+        if current_status == CoverageStatus::InProgress {
+            let lease_expired = item
+                .claimed_at_ms
+                .is_none_or(|claimed| claimed.saturating_add(LEASE_TTL_MS) < now_ms);
+            if lease_expired {
+                results.push(CoverageMarkResult {
+                    key,
+                    ok: false,
+                    status: update.status.as_str(),
+                    message: Some(
+                        "领取租约已过期，请重新 coverage(action=\"next\") 领取后再回填".to_string(),
+                    ),
+                });
+                continue;
+            }
+            match item.claimed_by.as_deref() {
+                Some(owner) if owner == caller => {}
+                Some("main") if !caller_is_main => {}
+                Some(_) if caller_is_main => {}
+                Some(owner) => {
                     results.push(CoverageMarkResult {
                         key,
                         ok: false,
                         status: update.status.as_str(),
-                        message: Some(format!("coverage 条目已达上限 {MAX_COVERAGE_ITEMS}")),
+                        message: Some(format!(
+                            "该路径当前由 `{owner}` 领取（租约内），不能由 `{caller}` 回填；请重新领取或等租约到期"
+                        )),
                     });
                     continue;
                 }
-                cov.items.push(CoverageItem {
-                    key: key.clone(),
-                    site: site.clone(),
-                    method: method.clone(),
-                    path: normalize_cover_path(path),
-                    resolved_url: None,
-                    status: CoverageStatus::Pending,
-                    verdict: None,
-                    categories: Vec::new(),
-                    traffic_ids: Vec::new(),
-                    note: None,
-                    claimed_by: None,
-                    claimed_at_ms: None,
-                    updated_at_ms: now_ms,
-                    asset: false,
-                    from_js: false,
-                    from_traffic: false,
-                    param_hints: Vec::new(),
-                    query_keys: Vec::new(),
-                });
-                cov.items.len() - 1
+                None if caller_is_main => {}
+                None => {
+                    results.push(CoverageMarkResult {
+                        key,
+                        ok: false,
+                        status: update.status.as_str(),
+                        message: Some(
+                            "该路径处于 in_progress 但缺少领取者记录，请重新领取后再回填".to_string(),
+                        ),
+                    });
+                    continue;
+                }
             }
-        };
-        let item = &mut cov.items[idx];
-        item.site = site.clone();
-        item.status = update.status;
-        if let Some(verdict) = update
+        } else if !caller_is_main {
+            if current_status == CoverageStatus::Pending {
+                results.push(CoverageMarkResult {
+                    key,
+                    ok: false,
+                    status: update.status.as_str(),
+                    message: Some(
+                        "该路径尚未由你领取或租约已过期；请先 coverage(action=\"next\") 领取后再 mark"
+                            .to_string(),
+                    ),
+                });
+                continue;
+            }
+            match item.marked_by.as_deref() {
+                Some(owner) if owner == caller => {}
+                Some(owner) => {
+                    results.push(CoverageMarkResult {
+                        key,
+                        ok: false,
+                        status: update.status.as_str(),
+                        message: Some(format!(
+                            "该路径已由 `{owner}` 回填为 {}，不能由 `{caller}` 覆盖；如需更正请由主 Agent 处理",
+                            current_status.as_str()
+                        )),
+                    });
+                    continue;
+                }
+                None => {
+                    results.push(CoverageMarkResult {
+                        key,
+                        ok: false,
+                        status: update.status.as_str(),
+                        message: Some(
+                            "该路径已处于终态且缺少回填者记录，仅主 Agent 可覆写".to_string(),
+                        ),
+                    });
+                    continue;
+                }
+            }
+        }
+
+        let verdict = update
             .verdict
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            item.verdict = Some(verdict.to_string());
+            .filter(|s| !s.is_empty());
+        item.site = site.clone();
+        item.status = update.status;
+        match update.status {
+            CoverageStatus::Clean => {
+                // Downgrading a previously vulnerable/suspected entry must not leave stale
+                // vulnerability verdict/categories/traffic ids behind.
+                item.verdict = verdict.map(str::to_string);
+                item.categories.clear();
+                merge_unique(&mut item.categories, &update.categories);
+                item.traffic_ids.clear();
+                merge_unique(&mut item.traffic_ids, &update.traffic_ids);
+            }
+            CoverageStatus::Skipped => {
+                item.verdict = None;
+                item.categories.clear();
+                item.traffic_ids.clear();
+            }
+            _ => {
+                if let Some(verdict) = verdict {
+                    item.verdict = Some(verdict.to_string());
+                }
+                merge_unique(&mut item.categories, &update.categories);
+                merge_unique(&mut item.traffic_ids, &update.traffic_ids);
+            }
         }
         if let Some(note) = note {
             item.note = Some(note);
         }
-        merge_unique(&mut item.categories, &update.categories);
-        merge_unique(&mut item.traffic_ids, &update.traffic_ids);
         item.updated_at_ms = now_ms;
         item.claimed_by = None;
         item.claimed_at_ms = None;
+        item.marked_by = Some(caller.to_string());
         changed = true;
         let message = if matches!(
             update.status,
@@ -866,11 +977,11 @@ fn coverage_percent(tested: usize, total: usize, skipped: usize) -> f64 {
     }
     let denom = total.saturating_sub(skipped);
     if denom == 0 {
-        // Everything was skipped (e.g. only static assets): there is no testable work left.
-        100.0
-    } else {
-        ((tested as f64 * 1000.0) / denom as f64).round() / 10.0
+        // Everything was skipped (or the ledger is empty): there is no tested evidence, so
+        // report 0% instead of letting `skipped` notes inflate coverage to 100%.
+        return 0.0;
     }
+    ((tested as f64 * 1000.0) / denom as f64).round() / 10.0
 }
 
 /// Aggregate overview (`total`/`pending`/... counts, `assets`, `tested`, `coverage_percent` and
@@ -984,7 +1095,7 @@ mod tests {
                 traffic_ids: vec![7],
                 categories: vec!["sqli".into()],
             }],
-            "w1",
+            "main",
             100,
         );
         assert!(results[0].ok, "{:?}", results[0]);
@@ -1078,7 +1189,7 @@ mod tests {
     }
 
     #[test]
-    fn mark_validates_clean_note_creates_unknown_paths_and_releases_claims() {
+    fn mark_validates_clean_note_rejects_unknown_paths_and_releases_claims() {
         let mut cov = SessionCoverage::default();
         sync_endpoints(&mut cov, &[endpoint("https://a.test", "/api/x", &["GET"], false)]);
         let claimed = claim_next(&mut cov, &CoverageFilter { limit: 5, ..CoverageFilter::default() }, "w1", 100);
@@ -1123,17 +1234,15 @@ mod tests {
         );
         assert!(!results[0].ok, "clean without note must fail");
         assert!(results[0].message.as_deref().unwrap().contains("note"));
-        assert!(results[1].ok);
-        assert!(results[1].message.as_deref().unwrap().contains("traffic_annotate"));
+        assert!(!results[1].ok, "unknown path must be rejected instead of polluting the ledger");
+        assert!(results[1].message.as_deref().unwrap().contains("未知路径"));
         assert!(results[2].ok);
         let x = cov.items.iter().find(|i| i.path == "/api/x").unwrap();
         assert_eq!(x.status, CoverageStatus::Clean);
         assert!(x.claimed_by.is_none() && x.claimed_at_ms.is_none());
         assert_eq!(x.note.as_deref(), Some("baseline 200, no injection"));
-        let outside = cov.items.iter().find(|i| i.path == "/outside/found").unwrap();
-        assert_eq!(outside.method, "POST");
-        assert_eq!(outside.status, CoverageStatus::Vulnerable);
-        assert_eq!(outside.traffic_ids, vec![42]);
+        assert_eq!(cov.items.len(), 1, "unknown/outside path must not be added");
+        assert!(cov.items.iter().all(|i| i.path != "/outside/found"));
 
         // Release a claimed entry back to pending.
         let mut cov2 = SessionCoverage::default();
@@ -1186,7 +1295,7 @@ mod tests {
                     categories: vec!["xss".into()],
                 },
             ],
-            "w1",
+            "main",
             10,
         );
         let ov = coverage_overview(&cov);
@@ -1266,7 +1375,7 @@ mod tests {
                 mark_input("https://a.test", "/api/x", CoverageStatus::Skipped, None),
                 mark_input("HTTPS://A.TEST/", "/api/x", CoverageStatus::Clean, Some("baseline only, no issue")),
             ],
-            "w1",
+            "main",
             10,
         );
         assert!(!results[0].ok, "mark must reject in_progress: {:?}", results[0]);
@@ -1352,7 +1461,7 @@ mod tests {
                 mark_input("https://a.test", "/keep", CoverageStatus::Clean, Some("tested")),
                 mark_input("https://b.test", "/other", CoverageStatus::Clean, Some("tested")),
             ],
-            "w1",
+            "main",
             10,
         );
         assert!(results.iter().all(|r| r.ok));
@@ -1374,11 +1483,206 @@ mod tests {
     }
 
     #[test]
-    fn overview_all_skipped_is_full_coverage_and_empty_is_zero() {
+    fn mark_checks_caller_lease_claimed_by_and_allows_main_claimed_batches() {
+        let mut cov = SessionCoverage::default();
+        sync_endpoints(
+            &mut cov,
+            &[
+                endpoint("https://a.test", "/api/x", &["GET"], false),
+                endpoint("https://a.test", "/api/y", &["GET"], false),
+            ],
+        );
+        // Unknown site/key is rejected and does not grow the ledger.
+        let results = mark_items(
+            &mut cov,
+            &[mark_input("https://a.test", "/missing", CoverageStatus::Clean, Some("ok"))],
+            "main",
+            10,
+        );
+        assert!(!results[0].ok);
+        assert!(results[0].message.as_deref().unwrap().contains("未知路径"), "{:?}", results[0]);
+        assert_eq!(cov.items.len(), 2);
+
+        // A worker cannot mark a pending (unclaimed) entry.
+        let results = mark_items(
+            &mut cov,
+            &[mark_input("https://a.test", "/api/x", CoverageStatus::Clean, Some("ok"))],
+            "w1",
+            10,
+        );
+        assert!(!results[0].ok);
+        assert!(results[0].message.as_deref().unwrap().contains("领取"), "{:?}", results[0]);
+
+        let claimed = claim_next(
+            &mut cov,
+            &CoverageFilter { site: Some("https://a.test/api/x".into()), limit: 1, ..CoverageFilter::default() },
+            "w1",
+            100,
+        );
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].path, "/api/x");
+
+        // Another worker cannot overwrite an unexpired claim.
+        let results = mark_items(
+            &mut cov,
+            &[mark_input("https://a.test", "/api/x", CoverageStatus::Clean, Some("ok"))],
+            "w2",
+            150,
+        );
+        assert!(!results[0].ok);
+        assert!(results[0].message.as_deref().unwrap().contains("w1"), "{:?}", results[0]);
+
+        // Expired lease cannot be marked by the stale worker...
+        let expired_at = 100 + LEASE_TTL_MS + 1;
+        let results = mark_items(
+            &mut cov,
+            &[mark_input("https://a.test", "/api/x", CoverageStatus::Clean, Some("late"))],
+            "w1",
+            expired_at,
+        );
+        assert!(!results[0].ok);
+        assert!(results[0].message.as_deref().unwrap().contains("租约"), "{:?}", results[0]);
+
+        // ...reclaim returns it to pending, and a stale worker still cannot mark it.
+        assert_eq!(reclaim_expired(&mut cov, expired_at), 1);
+        let results = mark_items(
+            &mut cov,
+            &[mark_input("https://a.test", "/api/x", CoverageStatus::Clean, Some("late"))],
+            "w1",
+            expired_at + 1,
+        );
+        assert!(!results[0].ok);
+        assert!(results[0].message.as_deref().unwrap().contains("领取"), "{:?}", results[0]);
+
+        // Main agent claims a batch and dispatches a worker; the worker may fill in the
+        // main-claimed entry (preserves the SRC dispatch workflow).
+        let claimed = claim_next(
+            &mut cov,
+            &CoverageFilter { site: Some("https://a.test/api/x".into()), limit: 1, ..CoverageFilter::default() },
+            "main",
+            expired_at + 2,
+        );
+        assert_eq!(claimed.len(), 1);
+        let results = mark_items(
+            &mut cov,
+            &[mark_input("https://a.test", "/api/x", CoverageStatus::Clean, Some("baseline"))],
+            "w2",
+            expired_at + 3,
+        );
+        assert!(results[0].ok, "{:?}", results[0]);
+        let x = cov.items.iter().find(|i| i.path == "/api/x").unwrap();
+        assert_eq!(x.marked_by.as_deref(), Some("w2"));
+        assert!(x.claimed_by.is_none());
+
+        // A different worker cannot overwrite the terminal result; the same caller or the
+        // main agent can.
+        let results = mark_items(
+            &mut cov,
+            &[mark_input("https://a.test", "/api/x", CoverageStatus::Vulnerable, Some("hijack"))],
+            "w3",
+            expired_at + 4,
+        );
+        assert!(!results[0].ok);
+        assert!(results[0].message.as_deref().unwrap().contains("已由"), "{:?}", results[0]);
+        let results = mark_items(
+            &mut cov,
+            &[mark_input("https://a.test", "/api/x", CoverageStatus::Clean, Some("w2 recheck"))],
+            "w2",
+            expired_at + 5,
+        );
+        assert!(results[0].ok, "{:?}", results[0]);
+        let results = mark_items(
+            &mut cov,
+            &[mark_input("https://a.test", "/api/x", CoverageStatus::Skipped, Some("main override"))],
+            "main",
+            expired_at + 6,
+        );
+        assert!(results[0].ok, "{:?}", results[0]);
+    }
+
+    #[test]
+    fn downgrade_to_clean_or_skipped_clears_stale_verdict_traffic_and_categories() {
+        let mut cov = SessionCoverage::default();
+        sync_endpoints(&mut cov, &[endpoint("https://a.test", "/api/x", &["GET"], false)]);
+        let vuln = CoverageMarkInput {
+            site: "https://a.test".into(),
+            method: "GET".into(),
+            path: "/api/x".into(),
+            status: CoverageStatus::Vulnerable,
+            verdict: Some("confirmed".into()),
+            note: Some("sqli".into()),
+            traffic_ids: vec![1, 2],
+            categories: vec!["sqli".into()],
+        };
+        assert!(mark_items(&mut cov, &[vuln.clone()], "main", 10)[0].ok);
+        let clean = CoverageMarkInput {
+            site: "https://a.test".into(),
+            method: "GET".into(),
+            path: "/api/x".into(),
+            status: CoverageStatus::Clean,
+            verdict: None,
+            note: Some("baseline safe".into()),
+            traffic_ids: vec![],
+            categories: vec![],
+        };
+        assert!(mark_items(&mut cov, &[clean.clone()], "main", 20)[0].ok);
+        let x = cov.items.iter().find(|i| i.path == "/api/x").unwrap();
+        assert_eq!(x.status, CoverageStatus::Clean);
+        assert_eq!(x.verdict, None, "stale confirmed verdict cleared on downgrade");
+        assert!(x.traffic_ids.is_empty(), "stale traffic ids cleared on downgrade");
+        assert!(x.categories.is_empty(), "stale categories cleared on downgrade");
+
+        // Clean with explicitly supplied values keeps those new values.
+        let clean_explicit = CoverageMarkInput {
+            verdict: Some("safe".into()),
+            traffic_ids: vec![9],
+            categories: vec!["xss".into()],
+            ..clean
+        };
+        assert!(mark_items(&mut cov, &[clean_explicit], "main", 25)[0].ok);
+        let x = cov.items.iter().find(|i| i.path == "/api/x").unwrap();
+        assert_eq!(x.verdict.as_deref(), Some("safe"));
+        assert_eq!(x.traffic_ids, vec![9]);
+        assert_eq!(x.categories, vec!["xss".to_string()]);
+
+        // Vulnerable -> skipped always clears vulnerability payload.
+        assert!(mark_items(&mut cov, &[vuln], "main", 30)[0].ok);
+        let skipped = mark_input("https://a.test", "/api/x", CoverageStatus::Skipped, Some("out of scope"));
+        assert!(mark_items(&mut cov, &[skipped], "main", 40)[0].ok);
+        let x = cov.items.iter().find(|i| i.path == "/api/x").unwrap();
+        assert_eq!(x.status, CoverageStatus::Skipped);
+        assert_eq!(x.verdict, None);
+        assert!(x.traffic_ids.is_empty());
+        assert!(x.categories.is_empty());
+    }
+
+    #[test]
+    fn claim_next_site_filter_matches_extracted_host() {
+        let mut cov = SessionCoverage::default();
+        sync_endpoints(
+            &mut cov,
+            &[
+                endpoint("https://example.com", "/api/a", &["GET"], false),
+                endpoint("https://other.test", "/api/b", &["GET"], false),
+            ],
+        );
+        let claimed = claim_next(
+            &mut cov,
+            &CoverageFilter { site: Some("example.com/api".into()), limit: 5, ..CoverageFilter::default() },
+            "w1",
+            10,
+        );
+        assert_eq!(claimed.len(), 1, "host extracted from a site+path filter must match");
+        assert_eq!(claimed[0].site, "https://example.com");
+        assert_eq!(claimed[0].path, "/api/a");
+    }
+
+    #[test]
+    fn overview_all_skipped_is_zero_percent_and_empty_is_zero() {
         let mut cov = SessionCoverage::default();
         sync_endpoints(&mut cov, &[endpoint("https://a.test", "/static/app.js", &["GET"], true)]);
         let ov = coverage_overview(&cov);
-        assert_eq!(ov["coverage_percent"], 100.0);
+        assert_eq!(ov["coverage_percent"], 0.0, "skipped-only ledgers must not report 100%");
         let empty = coverage_overview(&SessionCoverage::default());
         assert_eq!(empty["coverage_percent"], 0.0);
     }

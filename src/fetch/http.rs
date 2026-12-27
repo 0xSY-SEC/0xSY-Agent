@@ -10,6 +10,7 @@ use encoding_rs::{Encoding, GB18030};
 use regex::Regex;
 use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION, PROXY_AUTHORIZATION, USER_AGENT};
 use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use url::Url;
@@ -145,9 +146,35 @@ pub fn build_http_client() -> reqwest::Client {
         // Redirects are followed manually in `download_inner` so every hop is re-validated by the
         // repository URL/SSRF policy before any request is sent to it.
         .redirect(reqwest::redirect::Policy::none())
+        // Never route validated requests through environment proxies (HTTP_PROXY et al.): the
+        // pinned IP would not be the actual egress target otherwise.
+        .no_proxy()
         .gzip(true)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Build a client whose DNS for `url`'s host is pinned to the pre-validated `addrs` returned
+/// by `resolve_url_for_connect_async`. This closes the DNS-rebinding TOCTOU window between
+/// the policy check and the actual TCP connection, and disables environment proxies so the
+/// connection always goes to the validated address.
+fn build_pinned_client(url: &Url, addrs: &[SocketAddr]) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(CHROME_UA)
+        .timeout(Duration::from_secs(25))
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .gzip(true);
+    if let Some(host) = url.host_str() {
+        let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+        if bare_host.parse::<IpAddr>().is_err() && !addrs.is_empty() {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+    }
+    builder
+        .build()
+        .map_err(|err| format!("failed to build pinned HTTP client: {}", err.without_url()))
 }
 
 #[derive(Debug, Clone)]
@@ -330,7 +357,7 @@ pub async fn download_recorded_with_policy(
 }
 
 async fn download_inner(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     url: &str,
     extra_headers: &[(String, String)],
     traffic: Option<&FetchTrafficRecorder>,
@@ -369,37 +396,68 @@ async fn download_inner(
     let final_url;
     loop {
         // Validate this hop (initial URL and every redirect target) before sending. DNS
-        // resolution errors/timeouts fail closed.
-        if let Err(reason) = resolve_url_for_connect_async(current_url.as_str(), policy).await {
-            let message = if redirects == 0 {
-                format!("blocked by policy: {reason}")
-            } else {
-                format!("blocked by policy on redirect: {reason}")
-            };
-            if let Some(rec) = traffic {
-                record_fetch_exchange(
-                    rec,
-                    "GET",
-                    url,
-                    None,
-                    request_headers.clone(),
-                    BTreeMap::new(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    0,
-                    false,
-                    started.elapsed().as_secs_f64() * 1000.0,
-                    None,
-                    resource_type_hint,
-                    Some(message.clone()),
-                );
+        // resolution errors/timeouts fail closed, and the returned validated addresses are
+        // pinned into a per-hop client (+ `.no_proxy()`) so the actual TCP connection goes
+        // to the checked IP instead of re-resolving the hostname or using a proxy.
+        let addrs = match resolve_url_for_connect_async(current_url.as_str(), policy).await {
+            Ok(addrs) => addrs,
+            Err(reason) => {
+                let message = if redirects == 0 {
+                    format!("blocked by policy: {reason}")
+                } else {
+                    format!("blocked by policy on redirect: {reason}")
+                };
+                if let Some(rec) = traffic {
+                    record_fetch_exchange(
+                        rec,
+                        "GET",
+                        url,
+                        None,
+                        request_headers.clone(),
+                        BTreeMap::new(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        0,
+                        false,
+                        started.elapsed().as_secs_f64() * 1000.0,
+                        None,
+                        resource_type_hint,
+                        Some(message.clone()),
+                    );
+                }
+                return Err(message);
             }
-            return Err(message);
-        }
+        };
+        let hop_client = match build_pinned_client(&current_url, &addrs) {
+            Ok(client) => client,
+            Err(message) => {
+                if let Some(rec) = traffic {
+                    record_fetch_exchange(
+                        rec,
+                        "GET",
+                        url,
+                        None,
+                        request_headers.clone(),
+                        BTreeMap::new(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        0,
+                        false,
+                        started.elapsed().as_secs_f64() * 1000.0,
+                        None,
+                        resource_type_hint,
+                        Some(message.clone()),
+                    );
+                }
+                return Err(message);
+            }
+        };
         request_headers = reqwest_headers_map(&headers);
-        let sent = client
+        let sent = hop_client
             .get(current_url.clone())
             .headers(headers.clone())
             .send()

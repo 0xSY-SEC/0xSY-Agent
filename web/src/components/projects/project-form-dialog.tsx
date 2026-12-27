@@ -169,6 +169,8 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
               autoFocus
               placeholder="例如：订单系统渗透测试"
               aria-label="项目名称"
+              aria-invalid={Boolean(error) || undefined}
+              aria-describedby={error ? "project-form-error" : undefined}
               data-testid="project-name-input"
               onKeyDown={(event) => {
                 if (event.key === "Enter" && (event.nativeEvent.isComposing || event.keyCode === 229)) {
@@ -187,6 +189,8 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
               rows={3}
               placeholder="可选：项目目标、范围或备注"
               aria-label="项目描述"
+              aria-invalid={Boolean(error) || undefined}
+              aria-describedby={error ? "project-form-error" : undefined}
               data-testid="project-description-input"
               className="max-h-32 text-sm"
             />
@@ -258,18 +262,21 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
               onChange={(event) => setState((prev) => ({ ...prev, cwd: event.target.value }))}
               placeholder={isEdit ? "留空保持当前工作目录" : "留空使用后端默认服务工作目录"}
               aria-label="工作目录"
+              aria-invalid={Boolean(error) || undefined}
+              aria-describedby={error ? "project-form-error" : "project-cwd-hint"}
               data-testid="project-cwd-input"
               className="font-mono text-xs"
             />
-            <p className="text-xs leading-relaxed text-muted-foreground">
+            <p id="project-cwd-hint" className="text-xs leading-relaxed text-muted-foreground">
               {isEdit
-                ? "修改工作目录仅影响之后新建的会话，已有会话保持原目录；留空表示保持不变。"
+                ? "修改工作目录仅影响之后新建的会话，已有会话保持原目录；留空表示保持不变（暂不支持恢复为服务默认目录）。"
                 : "留空将使用后端服务的默认工作目录；填写需为已存在的绝对路径。项目会话会继承此目录，用于隔离文件与项目记忆。"}
             </p>
           </div>
 
           {error ? (
             <p
+              id="project-form-error"
               className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
               role="alert"
               data-testid="project-form-error"

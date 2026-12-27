@@ -129,6 +129,17 @@ pub(crate) fn session_operation_lock(session_dir: &FsPath, id: &str) -> Arc<toki
     lock
 }
 
+/// Whether `id` currently has a deleted tombstone slot in the session map (session deletion
+/// is in progress or failed mid-way). Reads never create a slot.
+pub(crate) fn session_slot_deleted(state: &WebState, id: &str) -> bool {
+    state
+        .sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(id)
+        .is_some_and(|slot| slot.is_deleted())
+}
+
 // ---------------------------------------------------------------------------
 // GET /api/meta
 // ---------------------------------------------------------------------------
@@ -205,7 +216,7 @@ pub(crate) fn load_transcript_values(path: &FsPath) -> Result<Option<Vec<Value>>
 /// Lenient transcript loader for session list/detail: malformed lines are skipped and
 /// reported through the returned `corrupt` flag instead of failing the whole session.
 /// I/O errors other than `NotFound` still surface as `Err`.
-fn load_transcript_values_lenient(
+pub(crate) fn load_transcript_values_lenient(
     path: &FsPath,
 ) -> Result<Option<(Vec<Value>, bool)>, String> {
     let text = match std::fs::read_to_string(path) {
@@ -634,6 +645,11 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
     if let Err(response) = validate_id(&id) {
         return response;
     }
+    // A session with a tombstone slot is being deleted (or failed mid-deletion): never serve
+    // its detail, even if some files are still on disk.
+    if session_slot_deleted(&state, &id) {
+        return json_error(StatusCode::NOT_FOUND, "session not found");
+    }
     let path = match session::transcript_path(&state.session_dir, &id) {
         Ok(path) => path,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
@@ -748,6 +764,10 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
             if corrupt {
                 body["warning"] = json!("会话记录部分损坏，已跳过无法解析的行");
             }
+            // Re-check after the (blocking) file read: deletion may have started meanwhile.
+            if session_slot_deleted(&state, &id) {
+                return json_error(StatusCode::NOT_FOUND, "session not found");
+            }
             Json(body).into_response()
         }
         Ok(None) => {
@@ -770,6 +790,9 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
             } else {
                 now_unix_secs()
             };
+            if session_slot_deleted(&state, &id) {
+                return json_error(StatusCode::NOT_FOUND, "session not found");
+            }
             Json(json!({
                 "id": id,
                 "title": title,
@@ -947,7 +970,6 @@ pub(crate) async fn delete_session_core(
             Some(session_meta::meta_path(&state.session_dir, id)),
             plan_file,
             topology_file,
-            blackboard_file,
             coverage_file,
         ]
         .into_iter()
@@ -962,6 +984,36 @@ pub(crate) async fn delete_session_core(
                         format!("cannot remove {}: {err}", path.display()),
                     ));
                 }
+            }
+        }
+    }
+    // Remove the blackboard file under the same process-wide lock the blackboard tool uses so
+    // an in-flight load→save cannot interleave with deletion (the lock is acquired outside
+    // `lock_meta_io` to keep the lock ordering acyclic). Waiting for that global lock runs on
+    // the blocking pool so a slow blackboard tool never stalls a Tokio worker.
+    if let Some(blackboard_file) = blackboard_file {
+        let path = blackboard_file.clone();
+        let remove_result = match tokio::task::spawn_blocking(move || {
+            crate::blackboard::with_blackboard_lock(|| std::fs::remove_file(&blackboard_file))
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                return Err(json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("cannot remove {}: {err}", path.display()),
+                ));
+            }
+        };
+        match remove_result {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("cannot remove {}: {err}", path.display()),
+                ));
             }
         }
     }
@@ -1050,16 +1102,23 @@ impl Drop for PendingIdleRun {
         if self.committed {
             return;
         }
-        if self.flags_set {
-            self.slot.running.store(false, Ordering::SeqCst);
-            self.slot.active.store(false, Ordering::SeqCst);
-        }
-        if let Some(ctx) = self.ctx.take() {
-            match self.slot.ctx.try_lock() {
+        let flags_set = self.flags_set;
+        let clear_flags = |slot: &super::SessionSlot| {
+            if flags_set {
+                slot.running.store(false, Ordering::SeqCst);
+                slot.active.store(false, Ordering::SeqCst);
+            }
+        };
+        // Restore the context *before* releasing the busy flags: a concurrent POST that
+        // observes `active == false` must never take an empty `slot.ctx` and rebuild stale
+        // history from disk while this context is still on its way back.
+        match self.ctx.take() {
+            Some(ctx) => match self.slot.ctx.try_lock() {
                 Ok(mut guard) => {
                     if guard.is_none() {
                         *guard = Some(ctx);
                     }
+                    clear_flags(&self.slot);
                 }
                 Err(_) => {
                     if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1069,12 +1128,38 @@ impl Drop for PendingIdleRun {
                             if guard.is_none() {
                                 *guard = Some(ctx);
                             }
+                            if flags_set {
+                                slot.running.store(false, Ordering::SeqCst);
+                                slot.active.store(false, Ordering::SeqCst);
+                            }
                         });
+                    } else {
+                        clear_flags(&self.slot);
                     }
                 }
-            }
+            },
+            None => clear_flags(&self.slot),
         }
     }
+}
+
+/// Enqueue a plain-text message for the active run. Callers must hold `slot.coord` so
+/// concurrent producers are serialized; the correlation metadata is pushed before the inbox
+/// entry becomes visible so a consumer draining the inbox (without `coord`) always finds the
+/// matching `client_id` and can never mis-attribute a later queued message.
+async fn enqueue_queued_message(
+    slot: &super::SessionSlot,
+    content: String,
+    client_id: Option<String>,
+) {
+    slot.queued_meta
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push_back(QueuedMeta {
+            content: content.clone(),
+            client_id,
+        });
+    slot.inbox.lock().await.push(content);
 }
 
 async fn post_message(
@@ -1104,7 +1189,7 @@ async fn post_message(
     }
     // Build the rich user `MessageParam` (and validate attachment ids / files) up front so
     // bad attachments fail with 400 before touching the session slot.
-    let rich_message: Option<MessageParam> = match body.attachments.as_deref() {
+    let mut rich_message: Option<MessageParam> = match body.attachments.as_deref() {
         Some(items) if !items.is_empty() => {
             match session_meta::build_user_message_with_attachments(
                 &session_meta::attachments_root_dir(),
@@ -1220,6 +1305,34 @@ async fn post_message(
     }
     let content = body.content;
     let client_id = body.client_id;
+    // Expand slash commands once, *outside* `slot.coord`, so a slow embedded shell expansion
+    // never blocks supervisor transitions or `GET /api/sessions/{id}` (`has_pending`). The
+    // per-session operation lock already serializes this request with deletion and other
+    // submissions; the active/idle decision is taken (and re-checked) under `coord` below.
+    // Expansion must use the session's effective working directory (project cwd), matching
+    // the idle run path; the global configured cwd may lack the session's project skills.
+    let expanded_plain = if rich_message.is_none() {
+        let meta = session_meta::load(&state.session_dir, &id);
+        let effective_cwd = state.effective_session_cwd(meta.as_ref());
+        let skills = SkillRegistry::new(&effective_cwd);
+        let project_id = state.session_project_id(meta.as_ref());
+        let shell_traffic = crate::traffic::proxy::ShellTraffic::from_store(
+            Arc::clone(&state.traffic),
+            Some("main"),
+            Some(&id),
+            project_id.as_deref(),
+        );
+        expand_slash_command_with_traffic(
+            &skills,
+            &effective_cwd,
+            &content,
+            shell_traffic.as_ref(),
+        )
+        .await
+        .unwrap_or_else(|| content.clone())
+    } else {
+        content.clone()
+    };
     // Serialize the idle/busy decision with the per-slot supervisor.
     let mut coord = slot.coord.lock().await;
     if slot.is_deleted() {
@@ -1227,7 +1340,7 @@ async fn post_message(
     }
     if slot.active.load(Ordering::SeqCst) {
         // A run (or the supervisor's transition between runs) owns the session.
-        if let Some(message) = rich_message {
+        if let Some(message) = rich_message.take() {
             // Rich messages with attachments run as their own next user turn after the
             // current run finishes (never flattened into the string inbox). `mode:"interrupt"`
             // cancels the current turn just like a plain-text interrupt; the supervisor then
@@ -1249,34 +1362,9 @@ async fn post_message(
             drop(coord);
             return Json(json!({ "accepted": "queued", "session_id": id })).into_response();
         }
-        // Slash expansion must use the session's effective working directory (project cwd),
-        // matching the idle run path; the global configured cwd may lack the session's
-        // project skills.
-        let meta = session_meta::load(&state.session_dir, &id);
-        let effective_cwd = state.effective_session_cwd(meta.as_ref());
-        let skills = SkillRegistry::new(&effective_cwd);
-        let project_id = state.session_project_id(meta.as_ref());
-        let shell_traffic = crate::traffic::proxy::ShellTraffic::from_store(
-            Arc::clone(&state.traffic),
-            Some("main"),
-            Some(&id),
-            project_id.as_deref(),
-        );
-        let expanded = expand_slash_command_with_traffic(
-            &skills,
-            &effective_cwd,
-            &content,
-            shell_traffic.as_ref(),
-        )
-        .await
-        .unwrap_or(content);
         match mode {
             MessageMode::Queue => {
-                slot.inbox.lock().await.push(expanded.clone());
-                slot.queued_meta
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push_back(QueuedMeta { content: expanded, client_id });
+                enqueue_queued_message(&slot, expanded_plain, client_id).await;
                 // Applied at the next run start.
                 if let Some(model) = requested_model {
                     coord.pending_model = Some(model);
@@ -1287,7 +1375,7 @@ async fn post_message(
             }
             MessageMode::Interrupt => {
                 coord.interrupts.push_back(InterruptMessage {
-                    content: expanded,
+                    content: expanded_plain,
                     model: requested_model,
                     reasoning_effort,
                     client_id,
@@ -1300,10 +1388,10 @@ async fn post_message(
     }
 
     // Idle: prepare the context and expanded prompt while holding `coord`, then set the
-    // slot flags only immediately before spawning the supervisor. All slow awaits (context
-    // build, slash expansion including embedded shell commands, MCP prompt lookup) happen
-    // before `active/running` are set, and `PendingIdleRun` restores the context/clears the
-    // flags if the request is cancelled or fails before `spawn_supervisor`.
+    // slot flags only immediately before spawning the supervisor. The slow awaits (slash
+    // expansion including embedded shell commands) already happened before `coord` was
+    // acquired; `PendingIdleRun` restores the context/clears the flags if the request is
+    // cancelled or fails before `spawn_supervisor`.
     let existing = { slot.ctx.lock().await.take() };
     let ctx = match existing {
         Some(ctx) => ctx,
@@ -1331,26 +1419,14 @@ async fn post_message(
                 return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
             }
         }
-        if let Some(message) = rich_message {
+        if let Some(message) = rich_message.take() {
             // A brand-new user turn starts a fresh task; clear a fully-completed plan before
             // the new run so a stale checklist does not linger in the console.
             clear_completed_plan_for_new_turn(&state, &id, &slot);
             ctx.begin_user_turn_param(message);
         } else {
-            let shell_traffic = crate::tools::bash::shell_traffic_from_ctx(&ctx.tool_ctx);
-            let expanded = match expand_slash_command_with_traffic(
-                &ctx.skills,
-                &ctx.cwd,
-                &content,
-                shell_traffic.as_ref(),
-            )
-            .await
-            {
-                Some(expanded) => expanded,
-                None => content,
-            };
             clear_completed_plan_for_new_turn(&state, &id, &slot);
-            ctx.begin_user_turn(expanded);
+            ctx.begin_user_turn(expanded_plain);
         }
     }
     let spec = user_run_spec(client_id);
@@ -1740,13 +1816,22 @@ async fn abort_session(State(state): State<Arc<WebState>>, Path(id): Path<String
             .get(&id)
             .cloned()
     };
-    let was_running = match slot {
-        Some(slot) if slot.running.load(Ordering::SeqCst) => {
-            slot.cancel.store(true, Ordering::SeqCst);
-            true
-        }
-        _ => false,
+    // Serialize with deletion's idle→deleted transition under `coord`: an abort arriving
+    // while/after the session is deleted observes `deleted` and answers 404 instead of
+    // reporting success against a tombstone. Unknown/idle ids keep the compatibility
+    // `200 {"ok":true,"was_running":false}` contract.
+    let Some(slot) = slot else {
+        return Json(json!({ "ok": true, "was_running": false })).into_response();
     };
+    let coord = slot.coord.lock().await;
+    if slot.is_deleted() {
+        return json_error(StatusCode::NOT_FOUND, "session not found");
+    }
+    let was_running = slot.running.load(Ordering::SeqCst);
+    if was_running {
+        slot.cancel.store(true, Ordering::SeqCst);
+    }
+    drop(coord);
     Json(json!({ "ok": true, "was_running": was_running })).into_response()
 }
 
@@ -1782,8 +1867,15 @@ fn session_exists(state: &WebState, id: &str) -> bool {
 /// is ahead of the server's log or its `epoch` query differs, indicating a restart). With
 /// `?since=<seq>` buffered events with `seq > since` are replayed before live events; without
 /// `since` only live events follow the hello frame. Every event frame carries `id: <seq>`.
-/// A lagging broadcast receiver recovers from the ring buffer; a dropped client closes the
-/// forwarder promptly via [`mpsc::Sender::closed`].
+///
+/// Reset contract: when the requested `since` falls behind the retained ring buffer (an
+/// unrecoverable gap in the initial replay) the server sends `hello {reset:true,last_seq}`
+/// and immediately closes the stream; clients reconcile with `GET /api/sessions/{id}` and
+/// reconnect with `?since=<last_seq>` (or without `since`). A lagging broadcast receiver
+/// tries to recover from the ring buffer and replay only a contiguous suffix; if the gap is
+/// unrecoverable it likewise sends a mid-stream `hello {reset:true,last_seq,skipped}` and
+/// closes the stream (it never mixes a recovered suffix into a non-contiguous timeline). A
+/// dropped client closes the forwarder promptly via [`mpsc::Sender::closed`].
 async fn session_events(
     State(state): State<Arc<WebState>>,
     Path(id): Path<String>,
@@ -1821,7 +1913,8 @@ async fn session_events(
         .map(|value| value.trim())
         .filter(|value| !value.is_empty());
     // A replay whose first event is not `since + 1` means older events fell out of the
-    // ring buffer: flag reset so the client knows the stream is not contiguous.
+    // ring buffer: flag reset so the client knows the stream is not contiguous. This gap is
+    // unrecoverable from the event log, so the stream closes right after the hello frame.
     let replay_gap = since.is_some_and(|since_seq| {
         replay
             .first()
@@ -1842,6 +1935,16 @@ async fn session_events(
     let (out_tx, out_rx) = mpsc::channel::<Result<Event, Infallible>>(256);
     // Queue the hello frame first so clients always see it before any replay/live event.
     let _ = out_tx.try_send(Ok(Event::default().data(hello.to_string())));
+    if replay_gap {
+        // Unrecoverable initial gap: close the stream after the reset hello so the client
+        // reconnects from `last_seq` and reconciles full history instead of stitching a
+        // non-contiguous suffix onto its local timeline.
+        tracing::debug!(session_id = %id, "session event replay gap; closing stream for reconnect");
+        drop(out_tx);
+        return Sse::new(ReceiverStream::new(out_rx))
+            .keep_alive(KeepAlive::default())
+            .into_response();
+    }
     let events_log = std::sync::Arc::clone(&slot.events);
     tokio::spawn(async move {
         // Emit the replay in order, then skip live events already covered by it; brand-new
@@ -1876,19 +1979,17 @@ async fn session_events(
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        // Recover missed events from the persistent session ring buffer instead of
-                        // dropping the SSE connection (e.g. when many subagents stream concurrently
-                        // or a browser tab was throttled in the background). `emit` deduplicates any
-                        // events already covered by `last_seq` and skips backlog items still inside
-                        // `rx` that were just replayed. `replay_since` and broadcast share capacity,
-                        // so events newer than last_seq cannot be lost in both buffers at once.
-                        tracing::debug!(session_id = %id, skipped, "session event subscriber lagged; recovering from ring buffer");
+                        // Recover missed events from the persistent session ring buffer.
+                        // `emit` deduplicates any events already covered by `last_seq`; only a
+                        // contiguous suffix (`last_seq + 1` present) may be delivered on this
+                        // stream. Anything else is an unrecoverable gap.
+                        tracing::debug!(session_id = %id, skipped, "session event subscriber lagged; checking ring buffer");
                         let (recovered, contiguous) = events_log.replay_since_checked(last_seq);
                         if !contiguous {
-                            // The receiver fell further behind than the ring buffer can cover.
-                            // Send a mid-stream `hello` with `reset: true` (the frame shape the
-                            // frontend already understands) before the recovered suffix so the
-                            // gap is surfaced instead of silently dropping events.
+                            // Send a mid-stream `hello` with `reset: true`, then close the
+                            // stream: the client reconnects from `last_seq` and reconciles full
+                            // history via `GET /api/sessions/{id}`. Delivering only the suffix
+                            // would leave a permanent hole in the client's timeline.
                             let reset_frame = json!({
                                 "type": "hello",
                                 "epoch": super::events::process_epoch(),
@@ -1896,13 +1997,10 @@ async fn session_events(
                                 "reset": true,
                                 "skipped": skipped,
                             });
-                            if out_tx
+                            let _ = out_tx
                                 .send(Ok(Event::default().data(reset_frame.to_string())))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
+                                .await;
+                            return;
                         }
                         for value in recovered {
                             if let Some(item) = emit(value, &mut last_seq)
@@ -1979,8 +2077,11 @@ async fn session_tasks(State(state): State<Arc<WebState>>, Path(id): Path<String
 // ---------------------------------------------------------------------------
 
 /// Stop one background task of a session via [`crate::tasks::TaskRegistry::kill`] (sets its
-/// cancel flag; a running task transitions to `killed`). Unknown task → 404; invalid session
-/// or task id → 400; an already terminal task answers `was_running: false`.
+/// cancel flag; a running task transitions to `killed`). Serialized with session deletion via
+/// the per-session operation lock. Unknown task → 404; invalid session or task id → 400; an
+/// already terminal task answers `was_running: false` (matching the global stop endpoint for
+/// live tasks). A persisted/historical task belonging to the session (no live slot) answers
+/// 409 `"task is not running"` just like `POST /api/tasks/{task_id}/stop`.
 async fn stop_task(
     State(state): State<Arc<WebState>>,
     Path((id, task_id)): Path<(String, String)>,
@@ -1991,6 +2092,8 @@ async fn stop_task(
     if !is_valid_agent_id(&task_id) {
         return json_error(StatusCode::BAD_REQUEST, "invalid task id");
     }
+    let op_lock = session_operation_lock(&state.session_dir, &id);
+    let _op_guard = op_lock.lock().await;
     let slot = {
         state
             .sessions
@@ -1999,25 +2102,33 @@ async fn stop_task(
             .get(&id)
             .cloned()
     };
-    let Some(slot) = slot else {
-        return json_error(StatusCode::NOT_FOUND, "task not found");
-    };
-    let Some(task) = slot.tasks.get(&task_id) else {
-        return json_error(StatusCode::NOT_FOUND, "task not found");
-    };
-    let was_running = !task.status.is_terminal();
-    if task.kind == crate::tasks::TaskKind::Bash {
-        if let Some(flag) = &task.cancel_flag {
-            flag.store(true, Ordering::SeqCst);
+    if let Some(slot) = &slot {
+        if slot.is_deleted() {
+            return json_error(StatusCode::NOT_FOUND, "task not found");
         }
-        if was_running {
-            crate::tools::task_stop::stop_bash_task_process(&task).await;
+        if let Some(task) = slot.tasks.get(&task_id) {
+            let was_running = !task.status.is_terminal();
+            if task.kind == crate::tasks::TaskKind::Bash {
+                if let Some(flag) = &task.cancel_flag {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                if was_running {
+                    crate::tools::task_stop::stop_bash_task_process(&task).await;
+                }
+            }
+            // Sets the cooperative cancel flag and transitions non-terminal tasks to `killed`
+            // (terminal tasks are left unchanged and never emit a second notification).
+            let _ = slot.tasks.kill(&task_id);
+            return Json(json!({ "ok": true, "was_running": was_running })).into_response();
         }
     }
-    // Sets the cooperative cancel flag and transitions non-terminal tasks to `killed`
-    // (terminal tasks are left unchanged and never emit a second notification).
-    let _ = slot.tasks.kill(&task_id);
-    Json(json!({ "ok": true, "was_running": was_running })).into_response()
+    // No live task in the session slot: mirror the global endpoint for persisted tasks.
+    if let Some(task) = super::tasks_api::find_historical_task(&task_id)
+        && super::tasks_api::session_owner_matches(&task, Some(&id))
+    {
+        return json_error(StatusCode::CONFLICT, "task is not running");
+    }
+    json_error(StatusCode::NOT_FOUND, "task not found")
 }
 
 // ---------------------------------------------------------------------------
@@ -2537,11 +2648,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn continue_while_active_does_not_publish_synthetic_user_message() {
+    async fn continue_while_active_returns_conflict_without_injecting_prompt() {
         let dir = TempDir::new("api-continue-active");
         let provider = Arc::new(BlockingProvider::new(vec![
             end_turn_reply("first reply"),
-            end_turn_reply("continued reply"),
             end_turn_reply("unused title reply"),
         ]));
         let state = state_with(&dir, provider.clone());
@@ -2561,22 +2671,34 @@ mod tests {
             .await
             .expect("initial run never reached provider");
 
-        // POST /continue while the session is active queues the synthetic continue prompt.
+        // POST /continue while the session is active is rejected with 409: it must never
+        // inject CONTINUE_PROMPT into the active tool loop or queue a synthetic run.
         let request = Request::builder()
             .method("POST")
             .uri(format!("/api/sessions/{id}/continue"))
             .body(Body::empty())
             .unwrap();
         let (status, body) = send_json(&app, request).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["ok"], true);
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body["error"].as_str().is_some_and(|err| err.contains("running")), "{body}");
+        let slot = state.slot(&id);
+        assert!(slot.inbox.lock().await.is_empty(), "no inbox prompt may be injected");
+        assert!(
+            slot.queued_meta
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "no queued metadata may be added"
+        );
+        assert!(slot.coord.lock().await.interrupts.is_empty());
+        assert!(!slot.cancel.load(Ordering::SeqCst), "continue must not cancel the active run");
         provider.release.notify_one();
 
-        let log = wait_for_done_count(&state, &id, 2).await;
+        let log = wait_for_done_count(&state, &id, 1).await;
         assert!(
-            log.iter()
+            !log.iter()
                 .any(|e| e["type"] == "run_start" && e["trigger"] == "continuation"),
-            "continue must drive a continuation run: {log:?}"
+            "rejected continue must not drive a continuation run: {log:?}"
         );
         assert!(
             !log.iter().any(|e| {
@@ -2585,13 +2707,13 @@ mod tests {
                         .as_str()
                         .is_some_and(|text| text.trim() == session_meta::CONTINUE_PROMPT)
             }),
-            "CONTINUE_PROMPT must not be published as a user_message event: {log:?}"
+            "CONTINUE_PROMPT must never be published as a user_message event: {log:?}"
         );
         let seen = provider.inner.seen();
-        assert_eq!(seen.len(), 2, "initial + continuation run: {seen:?}");
+        assert_eq!(seen.len(), 1, "only the initial run may reach the provider: {seen:?}");
         assert!(
-            seen[1].messages.to_string().contains(session_meta::CONTINUE_PROMPT),
-            "continuation turn should still receive the synthetic prompt"
+            !seen[0].messages.to_string().contains(session_meta::CONTINUE_PROMPT),
+            "the active run must not receive the synthetic continue prompt"
         );
     }
 
@@ -2869,10 +2991,39 @@ mod tests {
                 }
             }
         }
+
+        /// Assert the server closes the SSE stream without another data event.
+        async fn expect_closed_no_event(&mut self) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            // Any buffered bytes must not contain another data frame payload.
+            assert!(
+                !self.buffer.lines().any(|line| line.starts_with("data:")),
+                "unexpected buffered SSE event before close: {:?}",
+                self.buffer
+            );
+            loop {
+                let frame = tokio::time::timeout_at(deadline, self.body.frame())
+                    .await
+                    .expect("timed out waiting for SSE stream close");
+                match frame {
+                    None => return,
+                    Some(Err(err)) => panic!("SSE body frame error: {err}"),
+                    Some(Ok(frame)) => {
+                        if let Some(data) = frame.data_ref() {
+                            let text = String::from_utf8_lossy(data);
+                            assert!(
+                                !text.lines().any(|line| line.starts_with("data:")),
+                                "unexpected SSE event after reset close: {text}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]
-    async fn session_sse_lag_beyond_ring_buffer_emits_reset_frame_and_recovers_suffix() {
+    async fn session_sse_lag_beyond_ring_buffer_emits_reset_frame_and_closes_stream() {
         let dir = TempDir::new("api-sse-lag-reset");
         let state = state_with(
             &dir,
@@ -2892,48 +3043,423 @@ mod tests {
         let slot = state.slot(id);
         let ready = wait_until(|| slot.events.last_seq() >= 1, Duration::from_secs(2)).await;
         assert!(ready, "task watcher did not publish initial snapshot");
+        let baseline_seq = slot.events.last_seq();
 
         let app = crate::web::router(Arc::clone(&state));
         let mut reader = TestSseReader::open(&app, &format!("/api/sessions/{id}/events?since=0")).await;
+        // Initial hello + replayed tasks snapshot.
+        let (_, hello0) = reader.next_event().await;
+        assert_eq!(hello0["type"], "hello", "{hello0}");
+        assert!(hello0.get("reset").is_none(), "contiguous since=0 is not a reset: {hello0}");
+        let (_, snapshot) = reader.next_event().await;
+        assert_eq!(snapshot["type"], "tasks", "{snapshot}");
+
         // Publish 20 probes in one synchronous burst: the 4-slot broadcast/ring buffers
         // overflow and the forwarder sees Lagged with events evicted from the ring buffer.
         for n in 1..=20u64 {
             slot.events.publish(json!({"type": "probe", "n": n}));
         }
 
-        let mut reset_seen = false;
-        let mut recovered = Vec::new();
-        for _ in 0..20 {
+        // The forwarder must surface the unrecoverable gap as a mid-stream reset hello and
+        // then close the stream — never deliver the non-contiguous suffix.
+        let reset = loop {
             let (_, data) = reader.next_event().await;
             match data["type"].as_str() {
-                Some("hello") => {
-                    if data["reset"] == true {
-                        reset_seen = true;
-                    }
-                }
-                Some("probe") => {
-                    let n = data["n"].as_u64().unwrap();
-                    if n >= 16 {
-                        recovered.push(n);
-                    }
-                    if n == 20 {
-                        break;
-                    }
-                }
+                Some("hello") if data["reset"] == true => break data,
+                Some("probe") => panic!("non-contiguous suffix must not be delivered: {data}"),
                 _ => {}
             }
-        }
-        assert!(reset_seen, "lag past ring capacity must emit a hello reset frame");
-        assert_eq!(recovered, vec![17, 18, 19, 20], "suffix retained by the 4-event ring");
-
-        // A brand-new live event after recovery arrives on the same stream.
-        slot.events.publish(json!({"type": "probe", "n": 21}));
-        let live = loop {
-            let (_, data) = reader.next_event().await;
-            if data["type"] == "probe" {
-                break data;
-            }
         };
+        assert_eq!(reset["last_seq"], baseline_seq + 20);
+        assert!(reset["skipped"].as_u64().is_some_and(|skipped| skipped >= 1), "{reset}");
+        reader.expect_closed_no_event().await;
+
+        // A client that reconciles via GET /api/sessions/{id} reconnects from `last_seq`:
+        // the new stream gets a non-reset hello and receives subsequent live events.
+        let reconnect_since = reset["last_seq"].as_u64().unwrap();
+        let mut reader2 = TestSseReader::open(
+            &app,
+            &format!("/api/sessions/{id}/events?since={reconnect_since}"),
+        )
+        .await;
+        let (_, hello) = reader2.next_event().await;
+        assert_eq!(hello["type"], "hello", "{hello}");
+        assert!(hello.get("reset").is_none(), "resuming at last_seq is contiguous: {hello}");
+        assert_eq!(hello["last_seq"], reconnect_since);
+        let live_seq = slot.events.publish(json!({"type": "probe", "n": 21}));
+        let (frame_id, live) = reader2.next_event().await;
+        assert_eq!(live["type"], "probe", "{live}");
         assert_eq!(live["n"], 21);
+        assert_eq!(live["seq"], live_seq);
+        let expected_id = live_seq.to_string();
+        assert_eq!(frame_id.as_deref(), Some(expected_id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn session_sse_initial_replay_gap_sends_reset_and_closes_stream() {
+        let dir = TempDir::new("api-sse-initial-gap");
+        let state = state_with(
+            &dir,
+            Arc::new(ScriptedProvider::new(vec![])),
+        );
+        let id = "sse-initial-gap-sess";
+        let mut custom_slot = crate::web::SessionSlot::new();
+        custom_slot.events = Arc::new(crate::web::SessionEvents::new(3));
+        let slot = Arc::new(custom_slot);
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id.to_string(), Arc::clone(&slot));
+        let slot = state.slot(id);
+        let ready = wait_until(|| slot.events.last_seq() >= 1, Duration::from_secs(2)).await;
+        assert!(ready, "task watcher did not publish initial snapshot");
+        // Flood past the 3-event ring so `since=0` cannot be replayed contiguously.
+        for n in 1..=10u64 {
+            slot.events.publish(json!({"type": "probe", "n": n}));
+        }
+        let last_seq = slot.events.last_seq();
+        let app = crate::web::router(Arc::clone(&state));
+        let mut reader = TestSseReader::open(&app, &format!("/api/sessions/{id}/events?since=0")).await;
+        let (_, hello) = reader.next_event().await;
+        assert_eq!(hello["type"], "hello", "{hello}");
+        assert_eq!(hello["reset"], true, "initial replay gap flags reset: {hello}");
+        assert_eq!(hello["last_seq"], last_seq);
+        // No replayed suffix follows; the stream closes right after the reset hello.
+        reader.expect_closed_no_event().await;
+    }
+
+    #[tokio::test]
+    async fn tombstoned_slot_returns_404_for_detail_and_abort_but_abort_cancels_running() {
+        let dir = TempDir::new("api-tombstone-detail");
+        let state = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])));
+        let app = crate::web::router(Arc::clone(&state));
+        let id = write_session_meta(&state, "tomb-detail-sess", None);
+        // Files exist; a deleted tombstone slot must still answer 404.
+        let tombstone = Arc::new(crate::web::SessionSlot::new());
+        tombstone.deleted.store(true, Ordering::SeqCst);
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id.clone(), Arc::clone(&tombstone));
+
+        let (status, body) = send_json(&app, get_request(&format!("/api/sessions/{id}"))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let abort_req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/sessions/{id}/abort"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = send_json(&app, abort_req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+
+        // A running non-deleted slot is still cancelled and reports was_running=true.
+        let running_id = "abort-running-sess";
+        let running_slot = Arc::new(crate::web::SessionSlot::new());
+        running_slot.running.store(true, Ordering::SeqCst);
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(running_id.to_string(), Arc::clone(&running_slot));
+        let abort_req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/sessions/{running_id}/abort"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = send_json(&app, abort_req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"ok": true, "was_running": true}));
+        assert!(running_slot.cancel.load(Ordering::SeqCst));
+
+        // Unknown/idle session keeps the compatibility 200 {"ok":true,"was_running":false}.
+        let idle_req = Request::builder()
+            .method("POST")
+            .uri("/api/sessions/unknown-idle-sess/abort")
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = send_json(&app, idle_req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"ok": true, "was_running": false}));
+    }
+
+    #[tokio::test]
+    async fn session_stop_task_terminal_and_tombstoned_slot_behavior() {
+        use crate::tasks::{TaskState, TaskStatus};
+        let dir = TempDir::new("api-stop-task");
+        let state = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])));
+        let app = crate::web::router(Arc::clone(&state));
+        let id = write_session_meta(&state, "stop-task-sess", None);
+        let slot = state.slot(&id);
+
+        let mut done = TaskState::new_agent(
+            "a-done",
+            "done",
+            "explore",
+            "test-model",
+            std::path::PathBuf::from("/tmp/agents/a-done.jsonl"),
+        );
+        done.status = TaskStatus::Running;
+        slot.tasks.register(done);
+        slot.tasks.complete("a-done", "ok").unwrap();
+        let mut running = TaskState::new_agent(
+            "a-running",
+            "running",
+            "explore",
+            "test-model",
+            std::path::PathBuf::from("/tmp/agents/a-running.jsonl"),
+        );
+        running.status = TaskStatus::Running;
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        running.cancel_flag = Some(Arc::clone(&flag));
+        slot.tasks.register(running);
+
+        let post_empty = |uri: String| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        // Terminal task -> 200 was_running:false, status stays completed.
+        let (status, body) = send_json(
+            &app,
+            post_empty(format!("/api/sessions/{id}/tasks/a-done/stop")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"ok": true, "was_running": false}));
+        assert_eq!(slot.tasks.get("a-done").unwrap().status, TaskStatus::Completed);
+
+        // Running task -> killed, cancel flag set, was_running:true.
+        let (status, body) = send_json(
+            &app,
+            post_empty(format!("/api/sessions/{id}/tasks/a-running/stop")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"ok": true, "was_running": true}));
+        assert!(flag.load(Ordering::SeqCst));
+        assert_eq!(slot.tasks.get("a-running").unwrap().status, TaskStatus::Killed);
+
+        // Unknown task -> 404.
+        let (status, _) = send_json(
+            &app,
+            post_empty(format!("/api/sessions/{id}/tasks/missing-task/stop")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Tombstoned (deleting) slot -> 404 even when the task is still in the registry.
+        let mut live = TaskState::new_agent(
+            "a-tomb",
+            "tomb",
+            "explore",
+            "test-model",
+            std::path::PathBuf::from("/tmp/agents/a-tomb.jsonl"),
+        );
+        live.status = TaskStatus::Running;
+        slot.tasks.register(live);
+        slot.deleted.store(true, Ordering::SeqCst);
+        let (status, _) = send_json(
+            &app,
+            post_empty(format!("/api/sessions/{id}/tasks/a-tomb/stop")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(slot.tasks.get("a-tomb").unwrap().status, TaskStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn queued_messages_keep_inbox_and_client_id_order() {
+        let dir = TempDir::new("api-queue-order");
+        let provider = Arc::new(BlockingProvider::new(vec![
+            end_turn_reply("first reply"),
+            end_turn_reply("continued reply"),
+            end_turn_reply("unused title reply"),
+        ]));
+        let state = state_with(&dir, provider.clone());
+        let app = crate::web::router(Arc::clone(&state));
+        let id = write_session_meta(&state, "queue-order-sess", None);
+
+        let (status, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "initial question", "client_id": "c-init"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        tokio::time::timeout(Duration::from_secs(5), provider.started.notified())
+            .await
+            .expect("initial run never reached provider");
+
+        // Queue three messages with distinct client ids while the first run is active.
+        for n in 1..=3 {
+            let (status, body) = send_json(
+                &app,
+                post_json_request(
+                    &format!("/api/sessions/{id}/messages"),
+                    json!({"content": format!("queued message {n}"), "client_id": format!("c-{n}")}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["accepted"], "queued", "{body}");
+        }
+        let slot = state.slot(&id);
+        {
+            // Metadata and inbox have the same order while still queued.
+            let inbox = slot.inbox.lock().await.clone();
+            let meta = slot
+                .queued_meta
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            assert_eq!(inbox.len(), 3);
+            assert_eq!(meta.len(), 3);
+            for (index, (text, item)) in inbox.iter().zip(meta.iter()).enumerate() {
+                assert_eq!(text, &format!("queued message {}", index + 1));
+                assert_eq!(item.content, *text);
+                let expected_client_id = format!("c-{}", index + 1);
+                assert_eq!(item.client_id.as_deref(), Some(expected_client_id.as_str()));
+            }
+        }
+        provider.release.notify_one();
+        let log = wait_for_done_count(&state, &id, 2).await;
+
+        let user_messages: Vec<&Value> = log
+            .iter()
+            .filter(|event| event["type"] == "user_message")
+            .collect();
+        let ids: Vec<&str> = user_messages
+            .iter()
+            .filter_map(|event| event["client_id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["c-1", "c-2", "c-3"], "{user_messages:?}");
+        let texts: Vec<&str> = user_messages
+            .iter()
+            .filter_map(|event| event["text"].as_str())
+            .collect();
+        assert_eq!(texts, vec!["queued message 1", "queued message 2", "queued message 3"]);
+        assert!(
+            slot.queued_meta
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "every queued correlation entry must be consumed exactly once"
+        );
+        let second = provider.inner.seen()[1].messages.to_string();
+        assert!(
+            second.find("queued message 1").unwrap() < second.find("queued message 3").unwrap(),
+            "continuation request must preserve queued order: {second}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_slow_slash_expansion_does_not_hold_coord_lock() {
+        let dir = TempDir::new("api-slow-slash-idle");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            end_turn_reply("slow reply"),
+            end_turn_reply("unused title reply"),
+        ]));
+        let state = state_with(&dir, provider);
+        let app = crate::web::router(Arc::clone(&state));
+        let id = write_session_meta(&state, "slow-slash-idle", None);
+        let marker = dir.path().join("slow-slash-idle.marker");
+        write_slow_slash_skill(&dir, &marker);
+
+        let app_post = app.clone();
+        let id_post = id.clone();
+        let post_task = tokio::spawn(async move {
+            send_json(
+                &app_post,
+                post_json_request(
+                    &format!("/api/sessions/{id_post}/messages"),
+                    json!({"content": "/slowcmd"}),
+                ),
+            )
+            .await
+        });
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // While the embedded shell expansion is still running, `coord` must be free for
+        // supervisor transitions and GET /api/sessions/{id} (`has_pending`).
+        let slot = state.slot(&id);
+        assert!(
+            slot.coord.try_lock().is_ok(),
+            "coord lock must not be held across slow slash expansion"
+        );
+        let (status, body) = post_task.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["accepted"], "started", "{body}");
+        wait_for_done_count(&state, &id, 1).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn active_queue_slow_slash_expansion_does_not_hold_coord_lock() {
+        let dir = TempDir::new("api-slow-slash-active");
+        let provider = Arc::new(BlockingProvider::new(vec![
+            end_turn_reply("first reply"),
+            end_turn_reply("queued reply"),
+            end_turn_reply("unused title reply"),
+        ]));
+        let state = state_with(&dir, provider.clone());
+        let app = crate::web::router(Arc::clone(&state));
+        let id = write_session_meta(&state, "slow-slash-active", None);
+        let marker = dir.path().join("slow-slash-active.marker");
+        write_slow_slash_skill(&dir, &marker);
+
+        let (status, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "long initial task"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        tokio::time::timeout(Duration::from_secs(5), provider.started.notified())
+            .await
+            .expect("initial run never reached provider");
+
+        let app_post = app.clone();
+        let id_post = id.clone();
+        let queued_task = tokio::spawn(async move {
+            send_json(
+                &app_post,
+                post_json_request(
+                    &format!("/api/sessions/{id_post}/messages"),
+                    json!({"content": "/slowcmd"}),
+                ),
+            )
+            .await
+        });
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let slot = state.slot(&id);
+        assert!(
+            slot.coord.try_lock().is_ok(),
+            "coord lock must not be held across slow slash expansion while a run is active"
+        );
+        // Keep the initial run blocked until the expansion finishes and the message is
+        // queued, so this deterministically exercises the active/queue branch.
+        let (status, body) = queued_task.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["accepted"], "queued", "{body}");
+        provider.release.notify_one();
+        wait_for_done_count(&state, &id, 2).await;
     }
 }

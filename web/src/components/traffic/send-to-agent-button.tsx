@@ -67,7 +67,13 @@ export function SendTrafficToAgentButton({ detail, onLocalSend, className }: Sen
       } else {
         addPendingChatFiles(files);
         setPendingChatDraft(draftPrompt);
-        navigate(full.session_id ? `/chat/?session=${encodeURIComponent(full.session_id)}` : "/chat/");
+        // Carry both the session and its project so ChatPage switches project in the same
+        // navigation (otherwise the async project switch can wipe the handed-off attachments).
+        const params = new URLSearchParams();
+        if (full.session_id) params.set("session", full.session_id);
+        if (full.project_id) params.set("project", full.project_id);
+        const query = params.toString();
+        navigate(query ? `/chat/?${query}` : "/chat/");
       }
     } catch (err) {
       toast.error("无法准备数据包分析内容", { description: errorMessage(err) });

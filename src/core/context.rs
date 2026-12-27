@@ -16,9 +16,24 @@ use crate::skills::SkillRegistry;
 use crate::tasks::TaskRegistry;
 use crate::tools::{ToolContext, ToolExecutionEnv, ToolRegistry};
 use anthropic::types::messages::{ContentBlockParam, MessageContentParam, MessageParam};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+
+/// One inline base64 image attached to a live tool result (used to surface images in the
+/// live partial transcript of a background subagent before its final transcript is written).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveToolImage {
+    pub media_type: String,
+    pub data_base64: String,
+}
+
+/// Shared map from `tool_use` id to the images of its result. The agent loop fills it while
+/// executing tools; a background runner's live transcript writer reads it when flushing the
+/// synthetic `tool_result` message for a turn.
+pub type LiveToolImageMap =
+    Arc<std::sync::Mutex<HashMap<String, Vec<LiveToolImage>>>>;
 
 /// Conversation state and runtime configuration for one agent.
 ///
@@ -144,6 +159,21 @@ pub struct AgentContext {
     /// Display title of the session, snapshotted by the Web layer for usage attribution.
     /// Inherited by derived subagent contexts.
     pub session_title: Option<String>,
+    /// Model that actually served the current run after a `llm_fallback_models` switch. Reset at
+    /// the start of every agent-loop run; once set, later turns of the same run start from this
+    /// model (`live_tool_images`-style sticky fallback) instead of paying the primary model's
+    /// full retry/backoff sequence on every turn.
+    pub run_effective_model: Option<String>,
+    /// Provider built for [`AgentContext::run_effective_model`] through `llm_factory`; reused
+    /// for the remaining turns of the same run.
+    pub run_effective_llm: Option<Arc<dyn LlmProvider>>,
+    /// Optional shared map filled by the agent loop with inline tool-result images so a
+    /// background runner can render them in its live partial transcript.
+    pub live_tool_images: Option<LiveToolImageMap>,
+    /// Optional wake-up signal notified after the agent loop records the current turn's tool
+    /// results (+ images) so a background runner's live transcript writer flushes promptly
+    /// even while the next model request is still streaming.
+    pub live_transcript_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl AgentContext {
@@ -289,6 +319,10 @@ impl AgentContext {
             run_id: None,
             project_name: None,
             session_title: None,
+            run_effective_model: None,
+            run_effective_llm: None,
+            live_tool_images: None,
+            live_transcript_notify: None,
         }
     }
 
@@ -494,8 +528,12 @@ impl AgentContext {
     }
 
     /// The messages sent with the next model request: the user-context meta message first,
-    /// then the conversation history. `self.messages` itself is left untouched, so the meta
-    /// message is never persisted or replayed twice.
+    /// then the conversation history. The real providers normalize this wire payload
+    /// (moving the meta message off index 0 and merging it into the trailing user message,
+    /// see `providers::normalize_request_messages`) so the API request never starts with two
+    /// consecutive `user` messages and the volatile date does not break the cached prefix.
+    /// `self.messages` itself is left untouched, so the meta message is never persisted or
+    /// replayed twice.
     pub fn request_messages(&self) -> Vec<MessageParam> {
         let mut messages = Vec::with_capacity(self.messages.len() + 1);
         messages.push(self.user_context.meta_message());

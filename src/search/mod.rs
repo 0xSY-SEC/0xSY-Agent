@@ -22,6 +22,7 @@ use query::{normalize_recency, parse_query};
 use rank::{RankOptions, merge_hits, postprocess_hits, rank_hits};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,7 @@ struct EngineInner {
     providers: HashMap<&'static str, Arc<dyn SearchProvider>>,
     health: HealthStore,
     http: reqwest::Client,
+    overall_timeout_ms: u64,
 }
 
 pub struct SearchEngine {
@@ -185,7 +187,12 @@ fn has_nonfree_credential(cfg: &Config, id: &str) -> bool {
 
 enum CallOutcome {
     NonEmpty(Vec<providers::RawHit>),
+    /// Provider returned HTTP 200 with zero (usable) results — a clean empty answer.
     Empty,
+    /// Provider answered but its results were rejected (e.g. anti-hijack domain filter
+    /// ignored); this is NOT a clean empty answer and must not make an all-failed search
+    /// look successful.
+    Rejected,
     Failed,
 }
 
@@ -194,6 +201,48 @@ struct OneResult {
     outcome: CallOutcome,
     attempt: String,
     warnings: Vec<String>,
+}
+
+/// Shared state for one search invocation (attempts/warnings are filled incrementally as
+/// providers finish so an overall timeout still reports progress).
+struct SearchShared {
+    attempts: Mutex<Vec<String>>,
+    warnings: Mutex<Vec<String>>,
+    /// At least one provider returned a clean HTTP 200 with zero results.
+    empty_ok: AtomicBool,
+    /// Providers currently awaiting a response: `(id, keyed)`. Entries are removed when a
+    /// call completes normally and remain when the overall timeout drops the future, so the
+    /// timeout handler can record a Timeout strike for each abandoned provider.
+    active: Mutex<Vec<(String, bool)>>,
+}
+
+impl SearchShared {
+    fn new(pre_warnings: Vec<String>) -> Self {
+        Self {
+            attempts: Mutex::new(Vec::new()),
+            warnings: Mutex::new(pre_warnings),
+            empty_ok: AtomicBool::new(false),
+            active: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn begin_call(&self, id: &str, keyed: bool) {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id.to_string(), keyed));
+    }
+
+    fn finish_call(&self, id: &str) {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(active_id, _)| active_id != id);
+    }
+
+    fn take_active(&self) -> Vec<(String, bool)> {
+        std::mem::take(&mut *self.active.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 fn lock_vec<'a>(m: &'a Mutex<Vec<String>>) -> std::sync::MutexGuard<'a, Vec<String>> {
@@ -211,7 +260,23 @@ impl SearchEngine {
     }
 
     pub fn with_http_client(client: reqwest::Client, health: health::HealthStore) -> Self {
-        Self { inner: Arc::new(EngineInner { providers: default_providers(), health, http: client }) }
+        Self {
+            inner: Arc::new(EngineInner {
+                providers: default_providers(),
+                health,
+                http: client,
+                overall_timeout_ms: DEFAULT_SEARCH_TIMEOUT_MS,
+            }),
+        }
+    }
+
+    /// Override the overall search deadline (tests use a short budget). Values below 1 ms are
+    /// clamped to 1 ms.
+    pub fn with_overall_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.overall_timeout_ms = timeout_ms.max(1);
+        }
+        self
     }
 
     pub fn health(&self) -> &health::HealthStore {
@@ -337,6 +402,7 @@ impl SearchEngine {
         id: &str,
         req: &SearchRequest,
         rank_opts: &RankOptions,
+        shared: &SearchShared,
     ) -> OneResult {
         let Some(prov) = self.inner.providers.get(id).cloned() else {
             return OneResult {
@@ -361,11 +427,14 @@ impl SearchEngine {
         };
         let timeout_dur = if keyed { Duration::from_secs(12) } else { Duration::from_secs(8) };
 
+        shared.begin_call(id, keyed);
         let call_result = tokio::time::timeout(
             timeout_dur,
             prov.search(req, &cred, &self.inner.http),
         )
         .await;
+        // Completed normally (not dropped by the outer timeout): it is no longer in flight.
+        shared.finish_call(id);
 
         match call_result {
             Ok(Ok(hits)) => {
@@ -375,9 +444,13 @@ impl SearchEngine {
                     && raw_count >= 3
                     && (cleaned.len() as f32 / raw_count as f32) < 0.3
                 {
+                    // Anti-hijack: the provider ignored the domain filter. Do not trip the
+                    // circuit breaker, but do not treat this as a clean empty answer either —
+                    // if every other source fails the search must report an error rather than
+                    // "no results".
                     return OneResult {
                         id: id.to_string(),
-                        outcome: CallOutcome::Empty,
+                        outcome: CallOutcome::Rejected,
                         attempt: format!("{id}: ok ({raw_count} results, domain filter ignored)"),
                         warnings: vec![format!(
                             "{id} ignored domain filter (matched {}/{raw_count})",
@@ -387,6 +460,7 @@ impl SearchEngine {
                 }
                 self.inner.health.record_success(id);
                 if cleaned.is_empty() {
+                    shared.empty_ok.store(true, Ordering::SeqCst);
                     OneResult {
                         id: id.to_string(),
                         outcome: CallOutcome::Empty,
@@ -433,15 +507,26 @@ impl SearchEngine {
         }
     }
 
-    fn record_attempts(attempts: &Mutex<Vec<String>>, warnings: &Mutex<Vec<String>>, results: &[OneResult]) {
+    /// Record a provider timeout strike for calls abandoned by the overall deadline.
+    fn record_abandoned_timeout(&self, id: &str, keyed: bool) {
+        self.inner.health.record_failure(
+            id,
+            FailureKind::Timeout,
+            "overall search timeout",
+            !keyed,
+            None,
+        );
+    }
+
+    fn record_attempts(shared: &SearchShared, results: &[OneResult]) {
         {
-            let mut a = lock_vec(attempts);
+            let mut a = lock_vec(&shared.attempts);
             for r in results {
                 a.push(r.attempt.clone());
             }
         }
         {
-            let mut w = lock_vec(warnings);
+            let mut w = lock_vec(&shared.warnings);
             for r in results {
                 for msg in &r.warnings {
                     w.push(msg.clone());
@@ -520,11 +605,8 @@ impl SearchEngine {
 
         let mut pre_warnings = Vec::new();
         let ordered = self.reorder_by_health(candidates, explicit_single, &mut pre_warnings);
-        let shared_attempts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let shared_warnings: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(pre_warnings));
-
-        let attempts_ref = Arc::clone(&shared_attempts);
-        let warnings_shared: Arc<Mutex<Vec<String>>> = shared_warnings;
+        let shared = Arc::new(SearchShared::new(pre_warnings));
+        let overall_timeout_ms = self.inner.overall_timeout_ms;
 
         let exec = self.execute(
             cfg,
@@ -533,21 +615,46 @@ impl SearchEngine {
             limit,
             &search_req,
             &rank_opts,
-            Arc::clone(&attempts_ref),
-            Arc::clone(&warnings_shared),
+            Arc::clone(&shared),
         );
 
-        let result = match tokio::time::timeout(Duration::from_millis(DEFAULT_SEARCH_TIMEOUT_MS), exec).await {
+        let result = match tokio::time::timeout(Duration::from_millis(overall_timeout_ms), exec).await {
             Ok(r) => r,
             Err(_) => {
-                let done = lock_vec(&attempts_ref).join("; ");
-                Err(format!("search timed out after 20s (attempts: {done})"))
+                // The overall deadline dropped the in-flight provider future(s). Record a
+                // Timeout strike for each abandoned call so a hanging provider eventually
+                // cools down.
+                let active = shared.take_active();
+                for (id, keyed) in &active {
+                    self.record_abandoned_timeout(id, *keyed);
+                }
+                if shared.empty_ok.load(Ordering::SeqCst) {
+                    // Contract (§15.4): at least one provider returned a clean empty 200, so
+                    // the search result is an empty list (is_error=false), not an error.
+                    Ok((Vec::new(), Vec::new()))
+                } else {
+                    let done = lock_vec(&shared.attempts).join("; ");
+                    let timeout_label = if overall_timeout_ms % 1_000 == 0 {
+                        format!("{}s", overall_timeout_ms / 1_000)
+                    } else {
+                        format!("{overall_timeout_ms}ms")
+                    };
+                    let in_flight: Vec<&str> = active.iter().map(|(id, _)| id.as_str()).collect();
+                    let suffix = if in_flight.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; in-flight: {}", in_flight.join(", "))
+                    };
+                    Err(format!(
+                        "search timed out after {timeout_label} (attempts: {done}{suffix})"
+                    ))
+                }
             }
         };
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
-        let attempts = lock_vec(&attempts_ref).clone();
-        let mut warnings = lock_vec(&warnings_shared).clone();
+        let attempts = lock_vec(&shared.attempts).clone();
+        let mut warnings = lock_vec(&shared.warnings).clone();
         if warnings.len() > 20 {
             warnings.truncate(20);
         }
@@ -571,23 +678,27 @@ impl SearchEngine {
         limit: usize,
         search_req: &SearchRequest,
         rank_opts: &RankOptions,
-        attempts: Arc<Mutex<Vec<String>>>,
-        warnings: Arc<Mutex<Vec<String>>>,
+        shared: Arc<SearchShared>,
     ) -> Result<(Vec<providers::RawHit>, Vec<String>), String> {
         if mode == "failover" {
             return self
-                .run_failover(cfg, ordered, limit, search_req, rank_opts, &attempts, &warnings)
+                .run_failover(cfg, ordered, limit, search_req, rank_opts, &shared)
                 .await;
         }
 
-        // Merge mode: run first merge_sources.max(2) candidates concurrently.
+        // Merge mode: run first merge_sources.max(2) candidates concurrently. Each result is
+        // recorded as soon as it completes so an overall timeout still reports progress.
         let n = cfg.search_merge_sources.max(2).min(ordered.len());
         let head = &ordered[..n];
-        let results = futures_util::future::join_all(
-            head.iter().map(|id| self.call_one(cfg, id, search_req, rank_opts)),
-        )
+        let results = futures_util::future::join_all(head.iter().map(|id| {
+            let shared = Arc::clone(&shared);
+            async move {
+                let r = self.call_one(cfg, id, search_req, rank_opts, &shared).await;
+                Self::record_attempts(&shared, std::slice::from_ref(&r));
+                r
+            }
+        }))
         .await;
-        Self::record_attempts(&attempts, &warnings, &results);
 
         let mut batches: Vec<Vec<providers::RawHit>> = Vec::new();
         let mut providers_used: Vec<String> = Vec::new();
@@ -601,7 +712,7 @@ impl SearchEngine {
                     batches.push(h);
                 }
                 CallOutcome::Empty => any_empty_ok = true,
-                CallOutcome::Failed => {}
+                CallOutcome::Rejected | CallOutcome::Failed => {}
             }
         }
 
@@ -615,7 +726,7 @@ impl SearchEngine {
         // All head candidates came back empty or failed: try remaining candidates sequentially.
         if ordered.len() > n {
             let (rem_hits, rem_providers, rem_empty_ok, any_ok) = self
-                .failover_into(cfg, &ordered[n..], limit, search_req, rank_opts, &attempts, &warnings)
+                .failover_into(cfg, &ordered[n..], limit, search_req, rank_opts, &shared)
                 .await;
             if !rem_hits.is_empty() {
                 return Ok((rem_hits, rem_providers));
@@ -626,7 +737,7 @@ impl SearchEngine {
         if any_empty_ok {
             return Ok((Vec::new(), providers_used));
         }
-        let done = lock_vec(&attempts).join("; ");
+        let done = lock_vec(&shared.attempts).join("; ");
         Err(format!("all search providers failed: {done}"))
     }
 
@@ -637,11 +748,10 @@ impl SearchEngine {
         limit: usize,
         search_req: &SearchRequest,
         rank_opts: &RankOptions,
-        attempts: &Mutex<Vec<String>>,
-        warnings: &Mutex<Vec<String>>,
+        shared: &SearchShared,
     ) -> Result<(Vec<providers::RawHit>, Vec<String>), String> {
         let (hits, providers_used, any_empty_ok, _any_ok) = self
-            .failover_into(cfg, ordered, limit, search_req, rank_opts, attempts, warnings)
+            .failover_into(cfg, ordered, limit, search_req, rank_opts, shared)
             .await;
         if !hits.is_empty() {
             return Ok((hits, providers_used));
@@ -649,7 +759,7 @@ impl SearchEngine {
         if any_empty_ok {
             return Ok((Vec::new(), providers_used));
         }
-        let done = lock_vec(attempts).join("; ");
+        let done = lock_vec(&shared.attempts).join("; ");
         Err(format!("all search providers failed: {done}"))
     }
 
@@ -660,15 +770,14 @@ impl SearchEngine {
         limit: usize,
         search_req: &SearchRequest,
         rank_opts: &RankOptions,
-        attempts: &Mutex<Vec<String>>,
-        warnings: &Mutex<Vec<String>>,
+        shared: &SearchShared,
     ) -> (Vec<providers::RawHit>, Vec<String>, bool, bool) {
         let mut any_empty_ok = false;
         let mut empty_providers: Vec<String> = Vec::new();
         let mut any_ok = false;
         for id in ordered {
-            let r = self.call_one(cfg, id, search_req, rank_opts).await;
-            Self::record_attempts(attempts, warnings, std::slice::from_ref(&r));
+            let r = self.call_one(cfg, id, search_req, rank_opts, shared).await;
+            Self::record_attempts(shared, std::slice::from_ref(&r));
             match r.outcome {
                 CallOutcome::NonEmpty(h) => {
                     let capped: Vec<_> = h.into_iter().take(limit).collect();
@@ -681,7 +790,9 @@ impl SearchEngine {
                         empty_providers.push(r.id.clone());
                     }
                 }
-                CallOutcome::Failed => {}
+                // Rejected (anti-hijack) is failure-like: it must not turn an all-failed
+                // search into a clean empty result.
+                CallOutcome::Rejected | CallOutcome::Failed => {}
             }
         }
         (Vec::new(), empty_providers, any_empty_ok, any_ok)

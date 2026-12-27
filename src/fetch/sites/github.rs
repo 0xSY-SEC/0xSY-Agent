@@ -35,9 +35,17 @@ fn api_headers(accept: &str) -> Vec<(String, String)> {
 }
 
 async fn gh_get(ctx: &SiteContext, api_url: &str, accept: &str) -> Result<GhHttpResp, String> {
-    let cache_key = format!("gh:{api_url}");
-    let cached = ctx.cache.as_ref().and_then(|c| c.get_stale(&cache_key));
     let mut headers = api_headers(accept);
+    // Scope GitHub API cache entries by project/session and the Authorization credential so
+    // private-repo responses with a token are never served to another project.
+    let cache_key = match ctx.cache_scope.as_deref() {
+        Some(scope) => format!(
+            "gh:v2:{scope}:{}:{api_url}",
+            crate::fetch::cache::header_fingerprint(&headers)
+        ),
+        None => format!("gh:{api_url}"),
+    };
+    let cached = ctx.cache.as_ref().and_then(|c| c.get_stale(&cache_key));
     if let Some(c) = &cached
         && let Some(etag) = c.etag.as_deref().filter(|e| !e.is_empty())
     {

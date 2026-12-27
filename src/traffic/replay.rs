@@ -29,9 +29,22 @@ use crate::browser::policy::{
 use crate::browser::pool::BrowserPool;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Caller identity enforced by the replay engine, injected from the tool/HTTP layer and never
+/// derived from model-controlled input fields (which could name another project/session).
+#[derive(Debug, Clone, Default)]
+pub struct ReplayCaller {
+    /// Owning project of the caller; acts as an un-overridable authorization scope.
+    pub project_id: Option<String>,
+    /// Caller session used to pick a browser instance for `via:"browser"` (never another
+    /// session's instance, and never the global most-recent instance).
+    pub session_id: Option<String>,
+    /// Caller agent id (`main` or a subagent id), used as the isolated browser tab owner.
+    pub owner: Option<String>,
+}
 
 pub const DEFAULT_REPLAY_TIMEOUT_MS: u64 = 15_000;
 /// Maximum redirect hops followed by the manual reqwest redirect loop.
@@ -329,6 +342,7 @@ fn inherited_body(orig: &TrafficBody) -> Result<Option<ResolvedBody>, ReplayErro
     }
 }
 
+#[derive(Debug)]
 struct ResolvedReplay {
     method: String,
     url: String,
@@ -341,6 +355,11 @@ struct ResolvedReplay {
     browser_session: Option<String>,
     project_id: Option<String>,
     owner: Option<String>,
+    /// Caller scope used for authorization and browser instance selection (separate from the
+    /// attribution fields above, which may inherit from the original entry).
+    caller_project_id: Option<String>,
+    caller_session_id: Option<String>,
+    caller_owner: Option<String>,
     via: String,
     replayed_from: Option<u64>,
 }
@@ -348,6 +367,7 @@ struct ResolvedReplay {
 fn resolve_input(
     input: &ReplayInput,
     store: &TrafficStore,
+    caller: &ReplayCaller,
 ) -> Result<ResolvedReplay, ReplayError> {
     let orig = match input.id {
         Some(id) => Some(
@@ -357,13 +377,34 @@ fn resolve_input(
         ),
         None => None,
     };
-    // Cross-project isolation: a caller scoped to project A cannot replay a traffic entry owned
-    // by project B by referencing its id. (Unscoped CLI callers without project_id may still.)
-    if let (Some(entry), Some(req_project)) = (orig.as_ref(), input.project_id.as_deref()) {
-        if let Some(orig_project) = entry.summary.project_id.as_deref().filter(|p| !p.is_empty()) {
-            if orig_project != req_project {
+    let caller_project = caller
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    // Cross-project isolation is governed exclusively by the caller's project scope (never by
+    // model-controlled `input.project_id`). A project-scoped caller may only replay entries owned
+    // by the same project; unattributed entries are rejected too (they could be another
+    // project's capture that was never tagged).
+    if let (Some(entry), Some(req_project)) = (orig.as_ref(), caller_project.as_deref()) {
+        match entry
+            .summary
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            Some(orig_project) if orig_project == req_project => {}
+            Some(orig_project) => {
                 return Err(ReplayError::forbidden(format!(
                     "cross-project traffic access denied: entry {} belongs to project `{orig_project}`",
+                    entry.summary.id
+                )));
+            }
+            None => {
+                return Err(ReplayError::forbidden(format!(
+                    "cross-project traffic access denied: entry {} is unattributed and cannot be replayed from project `{req_project}`",
                     entry.summary.id
                 )));
             }
@@ -454,20 +495,30 @@ fn resolve_input(
     for key in stale_content_lengths {
         headers.remove(&key);
     }
-    let session_id = input
+    let caller_session = caller
         .session_id
-        .clone()
-        .or_else(|| orig.as_ref().and_then(|d| d.summary.session_id.clone()));
-    // Explicit `project_id` wins, then the original entry's project (replays inherit owner).
-    let project_id = input
-        .project_id
-        .clone()
-        .or_else(|| orig.as_ref().and_then(|d| d.summary.project_id.clone()));
-    // Explicit `owner` wins, then the original entry's owner (callers may override with the
-    // calling agent id, e.g. the `traffic_replay` tool sets `ctx.caller_id`).
-    let owner = input
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let caller_owner = caller
         .owner
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    // Attribution: caller scope wins, then explicit input, then the original entry.
+    let session_id = caller_session
         .clone()
+        .or_else(|| input.session_id.clone())
+        .or_else(|| orig.as_ref().and_then(|d| d.summary.session_id.clone()));
+    let project_id = caller_project
+        .clone()
+        .or_else(|| input.project_id.clone())
+        .or_else(|| orig.as_ref().and_then(|d| d.summary.project_id.clone()));
+    let owner = caller_owner
+        .clone()
+        .or_else(|| input.owner.clone())
         .or_else(|| orig.as_ref().and_then(|d| d.summary.owner.clone()));
 
     Ok(ResolvedReplay {
@@ -482,6 +533,9 @@ fn resolve_input(
         browser_session: input.browser_session.clone(),
         project_id,
         owner,
+        caller_project_id: caller_project,
+        caller_session_id: caller_session,
+        caller_owner,
         via: input.via.clone(),
         replayed_from: orig.as_ref().map(|d| d.summary.id),
     })
@@ -544,12 +598,16 @@ fn make_response_json(
 
 /// Execute a replay via `pool` (uses `pool.traffic_store()`, `pool.policy_config()` and browser
 /// instances for `via:"browser"`).
+///
+/// `caller` carries the trusted caller identity (project/session/owner) injected by the tool or
+/// HTTP layer; cross-project and browser-instance isolation are enforced against it.
 pub async fn execute_replay(
     pool: &Arc<BrowserPool>,
     input: &ReplayInput,
+    caller: &ReplayCaller,
 ) -> Result<ReplaySuccess, ReplayError> {
     let store = pool.traffic_store();
-    let resolved = resolve_input(input, &store)?;
+    let resolved = resolve_input(input, &store, caller)?;
 
     // SSRF / domain policy check before any outbound request (403 on rejection). Parse through
     // the WHATWG URL parser first so host normalization (backslashes, userinfo, IDNA, ports)
@@ -644,14 +702,19 @@ async fn execute_reqwest(
     let mut current_url = reqwest::Url::parse(resolved.url.trim())
         .map_err(|e| ReplayError::bad_request(format!("invalid `url`: {e}")))?;
     let mut pins: Vec<(String, Vec<SocketAddr>)> = Vec::new();
-    let initial_addrs = resolve_url_policy_async(
-        current_url.as_str(),
-        &policy,
-        policy.block_private,
-    )
-    .await
-    .map_err(|reason| ReplayError::forbidden(format!("blocked by policy: {reason}")))?;
+    // Always fail closed on DNS errors/timeouts and pin the validated addresses so reqwest
+    // cannot perform a second, unchecked DNS lookup (P2-32 / DNS rebinding TOCTOU). This must
+    // not depend on `block_private`: even with private ranges allowed, a failed lookup must
+    // never fall through to reqwest's own resolver.
+    let initial_addrs = resolve_url_policy_async(current_url.as_str(), &policy, true)
+        .await
+        .map_err(|reason| ReplayError::forbidden(format!("blocked by policy: {reason}")))?;
     if let Some(host) = current_url.host_str() {
+        if host.parse::<IpAddr>().is_err() && initial_addrs.is_empty() {
+            return Err(ReplayError::forbidden(format!(
+                "blocked by policy: DNS resolution returned no addresses for host `{host}`"
+            )));
+        }
         if !initial_addrs.is_empty() {
             pins.push((host.to_string(), initial_addrs));
         }
@@ -703,18 +766,19 @@ async fn execute_reqwest(
                     )));
                 }
                 let next_url = validate_redirect_target(&current_url, &location, &policy).await?;
-                // Resolve + pin the redirect target too (validated addresses from the same
-                // strict policy pass that cleared the hop).
-                let next_addrs = resolve_url_policy_async(
-                    next_url.as_str(),
-                    &policy,
-                    policy.block_private,
-                )
-                .await
-                .map_err(|reason| {
-                    ReplayError::forbidden(format!("blocked by policy on redirect: {reason}"))
-                })?;
+                // Resolve + pin the redirect target too (fail-closed DNS from the same strict
+                // policy pass that cleared the hop).
+                let next_addrs = resolve_url_policy_async(next_url.as_str(), &policy, true)
+                    .await
+                    .map_err(|reason| {
+                        ReplayError::forbidden(format!("blocked by policy on redirect: {reason}"))
+                    })?;
                 if let Some(next_host) = next_url.host_str() {
+                    if next_host.parse::<IpAddr>().is_err() && next_addrs.is_empty() {
+                        return Err(ReplayError::forbidden(format!(
+                            "blocked by policy on redirect: DNS resolution returned no addresses for host `{next_host}`"
+                        )));
+                    }
                     if !next_addrs.is_empty() {
                         pins.retain(|(h, _)| !h.eq_ignore_ascii_case(next_host));
                         pins.push((next_host.to_string(), next_addrs));
@@ -890,13 +954,43 @@ async fn execute_in_browser(
     pool: &Arc<BrowserPool>,
     resolved: ResolvedReplay,
 ) -> Result<ReplaySuccess, ReplayError> {
+    // Browser replay must use the caller's own session/browser-session instance. Never fall
+    // back to `most_recent_instance()` (which would borrow another agent's browser) and verify
+    // the selected instance is not owned by a different project.
+    let caller_session = resolved.caller_session_id.as_deref();
+    let browser_session = resolved.browser_session.as_deref();
+    if let Some(caller_project) = resolved.caller_project_id.as_deref() {
+        if let Some(inst) = pool.find(caller_session, browser_session)
+            && let Some(inst_project) = inst
+                .manager
+                .project_id()
+                .filter(|p| !p.trim().is_empty())
+            && inst_project != caller_project
+        {
+            return Err(ReplayError::forbidden(format!(
+                "cross-project browser replay denied: browser instance belongs to project `{inst_project}`"
+            )));
+        }
+    }
     let inst = pool
-        .select_instance_for_replay(
-            resolved.session_id.as_deref(),
-            resolved.browser_session.as_deref(),
+        .get_or_create_checked_with_project(
+            caller_session,
+            browser_session,
+            resolved.caller_project_id.as_deref(),
         )
         .await
         .map_err(|msg| ReplayError { status: 409, message: msg })?;
+    if let Some(caller_project) = resolved.caller_project_id.as_deref()
+        && let Some(inst_project) = inst
+            .manager
+            .project_id()
+            .filter(|p| !p.trim().is_empty())
+        && inst_project != caller_project
+    {
+        return Err(ReplayError::forbidden(format!(
+            "cross-project browser replay denied: browser instance belongs to project `{inst_project}`"
+        )));
+    }
     inst.manager.touch_last_used();
 
     let max_body_bytes = pool.traffic_store().config().max_body_bytes.max(1);
@@ -908,6 +1002,18 @@ async fn execute_in_browser(
         max_body_bytes,
     );
 
+    // Run the fetch in an isolated owner tab (`<caller>:replay`) instead of the global focus
+    // page, so parallel agents' tabs and network activity are never touched.
+    let browser_owner = format!(
+        "{}:replay",
+        resolved
+            .caller_owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|o| !o.is_empty())
+            .unwrap_or("main")
+    );
+
     let start = Instant::now();
     // Dedicated evaluate_js_raw action: no 10k truncation, bounded by max_chars, and the
     // timeout_ms budget is passed through to _runtime_evaluate; the Rust timeout adds margin.
@@ -917,6 +1023,7 @@ async fn execute_in_browser(
             "act",
             json!({
                 "action": "evaluate_js_raw",
+                "owner": browser_owner,
                 "script": script,
                 "max_chars": max_body_bytes.saturating_mul(2).saturating_add(65_536),
                 "timeout_ms": resolved.timeout_ms,
@@ -1019,7 +1126,11 @@ async fn execute_in_browser(
         mime_summary,
         duration_ms,
         resolved.replayed_from,
-        resolved.session_id.clone().or_else(|| inst.session_id.clone()),
+        resolved
+            .caller_session_id
+            .clone()
+            .or(resolved.session_id.clone())
+            .or_else(|| inst.session_id.clone()),
         Some(inst.key.clone()),
         resolved.project_id.clone(),
         resolved.owner.clone(),
@@ -1161,7 +1272,9 @@ mod tests {
             "timeout_ms": 5000
         }))
         .unwrap();
-        let res = execute_replay(&pool, &input).await.expect("large browser replay must not 502");
+        let res = execute_replay(&pool, &input, &ReplayCaller::default())
+            .await
+            .expect("large browser replay must not 502");
         let body = res.response_json["body"].as_str().unwrap_or("");
         assert!(body.len() > 20_000, "body truncated: {} chars", body.len());
         assert!(body.contains("XXXX"));
@@ -1194,21 +1307,124 @@ mod tests {
         let rows = store.query(&crate::traffic::TrafficFilter::default());
         assert_eq!(rows.len(), 1, "{rows:?}");
         let id = rows[0].id;
-        // Another project attempting to replay by id is denied before any request is sent.
-        let input = parse_replay_input(&json!({
-            "id": id, "project_id": "proj-b", "url": "http://127.0.0.1:1/private-a"
-        })).unwrap();
-        let err = match resolve_input(&input, &store) {
+
+        // Another project's caller is denied before any request is sent, even if the model
+        // supplies `project_id: "proj-a"` in its input (input must not override caller scope).
+        let spoofed = parse_replay_input(&json!({
+            "id": id, "project_id": "proj-a", "url": "http://127.0.0.1:1/private-a"
+        }))
+        .unwrap();
+        let other_caller = ReplayCaller {
+            project_id: Some("proj-b".into()),
+            session_id: Some("s2".into()),
+            owner: Some("sub-b".into()),
+        };
+        let err = match resolve_input(&spoofed, &store, &other_caller) {
             Err(err) => err,
             Ok(_) => panic!("expected cross-project replay rejection"),
         };
         assert_eq!(err.status, 403, "{err}");
         assert!(err.message.contains("cross-project"), "{err}");
+
         // Same project is allowed.
-        let ok = parse_replay_input(&json!({
-            "id": id, "project_id": "proj-a", "url": "http://127.0.0.1:1/private-a"
-        })).unwrap();
-        let resolved = resolve_input(&ok, &store).unwrap();
+        let ok_input = parse_replay_input(&json!({
+            "id": id, "url": "http://127.0.0.1:1/private-a"
+        }))
+        .unwrap();
+        let same_caller = ReplayCaller {
+            project_id: Some("proj-a".into()),
+            session_id: Some("s1".into()),
+            owner: Some("sub-a".into()),
+        };
+        let resolved = resolve_input(&ok_input, &store, &same_caller).unwrap();
         assert_eq!(resolved.url, "http://127.0.0.1:1/private-a");
+        assert_eq!(resolved.caller_project_id.as_deref(), Some("proj-a"));
+
+        // A project-scoped caller may not replay an unattributed entry either.
+        store.handle_notification(&json!({
+            "key": "loose", "phase": "request",
+            "request": {"method": "GET", "url": "http://127.0.0.1:1/loose", "headers": {}, "timestamp_ms": 2}
+        }));
+        let loose_id = store
+            .query(&crate::traffic::TrafficFilter::default())
+            .into_iter()
+            .find(|s| s.key == "loose")
+            .unwrap()
+            .id;
+        assert!(store.get(loose_id).unwrap().summary.project_id.is_none());
+        let loose_input = parse_replay_input(&json!({"id": loose_id})).unwrap();
+        let err = resolve_input(&loose_input, &store, &same_caller).unwrap_err();
+        assert_eq!(err.status, 403, "{err}");
+        assert!(err.message.contains("unattributed"), "{err}");
+        // Unscoped callers (no caller project) retain access for CLI/tests.
+        assert!(resolve_input(&loose_input, &store, &ReplayCaller::default()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn browser_replay_uses_caller_isolated_instance_and_never_borrows_another_projects() {
+        use crate::browser::fake::FakeSidecar;
+        use crate::traffic::TrafficConfig;
+        let fake = FakeSidecar::new("replay-browser-owner");
+        let mut cfg = fake.config();
+        cfg.policy.block_private = false;
+        let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+        let root = std::env::temp_dir().join(format!("oxsy-replay-owner-{}", uuid::Uuid::new_v4()));
+        let pool = Arc::new(BrowserPool::new(
+            cfg,
+            traffic,
+            root.join("profiles"),
+            root.join("shots"),
+        ));
+        // Another project/session has a live browser instance (the most recent one).
+        let other = pool.get_or_create_with_project(Some("sess-b"), None, Some("proj-b"));
+        assert_eq!(other.manager.project_id().as_deref(), Some("proj-b"));
+
+        // A project-A caller with a different session gets its own instance, never sess-b.
+        let input = parse_replay_input(&json!({
+            "url": "http://fetch-target.test/owned",
+            "via": "browser",
+            "timeout_ms": 5000
+        }))
+        .unwrap();
+        let caller_a = ReplayCaller {
+            project_id: Some("proj-a".into()),
+            session_id: Some("sess-a".into()),
+            owner: Some("sub-a".into()),
+        };
+        let res = execute_replay(&pool, &input, &caller_a).await.expect("browser replay");
+        assert_eq!(res.response_json["status"], 200);
+        let inst_a = pool.find(Some("sess-a"), None).expect("caller instance created");
+        assert_eq!(inst_a.manager.project_id().as_deref(), Some("proj-a"));
+        assert_eq!(
+            other.manager.project_id().as_deref(),
+            Some("proj-b"),
+            "other project's instance must not be re-parented or reused"
+        );
+        assert_ne!(inst_a.key, other.key);
+
+        // A project-A caller that tries to select project B's session is rejected before RPC.
+        let hijack = ReplayCaller {
+            project_id: Some("proj-a".into()),
+            session_id: Some("sess-b".into()),
+            owner: Some("sub-a".into()),
+        };
+        let err = execute_replay(&pool, &input, &hijack).await.unwrap_err();
+        assert_eq!(err.status, 403, "{err}");
+        assert!(err.message.contains("cross-project browser replay denied"), "{err}");
+        assert_eq!(other.manager.project_id().as_deref(), Some("proj-b"));
+
+        // An unscoped caller with no session uses the default instance, still never borrowing
+        // the most-recent instance owned by project B.
+        let unscoped = ReplayCaller::default();
+        let res = execute_replay(&pool, &input, &unscoped).await.expect("default instance replay");
+        assert_eq!(res.response_json["status"], 200);
+        let default_inst = pool.find(None, None).expect("default instance");
+        assert_eq!(default_inst.manager.project_id(), None, "unscoped replay does not adopt orig project");
+        assert_eq!(other.manager.project_id().as_deref(), Some("proj-b"));
+
+        for inst in pool.all_instances() {
+            inst.manager.shutdown().await;
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

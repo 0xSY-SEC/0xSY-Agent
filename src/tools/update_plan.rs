@@ -11,9 +11,28 @@ use crate::plan::{self, PlanStatus, SessionPlan};
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use std::path::PathBuf;
 
 /// Model-facing name of the tool.
 pub const UPDATE_PLAN_TOOL_NAME: &str = "update_plan";
+
+fn persistence_target(ctx: &ToolContext) -> Option<(PathBuf, String)> {
+    let parent = ctx.parent_agent.as_ref()?;
+    if parent.session_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let session_id = if parent.session_id.trim().is_empty() {
+        ctx.session_id.clone().unwrap_or_default()
+    } else {
+        parent.session_id.clone()
+    };
+    let session_id = session_id.trim().to_string();
+    if session_id.is_empty() {
+        None
+    } else {
+        Some((parent.session_dir.clone(), session_id))
+    }
+}
 
 /// Built-in `update_plan` tool. Main agent only.
 pub struct UpdatePlanTool;
@@ -72,9 +91,11 @@ impl Tool for UpdatePlanTool {
         })
     }
 
-    /// Bookkeeping for the user-visible plan: safe in the default permission mode.
-    fn is_read_only(&self, _input: &Value) -> bool {
-        true
+    /// Any call carrying a `plan` mutates the persisted session plan, so Plan mode must gate
+    /// it like any other write. An input without `plan` is rejected by parsing before any
+    /// state change, so it cannot bypass Plan mode for a real update.
+    fn is_read_only(&self, input: &Value) -> bool {
+        input.get("plan").is_none()
     }
 
     /// Plans must be applied in call order (a later call replaces the earlier plan).
@@ -109,6 +130,26 @@ impl Tool for UpdatePlanTool {
             items,
             updated_at_ms: plan::now_ms(),
         };
+        // Persist here (not only in the Web runner event consumer) so CLI sessions keep their
+        // plan across restarts too; a persistence failure is surfaced to the model rather than
+        // silently reported as success.
+        if let Some((dir, session_id)) = persistence_target(ctx) {
+            let result = if plan.items.is_empty() {
+                plan::delete_plan(&dir, &session_id)
+            } else {
+                plan::save_plan(&dir, &session_id, &plan)
+            };
+            if let Err(err) = result {
+                tracing::warn!(
+                    session_id = %session_id,
+                    %err,
+                    "failed to persist session plan"
+                );
+                return Ok(ToolResult::error(format!(
+                    "failed to persist session plan: {err}"
+                )));
+            }
+        }
         if let Some(tx) = &ctx.subagent_event_tx {
             let _ = tx.send(AgentEvent::PlanUpdate { plan: plan.clone() });
         }
@@ -153,7 +194,12 @@ impl Tool for UpdatePlanTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::agents::registry::AgentRegistry;
+    use crate::agents::runtime::ParentAgentState;
+    use crate::agents::testing::{ScriptedProvider, TempDir, parent_context};
+    use crate::tools::registry::ToolRegistry;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use tokio::sync::mpsc;
 
     fn ctx(caller: Option<&str>, tx: Option<mpsc::UnboundedSender<AgentEvent>>) -> ToolContext {
@@ -179,7 +225,8 @@ mod tests {
     async fn update_plan_emits_event_and_echoes_numbered_plan() {
         let tool = UpdatePlanTool::new();
         assert_eq!(tool.name(), "update_plan");
-        assert!(tool.is_read_only(&json!({})));
+        assert!(!tool.is_read_only(&json!({"plan": []})), "plan updates write session state");
+        assert!(!tool.is_read_only(&json!({"plan": [{"step": "a", "status": "pending"}]})));
         assert!(!tool.is_concurrency_safe(&json!({})));
         assert_eq!(tool.input_schema()["required"], json!(["plan"]));
 
@@ -213,6 +260,61 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    fn parent_state(dir: &Path, session_id: &str, depth: u32) -> Arc<ParentAgentState> {
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let agents = AgentRegistry::with_user_dir(dir, None);
+        let mut parent = parent_context(provider, ToolRegistry::new(), dir, agents);
+        parent.session_id = session_id.to_string();
+        parent.session_dir = dir.join("sessions");
+        parent.agent_depth = depth;
+        Arc::new(ParentAgentState::from_context(&parent))
+    }
+
+    #[tokio::test]
+    async fn update_plan_persists_and_clears_for_cli_like_contexts_and_reports_failure() {
+        let dir = TempDir::new("plan-persist");
+        let parent = parent_state(dir.path(), "sess-plan", 0);
+        let tool = UpdatePlanTool::new();
+        let sessions = dir.path().join("sessions");
+        let mut ok_ctx = ctx(Some("main"), None);
+        ok_ctx.parent_agent = Some(Arc::clone(&parent));
+
+        let result = tool
+            .call(
+                json!({"plan": [
+                    {"step": "one", "status": "in_progress"},
+                    {"step": "two", "status": "pending"}
+                ]}),
+                &ok_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        let stored = plan::load_plan(&sessions, "sess-plan").expect("plan persisted by tool");
+        assert_eq!(stored.items.len(), 2);
+        assert_eq!(stored.items[0].step, "one");
+        assert_eq!(stored.items[0].status, PlanStatus::InProgress);
+
+        let result = tool.call(json!({"plan": []}), &ok_ctx).await.unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert!(plan::load_plan(&sessions, "sess-plan").is_none(), "clear removes the plan file");
+
+        // Persist failure -> error result, no event.
+        let fail_dir = TempDir::new("plan-persist-fail");
+        std::fs::write(fail_dir.path().join("sessions"), b"not a directory").unwrap();
+        let fail_parent = parent_state(fail_dir.path(), "sess-fail", 0);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut fail_ctx = ctx(Some("main"), Some(tx));
+        fail_ctx.parent_agent = Some(fail_parent);
+        let result = tool
+            .call(json!({"plan": [{"step": "x", "status": "pending"}]}), &fail_ctx)
+            .await
+            .unwrap();
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains("failed to persist session plan"), "{}", result.content);
+        assert!(rx.try_recv().is_err(), "no plan event on persist failure");
     }
 
     #[tokio::test]

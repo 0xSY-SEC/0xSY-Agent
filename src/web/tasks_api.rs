@@ -47,6 +47,19 @@ fn is_valid_task_id(task_id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }
 
+fn parse_query_bool(query: &HashMap<String, String>, key: &str) -> Result<bool, String> {
+    match query.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Ok(false),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(format!(
+                "invalid `{key}` `{raw}` (expected `true` or `false`)"
+            )),
+        },
+    }
+}
+
 fn snapshot_slots(state: &WebState) -> Vec<(String, Arc<SessionSlot>)> {
     let sessions = state.sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     sessions.iter().map(|(key, slot)| (key.clone(), Arc::clone(slot))).collect()
@@ -79,28 +92,46 @@ fn task_row_json(task: &TaskState, session_id: Option<String>, project_id: Optio
     })
 }
 
-/// Resolve a task's owning project id: an explicit task project wins, otherwise derive it from
-/// the task's session via the project store (falls back to the default project). `None` when the
-/// task has no session and no explicit project.
+/// Resolve a task's owning project id with the same attribution semantics as
+/// `GET /api/sessions`: an explicit task project wins only when that project still exists;
+/// otherwise derive it from the task's session metadata via [`WebState::session_project_id`]
+/// (legacy sessions without a project id fall back to the default project, while a dangling
+/// explicit project id yields `None` = unattributed). `None` when the task has no session and
+/// no explicit project.
 fn task_project_id(state: &WebState, task: &TaskState, session_id: Option<&str>) -> Option<String> {
-    task.project_id.clone().or_else(|| {
-        session_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|sid| state.projects.project_for_session(&state.session_dir, sid))
-    })
+    if let Some(project_id) = task
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|project_id| !project_id.is_empty())
+    {
+        return state.projects.get(project_id).map(|project| project.id);
+    }
+    let session_id = session_id?.trim();
+    if session_id.is_empty() {
+        return None;
+    }
+    let meta = crate::session_meta::load(&state.session_dir, session_id);
+    state.session_project_id(meta.as_ref())
 }
 
 async fn list_tasks(
     State(state): State<Arc<WebState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    let unassigned = match parse_query_bool(&query, "unassigned") {
+        Ok(value) => value,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
+    };
     let slots = snapshot_slots(&state);
     let mut in_memory_ids: HashSet<String> = HashSet::new();
     // (started_at, id, row) for deterministic descending sort.
     let mut rows: Vec<(u64, String, Value)> = Vec::new();
 
     for (session_key, slot) in &slots {
+        if slot.is_deleted() {
+            continue;
+        }
         let session_id = if session_key.is_empty() {
             None
         } else {
@@ -138,7 +169,15 @@ async fn list_tasks(
         .filter(|row| kind_filter.map_or(true, |k| row["kind"].as_str() == Some(k)))
         .filter(|row| status_filter.map_or(true, |s| row["status"].as_str() == Some(s)))
         .filter(|row| session_filter.map_or(true, |s| row["session_id"].as_str() == Some(s)))
-        .filter(|row| project_filter.map_or(true, |p| row["project_id"].as_str() == Some(p)))
+        .filter(|row| {
+            if unassigned {
+                // `unassigned=true` selects only tasks with no project and takes precedence
+                // over `project_id` (matching the usage / vulns / traffic APIs).
+                row["project_id"].is_null()
+            } else {
+                project_filter.map_or(true, |p| row["project_id"].as_str() == Some(p))
+            }
+        })
         .collect();
 
     Json(json!({ "tasks": tasks })).into_response()
@@ -158,11 +197,8 @@ fn merge_manifest_rows(
         .map(|manifest| {
             let interrupted = matches!(manifest.status.as_str(), "pending" | "running");
             let session_id = manifest.session_id.clone();
-            let stale_project = manifest.project_id.clone();
             let task = manifest.to_task_state(interrupted);
-            let project_id = stale_project
-                .clone()
-                .or_else(|| task_project_id(state, &task, session_id.as_deref()));
+            let project_id = task_project_id(state, &task, session_id.as_deref());
             (
                 task.start_time,
                 task.id.clone(),
@@ -179,6 +215,9 @@ struct FoundTask {
 
 fn find_task_in_slots(state: &WebState, task_id: &str) -> Option<FoundTask> {
     for (_key, slot) in snapshot_slots(state) {
+        if slot.is_deleted() {
+            continue;
+        }
         if let Some(task) = slot.tasks.get(task_id) {
             return Some(FoundTask { registry: Arc::clone(&slot.tasks), task });
         }
@@ -189,7 +228,7 @@ fn find_task_in_slots(state: &WebState, task_id: &str) -> Option<FoundTask> {
 /// Look up a historical (not in any live slot) task from its persisted Bash manifest
 /// (`<tasks_dir>/<task_id>.json`) or, when the manifest is missing, from its log file
 /// (`<tasks_dir>/<task_id>.log`). Returns `None` when neither exists.
-fn find_historical_task(task_id: &str) -> Option<TaskState> {
+pub(crate) fn find_historical_task(task_id: &str) -> Option<TaskState> {
     let dir = crate::tasks::bash_tasks_dir();
     let manifest_path = dir.join(format!("{task_id}.json"));
     if let Ok(bytes) = std::fs::read(&manifest_path)
@@ -218,7 +257,7 @@ fn find_historical_task(task_id: &str) -> Option<TaskState> {
 
 /// Session-scoped task routes require the task to belong to that session explicitly; tasks
 /// without a `session_id` are only readable through the global `/api/tasks/{id}/output` route.
-fn session_owner_matches(task: &TaskState, requested_session: Option<&str>) -> bool {
+pub(crate) fn session_owner_matches(task: &TaskState, requested_session: Option<&str>) -> bool {
     match requested_session {
         None => true,
         Some(session_id) => task.session_id.as_deref() == Some(session_id),
@@ -841,6 +880,18 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body, json!({"error": "task is not running"}));
 
+        // Session-scoped stop mirrors the global endpoint for historical tasks: the owning
+        // session gets 409 "task is not running", a different session gets 404.
+        let (status, body) = env
+            .send("POST", &format!("/api/sessions/sess-hist/tasks/{hist_id}/stop"))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, json!({"error": "task is not running"}));
+        let (status, _) = env
+            .send("POST", &format!("/api/sessions/sess-other/tasks/{hist_id}/stop"))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
         // 2. Log file without manifest: still readable globally (200), never via a session route.
         let log_only_path = tasks_dir.join(format!("{log_id}.log"));
         std::fs::write(&log_only_path, "log only output\n").unwrap();
@@ -928,5 +979,152 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["text"], "scoped output\n");
+    }
+
+    #[tokio::test]
+    async fn tasks_unassigned_filter_and_dangling_project_attribution() {
+        let env = TestEnv::new();
+        let cwd = env.dir.path().to_string_lossy().into_owned();
+        let project_a = env
+            .state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Task Project A".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd.clone()),
+            })
+            .unwrap()
+            .id;
+        let project_b = env
+            .state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Task Project B".into(),
+                description: None,
+                color: None,
+                cwd: Some(cwd.clone()),
+            })
+            .unwrap()
+            .id;
+        let default_id = env.state.projects.default_project_id();
+        assert!(default_id.is_some(), "test state has a default project");
+
+        let save_meta = |id: &str, project_id: Option<&str>| {
+            let mut meta =
+                crate::session_meta::SessionMeta::fresh(id, id, cwd.clone());
+            meta.project_id = project_id.map(str::to_string);
+            crate::session_meta::save(&env.state.session_dir, &meta).unwrap();
+        };
+        let register = |slot_session: &str, task_id: &str, explicit_project: Option<&str>| {
+            let slot = env.state.slot(slot_session);
+            let mut task = TaskState::new_agent(
+                task_id,
+                task_id,
+                "explore",
+                "test-model",
+                env.dir.path().join(format!("{task_id}.jsonl")),
+            );
+            task.status = TaskStatus::Running;
+            task.project_id = explicit_project.map(str::to_string);
+            slot.tasks.register(task);
+        };
+
+        save_meta("sess-a", Some(&project_a));
+        register("sess-a", "ag-a", None);
+        save_meta("sess-b", Some(&project_b));
+        register("sess-b", "ag-b", None);
+        // Session meta pointing at a nonexistent project -> unattributed (null), not default.
+        save_meta("sess-dangling", Some("gone-project"));
+        register("sess-dangling", "ag-dangling", None);
+        // Legacy session without a project id -> default project (compat).
+        save_meta("sess-legacy", None);
+        register("sess-legacy", "ag-legacy", None);
+        // Explicit task project that no longer exists -> unattributed.
+        register("sess-x", "ag-explicit-gone", Some("gone-project"));
+
+        let find_row = |body: &Value, id: &str| -> Value {
+            body["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == id)
+                .unwrap_or_else(|| panic!("missing task {id} in {body}"))
+                .clone()
+        };
+
+        let (status, body) = env.send("GET", "/api/tasks").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(find_row(&body, "ag-a")["project_id"], project_a.as_str());
+        assert_eq!(find_row(&body, "ag-b")["project_id"], project_b.as_str());
+        assert!(
+            find_row(&body, "ag-dangling")["project_id"].is_null(),
+            "dangling session project must be unattributed: {body}"
+        );
+        assert!(
+            find_row(&body, "ag-explicit-gone")["project_id"].is_null(),
+            "dangling explicit task project must be unattributed: {body}"
+        );
+        assert_eq!(
+            find_row(&body, "ag-legacy")["project_id"],
+            default_id.as_deref().unwrap()
+        );
+
+        // Delete project A: its session meta now has a dangling project id -> unattributed.
+        env.state.projects.delete(&project_a).unwrap();
+        let (status, body) = env.send("GET", "/api/tasks?unassigned=true").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ids: Vec<&str> = body["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .filter(|id| id.starts_with("ag-"))
+            .collect();
+        for expected in ["ag-a", "ag-dangling", "ag-explicit-gone"] {
+            assert!(ids.contains(&expected), "unassigned should include {expected}: {ids:?}");
+        }
+        assert!(!ids.contains(&"ag-b"), "assigned task must not be unassigned: {ids:?}");
+        assert!(
+            !ids.contains(&"ag-legacy"),
+            "legacy default-project task is assigned to the default project: {ids:?}"
+        );
+        let rows = body["tasks"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .all(|row| row["id"].as_str().is_none_or(|id| !id.starts_with("ag-") || row["project_id"].is_null())),
+            "unassigned=true must return only project_id=null rows: {body}"
+        );
+
+        // project_id filter still works and unassigned=true takes precedence over it.
+        let (status, body) = env.send("GET", &format!("/api/tasks?project_id={project_b}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ids: Vec<&str> = body["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .filter(|id| id.starts_with("ag-"))
+            .collect();
+        assert_eq!(ids, vec!["ag-b"]);
+        let (status, body) = env
+            .send("GET", &format!("/api/tasks?unassigned=true&project_id={project_b}"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["id"].as_str().is_some_and(|id| id.starts_with("ag-")))
+                .all(|row| row["project_id"].is_null()),
+            "unassigned=true must ignore project_id: {body}"
+        );
+        let (status, body) = env.send("GET", "/api/tasks?unassigned=maybe").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"].as_str().is_some_and(|err| err.contains("unassigned")),
+            "{body}"
+        );
     }
 }

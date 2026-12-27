@@ -97,6 +97,20 @@ where
     }
 }
 
+fn deserialize_double_option_cwd<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Null => Ok(Some(None)),
+        serde_json::Value::String(text) => Ok(Some(Some(text))),
+        other => Err(serde::de::Error::custom(format!(
+            "cwd must be a string or null, got {other}"
+        ))),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct UpdateProjectRequest {
     #[serde(default)]
@@ -105,13 +119,23 @@ struct UpdateProjectRequest {
     description: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     color: Option<Option<String>>,
-    #[serde(default)]
-    cwd: Option<String>,
+    /// Absent → unchanged; `null` or blank string → reset to the server default cwd;
+    /// a string → validated against the allowed cwd roots.
+    #[serde(default, deserialize_with = "deserialize_double_option_cwd")]
+    cwd: Option<Option<String>>,
 }
 
 /// JSON summary of a project with dynamic statistics.
 pub(crate) fn project_summary(state: &WebState, project: &Project) -> Value {
     let session_count = project_session_ids(state, &project.id).len();
+    project_summary_with_session_count(state, project, session_count)
+}
+
+fn project_summary_with_session_count(
+    state: &WebState,
+    project: &Project,
+    session_count: usize,
+) -> Value {
     let vuln_count = state.browser_pool.vuln_store().count_by_project(&project.id);
     let traffic_count = state.traffic.count_by_project(&project.id);
     json!({
@@ -127,6 +151,33 @@ pub(crate) fn project_summary(state: &WebState, project: &Project) -> Value {
         "vuln_count": vuln_count,
         "traffic_count": traffic_count,
     })
+}
+
+/// Scan the session directory once and count sessions per effective project id (O(S) instead
+/// of re-reading the directory for every project in `GET /api/projects`).
+fn session_project_counts(state: &WebState) -> HashMap<String, usize> {
+    let mut ids = BTreeSet::new();
+    if let Ok(read_dir) = std::fs::read_dir(&state.session_dir) {
+        for entry in read_dir.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let id = name
+                .strip_suffix(".meta.json")
+                .or_else(|| name.strip_suffix(".jsonl"));
+            let Some(id) = id else { continue };
+            if session::validate_session_id(id).is_err() {
+                continue;
+            }
+            ids.insert(id.to_string());
+        }
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for id in ids {
+        let meta = session_meta::load(&state.session_dir, &id);
+        if let Some(project_id) = state.session_project_id(meta.as_ref()) {
+            *counts.entry(project_id).or_insert(0) += 1;
+        }
+    }
+    counts
 }
 
 /// All session ids (transcript or meta-only) whose effective project is `project_id`.
@@ -175,12 +226,28 @@ pub(crate) fn create_session_for_project(
 }
 
 async fn list_projects(State(state): State<Arc<WebState>>) -> Response {
-    let projects = state.projects.list();
-    let rows: Vec<Value> = projects
-        .iter()
-        .map(|project| project_summary(&state, project))
-        .collect();
-    Json(json!({ "projects": rows })).into_response()
+    // Session-directory scan + per-session meta loads are blocking filesystem I/O; keep them
+    // off the async workers and scan the session directory only once for all projects.
+    match tokio::task::spawn_blocking(move || {
+        let projects = state.projects.list();
+        let counts = session_project_counts(&state);
+        let rows: Vec<Value> = projects
+            .iter()
+            .map(|project| {
+                let session_count = counts.get(&project.id).copied().unwrap_or(0);
+                project_summary_with_session_count(&state, project, session_count)
+            })
+            .collect();
+        Json(json!({ "projects": rows })).into_response()
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("project list task failed: {err}"),
+        ),
+    }
 }
 
 async fn create_project(
@@ -204,11 +271,17 @@ async fn create_project(
         color: body.color,
         cwd: Some(cwd),
     };
-    match state.projects.create(&input) {
-        Ok(project) => {
+    let projects = Arc::clone(&state.projects);
+    let created = tokio::task::spawn_blocking(move || projects.create(&input)).await;
+    match created {
+        Ok(Ok(project)) => {
             Json(json!({ "ok": true, "project": project_summary(&state, &project) })).into_response()
         }
-        Err(err) => project_error_response(err),
+        Ok(Err(err)) => project_error_response(err),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("project create task failed: {err}"),
+        ),
     }
 }
 
@@ -216,8 +289,21 @@ async fn get_project(State(state): State<Arc<WebState>>, Path(id): Path<String>)
     if let Err(response) = validate_project_id(&id) {
         return response;
     }
+    let state_for_summary = Arc::clone(&state);
     match state.projects.get(&id) {
-        Some(project) => Json(project_summary(&state, &project)).into_response(),
+        Some(project) => {
+            match tokio::task::spawn_blocking(move || {
+                Json(project_summary(&state_for_summary, &project)).into_response()
+            })
+            .await
+            {
+                Ok(response) => response,
+                Err(err) => json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("project summary task failed: {err}"),
+                ),
+            }
+        }
         None => json_error(StatusCode::NOT_FOUND, format!("project not found: {id}")),
     }
 }
@@ -234,17 +320,28 @@ async fn update_project(
         Ok(json) => json,
         Err(rejection) => return json_error(StatusCode::BAD_REQUEST, rejection.body_text()),
     };
+    // `cwd: null` and `cwd: ""` both reset the project to the server default cwd.
+    let cwd = body.cwd.map(|cwd| match cwd {
+        Some(raw) if !raw.trim().is_empty() => raw,
+        _ => String::new(),
+    });
     let patch = ProjectPatch {
         name: body.name,
         description: body.description,
         color: body.color,
-        cwd: body.cwd,
+        cwd,
     };
-    match state.projects.update(&id, &patch) {
-        Ok(project) => {
+    let projects = Arc::clone(&state.projects);
+    let updated = tokio::task::spawn_blocking(move || projects.update(&id, &patch)).await;
+    match updated {
+        Ok(Ok(project)) => {
             Json(json!({ "ok": true, "project": project_summary(&state, &project) })).into_response()
         }
-        Err(err) => project_error_response(err),
+        Ok(Err(err)) => project_error_response(err),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("project update task failed: {err}"),
+        ),
     }
 }
 
@@ -281,7 +378,21 @@ async fn delete_project(
     if state.projects.get(&id).is_none() {
         return json_error(StatusCode::NOT_FOUND, format!("project not found: {id}"));
     }
-    let session_ids = project_session_ids(&state, &id);
+    let state_for_scan = Arc::clone(&state);
+    let id_for_scan = id.clone();
+    let session_ids = match tokio::task::spawn_blocking(move || {
+        project_session_ids(&state_for_scan, &id_for_scan)
+    })
+    .await
+    {
+        Ok(ids) => ids,
+        Err(err) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("project session scan failed: {err}"),
+            )
+        }
+    };
     if !session_ids.is_empty() && !force {
         return json_error(
             StatusCode::CONFLICT,
@@ -292,7 +403,17 @@ async fn delete_project(
         );
     }
     if force && !session_ids.is_empty() {
-        // Refuse the whole operation when any session is running; no partial deletion.
+        // Ownership pre-flight: only delete sessions that still belong to this project.
+        for session_id in &session_ids {
+            if !session_owned_by_project(&state, session_id, &id) {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    format!("session {session_id} no longer belongs to project {id}"),
+                );
+            }
+        }
+        // Refuse the whole operation when any session is running or still has active
+        // background tasks; no partial deletion.
         let running: Vec<String> = {
             let sessions = state
                 .sessions
@@ -301,9 +422,9 @@ async fn delete_project(
             session_ids
                 .iter()
                 .filter(|session_id| {
-                    sessions
-                        .get(session_id.as_str())
-                        .is_some_and(|slot| slot.is_busy())
+                    sessions.get(session_id.as_str()).is_some_and(|slot| {
+                        slot.is_busy() || slot.tasks.running_count() > 0
+                    })
                 })
                 .cloned()
                 .collect()
@@ -315,6 +436,13 @@ async fn delete_project(
             );
         }
         for session_id in &session_ids {
+            // Re-check ownership immediately before each deletion.
+            if !session_owned_by_project(&state, session_id, &id) {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    format!("session {session_id} no longer belongs to project {id}"),
+                );
+            }
             if let Err(response) = delete_session_core(&state, session_id).await {
                 return response;
             }
@@ -322,9 +450,17 @@ async fn delete_project(
             let _ = state.browser_pool.stop_session(session_id).await;
         }
     }
+    // Delete the project record (atomic `projects.json` write) before any destructive data
+    // cleanup: if persisting projects.json fails, sessions/records of other projects and the
+    // associated vulnerabilities/traffic/sitemap stay untouched.
+    if let Err(err) = state.projects.delete(&id) {
+        return project_error_response(err);
+    }
+    // Stop any remaining browser instances attributed to the deleted project.
+    let _ = state.browser_pool.stop_project(&id).await;
     // Associated vulnerabilities / traffic / site-map records: by default detach them from the
     // project (move to "unattributed") so historical evidence is never silently destroyed.
-    // `purge=true` physically deletes them instead.
+    // `purge=true` physically deletes them instead (matches the removed project id only).
     let detached = if purge {
         let vulns = state.browser_pool.vuln_store().remove_by_project(&id);
         let traffic = state.traffic.remove_by_project(&id);
@@ -346,14 +482,14 @@ async fn delete_project(
             "purged": false,
         })
     };
-    match state.projects.delete(&id) {
-        Ok(()) => {
-            // Stop any remaining browser instances attributed to the deleted project.
-            let _ = state.browser_pool.stop_project(&id).await;
-            Json(json!({ "ok": true, "data": detached })).into_response()
-        }
-        Err(err) => project_error_response(err),
-    }
+    Json(json!({ "ok": true, "data": detached })).into_response()
+}
+
+/// Whether `session_id`'s effective project is still `project_id` (ownership check before
+/// force-deleting a project's sessions).
+fn session_owned_by_project(state: &WebState, session_id: &str, project_id: &str) -> bool {
+    let meta = session_meta::load(&state.session_dir, session_id);
+    state.session_project_id(meta.as_ref()).as_deref() == Some(project_id)
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1406,5 +1542,157 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "{forked_src}");
         assert_eq!(forked_src["engagement_mode"], "src", "{forked_src}");
+    }
+
+    #[tokio::test]
+    async fn patch_cwd_null_or_blank_resets_to_server_default() {
+        let dir = TempDir::new("project-api-cwd-reset");
+        let other_dir = make_dir(&dir, "other-cwd");
+        let state = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+        let app = crate::web::router(Arc::clone(&state));
+
+        // System/root cwd is rejected on create.
+        let (st, body) = send(
+            &app,
+            post_json("/api/projects", json!({"name": "root", "cwd": "/"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+        let project = create_project(&app, "A", Some(&other_dir)).await;
+        let project_id = project["id"].as_str().unwrap().to_string();
+        assert_eq!(project["cwd"], other_dir.display().to_string());
+        let existing = create_project_session(&app, &project_id).await;
+        let existing_id = existing["id"].as_str().unwrap().to_string();
+        assert_eq!(existing["cwd"], other_dir.display().to_string());
+
+        // `cwd: null` resets the project to the server default cwd ("" sentinel); existing
+        // session meta keeps its own cwd.
+        let (st, patched) = send(
+            &app,
+            patch_json(&format!("/api/projects/{project_id}"), json!({"cwd": null})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+        assert_eq!(patched["project"]["cwd"], "");
+        assert_eq!(state.projects.get(&project_id).unwrap().cwd, "");
+        assert_eq!(
+            session_meta::load(&state.session_dir, &existing_id).unwrap().cwd,
+            other_dir.display().to_string()
+        );
+        let newer = create_project_session(&app, &project_id).await;
+        assert_eq!(newer["cwd"], dir.path().display().to_string());
+
+        // A valid cwd can be set again, and a blank string also resets to default.
+        let (st, patched) = send(
+            &app,
+            patch_json(
+                &format!("/api/projects/{project_id}"),
+                json!({"cwd": other_dir.to_string_lossy()}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+        assert_eq!(patched["project"]["cwd"], other_dir.display().to_string());
+        let (st, patched) = send(
+            &app,
+            patch_json(&format!("/api/projects/{project_id}"), json!({"cwd": ""})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+        assert_eq!(patched["project"]["cwd"], "");
+
+        // Clearing an unrelated field leaves cwd unchanged (absent cwd ≠ null).
+        let (st, patched) = send(
+            &app,
+            patch_json(
+                &format!("/api/projects/{project_id}"),
+                json!({"cwd": other_dir.to_string_lossy(), "description": "d"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+        let (st, patched) = send(
+            &app,
+            patch_json(&format!("/api/projects/{project_id}"), json!({"name": "A2"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+        assert_eq!(patched["project"]["cwd"], other_dir.display().to_string());
+
+        // Wrong JSON type and disallowed cwd targets are rejected with 400.
+        for body in [json!({"cwd": 123}), json!({"cwd": "/"}), json!({"cwd": "relative"})] {
+            let (st, resp) = send(
+                &app,
+                patch_json(&format!("/api/projects/{project_id}"), body.clone()),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{body}: {resp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn force_delete_refuses_active_background_tasks_and_stays_scoped_to_project() {
+        let dir = TempDir::new("project-api-delete-scope");
+        let dir_a = make_dir(&dir, "cwd-a");
+        let dir_b = make_dir(&dir, "cwd-b");
+        let state = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+        let app = crate::web::router(Arc::clone(&state));
+
+        let project_a = create_project(&app, "A", Some(&dir_a)).await;
+        let project_a_id = project_a["id"].as_str().unwrap().to_string();
+        let project_b = create_project(&app, "B", Some(&dir_b)).await;
+        let project_b_id = project_b["id"].as_str().unwrap().to_string();
+        let session_a = create_project_session(&app, &project_a_id).await;
+        let session_a_id = session_a["id"].as_str().unwrap().to_string();
+
+        // An active background task blocks force deletion with the same 409 contract and
+        // leaves everything intact.
+        let slot = state.slot(&session_a_id);
+        let mut task = crate::tasks::TaskState::new_agent(
+            "bg-task-1",
+            "background work",
+            "explore",
+            "test-model",
+            dir.path().join("bg-task-1.jsonl"),
+        );
+        task.status = crate::tasks::TaskStatus::Running;
+        slot.tasks.register(task);
+        let (st, body) = send(
+            &app,
+            delete(&format!("/api/projects/{project_a_id}?force=true")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        let err = body["error"].as_str().unwrap();
+        assert!(
+            err.starts_with("session is already running: ") && err.contains(&session_a_id),
+            "{err}"
+        );
+        assert!(state.projects.get(&project_a_id).is_some());
+        assert!(session_meta::load(&state.session_dir, &session_a_id).is_some());
+
+        // Deleting another project with force never touches A's session.
+        let (st, body) = send(
+            &app,
+            delete(&format!("/api/projects/{project_b_id}?force=true&purge=true")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(state.projects.get(&project_b_id).is_none());
+        assert!(state.projects.get(&project_a_id).is_some());
+        assert!(session_meta::load(&state.session_dir, &session_a_id).is_some());
+
+        // Once the background task is terminal, force deletion succeeds.
+        slot.tasks.kill("bg-task-1");
+        assert_eq!(slot.tasks.running_count(), 0);
+        let (st, body) = send(
+            &app,
+            delete(&format!("/api/projects/{project_a_id}?force=true")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(state.projects.get(&project_a_id).is_none());
+        assert!(session_meta::load(&state.session_dir, &session_a_id).is_none());
     }
 }

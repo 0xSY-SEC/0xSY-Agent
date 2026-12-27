@@ -35,12 +35,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Maximum number of records kept in the ledger (applied on startup load).
+/// Maximum number of records kept in the ledger (enforced at startup and at runtime).
 pub const MAX_RECORDS: usize = 200_000;
-/// Retention window in days (applied on startup load).
+/// Retention window in days (enforced at startup and at runtime).
 pub const RETENTION_DAYS: u64 = 365;
+/// Check retention/count limits every N appended records at runtime.
+pub const PRUNE_CHECK_EVERY: u64 = 512;
+/// Also check retention at least once per hour while the process is running.
+pub const PRUNE_INTERVAL_MS: u64 = 60 * 60 * 1000;
+/// Runtime count-prune slack: only rewrite the ledger once the in-memory length exceeds
+/// `MAX_RECORDS + PRUNE_COUNT_SLACK`, then trim back to `MAX_RECORDS`.
+pub const PRUNE_COUNT_SLACK: usize = 2048;
 /// Top-N cap for `by_session` / `by_agent` in [`UsageOverview`].
 pub const TOP_GROUP_LIMIT: usize = 100;
 /// Day boundary timezone offset used by `by_day` (UTC+8).
@@ -399,6 +406,10 @@ pub struct UsageStore {
     write_lock: Mutex<()>,
     /// Background JSONL writer (lazily created in [`UsageStore::new`]).
     writer: Option<UsageWriter>,
+    /// Records appended since the last runtime prune check.
+    appends_since_prune: AtomicU64,
+    /// Timestamp (ms) of the last runtime prune check.
+    last_prune_ms: AtomicU64,
 }
 
 struct UsageWriter {
@@ -408,6 +419,8 @@ struct UsageWriter {
 
 enum WriterMsg {
     Line(String),
+    /// Replace the whole ledger with a pruned snapshot (serialized JSONL content).
+    Rewrite(String),
     Flush(mpsc::SyncSender<()>),
     Shutdown(mpsc::SyncSender<()>),
 }
@@ -422,11 +435,14 @@ impl UsageStore {
     pub fn new(path: PathBuf) -> Self {
         let (records, needs_rewrite) = load_records(&path);
         let writer = spawn_writer(path.clone());
+        let now = current_ts_ms();
         let store = Self {
             path,
             records: RwLock::new(records),
             write_lock: Mutex::new(()),
             writer,
+            appends_since_prune: AtomicU64::new(0),
+            last_prune_ms: AtomicU64::new(now),
         };
         store.prune_on_startup(needs_rewrite);
         store
@@ -482,12 +498,77 @@ impl UsageStore {
             }
         };
         // Memory is updated synchronously so the record is immediately queryable; disk
-        // persistence is handed off to the background writer thread.
-        self.records
+        // persistence is handed off to the background writer thread. While holding the
+        // records write lock we also check runtime retention thresholds; if pruning drops
+        // anything we enqueue a single atomic rewrite (ordered before later appends) and skip
+        // the individual line append for this record.
+        let mut records = self
+            .records
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(record);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        records.push(record);
+        let now = current_ts_ms();
+        let appends = self.appends_since_prune.fetch_add(1, Ordering::Relaxed) + 1;
+        let due_count = appends >= PRUNE_CHECK_EVERY;
+        let due_time = now.saturating_sub(self.last_prune_ms.load(Ordering::Relaxed))
+            >= PRUNE_INTERVAL_MS;
+        let runtime_limit = MAX_RECORDS.saturating_add(PRUNE_COUNT_SLACK);
+        let over_cap = records.len() > runtime_limit;
+        if due_count || due_time || over_cap {
+            self.appends_since_prune.store(0, Ordering::Relaxed);
+            self.last_prune_ms.store(now, Ordering::Relaxed);
+            let target_max = if over_cap { MAX_RECORDS } else { runtime_limit };
+            if prune_records(&mut records, now, target_max, RETENTION_DAYS) {
+                match serialize_jsonl(&records) {
+                    Ok(content) => {
+                        let remaining = records.len();
+                        // Enqueue while still holding `records` so no later append can race
+                        // ahead of the snapshot replace in the writer queue.
+                        self.enqueue_rewrite(content);
+                        tracing::info!(
+                            remaining,
+                            path = %self.path.display(),
+                            "pruned usage store at runtime"
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "failed to serialize pruned usage store; keeping append");
+                    }
+                }
+            }
+        }
+        drop(records);
         self.enqueue_line(line);
+    }
+
+    fn enqueue_rewrite(&self, content: String) {
+        if let Some(writer) = &self.writer {
+            let sent = {
+                let tx = writer
+                    .tx
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                tx.send(WriterMsg::Rewrite(content))
+            };
+            match sent {
+                Ok(()) => return,
+                Err(mpsc::SendError(WriterMsg::Rewrite(content))) => self.rewrite_sync(&content),
+                Err(_) => return,
+            }
+        } else {
+            self.rewrite_sync(&content);
+        }
+    }
+
+    fn rewrite_sync(&self, content: &str) {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Err(err) = write_atomic(&self.path, content.as_bytes()) {
+            tracing::warn!(%err, path = %self.path.display(), "failed to rewrite usage record");
+        }
     }
 
     fn enqueue_line(&self, line: String) {
@@ -650,10 +731,11 @@ impl UsageStore {
                 session.title = Some(title.to_string());
                 session.title_ts_ms = record.ts_ms;
             }
-            if session.project_id.is_none() {
-                if let Some(project_id) = opt_non_blank(&record.project_id) {
-                    session.project_id = Some(project_id.to_string());
-                }
+            if let Some(project_id) = opt_non_blank(&record.project_id)
+                && (session.project_id.is_none() || record.ts_ms >= session.project_ts_ms)
+            {
+                session.project_id = Some(project_id.to_string());
+                session.project_ts_ms = record.ts_ms;
             }
 
             // by agent
@@ -926,13 +1008,22 @@ impl UsageStore {
         out.push('\u{feff}');
         out.push_str(CSV_HEADER);
         out.push_str("\r\n");
-        for record in self.query_all(filter) {
-            let project = project_name(&record)
+        // Sort borrowed references instead of cloning every matching record (CSV export can
+        // span the whole ledger); stable sort keeps equal-ts newest-appended-first order.
+        let records = self.records.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut matched: Vec<&UsageRecord> = records
+            .iter()
+            .rev()
+            .filter(|record| matches_filter(record, filter))
+            .collect();
+        matched.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms));
+        for record in matched {
+            let project = project_name(record)
                 .filter(|name| !name.trim().is_empty())
                 .or_else(|| opt_non_blank(&record.project_name).map(str::to_string))
                 .or_else(|| opt_non_blank(&record.project_id).map(str::to_string))
                 .unwrap_or_default();
-            let session = session_title(&record)
+            let session = session_title(record)
                 .filter(|title| !title.trim().is_empty())
                 .or_else(|| opt_non_blank(&record.session_title).map(str::to_string))
                 .or_else(|| opt_non_blank(&record.session_id).map(str::to_string))
@@ -941,8 +1032,8 @@ impl UsageStore {
                 record.ts_ms.to_string(),
                 project,
                 session,
-                effective_agent_id(&record).to_string(),
-                effective_agent_type(&record).to_string(),
+                effective_agent_id(record).to_string(),
+                effective_agent_type(record).to_string(),
                 record.source.as_str().to_string(),
                 record.model.clone(),
                 record.provider.clone(),
@@ -1006,6 +1097,15 @@ fn spawn_writer(path: PathBuf) -> Option<UsageWriter> {
                                 %err,
                                 path = %thread_path.display(),
                                 "failed to append usage record"
+                            );
+                        }
+                    }
+                    WriterMsg::Rewrite(content) => {
+                        if let Err(err) = write_atomic(&thread_path, content.as_bytes()) {
+                            tracing::warn!(
+                                %err,
+                                path = %thread_path.display(),
+                                "failed to rewrite usage record"
                             );
                         }
                     }
@@ -1092,6 +1192,7 @@ struct SessionAcc {
     title: Option<String>,
     title_ts_ms: u64,
     project_id: Option<String>,
+    project_ts_ms: u64,
     models: BTreeSet<String>,
 }
 
@@ -1333,8 +1434,9 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Atomic rewrite: unique sibling temp file + rename (with a remove-then-rename retry for
-/// platforms where renaming over an existing file fails).
+/// Atomic rewrite: unique sibling temp file + rename. Rename is retried a few times on
+/// transient failures (Windows can reject replacing an open file); the destination is never
+/// deleted, so a failed write leaves the previous ledger intact.
 fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -1345,23 +1447,28 @@ fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(format!(".{}.{}.tmp", std::process::id(), counter));
     let tmp = path.with_file_name(tmp_name);
-    fs::write(&tmp, content)?;
-    match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = fs::remove_file(path);
-            match fs::rename(&tmp, path) {
-                Ok(()) => Ok(()),
-                Err(err) => {
-                    let _ = fs::remove_file(&tmp);
-                    Err(err)
+    if let Err(err) = fs::write(&tmp, content) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    const ATTEMPTS: u32 = 5;
+    let mut last_err = None;
+    for attempt in 0..ATTEMPTS {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(5 * u64::from(attempt + 1)));
                 }
             }
         }
     }
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
 }
 
-fn rewrite_jsonl(path: &Path, records: &[UsageRecord]) -> std::io::Result<()> {
+fn serialize_jsonl(records: &[UsageRecord]) -> std::io::Result<String> {
     let mut content = String::new();
     for record in records {
         let line = serde_json::to_string(record)
@@ -1369,6 +1476,11 @@ fn rewrite_jsonl(path: &Path, records: &[UsageRecord]) -> std::io::Result<()> {
         content.push_str(&line);
         content.push('\n');
     }
+    Ok(content)
+}
+
+fn rewrite_jsonl(path: &Path, records: &[UsageRecord]) -> std::io::Result<()> {
+    let content = serialize_jsonl(records)?;
     write_atomic(path, content.as_bytes())
 }
 
@@ -2541,6 +2653,106 @@ mod tests {
         let overview = store.overview(&UsageFilter::default());
         assert_eq!(overview.by_project[0].project_id, None);
         assert_eq!(overview.by_agent[0].agent_id, "unknown");
+    }
+
+    #[test]
+    fn write_atomic_failure_never_deletes_destination_and_cleans_temp() {
+        let dir = TempDir::new("usage-atomic-failure");
+        let target = dir.path().join("usage.jsonl");
+        // A directory at the destination makes rename fail on every platform.
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("keep"), b"keep").unwrap();
+        assert!(write_atomic(&target, b"new content").is_err());
+        assert!(target.is_dir(), "destination must never be deleted on rename failure");
+        assert_eq!(fs::read(target.join("keep")).unwrap(), b"keep");
+        let leftovers: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp file cleaned up: {leftovers:?}");
+    }
+
+    #[test]
+    fn runtime_prune_drops_old_records_on_interval_and_count_triggers() {
+        // Interval trigger: last prune was over an hour ago.
+        let dir = TempDir::new("usage-runtime-prune-time");
+        let (path, store) = store_in(&dir);
+        let now = current_ts_ms();
+        let mut old = base_record(now.saturating_sub(400 * MS_PER_DAY));
+        old.id = "old-interval".into();
+        store.append_record(old);
+        store.flush();
+        store.last_prune_ms.store(now.saturating_sub(PRUNE_INTERVAL_MS + 1), Ordering::Relaxed);
+        store.appends_since_prune.store(0, Ordering::Relaxed);
+        let mut fresh = base_record(now);
+        fresh.id = "fresh-interval".into();
+        store.append_record(fresh);
+        store.flush();
+        assert_eq!(store.query(&UsageFilter::default(), 0, 10).total, 1);
+        assert_eq!(store.query(&UsageFilter::default(), 0, 10).items[0].id, "fresh-interval");
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("fresh-interval"), "{content}");
+        assert!(!content.contains("old-interval"), "expired record rewritten out: {content}");
+        assert_eq!(content.lines().count(), 1);
+
+        // Count trigger: PRUNE_CHECK_EVERY appends since the last check.
+        let dir = TempDir::new("usage-runtime-prune-count");
+        let (path, store) = store_in(&dir);
+        let mut old = base_record(now.saturating_sub(400 * MS_PER_DAY));
+        old.id = "old-count".into();
+        store.append_record(old);
+        store.flush();
+        store.last_prune_ms.store(now, Ordering::Relaxed);
+        store.appends_since_prune.store(PRUNE_CHECK_EVERY - 1, Ordering::Relaxed);
+        let mut fresh = base_record(now);
+        fresh.id = "fresh-count".into();
+        store.append_record(fresh);
+        store.flush();
+        assert_eq!(store.query(&UsageFilter::default(), 0, 10).total, 1);
+        assert_eq!(store.query(&UsageFilter::default(), 0, 10).items[0].id, "fresh-count");
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("fresh-count"), "{content}");
+        assert!(!content.contains("old-count"), "{content}");
+    }
+
+    #[test]
+    fn overview_by_session_project_id_uses_latest_attribution() {
+        let dir = TempDir::new("usage-session-latest-project");
+        let (_, store) = store_in(&dir);
+        // Insert oldest first so a "first non-empty wins" grouping would pick p1.
+        let mut old = base_record(1_000);
+        old.id = "old".into();
+        old.session_id = Some("s1".into());
+        old.project_id = Some("p1".into());
+        old.project_name = Some("Old".into());
+        let mut newer = base_record(2_000);
+        newer.id = "new".into();
+        newer.session_id = Some("s1".into());
+        newer.project_id = Some("p2".into());
+        newer.project_name = Some("New".into());
+        let mut latest_unassigned = base_record(3_000);
+        latest_unassigned.id = "latest".into();
+        latest_unassigned.session_id = Some("s1".into());
+        latest_unassigned.project_id = None;
+        latest_unassigned.project_name = None;
+        // Another session seeded newest-first must keep the newest attribution too.
+        let mut s2_newest = base_record(2_500);
+        s2_newest.id = "s2-new".into();
+        s2_newest.session_id = Some("s2".into());
+        s2_newest.project_id = Some("p3".into());
+        let mut s2_older = base_record(1_500);
+        s2_older.id = "s2-old".into();
+        s2_older.session_id = Some("s2".into());
+        s2_older.project_id = Some("p4".into());
+        seed(&store, vec![old, newer, latest_unassigned, s2_newest, s2_older]);
+
+        let overview = store.overview(&UsageFilter::default());
+        let s1 = overview.by_session.iter().find(|s| s.session_id.as_deref() == Some("s1")).unwrap();
+        assert_eq!(s1.project_id.as_deref(), Some("p2"), "latest dated attribution wins");
+        let s2 = overview.by_session.iter().find(|s| s.session_id.as_deref() == Some("s2")).unwrap();
+        assert_eq!(s2.project_id.as_deref(), Some("p3"), "older record cannot override newer attribution");
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! * Timeouts fail the call with `BrowserError::Timeout` and kill the hung sidecar so the next
 //!   call restarts it cleanly.
 
-use crate::browser::client::{SidecarClient, SidecarLaunch};
+use crate::browser::client::{SidecarClient, SidecarLaunch, is_soft_timeout_method};
 use crate::browser::{BrowserError, BrowserStatus, resolve_browser_dir, resolve_python_bin};
 use crate::config::{Config, DEFAULT_BROWSER_START_TIMEOUT_MS, DEFAULT_BROWSER_TIMEOUT_MS};
 use crate::traffic::{TrafficConfig, TrafficStore};
@@ -183,6 +183,12 @@ pub struct BrowserManager {
     last_used_ms: std::sync::atomic::AtomicU64,
     screencast_subs: std::sync::atomic::AtomicUsize,
     tabs_snapshot: Arc<StdMutex<Vec<Value>>>,
+    /// In-flight request counter (`request` / `ensure_running`); the pool's idle sweeper skips
+    /// instances with `in_flight > 0` so long actions are never mistaken for idle.
+    in_flight: std::sync::atomic::AtomicUsize,
+    /// Set once the pool has evicted/stopped this instance; new requests are rejected so a
+    /// request racing the sweep cannot restart Chrome on an instance that is being removed.
+    stopping: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for BrowserManager {
@@ -219,6 +225,8 @@ impl BrowserManager {
             last_used_ms: std::sync::atomic::AtomicU64::new(crate::traffic::now_unix_ms()),
             screencast_subs: std::sync::atomic::AtomicUsize::new(0),
             tabs_snapshot: Arc::new(StdMutex::new(Vec::new())),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            stopping: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -296,6 +304,60 @@ impl BrowserManager {
 
     pub fn touch_last_used(&self) {
         self.last_used_ms.store(crate::traffic::now_unix_ms(), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Number of requests currently executing on this manager.
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Reject new requests (called by the pool before removing/stopping an instance).
+    pub fn mark_stopping(&self) {
+        self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn clear_stopping(&self) {
+        self.stopping.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Atomically mark this instance as stopping only when it has no in-flight requests.
+    /// Ordering pairs with [`InFlightGuard`]: a concurrent `begin_in_flight` either observes
+    /// `stopping=true` and backs out, or this sees `in_flight>0` and rolls back.
+    pub fn try_mark_stopping_if_idle(&self) -> bool {
+        if self
+            .stopping
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        if self.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            self.stopping.store(false, std::sync::atomic::Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// RAII in-flight request guard; dropping it decrements the counter and refreshes
+    /// `last_used_ms` (requests count as activity until completion, not only at start).
+    fn begin_in_flight(&self) -> Result<InFlightGuard<'_>, BrowserError> {
+        self.in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            self.in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(BrowserError::Rpc(
+                "browser instance is stopping/evicted; retry to use a fresh instance".to_string(),
+            ));
+        }
+        Ok(InFlightGuard { manager: self })
     }
 
     pub fn last_used_ms(&self) -> u64 {
@@ -381,6 +443,7 @@ impl BrowserManager {
     }
 
     pub async fn ensure_running(&self) -> Result<(), BrowserError> {
+        let _guard = self.begin_in_flight()?;
         self.touch_last_used();
         let mut inner = self.inner.lock().await;
         self.ensure_started(&mut inner).await
@@ -424,7 +487,8 @@ impl BrowserManager {
                 _ => Duration::from_secs(105),
             },
             "state" => Duration::from_secs(75),
-            "view" => Duration::from_secs(40),
+            // Aligned with the sidecar view RPC budget (20s write / 4s state + grace).
+            "view" => Duration::from_secs(25),
             "takeover" => Duration::from_secs(35),
             "start" => self.config.start_timeout,
             "bindings" | "ping" | "screencast_stop" => Duration::from_secs(10),
@@ -444,7 +508,6 @@ impl BrowserManager {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, BrowserError> {
-        self.touch_last_used();
         if method == "act" && self.control_mode() == "human" {
             let action = params.get("action").and_then(Value::as_str).unwrap_or("");
             if action != "get_state" {
@@ -455,6 +518,10 @@ impl BrowserManager {
             }
         }
         let timeout = timeout.unwrap_or_else(|| self.effective_timeout(method, &params));
+        // Count this request as in-flight until it finishes (RAII): the pool idle sweeper
+        // skips instances with in-flight work and `last_used_ms` is refreshed on completion.
+        let _in_flight = self.begin_in_flight()?;
+        self.touch_last_used();
         let client = {
             let mut inner = self.inner.lock().await;
             self.ensure_started(&mut inner).await?;
@@ -472,6 +539,16 @@ impl BrowserManager {
             Err(first_err) => {
                 if !matches!(first_err, BrowserError::Transport(_)) {
                     if matches!(first_err, BrowserError::Timeout { .. }) {
+                        if is_soft_timeout_method(method) {
+                            // View/input control RPCs: do not terminate the sidecar (and Chrome
+                            // shared by other owners). Ask the sidecar to stop loading / cancel
+                            // and keep the browser alive.
+                            let cancel_client = Arc::clone(&client);
+                            let _ = cancel_client
+                                .request("cancel", json!({}), Duration::from_secs(2))
+                                .await;
+                            return Err(first_err);
+                        }
                         // Last-resort hard timeout (sidecar wedged past its own budget): drop the
                         // client so the next call starts a clean sidecar/Chrome.
                         let mut inner = self.inner.lock().await;
@@ -830,6 +907,21 @@ impl BrowserManager {
                 Err(BrowserError::Transport(msg))
             }
         }
+    }
+}
+
+/// RAII in-flight request guard; decrements the manager's counter and refreshes `last_used_ms`
+/// when the request completes (success, error or cancellation).
+pub struct InFlightGuard<'a> {
+    manager: &'a BrowserManager,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.manager
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.manager.touch_last_used();
     }
 }
 

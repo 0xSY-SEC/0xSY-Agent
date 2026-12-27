@@ -31,11 +31,15 @@
 //! to invoke them through the `skill` tool, which runs the forked subagent path.
 
 use crate::core::context::AgentContext;
+use crate::hooks::HookRunner;
+use crate::permissions::{PermissionChecker, PermissionDecision, PermissionPrompter};
 use crate::skills::definition::{SkillContext, SkillDefinition};
 use crate::skills::registry::SkillRegistry;
+use crate::tools::contract::ToolContext;
 use crate::traffic::proxy::{ShellTraffic, TrafficProxy, apply_proxy_env};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
@@ -106,6 +110,59 @@ const MAX_STDERR_SUMMARY_CHARS: usize = 200;
 /// How long to wait for the stdout/stderr pipes to close after the shell exits.
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Permission + hook policy applied to embedded shell commands (`` !`<command>` ``) when a
+/// skill is invoked through the `skill` tool inside an agent loop. Each embedded command is
+/// authorized as a `bash` tool call (PreToolUse hooks + `bash(...)` permission rules + mode)
+/// before it runs, so `deny bash(rm:*)` also blocks `rm` inside a skill.
+#[derive(Clone)]
+pub struct EmbeddedShellPolicy {
+    permissions: Arc<PermissionChecker>,
+    prompter: Arc<dyn PermissionPrompter>,
+    hooks: Arc<HookRunner>,
+    tool_ctx: ToolContext,
+}
+
+impl std::fmt::Debug for EmbeddedShellPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddedShellPolicy").finish_non_exhaustive()
+    }
+}
+
+impl EmbeddedShellPolicy {
+    /// Build the policy from a tool context carrying a parent-agent snapshot. Returns `None`
+    /// outside an agent loop (standalone tool tests / slash commands), where no permission
+    /// or hook configuration exists.
+    pub fn from_tool_ctx(ctx: &ToolContext) -> Option<Self> {
+        let parent = ctx.parent_agent.as_ref()?;
+        Some(Self {
+            permissions: Arc::clone(&parent.permissions),
+            prompter: Arc::clone(&parent.prompter),
+            hooks: Arc::clone(&parent.hooks),
+            tool_ctx: ctx.clone(),
+        })
+    }
+
+    async fn authorize(&self, command: &str) -> Result<(), String> {
+        let bash = crate::tools::bash::BashTool::new();
+        let input = serde_json::json!({ "command": command });
+        let pre = self
+            .hooks
+            .run_pre_tool_use("bash", &input, &self.tool_ctx.cwd)
+            .await;
+        if let Some(reason) = pre.blocking {
+            return Err(format!("blocked by PreToolUse hook: {}", reason.trim()));
+        }
+        match self
+            .permissions
+            .evaluate(&bash, &input, &self.tool_ctx, self.prompter.as_ref())
+        {
+            PermissionDecision::Allow => Ok(()),
+            PermissionDecision::Deny(reason) => Err(format!("permission denied: {reason}")),
+            PermissionDecision::Ask(reason) => Err(format!("permission required: {reason}")),
+        }
+    }
+}
+
 /// Expand `skill.body` with `args` (arguments only; embedded shell commands are left as-is).
 /// Use [`expand_skill_with_shell`] to also execute `` !`<command>` `` fragments.
 pub fn expand_skill(skill: &SkillDefinition, args: Option<&str>) -> String {
@@ -129,7 +186,20 @@ pub async fn expand_skill_with_shell_with_traffic(
     cwd: &Path,
     traffic: Option<&ShellTraffic>,
 ) -> String {
-    expand_text_with_shell(&skill.body, args, cwd, SHELL_EMBED_TIMEOUT, traffic).await
+    expand_skill_with_shell_guarded(skill, args, cwd, traffic, None).await
+}
+
+/// Like [`expand_skill_with_shell_with_traffic`] but authorizes every embedded shell
+/// command through `policy` (bash permission rules + PreToolUse hooks) before running it.
+/// Blocked commands are replaced with a `[shell command blocked: ...]` marker.
+pub async fn expand_skill_with_shell_guarded(
+    skill: &SkillDefinition,
+    args: Option<&str>,
+    cwd: &Path,
+    traffic: Option<&ShellTraffic>,
+    policy: Option<&EmbeddedShellPolicy>,
+) -> String {
+    expand_text_with_shell(&skill.body, args, cwd, SHELL_EMBED_TIMEOUT, traffic, policy).await
 }
 
 /// Resolve `input` as a user slash invocation (`/<name> [args]`).
@@ -285,10 +355,40 @@ fn expand_arguments(body: &str, args: Option<&str>) -> String {
     out
 }
 
-/// Single-quote `value` for a POSIX shell (or `cmd`-compatible simple literal): the result
-/// is always one literal word, with embedded single quotes escaped as `'\''`.
+/// Quote `value` as one literal word for the current platform shell.
 fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+    shell_quote_for(value, cfg!(windows))
+}
+
+/// Platform-aware argument quoting for embedded shell commands.
+///
+/// * POSIX shells: wrap in single quotes, escaping embedded `'` as `'\''` (the result is
+///   always one literal word; no `$`, backtick or `;` expansion).
+/// * Windows `cmd.exe`: single quotes are NOT quoting characters, so a POSIX-quoted value
+///   such as `'x & whoami'` would execute `whoami`. cmd values are instead wrapped in double
+///   quotes, where `& | < > ^ ( )` are literal, embedded `"` is doubled (keeps quote parity so
+///   no metacharacter can escape the quoted region), and control characters that could
+///   terminate/append a command (`\r`, `\n`, NUL) are replaced with spaces.
+fn shell_quote_for(value: &str, windows: bool) -> String {
+    if windows {
+        quote_windows_cmd(value)
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn quote_windows_cmd(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\"\""),
+            '\r' | '\n' | '\0' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Expand `$ARGUMENTS` / `${ARGUMENTS}` / `$1`..`$9` / `${1}`..`${9}` inside an embedded shell
@@ -432,6 +532,7 @@ async fn expand_text_with_shell(
     cwd: &Path,
     timeout: Duration,
     traffic: Option<&ShellTraffic>,
+    policy: Option<&EmbeddedShellPolicy>,
 ) -> String {
     let chars: Vec<char> = body.chars().collect();
     let fences = find_fenced_code_ranges(&chars);
@@ -468,7 +569,7 @@ async fn expand_text_with_shell(
             pending.clear();
             if !command.is_empty() {
                 let command = expand_shell_command_arguments(command, args);
-                out.push_str(&run_shell_embedding(&command, cwd, timeout, args, traffic).await);
+                out.push_str(&run_shell_embedding(&command, cwd, timeout, args, traffic, policy).await);
             }
             i = close + 1;
             last_embed_end = Some(i);
@@ -662,7 +763,13 @@ async fn run_shell_embedding(
     timeout: Duration,
     args: Option<&str>,
     traffic: Option<&ShellTraffic>,
+    policy: Option<&EmbeddedShellPolicy>,
 ) -> String {
+    if let Some(policy) = policy
+        && let Err(reason) = policy.authorize(command).await
+    {
+        return format!("[shell command blocked: {reason}]");
+    }
     match run_embedded_shell_with_args(command, cwd, timeout, args, traffic).await {
         Ok(stdout) => stdout,
         Err(marker) => marker,
@@ -772,7 +879,9 @@ fn shell_command(
     #[cfg(windows)]
     let mut cmd = {
         let mut cmd = tokio::process::Command::new("cmd");
-        cmd.arg("/C").arg(command);
+        // /D disables AutoRun commands; /V:OFF disables delayed `!VAR!` expansion so
+        // arguments containing `!` are literal.
+        cmd.arg("/D").arg("/V:OFF").arg("/C").arg(command);
         cmd
     };
     let raw_args = args.unwrap_or("").trim();
@@ -937,6 +1046,34 @@ mod tests {
         assert_eq!(split_arguments("  \"\"  x  "), vec!["", "x"]);
         assert_eq!(split_arguments("\"a \\\"b\\\"\""), vec!["a \"b\""]);
         assert!(split_arguments("   ").is_empty());
+    }
+
+    #[test]
+    fn windows_cmd_quoting_neutralizes_command_separators() {
+        // POSIX quoting keeps single quotes (not treated as quoting by cmd.exe).
+        assert_eq!(shell_quote_for("x & whoami & rem ", false), "'x & whoami & rem '");
+
+        // Windows quoting wraps in double quotes where & | < > are literal, doubles embedded
+        // quotes so no metacharacter can escape the quoted region, and strips CR/LF/NUL.
+        let quoted = shell_quote_for("x & whoami & rem ", true);
+        assert_eq!(quoted, "\"x & whoami & rem \"");
+        assert!(quoted.starts_with('"') && quoted.ends_with('"'));
+
+        let tricky = shell_quote_for("a\" & whoami & \"b", true);
+        assert_eq!(tricky, "\"a\"\" & whoami & \"\"b\"");
+        // Every `&` sits inside an even quote region: count quotes before each `&`.
+        for (idx, _) in tricky.match_indices('&') {
+            let quotes_before = tricky[..idx].matches('"').count();
+            assert_eq!(quotes_before % 2, 1, "ampersand at {idx} must be inside quotes: {tricky}");
+        }
+
+        let multiline = shell_quote_for("line1\r\nline2\0", true);
+        assert_eq!(multiline, "\"line1  line2 \"");
+        assert!(!multiline.contains('\n') && !multiline.contains('\r'));
+
+        // Plain arguments keep their value.
+        assert_eq!(shell_quote_for("hello world", true), "\"hello world\"");
+        assert_eq!(shell_quote_for("it's", true), "\"it's\"");
     }
 
     #[test]

@@ -162,7 +162,7 @@ export const ChatComposer = React.memo(function ChatComposer({
         event.preventDefault();
         submit();
       }}
-      className="rounded-2xl border bg-card shadow-sm transition-[border-color,box-shadow] focus-within:border-ring/70 focus-within:ring-[3px] focus-within:ring-ring/20"
+      className="glass rounded-[18px] transition-[border-color,box-shadow] focus-within:border-ring/70 focus-within:ring-[3px] focus-within:ring-ring/20"
     >
       <input
         ref={fileInputRef}
@@ -184,13 +184,13 @@ export const ChatComposer = React.memo(function ChatComposer({
             <Button
               type="button"
               variant="ghost"
-              size="icon-xs"
+              size="icon-sm"
               disabled={isDisabled || !onAddFiles}
               onClick={() => fileInputRef.current?.click()}
               title="添加图片或文件（支持粘贴/拖拽）"
               aria-label="添加图片或文件（支持粘贴/拖拽）"
               data-testid="attach-file-button"
-              className="shrink-0 text-muted-foreground hover:text-foreground"
+              className="size-8 shrink-0 text-muted-foreground hover:text-foreground"
             >
               <Paperclip />
             </Button>
@@ -225,7 +225,7 @@ export const ChatComposer = React.memo(function ChatComposer({
                 data-filename={att.file.name}
                 title={isError ? att.error || "上传失败" : att.file.name}
                 className={cn(
-                  "group/att relative flex max-w-[210px] items-center gap-2 rounded-lg border bg-muted/30 p-1.5 pr-7 text-xs transition-colors",
+                  "group/att relative flex max-w-[210px] items-center gap-2 rounded-lg border bg-muted/30 p-1.5 pr-8 text-xs transition-colors",
                   isError && "border-destructive/60 bg-destructive/5",
                 )}
               >
@@ -268,9 +268,9 @@ export const ChatComposer = React.memo(function ChatComposer({
                   aria-label={`移除附件 ${att.file.name}`}
                   title="移除附件"
                   data-testid="remove-attachment"
-                  className="absolute top-1 right-1 flex size-4 items-center justify-center rounded-full bg-background/80 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  className="absolute top-0.5 right-0.5 flex size-6 items-center justify-center rounded-full bg-background/80 text-muted-foreground transition-colors after:absolute after:-inset-1.5 after:content-[''] hover:bg-accent hover:text-foreground"
                 >
-                  <X className="size-3" />
+                  <X className="size-3.5" />
                 </button>
               </div>
             );
@@ -293,9 +293,21 @@ export const ChatComposer = React.memo(function ChatComposer({
         />
       </div>
       <div className="flex items-center justify-between gap-2 px-2.5 pb-2.5 pl-3.5">
-        <span className="hidden truncate text-[11px] text-muted-foreground sm:inline">
-          {running ? "Enter 排队发送 · 可打断当前运行" : "Enter 发送 · Shift+Enter 换行"}
-        </span>
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span className="hidden truncate text-[11px] text-muted-foreground sm:inline">
+            {running ? "Enter 排队发送 · 可打断当前运行" : "Enter 发送 · Shift+Enter 换行"}
+          </span>
+          {contextTokens != null ? (
+            <div className="min-w-0 sm:hidden" data-testid="context-meter-slot-mobile">
+              <ContextMeter
+                contextTokens={contextTokens}
+                compactThreshold={compactThreshold}
+                contextWindow={contextWindow}
+                compact
+              />
+            </div>
+          ) : null}
+        </div>
         <div className="ml-auto flex shrink-0 items-center gap-2.5">
           {usageText ? (
             <span className="text-[11px] whitespace-nowrap text-muted-foreground tabular-nums">{usageText}</span>

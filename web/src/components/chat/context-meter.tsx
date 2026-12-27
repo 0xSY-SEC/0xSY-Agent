@@ -4,6 +4,8 @@ export interface ContextMeterProps {
   contextTokens?: number | null;
   compactThreshold?: number;
   contextWindow?: number | null;
+  /** Narrow variant used inside the mobile composer footer. */
+  compact?: boolean;
 }
 
 /** Compact token count formatting: 23400 → "23.4k", 1500000 → "1.5M", 512 → "512". */
@@ -33,7 +35,7 @@ function formatInt(n: number): string {
   return Math.round(n).toLocaleString("en-US");
 }
 
-export function ContextMeter({ contextTokens, compactThreshold, contextWindow }: ContextMeterProps) {
+export function ContextMeter({ contextTokens, compactThreshold, contextWindow, compact = false }: ContextMeterProps) {
   if (contextTokens == null || !Number.isFinite(contextTokens)) return null;
 
   const tokens = Math.max(0, contextTokens);
@@ -47,36 +49,49 @@ export function ContextMeter({ contextTokens, compactThreshold, contextWindow }:
   // The bar fills at 100%, but the label and tooltip report the real percentage so an
   // over-threshold context is not hidden behind a misleading "100%".
   const rawPercent = ratio * 100;
+  const baseLabel = threshold > 0 ? "自动压缩阈值" : "模型窗口";
+  const shortBaseLabel = threshold > 0 ? "阈值" : "窗口";
 
   const barClass = ratio >= 0.9 ? "bg-destructive" : ratio >= 0.7 ? "bg-amber-500" : "bg-primary/70";
 
-  let tooltip = `上下文 ${formatInt(tokens)} tokens`;
+  let tooltip = `当前上下文 ${formatInt(tokens)} tokens`;
   if (threshold > 0) {
-    const pctText = `${rawPercent.toFixed(1)}%`;
-    tooltip += ` · 自动压缩阈值 ${formatInt(threshold)} tokens（占阈值 ${pctText}）`;
+    tooltip += ` · 占${baseLabel} ${formatInt(threshold)} tokens 的 ${rawPercent.toFixed(1)}%`;
   } else if (windowTokens) {
-    const pctText = `${rawPercent.toFixed(1)}%`;
-    tooltip += ` · 模型窗口 ${formatInt(windowTokens)} tokens（占窗口 ${pctText}）`;
+    tooltip += ` · 占模型窗口 ${formatInt(windowTokens)} tokens 的 ${rawPercent.toFixed(1)}%`;
   }
   if (windowTokens && threshold > 0) {
-    tooltip += ` · 模型窗口 ${formatInt(windowTokens)}`;
+    tooltip += ` · 模型窗口 ${formatInt(windowTokens)} tokens`;
   }
 
   return (
+    // biome-ignore lint/a11y/useSemanticElements: compact inline meter rendered as text + bar; native <meter>/<progress> cannot show the paired textual labels
     <div
       data-slot="context-meter"
-      className="inline-flex h-5 items-center gap-2 text-[11px] text-muted-foreground tabular-nums select-none"
+      data-compact={compact ? "true" : undefined}
+      role="meter"
+      aria-label="上下文用量"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={Math.round(percent)}
+      aria-valuetext={tooltip}
+      className={cn(
+        "inline-flex items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums select-none",
+        compact ? "h-5 max-w-full" : "h-5 gap-2",
+      )}
       title={tooltip}
     >
-      <span>上下文 {formatContextTokens(tokens)}</span>
-      <div className="h-1.5 w-24 overflow-hidden rounded-full bg-muted">
+      <span className="whitespace-nowrap">上下文 {formatContextTokens(tokens)}</span>
+      <div className={cn("overflow-hidden rounded-full bg-muted", compact ? "h-1.5 w-12" : "h-1.5 w-24")}>
         <div
           data-slot="context-meter-bar"
           className={cn("h-full rounded-full transition-all", barClass)}
           style={{ width: `${percent}%` }}
         />
       </div>
-      <span>{ratioBase > 0 ? `${Math.round(rawPercent)}%` : "0%"}</span>
+      <span className="whitespace-nowrap">
+        {ratioBase > 0 ? `${Math.round(rawPercent)}% ${compact ? shortBaseLabel : baseLabel}` : "0%"}
+      </span>
     </div>
   );
 }

@@ -35,27 +35,26 @@ use tokio::sync::mpsc;
 
 /// Pick the main provider for a context built from `cfg`: reuse the shared startup provider
 /// unless a hot-reloaded `model` now differs, in which case rebuild it through the injected
-/// factory (tests) or the config-driven router (production).
-fn main_llm_for_config(state: &WebState, cfg: &crate::config::Config) -> Arc<dyn LlmProvider> {
-    if cfg.model == state.startup_config.model {
-        return Arc::clone(&state.llm);
+/// factory (tests) or the config-driven router (production). A provider-build failure is
+/// returned as an error instead of silently falling back to the startup provider while the
+/// context/UI/usage ledger claim the new model.
+fn main_llm_for_config(
+    state: &WebState,
+    cfg: &crate::config::Config,
+) -> Result<Arc<dyn LlmProvider>, String> {
+    if cfg.model == state.startup_config.model
+        && cfg.provider == state.startup_config.provider
+    {
+        return Ok(Arc::clone(&state.llm));
     }
     if let Some(factory) = &state.llm_factory {
-        match factory(&cfg.model) {
-            Ok(llm) => return llm,
-            Err(err) => {
-                tracing::warn!(%err, model = %cfg.model, "failed to build provider for hot-reloaded model; using startup provider");
-                return Arc::clone(&state.llm);
-            }
-        }
+        return factory(&cfg.model).map_err(|err| {
+            format!("failed to build provider for model `{}`: {err}", cfg.model)
+        });
     }
-    match crate::providers::routed_provider_for_model(cfg, &cfg.model) {
-        Ok(llm) => llm,
-        Err(err) => {
-            tracing::warn!(%err, model = %cfg.model, "failed to build provider for hot-reloaded model; using startup provider");
-            Arc::clone(&state.llm)
-        }
-    }
+    crate::providers::routed_provider_for_model(cfg, &cfg.model).map_err(|err| {
+        format!("failed to build provider for model `{}`: {err}", cfg.model)
+    })
 }
 
 /// Pick the provider and effective model name for the auxiliary auto-title request.
@@ -71,12 +70,28 @@ fn title_llm_for_model(
     cfg: &crate::config::Config,
     ctx_model: &str,
     ctx_llm: &Arc<dyn LlmProvider>,
-) -> (Arc<dyn LlmProvider>, String) {
+) -> Result<(Arc<dyn LlmProvider>, String), String> {
     let preferred = ctx_model.trim();
     if preferred.is_empty() || preferred == cfg.model {
-        return (main_llm_for_config(state, cfg), cfg.model.clone());
+        return Ok((main_llm_for_config(state, cfg)?, cfg.model.clone()));
     }
-    (Arc::clone(ctx_llm), preferred.to_string())
+    Ok((Arc::clone(ctx_llm), preferred.to_string()))
+}
+
+/// Append the project-scoped long-term memory index when the project memory is isolated.
+///
+/// `AgentContext::from_config` runs before the session's project id is known and therefore
+/// only sees the legacy cwd-wide memory index (which returns `None` once a project has been
+/// isolated). After `tool_ctx.project_id` is resolved, append the project-specific index;
+/// legacy (non-isolated) projects already have the same section from `from_config`.
+fn ensure_project_memory_section(ctx: &mut AgentContext) {
+    let Some(project_id) = ctx.tool_ctx.project_id.as_deref() else { return };
+    if ctx.system_prompt.render().contains("# Long-term memory") {
+        return;
+    }
+    if let Some(section) = crate::memory::index_prompt_section_for(&ctx.cwd, Some(project_id)) {
+        ctx.system_prompt.push_dynamic(section);
+    }
 }
 
 /// Build a fresh agent context for `session_id`, restoring any persisted transcript.
@@ -99,7 +114,7 @@ pub(crate) fn build_context(
         .map(|meta| meta.engagement_mode)
         .unwrap_or(crate::engagement::EngagementMode::RedTeam);
     cfg.cwd = effective_cwd;
-    let llm = main_llm_for_config(state, &cfg);
+    let llm = main_llm_for_config(state, &cfg)?;
     let mut ctx = AgentContext::from_config(&cfg, llm, Arc::clone(&state.tools));
     ctx.cwd = cfg.cwd.clone();
     ctx.tool_ctx.cwd = cfg.cwd.clone();
@@ -107,6 +122,7 @@ pub(crate) fn build_context(
     ctx.tool_ctx.traffic = Some(Arc::clone(&state.traffic));
     if !cfg.coordinator_mode {
         apply_instructions(&state.mcp, &mut ctx.system_prompt);
+        ensure_project_memory_section(&mut ctx);
     }
     // Tests / custom deployments can inject a provider factory (model switch overrides).
     if state.llm_factory.is_some() {
@@ -147,6 +163,7 @@ pub(crate) fn configure_ctx(
     ctx.agent_type = Some("main".to_string());
     let meta = session_meta::load(&state.session_dir, session_id);
     ctx.tool_ctx.project_id = state.session_project_id(meta.as_ref());
+    ensure_project_memory_section(ctx);
     ctx.project_name = ctx
         .tool_ctx
         .project_id
@@ -182,13 +199,24 @@ pub(crate) fn apply_config_diff_to_ctx(
     new: &crate::config::Config,
 ) -> Result<(), String> {
     let mut model_error: Option<String> = None;
-    if old.model != new.model {
-        // Rebuild the provider factory so the hot-reloaded model uses the new configuration.
+    let provider_cfg_changed = old.model != new.model
+        || old.provider != new.provider
+        || old.max_tokens != new.max_tokens
+        || old.llm_max_retries != new.llm_max_retries
+        || old.llm_retry_base_ms != new.llm_retry_base_ms
+        || old.llm_retry_max_ms != new.llm_retry_max_ms
+        || old.llm_fallback_models != new.llm_fallback_models
+        || old.llm_retry_mid_stream != new.llm_retry_mid_stream;
+    if provider_cfg_changed {
+        // Rebuild the provider factory so a later model switch uses the current provider
+        // settings (model, max_tokens, retry knobs, fallback chain, provider family).
         if let Some(factory) = &state.llm_factory {
             ctx.llm_factory = Some(Arc::clone(factory));
-        } else if ctx.llm_factory.is_some() {
+        } else {
             ctx.llm_factory = Some(crate::providers::build_llm_factory_for_config(new));
         }
+    }
+    if old.model != new.model {
         // Only follow the new global default when the session has not overridden the model
         // (ctx.model still equals the old global default); a session override is preserved.
         if ctx.model == old.model {
@@ -332,8 +360,13 @@ pub(crate) fn sync_ctx_with_runtime_config_checked(
 }
 
 /// Apply a model override to `ctx`, rebuilding the provider through `ctx.llm_factory` when
-/// the model actually changes. Returns an error when the factory cannot build a provider.
+/// the model actually changes. Returns an error when the factory cannot build a provider or
+/// no factory is available (never silently keeps the old provider under a new model label).
 pub(crate) fn apply_model_override(ctx: &mut AgentContext, model: &str) -> Result<(), String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Err("model override must not be empty".to_string());
+    }
     if model == ctx.model {
         return Ok(());
     }
@@ -342,21 +375,51 @@ pub(crate) fn apply_model_override(ctx: &mut AgentContext, model: &str) -> Resul
             Ok(llm) => {
                 ctx.llm = llm;
                 ctx.model = model.to_string();
+                refresh_env_model_section(ctx);
                 Ok(())
             }
             Err(err) => Err(format!("cannot build provider for model `{model}`: {err}")),
         },
-        None => {
-            // Manually built contexts may have no factory: keep the existing provider but
-            // still record the requested model on the context.
-            tracing::debug!(
-                %model,
-                "no LLM factory available; keeping the existing provider for the model override"
-            );
-            ctx.model = model.to_string();
-            Ok(())
+        None => Err(format!(
+            "cannot switch to model `{model}`: no LLM factory is attached to this context"
+        )),
+    }
+}
+
+/// Keep the `# Environment` dynamic prompt section's `Model:` line in sync after a model
+/// switch (session override or hot-reloaded global default).
+fn refresh_env_model_section(ctx: &mut AgentContext) {
+    let model = ctx.model.clone();
+    let mut prompt = SystemPrompt::new();
+    for section in ctx.system_prompt.static_sections() {
+        prompt.push_static(section.clone());
+    }
+    for section in ctx.system_prompt.dynamic_sections() {
+        if section.starts_with("# Environment") {
+            let mut lines: Vec<String> = Vec::new();
+            let mut replaced = false;
+            let mut inserted = false;
+            for line in section.lines() {
+                if let Some(rest) = line.strip_prefix("Model: ") {
+                    let _ = rest;
+                    lines.push(format!("Model: {model}"));
+                    replaced = true;
+                    inserted = true;
+                } else {
+                    if line.trim() == "</env>" && !replaced && !inserted {
+                        lines.push(format!("Model: {model}"));
+                        replaced = true;
+                        inserted = true;
+                    }
+                    lines.push(line.to_string());
+                }
+            }
+            prompt.push_dynamic(lines.join("\n"));
+        } else {
+            prompt.push_dynamic(section.clone());
         }
     }
+    ctx.system_prompt = prompt;
 }
 
 /// Apply a reasoning-effort override to `ctx` (persists for subsequent turns).
@@ -526,33 +589,47 @@ pub(crate) struct PendingRich {
     pub trigger: &'static str,
 }
 
-/// Per-slot rich-message FIFO. Kept here (rather than on `SessionSlot`) so `SessionSlot`'s
-/// definition in `web::mod` stays untouched; entries are popped by the slot's supervisor
-/// and removed from the map once the queue drains.
-static PENDING_RICH: OnceLock<Mutex<HashMap<usize, VecDeque<PendingRich>>>> = OnceLock::new();
+/// One slot's pending rich-message queue. Holds a strong reference to the slot's
+/// [`SessionEvents`] allocation so its address cannot be reused by a new slot while the entry
+/// exists (no raw-pointer ABA), and entries are removed on drain/deletion.
+struct PendingRichQueue {
+    _identity: Arc<super::SessionEvents>,
+    messages: VecDeque<PendingRich>,
+}
 
-fn pending_rich_map() -> &'static Mutex<HashMap<usize, VecDeque<PendingRich>>> {
+/// Per-slot rich-message FIFO keyed by the slot's durable `SessionEvents` identity. Kept here
+/// (rather than on `SessionSlot`) so `SessionSlot`'s definition in `web::mod` stays untouched.
+static PENDING_RICH: OnceLock<Mutex<HashMap<usize, PendingRichQueue>>> = OnceLock::new();
+
+fn pending_rich_map() -> &'static Mutex<HashMap<usize, PendingRichQueue>> {
     PENDING_RICH.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn slot_key(slot: &SessionSlot) -> usize {
-    slot as *const SessionSlot as usize
+    // `events` is an `Arc` unique to this slot; the queue entry keeps a clone of it alive so
+    // the allocator cannot hand the same address to a later slot (prevents ABA).
+    Arc::as_ptr(&slot.events) as usize
 }
 
 /// Queue a rich user message to start as the next run once the current run finishes.
 /// `mode` is `"queue"` (`trigger: "user"`) or `"interrupt"` (`trigger: "interrupt"`).
 pub(crate) fn push_pending_rich(
-    slot: &SessionSlot,
+    slot: &Arc<SessionSlot>,
     message: MessageParam,
     client_id: Option<String>,
     mode: &str,
 ) {
     let trigger = if mode == "interrupt" { "interrupt" } else { "user" };
+    let key = slot_key(slot);
     let mut map = pending_rich_map()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    map.entry(slot_key(slot))
-        .or_default()
+    map.entry(key)
+        .or_insert_with(|| PendingRichQueue {
+            _identity: Arc::clone(&slot.events),
+            messages: VecDeque::new(),
+        })
+        .messages
         .push_back(PendingRich {
             message,
             client_id,
@@ -560,15 +637,15 @@ pub(crate) fn push_pending_rich(
         });
 }
 
-fn pop_pending_rich(slot: &SessionSlot) -> Option<PendingRich> {
+fn pop_pending_rich(slot: &Arc<SessionSlot>) -> Option<PendingRich> {
     let mut map = pending_rich_map()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let key = slot_key(slot);
     let (item, now_empty) = match map.get_mut(&key) {
         Some(queue) => {
-            let item = queue.pop_front();
-            (item, queue.is_empty())
+            let item = queue.messages.pop_front();
+            (item, queue.messages.is_empty())
         }
         None => (None, false),
     };
@@ -578,15 +655,16 @@ fn pop_pending_rich(slot: &SessionSlot) -> Option<PendingRich> {
     item
 }
 
-pub(crate) fn has_pending_rich(slot: &SessionSlot) -> bool {
+pub(crate) fn has_pending_rich(slot: &Arc<SessionSlot>) -> bool {
     let map = pending_rich_map()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    map.get(&slot_key(slot)).is_some_and(|q| !q.is_empty())
+    map.get(&slot_key(slot))
+        .is_some_and(|queue| !queue.messages.is_empty())
 }
 
 /// Drop every rich message still queued for `slot` (session deletion).
-pub(crate) fn clear_pending_rich(slot: &SessionSlot) {
+pub(crate) fn clear_pending_rich(slot: &Arc<SessionSlot>) {
     let mut map = pending_rich_map()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -679,6 +757,31 @@ async fn run_supervisor(
         }
         // Apply any hot-reloaded runtime configuration to the context before this run.
         sync_ctx_with_runtime_config(&state, &slot, &mut ctx);
+        if ctx.max_turns == 0 {
+            // Defensive dead-letter handling: with no turns available, clear every queued
+            // message/interrupt/rich entry so `has_pending` cannot stay true forever and the
+            // slot does not spin.
+            {
+                let mut coord = slot.coord.lock().await;
+                coord.interrupts.clear();
+                coord.pending_model = None;
+                coord.pending_effort = None;
+            }
+            slot.inbox.lock().await.clear();
+            slot.queued_meta
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            clear_pending_rich(&slot);
+            *slot
+                .pending_output_format
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            *slot.ctx.lock().await = Some(ctx);
+            slot.running.store(false, Ordering::SeqCst);
+            slot.active.store(false, Ordering::SeqCst);
+            return;
+        }
         let is_initial = first.is_some();
         let spec: RunSpec = match first.take() {
             Some(spec) => {
@@ -692,12 +795,6 @@ async fn run_supervisor(
                     let mut coord = slot.coord.lock().await;
                     if slot.is_deleted() {
                         slot.running.store(false, Ordering::SeqCst);
-                        slot.active.store(false, Ordering::SeqCst);
-                        return;
-                    }
-                    if ctx.max_turns == 0 {
-                        // Never spin on a run that cannot make progress.
-                        *slot.ctx.lock().await = Some(ctx);
                         slot.active.store(false, Ordering::SeqCst);
                         return;
                     }
@@ -957,7 +1054,7 @@ fn maybe_schedule_auto_title(
     if excerpt.trim().is_empty() {
         return;
     }
-    {
+    let previous_title_claim = {
         let _guard = super::lock_meta_io();
         if slot.is_deleted() {
             return;
@@ -967,6 +1064,7 @@ fn maybe_schedule_auto_title(
         if !session_meta::should_schedule_auto_title(&meta, user_count) {
             return;
         }
+        let previous = (meta.title_auto, meta.title_user_messages);
         meta.title_auto = true;
         meta.title_user_messages = user_count;
         if meta.cwd.is_empty() {
@@ -975,26 +1073,48 @@ fn maybe_schedule_auto_title(
         if session_meta::save(&session_dir, &meta).is_err() {
             return;
         }
-    }
+        previous
+    };
 
     let scheduled_count = user_count;
     let cfg = state.config_snapshot();
     // Build the title provider from the current runtime config (honoring a session model
     // override without rebuilding it through the factory) and attribute usage to that same
     // model.
-    let (llm, requested_model) = title_llm_for_model(state, &cfg, &ctx.model, &ctx.llm);
+    let (llm, requested_model) = match title_llm_for_model(state, &cfg, &ctx.model, &ctx.llm) {
+        Ok(pair) => pair,
+        Err(err) => {
+            tracing::warn!(%err, "skipping auto title: cannot build title provider");
+            rollback_title_claim(&session_dir, session_id, scheduled_count, previous_title_claim);
+            return;
+        }
+    };
+    let title_effort = title_reasoning_effort(state, &requested_model);
     let run_id = run_id.to_string();
     let state = Arc::clone(state);
     let weak_slot = Arc::downgrade(slot);
     let session_id = session_id.to_string();
     tokio::spawn(async move {
-        // Brief debounce: never compete with a rapid follow-up turn on the session (or
-        // with a user rename arriving right after the first reply).
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        if weak_slot
-            .upgrade()
-            .is_none_or(|s| s.is_busy() || s.is_deleted())
-        {
+        // Brief debounce: never compete with a rapid follow-up turn on the session (or with a
+        // user rename arriving right after the first reply). If the slot stays busy (for
+        // example the previous run consumed a queued message counted in `user_count`), wait
+        // for it to become idle instead of abandoning the title forever; if it is still busy
+        // after the bounded wait, roll the claim back so a later run retries.
+        let mut slot_ready = false;
+        for _ in 0..20u32 {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            match weak_slot.upgrade() {
+                None => return,
+                Some(s) if s.is_deleted() => return,
+                Some(s) if !s.is_busy() => {
+                    slot_ready = true;
+                    break;
+                }
+                Some(_) => continue,
+            }
+        }
+        if !slot_ready {
+            rollback_title_claim(&session_dir, &session_id, scheduled_count, previous_title_claim);
             return;
         }
         let meta = {
@@ -1048,7 +1168,7 @@ fn maybe_schedule_auto_title(
                     system: &system,
                     messages: &messages,
                     tools: Vec::new(),
-                    reasoning_effort: Some("none"),
+                    reasoning_effort: title_effort.as_deref(),
                     on_retry: None,
                     usage: Some(&usage_meta),
                 },
@@ -1105,6 +1225,62 @@ fn maybe_schedule_auto_title(
             }));
         }
     });
+}
+
+/// Restore a pre-claimed auto-title scheduling state when the background title task could not
+/// run (slot stayed busy), so a later run with the same `user_count` schedules it again.
+fn rollback_title_claim(
+    session_dir: &std::path::Path,
+    session_id: &str,
+    scheduled_count: usize,
+    previous: (bool, usize),
+) {
+    let _guard = super::lock_meta_io();
+    let Some(mut meta) = session_meta::load(session_dir, session_id) else {
+        return;
+    };
+    if meta.custom_title
+        || !meta.title_auto
+        || meta.title_user_messages != scheduled_count
+    {
+        return;
+    }
+    let (previous_auto, previous_user_messages) = previous;
+    meta.title_auto = previous_auto;
+    meta.title_user_messages = previous_user_messages;
+    let _ = session_meta::save(session_dir, &meta);
+}
+
+/// Reasoning effort for the auxiliary title request that the model actually supports.
+/// Falls back to `"none"` when the catalog has no entry (or the entry allows `none`), and
+/// otherwise picks the lightest supported level so override models that reject `none`
+/// (for example a model whose only level is `"max"`) still generate titles.
+fn title_reasoning_effort(state: &WebState, model: &str) -> Option<String> {
+    let trimmed = model.trim();
+    let normalize = |value: &str| {
+        let trimmed = value.trim();
+        trimmed.strip_prefix("openai/").unwrap_or(trimmed).trim().to_string()
+    };
+    let catalog = state.model_catalog();
+    let entry = catalog
+        .iter()
+        .find(|entry| entry.id == trimmed || normalize(&entry.id) == normalize(trimmed) || entry.display_name == trimmed);
+    let Some(entry) = entry else {
+        return Some("none".to_string());
+    };
+    let levels = &entry.reasoning_levels;
+    if levels.is_empty() || levels.iter().any(|level| level.eq_ignore_ascii_case("none")) {
+        return Some("none".to_string());
+    }
+    for preferred in ["low", "medium", "high", "xhigh", "max"] {
+        if let Some(found) = levels.iter().find(|level| level.eq_ignore_ascii_case(preferred)) {
+            return Some(found.trim().to_ascii_lowercase());
+        }
+    }
+    levels
+        .first()
+        .map(|level| level.trim().to_ascii_lowercase())
+        .filter(|level| !level.is_empty())
 }
 
 #[cfg(test)]
@@ -1362,7 +1538,7 @@ mod tests {
         let state = make_state(&dir, cfg.clone(), Arc::clone(&startup), Some(factory));
 
         // Startup model: uses the shared startup provider without rebuilding.
-        let (llm, model) = title_llm_for_model(&state, &cfg, "old-model", &startup);
+        let (llm, model) = title_llm_for_model(&state, &cfg, "old-model", &startup).unwrap();
         assert!(Arc::ptr_eq(&llm, &startup));
         assert_eq!(model, "old-model");
         assert!(calls.lock().unwrap().is_empty());
@@ -1371,14 +1547,14 @@ mod tests {
         let mut hot = cfg.clone();
         hot.model = "hot-model".to_string();
         state.set_config(hot.clone());
-        let (llm, model) = title_llm_for_model(&state, &hot, "hot-model", &startup);
+        let (llm, model) = title_llm_for_model(&state, &hot, "hot-model", &startup).unwrap();
         assert!(Arc::ptr_eq(&llm, &secondary));
         assert_eq!(model, "hot-model");
         assert_eq!(calls.lock().unwrap().as_slice(), ["hot-model".to_string()]);
 
         // Session model override: reuse the context's provider for that model without an
         // extra factory call, and report the same model name.
-        let (llm, model) = title_llm_for_model(&state, &hot, "override-model", &secondary);
+        let (llm, model) = title_llm_for_model(&state, &hot, "override-model", &secondary).unwrap();
         assert!(Arc::ptr_eq(&llm, &secondary));
         assert_eq!(model, "override-model");
         assert_eq!(
@@ -1386,5 +1562,160 @@ mod tests {
             ["hot-model".to_string()],
             "session override must not rebuild through the factory"
         );
+    }
+
+    #[test]
+    fn apply_model_override_without_factory_returns_error_and_keeps_model() {
+        let dir = TempDir::new("runner-override-no-factory");
+        let cfg = test_config(&dir);
+        let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let mut ctx = AgentContext::from_config(&cfg, Arc::clone(&provider), Arc::new(ToolRegistry::new()));
+        ctx.llm_factory = None;
+        let err = apply_model_override(&mut ctx, "other-model").unwrap_err();
+        assert!(err.contains("other-model"), "{err}");
+        assert_eq!(ctx.model, "old-model");
+        assert!(Arc::ptr_eq(&ctx.llm, &provider));
+    }
+
+    #[test]
+    fn apply_model_override_refreshes_system_prompt_model_line() {
+        let dir = TempDir::new("runner-model-line");
+        let cfg = test_config(&dir);
+        let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let provider_clone = Arc::clone(&provider);
+        let factory: LlmFactory = Arc::new(move |_m: &str| Ok(Arc::clone(&provider_clone)));
+        let mut ctx = AgentContext::from_config(&cfg, Arc::clone(&provider), Arc::new(ToolRegistry::new()));
+        ctx.llm_factory = Some(factory);
+        assert!(ctx.system_prompt.render().contains("Model: old-model"));
+        apply_model_override(&mut ctx, "new-model").unwrap();
+        let rendered = ctx.system_prompt.render();
+        assert!(rendered.contains("Model: new-model"), "{rendered}");
+        assert!(!rendered.contains("Model: old-model"), "{rendered}");
+        // No duplicate Model lines.
+        assert_eq!(rendered.matches("Model: ").count(), 1, "{rendered}");
+    }
+
+    #[test]
+    fn build_context_fails_loudly_when_hot_model_provider_cannot_be_built() {
+        let dir = TempDir::new("runner-build-hot-fail");
+        let old = test_config(&dir);
+        let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let factory: LlmFactory = Arc::new(|model: &str| {
+            Err(crate::providers::LlmError::new(format!("no key for {model}")))
+        });
+        let state = make_state(&dir, old.clone(), Arc::clone(&provider), Some(factory));
+        let mut hot = old.clone();
+        hot.model = "hot-bad-model".into();
+        state.set_config(hot);
+        let slot = state.slot("hot-session");
+        let err = match build_context(&state, "hot-session", &slot) {
+            Ok(_) => panic!("hot model provider build failure must be returned"),
+            Err(err) => err,
+        };
+        assert!(err.contains("hot-bad-model"), "{err}");
+    }
+
+    #[test]
+    fn apply_config_diff_rebuilds_factory_when_provider_settings_change() {
+        let dir = TempDir::new("runner-factory-snapshot");
+        let old = test_config(&dir);
+        let mut new = old.clone();
+        new.max_tokens = 4321;
+        let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let state = make_state(&dir, old.clone(), Arc::clone(&provider), None);
+        let mut ctx = AgentContext::from_config(&old, Arc::clone(&provider), Arc::new(ToolRegistry::new()));
+        let old_factory = ctx.llm_factory.clone().expect("from_config sets a factory");
+        apply_config_diff_to_ctx(&state, &mut ctx, &old, &new).unwrap();
+        let new_factory = ctx.llm_factory.clone().expect("factory rebuilt");
+        assert!(
+            !Arc::ptr_eq(&old_factory, &new_factory),
+            "provider settings change must rebuild the captured factory snapshot"
+        );
+        // Provider field change alone also rebuilds.
+        let mut provider_change = new.clone();
+        provider_change.provider = Some("openai".into());
+        let before = ctx.llm_factory.clone().unwrap();
+        apply_config_diff_to_ctx(&state, &mut ctx, &new, &provider_change).unwrap();
+        assert!(!Arc::ptr_eq(&before, &ctx.llm_factory.clone().unwrap()));
+    }
+
+    #[test]
+    fn title_reasoning_effort_respects_catalog_reasoning_levels() {
+        let dir = TempDir::new("runner-title-effort");
+        let cfg = test_config(&dir);
+        let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let state = Arc::new(
+            WebState::new(
+                cfg.clone(),
+                provider,
+                Arc::new(ToolRegistry::new()),
+                Arc::new(McpManager::empty()),
+                None,
+            )
+            .with_models(vec![
+                crate::providers::ModelCatalogEntry {
+                    id: "only-max".into(),
+                    provider: String::new(),
+                    display_name: "only-max".into(),
+                    reasoning_levels: vec!["max".into()],
+                },
+                crate::providers::ModelCatalogEntry {
+                    id: "with-none".into(),
+                    provider: String::new(),
+                    display_name: "with-none".into(),
+                    reasoning_levels: vec!["none".into(), "low".into()],
+                },
+                crate::providers::ModelCatalogEntry {
+                    id: "no-none".into(),
+                    provider: String::new(),
+                    display_name: "no-none".into(),
+                    reasoning_levels: vec!["high".into(), "low".into()],
+                },
+            ]),
+        );
+        assert_eq!(title_reasoning_effort(&state, "only-max").as_deref(), Some("max"));
+        assert_eq!(title_reasoning_effort(&state, "with-none").as_deref(), Some("none"));
+        assert_eq!(title_reasoning_effort(&state, "no-none").as_deref(), Some("low"));
+        // Unknown model / offline catalog falls back to none.
+        assert_eq!(title_reasoning_effort(&state, "unknown-model").as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn rollback_title_claim_restores_previous_schedule_state() {
+        let dir = TempDir::new("runner-title-rollback");
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let messages = vec![MessageParam::user("hello")];
+        let mut meta = session_meta::load_or_derive(&sessions, "s-rollback", &messages);
+        meta.title_auto = true;
+        meta.title_user_messages = 1;
+        session_meta::save(&sessions, &meta).unwrap();
+        rollback_title_claim(&sessions, "s-rollback", 1, (false, 0));
+        let reloaded = session_meta::load(&sessions, "s-rollback").unwrap();
+        assert!(!reloaded.title_auto);
+        assert_eq!(reloaded.title_user_messages, 0);
+        // A mismatching scheduled count is left alone (a newer title request claimed it).
+        meta.title_auto = true;
+        meta.title_user_messages = 2;
+        session_meta::save(&sessions, &meta).unwrap();
+        rollback_title_claim(&sessions, "s-rollback", 1, (false, 0));
+        let reloaded = session_meta::load(&sessions, "s-rollback").unwrap();
+        assert!(reloaded.title_auto);
+        assert_eq!(reloaded.title_user_messages, 2);
+    }
+
+    #[test]
+    fn pending_rich_queue_is_keyed_by_slot_identity() {
+        let slot_a = Arc::new(SessionSlot::new());
+        let slot_b = Arc::new(SessionSlot::new());
+        push_pending_rich(&slot_a, MessageParam::user("a"), Some("c-a".into()), "queue");
+        assert!(has_pending_rich(&slot_a));
+        assert!(!has_pending_rich(&slot_b));
+        let popped = pop_pending_rich(&slot_a).expect("queued rich message");
+        assert_eq!(popped.client_id.as_deref(), Some("c-a"));
+        assert!(!has_pending_rich(&slot_a));
+        push_pending_rich(&slot_b, MessageParam::user("b"), None, "interrupt");
+        clear_pending_rich(&slot_b);
+        assert!(!has_pending_rich(&slot_b));
     }
 }

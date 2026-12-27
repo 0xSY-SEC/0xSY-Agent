@@ -1029,18 +1029,22 @@ impl TaskRegistry {
 
     /// Queue `message` for delivery to the run currently owning task `id`.
     ///
-    /// `pending_messages` is recorded under the registry lock *before* the shared inbox is
-    /// touched, so a runner that checks for queued messages during finalization (see
-    /// [`TaskRegistry::finalize_agent_run`]) either sees this message and keeps running, or
-    /// this call observes the terminal status and reports [`PushMessageOutcome::Terminal`] so
-    /// the caller can resume the agent instead of silently losing the message.
+    /// While the registry lock is held, the message is recorded in `pending_messages` and — if
+    /// the shared inbox is free — pushed into it with `try_lock` in the same critical section,
+    /// so a runner finishing concurrently can never observe the pending mirror and the inbox
+    /// in a split state (the old cross-await write could lose the message after a final
+    /// drain). If the inbox is momentarily locked (a drain holds it), the message is recorded
+    /// in `pending_messages` and pushed after the lock is released only while the task is
+    /// still active; if it turned terminal in between, the message stays in `pending_messages`
+    /// so finalization (`NotDrained`) or the next resume replays it instead of losing it.
     pub async fn push_message_active(
         &self,
         id: &str,
         message: impl Into<String>,
     ) -> PushMessageOutcome {
         let message = message.into();
-        let (count, inbox) = {
+        let mut inbox_to_push_later: Option<Arc<AsyncMutex<Vec<String>>>> = None;
+        let count = {
             let mut inner = self.lock();
             let Some(state) = inner.tasks.get_mut(id) else {
                 return PushMessageOutcome::Unknown;
@@ -1050,12 +1054,35 @@ impl TaskRegistry {
             }
             state.pending_messages.push(message.clone());
             let count = state.pending_messages.len();
-            let inbox = state.inbox.clone();
+            if let Some(inbox) = state.inbox.clone() {
+                let try_result = inbox.try_lock();
+                match try_result {
+                    Ok(mut guard) => {
+                        guard.push(message.clone());
+                    }
+                    // A drain/other push holds the inbox lock right now: fall back to the
+                    // async path below (pending mirror is already recorded under this lock).
+                    Err(_) => inbox_to_push_later = Some(Arc::clone(&inbox)),
+                }
+            }
             self.bump(&mut inner);
-            (count, inbox)
+            count
         };
-        if let Some(inbox) = inbox {
-            inbox.lock().await.push(message);
+        if let Some(inbox) = inbox_to_push_later {
+            let mut guard = inbox.lock().await;
+            let still_active_same_inbox = {
+                let inner = self.lock();
+                inner.tasks.get(id).is_some_and(|state| {
+                    !state.status.is_terminal()
+                        && state
+                            .inbox
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &inbox))
+                })
+            };
+            if still_active_same_inbox {
+                guard.push(message);
+            }
         }
         PushMessageOutcome::Queued(count)
     }
@@ -1824,5 +1851,82 @@ mod tests {
         let state = registry.wait_for_terminal("a-huge", Duration::MAX).await.unwrap();
         assert_eq!(state.status, TaskStatus::Completed);
         assert_eq!(state.result.as_deref(), Some("done"));
+    }
+
+    #[tokio::test]
+    async fn push_message_active_writes_pending_and_inbox_atomically_when_inbox_is_free() {
+        let registry = Arc::new(TaskRegistry::new());
+        let inbox = Arc::new(AsyncMutex::new(Vec::new()));
+        let mut task = agent_task("a-atom", "atomic push");
+        task.status = TaskStatus::Running;
+        task.inbox = Some(Arc::clone(&inbox));
+        registry.register(task);
+
+        assert_eq!(
+            registry.push_message_active("a-atom", "hello").await,
+            PushMessageOutcome::Queued(1)
+        );
+        assert_eq!(registry.get("a-atom").unwrap().pending_messages, vec!["hello".to_string()]);
+        assert_eq!(inbox.lock().await.as_slice(), &["hello".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn push_message_active_locked_inbox_fallback_never_loses_message() {
+        let registry = Arc::new(TaskRegistry::new());
+        let inbox = Arc::new(AsyncMutex::new(Vec::new()));
+        let mut task = agent_task("a-locked", "locked inbox");
+        task.status = TaskStatus::Running;
+        task.inbox = Some(Arc::clone(&inbox));
+        let mut second = agent_task("a-locked-done", "locked inbox terminal");
+        second.status = TaskStatus::Running;
+        second.inbox = Some(Arc::clone(&inbox));
+        registry.register(task);
+        registry.register(second);
+
+        // Hold the inbox lock so `try_lock` fails; the message must still be recorded
+        // immediately in pending_messages and pushed to the inbox once the lock is released.
+        let guard = inbox.lock().await;
+        let registry_for_push = Arc::clone(&registry);
+        let push = tokio::spawn(async move {
+            registry_for_push.push_message_active("a-locked", "via-fallback").await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            registry.get("a-locked").unwrap().pending_messages,
+            vec!["via-fallback".to_string()],
+            "pending mirror is recorded under the registry lock before the inbox await"
+        );
+        assert!(inbox.try_lock().is_err(), "inbox is still held by the drain");
+        drop(guard);
+        assert_eq!(push.await.unwrap(), PushMessageOutcome::Queued(1));
+        assert_eq!(inbox.lock().await.as_slice(), &["via-fallback".to_string()]);
+
+        // If the task turns terminal while the inbox is locked, the message stays in
+        // pending_messages for finalize/next-resume replay instead of vanishing.
+        let guard = inbox.lock().await;
+        let registry_for_push = Arc::clone(&registry);
+        let push = tokio::spawn(async move {
+            registry_for_push.push_message_active("a-locked-done", "raced").await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        registry.complete("a-locked-done", "finished");
+        drop(guard);
+        assert_eq!(push.await.unwrap(), PushMessageOutcome::Queued(1));
+        let state = registry.get("a-locked-done").unwrap();
+        assert_eq!(state.status, TaskStatus::Completed);
+        assert_eq!(state.pending_messages, vec!["raced".to_string()]);
+        assert!(
+            !inbox.lock().await.iter().any(|message| message == "raced"),
+            "message must not be pushed into a dead inbox after the task finished"
+        );
+        // The next claim carries the undelivered message over for replay.
+        let mut next = agent_task("a-locked-done", "resumed");
+        next.inbox = Some(Arc::new(AsyncMutex::new(Vec::new())));
+        match registry.claim_run(next) {
+            ClaimOutcome::Claimed(claimed) => {
+                assert_eq!(claimed.pending_messages, vec!["raced".to_string()]);
+            }
+            ClaimOutcome::Busy(_) => panic!("terminal task must be claimable"),
+        }
     }
 }

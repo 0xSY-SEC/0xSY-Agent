@@ -20,9 +20,11 @@ calling the sidecar):
 from __future__ import annotations
 
 import asyncio
+import base64
 import fnmatch
 import ipaddress
 import socket
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -32,23 +34,31 @@ class UrlBlockedError(RuntimeError):
     """Raised when a URL violates the configured navigation policy."""
 
 
-# Private/loopback ranges blocked by block_private. 169.254.0.0/16 (cloud metadata /
-# link-local) is handled separately so only allow_metadata can open it.
+# Private/loopback ranges blocked by block_private. 169.254.0.0/16, 100.64.0.0/10
+# (Alibaba metadata) and fd00:ec2::/32 (AWS IPv6 metadata) are handled as metadata so
+# only allow_metadata can open them.
 _BLOCKED_NETWORKS = (
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
     ipaddress.ip_network("0.0.0.0/32"),
     ipaddress.ip_network("::1/128"),
     ipaddress.ip_network("::/128"),
     ipaddress.ip_network("fc00::/7"),
     ipaddress.ip_network("fe80::/10"),
 )
-_METADATA_NETWORK = ipaddress.ip_network("169.254.0.0/16")
+_METADATA_NETWORKS = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fd00:ec2::/32"),
+)
 _BLOCKED_HOSTNAMES = frozenset({"localhost"})
 _METADATA_HOSTNAMES = frozenset({"metadata.google.internal"})
 _DNS_TIMEOUT = 5.0
+_DNS_CACHE_TTL = 30.0
+_DNS_CACHE_MAX = 1024
 
 
 def _normalize_host(host: str) -> str:
@@ -86,13 +96,14 @@ def is_private_ip(value: str) -> bool:
 
 
 def is_metadata_ip(value: str) -> bool:
-    """True when ``value`` is a cloud-metadata / link-local IP (169.254.0.0/16)."""
+    """True when ``value`` is a cloud-metadata / link-local / CGNAT IP address."""
     ip = _parse_ip(value)
     if ip is None:
         return False
     for candidate in _canonical_ips(ip):
-        if candidate.version == _METADATA_NETWORK.version and candidate in _METADATA_NETWORK:
-            return True
+        for network in _METADATA_NETWORKS:
+            if candidate.version == network.version and candidate in network:
+                return True
     return False
 
 
@@ -174,6 +185,7 @@ class DomainPolicy:
         self.block_domains = [str(x).strip() for x in (block_domains or []) if str(x).strip()]
         self.block_private = bool(block_private)
         self.allow_metadata = bool(allow_metadata)
+        self._dns_cache: dict[str, tuple[float, list[str]]] = {}
 
     @property
     def active(self) -> bool:
@@ -194,6 +206,14 @@ class DomainPolicy:
         """Validate scheme/host syntax; returns ``(url, normalized_host)``."""
         if not isinstance(url, str) or not url.strip():
             raise UrlBlockedError("empty URL")
+        # WHATWG/Chrome treat `\` as a path separator (`http://127.0.0.1\@evil.com` targets
+        # 127.0.0.1), while `urllib.parse` does not. Reject backslashes and control characters
+        # anywhere in the raw input (Chrome strips tabs/newlines anywhere in a URL) so both
+        # layers agree. Checked before strip() so trailing newlines cannot slip through.
+        if "\\" in url:
+            raise UrlBlockedError("URL must not contain a backslash")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+            raise UrlBlockedError("URL must not contain control characters")
         raw = url.strip()
         if raw.lower() == "about:blank":
             if allow_about_blank:
@@ -232,7 +252,7 @@ class DomainPolicy:
             if is_metadata_ip(host):
                 raise UrlBlockedError(f"cloud metadata address '{host}' is blocked")
         if self.block_private and not exact_allowed:
-            if host in _BLOCKED_HOSTNAMES:
+            if host in _BLOCKED_HOSTNAMES or host.endswith(".localhost"):
                 raise UrlBlockedError(f"host '{host}' is a local/private address (block_private)")
             if _parse_ip(host) is not None and is_private_ip(host):
                 raise UrlBlockedError(f"IP address '{host}' is in a blocked private range (block_private)")
@@ -249,17 +269,24 @@ class DomainPolicy:
             (self.block_private and not exact_allowed) or not self.allow_metadata
         )
         if need_dns:
-            try:
-                addresses = await asyncio.wait_for(
-                    asyncio.get_running_loop().run_in_executor(None, _resolve_host, host),
-                    timeout=_DNS_TIMEOUT,
-                )
-            except asyncio.TimeoutError as exc:
-                raise UrlBlockedError(f"DNS resolution timed out for host '{host}'") from exc
-            except Exception as exc:
-                raise UrlBlockedError(f"DNS resolution failed for host '{host}': {exc}") from exc
-            if not addresses:
-                raise UrlBlockedError(f"DNS resolution returned no addresses for host '{host}'")
+            cached = self._dns_cache.get(host)
+            if cached is not None and cached[0] > time.monotonic():
+                addresses = list(cached[1])
+            else:
+                try:
+                    addresses = await asyncio.wait_for(
+                        asyncio.get_running_loop().run_in_executor(None, _resolve_host, host),
+                        timeout=_DNS_TIMEOUT,
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise UrlBlockedError(f"DNS resolution timed out for host '{host}'") from exc
+                except Exception as exc:
+                    raise UrlBlockedError(f"DNS resolution failed for host '{host}': {exc}") from exc
+                if not addresses:
+                    raise UrlBlockedError(f"DNS resolution returned no addresses for host '{host}'")
+                if len(self._dns_cache) >= _DNS_CACHE_MAX:
+                    self._dns_cache.clear()
+                self._dns_cache[host] = (time.monotonic() + _DNS_CACHE_TTL, list(addresses))
             for address in addresses:
                 if not self.allow_metadata and is_metadata_ip(address):
                     raise UrlBlockedError(
@@ -358,8 +385,12 @@ def validate_upload_paths(file_paths: Any, upload_root: str | Path | None) -> li
 
 
 def secret_values(secrets: dict[str, str] | None) -> list[str]:
-    """Values eligible for redaction (length >= 3), longest first."""
-    values = {v for v in (secrets or {}).values() if isinstance(v, str) and len(v) >= 3}
+    """Values eligible for redaction (any non-empty explicit secret, longest first).
+
+    Short secrets (1-2 chars) are included too: an explicitly configured secret must never
+    appear in captured traffic regardless of length.
+    """
+    values = {v for v in (secrets or {}).values() if isinstance(v, str) and v != ""}
     return sorted(values, key=len, reverse=True)
 
 
@@ -372,6 +403,59 @@ def redact_text(text: str, values: list[str]) -> str:
     return text
 
 
+def _redact_bytes(data: bytes, values: list[str]) -> bytes:
+    if not data or not values:
+        return data
+    for value in values:
+        if not value:
+            continue
+        needle = value.encode("utf-8", errors="replace")
+        if needle and needle in data:
+            data = data.replace(needle, b"***")
+    return data
+
+
+def _sanitize_base64_secrets(data: str, values: list[str]) -> tuple[str, int]:
+    """Decode base64 payloads (binary/multipart bodies, binary WS frames), replace secret byte
+    sequences, and re-encode. Returns ``(sanitized, decoded_length_delta)``."""
+    if not data or not values:
+        return data, 0
+    candidate = data.strip()
+    if not candidate:
+        return data, 0
+    padded = candidate + "=" * ((-len(candidate)) % 4)
+    try:
+        raw = base64.b64decode(padded, validate=False)
+    except Exception:
+        return data, 0
+    cleaned = _redact_bytes(raw, values)
+    if cleaned == raw:
+        return data, 0
+    return base64.b64encode(cleaned).decode("ascii"), len(cleaned) - len(raw)
+
+
+# Structural fields that must never be altered by secret redaction (short secrets like "a"
+# would otherwise corrupt owner/tab attribution, pairing keys or phase names).
+_NON_REDACTED_STRING_KEYS = frozenset(
+    {
+        "key",
+        "phase",
+        "owner",
+        "tab_id",
+        "tab_handle",
+        "method",
+        "direction",
+        "opcode",
+        "body_encoding",
+        "socket_key",
+        "mime",
+        "resource_type",
+        "type",
+        "status_text",
+    }
+)
+
+
 def redact_obj(obj: Any, values: list[str]) -> Any:
     """Recursively replace secret values inside strings of JSON-like data."""
     if not values:
@@ -381,7 +465,14 @@ def redact_obj(obj: Any, values: list[str]) -> Any:
     if isinstance(obj, list):
         return [redact_obj(item, values) for item in obj]
     if isinstance(obj, dict):
-        return {key: redact_obj(value, values) for key, value in obj.items()}
+        return {
+            key: (
+                value
+                if str(key) in _NON_REDACTED_STRING_KEYS and isinstance(value, str)
+                else redact_obj(value, values)
+            )
+            for key, value in obj.items()
+        }
     return obj
 
 
@@ -414,8 +505,15 @@ def sanitize_traffic_headers(headers: Any) -> Any:
     return out
 
 
+# Structural traffic fields that must never be altered by secret redaction (short secrets like
+# "a" would otherwise corrupt attribution keys / pairing keys / phase names).
 def sanitize_traffic_payload(payload: Any, secrets: dict[str, str] | None = None) -> Any:
-    """Redact configured secret values and sensitive headers in a traffic notification."""
+    """Redact configured secret values and sensitive headers in a traffic notification.
+
+    Handles plain strings, base64-encoded bodies (binary / multipart request+response bodies)
+    and binary WebSocket frames (``opcode == 2``, base64 ``data``) by replacing the secret byte
+    sequences in the decoded bytes before re-encoding.
+    """
     values = secret_values(secrets) if isinstance(secrets, dict) else []
 
     def walk(obj: Any, key: str | None = None) -> Any:
@@ -426,10 +524,27 @@ def sanitize_traffic_payload(payload: Any, secrets: dict[str, str] | None = None
                     k: (redact_text(v, values) if isinstance(v, str) else walk(v, str(k)))
                     for k, v in sanitized.items()
                 }
-            return {k: walk(v, str(k)) for k, v in obj.items()}
+            out: dict[str, Any] = {}
+            body_delta = 0
+            for k, v in obj.items():
+                if k == "body" and isinstance(v, str) and obj.get("body_encoding") == "base64":
+                    new_body, body_delta = _sanitize_base64_secrets(v, values)
+                    out[k] = new_body
+                elif k == "data" and isinstance(v, str) and obj.get("opcode") == 2:
+                    new_data, _ = _sanitize_base64_secrets(v, values)
+                    out[k] = new_data
+                elif k == "body_bytes" and isinstance(v, int) and not isinstance(v, bool):
+                    out[k] = v
+                else:
+                    out[k] = walk(v, str(k))
+            if body_delta and isinstance(out.get("body_bytes"), int) and not isinstance(out.get("body_bytes"), bool):
+                out["body_bytes"] = max(0, int(out["body_bytes"]) + body_delta)
+            return out
         if isinstance(obj, list):
             return [walk(item) for item in obj]
         if isinstance(obj, str):
+            if key in _NON_REDACTED_STRING_KEYS:
+                return obj
             return redact_text(obj, values)
         return obj
 

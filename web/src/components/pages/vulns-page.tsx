@@ -1,6 +1,17 @@
 "use client";
 
-import { ChevronRight, ExternalLink, Loader2, RefreshCw, Search, SearchX, ShieldAlert, Trash2, X } from "lucide-react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  Loader2,
+  RefreshCw,
+  Search,
+  SearchX,
+  ShieldAlert,
+  Trash2,
+  X,
+} from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
 import { AppLink } from "@/components/app-link";
@@ -45,15 +56,12 @@ import {
   shortVulnSessionId,
   upsertVulnRecords,
   VULN_CATEGORIES,
-  VULN_RECENT_LIMIT,
   VULN_VERDICTS,
   type VulnCategory,
   type VulnCounts,
   type VulnRecord,
   type VulnStreamEvent,
   type VulnVerdict,
-  vulnCategoryBadgeClass,
-  vulnCategoryDotClass,
   vulnCategoryLabel,
   vulnMatchesFilters,
   vulnVerdictBadgeClass,
@@ -63,6 +71,13 @@ import {
 type VerdictFilter = VulnVerdict | "all";
 type ConnState = "connecting" | "connected" | "reconnecting";
 
+/** Rows per page for the server-side `offset`/`limit` pagination of `GET /api/vulns`. */
+const VULNS_PAGE_SIZE = 50;
+
+/** Single-colour type badge (only verdict badges keep semantic colours). */
+const CATEGORY_BADGE_CLASS =
+  "inline-flex items-center rounded border border-border bg-muted/50 px-1.5 py-0.5 text-[11px] leading-none font-medium whitespace-nowrap text-muted-foreground";
+
 interface ListFilters {
   verdict: VerdictFilter;
   category: string;
@@ -71,6 +86,8 @@ interface ListFilters {
   project: string;
   activeProjectId: string | null;
   q: string;
+  /** Zero-based row offset of the current page. */
+  offset: number;
 }
 
 const VERDICT_OPTIONS: { value: VerdictFilter; label: string }[] = [
@@ -117,17 +134,17 @@ function StatTile({
   testId: string;
 }) {
   return (
-    <Card className="gap-1.5 py-3.5" data-testid={`${testId}-card`}>
-      <CardHeader className="px-4">
-        <CardDescription className="flex items-center justify-between gap-2 text-xs font-medium">
-          <span>{label}</span>
-          <span className={cn("size-2 shrink-0 rounded-full", tone)} aria-hidden="true" />
+    <Card className="gap-1 py-2.5 sm:gap-1.5 sm:py-3.5" data-testid={`${testId}-card`}>
+      <CardHeader className="px-2 sm:px-4">
+        <CardDescription className="flex items-center justify-between gap-1 text-[10px] font-medium sm:gap-2 sm:text-xs">
+          <span className="truncate">{label}</span>
+          <span className={cn("hidden size-2 shrink-0 rounded-full sm:inline-block", tone)} aria-hidden="true" />
         </CardDescription>
         <CardTitle
-          className={cn("text-2xl font-semibold tracking-tight tabular-nums", valueClass)}
+          className={cn("text-lg font-semibold tracking-tight tabular-nums sm:text-2xl", valueClass)}
           data-testid={testId}
         >
-          {loading ? <Skeleton className="h-7 w-10" /> : value}
+          {loading ? <Skeleton className="h-5 w-8 sm:h-7 sm:w-10" /> : value}
         </CardTitle>
       </CardHeader>
     </Card>
@@ -143,15 +160,16 @@ function DetailField({ label, children, className }: { label: string; children: 
   );
 }
 
-function TrafficLinkButton({ id, sessionId }: { id: number; sessionId: string | null }) {
-  const sid = sessionId?.trim() ?? "";
-  const href = sid ? `/traffic/?session_id=${encodeURIComponent(sid)}` : "/traffic/";
+function TrafficLinkButton({ id }: { id: number }) {
+  // Deep-link straight to the traffic entry (no session filter: related traffic may belong to
+  // another session or fall outside the most recent page).
+  const href = `/traffic/?entry=${id}`;
   return (
     <AppLink
       href={href}
       data-testid={`vulns-related-${id}`}
       className="inline-flex items-center gap-1 rounded-md border bg-background px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground shadow-xs transition-colors hover:bg-accent"
-      title={sid ? `在流量页查看会话 ${sid} 的流量（#${id}）` : `在流量页查看流量 #${id}`}
+      title={`在流量页定位并查看流量 #${id}`}
     >
       #{id}
       <ExternalLink className="size-2.5 text-muted-foreground" aria-hidden="true" />
@@ -160,7 +178,7 @@ function TrafficLinkButton({ id, sessionId }: { id: number; sessionId: string | 
 }
 
 const CHIP_CLASS =
-  "inline-flex h-6 items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40";
+  "inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40";
 
 function filterChipClass(selected: boolean): string {
   return cn(
@@ -188,6 +206,7 @@ export function VulnsPage() {
   const [categoryFilter, setCategoryFilter] = React.useState("all");
   const [sessionFilter, setSessionFilter] = React.useState("all");
   const [projectFilter, setProjectFilter] = React.useState(PROJECT_FILTER_ACTIVE);
+  const [offset, setOffset] = React.useState(0);
   const [query, setQuery] = React.useState("");
   const [debouncedQuery, setDebouncedQuery] = React.useState("");
   const [sessionOptions, setSessionOptions] = React.useState<string[]>([]);
@@ -210,6 +229,7 @@ export function VulnsPage() {
     project: PROJECT_FILTER_ACTIVE,
     activeProjectId: null as string | null,
     q: "",
+    offset: 0,
   });
   filtersRef.current = {
     verdict: verdictFilter,
@@ -218,6 +238,7 @@ export function VulnsPage() {
     project: projectFilter,
     activeProjectId,
     q: debouncedQuery,
+    offset,
   };
 
   const itemsRef = React.useRef<VulnRecord[]>([]);
@@ -226,6 +247,77 @@ export function VulnsPage() {
   totalRef.current = total;
   /** Ids whose delete already adjusted `total` (dedupes local delete + SSE delete). */
   const deletedIdsRef = React.useRef<Set<number>>(new Set());
+
+  /**
+   * Commit a list update and mirror it into `itemsRef` synchronously. Several SSE frames or
+   * optimistic mutations can land before React re-renders; reading `itemsRef` must never observe
+   * a stale list (that skewed `total` / visibility checks).
+   */
+  const applyItems = React.useCallback((updater: (prev: VulnRecord[]) => VulnRecord[]): VulnRecord[] => {
+    const prev = itemsRef.current;
+    const next = updater(prev);
+    if (next !== prev) {
+      itemsRef.current = next;
+      setItems(next);
+    }
+    return next;
+  }, []);
+
+  /** Commit a `total` update while keeping `totalRef` in lockstep with the state. */
+  const applyTotal = React.useCallback((updater: (prev: number) => number): number => {
+    const prev = totalRef.current;
+    const next = Math.max(0, updater(prev));
+    if (next !== prev) {
+      totalRef.current = next;
+      setTotal(next);
+    }
+    return next;
+  }, []);
+
+  /** Reset to the first page whenever a filter dimension changes. */
+  const resetPage = React.useCallback(() => {
+    filtersRef.current = { ...filtersRef.current, offset: 0 };
+    setOffset(0);
+  }, []);
+
+  const selectVerdictFilter = React.useCallback(
+    (value: VerdictFilter) => {
+      setVerdictFilter(value);
+      resetPage();
+    },
+    [resetPage],
+  );
+  const selectCategoryFilter = React.useCallback(
+    (value: string) => {
+      setCategoryFilter(value);
+      resetPage();
+    },
+    [resetPage],
+  );
+  const selectSessionFilter = React.useCallback(
+    (value: string) => {
+      setSessionFilter(value);
+      resetPage();
+    },
+    [resetPage],
+  );
+  const selectProjectFilter = React.useCallback(
+    (value: string) => {
+      setProjectFilter(value);
+      resetPage();
+    },
+    [resetPage],
+  );
+  const changeQuery = React.useCallback((value: string) => {
+    setQuery(value);
+    filtersRef.current = { ...filtersRef.current, offset: 0 };
+    setOffset(0);
+  }, []);
+  const changePage = React.useCallback((next: number) => {
+    const safe = Math.max(0, Math.floor(next));
+    filtersRef.current = { ...filtersRef.current, offset: safe };
+    setOffset(safe);
+  }, []);
 
   const matchesCurrentFilters = React.useCallback((item: VulnRecord) => {
     const f = filtersRef.current;
@@ -257,8 +349,8 @@ export function VulnsPage() {
         session_id: f.session !== "all" ? f.session : undefined,
         ...vulnProjectListQuery(f.project, f.activeProjectId),
         q: f.q || undefined,
-        limit: VULN_RECENT_LIMIT,
-        offset: 0,
+        limit: VULNS_PAGE_SIZE,
+        offset: f.offset,
         signal: controller.signal,
       });
       if (seq !== fetchSeqRef.current || controller.signal.aborted) return;
@@ -271,6 +363,16 @@ export function VulnsPage() {
       setCategories(data.categories);
       setUnsupported(Boolean(data.unsupported));
       setLoadError(null);
+      if (data.items.length === 0 && data.total > 0 && f.offset > 0) {
+        // The page fell past the end (records deleted or filter shrank the result): jump to the
+        // last page instead of showing an empty table with a non-zero total.
+        const lastOffset = Math.floor((data.total - 1) / VULNS_PAGE_SIZE) * VULNS_PAGE_SIZE;
+        const safe = Math.min(f.offset - 1, Math.max(0, lastOffset));
+        if (safe !== f.offset) {
+          filtersRef.current = { ...filtersRef.current, offset: safe };
+          setOffset(safe);
+        }
+      }
       if (data.items.length > 0) {
         setSessionOptions((prev) => {
           const set = new Set(prev);
@@ -316,7 +418,7 @@ export function VulnsPage() {
     return () => window.clearTimeout(timer);
   }, [query]);
 
-  // Fetch snapshot whenever a server-side filter changes.
+  // Fetch snapshot whenever a server-side filter or the page offset changes.
   React.useEffect(() => {
     if (!urlInitialized) return;
     void loadList({
@@ -326,6 +428,7 @@ export function VulnsPage() {
       project: projectFilter,
       activeProjectId,
       q: debouncedQuery,
+      offset,
     });
     return () => {
       fetchAbortRef.current?.abort();
@@ -338,6 +441,7 @@ export function VulnsPage() {
     projectFilter,
     activeProjectId,
     debouncedQuery,
+    offset,
     loadList,
   ]);
 
@@ -371,16 +475,17 @@ export function VulnsPage() {
         setSelectedId(null);
         setSelectedSnapshot(null);
         setDetailOpen(false);
+        changePage(0);
         scheduleReload();
         return;
       }
       if (event.action === "delete" && event.id !== undefined) {
         const deletedId = event.id;
         const wasVisible = itemsRef.current.some((item) => item.id === deletedId);
-        setItems((prev) => removeVulnRecord(prev, deletedId));
+        applyItems((prev) => removeVulnRecord(prev, deletedId));
         if (wasVisible && !deletedIdsRef.current.has(deletedId)) {
           deletedIdsRef.current.add(deletedId);
-          setTotal((prev) => Math.max(0, prev - 1));
+          applyTotal((prev) => prev - 1);
         }
         if (selectedIdRef.current === deletedId) {
           setSelectedId(null);
@@ -394,19 +499,30 @@ export function VulnsPage() {
         const item = event.item;
         const matches = matchesCurrentFilters(item);
         const wasVisible = itemsRef.current.some((existing) => existing.id === item.id);
-        setItems((prev) => (matches ? upsertVulnRecords(prev, [item]) : removeVulnRecord(prev, item.id)));
-        if (matches && !wasVisible) {
-          // Only bump the total when the loaded page is not truncated (otherwise an item beyond
-          // the limit may already be counted; the debounced refetch reconciles anyway).
-          if (totalRef.current <= itemsRef.current.length) setTotal((prev) => prev + 1);
-        } else if (!matches && wasVisible) {
-          setTotal((prev) => Math.max(0, prev - 1));
+        const pageOffset = filtersRef.current.offset;
+        if (matches) {
+          if (wasVisible || pageOffset === 0) {
+            applyItems((prev) => upsertVulnRecords(prev, [item]));
+            // A brand-new matching record adds one row to the filtered total (only the first
+            // page renders it directly; the debounced refetch reconciles pagination either way).
+            if (event.action === "new" && !wasVisible) applyTotal((prev) => prev + 1);
+          } else if (event.action === "new") {
+            applyTotal((prev) => prev + 1);
+          }
+        } else if (wasVisible) {
+          applyItems((prev) => removeVulnRecord(prev, item.id));
+          applyTotal((prev) => prev - 1);
         }
         const sid = item.session_id?.trim();
         if (sid) {
           setSessionOptions((prev) => (prev.includes(sid) ? prev : [...prev, sid].sort()));
         }
-        if (selectedIdRef.current === item.id) setSelectedSnapshot(item);
+        if (selectedIdRef.current === item.id) {
+          // Never let a stale SSE frame roll back a newer snapshot / optimistic verdict.
+          setSelectedSnapshot((prev) =>
+            prev && prev.id === item.id && prev.updated_at > item.updated_at ? prev : item,
+          );
+        }
         if (event.action === "new" && openedOnce && Date.now() - connectedAt > LIVE_TOAST_GRACE_MS) {
           toast.success("收到新的漏洞标注", {
             description: `${vulnCategoryLabel(item.category, item.category_label)} · ${vulnVerdictLabel(item.verdict)}`,
@@ -438,7 +554,7 @@ export function VulnsPage() {
       if (reloadTimer !== null) window.clearTimeout(reloadTimer);
       disposeStream();
     };
-  }, [matchesCurrentFilters]);
+  }, [applyItems, applyTotal, changePage, matchesCurrentFilters]);
 
   React.useEffect(() => {
     return () => {
@@ -462,7 +578,8 @@ export function VulnsPage() {
     setProjectFilter(PROJECT_FILTER_ACTIVE);
     setQuery("");
     setDebouncedQuery("");
-  }, []);
+    resetPage();
+  }, [resetPage]);
 
   const handleRefresh = React.useCallback(() => {
     void loadListRef.current({ manual: true });
@@ -494,26 +611,31 @@ export function VulnsPage() {
     async (nextVerdict: VulnVerdict) => {
       if (!selectedRecord || verdictSaving !== null || selectedRecord.verdict === nextVerdict) return;
       const target = selectedRecord;
-      const optimistic: VulnRecord = { ...target, verdict: nextVerdict };
+      // Bump `updated_at` optimistically (backend stores seconds) so an older in-flight SSE
+      // `update` frame cannot win `upsertVulnRecords` and flash the previous verdict back.
+      const optimisticUpdatedAt = Math.max(target.updated_at + 1, Math.floor(Date.now() / 1000));
+      const optimistic: VulnRecord = { ...target, verdict: nextVerdict, updated_at: optimisticUpdatedAt };
       const wasVisible = itemsRef.current.some((item) => item.id === target.id);
       const willVisible = matchesCurrentFilters(optimistic);
-      const totalDelta =
-        willVisible && !wasVisible && totalRef.current <= itemsRef.current.length
-          ? 1
-          : !willVisible && wasVisible
-            ? -1
-            : 0;
+      const totalDelta = !willVisible && wasVisible ? -1 : 0;
       setVerdictSaving(nextVerdict);
       // Optimistic update; reconciled by the PATCH response + SSE + refetch, rolled back on failure.
       setSelectedSnapshot(optimistic);
-      setItems((prev) => (willVisible ? upsertVulnRecords(prev, [optimistic]) : removeVulnRecord(prev, optimistic.id)));
-      if (totalDelta !== 0) setTotal((prev) => Math.max(0, prev + totalDelta));
+      applyItems((prev) =>
+        willVisible ? upsertVulnRecords(prev, [optimistic]) : removeVulnRecord(prev, optimistic.id),
+      );
+      if (totalDelta !== 0) applyTotal((prev) => prev + totalDelta);
       try {
         const updated = await patchVuln(target.id, { verdict: nextVerdict });
-        const record: VulnRecord = updated ?? { ...target, verdict: nextVerdict, updated_at: Date.now() };
+        const record: VulnRecord = {
+          ...(updated ?? { ...target, verdict: nextVerdict }),
+          verdict: nextVerdict,
+          // Keep the optimistic timestamp floor so a server clock skew cannot regress the row.
+          updated_at: Math.max(updated?.updated_at ?? 0, optimisticUpdatedAt),
+        };
         const matches = matchesCurrentFilters(record);
         setSelectedSnapshot(record);
-        setItems((prev) => (matches ? upsertVulnRecords(prev, [record]) : removeVulnRecord(prev, record.id)));
+        applyItems((prev) => (matches ? upsertVulnRecords(prev, [record]) : removeVulnRecord(prev, record.id)));
         toast.success("已更新漏洞结论", {
           description: `${vulnCategoryLabel(record.category, record.category_label)} · ${vulnVerdictLabel(nextVerdict)}`,
         });
@@ -521,17 +643,17 @@ export function VulnsPage() {
       } catch (error) {
         // Roll back the optimistic verdict and re-sync facets from the server.
         setSelectedSnapshot((prev) => (prev && prev.id === target.id && prev.verdict === nextVerdict ? target : prev));
-        setItems((prev) =>
+        applyItems((prev) =>
           matchesCurrentFilters(target) ? upsertVulnRecords(prev, [target]) : removeVulnRecord(prev, target.id),
         );
-        if (totalDelta !== 0) setTotal((prev) => Math.max(0, prev - totalDelta));
+        if (totalDelta !== 0) applyTotal((prev) => prev - totalDelta);
         toast.error("更新结论失败", { description: errorMessage(error) });
         void loadListRef.current();
       } finally {
         setVerdictSaving(null);
       }
     },
-    [selectedRecord, verdictSaving, matchesCurrentFilters],
+    [selectedRecord, verdictSaving, matchesCurrentFilters, applyItems, applyTotal],
   );
 
   const handleConfirmDelete = React.useCallback(async () => {
@@ -541,10 +663,10 @@ export function VulnsPage() {
     try {
       await deleteVuln(target.id);
       const wasVisible = itemsRef.current.some((item) => item.id === target.id);
-      setItems((prev) => removeVulnRecord(prev, target.id));
+      applyItems((prev) => removeVulnRecord(prev, target.id));
       if (wasVisible && !deletedIdsRef.current.has(target.id)) {
         deletedIdsRef.current.add(target.id);
-        setTotal((prev) => Math.max(0, prev - 1));
+        applyTotal((prev) => prev - 1);
       }
       setDeleteDialogOpen(false);
       setDetailOpen(false);
@@ -559,7 +681,7 @@ export function VulnsPage() {
     } finally {
       setDeleting(false);
     }
-  }, [selectedRecord, deleting]);
+  }, [selectedRecord, deleting, applyItems, applyTotal]);
 
   const allSessionOptions = React.useMemo(() => {
     if (sessionFilter !== "all" && !sessionOptions.includes(sessionFilter)) {
@@ -572,6 +694,13 @@ export function VulnsPage() {
   // category filter dropped (other filters kept), so their sum is the unfiltered-by-category
   // total rather than the full-filter `total`.
   const allCategoryCount = Object.values(categories).reduce((sum, n) => sum + n, 0);
+
+  const totalPages = Math.max(1, Math.ceil(total / VULNS_PAGE_SIZE));
+  const currentPage = Math.min(totalPages, Math.floor(Math.max(0, offset) / VULNS_PAGE_SIZE) + 1);
+  const pageStart = total > 0 && items.length > 0 ? offset + 1 : 0;
+  const pageEnd = items.length > 0 ? offset + items.length : 0;
+  const canPrevPage = offset > 0 && !listLoading;
+  const canNextPage = offset + VULNS_PAGE_SIZE < total && !listLoading;
 
   // Cross-project views (全部项目 / 未归属 / a pinned project, or no active project) render a
   // project chip on every row; the single-active-project view stays compact.
@@ -664,7 +793,7 @@ export function VulnsPage() {
           </Card>
         ) : (
           <>
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5" data-testid="vulns-stats">
+            <div className="grid grid-cols-5 gap-1.5 sm:gap-3" data-testid="vulns-stats">
               <StatTile
                 label="总记录"
                 value={counts.total}
@@ -709,7 +838,7 @@ export function VulnsPage() {
             <div className="flex flex-wrap items-center gap-2" data-testid="vulns-filters">
               <ProjectFilter
                 value={projectFilter}
-                onChange={setProjectFilter}
+                onChange={selectProjectFilter}
                 includeUnassigned
                 testId="vulns-project-filter"
                 triggerClassName="w-[180px]"
@@ -727,7 +856,7 @@ export function VulnsPage() {
                       key={opt.value}
                       type="button"
                       aria-pressed={selected}
-                      onClick={() => setVerdictFilter(opt.value)}
+                      onClick={() => selectVerdictFilter(opt.value)}
                       data-testid={`vulns-verdict-${opt.value}`}
                       className={cn(
                         "h-7 rounded-md px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
@@ -743,7 +872,7 @@ export function VulnsPage() {
                 })}
               </fieldset>
 
-              <Select value={categoryFilter} onValueChange={setCategoryFilter}>
+              <Select value={categoryFilter} onValueChange={selectCategoryFilter}>
                 <SelectTrigger
                   size="sm"
                   aria-label="按漏洞类型筛选"
@@ -763,7 +892,7 @@ export function VulnsPage() {
                 </SelectContent>
               </Select>
 
-              <Select value={sessionFilter} onValueChange={setSessionFilter}>
+              <Select value={sessionFilter} onValueChange={selectSessionFilter}>
                 <SelectTrigger
                   size="sm"
                   aria-label="按会话筛选"
@@ -790,7 +919,7 @@ export function VulnsPage() {
                 />
                 <Input
                   value={query}
-                  onChange={(event) => setQuery(event.target.value)}
+                  onChange={(event) => changeQuery(event.target.value)}
                   placeholder="搜索参数、Payload、说明或 URL…"
                   aria-label="搜索漏洞记录"
                   data-testid="vulns-search"
@@ -799,7 +928,7 @@ export function VulnsPage() {
                 {query ? (
                   <button
                     type="button"
-                    onClick={() => setQuery("")}
+                    onClick={() => changeQuery("")}
                     aria-label="清空搜索"
                     data-testid="vulns-search-clear"
                     className="absolute top-1/2 right-2 -translate-y-1/2 rounded-sm text-muted-foreground hover:text-foreground"
@@ -824,14 +953,14 @@ export function VulnsPage() {
             </div>
 
             <fieldset
-              className="m-0 flex min-w-0 flex-wrap items-center gap-1.5 border-0 p-0"
+              className="scrollbar-thin m-0 flex min-w-0 flex-wrap items-center gap-1.5 border-0 p-0 max-sm:flex-nowrap max-sm:overflow-x-auto max-sm:pb-1"
               data-testid="vulns-category-chips"
             >
               <legend className="sr-only">按漏洞类型快速筛选</legend>
               <button
                 type="button"
                 aria-pressed={categoryFilter === "all"}
-                onClick={() => setCategoryFilter("all")}
+                onClick={() => selectCategoryFilter("all")}
                 data-testid="vulns-chip-all"
                 className={filterChipClass(categoryFilter === "all")}
               >
@@ -847,15 +976,12 @@ export function VulnsPage() {
                     key={category.value}
                     type="button"
                     aria-pressed={selected}
-                    onClick={() => setCategoryFilter(selected ? "all" : (category.value as VulnCategory))}
+                    onClick={() => selectCategoryFilter(selected ? "all" : (category.value as VulnCategory))}
                     data-testid={`vulns-chip-${category.value}`}
                     title={`${category.label}：${count} 条`}
                     className={filterChipClass(selected)}
                   >
-                    <span
-                      className={cn("inline-flex size-1.5 rounded-full", vulnCategoryDotClass(category.value))}
-                      aria-hidden="true"
-                    />
+                    <span className="inline-flex size-1.5 rounded-full bg-muted-foreground/40" aria-hidden="true" />
                     {category.label}
                     <span className="tabular-nums text-muted-foreground">{initialLoading ? "…" : count}</span>
                   </button>
@@ -874,7 +1000,9 @@ export function VulnsPage() {
                 </span>{" "}
                 条漏洞记录
                 {hasActiveFilters ? "（筛选后）" : ""}
-                {!initialLoading && items.length < total ? ` · 当前显示前 ${items.length} 条` : ""}
+                {!initialLoading && total > 0 && items.length > 0
+                  ? ` · 第 ${pageStart}–${pageEnd} 条（第 ${currentPage}/${totalPages} 页）`
+                  : ""}
               </span>
               {listLoading ? (
                 <Loader2
@@ -968,201 +1096,237 @@ export function VulnsPage() {
                 </Card>
               )
             ) : (
-              <Card className="gap-0 overflow-hidden py-0" data-testid="vulns-list-card">
-                <CardHeader className="border-b px-4 py-3 [.border-b]:pb-3">
-                  <CardTitle className="text-base">漏洞记录</CardTitle>
-                  <CardDescription className="text-xs">点击任意记录查看完整证据、Payload 与关联流量</CardDescription>
-                </CardHeader>
-                <CardContent className="px-0">
-                  <Table className="min-w-[640px]" data-testid="vulns-table">
-                    <TableHeader>
-                      <TableRow className="hover:bg-transparent">
-                        <TableHead className="h-9 pl-4 text-xs font-medium text-muted-foreground">类型</TableHead>
-                        <TableHead className="h-9 text-xs font-medium text-muted-foreground">结论</TableHead>
-                        <TableHead className="h-9 text-xs font-medium text-muted-foreground">目标</TableHead>
-                        <TableHead className="hidden h-9 text-xs font-medium text-muted-foreground md:table-cell">
-                          参数 / Payload
-                        </TableHead>
-                        <TableHead className="hidden h-9 text-xs font-medium text-muted-foreground lg:table-cell">
-                          说明
-                        </TableHead>
-                        <TableHead className="hidden h-9 text-xs font-medium text-muted-foreground sm:table-cell">
-                          会话
-                        </TableHead>
-                        <TableHead className="h-9 text-xs font-medium text-muted-foreground">更新时间</TableHead>
-                        <TableHead className="h-9 w-10 pr-4">
-                          <span className="sr-only">查看详情</span>
-                        </TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {items.map((item) => {
-                        const categoryText = item.category_label || vulnCategoryLabel(item.category);
-                        const targetPath = item.path || item.url || "—";
-                        return (
-                          <TableRow
-                            key={item.id}
-                            tabIndex={0}
-                            data-testid={`vulns-row-${item.id}`}
-                            data-category={item.category}
-                            data-verdict={item.verdict}
-                            data-project-id={item.project_id ?? undefined}
-                            onClick={() => openDetail(item)}
-                            onKeyDown={(event) => {
-                              if (event.target !== event.currentTarget) return;
-                              if (event.key === "Enter" || event.key === " ") {
-                                event.preventDefault();
-                                openDetail(item);
-                              }
-                            }}
-                            className="cursor-pointer outline-none focus-visible:bg-accent/50"
-                          >
-                            <TableCell className="py-2.5 pl-4 align-top">
-                              <span
-                                className={cn(
-                                  "inline-flex items-center rounded border px-1.5 py-0.5 text-[11px] leading-none font-medium whitespace-nowrap",
-                                  vulnCategoryBadgeClass(item.category),
-                                )}
-                                data-testid={`vulns-cell-category-${item.id}`}
-                              >
-                                {categoryText}
-                              </span>
-                              <div className="mt-1 font-mono text-[10px] text-muted-foreground">
-                                #{item.id} ·{" "}
-                                {isManualTrafficId(item.traffic_id) ? "手动记录" : `traffic #${item.traffic_id}`}
-                              </div>
-                              {showProjectTags ? <ProjectTag projectId={item.project_id} className="mt-1" /> : null}
-                            </TableCell>
-                            <TableCell className="py-2.5 align-top">
-                              <span
-                                className={cn(
-                                  "inline-flex items-center rounded border px-1.5 py-0.5 text-[11px] leading-none font-medium whitespace-nowrap",
-                                  vulnVerdictBadgeClass(item.verdict),
-                                )}
-                                data-testid={`vulns-cell-verdict-${item.id}`}
-                              >
-                                {vulnVerdictLabel(item.verdict)}
-                              </span>
-                              {item.confidence ? (
-                                <div className="mt-1 text-[10px] text-muted-foreground">置信度 {item.confidence}</div>
-                              ) : null}
-                            </TableCell>
-                            <TableCell className="max-w-[240px] py-2.5 align-top">
-                              <div className="flex min-w-0 items-center gap-1.5">
-                                {item.method ? (
-                                  <span
-                                    className={cn(
-                                      "inline-flex shrink-0 items-center rounded border px-1 py-0.5 font-mono text-[10px] leading-none font-semibold",
-                                      methodBadgeClass(item.method),
-                                    )}
-                                  >
-                                    {item.method}
-                                  </span>
-                                ) : null}
-                                <span
-                                  className="min-w-0 truncate font-mono text-[11.5px]"
-                                  title={`${item.method ?? ""} ${item.url || item.path || ""}`.trim()}
-                                  data-testid={`vulns-cell-target-${item.id}`}
-                                >
-                                  {targetPath}
-                                </span>
-                              </div>
-                              {item.url && item.url !== targetPath ? (
-                                <div
-                                  className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground"
-                                  title={item.url}
-                                >
-                                  {item.url}
-                                </div>
-                              ) : null}
-                            </TableCell>
-                            <TableCell className="hidden max-w-[240px] py-2.5 align-top md:table-cell">
-                              {item.param || item.payload || item.poc ? (
-                                <div className="space-y-0.5">
-                                  {item.param ? (
-                                    <div
-                                      className="truncate font-mono text-[11px]"
-                                      title={item.param}
-                                      data-testid={`vulns-cell-param-${item.id}`}
-                                    >
-                                      {item.param}
-                                    </div>
-                                  ) : null}
-                                  {item.payload ? (
-                                    <div
-                                      className="truncate font-mono text-[11px] text-muted-foreground"
-                                      title={item.payload}
-                                      data-testid={`vulns-cell-payload-${item.id}`}
-                                    >
-                                      {item.payload}
-                                    </div>
-                                  ) : null}
-                                  {item.poc ? (
-                                    <div
-                                      className="truncate font-mono text-[10px] text-emerald-700 dark:text-emerald-300"
-                                      title={item.poc}
-                                      data-testid={`vulns-cell-poc-${item.id}`}
-                                    >
-                                      含可复现 PoC
-                                    </div>
-                                  ) : null}
-                                </div>
-                              ) : (
-                                <span className="text-xs text-muted-foreground">—</span>
-                              )}
-                            </TableCell>
-                            <TableCell className="hidden max-w-[220px] py-2.5 align-top lg:table-cell">
-                              {item.note ? (
-                                <p
-                                  className="line-clamp-2 text-xs leading-relaxed break-words text-muted-foreground"
-                                  title={item.note}
-                                  data-testid={`vulns-cell-note-${item.id}`}
-                                >
-                                  {item.note}
-                                </p>
-                              ) : (
-                                <span className="text-xs text-muted-foreground">—</span>
-                              )}
-                            </TableCell>
-                            <TableCell className="hidden py-2.5 align-top sm:table-cell">
-                              {item.session_id ? (
-                                <AppLink
-                                  href={`/chat?session=${encodeURIComponent(item.session_id)}`}
-                                  onClick={(event) => event.stopPropagation()}
-                                  onKeyDown={(event) => {
-                                    if (event.key === "Enter" || event.key === " ") {
-                                      event.stopPropagation();
-                                    }
-                                  }}
-                                  title={`在对话页打开会话 ${item.session_id}`}
-                                  data-testid={`vulns-cell-session-${item.id}`}
-                                  className="inline-flex max-w-[120px] items-center gap-1 truncate font-mono text-[11px] text-sky-600 hover:underline dark:text-sky-400"
-                                >
-                                  {shortVulnSessionId(item.session_id)}
-                                </AppLink>
-                              ) : (
-                                <span className="text-xs text-muted-foreground">—</span>
-                              )}
-                            </TableCell>
-                            <TableCell
-                              className="py-2.5 align-top text-xs whitespace-nowrap text-muted-foreground"
-                              title={formatDateTime(item.updated_at)}
+              <>
+                <Card className="gap-0 overflow-hidden py-0" data-testid="vulns-list-card">
+                  <CardHeader className="border-b px-4 py-3 [.border-b]:pb-3">
+                    <CardTitle className="text-base">漏洞记录</CardTitle>
+                    <CardDescription className="text-xs">点击任意记录查看完整证据、Payload 与关联流量</CardDescription>
+                  </CardHeader>
+                  <CardContent className="px-0">
+                    <Table className="min-w-[640px]" data-testid="vulns-table">
+                      <TableHeader>
+                        <TableRow className="hover:bg-transparent">
+                          <TableHead className="h-9 pl-4 text-xs font-medium text-muted-foreground">类型</TableHead>
+                          <TableHead className="h-9 text-xs font-medium text-muted-foreground">结论</TableHead>
+                          <TableHead className="h-9 text-xs font-medium text-muted-foreground">目标</TableHead>
+                          <TableHead className="hidden h-9 text-xs font-medium text-muted-foreground md:table-cell">
+                            参数 / Payload
+                          </TableHead>
+                          <TableHead className="hidden h-9 text-xs font-medium text-muted-foreground lg:table-cell">
+                            说明
+                          </TableHead>
+                          <TableHead className="hidden h-9 text-xs font-medium text-muted-foreground sm:table-cell">
+                            会话
+                          </TableHead>
+                          <TableHead className="h-9 text-xs font-medium text-muted-foreground">更新时间</TableHead>
+                          <TableHead className="h-9 w-10 pr-4">
+                            <span className="sr-only">查看详情</span>
+                          </TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {items.map((item) => {
+                          const categoryText = item.category_label || vulnCategoryLabel(item.category);
+                          const targetPath = item.path || item.url || "—";
+                          return (
+                            <TableRow
+                              key={item.id}
+                              tabIndex={0}
+                              data-testid={`vulns-row-${item.id}`}
+                              data-category={item.category}
+                              data-verdict={item.verdict}
+                              data-project-id={item.project_id ?? undefined}
+                              onClick={() => openDetail(item)}
+                              onKeyDown={(event) => {
+                                if (event.target !== event.currentTarget) return;
+                                if (event.key === "Enter" || event.key === " ") {
+                                  event.preventDefault();
+                                  openDetail(item);
+                                }
+                              }}
+                              className="cursor-pointer outline-none focus-visible:bg-accent/50"
                             >
-                              {formatRelativeTime(item.updated_at) || "—"}
-                            </TableCell>
-                            <TableCell className="py-2.5 pr-4 text-right align-top text-muted-foreground">
-                              <span className="inline-flex items-center gap-1 text-[11px]">
-                                <span className="sr-only">查看详情</span>
-                                <ChevronRight className="ml-auto size-4" aria-hidden="true" />
-                              </span>
-                            </TableCell>
-                          </TableRow>
-                        );
-                      })}
-                    </TableBody>
-                  </Table>
-                </CardContent>
-              </Card>
+                              <TableCell className="py-2.5 pl-4 align-top">
+                                <span className={CATEGORY_BADGE_CLASS} data-testid={`vulns-cell-category-${item.id}`}>
+                                  {categoryText}
+                                </span>
+                                <div className="mt-1 font-mono text-[10px] text-muted-foreground">
+                                  #{item.id} ·{" "}
+                                  {isManualTrafficId(item.traffic_id) ? "手动记录" : `traffic #${item.traffic_id}`}
+                                </div>
+                                {showProjectTags ? <ProjectTag projectId={item.project_id} className="mt-1" /> : null}
+                              </TableCell>
+                              <TableCell className="py-2.5 align-top">
+                                <span
+                                  className={cn(
+                                    "inline-flex items-center rounded border px-1.5 py-0.5 text-[11px] leading-none font-medium whitespace-nowrap",
+                                    vulnVerdictBadgeClass(item.verdict),
+                                  )}
+                                  data-testid={`vulns-cell-verdict-${item.id}`}
+                                >
+                                  {vulnVerdictLabel(item.verdict)}
+                                </span>
+                                {item.confidence ? (
+                                  <div className="mt-1 text-[10px] text-muted-foreground">置信度 {item.confidence}</div>
+                                ) : null}
+                              </TableCell>
+                              <TableCell className="max-w-[240px] py-2.5 align-top">
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  {item.method ? (
+                                    <span
+                                      className={cn(
+                                        "inline-flex shrink-0 items-center rounded border px-1 py-0.5 font-mono text-[10px] leading-none font-semibold",
+                                        methodBadgeClass(item.method),
+                                      )}
+                                    >
+                                      {item.method}
+                                    </span>
+                                  ) : null}
+                                  <span
+                                    className="min-w-0 truncate font-mono text-[11.5px]"
+                                    title={`${item.method ?? ""} ${item.url || item.path || ""}`.trim()}
+                                    data-testid={`vulns-cell-target-${item.id}`}
+                                  >
+                                    {targetPath}
+                                  </span>
+                                </div>
+                                {item.url && item.url !== targetPath ? (
+                                  <div
+                                    className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground"
+                                    title={item.url}
+                                  >
+                                    {item.url}
+                                  </div>
+                                ) : null}
+                              </TableCell>
+                              <TableCell className="hidden max-w-[240px] py-2.5 align-top md:table-cell">
+                                {item.param || item.payload || item.poc ? (
+                                  <div className="space-y-0.5">
+                                    {item.param ? (
+                                      <div
+                                        className="truncate font-mono text-[11px]"
+                                        title={item.param}
+                                        data-testid={`vulns-cell-param-${item.id}`}
+                                      >
+                                        {item.param}
+                                      </div>
+                                    ) : null}
+                                    {item.payload ? (
+                                      <div
+                                        className="truncate font-mono text-[11px] text-muted-foreground"
+                                        title={item.payload}
+                                        data-testid={`vulns-cell-payload-${item.id}`}
+                                      >
+                                        {item.payload}
+                                      </div>
+                                    ) : null}
+                                    {item.poc ? (
+                                      <div
+                                        className="truncate font-mono text-[10px] text-muted-foreground"
+                                        title={item.poc}
+                                        data-testid={`vulns-cell-poc-${item.id}`}
+                                      >
+                                        含可复现 PoC
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                ) : (
+                                  <span className="text-xs text-muted-foreground">—</span>
+                                )}
+                              </TableCell>
+                              <TableCell className="hidden max-w-[220px] py-2.5 align-top lg:table-cell">
+                                {item.note ? (
+                                  <p
+                                    className="line-clamp-2 text-xs leading-relaxed break-words text-muted-foreground"
+                                    title={item.note}
+                                    data-testid={`vulns-cell-note-${item.id}`}
+                                  >
+                                    {item.note}
+                                  </p>
+                                ) : (
+                                  <span className="text-xs text-muted-foreground">—</span>
+                                )}
+                              </TableCell>
+                              <TableCell className="hidden py-2.5 align-top sm:table-cell">
+                                {item.session_id ? (
+                                  <AppLink
+                                    href={`/chat?session=${encodeURIComponent(item.session_id)}`}
+                                    onClick={(event) => event.stopPropagation()}
+                                    onKeyDown={(event) => {
+                                      if (event.key === "Enter" || event.key === " ") {
+                                        event.stopPropagation();
+                                      }
+                                    }}
+                                    title={`在对话页打开会话 ${item.session_id}`}
+                                    data-testid={`vulns-cell-session-${item.id}`}
+                                    className="inline-flex max-w-[120px] items-center gap-1 truncate font-mono text-[11px] text-sky-600 hover:underline dark:text-sky-400"
+                                  >
+                                    {shortVulnSessionId(item.session_id)}
+                                  </AppLink>
+                                ) : (
+                                  <span className="text-xs text-muted-foreground">—</span>
+                                )}
+                              </TableCell>
+                              <TableCell
+                                className="py-2.5 align-top text-xs whitespace-nowrap text-muted-foreground"
+                                title={formatDateTime(item.updated_at)}
+                              >
+                                {formatRelativeTime(item.updated_at) || "—"}
+                              </TableCell>
+                              <TableCell className="py-2.5 pr-4 text-right align-top text-muted-foreground">
+                                <span className="inline-flex items-center gap-1 text-[11px]">
+                                  <span className="sr-only">查看详情</span>
+                                  <ChevronRight className="ml-auto size-4" aria-hidden="true" />
+                                </span>
+                              </TableCell>
+                            </TableRow>
+                          );
+                        })}
+                      </TableBody>
+                    </Table>
+                  </CardContent>
+                </Card>
+                {!initialLoading && total > 0 ? (
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground"
+                    data-testid="vulns-pagination"
+                  >
+                    <span className="tabular-nums" data-testid="vulns-pagination-info">
+                      第 {currentPage} / {totalPages} 页 · 每页 {VULNS_PAGE_SIZE} 条
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => changePage(Math.max(0, offset - VULNS_PAGE_SIZE))}
+                        disabled={!canPrevPage}
+                        aria-label="上一页"
+                        title="上一页"
+                        data-testid="vulns-page-prev"
+                        className="h-7 gap-0.5 px-2 text-[11px]"
+                      >
+                        <ChevronLeft className="size-3" aria-hidden="true" />
+                        上一页
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => changePage(offset + VULNS_PAGE_SIZE)}
+                        disabled={!canNextPage}
+                        aria-label="下一页"
+                        title="下一页"
+                        data-testid="vulns-page-next"
+                        className="h-7 gap-0.5 px-2 text-[11px]"
+                      >
+                        下一页
+                        <ChevronRight className="size-3" aria-hidden="true" />
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
+              </>
             )}
           </>
         )}
@@ -1172,7 +1336,7 @@ export function VulnsPage() {
         <SheetContent
           side="right"
           showCloseButton={false}
-          className="w-full gap-0 p-0 sm:max-w-xl"
+          className="w-full gap-0 p-0 sm:max-w-2xl"
           data-testid="vulns-detail"
         >
           {selectedRecord ? (
@@ -1184,12 +1348,7 @@ export function VulnsPage() {
                       <Badge variant="secondary" className="h-5 rounded-md px-1.5 font-mono text-[11px]">
                         #{selectedRecord.id}
                       </Badge>
-                      <span
-                        className={cn(
-                          "inline-flex items-center rounded border px-1.5 py-0.5 text-[11px] leading-none font-medium",
-                          vulnCategoryBadgeClass(selectedRecord.category),
-                        )}
-                      >
+                      <span className={CATEGORY_BADGE_CLASS}>
                         {selectedRecord.category_label || vulnCategoryLabel(selectedRecord.category)}
                       </span>
                       <span
@@ -1318,7 +1477,7 @@ export function VulnsPage() {
                   </div>
                   {selectedRecord.poc ? (
                     <pre
-                      className="scrollbar-thin max-h-80 overflow-auto rounded-lg border bg-muted/30 p-2.5 font-mono text-[11.5px] leading-relaxed break-all whitespace-pre-wrap select-text"
+                      className="scrollbar-thin max-h-80 overflow-auto rounded-lg border bg-muted/30 p-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre select-text"
                       data-testid="vulns-detail-poc"
                     >
                       {selectedRecord.poc}
@@ -1337,7 +1496,7 @@ export function VulnsPage() {
                   </div>
                   {selectedRecord.payload ? (
                     <pre
-                      className="scrollbar-thin max-h-72 overflow-auto rounded-lg border bg-muted/30 p-2.5 font-mono text-[11.5px] leading-relaxed break-all whitespace-pre-wrap select-text"
+                      className="scrollbar-thin max-h-72 overflow-auto rounded-lg border bg-muted/30 p-2.5 font-mono text-[11.5px] leading-relaxed break-words whitespace-pre-wrap select-text"
                       data-testid="vulns-detail-payload"
                     >
                       {selectedRecord.payload}
@@ -1371,25 +1530,25 @@ export function VulnsPage() {
                     ) : (
                       <>
                         <span className="text-[11px] text-muted-foreground">主流量</span>
-                        <TrafficLinkButton id={selectedRecord.traffic_id} sessionId={selectedRecord.session_id} />
+                        <TrafficLinkButton id={selectedRecord.traffic_id} />
                       </>
                     )}
                     {selectedRecord.related_traffic_ids.length > 0 ? (
                       <span className="ml-1 text-[11px] text-muted-foreground">关联</span>
                     ) : null}
                     {selectedRecord.related_traffic_ids.map((id) => (
-                      <TrafficLinkButton key={id} id={id} sessionId={selectedRecord.session_id} />
+                      <TrafficLinkButton key={id} id={id} />
                     ))}
                   </div>
                   {isManualTrafficId(selectedRecord.traffic_id) ? null : (
                     <p className="text-[10px] leading-relaxed text-muted-foreground">
-                      在流量页按会话筛选查看请求详情；流量详情面板会展示本条 AI 测试标注。
+                      点击流量编号在流量页直接定位并查看该请求详情；流量详情面板会展示本条 AI 测试标注。
                     </p>
                   )}
                 </section>
               </div>
 
-              <div className="glass-bar flex shrink-0 flex-wrap items-center justify-between gap-2 border-t px-4 py-3">
+              <div className="glass-bar flex shrink-0 flex-col gap-2 border-t px-4 py-3">
                 <div className="flex flex-wrap items-center gap-1" data-testid="vulns-verdict-edit">
                   <span className="mr-1 text-[11px] text-muted-foreground">标记为</span>
                   {VULN_VERDICTS.map((verdict) => {
@@ -1404,7 +1563,7 @@ export function VulnsPage() {
                         aria-pressed={active}
                         onClick={() => void handleSetVerdict(verdict.value)}
                         data-testid={`vulns-verdict-set-${verdict.value}`}
-                        className="h-6 px-2 text-[11px]"
+                        className="h-7 flex-1 px-2 text-[11px] sm:h-6 sm:flex-none"
                       >
                         {verdictSaving === verdict.value ? <Loader2 className="size-3 animate-spin" /> : null}
                         {verdict.label}
@@ -1412,18 +1571,20 @@ export function VulnsPage() {
                     );
                   })}
                 </div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setDeleteDialogOpen(true)}
-                  disabled={deleting}
-                  data-testid="vulns-detail-delete"
-                  className="h-7 gap-1.5 text-xs text-destructive hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
-                >
-                  <Trash2 className="size-3.5" />
-                  删除
-                </Button>
+                <div className="flex items-center justify-end border-t border-border/60 pt-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setDeleteDialogOpen(true)}
+                    disabled={deleting}
+                    data-testid="vulns-detail-delete"
+                    className="h-7 gap-1.5 text-xs text-destructive hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
+                  >
+                    <Trash2 className="size-3.5" />
+                    删除
+                  </Button>
+                </div>
               </div>
             </>
           ) : null}

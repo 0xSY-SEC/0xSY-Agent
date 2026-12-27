@@ -20,7 +20,8 @@
 //!   root dir and instance subdirectories.
 
 use super::WebState;
-use crate::browser::pool::BrowserInstance;
+use crate::browser::policy::validate_and_normalize_url_async;
+use crate::browser::pool::{BrowserInstance, is_valid_browser_session_handle};
 use crate::session;
 use crate::session_meta;
 use axum::body::Bytes;
@@ -41,6 +42,9 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 const MAX_SCREENSHOT_FILENAME_CHARS: usize = 200;
+/// Aligned with the sidecar view RPC total deadline (20s write budget + 5s grace).
+const VIEW_WRITE_TIMEOUT: Duration = Duration::from_secs(25);
+const VIEW_STATE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) fn router() -> Router<Arc<WebState>> {
     Router::new()
@@ -115,6 +119,20 @@ fn validate_session_id_param(state: &WebState, session_id: Option<&str>) -> Resu
         return Err(json_error(
             StatusCode::BAD_REQUEST,
             format!("unknown session_id: {session_id}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an optional `browser_session` handle (`[A-Za-z0-9._-]{1,128}`; no `:` collisions).
+fn validate_browser_session_param(browser_session: Option<&str>) -> Result<(), Response> {
+    let Some(bs) = browser_session else {
+        return Ok(());
+    };
+    if !is_valid_browser_session_handle(bs) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid browser_session: must be 1-128 characters of [A-Za-z0-9._-] (no `:` or whitespace)",
         ));
     }
     Ok(())
@@ -264,13 +282,39 @@ async fn browser_takeover(State(state): State<Arc<WebState>>, body: Bytes) -> Re
         Ok(p) => p,
         Err(r) => return r,
     };
+    if let Err(r) = validate_browser_session_param(browser_session.as_deref()) {
+        return r;
+    }
     if let Err(r) = validate_browser_target(&state, session_id.as_deref(), project_id.as_deref()) {
         return r;
     }
     let pool = &state.browser_pool;
     let inst_result = if let Some(k) = explicit_key {
         match pool.find_by_key(&k) {
-            Some(existing) => Ok(existing),
+            Some(existing) => {
+                // `key` lookup must not hijack an instance owned by another session/project.
+                if let Some(sid) = session_id.as_deref()
+                    && existing.session_id.as_deref() != Some(sid)
+                {
+                    return json_error(
+                        StatusCode::CONFLICT,
+                        "browser instance key belongs to another session",
+                    );
+                }
+                if let Some(pid) = project_id.as_deref()
+                    && existing
+                        .manager
+                        .project_id()
+                        .as_deref()
+                        .is_some_and(|p| p != pid)
+                {
+                    return json_error(
+                        StatusCode::CONFLICT,
+                        "browser instance key belongs to another project",
+                    );
+                }
+                Ok(existing)
+            }
             None => {
                 pool.get_or_create_checked_with_project(
                     session_id.as_deref(),
@@ -293,7 +337,10 @@ async fn browser_takeover(State(state): State<Arc<WebState>>, body: Bytes) -> Re
         Err(msg) => return json_error(StatusCode::CONFLICT, msg),
     };
     if let Some(p) = project_id.as_deref() {
-        inst.manager.set_project_id(p);
+        // Only adopt an unattributed instance; never re-tag an existing owner project.
+        if inst.manager.project_id().is_none() {
+            inst.manager.set_project_id(p);
+        }
     }
     inst.touch();
 
@@ -343,6 +390,9 @@ async fn browser_instances_stop(State(state): State<Arc<WebState>>, body: Bytes)
     if let Err(r) = validate_session_id_param(&state, session_id.as_deref()) {
         return r;
     }
+    if let Err(r) = validate_browser_session_param(browser_session.as_deref()) {
+        return r;
+    }
     let found = if let Some(k) = v.get("key").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         state.browser_pool.find_by_key(k)
     } else {
@@ -351,8 +401,11 @@ async fn browser_instances_stop(State(state): State<Arc<WebState>>, body: Bytes)
     match found {
         Some(inst) => {
             let key = inst.key.clone();
-            inst.manager.stop().await;
+            // Reject new requests and remove from the pool BEFORE stopping so a concurrent
+            // lookup cannot restart Chrome on an instance that is being shut down.
+            inst.manager.mark_stopping();
             state.browser_pool.remove_by_key(&key);
+            inst.manager.stop().await;
             Json(json!({ "ok": true, "stopped": true, "key": key })).into_response()
         }
         None => Json(json!({ "ok": true, "stopped": false })).into_response(),
@@ -390,6 +443,9 @@ async fn browser_view_stream(
     let session_id = clean_q("session_id").or_else(|| clean_q("session"));
     let browser_session = clean_q("browser_session");
     let project_id = clean_q("project_id");
+    if let Err(r) = validate_browser_session_param(browser_session.as_deref()) {
+        return r;
+    }
     if let Err(r) = validate_browser_target(&state, session_id.as_deref(), project_id.as_deref()) {
         return r;
     }
@@ -510,6 +566,7 @@ async fn browser_view_stream(
                     match recv {
                         Ok(params) => {
                             let data = params.get("data").and_then(Value::as_str).unwrap_or("");
+                            let target_id = params.get("target_id").and_then(Value::as_str).unwrap_or("");
                             let meta = params.get("metadata");
                             let width = params
                                 .get("width")
@@ -528,6 +585,7 @@ async fn browser_view_stream(
                                 "data": data,
                                 "width": width,
                                 "height": height,
+                                "target_id": if target_id.is_empty() { Value::Null } else { json!(target_id) },
                             })
                             .to_string();
                             if out_tx.send(Ok(Event::default().data(payload))).await.is_err() {
@@ -594,6 +652,9 @@ async fn browser_view_input(State(state): State<Arc<WebState>>, body: Bytes) -> 
         Err(r) => return r,
     };
     if let Err(r) = validate_session_id_param(&state, session_id.as_deref()) {
+        return r;
+    }
+    if let Err(r) = validate_browser_session_param(browser_session.as_deref()) {
         return r;
     }
 
@@ -732,6 +793,9 @@ async fn browser_view_action(State(state): State<Arc<WebState>>, body: Bytes) ->
         Ok(p) => p,
         Err(r) => return r,
     };
+    if let Err(r) = validate_browser_session_param(browser_session.as_deref()) {
+        return r;
+    }
     if let Err(r) = validate_browser_target(&state, session_id.as_deref(), project_id.as_deref()) {
         return r;
     }
@@ -784,10 +848,14 @@ async fn browser_view_action(State(state): State<Arc<WebState>>, body: Bytes) ->
         }
     }
     if let Some(nu) = norm_url.as_deref().filter(|u| *u != "about:blank") {
-        if let Err(reason) =
-            crate::browser::policy::check_url_policy_async(nu, &pool.policy_config()).await
-        {
-            return json_error(StatusCode::FORBIDDEN, format!("blocked by policy: {reason}"));
+        match validate_and_normalize_url_async(nu, &pool.policy_config()).await {
+            Ok(canonical) => norm_url = Some(canonical),
+            Err(reason) if reason.starts_with("invalid URL") => {
+                return json_error(StatusCode::BAD_REQUEST, reason);
+            }
+            Err(reason) => {
+                return json_error(StatusCode::FORBIDDEN, format!("blocked by policy: {reason}"));
+            }
         }
     }
 
@@ -824,6 +892,16 @@ async fn browser_view_action(State(state): State<Arc<WebState>>, body: Bytes) ->
     // must not re-tag an instance just because the request carried `project_id`.
     inst.touch();
 
+    // Human view write actions (navigate/back/forward/reload/new_tab/activate_tab/close_tab)
+    // are only allowed while the instance is under explicit human takeover. `state` is
+    // read-only and remains available in agent mode.
+    if action != "state" && inst.manager.is_running() && inst.manager.control_mode() != "human" {
+        return json_error(
+            StatusCode::CONFLICT,
+            "browser view write actions require human takeover (call /api/browser/takeover mode human first)",
+        );
+    }
+
     let mut params = json!({ "action": action });
     if let Some(u) = norm_url.as_deref() {
         params["url"] = json!(u);
@@ -835,9 +913,9 @@ async fn browser_view_action(State(state): State<Arc<WebState>>, body: Bytes) ->
         params["ignore_cache"] = json!(ic);
     }
     let timeout = if action == "state" {
-        Duration::from_secs(5)
+        VIEW_STATE_TIMEOUT
     } else {
-        Duration::from_secs(30)
+        VIEW_WRITE_TIMEOUT
     };
 
     match inst.manager.request("view", params, Some(timeout)).await {
@@ -880,6 +958,15 @@ async fn browser_view_action(State(state): State<Arc<WebState>>, body: Bytes) ->
             let msg = format!("browser view action failed: {err_text}");
             if lower.contains("blocked") && lower.contains("policy") {
                 json_error(StatusCode::FORBIDDEN, msg)
+            } else if lower.contains("human")
+                && (lower.contains("takeover") || lower.contains("control"))
+            {
+                json_error(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "{msg} (call /api/browser/takeover mode human first)"
+                    ),
+                )
             } else {
                 json_error(StatusCode::BAD_GATEWAY, msg)
             }
@@ -1269,6 +1356,14 @@ mod view_tests {
         let p1 = "http://127.0.0.1:9/page1";
         let p2 = "http://127.0.0.1:9/page2";
 
+        // View write actions require explicit human takeover.
+        let (st_h, bh) = send(
+            &app,
+            post_json("/api/browser/takeover", json!({"session_id": "vn1", "mode": "human"})),
+        )
+        .await;
+        assert_eq!(st_h, StatusCode::OK, "{}", String::from_utf8_lossy(&bh));
+
         let (st, b) = send(
             &app,
             post_json("/api/browser/view/action", json!({"session_id": "vn1", "action": "navigate", "url": p1})),
@@ -1438,6 +1533,13 @@ mod view_tests {
         );
         let app = router(state.clone());
 
+        let (st_h, _) = send(
+            &app,
+            post_json("/api/browser/takeover", json!({"session_id": "vs-page", "mode": "human"})),
+        )
+        .await;
+        assert_eq!(st_h, StatusCode::OK);
+
         let target_url = "http://127.0.0.1:9/sse-page";
         let (st, _) = send(
             &app,
@@ -1458,6 +1560,7 @@ mod view_tests {
         let mut buf: Vec<u8> = Vec::new();
         let mut saw_control = false;
         let mut saw_frame = false;
+        let mut saw_frame_target = false;
         let mut page_ev: Option<Value> = None;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
 
@@ -1469,12 +1572,15 @@ mod view_tests {
                         if ev["data"].as_str().is_some_and(|s| !s.is_empty()) {
                             saw_frame = true;
                         }
+                        if ev["target_id"].as_str().is_some_and(|s| !s.is_empty()) {
+                            saw_frame_target = true;
+                        }
                     }
                     Some("page") => page_ev = Some(ev),
                     _ => {}
                 }
             }
-            if saw_control && saw_frame && page_ev.is_some() {
+            if saw_control && saw_frame && saw_frame_target && page_ev.is_some() {
                 break;
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1489,6 +1595,7 @@ mod view_tests {
 
         assert!(saw_control, "initial control frame still emitted");
         assert!(saw_frame, "screencast frame frames still emitted");
+        assert!(saw_frame_target, "frame payload binds target_id");
         let pe = page_ev.expect("expected at least one periodic page SSE event");
         assert_eq!(pe["running"], true);
         assert!(pe["url"].is_string(), "page url field: {pe}");
@@ -1667,6 +1774,84 @@ mod view_tests {
             Some(default_id.as_str()),
             "unnamed view stream must not re-tag the most recent instance"
         );
+
+        inst.manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn view_write_requires_human_takeover_and_forwards_canonical_url() {
+        let dir = TempDir::new("view-human-gate");
+        let fake = FakeSidecar::new("view-human-gate-fake");
+        let state = make_state(
+            &dir,
+            &fake.config(),
+            BrowserPolicyConfig { block_private: false, ..Default::default() },
+        );
+        let app = router(state.clone());
+        seed_session(&state, "gate-sess");
+
+        // Start the instance in agent mode (read-only state is allowed).
+        let (st, b) = send(
+            &app,
+            post_json("/api/browser/takeover", json!({"session_id": "gate-sess", "mode": "agent"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let inst = state.browser_pool.find(Some("gate-sess"), None).unwrap();
+        inst.manager.ensure_running().await.unwrap();
+        assert_eq!(inst.manager.control_mode(), "agent");
+        let (st, b) = send(
+            &app,
+            post_json("/api/browser/view/action", json!({"session_id": "gate-sess", "action": "state"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+
+        // Running instance in agent mode rejects view write actions with 409.
+        for action in ["navigate", "reload", "new_tab", "close_tab"] {
+            let mut body = json!({"session_id": "gate-sess", "action": action});
+            if action == "navigate" {
+                body["url"] = json!("http://127.0.0.1:9/x");
+            }
+            let (st, b) = send(&app, post_json("/api/browser/view/action", body)).await;
+            assert_eq!(st, StatusCode::CONFLICT, "{action}: {}", String::from_utf8_lossy(&b));
+        }
+
+        // Invalid browser_session charset (colon) -> 400.
+        let (st, b) = send(
+            &app,
+            post_json(
+                "/api/browser/view/action",
+                json!({"session_id": "gate-sess", "browser_session": "A:B", "action": "state"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&b));
+
+        // Human takeover enables write actions; the sidecar receives the WHATWG canonical URL.
+        let (st, _) = send(
+            &app,
+            post_json("/api/browser/takeover", json!({"session_id": "gate-sess", "mode": "human"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, b) = send(
+            &app,
+            post_json(
+                "/api/browser/view/action",
+                json!({"session_id": "gate-sess", "action": "navigate", "url": "HTTP://127.0.0.1:9/a\\b"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let log = std::fs::read_to_string(inst.manager.screenshot_dir().join("rpc_log.jsonl")).unwrap();
+        let nav = log
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["method"] == "view" && v["params"]["action"] == "navigate")
+            .last()
+            .expect("view navigate RPC logged");
+        assert_eq!(nav["params"]["url"], "http://127.0.0.1:9/a/b");
 
         inst.manager.stop().await;
     }

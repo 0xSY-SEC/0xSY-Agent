@@ -324,6 +324,13 @@ export const ChatTranscript = React.memo(function ChatTranscript({
   subagentStatusByToolId?: Readonly<Record<string, SubagentStatus>>;
 }) {
   const blocks = React.useMemo(() => buildBlocks(items), [items]);
+  // Long transcripts: let the browser skip layout/paint for off-screen blocks (CSS containment
+  // virtualization) instead of a heavyweight windowing library; the DOM stays stable for
+  // scroll position, find-in-page and tests.
+  const virtualizeBlocks = blocks.length > 80;
+  const blockStyle: React.CSSProperties | undefined = virtualizeBlocks
+    ? { contentVisibility: "auto", containIntrinsicSize: "auto 96px" }
+    : undefined;
   const [lightboxSrc, setLightboxSrc] = React.useState<string | null>(null);
   const handleImageClick = React.useCallback((src: string) => {
     setLightboxSrc(src);
@@ -338,25 +345,31 @@ export const ChatTranscript = React.memo(function ChatTranscript({
       <div
         className="mx-auto flex w-full max-w-3xl flex-col gap-5 px-4 py-6 md:px-6 md:py-8"
         data-testid="chat-transcript"
+        data-virtualized={virtualizeBlocks ? "true" : undefined}
       >
         {blocks.map((block) => {
           if (block.kind === "chain") {
             return (
-              <ChainBlock
+              <div
                 key={`chain-${block.index}-${block.tools[0]?.id ?? "tools"}`}
-                tools={block.tools}
-                onOpenSubagent={onOpenSubagent}
-                subagentStatusByToolId={subagentStatusByToolId}
-              />
+                style={blockStyle}
+                data-transcript-block
+              >
+                <ChainBlock
+                  tools={block.tools}
+                  onOpenSubagent={onOpenSubagent}
+                  subagentStatusByToolId={subagentStatusByToolId}
+                />
+              </div>
             );
           }
 
           const item = block.item;
+          let content: React.ReactNode;
           switch (item.kind) {
             case "user":
-              return (
+              content = (
                 <UserMessageBlock
-                  key={item.id}
                   item={item}
                   onImageClick={handleImageClick}
                   onEditResend={onEditResend}
@@ -364,32 +377,41 @@ export const ChatTranscript = React.memo(function ChatTranscript({
                   branchDisabled={branchDisabled}
                 />
               );
+              break;
 
             case "thinking":
-              return <ThinkingBlock key={item.id} item={item} />;
+              content = <ThinkingBlock item={item} />;
+              break;
 
             case "assistant_text": {
               const isStreaming = running && phase === "streaming" && block.index === items.length - 1;
-              return (
+              content = (
                 <AssistantTextBlock
-                  key={item.id}
                   item={item}
                   isStreaming={isStreaming}
                   onFork={onFork}
                   branchDisabled={branchDisabled}
                 />
               );
+              break;
             }
 
             case "notice":
-              return <NoticeBlock key={item.id} item={item} />;
+              content = <NoticeBlock item={item} />;
+              break;
 
             case "error":
-              return <ErrorBlock key={item.id} item={item} />;
+              content = <ErrorBlock item={item} />;
+              break;
 
             default:
-              return null;
+              content = null;
           }
+          return (
+            <div key={item.id} style={blockStyle} data-transcript-block>
+              {content}
+            </div>
+          );
         })}
         {showThinking ? <ThinkingRow startedAt={runStartedAt} /> : null}
       </div>

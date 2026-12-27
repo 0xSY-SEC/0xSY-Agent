@@ -274,9 +274,47 @@ def wait_for_event_index(sse, predicate, start_index, deadline):
         time.sleep(0.1)
 
 
-def create_session(base_url, timeout):
+def resolve_project_id(base_url, timeout):
+    """Return an existing project id (default/first) or create one for session creation."""
+    status, raw = http_request(base_url, "GET", "/api/projects", timeout=timeout)
+    data = parse_json(raw)
+    projects = data.get("projects") if isinstance(data, dict) else None
+    if status == 200 and isinstance(projects, list) and projects:
+        chosen = next(
+            (p for p in projects if isinstance(p, dict) and p.get("is_default")),
+            None,
+        )
+        if chosen is None:
+            chosen = projects[0] if isinstance(projects[0], dict) else None
+        project_id = chosen.get("id") if isinstance(chosen, dict) else None
+        if project_id:
+            return str(project_id), ""
     status, raw = http_request(
-        base_url, "POST", "/api/sessions", body={}, timeout=timeout
+        base_url,
+        "POST",
+        "/api/projects",
+        body={"name": "E2E API Suite"},
+        timeout=timeout,
+    )
+    data = parse_json(raw)
+    if status in (200, 201) and isinstance(data, dict):
+        project = data.get("project") if isinstance(data.get("project"), dict) else data
+        project_id = project.get("id") if isinstance(project, dict) else None
+        if project_id:
+            return str(project_id), ""
+    return None, f"no project available (POST /api/projects status={status})"
+
+
+def create_session(base_url, timeout):
+    project_id, err = resolve_project_id(base_url, timeout)
+    if not project_id:
+        return None, err
+    status, raw = http_request(
+        base_url,
+        "POST",
+        "/api/sessions",
+        body={"project_id": project_id},
+        timeout=timeout,
     )
     if status not in (200, 201):
         return None, f"status={status}"

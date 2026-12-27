@@ -19,8 +19,9 @@
 //! returned immediately but only fully apply to long-lived providers/pools after restart; the
 //! PUT response lists any such patched keys under `restart_required`.
 
-use crate::config::{Config, normalize_reasoning_effort};
-use crate::permissions::PermissionMode;
+use crate::config::{Config, FileSettings, MIN_MAX_RESULT_SIZE_CHARS, normalize_reasoning_effort};
+use crate::hooks::HookSettings;
+use crate::permissions::{PermissionMode, PermissionSettings};
 use crate::providers::ModelCatalogEntry;
 use crate::web::WebState;
 use axum::body::Bytes;
@@ -39,15 +40,21 @@ const EXTRA_MODELS_KEY: &str = "llm_fallback_models";
 /// requests cannot lose each other's keys.
 static SETTINGS_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Serializes whole `PUT /api/config` transactions (validate → probe provider → hot reload →
+/// write disk) so two concurrent patches cannot interleave validation and persistence.
+static PUT_CONFIG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Whitelist of settings keys accepted by `PUT /api/config` and written to `settings.json`
 /// (every key matches its `FileSettings` field name). `cwd` is read-only and intentionally absent.
-pub const WHITELIST_KEYS: [&str; 19] = [
+pub const WHITELIST_KEYS: [&str; 23] = [
     "model",
+    "provider",
     "permission_mode",
     "reasoning_effort",
     "max_turns",
     "subagent_max_turns",
     "max_tokens",
+    "max_result_size_chars",
     "auto_compact",
     "microcompact",
     "auto_compact_threshold_tokens",
@@ -61,18 +68,22 @@ pub const WHITELIST_KEYS: [&str; 19] = [
     "llm_retry_base_ms",
     "llm_retry_max_ms",
     EXTRA_MODELS_KEY,
+    "hooks",
+    "permissions",
 ];
 
 /// Public configuration view (never includes `api_key` or `base_url`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ConfigJson {
     pub model: String,
+    pub provider: String,
     pub cwd: String,
     pub permission_mode: String,
     pub reasoning_effort: String,
     pub max_turns: u32,
     pub subagent_max_turns: u32,
     pub max_tokens: i64,
+    pub max_result_size_chars: usize,
     pub auto_compact: bool,
     pub microcompact: bool,
     pub auto_compact_threshold_tokens: usize,
@@ -86,12 +97,22 @@ pub struct ConfigJson {
     pub llm_retry_base_ms: u64,
     pub llm_retry_max_ms: u64,
     pub llm_fallback_models: Vec<String>,
+    pub hooks: HookSettings,
+    pub permissions: PermissionSettings,
 }
 
 impl ConfigJson {
     pub fn from_config(cfg: &Config) -> Self {
+        let provider = cfg.provider.clone().unwrap_or_else(|| {
+            if cfg.model.trim().starts_with("openai/") {
+                "openai".to_string()
+            } else {
+                "anthropic".to_string()
+            }
+        });
         Self {
             model: cfg.model.clone(),
+            provider,
             cwd: cfg.cwd.to_string_lossy().into_owned(),
             permission_mode: cfg.permission_mode.as_str().to_string(),
             reasoning_effort: cfg
@@ -101,6 +122,7 @@ impl ConfigJson {
             max_turns: cfg.max_turns,
             subagent_max_turns: cfg.subagent_max_turns,
             max_tokens: cfg.max_tokens,
+            max_result_size_chars: cfg.max_result_size_chars,
             auto_compact: cfg.auto_compact,
             microcompact: cfg.microcompact,
             auto_compact_threshold_tokens: cfg.auto_compact_threshold_tokens,
@@ -114,6 +136,8 @@ impl ConfigJson {
             llm_retry_base_ms: cfg.llm_retry_base_ms,
             llm_retry_max_ms: cfg.llm_retry_max_ms,
             llm_fallback_models: cfg.llm_fallback_models.clone(),
+            hooks: cfg.hooks.clone(),
+            permissions: cfg.permissions.clone(),
         }
     }
 }
@@ -151,6 +175,18 @@ fn validate_value(key: &str, value: &Value) -> Result<Value, String> {
                 .ok_or_else(|| "model must be a non-empty string".to_string())?;
             Ok(json!(s))
         }
+        "provider" => {
+            let raw = value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "provider must be one of openai, anthropic".to_string())?;
+            match raw.to_ascii_lowercase().as_str() {
+                "openai" => Ok(json!("openai")),
+                "anthropic" => Ok(json!("anthropic")),
+                _ => Err("provider must be one of openai, anthropic".to_string()),
+            }
+        }
         "permission_mode" => {
             let s = value.as_str().ok_or_else(|| {
                 "permission_mode must be one of default, acceptEdits, plan, bypassPermissions, dontAsk"
@@ -185,6 +221,25 @@ fn validate_value(key: &str, value: &Value) -> Result<Value, String> {
             Some(v) => Ok(json!(v)),
             None => Err("max_tokens must be an integer >= 256".to_string()),
         },
+        "max_result_size_chars" => match value
+            .as_u64()
+            .filter(|v| *v >= MIN_MAX_RESULT_SIZE_CHARS as u64 && *v <= usize::MAX as u64)
+        {
+            Some(v) => Ok(json!(v)),
+            None => Err(format!(
+                "max_result_size_chars must be an integer >= {MIN_MAX_RESULT_SIZE_CHARS}"
+            )),
+        },
+        "hooks" => {
+            let parsed: HookSettings = serde_json::from_value(value.clone())
+                .map_err(|e| format!("hooks must be a valid hook settings object: {e}"))?;
+            Ok(json!(parsed))
+        }
+        "permissions" => {
+            let parsed: PermissionSettings = serde_json::from_value(value.clone())
+                .map_err(|e| format!("permissions must be a valid permissions object: {e}"))?;
+            Ok(json!(parsed))
+        }
         "auto_compact"
         | "microcompact"
         | "memory_auto_extract"
@@ -261,6 +316,14 @@ pub fn apply_settings_map_to_config(base: &mut Config, map: &Map<String, Value>)
                     base.model = s.to_string();
                 }
             }
+            "provider" => {
+                if let Some(norm) = value.as_str().and_then(|raw| {
+                    let norm = raw.trim().to_ascii_lowercase();
+                    (norm == "openai" || norm == "anthropic").then_some(norm)
+                }) {
+                    base.provider = Some(norm);
+                }
+            }
             "permission_mode" => {
                 if let Some(mode) = value
                     .as_str()
@@ -291,6 +354,49 @@ pub fn apply_settings_map_to_config(base: &mut Config, map: &Map<String, Value>)
             "max_tokens" => {
                 if let Some(n) = value.as_i64() {
                     base.max_tokens = n;
+                }
+            }
+            "max_result_size_chars" => {
+                if let Some(n) = value.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    base.max_result_size_chars = n;
+                }
+            }
+            "hooks" => {
+                if let Ok(hooks) = serde_json::from_value::<HookSettings>(value.clone()) {
+                    for hook in hooks.pre_tool_use {
+                        if !base.hooks.pre_tool_use.contains(&hook) {
+                            base.hooks.pre_tool_use.push(hook);
+                        }
+                    }
+                    for hook in hooks.post_tool_use {
+                        if !base.hooks.post_tool_use.contains(&hook) {
+                            base.hooks.post_tool_use.push(hook);
+                        }
+                    }
+                    for hook in hooks.post_tool_use_failure {
+                        if !base.hooks.post_tool_use_failure.contains(&hook) {
+                            base.hooks.post_tool_use_failure.push(hook);
+                        }
+                    }
+                }
+            }
+            "permissions" => {
+                if let Ok(permissions) = serde_json::from_value::<PermissionSettings>(value.clone()) {
+                    for rule in permissions.allow {
+                        if !base.permissions.allow.contains(&rule) {
+                            base.permissions.allow.push(rule);
+                        }
+                    }
+                    for rule in permissions.ask {
+                        if !base.permissions.ask.contains(&rule) {
+                            base.permissions.ask.push(rule);
+                        }
+                    }
+                    for rule in permissions.deny {
+                        if !base.permissions.deny.contains(&rule) {
+                            base.permissions.deny.push(rule);
+                        }
+                    }
                 }
             }
             "auto_compact" => {
@@ -474,6 +580,12 @@ where
     if let Some(v) = get(&env, "OXSY_MODEL") {
         map.insert("model".into(), json!(v));
     }
+    if let Some(v) = get(&env, "OXSY_PROVIDER") {
+        let norm = v.trim().to_ascii_lowercase();
+        if norm == "openai" || norm == "anthropic" {
+            map.insert("provider".into(), json!(norm));
+        }
+    }
     if let Some(raw) = get(&env, "OXSY_PERMISSION_MODE") {
         if let Ok(mode) = raw.parse::<PermissionMode>() {
             map.insert("permission_mode".into(), json!(mode.as_str()));
@@ -495,6 +607,9 @@ where
     }
     if let Some(v) = get(&env, "OXSY_MAX_TOKENS").and_then(|r| r.parse::<i64>().ok()) {
         map.insert("max_tokens".into(), json!(v));
+    }
+    if let Some(v) = get(&env, "OXSY_MAX_RESULT_CHARS").and_then(|r| r.parse::<usize>().ok()) {
+        map.insert("max_result_size_chars".into(), json!(v));
     }
     for (env_name, key) in [
         ("OXSY_AUTO_COMPACT", "auto_compact"),
@@ -545,9 +660,11 @@ where
 /// Effective runtime config = startup base + user settings + project settings + environment,
 /// matching [`Config::resolve`] precedence (env > project > user > base/startup).
 ///
-/// `base` fields that are not overridden by any layer are preserved (so startup runtime
-/// values such as `wait_background_on_end = false` survive).
-pub fn effective_config(base: &Config, settings_path: &Path) -> Config {
+/// Strict: each settings layer must deserialize into [`FileSettings`], [`Config::resolve`]
+/// validates layer/env values (including cross-field retry checks), and the merged result is
+/// checked with [`Config::validate_effective`] (so a hand-edited `max_turns: 0` on disk is
+/// rejected instead of being reported/injected).
+pub fn effective_config(base: &Config, settings_path: &Path) -> Result<Config, String> {
     effective_config_with_env(base, settings_path, |name| std::env::var(name).ok())
 }
 
@@ -556,27 +673,64 @@ pub(crate) fn effective_config_with_env<F>(
     base: &Config,
     settings_path: &Path,
     env: F,
-) -> Config
+) -> Result<Config, String>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let mut cfg = base.clone();
-    // 1. User settings file (lowest file layer).
-    if let Ok(Some(map)) = read_settings_object(settings_path) {
-        apply_settings_map_to_config(&mut cfg, &map);
-    }
-    // 2. Project settings `<cwd>/.0xsy/settings.json` override user settings.
+    let user_map = read_settings_object(settings_path)?;
     let project_path = base.cwd.join(".0xsy").join("settings.json");
-    if project_path != settings_path {
-        if let Ok(Some(map)) = read_settings_object(&project_path) {
-            apply_settings_map_to_config(&mut cfg, &map);
-        }
+    let project_map = if project_path != settings_path {
+        read_settings_object(&project_path)?
+    } else {
+        None
+    };
+    effective_config_from_maps(base, user_map.as_ref(), project_map.as_ref(), env)
+}
+
+fn parse_file_settings_layer(
+    label: &str,
+    map: &Map<String, Value>,
+) -> Result<FileSettings, String> {
+    serde_json::from_value::<FileSettings>(Value::Object(map.clone()))
+        .map_err(|e| format!("invalid {label} settings: {e}"))
+}
+
+/// Compute and strictly validate the effective configuration from pre-read settings objects.
+pub(crate) fn effective_config_from_maps<F>(
+    base: &Config,
+    user_map: Option<&Map<String, Value>>,
+    project_map: Option<&Map<String, Value>>,
+    env: F,
+) -> Result<Config, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let user_fs = match user_map {
+        Some(map) => Some(parse_file_settings_layer("user", map)?),
+        None => None,
+    };
+    let project_fs = match project_map {
+        Some(map) => Some(parse_file_settings_layer("project", map)?),
+        None => None,
+    };
+    // Reuse the strict layered merge/validation (`Config::resolve`) for every settings layer
+    // and the environment, then overlay only the effective (whitelisted + hooks/permissions)
+    // values onto the startup base so untouched base fields (session_dir, browser_python, ...) survive.
+    Config::resolve(&base.cwd, user_fs.as_ref(), project_fs.as_ref(), |name| env(name))
+        .map_err(|err| format!("invalid effective configuration: {err}"))?;
+    let mut cfg = base.clone();
+    if let Some(map) = user_map {
+        apply_settings_map_to_config(&mut cfg, map);
     }
-    // 3. Environment variables override settings files.
-    let env_map = env_settings_map(env);
+    if let Some(map) = project_map {
+        apply_settings_map_to_config(&mut cfg, map);
+    }
+    let env_map = env_settings_map(|name| env(name));
     apply_settings_map_to_config(&mut cfg, &env_map);
     cfg.cwd = base.cwd.clone();
-    cfg
+    cfg.validate_effective()
+        .map_err(|err| format!("invalid effective configuration: {err}"))?;
+    Ok(cfg)
 }
 
 /// Fields whose effects live in long-lived shared resources (providers / browser pool) and
@@ -645,13 +799,33 @@ fn model_allowed(catalog: &[ModelCatalogEntry], cfg: &Config, model: &str) -> bo
     })
 }
 
+/// Try to build a provider for `cfg.model` before persisting a hot-reloaded model/provider.
+/// Reuses the startup provider when neither model nor provider changed.
+fn probe_llm_for_config(state: &WebState, cfg: &Config) -> Result<(), String> {
+    if cfg.model == state.startup_config.model
+        && cfg.provider == state.startup_config.provider
+    {
+        return Ok(());
+    }
+    if let Some(factory) = &state.llm_factory {
+        return factory(&cfg.model)
+            .map(|_| ())
+            .map_err(|err| format!("cannot build provider for model `{}`: {err}", cfg.model));
+    }
+    crate::providers::routed_provider_for_model(cfg, &cfg.model)
+        .map(|_| ())
+        .map_err(|err| format!("cannot build provider for model `{}`: {err}", cfg.model))
+}
+
 async fn get_config(
     State(state): State<Arc<WebState>>,
     Extension(settings_path): Extension<PathBuf>,
 ) -> Response {
     let base = state.config_snapshot();
-    let cfg = effective_config(&base, &settings_path);
-    (StatusCode::OK, Json(ConfigJson::from_config(&cfg))).into_response()
+    match effective_config(&base, &settings_path) {
+        Ok(cfg) => (StatusCode::OK, Json(ConfigJson::from_config(&cfg))).into_response(),
+        Err(msg) => json_error(StatusCode::UNPROCESSABLE_ENTITY, msg),
+    }
 }
 
 /// Apply a runtime config change to idle slot contexts immediately. Busy slots (context held
@@ -702,6 +876,45 @@ async fn apply_runtime_config_to_slots(state: &Arc<WebState>) -> (bool, Vec<Stri
     (applied, errors)
 }
 
+/// Revert runtime configuration after a failed PUT (hot reload or disk write failure): restore
+/// the previous state snapshot and push every idle slot context back to it (including slots
+/// whose failed sync left `config_seen` at the previous config while partially applying
+/// unrelated fields from the rejected candidate).
+async fn rollback_runtime_config(state: &Arc<WebState>, candidate: &Config, before: &Config) {
+    let slots: Vec<Arc<super::SessionSlot>> = {
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    };
+    state.set_config(before.clone());
+    for slot in &slots {
+        if slot.is_deleted() {
+            continue;
+        }
+        let seen = slot
+            .config_seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if seen.as_ref() != Some(before) {
+            continue;
+        }
+        let mut guard = slot.ctx.lock().await;
+        if let Some(ctx) = guard.as_mut()
+            && !slot.is_deleted()
+        {
+            let _ = super::runner::apply_config_diff_to_ctx(state, ctx, candidate, before);
+        }
+    }
+    // Slots that had already recorded the candidate `config_seen` are reverted by the normal
+    // diff sync against the restored snapshot.
+    let _ = apply_runtime_config_to_slots(state).await;
+}
+
 async fn put_config(
     State(state): State<Arc<WebState>>,
     Extension(settings_path): Extension<PathBuf>,
@@ -718,40 +931,83 @@ async fn put_config(
         Ok(c) => c,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
+    let _put_guard = PUT_CONFIG_LOCK.lock().await;
     let before = state.config_snapshot();
     // Effective configuration before this patch (project/env layers may override user settings).
     let before_effective = effective_config(&before, &settings_path);
-    if let Some(model) = clean.get("model").and_then(Value::as_str)
-        && !model_allowed(&state.models, &before_effective, model)
-    {
-        return json_error(StatusCode::BAD_REQUEST, format!("unknown model `{model}`"));
+
+    // Build the candidate settings object in memory (without touching the file) and strictly
+    // validate the merged effective configuration before any state/disk mutation.
+    let mut candidate_map = match read_settings_object(&settings_path) {
+        Ok(map) => map.unwrap_or_default(),
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    for (key, value) in &clean {
+        candidate_map.insert(key.clone(), value.clone());
+    }
+    let project_path = before.cwd.join(".0xsy").join("settings.json");
+    let project_map = if project_path != settings_path {
+        match read_settings_object(&project_path) {
+            Ok(map) => map,
+            Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+        }
+    } else {
+        None
+    };
+    let candidate = match effective_config_from_maps(
+        &before,
+        Some(&candidate_map),
+        project_map.as_ref(),
+        |name| std::env::var(name).ok(),
+    ) {
+        Ok(cfg) => cfg,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let before_effective_cfg = before_effective.as_ref().ok().cloned();
+    if let Some(model) = clean.get("model").and_then(Value::as_str) {
+        let allowed_cfg = before_effective_cfg.as_ref().unwrap_or(&before);
+        if !model_allowed(&state.models, allowed_cfg, model) {
+            return json_error(StatusCode::BAD_REQUEST, format!("unknown model `{model}`"));
+        }
+    }
+    // Trial-build the provider for a new model/provider before writing anything: a bad model
+    // (for example `openai/...` without a key) must fail the request, never be persisted.
+    if let Err(msg) = probe_llm_for_config(&state, &candidate) {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
+
+    let changed = before_effective_cfg
+        .as_ref()
+        .is_none_or(|old| *old != candidate);
+    if changed {
+        state.set_config(candidate.clone());
+    }
+    // Apply to idle slots; a runtime hot-reload failure rolls the runtime state back and
+    // returns 422 without writing the invalid config to disk.
+    let (runtime_applied, runtime_errors) = apply_runtime_config_to_slots(&state).await;
+    if !runtime_errors.is_empty() {
+        if changed {
+            rollback_runtime_config(&state, &candidate, &before).await;
+        }
+        return json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("runtime hot reload failed: {}", runtime_errors.join("; ")),
+        );
     }
     if !clean.is_empty() {
         if let Err(msg) = write_user_settings(&settings_path, &clean) {
+            if changed {
+                rollback_runtime_config(&state, &candidate, &before).await;
+            }
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, msg);
         }
     }
-    let cfg = effective_config(&before, &settings_path);
-    let changed = cfg != before_effective;
-    if changed {
-        state.set_config(cfg.clone());
-    }
-    // Always sweep idle slots: when the config itself did not change this is a cheap retry
-    // for slots whose previous hot reload failed (their `config_seen` stayed stale), so a
-    // repaired provider takes effect on the next PUT of the same value.
-    let (runtime_applied, runtime_errors) = apply_runtime_config_to_slots(&state).await;
+    let cfg = candidate;
     let runtime_updated = (changed || runtime_applied) && runtime_errors.is_empty();
     let mut out = serde_json::to_value(ConfigJson::from_config(&cfg)).unwrap_or_else(|_| json!({}));
     if let Some(m) = out.as_object_mut() {
         m.insert("saved".to_string(), Value::Bool(true));
         m.insert("runtime_updated".to_string(), Value::Bool(runtime_updated));
-        if !runtime_errors.is_empty() {
-            m.insert(
-                "runtime_error".to_string(),
-                Value::String(runtime_errors.join("; ")),
-            );
-            m.insert("runtime_errors".to_string(), json!(runtime_errors));
-        }
         // Only report keys whose effective value actually changed (project/env layer or a
         // no-op patch may leave the effective config unchanged).
         let restart_required: Vec<&str> = clean
@@ -759,7 +1015,9 @@ async fn put_config(
             .map(String::as_str)
             .filter(|key| {
                 RESTART_REQUIRED_KEYS.contains(key)
-                    && restart_required_key_changed(key, &before_effective, &cfg)
+                    && before_effective_cfg
+                        .as_ref()
+                        .is_none_or(|old| restart_required_key_changed(key, old, &cfg))
             })
             .collect();
         if !restart_required.is_empty() {
@@ -789,6 +1047,8 @@ mod tests {
             traffic_persist: false,
             api_key: Some("super-secret-key-must-not-leak".into()),
             base_url: Some("https://internal-gateway.example/v1".into()),
+            openai_api_key: Some("sk-openai-test-key".into()),
+            openai_base_url: Some("https://openai-gateway.example/v1".into()),
             browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
             ..Config::default()
         }
@@ -839,12 +1099,14 @@ mod tests {
         let v = serde_json::to_value(ConfigJson::from_config(&cfg)).unwrap();
         let expected = [
             "model",
+            "provider",
             "cwd",
             "permission_mode",
             "reasoning_effort",
             "max_turns",
             "subagent_max_turns",
             "max_tokens",
+            "max_result_size_chars",
             "auto_compact",
             "microcompact",
             "auto_compact_threshold_tokens",
@@ -858,6 +1120,8 @@ mod tests {
             "llm_retry_base_ms",
             "llm_retry_max_ms",
             "llm_fallback_models",
+            "hooks",
+            "permissions",
         ];
         for key in expected {
             assert!(v.get(key).is_some(), "missing {key} in {v}");
@@ -867,6 +1131,7 @@ mod tests {
         assert!(v.get("base_url").is_none());
         assert_eq!(v["permission_mode"], "bypassPermissions");
         assert_eq!(v["reasoning_effort"], "none");
+        assert_eq!(v["provider"], "anthropic");
         assert!(v["llm_fallback_models"].is_array());
         assert_eq!(v["cwd"], dir.path().to_string_lossy().to_string());
     }
@@ -886,11 +1151,13 @@ mod tests {
 
         let patch: Map<String, Value> = serde_json::from_value(json!({
             "model": "new-model",
+            "provider": "openai",
             "permission_mode": "plan",
             "reasoning_effort": "high",
             "max_turns": 9,
             "subagent_max_turns": 77,
             "max_tokens": 4096,
+            "max_result_size_chars": 22_000,
             "auto_compact": false,
             "microcompact": true,
             "auto_compact_threshold_tokens": 100_000,
@@ -926,6 +1193,7 @@ mod tests {
         // Compatible with FileSettings deserialization used by Config::load.
         let fs: crate::config::FileSettings = serde_json::from_value(raw.clone()).unwrap();
         assert_eq!(fs.model.as_deref(), Some("new-model"));
+        assert_eq!(fs.provider.as_deref(), Some("openai"));
         assert_eq!(fs.permission_mode, Some(PermissionMode::Plan));
         assert_eq!(fs.max_turns, Some(9));
         assert_eq!(fs.subagent_max_turns, Some(77));
@@ -934,14 +1202,17 @@ mod tests {
             fs.llm_fallback_models.unwrap(),
             vec!["backup-1".to_string(), "backup-2".to_string()]
         );
+        assert_eq!(fs.max_result_size_chars, Some(22_000));
 
         let base = base_config(&dir);
-        let effective = effective_config(&base, &path);
+        let effective = effective_config(&base, &path).unwrap();
         assert_eq!(effective.model, "new-model");
+        assert_eq!(effective.provider.as_deref(), Some("openai"));
         assert_eq!(effective.permission_mode, PermissionMode::Plan);
         assert_eq!(effective.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(effective.max_turns, 9);
         assert_eq!(effective.subagent_max_turns, 77);
+        assert_eq!(effective.max_result_size_chars, 22_000);
         assert!(!effective.memory_auto_extract);
         assert!(!effective.memory_auto_consolidate);
         assert_eq!(effective.browser_idle_timeout_ms, 0);
@@ -954,8 +1225,10 @@ mod tests {
         let mut pure = base.clone();
         apply_settings_map_to_config(&mut pure, &validate_patch(&patch).unwrap());
         assert_eq!(pure.model, "new-model");
+        assert_eq!(pure.provider.as_deref(), Some("openai"));
         assert_eq!(pure.max_turns, 9);
         assert_eq!(pure.subagent_max_turns, 77);
+        assert_eq!(pure.max_result_size_chars, 22_000);
         assert_eq!(pure.cwd, base.cwd);
     }
 
@@ -968,18 +1241,19 @@ mod tests {
         // Environment override is picked up by the effective config view.
         let env_cfg = effective_config_with_env(&base, &settings_path, |name| {
             (name == "OXSY_SUBAGENT_MAX_TURNS").then(|| "33".to_string())
-        });
+        })
+        .unwrap();
         assert_eq!(env_cfg.subagent_max_turns, 33);
-        // Out-of-range env value is ignored by the lenient env map (Config::resolve rejects it).
+        // Out-of-range env value is rejected by Config::resolve (strict validation).
         let bad_env = effective_config_with_env(&base, &settings_path, |name| {
             (name == "OXSY_SUBAGENT_MAX_TURNS").then(|| "501".to_string())
         });
-        assert_eq!(bad_env.subagent_max_turns, 50);
+        assert!(bad_env.is_err(), "out-of-range env value must be rejected");
 
         let patch: Map<String, Value> = serde_json::from_value(json!({"subagent_max_turns": 64})).unwrap();
         let clean = validate_patch(&patch).unwrap();
         write_user_settings(&settings_path, &clean).unwrap();
-        let saved = effective_config_with_env(&base, &settings_path, |_| None);
+        let saved = effective_config_with_env(&base, &settings_path, |_| None).unwrap();
         assert_eq!(saved.subagent_max_turns, 64);
         let from_json = ConfigJson::from_config(&saved);
         assert_eq!(from_json.subagent_max_turns, 64);
@@ -1024,6 +1298,11 @@ mod tests {
             json!({"memory_auto_extract": "yes"}),
             json!({"memory_auto_consolidate": 1}),
             json!({"model": ""}),
+            json!({"provider": "gemini"}),
+            json!({"provider": 1}),
+            json!({"max_result_size_chars": 999}),
+            json!({"hooks": "nope"}),
+            json!({"permissions": {"allow": "not-a-list"}}),
             json!({"llm_fallback_models": "not-a-list"}),
             json!({"llm_fallback_models": [123]}),
         ];
@@ -1035,6 +1314,11 @@ mod tests {
         for good in [
             json!({"permission_mode": "bypassPermissions"}),
             json!({"permission_mode": "dontAsk"}),
+            json!({"provider": "openai"}),
+            json!({"provider": "ANTHROPIC"}),
+            json!({"max_result_size_chars": 1000}),
+            json!({"hooks": {"PreToolUse": [{"matcher": "bash", "command": "true"}]}}),
+            json!({"permissions": {"deny": ["write(*)"]}}),
             json!({"max_turns": 1}),
             json!({"subagent_max_turns": 1}),
             json!({"subagent_max_turns": 500}),
@@ -1181,7 +1465,8 @@ mod tests {
             "OXSY_AUTO_COMPACT" => Some("true".to_string()),
             "OXSY_MEMORY_AUTO_EXTRACT" => Some("yes".to_string()),
             _ => None,
-        });
+        })
+        .unwrap();
         assert_eq!(env_cfg.model, "env-model", "env must beat project/user");
         assert_eq!(env_cfg.max_turns, 3, "env must beat project/user");
         assert!(env_cfg.auto_compact, "env beats user auto_compact=false");
@@ -1196,7 +1481,7 @@ mod tests {
         assert_eq!(env_cfg.max_tokens, 4321, "untouched base field preserved");
         assert_eq!(env_cfg.cwd, project_root);
 
-        let no_env = effective_config_with_env(&base, &user_path, |_| None);
+        let no_env = effective_config_with_env(&base, &user_path, |_| None).unwrap();
         assert_eq!(no_env.model, "project-model", "project beats user settings");
         assert_eq!(no_env.max_turns, 7);
         assert_eq!(no_env.permission_mode, PermissionMode::Plan);
@@ -1210,7 +1495,7 @@ mod tests {
         no_project_base.cwd = dir.path().join("no-project");
         no_project_base.model = "base-model".into();
         no_project_base.max_turns = 33;
-        let user_only = effective_config_with_env(&no_project_base, &user_path, |_| None);
+        let user_only = effective_config_with_env(&no_project_base, &user_path, |_| None).unwrap();
         assert_eq!(user_only.model, "user-model");
         assert_eq!(user_only.max_turns, 9);
         assert_eq!(user_only.permission_mode, PermissionMode::AcceptEdits);
@@ -1330,7 +1615,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_config_model_provider_failure_keeps_old_ctx_model_and_reports_error() {
+    async fn put_config_model_provider_failure_rejects_without_writing_or_changing_ctx() {
         let dir = TempDir::new("cfg-hot-failure");
         let settings_path = dir.path().join("home").join("settings.json");
         let primary: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
@@ -1356,14 +1641,16 @@ mod tests {
         *slot.ctx.lock().await = Some(ctx);
 
         let (st, v) = req(&app, "PUT", "/api/config", br#"{"model":"bad-model"}"#).await;
-        assert_eq!(st, StatusCode::OK, "{v}");
-        assert_eq!(v["saved"], true);
-        assert_eq!(v["model"], "bad-model", "saved effective config is still reported");
-        assert_eq!(v["runtime_updated"], false, "failed hot reload must not claim runtime_updated: {v}");
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
         assert!(
-            v["runtime_error"].as_str().is_some_and(|e| e.contains("bad-model")),
-            "expected runtime_error: {v}"
+            v["error"].as_str().is_some_and(|e| e.contains("bad-model")),
+            "expected provider build error: {v}"
         );
+        assert!(
+            !settings_path.exists(),
+            "a rejected model must never be written to settings.json"
+        );
+        assert_eq!(state.config_snapshot().model, "runtime-model");
 
         // The slot keeps its old model/provider pair consistent.
         {
@@ -1378,7 +1665,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_config_retries_failed_hot_model_and_applies_when_factory_recovers() {
+    async fn put_config_retries_rejected_model_once_factory_recovers() {
         let dir = TempDir::new("cfg-hot-retry");
         let settings_path = dir.path().join("home").join("settings.json");
         let primary: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
@@ -1403,18 +1690,17 @@ mod tests {
             )
             .with_llm_factory(factory),
         );
-        let app = router_with_path(settings_path).with_state(Arc::clone(&state));
+        let app = router_with_path(settings_path.clone()).with_state(Arc::clone(&state));
 
         let slot = state.slot("cfg-hot-retry-session");
         let ctx = super::super::runner::build_context(&state, "cfg-hot-retry-session", &slot).unwrap();
         assert_eq!(ctx.model, "runtime-model");
         *slot.ctx.lock().await = Some(ctx);
 
-        // First PUT fails to build the provider: the slot must not record the new config as
-        // seen, keeping the old model/provider pair.
+        // First PUT fails to build the provider: 400, nothing persisted, slot unchanged.
         let (st, v) = req(&app, "PUT", "/api/config", br#"{"model":"recovered-model"}"#).await;
-        assert_eq!(st, StatusCode::OK, "{v}");
-        assert_eq!(v["runtime_updated"], false, "{v}");
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert!(!settings_path.exists(), "rejected PUT must not create settings.json");
         {
             let guard = slot.ctx.lock().await;
             let ctx = guard.as_ref().unwrap();
@@ -1422,23 +1708,165 @@ mod tests {
             assert!(Arc::ptr_eq(&ctx.llm, &primary));
         }
 
-        // Once the provider can be built, re-sending the SAME config retries stale slots and
-        // applies the hot reload (even though the effective config did not change).
+        // Once the provider can be built, the PUT succeeds and applies the hot reload.
         recover.store(true, std::sync::atomic::Ordering::SeqCst);
         let (st, v) = req(&app, "PUT", "/api/config", br#"{"model":"recovered-model"}"#).await;
         assert_eq!(st, StatusCode::OK, "{v}");
-        assert_eq!(v["runtime_updated"], true, "retried hot reload must apply: {v}");
-        assert!(v.get("runtime_error").is_none(), "{v}");
+        assert_eq!(v["saved"], true);
+        assert_eq!(v["runtime_updated"], true, "hot reload must apply: {v}");
         {
             let guard = slot.ctx.lock().await;
             let ctx = guard.as_ref().unwrap();
             assert_eq!(ctx.model, "recovered-model");
             assert!(Arc::ptr_eq(&ctx.llm, &secondary));
         }
-        // A subsequent run does not re-apply (config_seen now matches the current config).
+        // A subsequent no-op PUT does not re-apply (config_seen now matches the current config).
         let (st, v) = req(&app, "PUT", "/api/config", br#"{"model":"recovered-model"}"#).await;
         assert_eq!(st, StatusCode::OK, "{v}");
         assert_eq!(v["runtime_updated"], false, "already-synced slot is not re-applied: {v}");
+        assert!(settings_path.exists());
+    }
+
+    #[tokio::test]
+    async fn put_config_rejects_invalid_disk_settings_and_cross_field_validation() {
+        let dir = TempDir::new("cfg-strict");
+        let settings_path = dir.path().join("home").join("settings.json");
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        std::fs::write(&settings_path, br#"{"max_turns":0}"#).unwrap();
+        let (app, state) = make_app_state(&dir, settings_path.clone());
+
+        // Strict effective_config: invalid on-disk setting is rejected by GET.
+        let (st, v) = req(&app, "GET", "/api/config", b"").await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("max_turns")), "{v}");
+
+        // PUT of an unrelated key must not inject max_turns=0 into the runtime; file untouched.
+        let (st, v) = req(&app, "PUT", "/api/config", br#"{"auto_compact":true}"#).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("max_turns")), "{v}");
+        assert_eq!(state.config_snapshot().max_turns, crate::config::DEFAULT_MAX_TURNS);
+        assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), r#"{"max_turns":0}"#);
+
+        // A PUT that actually fixes the invalid value is accepted.
+        let (st, v) = req(&app, "PUT", "/api/config", br#"{"max_turns":5}"#).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["max_turns"], 5);
+        let after = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(after.contains("\"max_turns\": 5"), "{after}");
+
+        // Cross-field validation: retry base > max is rejected before writing.
+        let (st, v) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            br#"{"llm_retry_base_ms":9000,"llm_retry_max_ms":100}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert!(
+            v["error"].as_str().is_some_and(|e| e.contains("llm_retry")),
+            "{v}"
+        );
+        let unchanged = std::fs::read_to_string(&settings_path).unwrap();
+        assert_eq!(unchanged, after, "rejected cross-field patch must not be written");
+
+        // Zero / negative values are rejected before writing.
+        for bad in [
+            br#"{"max_turns":0}"#.as_slice(),
+            br#"{"bash_timeout_ms":0}"#.as_slice(),
+            br#"{"max_tokens":-5}"#.as_slice(),
+            br#"{"provider":"gemini"}"#.as_slice(),
+        ] {
+            let (st, v) = req(&app, "PUT", "/api/config", bad).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+            assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), after);
+        }
+    }
+
+    #[tokio::test]
+    async fn put_config_rolls_back_and_returns_422_when_slot_hot_reload_fails() {
+        let dir = TempDir::new("cfg-hot-rollback");
+        let settings_path = dir.path().join("home").join("settings.json");
+        let primary: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let secondary: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        // Probe call succeeds; the slot's apply_model_override call fails.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_factory = Arc::clone(&calls);
+        let secondary_for_factory = Arc::clone(&secondary);
+        let factory: LlmFactory = Arc::new(move |model: &str| {
+            let call = calls_for_factory.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 0 {
+                Ok(Arc::clone(&secondary_for_factory))
+            } else {
+                Err(LlmError::new(format!("boom for {model}")))
+            }
+        });
+        let state = Arc::new(
+            WebState::new(
+                base_config(&dir),
+                Arc::clone(&primary),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(McpManager::empty()),
+                None,
+            )
+            .with_llm_factory(factory),
+        );
+        let app = router_with_path(settings_path.clone()).with_state(Arc::clone(&state));
+        let slot = state.slot("cfg-rollback-session");
+        let ctx = super::super::runner::build_context(&state, "cfg-rollback-session", &slot).unwrap();
+        *slot.ctx.lock().await = Some(ctx);
+
+        let (st, v) = req(&app, "PUT", "/api/config", br#"{"model":"flaky-model"}"#).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert!(
+            v["error"].as_str().is_some_and(|e| e.contains("flaky-model")),
+            "{v}"
+        );
+        assert!(!settings_path.exists(), "rolled back PUT must not write settings");
+        assert_eq!(state.config_snapshot().model, "runtime-model");
+        {
+            let guard = slot.ctx.lock().await;
+            let ctx = guard.as_ref().unwrap();
+            assert_eq!(ctx.model, "runtime-model");
+            assert!(Arc::ptr_eq(&ctx.llm, &primary));
+        }
+    }
+
+    #[tokio::test]
+    async fn put_config_persists_provider_hooks_permissions_and_result_budget() {
+        let dir = TempDir::new("cfg-provider-hooks");
+        let settings_path = dir.path().join("home").join("settings.json");
+        let (app, state) = make_app_state(&dir, settings_path.clone());
+        let patch = json!({
+            "provider": "openai",
+            "max_result_size_chars": 18_000,
+            "hooks": {"PreToolUse": [{"matcher": "bash", "command": "echo hook"}]},
+            "permissions": {"deny": ["write(*)"]}
+        });
+        let (st, v) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            serde_json::to_string(&patch).unwrap().as_bytes(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["provider"], "openai");
+        assert_eq!(v["max_result_size_chars"], 18_000);
+        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(v["permissions"]["deny"], json!(["write(*)"]));
+        let (st, gv) = req(&app, "GET", "/api/config", b"").await;
+        assert_eq!(st, StatusCode::OK, "{gv}");
+        assert_eq!(gv["provider"], "openai");
+        assert_eq!(gv["max_result_size_chars"], 18_000);
+        assert_eq!(gv["hooks"]["PreToolUse"][0]["command"], "echo hook");
+        assert_eq!(gv["permissions"]["deny"], json!(["write(*)"]));
+        // The runtime snapshot reflects the hot-reloaded values so runner diff syncs them.
+        let snapshot = state.config_snapshot();
+        assert_eq!(snapshot.provider.as_deref(), Some("openai"));
+        assert_eq!(snapshot.max_result_size_chars, 18_000);
+        assert_eq!(snapshot.hooks.pre_tool_use.len(), 1);
+        assert_eq!(snapshot.permissions.deny, vec!["write(*)".to_string()]);
     }
 
     #[tokio::test]
@@ -1523,6 +1951,10 @@ mod tests {
                         "llm_retry_base_ms" => json!(250),
                         "llm_retry_max_ms" => json!(3_000),
                         EXTRA_MODELS_KEY => json!(["backup-a"]),
+                        "provider" => json!("anthropic"),
+                        "max_result_size_chars" => json!(15_000),
+                        "hooks" => json!({"PreToolUse": []}),
+                        "permissions" => json!({"allow": ["bash(echo *)"]}),
                         other => panic!("unhandled whitelist key {other}"),
                     };
                     patch.insert(key, value);

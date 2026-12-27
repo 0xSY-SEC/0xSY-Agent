@@ -638,6 +638,8 @@ class TrafficCapture:
         script_max_body_bytes: int | None = None,
         upload_registry: Any | None = None,
         secrets: dict[str, str] | None = None,
+        policy: Any | None = None,
+        on_blocked: Callable[[str | None, str, str, Any], None] | None = None,
     ):
         self._ws_url = ws_url
         self._emit = emit
@@ -645,6 +647,10 @@ class TrafficCapture:
         self._owner_lookup = owner_lookup
         self._upload_registry = upload_registry
         self._secrets = dict(secrets or {})
+        # Request-level SSRF/domain enforcement via the CDP Fetch domain: every page session
+        # pauses HTTP(S) requests before they leave Chrome and fails disallowed ones.
+        self._policy = policy
+        self._on_blocked = on_blocked
         if script_max_body_bytes is None:
             try:
                 script_max_body_bytes = int(os.environ.get("OXSY_TRAFFIC_SCRIPT_MAX_BODY_BYTES", ""))
@@ -917,6 +923,9 @@ class TrafficCapture:
                 request_id = params.get("requestId")
                 if isinstance(request_id, str):
                     self._ws_sockets.pop((session_id, request_id), None)
+        elif method == "Fetch.requestPaused":
+            if session_id is not None and self._policy is not None:
+                self._spawn(self._handle_fetch_paused(session_id, params))
 
     def _cancel_hop(self, hop: _Hop) -> None:
         if hop.request_timer is not None:
@@ -944,11 +953,67 @@ class TrafficCapture:
     async def _enable_network(self, session_id: str, target_id: str = "") -> None:
         try:
             await self._send("Network.enable", dict(_NETWORK_ENABLE_PARAMS), session_id)
+            if self._policy is not None:
+                try:
+                    await self._send(
+                        "Fetch.enable",
+                        {
+                            "patterns": [
+                                {"urlPattern": "http://*", "requestStage": "Request"},
+                                {"urlPattern": "https://*", "requestStage": "Request"},
+                            ]
+                        },
+                        session_id,
+                    )
+                except Exception as exc:
+                    logger.warning("Fetch.enable failed for session %s: %s", session_id, exc)
             if target_id:
                 self._net_ready_targets.add(target_id)
             logger.debug("Network.enable sent for session %s", session_id)
         except Exception as exc:
             logger.warning("Network.enable failed for session %s: %s", session_id, exc)
+
+    async def _handle_fetch_paused(self, session_id: str, params: dict) -> None:
+        """CDP Fetch request-stage handler: fail disallowed HTTP(S) requests before they leave
+        Chrome (blocks metadata/private subresources, JS fetches and redirect targets even when
+        the navigation itself was not validated by the caller)."""
+        request_id = params.get("requestId")
+        if not isinstance(request_id, str) or not request_id:
+            return
+        request = params.get("request") if isinstance(params.get("request"), dict) else {}
+        url = request.get("url") if isinstance(request.get("url"), str) else ""
+        allowed = True
+        reason = ""
+        if url and (url.lower().startswith("http://") or url.lower().startswith("https://")):
+            try:
+                await self._policy.validate_url(url)
+            except Exception as exc:
+                allowed = False
+                reason = str(exc)
+        try:
+            if allowed:
+                await self._send("Fetch.continueRequest", {"requestId": request_id}, session_id)
+            else:
+                logger.warning(
+                    "blocked HTTP request by URL policy at CDP Fetch level: %s (%s)", url, reason
+                )
+                try:
+                    if callable(self._on_blocked):
+                        self._on_blocked(
+                            self._session_targets.get(session_id),
+                            url,
+                            reason,
+                            params.get("resourceType"),
+                        )
+                except Exception:
+                    pass
+                await self._send(
+                    "Fetch.failRequest",
+                    {"requestId": request_id, "errorReason": "BlockedByClient"},
+                    session_id,
+                )
+        except Exception as exc:
+            logger.debug("handling Fetch.requestPaused failed for %s: %s", url, exc)
 
     async def wait_target_ready(self, target_id: str, timeout: float = 8.0) -> bool:
         """Wait until Network.enable has been sent for ``target_id``'s page session.

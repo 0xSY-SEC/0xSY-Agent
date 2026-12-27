@@ -36,7 +36,7 @@ use crate::context::compact::CompactSettings;
 use crate::context::system_context::is_git_repo;
 use crate::context::user_context::UserContext;
 use crate::core::agent_loop::{AgentLoopError, CANCELLED_ERROR_MESSAGE, run_agent_loop};
-use crate::core::context::AgentContext;
+use crate::core::context::{AgentContext, LiveToolImageMap};
 use crate::core::events::{AgentEvent, AssistantTurn, TurnDone, UsageTotals};
 use crate::engagement::EngagementMode;
 use crate::hooks::HookRunner;
@@ -50,17 +50,19 @@ use crate::tasks::{
 use crate::tools::contract::ToolContext;
 use crate::tools::registry::ToolRegistry;
 use anthropic::types::messages::{
-    ContentBlockParam, MessageContentParam, MessageParam, ThinkingBlockParam,
-    ToolResultBlockParam, ToolUseBlockParam,
+    Base64ImageSourceMediaType, ContentBlockParam, ImageBlockParamSource, MessageContentParam,
+    MessageParam, ThinkingBlockParam, ToolResultBlockParam, ToolResultBlockParamContent,
+    ToolResultBlockParamContentItem, ToolUseBlockParam,
 };
 use futures_util::FutureExt;
 use std::fmt;
+use std::io::Write;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 /// Default maximum number of model turns for a subagent when neither the definition's
 /// frontmatter nor the `agent` call sets `max_turns` (matches
@@ -537,8 +539,36 @@ pub fn derive_child_context_for_run(
     context_mode: SubagentContextMode,
     worktree: Option<&WorktreeIsolation>,
 ) -> AgentContext {
+    derive_child_context_for_run_inner(
+        parent,
+        def,
+        prompt,
+        agent_id,
+        model_override,
+        allowed_tools,
+        context_mode,
+        worktree,
+        None,
+    )
+}
+
+/// [`derive_child_context_for_run`] with an optional persisted working directory (resume of a
+/// non-worktree subagent: restore the `cwd` recorded in its metadata).
+#[allow(clippy::too_many_arguments)]
+fn derive_child_context_for_run_inner(
+    parent: &ParentAgentState,
+    def: &AgentDefinition,
+    prompt: &str,
+    agent_id: &str,
+    model_override: Option<&str>,
+    allowed_tools: Option<&[String]>,
+    context_mode: SubagentContextMode,
+    worktree: Option<&WorktreeIsolation>,
+    saved_cwd: Option<&Path>,
+) -> AgentContext {
     let cwd = worktree
         .map(|info| info.path.clone())
+        .or_else(|| saved_cwd.map(Path::to_path_buf))
         .unwrap_or_else(|| parent.cwd.clone());
     match context_mode {
         SubagentContextMode::Fork => {
@@ -682,6 +712,10 @@ fn derive_fresh_child_context(
         session_dir: parent.session_dir.clone(),
         output_schema: None,
         structured_output: None,
+        run_effective_model: None,
+        run_effective_llm: None,
+        live_tool_images: None,
+        live_transcript_notify: None,
         usage_store: parent.usage_store.clone(),
         agent_type: Some(def.name.clone()),
         run_id: parent.run_id.clone(),
@@ -779,6 +813,10 @@ fn derive_fork_child_context(
         session_dir: parent.session_dir.clone(),
         output_schema: None,
         structured_output: None,
+        run_effective_model: None,
+        run_effective_llm: None,
+        live_tool_images: None,
+        live_transcript_notify: None,
         usage_store: parent.usage_store.clone(),
         agent_type: Some(def.name.clone()),
         run_id: parent.run_id.clone(),
@@ -1014,9 +1052,12 @@ fn serialize_transcript_lines(messages: &[MessageParam]) -> String {
 /// runs, so `GET /api/agents/{id}/transcript` and `output_file` tailing see progress before
 /// the final [`persist_transcript`] overwrites the file. Writes are skipped once a newer run
 /// owns the task id (generation guard), mirroring the final persistence guard.
+///
+/// The initial history is written once with an atomic full rewrite; every later message is
+/// appended as a single JSONL line (no full-history rewrite / no write-amplification / no
+/// blocking retry sleeps per message).
 struct LiveTranscriptWriter {
     path: PathBuf,
-    messages: Vec<MessageParam>,
     tasks: Arc<TaskRegistry>,
     agent_id: String,
     generation: u64,
@@ -1032,29 +1073,58 @@ impl LiveTranscriptWriter {
     ) -> Self {
         let writer = Self {
             path,
-            messages: initial.to_vec(),
             tasks,
             agent_id: agent_id.to_string(),
             generation,
         };
-        writer.flush();
+        writer.write_full(initial);
         writer
     }
 
-    fn push(&mut self, message: MessageParam) {
-        self.messages.push(message);
-        self.flush();
-    }
-
-    fn flush(&self) {
+    fn write_full(&self, messages: &[MessageParam]) {
         if !self.tasks.is_current_generation(&self.agent_id, self.generation) {
             return;
         }
-        if let Err(err) = write_transcript_jsonl(&self.path, &self.messages) {
+        if let Err(err) = write_transcript_jsonl(&self.path, messages) {
             tracing::warn!(
                 path = %self.path.display(),
                 %err,
                 "failed to write live subagent transcript"
+            );
+        }
+    }
+
+    fn push(&mut self, message: MessageParam) {
+        self.append(&message);
+    }
+
+    fn append(&self, message: &MessageParam) {
+        if !self.tasks.is_current_generation(&self.agent_id, self.generation) {
+            return;
+        }
+        let mut line = match serde_json::to_string(message) {
+            Ok(line) => line,
+            Err(err) => {
+                tracing::warn!(%err, "failed to serialize live subagent message");
+                return;
+            }
+        };
+        line.push('\n');
+        let result = (|| -> std::io::Result<()> {
+            if let Some(dir) = self.path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)?;
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            file.write_all(line.as_bytes())
+        })();
+        if let Err(err) = result {
+            tracing::warn!(
+                path = %self.path.display(),
+                %err,
+                "failed to append to live subagent transcript"
             );
         }
     }
@@ -1091,25 +1161,55 @@ fn assistant_message_from_turn(turn: &AssistantTurn) -> Option<MessageParam> {
     }
 }
 
-/// Build the synthetic user message carrying one turn's collected `tool_result` blocks.
-fn tool_results_message(results: Vec<ToolResultBlockParam>) -> MessageParam {
-    let blocks = results
-        .into_iter()
-        .map(ContentBlockParam::ToolResult)
-        .collect::<Vec<_>>();
-    MessageParam::user(MessageContentParam::Blocks(blocks))
-}
-
 /// Flush collected tool results into `live` as a single user message, when any are pending.
+/// Inline images recorded by the agent loop for these `tool_use` ids are merged into the
+/// matching `tool_result` content (text + image blocks) so the live transcript shows
+/// screenshots / images while the subagent is still running.
 fn flush_pending_live_results(
     live: &mut LiveTranscriptWriter,
     pending: &mut Vec<ToolResultBlockParam>,
+    live_images: Option<&LiveToolImageMap>,
 ) {
     if pending.is_empty() {
         return;
     }
     let results = std::mem::take(pending);
-    live.push(tool_results_message(results));
+    let mut blocks: Vec<ContentBlockParam> = Vec::with_capacity(results.len());
+    for mut result in results {
+        if let Some(map) = live_images {
+            let images = map
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&result.tool_use_id)
+                .cloned()
+                .unwrap_or_default();
+            if !images.is_empty() {
+                let mut items: Vec<ToolResultBlockParamContentItem> = Vec::new();
+                match result.content.take() {
+                    Some(ToolResultBlockParamContent::Text(text)) => {
+                        if !text.is_empty() {
+                            items.push(ToolResultBlockParamContentItem::text(text));
+                        }
+                    }
+                    Some(ToolResultBlockParamContent::Blocks(existing)) => {
+                        items.extend(existing);
+                    }
+                    _ => {}
+                }
+                for image in images {
+                    items.push(ToolResultBlockParamContentItem::image(
+                        ImageBlockParamSource::base64(
+                            image.data_base64,
+                            Base64ImageSourceMediaType::from_raw(image.media_type.as_str()),
+                        ),
+                    ));
+                }
+                result.content = Some(ToolResultBlockParamContent::Blocks(items));
+            }
+        }
+        blocks.push(ContentBlockParam::ToolResult(result));
+    }
+    live.push(MessageParam::user(MessageContentParam::Blocks(blocks)));
 }
 
 /// Optional observers for [`execute_subagent_loop`]. Synchronous runs only use the event
@@ -1133,6 +1233,7 @@ async fn execute_subagent_loop(
 ) -> SubagentLoopResult {
     let SubagentLoopObservers { forwarder, progress, live_transcript } = observers;
     let mut live_transcript = live_transcript;
+    let live_images = child.live_tool_images.clone();
     let (tx, mut rx) = mpsc::unbounded_channel();
 
     let mut final_text = String::new();
@@ -1141,15 +1242,60 @@ async fn execute_subagent_loop(
     let mut done_usage: Option<UsageTotals> = None;
     let mut error_event: Option<String> = None;
     // Tool results expected/collected for the current turn of a live transcript: one
-    // synthetic user message is written once every tool call of the turn has completed.
+    // synthetic user message is written once every tool call of the turn has completed. The
+    // flush is deferred until the next non-`ToolResult` event so inline images recorded by
+    // the agent loop right after tool execution are attached before the line is written.
     let mut expected_tool_results = 0usize;
     let mut pending_tool_results: Vec<ToolResultBlockParam> = Vec::new();
+    let mut ready_to_flush = false;
 
     // Drain the child's events concurrently with the loop so nested events are forwarded to
     // the parent stream while the subagent is still running. The channel closes when
     // `run_agent_loop` returns and drops `tx`.
+    let live_notify = child.live_transcript_notify.clone();
     let drain = async {
-        while let Some(event) = rx.recv().await {
+        loop {
+            let event = if ready_to_flush {
+                tokio::select! {
+                    biased;
+                    _ = async {
+                        match live_notify.as_ref() {
+                            Some(notify) => notify.notified().await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        if let Some(live) = live_transcript.as_mut() {
+                            flush_pending_live_results(
+                                live,
+                                &mut pending_tool_results,
+                                live_images.as_ref(),
+                            );
+                        }
+                        ready_to_flush = false;
+                        continue;
+                    }
+                    maybe = rx.recv() => match maybe {
+                        Some(event) => event,
+                        None => break,
+                    },
+                }
+            } else {
+                match rx.recv().await {
+                    Some(event) => event,
+                    None => break,
+                }
+            };
+            let is_tool_result = matches!(event, AgentEvent::ToolResult { .. });
+            if ready_to_flush && !is_tool_result {
+                if let Some(live) = live_transcript.as_mut() {
+                    flush_pending_live_results(
+                        live,
+                        &mut pending_tool_results,
+                        live_images.as_ref(),
+                    );
+                }
+                ready_to_flush = false;
+            }
             match event {
                 AgentEvent::AssistantMessage(turn) => {
                     let live_assistant_message = if live_transcript.is_some() {
@@ -1170,7 +1316,11 @@ async fn execute_subagent_loop(
                         progress.report(turns, accumulated_usage);
                     }
                     if let Some(live) = live_transcript.as_mut() {
-                        flush_pending_live_results(live, &mut pending_tool_results);
+                        flush_pending_live_results(
+                            live,
+                            &mut pending_tool_results,
+                            live_images.as_ref(),
+                        );
                         expected_tool_results = turn_tool_uses;
                         if let Some(message) = live_assistant_message {
                             live.push(message);
@@ -1184,7 +1334,11 @@ async fn execute_subagent_loop(
                         progress.report(done.turns, done.usage);
                     }
                     if let Some(live) = live_transcript.as_mut() {
-                        flush_pending_live_results(live, &mut pending_tool_results);
+                        flush_pending_live_results(
+                            live,
+                            &mut pending_tool_results,
+                            live_images.as_ref(),
+                        );
                         expected_tool_results = 0;
                     }
                 }
@@ -1192,13 +1346,17 @@ async fn execute_subagent_loop(
                     turns = turns.max(turn);
                     error_event = Some(message);
                     if let Some(live) = live_transcript.as_mut() {
-                        flush_pending_live_results(live, &mut pending_tool_results);
+                        flush_pending_live_results(
+                            live,
+                            &mut pending_tool_results,
+                            live_images.as_ref(),
+                        );
                         expected_tool_results = 0;
                     }
                 }
                 event @ AgentEvent::ToolResult { .. } => {
-                    if let Some(live) = live_transcript.as_mut()
-                        && let AgentEvent::ToolResult { id, is_error, content, .. } = &event
+                    if let AgentEvent::ToolResult { id, is_error, content, .. } = &event
+                        && live_transcript.is_some()
                         && expected_tool_results > 0
                     {
                         pending_tool_results.push(
@@ -1208,7 +1366,7 @@ async fn execute_subagent_loop(
                         );
                         if pending_tool_results.len() >= expected_tool_results {
                             expected_tool_results = 0;
-                            flush_pending_live_results(live, &mut pending_tool_results);
+                            ready_to_flush = true;
                         }
                     }
                     forward_subagent_event(forwarder.as_ref(), event);
@@ -1233,7 +1391,7 @@ async fn execute_subagent_loop(
             }
         }
         if let Some(live) = live_transcript.as_mut() {
-            flush_pending_live_results(live, &mut pending_tool_results);
+            flush_pending_live_results(live, &mut pending_tool_results, live_images.as_ref());
         }
     };
     let (loop_result, ()) = tokio::join!(
@@ -1595,6 +1753,18 @@ pub fn resume_async_subagent(
         .and_then(|turns| u32::try_from(turns).ok())
         .filter(|turns| *turns >= 1);
     let worktree = restored_worktree(&metadata);
+    // Non-worktree runs persist their effective cwd; restore it when it still exists so a
+    // resumed agent keeps working in the same project directory instead of the parent cwd.
+    let saved_cwd = if worktree.is_none() {
+        metadata["cwd"]
+            .as_str()
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+            .map(PathBuf::from)
+            .filter(|cwd| cwd.is_dir())
+    } else {
+        None
+    };
 
     let def = parent.agents.get(&agent_type).cloned().ok_or_else(|| {
         ResumeError::Failed(format!(
@@ -1628,9 +1798,9 @@ pub fn resume_async_subagent(
     }
 
     // Rebuild the original child context: a fork resumes with the fork tool array/system
-    // prompt, a worktree agent keeps its worktree as cwd, and the saved allowlist/effort are
-    // applied again.
-    let mut child = derive_child_context_for_run(
+    // prompt, a worktree agent keeps its worktree as cwd, a non-worktree agent restores its
+    // saved cwd, and the saved allowlist/effort are applied again.
+    let mut child = derive_child_context_for_run_inner(
         parent,
         &def,
         &original_prompt,
@@ -1639,6 +1809,7 @@ pub fn resume_async_subagent(
         allowed_tools.as_deref(),
         context_mode,
         worktree.as_ref(),
+        saved_cwd.as_deref(),
     );
     child.messages = history;
     child.reasoning_effort = resolve_reasoning_effort(
@@ -2172,7 +2343,11 @@ async fn execute_background_round(
         ctx.agent_id,
         ctx.generation,
     );
-    execute_subagent_loop(
+    let live_images: LiveToolImageMap = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let live_notify = Arc::new(Notify::new());
+    child.live_tool_images = Some(Arc::clone(&live_images));
+    child.live_transcript_notify = Some(Arc::clone(&live_notify));
+    let result = execute_subagent_loop(
         child,
         started,
         SubagentLoopObservers {
@@ -2181,7 +2356,10 @@ async fn execute_background_round(
             live_transcript: Some(live_transcript),
         },
     )
-    .await
+    .await;
+    child.live_tool_images = None;
+    child.live_transcript_notify = None;
+    result
 }
 
 /// Whether this background run was cancelled (task_stop or a loop cancellation error).
@@ -4325,5 +4503,130 @@ mod tests {
         assert_eq!(state.status, TaskStatus::Failed);
         let error = state.error.clone().unwrap_or_default();
         assert!(error.contains("escaped runner panic"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn resume_restores_saved_cwd_for_non_worktree_agent() {
+        let dir_a = TempDir::new("resume-cwd-a");
+        let dir_b = TempDir::new("resume-cwd-b");
+        let transcripts = dir_a.path().join("transcripts");
+        let scripted = Arc::new(ScriptedProvider::new(vec![
+            end_turn_reply("first answer"),
+            end_turn_reply("second answer"),
+        ]));
+        let parent = parent_context(
+            scripted.clone() as Arc<dyn LlmProvider>,
+            fake_tool_registry(),
+            dir_a.path(),
+            AgentRegistry::with_user_dir(dir_a.path(), None),
+        );
+        let snap = snapshot(&parent);
+        let def = parent.agents.get(GENERAL_PURPOSE_AGENT).unwrap().clone();
+        let launch = launch_async_subagent(
+            &snap,
+            &def,
+            "do cwd task",
+            SubagentOptions {
+                description: "cwd task".into(),
+                transcript_dir: Some(transcripts.clone()),
+                ..SubagentOptions::default()
+            },
+        )
+        .unwrap();
+        let state = snap
+            .tasks
+            .wait_for_terminal(&launch.agent_id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(state.status, TaskStatus::Completed);
+
+        // Simulate a persisted metadata cwd that differs from the parent's cwd (for example
+        // the project directory the original run used).
+        let meta_path = transcripts.join(format!("{}.json", launch.agent_id));
+        let mut meta: Value = serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+        meta["cwd"] = json!(dir_b.path().display().to_string());
+        std::fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+
+        let _resumed = resume_async_subagent(&snap, &launch.agent_id, &launch.output_file, "continue").unwrap();
+        let state = snap
+            .tasks
+            .wait_for_terminal(&launch.agent_id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(state.status, TaskStatus::Completed);
+        let seen = scripted.seen();
+        assert_eq!(seen.len(), 2, "first run + resumed run");
+        assert!(
+            seen[1].system.contains(&dir_b.path().display().to_string()),
+            "resumed system prompt must carry the restored cwd: {}",
+            seen[1].system
+        );
+        assert!(
+            !seen[1].system.contains(&dir_a.path().display().to_string()),
+            "parent cwd must be replaced by the saved cwd: {}",
+            seen[1].system
+        );
+    }
+
+    #[tokio::test]
+    async fn live_transcript_flushes_tool_result_images_and_appends_lines() {
+        use crate::core::context::LiveToolImage;
+        let dir = TempDir::new("live-images");
+        let path = dir.path().join("a.jsonl");
+        let tasks = Arc::new(TaskRegistry::new());
+        let mut state = TaskState::new_agent(
+            "a-live-img",
+            "live images",
+            "general-purpose",
+            "test-model",
+            path.clone(),
+        );
+        state.status = TaskStatus::Running;
+        state.generation = 1;
+        tasks.register(state);
+
+        let mut writer = LiveTranscriptWriter::new(
+            path.clone(),
+            &[MessageParam::user("prompt")],
+            Arc::clone(&tasks),
+            "a-live-img",
+            1,
+        );
+        writer.push(MessageParam::assistant("looking"));
+        let images: LiveToolImageMap = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        images
+            .lock()
+            .unwrap()
+            .insert(
+                "t1".to_string(),
+                vec![LiveToolImage {
+                    media_type: "image/png".into(),
+                    data_base64: "QUFB".into(),
+                }],
+            );
+        let mut pending = vec![
+            ToolResultBlockParam::new("t1")
+                .content("screenshot taken")
+                .is_error(false),
+        ];
+        flush_pending_live_results(&mut writer, &mut pending, Some(&images));
+        writer.push(MessageParam::user("next"));
+
+        let values = crate::web::api::load_transcript_values(&path)
+            .unwrap()
+            .expect("live transcript written");
+        assert_eq!(values.len(), 4, "{values:?}");
+        assert_eq!(values[1]["role"], "assistant");
+        let blocks = values[2]["content"].as_array().expect("tool_result blocks");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "tool_result");
+        let items = blocks[0]["content"].as_array().expect("text + image content");
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(items[0]["type"], "text");
+        assert_eq!(items[0]["text"], "screenshot taken");
+        assert_eq!(items[1]["type"], "image");
+        assert_eq!(items[1]["source"]["media_type"], "image/png");
+        assert_eq!(items[1]["source"]["data"], "QUFB");
+        assert_eq!(values[3]["role"], "user");
     }
 }

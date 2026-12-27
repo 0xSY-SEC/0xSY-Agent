@@ -5,6 +5,17 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 
+function RestartBadge() {
+  return (
+    <span
+      className="rounded border border-amber-500/40 bg-amber-500/10 px-1 py-px text-[10px] leading-4 font-normal text-amber-700 dark:text-amber-300"
+      title="保存后需重启 oxsy web 才能生效"
+    >
+      需重启
+    </span>
+  );
+}
+
 interface NumberInputFieldProps {
   id: string;
   label: string;
@@ -14,6 +25,8 @@ interface NumberInputFieldProps {
   hint?: string;
   error?: string;
   monoFieldName?: string;
+  /** Marks fields that only take effect after restarting `oxsy web`. */
+  restartRequired?: boolean;
   onChange: (value: string) => void;
 }
 
@@ -26,12 +39,19 @@ export function NumberInputField({
   hint,
   error,
   monoFieldName,
+  restartRequired = false,
   onChange,
 }: NumberInputFieldProps) {
+  const errorId = `${id}-error`;
+  const hintId = `${id}-hint`;
+  const describedBy = error ? errorId : hint ? hintId : undefined;
   return (
-    <div className="space-y-2">
+    <div className="min-w-0 space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <Label htmlFor={id}>{label}</Label>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Label htmlFor={id}>{label}</Label>
+          {restartRequired ? <RestartBadge /> : null}
+        </div>
         {monoFieldName ? <span className="font-mono text-[11px] text-muted-foreground/80">{monoFieldName}</span> : null}
       </div>
       <Input
@@ -43,12 +63,17 @@ export function NumberInputField({
         step={1}
         value={value}
         aria-invalid={Boolean(error)}
+        aria-describedby={describedBy}
         onChange={(event) => onChange(event.target.value)}
       />
       {error ? (
-        <p className="text-xs text-destructive">{error}</p>
+        <p id={errorId} role="alert" className="text-xs text-destructive">
+          {error}
+        </p>
       ) : hint ? (
-        <p className="text-xs leading-relaxed text-muted-foreground">{hint}</p>
+        <p id={hintId} className="text-xs leading-relaxed text-muted-foreground">
+          {hint}
+        </p>
       ) : null}
     </div>
   );
@@ -59,24 +84,47 @@ interface SwitchFieldProps {
   label: string;
   description?: string;
   checked: boolean;
+  /** Marks fields that only take effect after restarting `oxsy web`. */
+  restartRequired?: boolean;
   onCheckedChange: (checked: boolean) => void;
 }
 
-export function SwitchField({ id, label, description, checked, onCheckedChange }: SwitchFieldProps) {
+export function SwitchField({
+  id,
+  label,
+  description,
+  checked,
+  restartRequired = false,
+  onCheckedChange,
+}: SwitchFieldProps) {
+  const descriptionId = description ? `${id}-description` : undefined;
   return (
     <div
       className={cn(
-        "flex items-center justify-between gap-4 rounded-lg border px-4 py-3 transition-colors",
+        "flex min-w-0 items-center justify-between gap-4 rounded-lg border px-4 py-3 transition-colors",
         checked ? "bg-muted/20" : "bg-transparent",
       )}
     >
       <div className="min-w-0 space-y-1">
-        <Label htmlFor={id} className="cursor-pointer">
-          {label}
-        </Label>
-        {description ? <p className="text-xs leading-relaxed text-muted-foreground">{description}</p> : null}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Label htmlFor={id} className="cursor-pointer">
+            {label}
+          </Label>
+          {restartRequired ? <RestartBadge /> : null}
+        </div>
+        {description ? (
+          <p id={descriptionId} className="text-xs leading-relaxed text-muted-foreground">
+            {description}
+          </p>
+        ) : null}
       </div>
-      <Switch id={id} checked={checked} onCheckedChange={onCheckedChange} className="shrink-0" />
+      <Switch
+        id={id}
+        checked={checked}
+        onCheckedChange={onCheckedChange}
+        aria-describedby={descriptionId}
+        className="shrink-0"
+      />
     </div>
   );
 }

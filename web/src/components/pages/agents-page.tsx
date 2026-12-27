@@ -1,18 +1,314 @@
 "use client";
 
-import { Bot } from "lucide-react";
+import {
+  BookOpen,
+  Bot,
+  Check,
+  Copy,
+  Info,
+  MessageSquarePlus,
+  Search,
+  SearchX,
+  ShieldCheck,
+  Wrench,
+  X,
+} from "lucide-react";
+import Link from "next/link";
+import * as React from "react";
+import { toast } from "sonner";
 import { useAppStore } from "@/components/app-store";
 import { ErrorState, PageContainer, PageHeader } from "@/components/page-chrome";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Input } from "@/components/ui/input";
+import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
+import type { ToolInfo } from "@/lib/types";
+import { cn, copyText } from "@/lib/utils";
 
-const BUILTIN_AGENTS = new Set(["general-purpose", "explore"]);
+interface BuiltinAgentMeta {
+  label: string;
+  toolMode: string;
+  tools: string[];
+  maxTurns: string;
+  summary: string;
+  backgroundDefault: boolean;
+}
+
+/** Static metadata mirroring `src/agents/registry.rs` built-ins (the API only returns name + description). */
+const BUILTIN_AGENTS: Record<string, BuiltinAgentMeta> = {
+  "general-purpose": {
+    label: "通用子 Agent",
+    toolMode: "全部工具",
+    tools: [],
+    maxTurns: "跟随 subagent_max_turns 配置",
+    summary: "适合复杂多步任务、大范围检索或会产生大量中间输出的独立工作；默认在后台运行。",
+    backgroundDefault: true,
+  },
+  explore: {
+    label: "只读检索 Agent",
+    toolMode: "只读白名单（read / glob / grep）",
+    tools: ["read", "glob", "grep"],
+    maxTurns: "跟随 subagent_max_turns 配置",
+    summary: "只读代码库检索：按模式找文件、正则搜代码并汇报路径与行号，无写入和 shell 权限；默认后台运行。",
+    backgroundDefault: true,
+  },
+  research: {
+    label: "Web 调研 Agent",
+    toolMode: "调研工具白名单（无文件写入与 shell）",
+    tools: [
+      "web_search",
+      "web_fetch",
+      "browser",
+      "traffic_query",
+      "traffic_get",
+      "traffic_replay",
+      "traffic_annotate",
+      "site_map",
+      "read",
+      "grep",
+      "blackboard",
+    ],
+    maxTurns: "40 轮",
+    summary: "多来源在线调研：深度检索、对比产品/框架、收集社区观点并输出带引用的调研报告；默认后台运行。",
+    backgroundDefault: true,
+  },
+};
+
+type SourceFilter = "all" | "builtin" | "custom";
+
+function isBuiltinAgent(agent: ToolInfo): boolean {
+  return agent.name in BUILTIN_AGENTS;
+}
+
+function AgentDetailSheet({
+  agent,
+  open,
+  onOpenChange,
+}: {
+  agent: ToolInfo | null;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const [copied, setCopied] = React.useState(false);
+  const timerRef = React.useRef<number | null>(null);
+  React.useEffect(
+    () => () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  if (!agent) return null;
+  const builtin = BUILTIN_AGENTS[agent.name];
+  const invocation = JSON.stringify({ subagent_type: agent.name, prompt: "…", run_in_background: true }, null, 2);
+
+  const handleCopy = async () => {
+    const ok = await copyText(invocation);
+    if (!ok) {
+      toast.error("复制失败", { description: "无法访问剪贴板" });
+      return;
+    }
+    setCopied(true);
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => setCopied(false), 1600);
+    toast.success("已复制 agent 工具调用示例");
+  };
+
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent side="right" showCloseButton={false} className="flex w-full flex-col gap-0 p-0 sm:max-w-[480px]">
+        <div className="flex shrink-0 items-start gap-3 border-b px-4 py-3.5 md:px-5">
+          <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl border bg-muted/40 text-foreground">
+            <Bot className="size-4" aria-hidden="true" />
+          </div>
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <SheetTitle className="min-w-0 truncate font-mono text-sm font-semibold" title={agent.name}>
+                {agent.name}
+              </SheetTitle>
+              <Badge
+                variant={builtin ? "default" : "outline"}
+                className={cn("h-5 px-2 text-[10px] font-normal", !builtin && "text-muted-foreground")}
+              >
+                {builtin ? "内置" : "自定义"}
+              </Badge>
+            </div>
+            <SheetDescription className="text-xs text-muted-foreground">
+              {builtin ? `${builtin.label} · 子 Agent` : "子 Agent（后端 AgentRegistry）"}
+            </SheetDescription>
+          </div>
+          <SheetClose asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="关闭 Agent 详情"
+              title="关闭"
+              className="-mt-1 -mr-1 shrink-0 text-muted-foreground hover:text-foreground"
+            >
+              <X className="size-4" />
+            </Button>
+          </SheetClose>
+        </div>
+
+        <div className="scrollbar-thin min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-4 md:px-5">
+          <section className="space-y-1.5">
+            <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              <BookOpen className="size-3.5" aria-hidden="true" />
+              描述
+            </h3>
+            <p className="text-sm leading-relaxed text-foreground">{agent.description || "后端未提供描述"}</p>
+            {builtin ? <p className="text-xs leading-relaxed text-muted-foreground">{builtin.summary}</p> : null}
+          </section>
+
+          <section className="space-y-2">
+            <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              <Wrench className="size-3.5" aria-hidden="true" />
+              工具权限与限制
+            </h3>
+            {builtin ? (
+              <div className="space-y-2 rounded-lg border bg-muted/25 p-3 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <ShieldCheck className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  <span className="font-medium text-foreground">{builtin.toolMode}</span>
+                </div>
+                {builtin.tools.length > 0 ? (
+                  <div className="flex flex-wrap gap-1">
+                    {builtin.tools.map((tool) => (
+                      <code key={tool} className="rounded border bg-muted/40 px-1 py-0.5 font-mono text-[10px]">
+                        {tool}
+                      </code>
+                    ))}
+                  </div>
+                ) : null}
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t pt-2 text-muted-foreground">
+                  <span>
+                    最大轮次：<span className="text-foreground">{builtin.maxTurns}</span>
+                  </span>
+                  <span>
+                    默认运行方式：<span className="text-foreground">{builtin.backgroundDefault ? "后台" : "同步"}</span>
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <p className="rounded-lg border border-dashed bg-muted/20 p-3 text-xs leading-relaxed text-muted-foreground">
+                自定义 Agent 由后端从用户/项目配置加载；当前 <code className="font-mono">/api/meta</code>{" "}
+                仅返回名称与描述，未暴露 system prompt、工具白名单与 max_turns。
+              </p>
+            )}
+          </section>
+
+          <section className="space-y-1.5">
+            <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              <Info className="size-3.5" aria-hidden="true" />
+              调用方式
+            </h3>
+            <div className="rounded-lg border bg-muted/25 p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-foreground">让主 Agent 通过 agent 工具委派</p>
+                  <pre className="mt-1.5 overflow-x-auto font-mono text-[11px] leading-relaxed text-muted-foreground">
+                    {invocation}
+                  </pre>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  className="h-8 shrink-0 gap-1 px-2 text-[11px]"
+                  onClick={() => void handleCopy()}
+                  data-testid="agent-detail-copy"
+                >
+                  {copied ? <Check className="size-3 text-emerald-600" /> : <Copy className="size-3" />}
+                  复制
+                </Button>
+              </div>
+              <p className="mt-2 border-t pt-2 text-[11px] leading-relaxed text-muted-foreground">
+                在对话里直接描述任务并指定「用 {agent.name} 子 Agent」即可；也可在 agent 工具参数中填写{" "}
+                <code className="font-mono">subagent_type: "{agent.name}"</code>。
+              </p>
+            </div>
+          </section>
+
+          <div className="flex flex-wrap gap-2 border-t pt-4">
+            <Button asChild size="sm" className="h-9 gap-1.5 text-xs">
+              <Link prefetch={false} href="/chat/">
+                <MessageSquarePlus className="size-3.5" />
+                打开对话委派任务
+              </Link>
+            </Button>
+            <Button asChild variant="outline" size="sm" className="h-9 gap-1.5 text-xs">
+              <Link prefetch={false} href="/tasks/">
+                查看子 Agent 任务
+              </Link>
+            </Button>
+          </div>
+        </div>
+      </SheetContent>
+    </Sheet>
+  );
+}
 
 export function AgentsPage() {
   const { meta, loading, error, refreshMeta } = useAppStore();
-  const agents = meta?.agents ?? [];
+  const agents = React.useMemo(() => meta?.agents ?? [], [meta?.agents]);
+  const [query, setQuery] = React.useState("");
+  const [sourceFilter, setSourceFilter] = React.useState<SourceFilter>("all");
+  const [activeAgentName, setActiveAgentName] = React.useState<string | null>(null);
+  const [copiedName, setCopiedName] = React.useState<string | null>(null);
+  const copyTimerRef = React.useRef<number | null>(null);
+
+  React.useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
+
+  const builtinCount = React.useMemo(() => agents.filter(isBuiltinAgent).length, [agents]);
+  const customCount = agents.length - builtinCount;
+  const trimmedQuery = query.trim().toLowerCase();
+  const filtered = React.useMemo(() => {
+    return agents.filter((agent) => {
+      if (sourceFilter === "builtin" && !isBuiltinAgent(agent)) return false;
+      if (sourceFilter === "custom" && isBuiltinAgent(agent)) return false;
+      if (!trimmedQuery) return true;
+      return (
+        agent.name.toLowerCase().includes(trimmedQuery) ||
+        (agent.description ?? "").toLowerCase().includes(trimmedQuery) ||
+        (BUILTIN_AGENTS[agent.name]?.label ?? "").toLowerCase().includes(trimmedQuery)
+      );
+    });
+  }, [agents, sourceFilter, trimmedQuery]);
+
+  const activeAgent = activeAgentName ? (agents.find((agent) => agent.name === activeAgentName) ?? null) : null;
+  const hasFilters = trimmedQuery !== "" || sourceFilter !== "all";
+
+  const resetFilters = () => {
+    setQuery("");
+    setSourceFilter("all");
+  };
+
+  const handleQuickCopy = async (agent: ToolInfo) => {
+    const ok = await copyText(`{"subagent_type":"${agent.name}","prompt":"…"}`);
+    if (!ok) {
+      toast.error("复制失败", { description: "无法访问剪贴板" });
+      return;
+    }
+    setCopiedName(agent.name);
+    toast.success("已复制委派参数", { description: `subagent_type: ${agent.name}` });
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopiedName(null), 1600);
+  };
+
+  const filterOptions: Array<{ value: SourceFilter; label: string; count: number }> = [
+    { value: "all", label: "全部", count: agents.length },
+    { value: "builtin", label: "内置", count: builtinCount },
+    { value: "custom", label: "自定义", count: customCount },
+  ];
 
   return (
     <PageContainer>
@@ -64,32 +360,177 @@ export function AgentsPage() {
           </Empty>
         </Card>
       ) : (
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
-          {agents.map((agent) => (
-            <Card key={agent.name} className="gap-4 py-5 transition-colors hover:border-foreground/20">
-              <CardHeader className="px-5">
-                <div className="flex items-start gap-3">
-                  <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border bg-muted/40 text-foreground">
-                    <Bot className="size-4" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <CardTitle className="truncate font-mono text-sm font-semibold" title={agent.name}>
-                      {agent.name}
-                    </CardTitle>
-                    <CardDescription className="mt-1 text-xs">子 Agent</CardDescription>
-                  </div>
-                  <Badge variant="outline" className="shrink-0 text-[11px] font-normal text-muted-foreground">
-                    {BUILTIN_AGENTS.has(agent.name) ? "内置" : "Agent"}
-                  </Badge>
-                </div>
-              </CardHeader>
-              <CardContent className="px-5">
-                <p className="text-sm leading-relaxed text-muted-foreground">{agent.description || "暂无描述"}</p>
-              </CardContent>
+        <>
+          <div className="flex flex-wrap items-center gap-2" data-testid="agents-toolbar">
+            <div className="relative min-w-[180px] flex-1 sm:max-w-xs">
+              <Search
+                className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+                aria-hidden="true"
+              />
+              <Input
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="搜索 Agent 名称或描述…"
+                aria-label="搜索 Agent"
+                data-testid="agents-search"
+                className="h-8 pr-8 pl-8 text-xs"
+              />
+              {query ? (
+                <button
+                  type="button"
+                  onClick={() => setQuery("")}
+                  aria-label="清空搜索"
+                  className="absolute top-1/2 right-1 -translate-y-1/2 rounded-sm p-1.5 text-muted-foreground hover:text-foreground"
+                >
+                  <X className="size-3.5" />
+                </button>
+              ) : null}
+            </div>
+            {/* biome-ignore lint/a11y/useSemanticElements: compact segmented filter control wrapping buttons */}
+            <div
+              className="inline-flex items-center rounded-lg border bg-muted/40 p-0.5"
+              role="group"
+              aria-label="按来源筛选 Agent"
+            >
+              {filterOptions.map((option) => {
+                const selected = sourceFilter === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => setSourceFilter(option.value)}
+                    data-testid={`agents-source-${option.value}`}
+                    className={cn(
+                      "h-7 rounded-md px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                      selected
+                        ? "bg-background text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {option.label}
+                    <span className="ml-1.5 tabular-nums text-muted-foreground">{option.count}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <span className="text-xs text-muted-foreground tabular-nums">
+              显示 {filtered.length} / {agents.length}
+            </span>
+            {hasFilters ? (
+              <Button type="button" variant="ghost" size="sm" onClick={resetFilters} className="h-8 px-2 text-xs">
+                重置筛选
+              </Button>
+            ) : null}
+          </div>
+
+          {filtered.length === 0 ? (
+            <Card className="py-0">
+              <Empty className="p-8" data-testid="agents-empty-filtered">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <SearchX />
+                  </EmptyMedia>
+                  <EmptyTitle>没有匹配的 Agent</EmptyTitle>
+                  <EmptyDescription>试试更短的关键词，或切换来源筛选条件。</EmptyDescription>
+                </EmptyHeader>
+                <EmptyContent className="items-center">
+                  <Button type="button" variant="outline" size="sm" onClick={resetFilters}>
+                    清除筛选条件
+                  </Button>
+                </EmptyContent>
+              </Empty>
             </Card>
-          ))}
-        </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3" data-testid="agents-grid">
+              {filtered.map((agent) => {
+                const builtin = BUILTIN_AGENTS[agent.name];
+                return (
+                  <Card
+                    key={agent.name}
+                    className="gap-4 py-5 transition-colors hover:border-foreground/20"
+                    data-testid={`agent-card-${agent.name}`}
+                  >
+                    <CardHeader className="px-5">
+                      <div className="flex items-start gap-3">
+                        <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border bg-muted/40 text-foreground">
+                          <Bot className="size-4" />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <CardTitle className="truncate font-mono text-sm font-semibold" title={agent.name}>
+                            {agent.name}
+                          </CardTitle>
+                          <CardDescription className="mt-1 text-xs">
+                            {builtin ? `${builtin.label} · 子 Agent` : "子 Agent"}
+                          </CardDescription>
+                        </div>
+                        <Badge
+                          variant={builtin ? "default" : "outline"}
+                          className={cn("shrink-0 text-[11px] font-normal", !builtin && "text-muted-foreground")}
+                        >
+                          {builtin ? "内置" : "自定义"}
+                        </Badge>
+                      </div>
+                    </CardHeader>
+                    <CardContent className="flex-1 px-5">
+                      <p className="line-clamp-3 text-sm leading-relaxed text-muted-foreground">
+                        {agent.description || "暂无描述"}
+                      </p>
+                      <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                        {builtin ? (
+                          <>
+                            <span className="rounded border bg-muted/40 px-1.5 py-0.5">{builtin.toolMode}</span>
+                            <span className="rounded border bg-muted/40 px-1.5 py-0.5">{builtin.maxTurns}</span>
+                          </>
+                        ) : (
+                          <span className="rounded border bg-muted/40 px-1.5 py-0.5">由后端配置定义</span>
+                        )}
+                      </div>
+                    </CardContent>
+                    <CardFooter className="flex-wrap gap-1.5 px-5 pt-0">
+                      <Button
+                        type="button"
+                        size="sm"
+                        className="h-8 flex-1 gap-1.5 text-xs"
+                        onClick={() => setActiveAgentName(agent.name)}
+                        data-testid={`agent-open-${agent.name}`}
+                      >
+                        <BookOpen className="size-3.5" />
+                        查看详情
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="icon-sm"
+                        className="size-8"
+                        onClick={() => void handleQuickCopy(agent)}
+                        aria-label={`复制 ${agent.name} 的委派参数`}
+                        title="复制 agent 工具委派参数"
+                        data-testid={`agent-copy-${agent.name}`}
+                      >
+                        {copiedName === agent.name ? <Check className="text-emerald-600" /> : <Copy />}
+                      </Button>
+                      <Button asChild variant="outline" size="icon-sm" className="size-8" title="打开对话委派任务">
+                        <Link prefetch={false} href="/chat/" aria-label={`在对话中委派 ${agent.name}`}>
+                          <MessageSquarePlus />
+                        </Link>
+                      </Button>
+                    </CardFooter>
+                  </Card>
+                );
+              })}
+            </div>
+          )}
+        </>
       )}
+
+      <AgentDetailSheet
+        agent={activeAgent}
+        open={activeAgent !== null}
+        onOpenChange={(open) => {
+          if (!open) setActiveAgentName(null);
+        }}
+      />
     </PageContainer>
   );
 }

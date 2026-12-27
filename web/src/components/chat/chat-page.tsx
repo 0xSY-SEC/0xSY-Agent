@@ -38,7 +38,7 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/
 import { useSidebar } from "@/components/ui/sidebar";
 import { Textarea } from "@/components/ui/textarea";
 import { useChatTraffic } from "@/hooks/use-chat-traffic";
-import { useSessionEvents } from "@/hooks/use-session-events";
+import { type SessionResetInfo, useSessionEvents } from "@/hooks/use-session-events";
 import { useElapsedSeconds } from "@/hooks/use-ticker";
 import {
   ApiError,
@@ -133,6 +133,9 @@ const RETRY_CLEAR_EVENT_TYPES = new Set<string>([
   "turn_done",
   "error",
 ]);
+
+/** Events that indicate main-run activity (used to detect missed `done` / racy open resyncs). */
+const MAIN_RUN_EVENT_TYPES = new Set<string>([...RUN_ACTIVITY_EVENT_TYPES, "run_start", "done", "error"]);
 
 /** Show a slow-reasoning reminder after this many seconds in the thinking phase. */
 const LONG_THINKING_NOTICE_SECONDS = 180;
@@ -342,6 +345,13 @@ export function ChatPage() {
   const [stoppingTaskId, setStoppingTaskId] = React.useState<string | null>(null);
   const [browserStatus, setBrowserStatus] = React.useState<BrowserStatus | null>(null);
   const [retryNotice, setRetryNotice] = React.useState<RetryNotice | null>(null);
+  /** Server queue still holds messages persisted nowhere (from `SessionDetail.has_pending`). */
+  const [pendingQueued, setPendingQueued] = React.useState(false);
+  const pendingQueuedRef = React.useRef(false);
+  const setPendingQueuedState = React.useCallback((value: boolean) => {
+    pendingQueuedRef.current = value;
+    setPendingQueued(value);
+  }, []);
   const [browserViewOpen, setBrowserViewOpen] = React.useState(false);
   const [trafficOpen, setTrafficOpen] = React.useState(false);
   const [filesOpen, setFilesOpen] = React.useState(false);
@@ -418,6 +428,10 @@ export function ChatPage() {
   const sendSeqRef = React.useRef(0);
   const previousParamRef = React.useRef<string | null | undefined>(undefined);
   const tasksReqSeqRef = React.useRef(0);
+  /** Incremented for every live event applied to the active session (guards open-resync races). */
+  const eventRevisionRef = React.useRef(0);
+  /** Sequence of the latest reconnect `getSession` check so an older response never wins. */
+  const openCheckSeqRef = React.useRef(0);
   /** Latest active project id (mirrored for async flows). */
   const activeProjectIdRef = React.useRef<string | null>(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
@@ -570,43 +584,48 @@ export function ChatPage() {
 
   // Drop local run state when switching sessions / starting a new chat. Disconnecting the events
   // stream does NOT cancel the server run (background work keeps going).
-  const resetRunState = React.useCallback(() => {
-    discardDeltaBatch();
-    sendSeqRef.current += 1;
-    runningRef.current = false;
-    stoppingRef.current = false;
-    postingRef.current = false;
-    currentRunIdRef.current = null;
-    resumedRunSessionRef.current = null;
-    knownToolIdsRef.current = new Set();
-    stoppingTaskIdRef.current = null;
-    continuingRef.current = false;
-    autoContinueInFlightRef.current = false;
-    autoContinueAttemptsRef.current = { sig: null, count: 0 };
-    autoContinueCancelledSigRef.current = null;
-    autoContinueFailedSigRef.current = null;
-    autoContinueStartedSigRef.current = null;
-    interruptedSigRef.current = null;
-    branchBusyRef.current = false;
-    setRunning(false);
-    setStopping(false);
-    setPosting(false);
-    setStoppingTaskId(null);
-    setRetryNotice(null);
-    setRunningSessionId(null);
-    setPlan(null);
-    setContextTokens(null);
-    setCompactThreshold(undefined);
-    setInterrupted(null);
-    setContinuing(false);
-    setAutoContinuing(false);
-    setAutoContinue(null);
-    setRunStartedAt(null);
-    setDragActive(false);
-    setBranchBusy(false);
-    setEditTarget(null);
-    clearPendingAttachments();
-  }, [clearPendingAttachments, discardDeltaBatch, setRunningSessionId]);
+  const resetRunState = React.useCallback(
+    (opts?: { keepAttachments?: boolean }) => {
+      discardDeltaBatch();
+      sendSeqRef.current += 1;
+      runningRef.current = false;
+      stoppingRef.current = false;
+      postingRef.current = false;
+      currentRunIdRef.current = null;
+      resumedRunSessionRef.current = null;
+      knownToolIdsRef.current = new Set();
+      stoppingTaskIdRef.current = null;
+      continuingRef.current = false;
+      autoContinueInFlightRef.current = false;
+      autoContinueAttemptsRef.current = { sig: null, count: 0 };
+      autoContinueCancelledSigRef.current = null;
+      autoContinueFailedSigRef.current = null;
+      autoContinueStartedSigRef.current = null;
+      interruptedSigRef.current = null;
+      branchBusyRef.current = false;
+      openCheckSeqRef.current += 1;
+      setRunning(false);
+      setStopping(false);
+      setPosting(false);
+      setStoppingTaskId(null);
+      setRetryNotice(null);
+      setRunningSessionId(null);
+      setPlan(null);
+      setContextTokens(null);
+      setCompactThreshold(undefined);
+      setInterrupted(null);
+      setContinuing(false);
+      setAutoContinuing(false);
+      setAutoContinue(null);
+      setRunStartedAt(null);
+      setDragActive(false);
+      setBranchBusy(false);
+      setEditTarget(null);
+      setPendingQueuedState(false);
+      if (!opts?.keepAttachments) clearPendingAttachments();
+    },
+    [clearPendingAttachments, discardDeltaBatch, setPendingQueuedState, setRunningSessionId],
+  );
 
   const refreshTasks = React.useCallback(async (sessionId: string) => {
     if (!sessionId || activeIdRef.current !== sessionId) return;
@@ -648,19 +667,38 @@ export function ChatPage() {
         setNotifications(extractTaskNotifications(detail.messages));
         setPlan(detail.plan ?? null);
         setDetailEngagementMode(detail.engagement_mode ?? null);
+        setPendingQueuedState(detail.has_pending === true);
       } catch {
         // Best-effort resync: the live timeline stays as-is when the snapshot cannot be fetched.
       }
     },
-    [syncKnownToolIds],
+    [setPendingQueuedState, syncKnownToolIds],
+  );
+
+  /** Re-read `has_pending` after a run settles / on reconnect so restored queue notices stay honest. */
+  const refreshPendingQueue = React.useCallback(
+    async (sessionId: string) => {
+      try {
+        const detail = await getSession(sessionId);
+        if (activeIdRef.current !== sessionId) return;
+        setPendingQueuedState(detail.has_pending === true);
+      } catch {
+        // Best-effort: keep the last known queue indicator.
+      }
+    },
+    [setPendingQueuedState],
   );
 
   // Apply one session-stream event: timeline reducer + page-level run/task side effects.
   const processEvent = React.useCallback(
-    (event: SseEvent) => {
+    (event: SseEvent, sourceSessionId: string | null = activeIdRef.current) => {
+      const sessionId = sourceSessionId;
+      // Never apply a frame from a superseded stream (or after the session was reset): the
+      // stream effect's cleanup/abort runs after the switch, so this closes the race window.
+      if (!sessionId || activeIdRef.current !== sessionId) return;
       // Any non-delta event must observe (and stay ordered after) every earlier delta.
       if (!isBatchableDelta(event)) flushDeltaBatch();
-      const sessionId = activeIdRef.current;
+      if (MAIN_RUN_EVENT_TYPES.has(event.type)) eventRevisionRef.current += 1;
 
       if (event.type === "tasks") {
         const list = normalizeTaskList(event.tasks);
@@ -765,6 +803,7 @@ export function ChatPage() {
         }
         setRunningSessionId(null);
         if (sessionId) void refreshSessions();
+        if (sessionId && pendingQueuedRef.current) void refreshPendingQueue(sessionId);
         if (sessionId && resumedRunSessionRef.current === sessionId) {
           resumedRunSessionRef.current = null;
           void reconcileResumedRun(sessionId, loadSeqRef.current);
@@ -828,6 +867,7 @@ export function ChatPage() {
       flushDeltaBatch,
       queueDeltaEvent,
       reconcileResumedRun,
+      refreshPendingQueue,
       refreshSessions,
       refreshTasks,
       setRunningSessionId,
@@ -838,22 +878,184 @@ export function ChatPage() {
   // While an existing session's history is loading, live stream events are buffered so they can
   // be applied right after the history reset (never wiped by it and never out of order).
   const handleSessionEvent = React.useCallback(
-    (event: SseEvent) => {
+    (event: SseEvent, sourceSessionId: string) => {
+      const active = activeIdRef.current;
+      // Reject frames from a stream whose session is no longer active.
+      if (!active || sourceSessionId !== active) return;
       const buffering = bufferingRef.current;
-      if (buffering && buffering.sessionId === activeIdRef.current) {
+      if (buffering && buffering.sessionId === active) {
         buffering.events.push(event);
         return;
       }
-      processEvent(event);
+      processEvent(event, sourceSessionId);
     },
     [processEvent],
   );
 
-  const handleEventsOpen = React.useCallback(() => {
-    // One GET /tasks snapshot on every (re)connect; live updates then come from `tasks` events.
-    const id = activeIdRef.current;
-    if (id) void refreshTasks(id);
-  }, [refreshTasks]);
+  /**
+   * Reconnect / open consistency check: ask the server whether the session is still running.
+   * If a `done` was missed while disconnected, reset the local run state and reconcile the
+   * persisted history; if the server is running while the UI thinks it is idle, adopt it.
+   * Skipped whenever live events arrived meanwhile or local sends/branches are in flight.
+   */
+  const reconcileOnOpen = React.useCallback(
+    async (sessionId: string) => {
+      if (activeIdRef.current !== sessionId) return;
+      if (loadingIdRef.current === sessionId || bufferingRef.current?.sessionId === sessionId) return;
+      const seq = loadSeqRef.current;
+      const revision = eventRevisionRef.current;
+      const check = ++openCheckSeqRef.current;
+      try {
+        const detail = await getSession(sessionId);
+        if (check !== openCheckSeqRef.current) return;
+        if (loadSeqRef.current !== seq || activeIdRef.current !== sessionId) return;
+        if (loadingIdRef.current === sessionId || bufferingRef.current?.sessionId === sessionId) return;
+        // Live events arrived while the snapshot was in flight: they are newer than the
+        // snapshot, so trust them and let normal reducers/reconcileResumedRun handle the state.
+        if (eventRevisionRef.current !== revision) return;
+        if (postingRef.current || branchBusyRef.current) return;
+        const serverRunning = detail.running === true;
+        // A successful snapshot also recovers a session whose initial openSession load failed.
+        setLoadError(null);
+        if (serverRunning) {
+          setPendingQueuedState(detail.has_pending === true);
+          if (!runningRef.current) {
+            // Adopted an in-flight run (missed `run_start`, or the initial history load failed):
+            // pick up the persisted snapshot so the timeline is not empty while it streams.
+            const items = historyToTimeline(detail.messages);
+            syncKnownToolIds(items);
+            dispatch({ type: "reconcile", items });
+            setNotifications(extractTaskNotifications(detail.messages));
+            setPlan(detail.plan ?? null);
+            if (detail.title) setDetailTitle(detail.title);
+            setContextTokens(detail.context_tokens ?? null);
+            setDetailEngagementMode(detail.engagement_mode ?? null);
+            resumedRunSessionRef.current = sessionId;
+            runningRef.current = true;
+            stoppingRef.current = false;
+            currentRunIdRef.current = null;
+            setRunning(true);
+            setStopping(false);
+            setRunStartedAt((prev) => prev ?? Date.now());
+            setRunningSessionId(sessionId);
+            setInterrupted(null);
+          }
+          return;
+        }
+        // Server is idle now.
+        const wasLocallyRunning = runningRef.current || stoppingRef.current;
+        runningRef.current = false;
+        stoppingRef.current = false;
+        currentRunIdRef.current = null;
+        resumedRunSessionRef.current = null;
+        if (wasLocallyRunning) {
+          setRunning(false);
+          setStopping(false);
+          setRunStartedAt(null);
+          setRetryNotice(null);
+          setRunningSessionId(null);
+        }
+        const items = historyToTimeline(detail.messages);
+        syncKnownToolIds(items);
+        dispatch({ type: "reconcile", items });
+        setNotifications(extractTaskNotifications(detail.messages));
+        setPlan(detail.plan ?? null);
+        if (detail.title) setDetailTitle(detail.title);
+        setContextTokens(detail.context_tokens ?? null);
+        setCompactThreshold(
+          typeof detail.compact_threshold === "number" && detail.compact_threshold > 0
+            ? detail.compact_threshold
+            : undefined,
+        );
+        setDetailEngagementMode(detail.engagement_mode ?? null);
+        setPendingQueuedState(detail.has_pending === true);
+        // Keep an already-shown interruption signature so a reconnect never re-arms the
+        // auto-continue countdown for the same interruption.
+        setInterrupted((prev) =>
+          detail.interrupted ? (prev ?? { reason: detail.interrupted_reason ?? null, at: Date.now() }) : null,
+        );
+      } catch {
+        // Best-effort: keep the live timeline when the snapshot cannot be fetched.
+      }
+    },
+    [setPendingQueuedState, setRunningSessionId, syncKnownToolIds],
+  );
+
+  /**
+   * Mid-stream `hello { reset: true }` (replay gap / receiver lag): reconcile full history
+   * instead of splicing the recovered suffix onto a timeline with a hole. Returning `true`
+   * tells the hook to skip buffered events up to the greeting's `lastSeq` (already covered);
+   * `false` makes it fall back to applying them.
+   */
+  const handleEventsReset = React.useCallback(
+    async (info: SessionResetInfo): Promise<boolean> => {
+      const id = activeIdRef.current;
+      if (!id || id !== info.sessionId) return false;
+      const seq = loadSeqRef.current;
+      const check = ++openCheckSeqRef.current;
+      try {
+        const detail = await getSession(info.sessionId);
+        if (check !== openCheckSeqRef.current) return false;
+        if (loadSeqRef.current !== seq || activeIdRef.current !== info.sessionId) return false;
+        discardDeltaBatch();
+        const items = historyToTimeline(detail.messages);
+        syncKnownToolIds(items);
+        dispatch({ type: "reconcile", items });
+        setNotifications(extractTaskNotifications(detail.messages));
+        setPlan(detail.plan ?? null);
+        if (detail.title) setDetailTitle(detail.title);
+        setContextTokens(detail.context_tokens ?? null);
+        setCompactThreshold(
+          typeof detail.compact_threshold === "number" && detail.compact_threshold > 0
+            ? detail.compact_threshold
+            : undefined,
+        );
+        setDetailEngagementMode(detail.engagement_mode ?? null);
+        setPendingQueuedState(detail.has_pending === true);
+        setLoadError(null);
+        const serverRunning = detail.running === true;
+        resumedRunSessionRef.current = serverRunning ? info.sessionId : null;
+        if (serverRunning) {
+          runningRef.current = true;
+          stoppingRef.current = false;
+          currentRunIdRef.current = null;
+          setRunning(true);
+          setStopping(false);
+          setRunStartedAt((prev) => prev ?? Date.now());
+          setRunningSessionId(info.sessionId);
+          setInterrupted(null);
+        } else {
+          runningRef.current = false;
+          stoppingRef.current = false;
+          currentRunIdRef.current = null;
+          setRunning(false);
+          setStopping(false);
+          setRunStartedAt(null);
+          setRetryNotice(null);
+          setRunningSessionId(null);
+          setInterrupted((prev) =>
+            detail.interrupted ? (prev ?? { reason: detail.interrupted_reason ?? null, at: Date.now() }) : null,
+          );
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [discardDeltaBatch, setPendingQueuedState, setRunningSessionId, syncKnownToolIds],
+  );
+
+  const handleEventsOpen = React.useCallback(
+    (sourceSessionId: string) => {
+      const id = activeIdRef.current;
+      if (!id || id !== sourceSessionId) return;
+      // One GET /tasks snapshot on every (re)connect; live updates then come from `tasks` events.
+      void refreshTasks(id);
+      // Verify `running` on every open so a `done` missed while disconnected cannot stick.
+      void reconcileOnOpen(id);
+    },
+    [reconcileOnOpen, refreshTasks],
+  );
 
   const { state: eventsState } = useSessionEvents({
     sessionId: activeId,
@@ -861,34 +1063,39 @@ export function ChatPage() {
     generation: eventsGen,
     onEvent: handleSessionEvent,
     onOpen: handleEventsOpen,
+    onReset: handleEventsReset,
   });
 
-  const resetToDraft = React.useCallback(() => {
-    loadSeqRef.current += 1;
-    tasksReqSeqRef.current += 1;
-    loadingIdRef.current = null;
-    activeIdRef.current = null;
-    loadedIdRef.current = null;
-    loadingIdRef.current = null;
-    bufferingRef.current = null;
-    activeSessionProjectRef.current = null;
-    setActiveId(null);
-    setEventsSince(null);
-    setDetailTitle("");
-    setDetailEngagementMode(null);
-    setDetailCwd("");
-    setLoadError(null);
-    setLoadingSession(false);
-    setSubagentKey(null);
-    setTasksById({});
-    setTasksSupported(true);
-    setNotifications([]);
-    resetRunState();
-    dispatch({ type: "reset", items: [] });
-    replaceUrl(null, activeProjectIdRef.current ?? undefined);
-    setActiveChatSessionId(null);
-    resetScroll();
-  }, [replaceUrl, resetScroll, resetRunState, setActiveChatSessionId]);
+  const resetToDraft = React.useCallback(
+    (opts?: { keepAttachments?: boolean }) => {
+      loadSeqRef.current += 1;
+      tasksReqSeqRef.current += 1;
+      openCheckSeqRef.current += 1;
+      loadingIdRef.current = null;
+      activeIdRef.current = null;
+      loadedIdRef.current = null;
+      loadingIdRef.current = null;
+      bufferingRef.current = null;
+      activeSessionProjectRef.current = null;
+      setActiveId(null);
+      setEventsSince(null);
+      setDetailTitle("");
+      setDetailEngagementMode(null);
+      setDetailCwd("");
+      setLoadError(null);
+      setLoadingSession(false);
+      setSubagentKey(null);
+      setTasksById({});
+      setTasksSupported(true);
+      setNotifications([]);
+      resetRunState(opts);
+      dispatch({ type: "reset", items: [] });
+      replaceUrl(null, activeProjectIdRef.current ?? undefined);
+      setActiveChatSessionId(null);
+      resetScroll();
+    },
+    [replaceUrl, resetScroll, resetRunState, setActiveChatSessionId],
+  );
 
   const openSession = React.useCallback(
     async (id: string, force = false) => {
@@ -904,6 +1111,7 @@ export function ChatPage() {
       resetRunState();
       const seq = ++loadSeqRef.current;
       tasksReqSeqRef.current += 1;
+      openCheckSeqRef.current += 1;
       activeIdRef.current = id;
       loadingIdRef.current = id;
       loadedIdRef.current = null;
@@ -950,6 +1158,9 @@ export function ChatPage() {
             : undefined,
         );
         setInterrupted(detail.interrupted ? { reason: detail.interrupted_reason ?? null, at: Date.now() } : null);
+        // Messages queued server-side are not in the persisted transcript yet; surface a notice
+        // (they are restored as bubbles when their `user_message` event drains).
+        setPendingQueuedState(detail.has_pending === true);
         // Session snapshot may already be mid-run (e.g. switched back while a long run is active):
         // restore running state immediately instead of waiting for the next live event.
         if (detailRunning) {
@@ -979,7 +1190,7 @@ export function ChatPage() {
         const buffered = bufferingRef.current;
         bufferingRef.current = null;
         if (buffered && buffered.sessionId === id) {
-          for (const event of buffered.events) processEvent(event);
+          for (const event of buffered.events) processEvent(event, id);
         }
         if (runningRef.current) setInterrupted(null);
       } catch (error) {
@@ -1010,6 +1221,7 @@ export function ChatPage() {
       setActiveChatSessionId,
       setActiveProject,
       setOpenMobile,
+      setPendingQueuedState,
       setRunningSessionId,
     ],
   );
@@ -1071,9 +1283,14 @@ export function ChatPage() {
       });
     }
     sendSeqRef.current += 1;
-    resetToDraft();
-    setInput("");
-    clearPendingAttachments();
+    // A traffic/sitemap handoff ("发给 Agent 分析") may have just pre-filled the composer while
+    // the target project was resolving asynchronously: keep those files and the draft prompt.
+    const keepHandoff = handoffDraftRef.current !== null || pendingRef.current.length > 0;
+    resetToDraft({ keepAttachments: keepHandoff });
+    if (!keepHandoff) {
+      setInput("");
+      clearPendingAttachments();
+    }
   }, [activeProjectId, paramSession, replaceUrl, resetToDraft, clearPendingAttachments]);
 
   // On unmount (navigating away) disconnect the events stream and clear transient refs; the run
@@ -1083,6 +1300,7 @@ export function ChatPage() {
       loadSeqRef.current += 1;
       sendSeqRef.current += 1;
       tasksReqSeqRef.current += 1;
+      openCheckSeqRef.current += 1;
       loadingIdRef.current = null;
       loadedIdRef.current = null;
       bufferingRef.current = null;
@@ -1256,9 +1474,10 @@ export function ChatPage() {
       let createdSessionId: string | null = null;
 
       const restoreSentInput = () => {
-        if (!text || inputRef.current.trim()) return;
+        if (!text || inputRef.current.trim()) return false;
         inputRef.current = text;
         setInput(text);
+        return true;
       };
 
       const restorePendingAttachments = (snapshot: PendingAttachment[]) => {
@@ -1274,6 +1493,50 @@ export function ChatPage() {
           return item.status === "error" ? { ...next, status: "error" as const, error: item.error } : next;
         });
         commitPending(rebuilt);
+      };
+
+      /** Restore the composer text / attachments after the send was invalidated by a switch. */
+      const restoreAbandonedDraft = (opts: { text?: boolean; attachments?: boolean }): boolean => {
+        let restored = false;
+        if (opts.text && restoreSentInput()) restored = true;
+        if (opts.attachments && items.length > 0 && pendingRef.current.length === 0) {
+          restorePendingAttachments(items);
+          restored = true;
+        }
+        return restored;
+      };
+
+      /** Session switch / reset invalidated this send before it reached the server. */
+      const notifyStaleSend = (opts: { text?: boolean; attachments?: boolean }): void => {
+        const restored = restoreAbandonedDraft(opts);
+        toast.info("已切换会话，消息未发送", {
+          id: "send-stale-draft",
+          description: restored
+            ? "发送过程中切换了会话，未发送的消息已恢复到输入框。"
+            : "发送过程中切换了会话，消息未发送。",
+        });
+      };
+
+      /** Session switch raced a failed POST: restore the draft and report the failure. */
+      const notifyStaleSendFailure = (error: unknown, opts: { text?: boolean; attachments?: boolean }): void => {
+        const info = describeSendError(error);
+        const restored = restoreAbandonedDraft(opts);
+        toast.error(info.title, {
+          id: "send-stale-failure",
+          description: restored ? `${info.message}（发送过程中切换了会话，草稿已恢复到输入框）` : info.message,
+        });
+      };
+
+      /** The POST already landed in a session the user has since navigated away from. */
+      const notifyLandedInOtherSession = (sessionId: string): void => {
+        const title = sessionsRef.current.find((session) => session.id === sessionId)?.title?.trim();
+        void refreshSessions();
+        toast.info("消息已发送到原会话", {
+          id: "send-landed-other-session",
+          description: title
+            ? `发送过程中切换了会话，消息已成功发送到「${title}」，请到原会话中查看。`
+            : "发送过程中切换了会话，消息已成功发送到原会话，请到会话列表中查看。",
+        });
       };
 
       /** Delete a session created for this failed send and return the UI to the draft. */
@@ -1338,7 +1601,10 @@ export function ChatPage() {
         try {
           if (!sessionId) sessionId = await ensureTargetSessionId();
           if (!sessionId || sendSeqRef.current !== seq) {
-            if (sendSeqRef.current !== seq) abandonCreatedSessionQuietly();
+            if (sendSeqRef.current !== seq) {
+              abandonCreatedSessionQuietly();
+              notifyStaleSend({ text: true });
+            }
             return false;
           }
           const result = await postMessage(sessionId, {
@@ -1348,7 +1614,13 @@ export function ChatPage() {
             mode,
             client_id: clientId,
           });
-          if (sendSeqRef.current !== seq) return false;
+          if (sendSeqRef.current !== seq) {
+            // The POST already reached the server: the message landed in the original session.
+            // Keep that session (do not delete it) and tell the user where the message went.
+            createdSessionId = null;
+            notifyLandedInOtherSession(sessionId);
+            return false;
+          }
           // Message landed — the session now has content and must be kept.
           createdSessionId = null;
           dispatch({ type: "accepted", clientId: acceptedClientId(result, clientId), accepted: result.accepted });
@@ -1358,6 +1630,7 @@ export function ChatPage() {
         } catch (error) {
           if (sendSeqRef.current !== seq) {
             abandonCreatedSessionQuietly();
+            notifyStaleSendFailure(error, { text: true });
             return false;
           }
           const info = describeSendError(error);
@@ -1391,7 +1664,10 @@ export function ChatPage() {
       try {
         const sessionId = await ensureTargetSessionId();
         if (!sessionId || sendSeqRef.current !== seq) {
-          if (sendSeqRef.current !== seq) abandonCreatedSessionQuietly();
+          if (sendSeqRef.current !== seq) {
+            abandonCreatedSessionQuietly();
+            notifyStaleSend({ text: true, attachments: true });
+          }
           return false;
         }
         targetSessionId = sessionId;
@@ -1416,6 +1692,7 @@ export function ChatPage() {
         );
         if (sendSeqRef.current !== seq) {
           abandonCreatedSessionQuietly();
+          notifyStaleSend({ text: true, attachments: true });
           return false;
         }
 
@@ -1461,6 +1738,7 @@ export function ChatPage() {
         const resolvedImages = await Promise.all(imagePromises);
         if (sendSeqRef.current !== seq) {
           abandonCreatedSessionQuietly();
+          notifyStaleSend({ text: true, attachments: true });
           return false;
         }
         const optimisticImages = resolvedImages.filter((src) => Boolean(src));
@@ -1490,7 +1768,12 @@ export function ChatPage() {
           client_id: clientId,
           attachments: messageAttachments,
         });
-        if (sendSeqRef.current !== seq) return false;
+        if (sendSeqRef.current !== seq) {
+          // The POST already reached the server: the message + attachments landed in `sessionId`.
+          createdSessionId = null;
+          notifyLandedInOtherSession(sessionId);
+          return false;
+        }
         createdSessionId = null;
         dispatch({ type: "accepted", clientId: acceptedClientId(result, clientId), accepted: result.accepted });
         void refreshSessions();
@@ -1498,6 +1781,7 @@ export function ChatPage() {
       } catch (error) {
         if (sendSeqRef.current !== seq) {
           abandonCreatedSessionQuietly();
+          notifyStaleSendFailure(error, { text: true, attachments: true });
           return false;
         }
         const info = describeSendError(error);
@@ -1986,6 +2270,8 @@ export function ChatPage() {
     const id = activeId;
     if (!id || !hasActiveAsync || !tasksSupported || eventsConnected) return;
     const tick = () => {
+      // Pause polling while the tab is hidden; the SSE reconnect / visibility flick will catch up.
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       if (activeIdRef.current === id) void refreshTasks(id);
     };
     tick();
@@ -2136,6 +2422,7 @@ export function ChatPage() {
   const chatSidePanelContent =
     sideTab === "traffic" ? (
       <ChatTrafficPanel
+        key={activeId ?? "draft"}
         sessionId={activeId}
         entries={trafficEntries}
         connState={trafficConnState}
@@ -2369,6 +2656,18 @@ export function ChatPage() {
                         {Array.from(retryNotice.reason).length > 48 ? "…" : ""}）
                       </span>
                     ) : null}
+                  </span>
+                </div>
+              ) : null}
+              {pendingQueued && activeId && !loadingSession ? (
+                <div
+                  className="flex items-center gap-2 rounded-lg border bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground"
+                  role="status"
+                  data-testid="pending-queue-notice"
+                >
+                  <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 break-words">
+                    服务端队列中还有待发送消息，将在当前轮次结束后自动送达（其内容尚未落盘，送达后会恢复显示）
                   </span>
                 </div>
               ) : null}

@@ -42,10 +42,12 @@
   --glass-bg: oklch(1 0 0 / 64%);
   --glass-bg-strong: oklch(1 0 0 / 88%);
   --glass-bar-bg: oklch(1 0 0 / 42%);
-  --glass-input-bg: oklch(1 0 0 / 50%);
+  --glass-input-bg: oklch(1 0 0 / 68%);
+  --glass-control-border: oklch(0.2 0 0 / 14%);
   --glass-border: oklch(1 0 0 / 85%);
   --glass-edge: oklch(0.2 0 0 / 8%);
   --glass-highlight: oklch(1 0 0 / 62%);
+  --glass-panel-shadow: 0 6px 20px oklch(0.2 0 0 / 7%), 0 0 0 1px var(--glass-edge), inset 0 1px 0 oklch(1 0 0 / 72%);
   --glass-shadow: 0 12px 32px oklch(0.2 0 0 / 9%), 0 0 0 1px var(--glass-edge), inset 0 1px 0 oklch(1 0 0 / 72%);
   --glass-shadow-strong:
     0 22px 64px oklch(0.2 0 0 / 18%), 0 0 0 1px var(--glass-edge), inset 0 1px 0 oklch(1 0 0 / 82%);
@@ -95,9 +97,11 @@
   --glass-bg-strong: oklch(0.17 0 0 / 86%);
   --glass-bar-bg: oklch(1 0 0 / 3%);
   --glass-input-bg: oklch(1 0 0 / 5%);
+  --glass-control-border: oklch(1 0 0 / 16%);
   --glass-border: oklch(1 0 0 / 12%);
   --glass-edge: oklch(0 0 0 / 40%);
   --glass-highlight: oklch(1 0 0 / 5%);
+  --glass-panel-shadow: 0 12px 32px oklch(0 0 0 / 35%), inset 0 1px 0 oklch(1 0 0 / 7%);
   --glass-shadow: 0 12px 32px oklch(0 0 0 / 35%), inset 0 1px 0 oklch(1 0 0 / 7%);
   --glass-shadow-strong: 0 24px 64px oklch(0 0 0 / 60%), inset 0 1px 0 oklch(1 0 0 / 9%);
   --backdrop-a: oklch(1 0 0 / 7%);
@@ -210,9 +214,7 @@
     background-color: var(--glass-panel-bg);
     border: 1px solid var(--glass-panel-border);
     border-radius: 18px;
-    box-shadow:
-      0 12px 32px oklch(0 0 0 / 22%),
-      inset 0 1px 0 oklch(1 0 0 / 12%);
+    box-shadow: var(--glass-panel-shadow);
     @apply backdrop-blur-2xl backdrop-saturate-150;
   }
 
@@ -240,7 +242,7 @@
 
   .glass-input {
     background-color: var(--glass-input-bg);
-    border-color: var(--glass-border);
+    border-color: var(--glass-control-border);
     @apply backdrop-blur-md;
   }
 

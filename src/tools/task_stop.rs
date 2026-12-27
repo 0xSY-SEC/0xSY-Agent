@@ -138,6 +138,23 @@ fn registry(ctx: &ToolContext) -> Result<&TaskRegistry, ToolError> {
         .ok_or_else(|| ToolError::new("task_stop: task registry is not available"))
 }
 
+/// Whether the calling agent is the root/main agent (same rule as `send_message` /
+/// `update_plan`). Fork children inherit the parent's exact tool array, so the tool must
+/// reject them in code instead of relying on the prompt.
+fn caller_is_main(ctx: &ToolContext) -> bool {
+    let depth = ctx
+        .parent_agent
+        .as_ref()
+        .map(|parent| parent.agent_depth)
+        .unwrap_or(0);
+    let caller_ok = ctx
+        .caller_id
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(|id| id.is_empty() || id == "main");
+    depth == 0 && caller_ok
+}
+
 /// The `task_stop` tool.
 #[derive(Debug, Default, Clone)]
 pub struct TaskStopTool;
@@ -176,6 +193,11 @@ impl Tool for TaskStopTool {
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
         let task_id = parse_task_id(&input).map_err(ToolError::new)?;
+        if !caller_is_main(ctx) {
+            return Err(ToolError::new(
+                "task_stop: only the main agent can stop background tasks",
+            ));
+        }
         let registry = registry(ctx)?;
         let Some(task) = registry.get(&task_id) else {
             return Err(ToolError::new(format!("task_stop: unknown task id `{task_id}`")));
@@ -472,6 +494,24 @@ mod tests {
         // Stopping again reports already stopped without a second notification.
         let again = tool.call(serde_json::json!({"task_id": task_id}), &ctx).await.unwrap();
         assert!(again.content.contains("already killed; nothing to stop"), "{}", again.content);
+        assert!(registry.drain_notifications().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fork_child_caller_cannot_stop_tasks() {
+        let tool = TaskStopTool::new();
+        let (mut ctx, registry) = ctx_with_registry();
+        let flag = Arc::new(AtomicBool::new(false));
+        registry.register(running_task("a-fork-stop", "victim job", Arc::clone(&flag)));
+        ctx.caller_id = Some("aforkchild".to_string());
+
+        let err = tool
+            .call(serde_json::json!({"task_id": "a-fork-stop"}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("only the main agent"), "{}", err.message);
+        assert!(!flag.load(Ordering::SeqCst), "cancel flag must stay untouched");
+        assert_eq!(registry.get("a-fork-stop").unwrap().status, TaskStatus::Running);
         assert!(registry.drain_notifications().is_empty());
     }
 }

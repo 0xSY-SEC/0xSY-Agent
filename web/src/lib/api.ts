@@ -127,10 +127,10 @@ function normalizeModelInfo(raw: unknown): ModelInfo | null {
   const displayName = typeof raw.display_name === "string" ? raw.display_name.trim() : "";
   const providerRaw = typeof raw.provider === "string" ? raw.provider.trim() : "";
   const provider = providerRaw || deriveModelProvider(id);
-  const contextWindow =
-    typeof raw.context_window === "number" && Number.isFinite(raw.context_window) && raw.context_window > 0
-      ? raw.context_window
-      : undefined;
+  const contextRaw = [raw.context_window, raw.contextWindow, raw.context_length, raw.max_context_tokens].find(
+    (value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0,
+  );
+  const contextWindow = contextRaw !== undefined ? Math.floor(contextRaw) : undefined;
   return {
     id,
     display_name: displayName || shortModelName(id) || id,
@@ -809,6 +809,16 @@ export async function openSessionEvents(sessionId: string, options: SessionEvent
     if (!isAbortError(error) && !signal?.aborted) onError?.(error);
     throw error;
   }
+  if (signal?.aborted) {
+    // Aborted between the response headers arriving and the reader loop starting: never notify
+    // the consumer or dispatch frames from a superseded stream.
+    try {
+      await res.body.cancel();
+    } catch {
+      // Body already closed.
+    }
+    return;
+  }
 
   onOpen?.();
 
@@ -818,6 +828,9 @@ export async function openSessionEvents(sessionId: string, options: SessionEvent
   let reachedEnd = false;
 
   const emitFrame = (frame: string) => {
+    // A single read() can resolve with a chunk containing many frames after the stream was
+    // aborted (session switch): stop dispatching immediately instead of draining the buffer.
+    if (signal?.aborted) return;
     const message = parseSseMessage(frame);
     if (!message) return;
     const payload = message.data.trim();
@@ -839,24 +852,30 @@ export async function openSessionEvents(sessionId: string, options: SessionEvent
 
   try {
     while (true) {
+      if (signal?.aborted) break;
       const { value, done } = await reader.read();
       if (done) {
         reachedEnd = true;
         break;
       }
+      if (signal?.aborted) break;
       if (value) buffer += decoder.decode(value, { stream: true });
       buffer = buffer.replace(/\r\n/g, "\n");
       let sep = buffer.indexOf("\n\n");
       while (sep !== -1) {
+        if (signal?.aborted) break;
         const frame = buffer.slice(0, sep);
         buffer = buffer.slice(sep + 2);
         emitFrame(frame);
         sep = buffer.indexOf("\n\n");
       }
+      if (signal?.aborted) break;
     }
-    buffer += decoder.decode();
-    buffer = buffer.replace(/\r\n/g, "\n");
-    if (buffer.trim()) emitFrame(buffer);
+    if (!signal?.aborted) {
+      buffer += decoder.decode();
+      buffer = buffer.replace(/\r\n/g, "\n");
+      if (buffer.trim()) emitFrame(buffer);
+    }
   } catch (error) {
     if (!signal?.aborted && !isAbortError(error)) onError?.(error);
     throw error;

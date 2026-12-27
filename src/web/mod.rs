@@ -91,6 +91,12 @@ pub const WEB_DIR_ENV: &str = "OXSY_WEB_DIR";
 /// Environment variable holding a comma-separated allow-list of full origins for CORS
 /// (e.g. `http://localhost:3000`). Empty/unset means no cross-origin access and no CORS headers.
 pub const CORS_ORIGINS_ENV: &str = "OXSY_CORS_ORIGINS";
+/// Environment variable holding an optional web access token. When non-empty (or when
+/// `<OXSY_HOME>/web-token` exists), every `/api/*` request must present it via
+/// `Authorization: Bearer <token>`, `X-OXSY-Token: <token>` or the `token` query parameter.
+pub const WEB_TOKEN_ENV: &str = "OXSY_WEB_TOKEN";
+/// File name inside `OXSY_HOME` holding the optional web access token.
+pub const WEB_TOKEN_FILE_NAME: &str = "web-token";
 /// Default static directory (relative to the process working directory).
 pub const DEFAULT_STATIC_DIR: &str = "./web/out";
 
@@ -784,14 +790,6 @@ fn is_loopback_bind_host(host: &str) -> bool {
     is_loopback_host(&h) || h.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
 }
 
-/// Host-header allow check for a loopback-bound server: only localhost / loopback IPs pass.
-fn loopback_host_header_allowed(host_header: Option<&str>) -> bool {
-    let Some(raw) = host_header else {
-        return false;
-    };
-    parse_host_header(raw).is_some_and(|(host, _)| is_loopback_bind_host(&host))
-}
-
 /// Whether the request `Host` header names the same authority as `origin`
 /// (treating `localhost`, `127.0.0.1` and `::1` as equivalent on the same port).
 fn origin_matches_host(origin: &OriginParts, host_header: Option<&str>) -> bool {
@@ -841,6 +839,160 @@ fn cors_origins_from_env() -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Resolve the optional web access token: `OXSY_WEB_TOKEN` wins, then `<OXSY_HOME>/web-token`.
+fn web_token_from_env_or_file() -> Option<String> {
+    let env_value = std::env::var(WEB_TOKEN_ENV).ok();
+    let file_path = crate::config::oxsy_home_dir().map(|home| home.join(WEB_TOKEN_FILE_NAME));
+    load_web_token(env_value.as_deref(), file_path.as_deref())
+}
+
+/// Pure token loader behind [`web_token_from_env_or_file`] (trimmed; blank means unset).
+fn load_web_token(env_value: Option<&str>, file_path: Option<&Path>) -> Option<String> {
+    if let Some(token) = env_value.map(str::trim).filter(|token| !token.is_empty()) {
+        return Some(token.to_string());
+    }
+    let path = file_path?;
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let token = text.trim();
+            if token.is_empty() {
+                None
+            } else {
+                Some(token.to_string())
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), %err, "cannot read web access token file");
+            None
+        }
+    }
+}
+
+/// Host-header allow check applied to every request (independent of the bind address):
+/// loopback names, any IPv4/IPv6 literal (LAN IP access), the configured bind host and the
+/// host of any explicitly whitelisted CORS origin are accepted; forged domain Hosts
+/// (e.g. `evil.example.com` during DNS rebinding) are rejected.
+///
+/// A missing `Host` header is rejected once a bind host is configured; embedded/test routers
+/// built without `bind_host` keep accepting relative-URI requests without `Host`.
+fn host_header_allowed(
+    host_header: Option<&str>,
+    bind_host: Option<&str>,
+    allowed_origins: &[OriginParts],
+) -> bool {
+    let Some(raw) = host_header else {
+        return bind_host.is_none();
+    };
+    let Some((host, _port)) = parse_host_header(raw) else {
+        return false;
+    };
+    if is_loopback_host(&host) || host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if let Some(bind) = bind_host {
+        let bind = bind.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+        if !bind.is_empty() && host == bind {
+            return true;
+        }
+    }
+    allowed_origins.iter().any(|origin| origin.host == host)
+}
+
+/// Non-GET requests without an `Origin` header that use a CORS-safelisted simple content type
+/// (`text/plain`, `application/x-www-form-urlencoded`) are the classic cross-site form/fetch
+/// shape (e.g. `fetch(..., {mode:"no-cors", body:"..."})`); reject them. Multipart uploads
+/// (file attachments) and JSON requests are unaffected.
+fn is_obviously_cross_site_write(method: &Method, headers: &HeaderMap) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return false;
+    }
+    let Some(content_type) = headers.get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(media_type.as_str(), "text/plain" | "application/x-www-form-urlencoded")
+}
+
+/// Whether `path` is an `/api/*` endpoint protected by the optional web access token.
+/// Health-check probes and non-API/static paths are exempt.
+fn path_requires_web_token(path: &str) -> bool {
+    if !(path == "/api" || path.starts_with("/api/")) {
+        return false;
+    }
+    !matches!(
+        path,
+        "/api/health" | "/api/healthz" | "/api/health/live" | "/api/health/ready"
+    )
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn token_matches(expected: &str, candidate: &str) -> bool {
+    constant_time_eq(expected.as_bytes(), candidate.trim().as_bytes())
+}
+
+fn request_has_valid_token(req: &Request, expected: &str) -> bool {
+    if let Some(value) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    {
+        let value = value.trim();
+        if value
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+            && token_matches(expected, &value[7..])
+        {
+            return true;
+        }
+    }
+    if let Some(value) = req
+        .headers()
+        .get("x-oxsy-token")
+        .and_then(|value| value.to_str().ok())
+    {
+        if token_matches(expected, value) {
+            return true;
+        }
+    }
+    if let Some(query) = req.uri().query() {
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            if matches!(key.as_ref(), "token" | "access_token") && token_matches(expected, &value) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn unauthorized_response() -> Response {
+    let mut response = (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({ "error": "web access token required" })),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
 }
 
 fn cross_origin_rejected() -> Response {
@@ -906,18 +1058,24 @@ fn cors_preflight_response(origin: &str, requested_headers: Option<&str>) -> Res
     (StatusCode::NO_CONTENT, headers).into_response()
 }
 
-/// Cross-site write/read guard. Allows:
+/// Cross-site write/read guard + Host validation + optional web token enforcement. Allows:
+/// * requests whose `Host` header passes [`host_header_allowed`] (always validated whenever a
+///   `Host` header is present, regardless of whether the server binds loopback or `0.0.0.0`);
 /// * requests without an `Origin` header (curl, tests, same-origin navigation), unless
-///   `Sec-Fetch-Site: cross-site`;
+///   `Sec-Fetch-Site: cross-site` or a non-GET request uses a simple cross-site content type;
 /// * whitelisted origins (`OXSY_CORS_ORIGINS`), which also receive CORS headers (including
 ///   OPTIONS preflight);
 /// * same-origin requests whose `Origin` authority matches the request `Host`
 ///   (localhost / 127.0.0.1 / ::1 treated as equivalent on the same port).
 ///
+/// When a web access token is configured (`OXSY_WEB_TOKEN` or `<OXSY_HOME>/web-token`), every
+/// `/api/*` request (except health checks and CORS preflight) must present it.
+///
 /// Every other cross-origin request is rejected with 403 JSON and never receives CORS headers.
 async fn cors_guard(
     allowed: Arc<Vec<OriginParts>>,
-    loopback_bind: bool,
+    bind_host: Option<String>,
+    token: Option<String>,
     req: Request,
     next: Next,
 ) -> Response {
@@ -948,14 +1106,25 @@ async fn cors_guard(
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
 
+    // Always validate Host (DNS rebinding guard) — not only for loopback binds.
+    if !host_header_allowed(host_header.as_deref(), bind_host.as_deref(), &allowed) {
+        return cross_origin_rejected();
+    }
+
+    let auth_required = token.as_deref().filter(|expected| !expected.is_empty());
+    let token_ok = |req: &Request| match auth_required {
+        Some(expected) if path_requires_web_token(req.uri().path()) => {
+            request_has_valid_token(req, expected)
+        }
+        _ => true,
+    };
+
     let Some(raw_origin) = origin_header else {
-        if is_cross_site {
+        if is_cross_site || is_obviously_cross_site_write(&method, req.headers()) {
             return cross_origin_rejected();
         }
-        // DNS rebinding guard: a loopback-bound server only answers requests addressed to a
-        // loopback Host (an attacker domain resolving to 127.0.0.1 still sends Host: evil.example).
-        if loopback_bind && !loopback_host_header_allowed(host_header.as_deref()) {
-            return cross_origin_rejected();
+        if !token_ok(&req) {
+            return unauthorized_response();
         }
         return next.run(req).await;
     };
@@ -965,6 +1134,9 @@ async fn cors_guard(
     if whitelisted {
         if is_preflight {
             return cors_preflight_response(&raw_origin, requested_headers.as_deref());
+        }
+        if !token_ok(&req) {
+            return unauthorized_response();
         }
         let mut response = next.run(req).await;
         if let Ok(value) = HeaderValue::from_str(&raw_origin) {
@@ -976,14 +1148,13 @@ async fn cors_guard(
         return response;
     }
 
-    if loopback_bind && !loopback_host_header_allowed(host_header.as_deref()) {
-        return cross_origin_rejected();
-    }
-
     let same_origin = parsed
         .as_ref()
         .is_some_and(|origin| origin_matches_host(origin, host_header.as_deref()));
     if same_origin {
+        if !token_ok(&req) {
+            return unauthorized_response();
+        }
         return next.run(req).await;
     }
 
@@ -1001,15 +1172,30 @@ pub(crate) fn router_with_cors_origins(
     state: Arc<WebState>,
     allowed_origins: Vec<String>,
 ) -> Router {
-    let loopback_bind = state
+    let token = web_token_from_env_or_file();
+    router_with_guard(state, allowed_origins, token)
+}
+
+/// Same as [`router_with_cors_origins`] with an explicit web access token (`None` keeps the
+/// token check disabled for backward compatibility; tests use this to avoid env mutation).
+pub(crate) fn router_with_guard(
+    state: Arc<WebState>,
+    allowed_origins: Vec<String>,
+    token: Option<String>,
+) -> Router {
+    let bind_host = state
         .bind_host
         .as_deref()
-        .is_some_and(is_loopback_bind_host);
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(str::to_string);
     let app = build_app_router(state);
     let allowed = Arc::new(parse_allowed_origins(&allowed_origins));
     app.layer(middleware::from_fn(move |req, next| {
         let allowed = Arc::clone(&allowed);
-        async move { cors_guard(allowed, loopback_bind, req, next).await }
+        let bind_host = bind_host.clone();
+        let token = token.clone();
+        async move { cors_guard(allowed, bind_host, token, req, next).await }
     }))
 }
 
@@ -1115,7 +1301,25 @@ pub async fn run_web(
     state.bind_host = Some(host.clone());
     let state = Arc::new(state);
     state.browser_pool.spawn_idle_sweeper(idle_timeout_ms);
-    let app = router(Arc::clone(&state));
+    // Optional access token: when configured, every `/api/*` request (except health probes)
+    // must present it. When absent we stay backward compatible, but loudly warn for
+    // non-loopback binds because the API is then reachable by anyone on the network.
+    let web_token = web_token_from_env_or_file();
+    if !is_loopback_bind_host(&host) {
+        if web_token.is_some() {
+            tracing::info!(%host, "web access token authentication is enabled");
+        } else {
+            tracing::warn!(
+                %host,
+                "web server is bound to a non-loopback address without OXSY_WEB_TOKEN or <OXSY_HOME>/web-token; \
+                 anyone who can reach this port has full API access — set a token to require authentication"
+            );
+            eprintln!(
+                "oxsy web: WARNING: bound to non-loopback host {host} without an access token; set OXSY_WEB_TOKEN or <OXSY_HOME>/web-token"
+            );
+        }
+    }
+    let app = router_with_guard(state, cors_origins_from_env(), web_token);
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
@@ -1150,27 +1354,75 @@ async fn missing_frontend(uri: Uri) -> Response {
 mod loopback_host_guard_tests {
     use super::*;
     use axum::body::Body;
+    use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    fn guard_app() -> Router {
-        let allowed: Arc<Vec<OriginParts>> = Arc::new(Vec::new());
+    fn guard_app(bind_host: Option<&str>, origins: &[&str]) -> Router {
+        let allowed: Arc<Vec<OriginParts>> = Arc::new(parse_allowed_origins(
+            &origins.iter().map(|origin| origin.to_string()).collect::<Vec<_>>(),
+        ));
+        let bind_host = bind_host.map(str::to_string);
         Router::new()
             .route("/ping", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/api/meta",
+                axum::routing::get(|| async { "meta" }).post(|| async { "posted" }),
+            )
+            .route("/api/health", axum::routing::get(|| async { "healthy" }))
+            .route("/", axum::routing::get(|| async { "static" }))
             .layer(middleware::from_fn(move |req, next| {
                 let allowed = Arc::clone(&allowed);
-                async move { cors_guard(allowed, true, req, next).await }
+                let bind_host = bind_host.clone();
+                async move { cors_guard(allowed, bind_host, None, req, next).await }
+            }))
+    }
+
+    fn token_app(token: &str) -> Router {
+        let allowed: Arc<Vec<OriginParts>> = Arc::new(parse_allowed_origins(&[
+            "http://localhost:3000".to_string(),
+        ]));
+        let token = Some(token.to_string());
+        Router::new()
+            .route(
+                "/api/meta",
+                axum::routing::get(|| async { "meta" }).post(|| async { "posted" }),
+            )
+            .route("/api/health", axum::routing::get(|| async { "healthy" }))
+            .route("/", axum::routing::get(|| async { "static" }))
+            .layer(middleware::from_fn(move |req, next| {
+                let allowed = Arc::clone(&allowed);
+                let token = token.clone();
+                async move {
+                    cors_guard(allowed, Some("127.0.0.1".to_string()), token, req, next).await
+                }
             }))
     }
 
     #[test]
-    fn loopback_host_helper_accepts_only_loopback_names() {
-        assert!(loopback_host_header_allowed(Some("localhost:8080")));
-        assert!(loopback_host_header_allowed(Some("127.0.0.1:8080")));
-        assert!(loopback_host_header_allowed(Some("[::1]:8080")));
-        assert!(loopback_host_header_allowed(Some("127.0.0.2")));
-        assert!(!loopback_host_header_allowed(Some("evil.example:8080")));
-        assert!(!loopback_host_header_allowed(Some("10.0.0.1:8080")));
-        assert!(!loopback_host_header_allowed(None));
+    fn host_header_helper_accepts_loopback_ip_literals_bind_host_and_whitelisted_origins() {
+        let allowed = parse_allowed_origins(&["https://panel.example.com".to_string()]);
+        // Loopback names and loopback IPs.
+        assert!(host_header_allowed(Some("localhost:8080"), Some("127.0.0.1"), &allowed));
+        assert!(host_header_allowed(Some("127.0.0.1:8080"), Some("127.0.0.1"), &allowed));
+        assert!(host_header_allowed(Some("[::1]:8080"), Some("127.0.0.1"), &allowed));
+        assert!(host_header_allowed(Some("127.0.0.2"), Some("127.0.0.1"), &allowed));
+        // Pure IPv4/IPv6 literals are allowed for LAN access (also under 0.0.0.0 binds).
+        assert!(host_header_allowed(Some("10.0.0.1:8080"), Some("0.0.0.0"), &allowed));
+        assert!(host_header_allowed(Some("192.168.1.20:18080"), Some("0.0.0.0"), &allowed));
+        assert!(host_header_allowed(Some("[fe80::1]:8080"), Some("0.0.0.0"), &allowed));
+        // The configured bind host (including a hostname bind host) is allowed.
+        assert!(host_header_allowed(Some("dev.internal:8080"), Some("dev.internal"), &allowed));
+        // Explicit allow-listed origin host is allowed.
+        assert!(host_header_allowed(Some("panel.example.com:443"), Some("0.0.0.0"), &allowed));
+        // Forged domain Hosts are rejected regardless of the bind address.
+        assert!(!host_header_allowed(Some("evil.example:8080"), Some("0.0.0.0"), &allowed));
+        assert!(!host_header_allowed(Some("evil.example:8080"), Some("127.0.0.1"), &allowed));
+        assert!(!host_header_allowed(Some("evil.example"), None, &allowed));
+        // Missing Host: rejected once bind_host is configured, tolerated for embedded routers.
+        assert!(!host_header_allowed(None, Some("0.0.0.0"), &allowed));
+        assert!(!host_header_allowed(None, Some("127.0.0.1"), &allowed));
+        assert!(host_header_allowed(None, None, &allowed));
+
         assert!(is_loopback_bind_host("127.0.0.1"));
         assert!(is_loopback_bind_host("localhost"));
         assert!(is_loopback_bind_host("::1"));
@@ -1180,7 +1432,7 @@ mod loopback_host_guard_tests {
 
     #[tokio::test]
     async fn loopback_bind_rejects_non_loopback_host_including_same_origin_rebinding() {
-        let app = guard_app();
+        let app = guard_app(Some("127.0.0.1"), &[]);
         for host in ["evil.example:8080", "rebind.test:18080"] {
             // No Origin (plain curl/rebind fetch): rejected.
             let req = Request::builder()
@@ -1214,5 +1466,260 @@ mod loopback_host_guard_tests {
         let req = Request::builder().uri("/ping").body(Body::empty()).unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn non_loopback_bind_still_validates_host_and_keeps_lan_ip_access() {
+        let app = guard_app(Some("0.0.0.0"), &["http://panel.example.com"]);
+        // DNS rebinding Host is rejected even when bound to 0.0.0.0.
+        for host in ["evil.example.com", "evil.example.com:18080"] {
+            for origin in [None, Some(format!("http://{host}"))] {
+                let mut builder = Request::builder().uri("/ping").header("host", host);
+                if let Some(origin) = origin {
+                    builder = builder.header("origin", origin);
+                }
+                let resp = app.clone().oneshot(builder.body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "host {host}");
+            }
+        }
+        // LAN IPv4/IPv6 literal access and loopback access still work.
+        for host in [
+            "192.168.1.50:18080",
+            "10.0.0.7:18080",
+            "[fd00::5]:18080",
+            "127.0.0.1:18080",
+            "localhost:18080",
+        ] {
+            let req = Request::builder()
+                .uri("/ping")
+                .header("host", host)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "LAN host {host}");
+        }
+        // Whitelisted origin host is accepted and receives CORS headers.
+        let req = Request::builder()
+            .uri("/ping")
+            .header("host", "panel.example.com")
+            .header("origin", "http://panel.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|value| value.to_str().ok()),
+            Some("http://panel.example.com")
+        );
+        // Missing Host is rejected on a configured bind.
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/ping").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn originless_non_get_simple_content_types_are_rejected() {
+        let app = guard_app(Some("0.0.0.0"), &[]);
+        let post = |content_type: Option<&str>| {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/api/meta")
+                .header("host", "127.0.0.1:18080");
+            if let Some(content_type) = content_type {
+                builder = builder.header("content-type", content_type);
+            }
+            builder.body(Body::from("{}")).unwrap()
+        };
+        for ct in [
+            "text/plain",
+            "text/plain; charset=utf-8",
+            "application/x-www-form-urlencoded",
+            "application/x-www-form-urlencoded; charset=utf-8",
+        ] {
+            let resp = app.clone().oneshot(post(Some(ct))).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "content-type {ct}");
+        }
+        for ct in [Some("application/json"), Some("multipart/form-data; boundary=x"), None] {
+            let resp = app.clone().oneshot(post(ct)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "content-type {ct:?}");
+        }
+        // GET with text/plain stays allowed (read-only).
+        let req = Request::builder()
+            .uri("/api/meta")
+            .header("host", "127.0.0.1:18080")
+            .header("content-type", "text/plain")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Sec-Fetch-Site: cross-site without Origin is rejected for writes too.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/meta")
+            .header("host", "127.0.0.1:18080")
+            .header("content-type", "application/json")
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::from("{}"))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn optional_web_token_checks_headers_query_and_exemptions() {
+        let app = token_app("s3cret-token");
+        let base = || {
+            Request::builder()
+                .uri("/api/meta")
+                .header("host", "127.0.0.1:18080")
+        };
+        // Missing token → 401 JSON + WWW-Authenticate.
+        let resp = app.clone().oneshot(base().body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers()
+                .get(header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer")
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"],
+            "web access token required"
+        );
+
+        // Authorization: Bearer (scheme case-insensitive).
+        for value in ["Bearer s3cret-token", "bearer s3cret-token"] {
+            let req = base()
+                .header("authorization", value)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "auth {value}");
+        }
+        // X-OXSY-Token.
+        let req = base()
+            .header("x-oxsy-token", "s3cret-token")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+        // Query token / access_token.
+        for uri in [
+            "/api/meta?token=s3cret-token",
+            "/api/meta?x=1&access_token=s3cret-token",
+        ] {
+            let req = Request::builder()
+                .uri(uri)
+                .header("host", "127.0.0.1:18080")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK, "{uri}");
+        }
+        // Wrong / missing tokens fail.
+        for req in [
+            base().header("authorization", "Bearer wrong").body(Body::empty()).unwrap(),
+            base().header("x-oxsy-token", "wrong").body(Body::empty()).unwrap(),
+            Request::builder()
+                .uri("/api/meta?token=wrong")
+                .header("host", "127.0.0.1:18080")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/meta")
+                .header("host", "127.0.0.1:18080")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        ] {
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        // POST with a valid token succeeds.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/meta")
+            .header("host", "127.0.0.1:18080")
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer s3cret-token")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+        // Same-origin request still requires the token.
+        let req = Request::builder()
+            .uri("/api/meta")
+            .header("host", "127.0.0.1:18080")
+            .header("origin", "http://127.0.0.1:18080")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        // Health check, static files and whitelisted preflight are exempt.
+        let health = Request::builder()
+            .uri("/api/health")
+            .header("host", "127.0.0.1:18080")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(health).await.unwrap().status(), StatusCode::OK);
+        let root = Request::builder()
+            .uri("/")
+            .header("host", "127.0.0.1:18080")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(root).await.unwrap().status(), StatusCode::OK);
+        let preflight = Request::builder()
+            .method("OPTIONS")
+            .uri("/api/meta")
+            .header("host", "127.0.0.1:18080")
+            .header("origin", "http://localhost:3000")
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "content-type, x-oxsy-token")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(preflight).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|value| value.to_str().ok()),
+            Some("http://localhost:3000")
+        );
+
+        // No token configured (None) keeps the API open for backward compatibility.
+        let open = guard_app(Some("127.0.0.1"), &[]);
+        let req = Request::builder()
+            .uri("/api/meta")
+            .header("host", "127.0.0.1:18080")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(open.oneshot(req).await.unwrap().status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn web_token_loader_prefers_env_then_file_and_ignores_blanks() {
+        let dir = crate::agents::testing::TempDir::new("web-token");
+        let file = dir.path().join("web-token");
+        std::fs::write(&file, "  file-token \n").unwrap();
+        assert_eq!(
+            load_web_token(Some("  env-token  "), Some(file.as_path())).as_deref(),
+            Some("env-token")
+        );
+        assert_eq!(
+            load_web_token(Some("   "), Some(file.as_path())).as_deref(),
+            Some("file-token")
+        );
+        assert_eq!(
+            load_web_token(None, Some(file.as_path())).as_deref(),
+            Some("file-token")
+        );
+        let missing = dir.path().join("missing-token");
+        assert_eq!(load_web_token(None, Some(missing.as_path())), None);
+        assert_eq!(load_web_token(Some(""), None), None);
+        std::fs::write(&file, "  \n").unwrap();
+        assert_eq!(load_web_token(None, Some(file.as_path())), None);
     }
 }

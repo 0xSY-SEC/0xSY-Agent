@@ -218,6 +218,7 @@ fn mock_site_ctx(base: &str) -> SiteContext {
         arxiv_html_base: base.to_string(),
         arxiv_api_base: base.to_string(),
         cache: None,
+        cache_scope: None,
         allow_remote_for_local_test: false,
         traffic: None,
         policy: Some(crate::browser::policy::BrowserPolicyConfig {
@@ -261,17 +262,35 @@ fn long_article_html() -> String {
 #[test]
 fn local_and_private_host_detection() {
     for h in [
-        "localhost", "127.0.0.1", "127.10.20.30", "10.1.2.3", "192.168.5.9", "172.16.0.1",
-        "172.20.1.2", "172.31.255.254", "0.0.0.0", "::1", "[::1]", "myhost.local", "api.internal",
+        "localhost", "localhost.", "localhost.localdomain", "127.0.0.1", "127.10.20.30", "127.1",
+        "10.1.2.3", "192.168.5.9", "172.16.0.1", "172.20.1.2", "172.31.255.254", "0.0.0.0",
+        "169.254.169.254", "100.64.0.1", "::1", "[::1]", "[::ffff:127.0.0.1]", "myhost.local",
+        "api.internal", "2130706433", "0x7f000001", "0177.0.0.1",
     ] {
         assert!(is_local_or_private_host(h), "{h} must be treated private/local");
     }
     for h in ["172.15.0.1", "172.32.0.1", "8.8.8.8", "example.com", "172.16.0.1.nip.io"] {
-        // "172.16.0.1.nip.io" has 5 labels so rejected by strict 4-octet check; starts_with checks only for 127/10/192.168 per spec.
+        // "172.16.0.1.nip.io" is a domain name: the synchronous check only recognizes literal
+        // / reserved forms, while `url_targets_non_public_network` resolves DNS fail-closed.
         if h != "172.16.0.1.nip.io" {
             assert!(!is_local_or_private_host(h), "{h} should be public");
         }
     }
+}
+
+#[tokio::test]
+async fn remote_reader_guard_resolves_dns_fail_closed() {
+    let local = Url::parse("http://localhost./x").unwrap();
+    assert!(super::url_targets_non_public_network(&local).await);
+    let loopback = Url::parse("http://127.0.0.1/").unwrap();
+    assert!(super::url_targets_non_public_network(&loopback).await);
+    let metadata = Url::parse("http://169.254.169.254/latest/meta-data/").unwrap();
+    assert!(super::url_targets_non_public_network(&metadata).await);
+    let ipv6_mapped = Url::parse("http://[::ffff:127.0.0.1]/").unwrap();
+    assert!(super::url_targets_non_public_network(&ipv6_mapped).await);
+    // Unresolvable hostnames fail closed (never forwarded to the remote reader).
+    let invalid = Url::parse("http://does-not-exist.invalid/x").unwrap();
+    assert!(super::url_targets_non_public_network(&invalid).await);
 }
 
 // ---------------------------------------------------------------------------
@@ -1156,6 +1175,87 @@ async fn engine_redirect_to_private_or_metadata_is_blocked_before_request() {
         .unwrap();
     assert!(ok.text.contains("Final Page"), "{}", ok.text);
     assert!(ok.final_url.ends_with("/final"), "{}", ok.final_url);
+}
+
+#[tokio::test]
+async fn engine_cache_is_isolated_per_project_and_session() {
+    let counter = Arc::new(Mutex::new(0usize));
+    let counter_srv = Arc::clone(&counter);
+    let srv = MockServer::start(move |_req| {
+        let mut c = counter_srv.lock().unwrap();
+        *c += 1;
+        let n = *c;
+        let body = format!(
+            "<html><head><title>Project Page {n}</title></head><body><article><h1>Project Page {n}</h1><p>{}</p></article></body></html>",
+            format!("这是用于缓存隔离测试的正文内容，包含足够的文本长度以便通过抽取质量检查。{n}").repeat(60)
+        );
+        MockResp::ok_html(body)
+    })
+    .await;
+
+    let tmp = TempDir::new("engine-cache-scope");
+    let cache = PageCache::new(tmp.path().join("cache"), 600);
+    let engine = FetchEngine::with_components(mock_client(), cache, mock_site_ctx("http://127.0.0.1:1"));
+    let cfg = local_cfg();
+    let url = format!("{}/page", srv.base());
+    let never = |url: String| FetchOptions { url, use_browser: UseBrowserMode::Never, ..Default::default() };
+
+    let mut ctx_a = tool_ctx_in(tmp.path());
+    ctx_a.project_id = Some("proj-a".into());
+    let mut ctx_b = tool_ctx_in(tmp.path());
+    ctx_b.project_id = Some("proj-b".into());
+
+    let a = engine.fetch(&cfg, never(url.clone()), Some(&ctx_a)).await.unwrap();
+    assert!(!a.from_cache);
+    assert!(a.text.contains("Project Page 1"), "{}", a.text);
+
+    // Project B must not read project A's cached private/signed page.
+    let b = engine.fetch(&cfg, never(url.clone()), Some(&ctx_b)).await.unwrap();
+    assert!(!b.from_cache, "project B must miss project A's cache entry");
+    assert!(b.text.contains("Project Page 2"), "{}", b.text);
+    assert_eq!(srv.count(), 2);
+
+    // Same project + session hits its own cache.
+    let a_again = engine.fetch(&cfg, never(url.clone()), Some(&ctx_a)).await.unwrap();
+    assert!(a_again.from_cache);
+    assert!(a_again.text.contains("Project Page 1"), "{}", a_again.text);
+    assert_eq!(srv.count(), 2);
+
+    // Different session in the same project is isolated as well.
+    let mut ctx_a_other_session = ctx_a.clone();
+    ctx_a_other_session.session_id = Some("other-session".into());
+    let other = engine
+        .fetch(&cfg, never(url), Some(&ctx_a_other_session))
+        .await
+        .unwrap();
+    assert!(!other.from_cache);
+    assert!(other.text.contains("Project Page 3"), "{}", other.text);
+    assert_eq!(srv.count(), 3);
+}
+
+#[tokio::test]
+async fn fetch_ignores_caller_proxy_and_connects_to_validated_target() {
+    let srv = MockServer::start(|_req| MockResp::ok_html("<html><body>proxy-bypass-ok</body></html>")).await;
+    // A caller-supplied client configured with a dead HTTP proxy must not be used for the
+    // actual request: the pinned per-hop client forces `.no_proxy()` and the validated IP.
+    let proxied_client = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let policy = crate::browser::policy::BrowserPolicyConfig { block_private: false, ..Default::default() };
+    let dl = crate::fetch::http::download_with_policy(
+        &proxied_client,
+        &format!("{}/ok", srv.base()),
+        &[],
+        &policy,
+    )
+    .await
+    .expect("pinned client must bypass the caller's proxy");
+    assert_eq!(dl.status, 200);
+    assert!(dl.text.contains("proxy-bypass-ok"));
+    assert_eq!(srv.count(), 1);
 }
 
 #[tokio::test]

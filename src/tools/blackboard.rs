@@ -197,25 +197,38 @@ fn entry_matches(entry: &BlackboardEntry, needle_lower: &str) -> bool {
             .any(|tag| tag.to_lowercase().contains(needle_lower))
 }
 
+fn persist_board(session_dir: &Path, session_id: &str, board: &Blackboard) -> Result<(), String> {
+    // Serialize with session deletion (which removes session files under the shared metadata
+    // IO lock) and refuse to recreate an orphan blackboard for a session that was deleted while
+    // this mutation was in flight.
+    let _guard = crate::web::lock_meta_io();
+    if crate::session::session_looks_deleted(session_dir, session_id) {
+        return Err(format!(
+            "session `{session_id}` was deleted; blackboard write aborted"
+        ));
+    }
+    blackboard::save_blackboard(session_dir, session_id, board)
+        .map_err(|err| format!("failed to save blackboard: {err}"))
+}
+
 fn handle_post(
     board: &mut Blackboard,
     input: &Value,
     session_dir: &Path,
     session_id: &str,
-    ctx: &ToolContext,
+    author: &str,
 ) -> ToolResult {
     let post = match blackboard::parse_post_input(input) {
         Ok(post) => post,
         Err(err) => return ToolResult::error(format!("invalid blackboard post: {err}")),
     };
-    let author = author_from_ctx(ctx);
-    let entry = match blackboard::post_entry(board, post, &author, blackboard::now_ms()) {
+    let entry = match blackboard::post_entry(board, post, author, blackboard::now_ms()) {
         Ok(entry) => entry,
         Err(err) => return ToolResult::error(format!("blackboard post failed: {err}")),
     };
-    if let Err(err) = blackboard::save_blackboard(session_dir, session_id, board) {
+    if let Err(err) = persist_board(session_dir, session_id, board) {
         tracing::warn!(session_id, %err, "failed to persist session blackboard");
-        return ToolResult::error(format!("failed to save blackboard: {err}"));
+        return ToolResult::error(err);
     }
     let updated = entry.updated_by.is_some();
     let total = board.entries.len();
@@ -432,9 +445,9 @@ fn handle_delete(
         Ok(removed) => removed,
         Err(err) => return ToolResult::error(err),
     };
-    if let Err(err) = blackboard::save_blackboard(session_dir, session_id, board) {
+    if let Err(err) = persist_board(session_dir, session_id, board) {
         tracing::warn!(session_id, %err, "failed to persist session blackboard");
-        return ToolResult::error(format!("failed to save blackboard: {err}"));
+        return ToolResult::error(err);
     }
     ToolResult::ok(format!(
         "已删除黑板条目：{}（version {}，剩余 {} 条）",
@@ -449,18 +462,18 @@ fn handle_clear(
     board: &mut Blackboard,
     session_dir: &Path,
     session_id: &str,
-    ctx: &ToolContext,
+    is_main: bool,
 ) -> ToolResult {
-    if !caller_is_main(ctx) {
+    if !is_main {
         return ToolResult::error(
             "`blackboard` 的 `clear` 仅主 Agent 可用；子 Agent 请用 `delete` 删除不需要的条目。",
         );
     }
     let removed = board.entries.len();
     blackboard::clear_board(board, blackboard::now_ms());
-    if let Err(err) = blackboard::save_blackboard(session_dir, session_id, board) {
+    if let Err(err) = persist_board(session_dir, session_id, board) {
         tracing::warn!(session_id, %err, "failed to persist session blackboard");
-        return ToolResult::error(format!("failed to save blackboard: {err}"));
+        return ToolResult::error(err);
     }
     ToolResult::ok(format!(
         "黑板已清空（删除 {removed} 条，version {}）。",
@@ -474,16 +487,17 @@ fn handle_action(
     input: &Value,
     session_dir: &Path,
     session_id: &str,
-    ctx: &ToolContext,
+    author: &str,
+    is_main: bool,
 ) -> ToolResult {
     let mut board = blackboard::load_blackboard(session_dir, session_id);
     match action {
-        "post" => handle_post(&mut board, input, session_dir, session_id, ctx),
+        "post" => handle_post(&mut board, input, session_dir, session_id, author),
         "read" => handle_read(&board, input),
         "list" => handle_list(&board, input),
         "search" => handle_search(&board, input),
         "delete" => handle_delete(&mut board, input, session_dir, session_id),
-        "clear" => handle_clear(&mut board, session_dir, session_id, ctx),
+        "clear" => handle_clear(&mut board, session_dir, session_id, is_main),
         other => ToolResult::error(format!("invalid action `{other}` (allowed: {ACTION_LIST})")),
     }
 }
@@ -602,10 +616,28 @@ impl Tool for BlackboardTool {
             )));
         }
 
-        let result = blackboard::with_blackboard_lock(|| {
-            handle_action(&action, &input, &session_dir, &session_id, ctx)
+        let author = author_from_ctx(ctx);
+        let is_main = caller_is_main(ctx);
+        let read_only = matches!(action.as_str(), "read" | "list" | "search");
+        // Run the blocking load / mutate / save work on Tokio's blocking pool. Reads rely on
+        // atomic file replacement for consistency and take no lock; writes serialize only with
+        // other writes of the same session.
+        let join = tokio::task::spawn_blocking(move || {
+            if read_only {
+                handle_action(&action, &input, &session_dir, &session_id, &author, is_main)
+            } else {
+                blackboard::with_session_blackboard_lock(&session_dir, &session_id, || {
+                    handle_action(&action, &input, &session_dir, &session_id, &author, is_main)
+                })
+            }
         });
-        Ok(result)
+        match join.await {
+            Ok(result) => Ok(result),
+            Err(err) => {
+                tracing::warn!(%err, "blackboard blocking task failed");
+                Ok(ToolResult::error(format!("blackboard operation failed: {err}")))
+            }
+        }
     }
 }
 
@@ -1048,6 +1080,39 @@ mod tests {
             rx.try_recv().is_err(),
             "blackboard writes are persisted and read via GET /api/sessions/<id>/blackboard, not SSE events"
         );
+    }
+
+    #[tokio::test]
+    async fn write_is_aborted_for_a_deleted_session_instead_of_recreating_orphan_file() {
+        let dir = TempDir::new("blackboard-deleted");
+        let sessions = session_dir(dir.path());
+        std::fs::create_dir_all(&sessions).unwrap();
+        // The session directory is an initialized store (projects.json exists) but this
+        // session's meta/transcript files were removed by deletion.
+        std::fs::write(sessions.join("projects.json"), "{\"version\":1,\"projects\":[]}").unwrap();
+        let parent = parent_state(dir.path(), "sess-deleted", 0);
+        let tool = BlackboardTool::new();
+        let ctx = base_ctx(Some("main"), Some(parent));
+
+        let result = tool
+            .call(json!({"action": "post", "key": "host:10.0.0.1", "content": "late"}), &ctx)
+            .await
+            .unwrap();
+        assert!(result.is_error, "deleted session write must fail: {}", result.content);
+        assert!(result.content.contains("deleted"), "{}", result.content);
+        assert!(
+            !blackboard::blackboard_path(&sessions, "sess-deleted").unwrap().exists(),
+            "blackboard must not be recreated after session deletion"
+        );
+
+        // A live session (meta present) still writes normally.
+        std::fs::write(sessions.join("sess-deleted.meta.json"), "{}").unwrap();
+        let result = tool
+            .call(json!({"action": "post", "key": "host:10.0.0.1", "content": "live"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert!(blackboard::blackboard_path(&sessions, "sess-deleted").unwrap().exists());
     }
 
     #[tokio::test]

@@ -41,6 +41,17 @@ pub const MAX_PROJECT_NAME_CHARS: usize = 80;
 pub const MAX_PROJECT_DESCRIPTION_CHARS: usize = 500;
 /// Maximum project color token length (characters).
 pub const MAX_PROJECT_COLOR_CHARS: usize = 32;
+/// Environment variable listing additional allowed project `cwd` roots (colon- or
+/// semicolon-separated). The current server working directory is always allowed.
+pub const ALLOWED_CWD_ROOTS_ENV: &str = "OXSY_ALLOWED_CWD_ROOTS";
+
+/// Top-level directories that may never be used as a project working directory themselves
+/// (system / sensitive locations). Subdirectories are only reachable when one of the allowed
+/// roots explicitly contains them.
+const FORBIDDEN_CWD_TOP_LEVEL: &[&str] = &[
+    "etc", "usr", "bin", "sbin", "lib", "lib32", "lib64", "boot", "proc", "sys", "dev",
+    "run", "var", "root", "home", "opt", "srv", "mnt", "media", "tmp", "lost+found",
+];
 
 /// One project record (persisted in `projects.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,7 +209,10 @@ pub fn validate_color(raw: Option<&str>) -> Result<Option<String>, ProjectError>
     Ok(Some(raw.to_string()))
 }
 
-/// Validate a project working directory: must be an existing absolute directory.
+/// Validate a project working directory: must be an existing absolute directory inside an
+/// allowed root (the current server working directory subtree or `OXSY_ALLOWED_CWD_ROOTS`),
+/// not a filesystem root or system directory. Symlinks are canonicalized before the check so
+/// links cannot escape the allowed roots.
 pub fn validate_cwd(raw: &str) -> Result<String, ProjectError> {
     let cwd = raw.trim();
     if cwd.is_empty() {
@@ -208,20 +222,124 @@ pub fn validate_cwd(raw: &str) -> Result<String, ProjectError> {
     Ok(cwd.to_string())
 }
 
-/// Validate that `path` is absolute and points at an existing directory.
+/// Canonicalize `path` and require it to be an existing directory.
+fn canonical_existing_dir(path: &Path) -> Result<PathBuf, ProjectError> {
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => match std::fs::metadata(&canonical) {
+            Ok(metadata) if metadata.is_dir() => Ok(canonical),
+            _ => Err(ProjectError::Validation(format!(
+                "cwd must be an existing directory: {}",
+                path.display()
+            ))),
+        },
+        Err(_) => Err(ProjectError::Validation(format!(
+            "cwd must be an existing directory: {}",
+            path.display()
+        ))),
+    }
+}
+
+/// Whether `canonical` is a filesystem root (`/`, `C:\`).
+fn is_filesystem_root(canonical: &Path) -> bool {
+    canonical.parent().is_none()
+}
+
+/// Whether `canonical` itself is a filesystem root or a forbidden top-level system directory
+/// (e.g. `/`, `/etc`, `/root`).
+fn is_forbidden_cwd_target(canonical: &Path) -> bool {
+    if is_filesystem_root(canonical) {
+        return true;
+    }
+    let mut normals = canonical.components().filter_map(|component| match component {
+        std::path::Component::Normal(part) => {
+            Some(part.to_string_lossy().to_ascii_lowercase())
+        }
+        _ => None,
+    });
+    let Some(first) = normals.next() else {
+        return true;
+    };
+    if normals.next().is_some() {
+        return false;
+    }
+    FORBIDDEN_CWD_TOP_LEVEL.iter().any(|dir| *dir == first)
+}
+
+/// Parse the `OXSY_ALLOWED_CWD_ROOTS` value (colon- or semicolon-separated on Unix,
+/// semicolon-separated and drive-letter aware on Windows).
+fn parse_allowed_cwd_roots(raw: &str) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for chunk in raw.split(';') {
+        for path in std::env::split_paths(chunk) {
+            if !path.as_os_str().is_empty() {
+                roots.push(path);
+            }
+        }
+    }
+    roots
+}
+
+/// Canonical allowed roots: current server working directory subtree plus the entries of
+/// `OXSY_ALLOWED_CWD_ROOTS` (existing directories only; filesystem roots / system dirs ignored).
+fn canonical_allowed_cwd_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push_root = |path: &Path, reject_forbidden: bool| {
+        if let Ok(canonical) = std::fs::canonicalize(path) {
+            if !std::fs::metadata(&canonical).map(|meta| meta.is_dir()).unwrap_or(false) {
+                return;
+            }
+            if reject_forbidden && is_forbidden_cwd_target(&canonical) {
+                return;
+            }
+            if !roots.contains(&canonical) {
+                roots.push(canonical);
+            }
+        }
+    };
+    if let Ok(current) = std::env::current_dir() {
+        push_root(&current, true);
+    }
+    if let Ok(raw) = std::env::var(ALLOWED_CWD_ROOTS_ENV) {
+        for root in parse_allowed_cwd_roots(&raw) {
+            push_root(&root, true);
+        }
+    }
+    #[cfg(test)]
+    {
+        // Unit tests create projects under `TempDir` (`std::env::temp_dir()`), outside the
+        // workspace cwd; allow that subtree for test builds only.
+        push_root(&std::env::temp_dir(), false);
+    }
+    roots
+}
+
+fn is_within_allowed_roots(canonical: &Path, roots: &[PathBuf]) -> bool {
+    !roots.is_empty() && roots.iter().any(|root| canonical.starts_with(root))
+}
+
+/// Validate that `path` is absolute and points at an existing directory within an allowed
+/// root (canonicalized, so symlinks cannot escape) and is not a filesystem/system directory.
 pub fn validate_cwd_path(path: &Path) -> Result<(), ProjectError> {
     if !path.is_absolute() {
         return Err(ProjectError::Validation(
             "cwd must be an absolute path to an existing directory".to_string(),
         ));
     }
-    match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_dir() => Ok(()),
-        _ => Err(ProjectError::Validation(format!(
-            "cwd must be an existing directory: {}",
+    let canonical = canonical_existing_dir(path)?;
+    if is_forbidden_cwd_target(&canonical) {
+        return Err(ProjectError::Validation(format!(
+            "cwd is not allowed (filesystem root or system directory): {}",
             path.display()
-        ))),
+        )));
     }
+    let roots = canonical_allowed_cwd_roots();
+    if !is_within_allowed_roots(&canonical, &roots) {
+        return Err(ProjectError::Validation(format!(
+            "cwd is outside the allowed directories (set {ALLOWED_CWD_ROOTS_ENV} to allow additional roots): {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// In-memory + on-disk project store, safe to share through `Arc<ProjectStore>`.
@@ -308,14 +426,14 @@ impl ProjectStore {
     /// Read-only helper for downstream data layers (vulns / traffic / tasks): resolve the
     /// project id that owns `session_id`.
     ///
-    /// Uses `SessionMeta.project_id` when it points at an existing project; legacy sessions
-    /// without metadata or with a dangling project id fall back to the default project.
+    /// Uses `SessionMeta.project_id` when it points at an existing project. Legacy sessions
+    /// without metadata or without a project id fall back to the default project; an explicit
+    /// but dangling project id stays unattributed (`None`), matching the `/api/sessions` and
+    /// `/api/files/*` unattributed semantics.
     pub fn project_for_session(&self, session_dir: &Path, session_id: &str) -> Option<String> {
         if let Some(meta) = session_meta::load(session_dir, session_id) {
             if let Some(project_id) = meta.project_id {
-                if self.get(&project_id).is_some() {
-                    return Some(project_id);
-                }
+                return self.get(&project_id).map(|_| project_id);
             }
         }
         self.default_project_id()
@@ -334,7 +452,8 @@ impl ProjectStore {
         Ok(())
     }
 
-    /// Validate a partial update patch (only provided fields are checked).
+    /// Validate a partial update patch (only provided fields are checked). A blank `cwd`
+    /// resets the project to the server default working directory.
     pub fn validate_patch(patch: &ProjectPatch) -> Result<(), ProjectError> {
         if let Some(name) = &patch.name {
             validate_name(name)?;
@@ -346,7 +465,9 @@ impl ProjectStore {
             validate_color(color.as_deref())?;
         }
         if let Some(cwd) = &patch.cwd {
-            validate_cwd(cwd)?;
+            if !cwd.trim().is_empty() {
+                validate_cwd(cwd)?;
+            }
         }
         Ok(())
     }
@@ -472,7 +593,12 @@ impl ProjectStore {
             updated.color = validate_color(color.as_deref())?;
         }
         if let Some(cwd) = &patch.cwd {
-            updated.cwd = validate_cwd(cwd)?;
+            // Explicit blank / null cwd resets the project to the server default cwd.
+            updated.cwd = if cwd.trim().is_empty() {
+                String::new()
+            } else {
+                validate_cwd(cwd)?
+            };
         }
         updated.updated_at_ms = now_unix_ms().max(projects[index].updated_at_ms);
         let mut next = projects.clone();
@@ -1043,7 +1169,7 @@ mod tests {
             Some(default.id.as_str())
         );
 
-        // Dangling project id → default.
+        // Dangling explicit project id → unattributed (None), not the default project.
         let dangling = "s-dangling";
         let mut meta = session_meta::SessionMeta::fresh(
             dangling,
@@ -1052,8 +1178,18 @@ mod tests {
         );
         meta.project_id = Some("does-not-exist".into());
         session_meta::save(&session_dir, &meta).unwrap();
+        assert_eq!(store.project_for_session(&session_dir, dangling), None);
+        // Legacy meta without project_id still falls back to the default project.
+        let legacy = "s-legacy-no-project";
+        let legacy_meta = session_meta::SessionMeta::fresh(
+            legacy,
+            "t",
+            dir.path().to_string_lossy().into_owned(),
+        );
+        assert!(legacy_meta.project_id.is_none());
+        session_meta::save(&session_dir, &legacy_meta).unwrap();
         assert_eq!(
-            store.project_for_session(&session_dir, dangling).as_deref(),
+            store.project_for_session(&session_dir, legacy).as_deref(),
             Some(default.id.as_str())
         );
     }
@@ -1086,5 +1222,109 @@ mod tests {
         // Real write still succeeds.
         write_atomic(&path, b"{\"version\":2}").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"{\"version\":2}");
+    }
+
+    #[test]
+    fn validate_cwd_restricts_roots_and_rejects_system_or_symlink_escapes() {
+        let dir = TempDir::new("projects-cwd-roots");
+        let child = dir.path().join("child");
+        std::fs::create_dir_all(&child).unwrap();
+
+        // Temp subdirectory is allowed under the test build and returned trimmed.
+        assert_eq!(
+            validate_cwd(&format!("  {}  ", child.display())).unwrap(),
+            child.display().to_string()
+        );
+        assert!(validate_cwd_path(&child).is_ok());
+
+        // Filesystem root, relative paths, missing paths and files are rejected.
+        assert!(validate_cwd("/").is_err());
+        assert!(validate_cwd("relative/path").is_err());
+        assert!(validate_cwd(&dir.path().join("missing").to_string_lossy()).is_err());
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(validate_cwd(&file.to_string_lossy()).is_err());
+
+        // System directories are rejected even when they exist.
+        for system in ["/etc", "/usr", "/proc", "/root", "/tmp"] {
+            let path = Path::new(system);
+            if path.is_dir() {
+                assert!(
+                    validate_cwd(system).is_err(),
+                    "system directory {system} must be rejected"
+                );
+            }
+        }
+
+        // Paths outside the allowed roots (current dir + OXSY_ALLOWED_CWD_ROOTS) are rejected.
+        let roots = vec![dir.path().to_path_buf()];
+        assert!(is_within_allowed_roots(&child, &roots));
+        assert!(!is_within_allowed_roots(Path::new("/etc/nginx"), &roots));
+        assert!(!is_within_allowed_roots(&child, &[]));
+
+        // Parser supports colon- and semicolon-separated roots.
+        let parsed = parse_allowed_cwd_roots("/one:/two;/three");
+        assert_eq!(parsed.len(), 3, "{parsed:?}");
+        assert!(parsed.contains(&PathBuf::from("/one")));
+        assert!(parsed.contains(&PathBuf::from("/two")));
+        assert!(parsed.contains(&PathBuf::from("/three")));
+
+        // Current working directory subtree is always allowed (when not a forbidden root).
+        if let Ok(current) = std::env::current_dir() {
+            if let Ok(canonical) = std::fs::canonicalize(&current) {
+                if !is_forbidden_cwd_target(&canonical) {
+                    assert!(validate_cwd(&canonical.to_string_lossy()).is_ok());
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_cwd_rejects_symlink_escapes_outside_allowed_roots() {
+        use std::os::unix::fs::symlink;
+
+        if !Path::new("/etc").is_dir() {
+            return;
+        }
+        let dir = TempDir::new("projects-cwd-symlink");
+        let link = dir.path().join("etc-link");
+        symlink("/etc", &link).unwrap();
+        let err = validate_cwd(&link.to_string_lossy()).unwrap_err();
+        assert!(matches!(err, ProjectError::Validation(_)), "{err}");
+    }
+
+    #[test]
+    fn blank_cwd_patch_resets_project_to_server_default() {
+        let dir = TempDir::new("projects-cwd-reset");
+        let (session_dir, store) = make_store(&dir);
+        let default = store.ensure_initialized(dir.path()).unwrap();
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let created = store.create(&input("A", &other)).unwrap();
+
+        // Blank/whitespace patch is valid and resets cwd to "" (server default fallback).
+        assert!(ProjectStore::validate_patch(&ProjectPatch {
+            cwd: Some("  ".into()),
+            ..Default::default()
+        })
+        .is_ok());
+        let reset = store
+            .update(&created.id, &ProjectPatch { cwd: Some(String::new()), ..Default::default() })
+            .unwrap();
+        assert_eq!(reset.cwd, "");
+        assert_eq!(store.get(&created.id).unwrap().cwd, "");
+
+        // Invalid targets still fail validation.
+        assert!(matches!(
+            store.update(
+                &created.id,
+                &ProjectPatch { cwd: Some("/".into()), ..Default::default() }
+            ),
+            Err(ProjectError::Validation(_))
+        ));
+        assert_eq!(store.get(&created.id).unwrap().cwd, "");
+        assert_eq!(default.cwd, dir.path().to_string_lossy());
+        assert!(session_dir.join(PROJECTS_FILE_NAME).exists());
     }
 }

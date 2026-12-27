@@ -9,10 +9,11 @@
 //! findings into the pool's persistent [`crate::vulns::VulnStore`].
 
 use crate::browser::{BrowserPool, resolve_pool_for_tool};
-use crate::traffic::replay::{ReplayInput, execute_replay, parse_replay_input};
+use crate::traffic::replay::{ReplayCaller, ReplayInput, execute_replay, parse_replay_input};
 use crate::traffic::{
     BodyEncoding, TrafficBody, TrafficDetail, TrafficFilter, TrafficStore, base64_decode,
-    base64_encode, is_textual_mime,
+    base64_encode, is_textual_mime, redact_json_secrets, redact_secret_bytes, redact_secret_text,
+    redact_ws_payload, register_redaction_secrets, sanitize_captured_headers,
 };
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
 use crate::vulns::{
@@ -27,6 +28,73 @@ use std::sync::Arc;
 /// Resolve pool for tool call, honoring an explicit `pool` override when set.
 fn pool_for(tool_pool: &Option<Arc<BrowserPool>>, ctx: &ToolContext) -> Arc<BrowserPool> {
     resolve_pool_for_tool(tool_pool.as_ref(), ctx.tools.as_ref(), &ctx.cwd, &ctx.tool_output_dir)
+}
+
+fn ctx_project(ctx: &ToolContext) -> Option<String> {
+    ctx.project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+}
+
+fn ctx_session(ctx: &ToolContext) -> Option<String> {
+    ctx.session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn ctx_owner(ctx: &ToolContext) -> Option<String> {
+    ctx.caller_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Register the pool's configured `sensitive_data` values for in-store redaction and return the
+/// full active secret list (registered + env + pool).
+fn pool_secrets(pool: &BrowserPool) -> Vec<String> {
+    let extra: Vec<String> = pool
+        .base_config()
+        .sensitive_data
+        .values()
+        .filter(|v| !v.is_empty())
+        .cloned()
+        .collect();
+    if !extra.is_empty() {
+        register_redaction_secrets(extra.iter().cloned());
+    }
+    crate::traffic::merge_redaction_secrets(&extra)
+}
+
+/// Whether a traffic entry belongs to the caller's project scope. Unscoped callers (`None`) may
+/// access every entry; project-scoped callers only entries tagged with the exact same project.
+fn entry_in_caller_scope(
+    entry_project: Option<&str>,
+    caller_project: Option<&str>,
+) -> bool {
+    match caller_project {
+        None => true,
+        Some(caller) => {
+            entry_project.map(str::trim).filter(|p| !p.is_empty()) == Some(caller)
+        }
+    }
+}
+
+fn sanitize_output_headers(
+    headers: &std::collections::BTreeMap<String, String>,
+    secrets: &[String],
+) -> serde_json::Value {
+    let mut map = sanitize_captured_headers(headers.clone());
+    for value in map.values_mut() {
+        if secrets.iter().any(|s| !s.is_empty() && value.contains(s.as_str())) {
+            *value = redact_secret_text(value, secrets);
+        }
+    }
+    json!(map)
 }
 
 // ---------------------------------------------------------------------------
@@ -57,7 +125,8 @@ impl Tool for TrafficQueryTool {
         "Query captured browser/replay HTTP traffic (Burp-style traffic store). Filters (all optional): \
 `method` (exact, case-insensitive), `status` (HTTP status code integer), `host` (substring), `url_contains` \
 (substring of url/path/method/host; `q` also accepted), `session_id` (exact session id), `project_id` \
-(defaults to the caller's project scope), `owner` (exact caller/agent id), `source` (browser|repeater|agent), \
+(caller's project scope; when the caller is project-scoped this filter is fixed to the caller's project and \
+cannot be widened), `owner` (exact caller/agent id), `source` (browser|repeater|agent), \
 `limit` (default 50, max 500). Returns newest-first compact summary lines (one JSON object per line); \
 when more entries match than `limit`, the header reports how many were skipped. \
 Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to resend/modify a request."
@@ -112,26 +181,23 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
             return Ok(ToolResult::error(e));
         }
         let pool = pool_for(&self.pool, ctx);
+        let secrets = pool_secrets(&pool);
         let limit = input
             .get("limit")
             .and_then(Value::as_u64)
             .unwrap_or(50)
             .clamp(1, 500) as usize;
-        // Project scope: explicit input wins, otherwise default to the caller's project so
-        // project-scoped agents do not see traffic from other projects.
-        let project_id = input
-            .get("project_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                ctx.project_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .map(str::to_string)
-            });
+        // Project scope: a project-scoped caller's `ctx.project_id` is a hard filter that the
+        // model cannot widen with an explicit `project_id`; unscoped callers may filter freely.
+        let caller_project = ctx_project(ctx);
+        let project_id = caller_project.clone().or_else(|| {
+            input
+                .get("project_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+        });
         let filter = TrafficFilter {
             since: None,
             limit: usize::MAX,
@@ -144,7 +210,7 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
                 .or_else(|| input.get("q").and_then(Value::as_str))
                 .map(str::to_string),
             session_id: input.get("session_id").and_then(Value::as_str).map(str::to_string),
-            project_id,
+            project_id: project_id.clone(),
             unassigned: false,
             owner: input.get("owner").and_then(Value::as_str).map(str::to_string),
             source: input.get("source").and_then(Value::as_str).map(str::to_string),
@@ -154,12 +220,14 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
         let skipped = total_matches.saturating_sub(limit);
         entries.truncate(limit);
 
-        // One snapshot of all annotations, then per-entry lookup (primary or related traffic id).
+        // One snapshot of annotations scoped to the same project, then per-entry lookup
+        // (primary or related traffic id). Never pulls annotations from other projects.
         let vulns: Vec<VulnRecord> = if entries.is_empty() {
             Vec::new()
         } else {
             pool.vuln_store()
                 .list(&VulnFilter {
+                    project_id: project_id.clone(),
                     limit: usize::MAX,
                     ..Default::default()
                 })
@@ -209,6 +277,7 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
             if !annotations.is_empty() {
                 compact["annotations"] = json!(annotations);
             }
+            redact_json_secrets(&mut compact, &secrets);
             out.push('\n');
             out.push_str(&compact.to_string());
         }
@@ -322,12 +391,25 @@ Frame lists are still truncated for context size."
             .clamp(1, MAX_BODY_LIMIT as u64) as usize;
         let which = input.get("which").and_then(Value::as_str).unwrap_or("both");
         let pool = pool_for(&self.pool, ctx);
+        let secrets = pool_secrets(&pool);
+        let caller_project = ctx_project(ctx);
         let Some(detail) = pool.traffic_store().get(id) else {
             return Ok(ToolResult::error(format!("traffic entry {id} not found"))
                 .with_summary(format!("traffic_get → {id} not found")));
         };
-        let annotations = pool.vuln_store().list_for_traffic(id);
-        let text = format_detail_for_model(&detail, body_offset, body_limit, which, &annotations);
+        // Ownership check: a project-scoped caller can only read entries tagged with the same
+        // project (mismatched or unattributed entries are reported as not found).
+        if !entry_in_caller_scope(detail.summary.project_id.as_deref(), caller_project.as_deref()) {
+            return Ok(ToolResult::error(format!("traffic entry {id} not found"))
+                .with_summary(format!("traffic_get → {id} not found")));
+        }
+        let annotations: Vec<VulnRecord> = pool
+            .vuln_store()
+            .list_for_traffic(id)
+            .into_iter()
+            .filter(|v| entry_in_caller_scope(v.project_id.as_deref(), caller_project.as_deref()))
+            .collect();
+        let text = format_detail_for_model(&detail, body_offset, body_limit, which, &annotations, &secrets);
         Ok(ToolResult::ok(text).with_summary(format!("traffic_get → #{id}")))
     }
 }
@@ -406,14 +488,19 @@ fn format_body_block(
     offset: usize,
     limit: usize,
     included: bool,
+    secrets: &[String],
 ) -> Value {
-    let stored: Vec<u8> = match r.body.as_deref() {
+    let mut stored: Vec<u8> = match r.body.as_deref() {
         Some(s) => match r.body_encoding {
             BodyEncoding::Base64 => base64_decode(s).unwrap_or_else(|_| s.as_bytes().to_vec()),
             BodyEncoding::Text => s.as_bytes().to_vec(),
         },
         None => Vec::new(),
     };
+    // Second-pass secret redaction on output (covers captures stored before secrets were known).
+    if !secrets.is_empty() && !stored.is_empty() {
+        redact_secret_bytes(&mut stored, secrets);
+    }
     let has_body = r.body.is_some();
     let total = stored.len();
     let mut fields = if !included {
@@ -463,7 +550,7 @@ fn format_body_block(
         };
         let start_limit = offset.min(total);
         let end_limit = offset.saturating_add(limit).min(total);
-        let (body_out, returned_len, encoding_out, start, end) = if text_mode {
+        let (body_out, _returned_len, encoding_out, start, end) = if text_mode {
             let text = std::str::from_utf8(&stored).unwrap_or("");
             let mut start = start_limit;
             while start < total && !text.is_char_boundary(start) {
@@ -482,7 +569,9 @@ fn format_body_block(
             (base64_encode(raw), raw.len(), "base64", start_limit, end_limit)
         };
         let next = if end < total { Some(end) } else { None };
-        let truncated = returned_len < total || r.body_truncated;
+        // `body_truncated` reflects capture truncation only; pagination is reported through
+        // `next_body_offset` / `body_hint`, not as a truncated capture flag.
+        let truncated = r.body_truncated;
         let hint = make_body_hint(
             label,
             total,
@@ -498,7 +587,7 @@ fn format_body_block(
             "body": body_out,
             "body_encoding": encoding_out,
             "body_truncated": truncated,
-            "body_offset": offset,
+            "body_offset": start,
             "body_limit": limit,
             "body_total_bytes": total,
             "body_unavailable": r.body_unavailable,
@@ -507,7 +596,7 @@ fn format_body_block(
             "body_hint": hint,
         })
     };
-    fields["headers"] = json!(r.headers);
+    fields["headers"] = sanitize_output_headers(&r.headers, secrets);
     fields
 }
 
@@ -517,12 +606,13 @@ fn format_detail_for_model(
     body_limit: usize,
     which: &str,
     annotations: &[VulnRecord],
+    secrets: &[String],
 ) -> String {
     let include_request = which != "response";
     let include_response = which != "request";
     let mut req_v = Value::Null;
     if let Some(r) = &d.request {
-        req_v = format_body_block("Request", r, None, body_offset, body_limit, include_request);
+        req_v = format_body_block("Request", r, None, body_offset, body_limit, include_request, secrets);
     }
     let mut res_v = Value::Null;
     if let Some(r) = &d.response {
@@ -533,6 +623,7 @@ fn format_detail_for_model(
             body_offset,
             body_limit,
             include_response,
+            secrets,
         );
     }
     let frames_v = if d.frames.is_empty() {
@@ -546,7 +637,10 @@ fn format_detail_for_model(
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
-            .map(|f| json!({"time": f.time, "direction": f.direction, "opcode": f.opcode, "data": cut_chars(&f.data, 500)}))
+            .map(|f| {
+                let data = redact_ws_payload(&f.data, f.opcode, secrets);
+                json!({"time": f.time, "direction": f.direction, "opcode": f.opcode, "data": cut_chars(&data, 500)})
+            })
             .collect();
         json!(frames)
     };
@@ -562,7 +656,7 @@ fn format_detail_for_model(
     } else {
         json!(hints.join(" "))
     };
-    let out = json!({
+    let mut out = json!({
         "id": d.summary.id,
         "url": d.summary.url,
         "method": d.summary.method,
@@ -589,6 +683,7 @@ fn format_detail_for_model(
         "frames": frames_v,
         "annotations": annotations,
     });
+    redact_json_secrets(&mut out, secrets);
     serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
 }
 
@@ -868,42 +963,35 @@ replay or both (default both links the original and replay entries)."
             Ok(p) => p,
             Err(e) => return Ok(ToolResult::error(format!("traffic_replay: {}", e.message))),
         };
-        // URL-only (or otherwise unattributed) replays belong to the calling agent session so
-        // the stored repeater entry is visible to session-scoped traffic/sitemap views.
-        if parsed.session_id.is_none() {
-            parsed.session_id = ctx
-                .session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+        let caller_project = ctx_project(ctx);
+        let caller_session = ctx_session(ctx);
+        let caller_owner = ctx_owner(ctx);
+        // Caller identity comes from ToolContext and is never overridable by model input.
+        if caller_project.is_some() {
+            parsed.project_id = caller_project.clone();
         }
-        // Replay traffic is attributed to the calling agent's project (explicit input wins).
-        if parsed.project_id.is_none() {
-            parsed.project_id = ctx
-                .project_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+        if caller_session.is_some() {
+            parsed.session_id = caller_session.clone();
         }
-        // Replays performed by an agent are owned by that caller (explicit input wins).
-        if parsed.owner.is_none() {
-            parsed.owner = ctx
-                .caller_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+        if caller_owner.is_some() {
+            parsed.owner = caller_owner.clone();
         }
+        let caller = ReplayCaller {
+            project_id: caller_project.clone(),
+            session_id: caller_session.clone(),
+            owner: caller_owner.clone(),
+        };
         let annotation = match parse_replay_annotate(&input) {
             Ok(a) => a,
             Err(e) => return Ok(ToolResult::error(e)),
         };
         let pool = pool_for(&self.pool, ctx);
-        match execute_replay(&pool, &parsed).await {
+        let secrets = pool_secrets(&pool);
+        match execute_replay(&pool, &parsed, &caller).await {
             Ok(res) => {
-                let mut text = serde_json::to_string_pretty(&res.response_json).unwrap_or_default();
+                let mut response_json = res.response_json;
+                redact_json_secrets(&mut response_json, &secrets);
+                let mut text = serde_json::to_string_pretty(&response_json).unwrap_or_default();
                 let header = if res.entry_id == 0 {
                     format!(
                         "Replay completed (traffic storage disabled or id space exhausted; not recorded; replayed_from: {})\n",
@@ -1014,8 +1102,7 @@ replay or both (default both links the original and replay entries)."
                         traffic_id: primary,
                         related_traffic_ids: related,
                         session_id,
-                        project_id: ctx
-                            .project_id
+                        project_id: caller_project
                             .clone()
                             .or_else(|| snapshot.project_id.clone()),
                         owner,
@@ -1215,6 +1302,8 @@ with a negative result, and `suspected` when evidence is unclear."
             Err(e) => return Ok(ToolResult::error(e)),
         };
         let pool = pool_for(&self.pool, ctx);
+        let _ = pool_secrets(&pool);
+        let caller_project = ctx_project(ctx);
         let (snapshot, new, poc_is_auto) = match obj.get("traffic_id").and_then(Value::as_u64) {
             Some(traffic_id) => {
                 let Some(detail) = pool.traffic_store().get(traffic_id) else {
@@ -1224,6 +1313,40 @@ record a finding verified outside the traffic store"
                     ))
                     .with_summary(format!("traffic_annotate → traffic #{traffic_id} not found")));
                 };
+                // Project ownership: a project-scoped caller may only annotate entries owned by
+                // the same project; mismatched/unattributed entries look like "not found".
+                if !entry_in_caller_scope(
+                    detail.summary.project_id.as_deref(),
+                    caller_project.as_deref(),
+                ) {
+                    return Ok(ToolResult::error(format!(
+                        "traffic entry {traffic_id} not found — omit traffic_id and pass url to \
+record a finding verified outside the traffic store"
+                    ))
+                    .with_summary(format!("traffic_annotate → traffic #{traffic_id} not found")));
+                }
+                if let Some(caller) = caller_project.as_deref() {
+                    for related_id in &fields.related_traffic_ids {
+                        if let Some(related) = pool.traffic_store().get(*related_id) {
+                            let related_project = related
+                                .summary
+                                .project_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|p| !p.is_empty());
+                            if let Some(related_project) = related_project
+                                && related_project != caller
+                            {
+                                return Ok(ToolResult::error(format!(
+                                    "traffic_annotate: related traffic entry {related_id} belongs to another project and cannot be linked"
+                                ))
+                                .with_summary(format!(
+                                    "traffic_annotate → related #{related_id} cross-project"
+                                )));
+                            }
+                        }
+                    }
+                }
                 let snapshot = TrafficSnapshot::from_detail(&detail);
                 let auto_poc = repro_poc_from_detail(&detail);
                 let poc_is_auto = fields.poc.is_none();
@@ -1236,11 +1359,15 @@ record a finding verified outside the traffic store"
                         .clone()
                         .filter(|s| !s.trim().is_empty())
                         .or_else(|| ctx.session_id.clone()),
-                    project_id: detail
-                        .summary
-                        .project_id
+                    project_id: caller_project
                         .clone()
-                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            detail
+                                .summary
+                                .project_id
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                        })
                         .or_else(|| ctx.project_id.clone()),
                     owner: detail
                         .summary
@@ -1650,7 +1777,10 @@ mod tests {
         assert_eq!(v["response"]["body_limit"], 8192);
         assert_eq!(v["response"]["body_total_bytes"], 9000);
         assert_eq!(v["response"]["body_unavailable"], false);
-        assert_eq!(v["response"]["body_truncated"], true);
+        assert_eq!(
+            v["response"]["body_truncated"], false,
+            "pagination is not capture truncation"
+        );
         assert_eq!(v["response"]["next_body_offset"], 8192);
         let first = v["response"]["body"].as_str().unwrap().to_string();
         assert_eq!(first.len(), 8192);
@@ -1682,7 +1812,7 @@ mod tests {
         let v: Value = serde_json::from_str(&res.content).unwrap();
         assert_eq!(v["response"]["body_encoding"], "base64");
         assert_eq!(v["response"]["body_total_bytes"], 10_240);
-        assert_eq!(v["response"]["body_truncated"], true);
+        assert_eq!(v["response"]["body_truncated"], false);
         assert_eq!(v["response"]["next_body_offset"], 8192);
         assert_eq!(v["body_bytes"], 10_240);
         assert_eq!(v["wire_bytes"], 10_240);
@@ -1738,6 +1868,21 @@ mod tests {
         assert!(req_hint.contains("explicit `body`"), "{req_hint}");
         assert!(v["body_hint"].as_str().unwrap().contains("incomplete"), "{}", v["body_hint"]);
 
+        // Capture-truncated bodies keep `body_truncated: true` even on a full page.
+        store.handle_notification(&json!({
+            "key": "captrunc", "phase": "response",
+            "response": {
+                "status": 200, "body": "abcdef", "body_encoding": "text",
+                "body_truncated": true, "encoded_data_length": 10,
+                "mime": "text/plain", "headers": {}
+            }
+        }));
+        let res_trunc = g.call(json!({"id": 6, "body_limit": 65536}), &ctx).await.unwrap();
+        let vt: Value = serde_json::from_str(&res_trunc.content).unwrap();
+        assert_eq!(vt["response"]["body"], "abcdef");
+        assert_eq!(vt["response"]["body_truncated"], true, "capture truncation flag preserved");
+        assert_eq!(vt["response"]["next_body_offset"], Value::Null);
+
         // `which` selects a single side and omits the other body.
         let res = g.call(json!({"id": 2, "which": "response"}), &ctx).await.unwrap();
         let v: Value = serde_json::from_str(&res.content).unwrap();
@@ -1792,12 +1937,23 @@ mod tests {
             match v["response"]["next_body_offset"].as_u64() {
                 Some(next) => offset = next,
                 None => {
-                    assert_eq!(v["response"]["body_truncated"], true);
+                    assert_eq!(v["response"]["body_truncated"], false);
                     break;
                 }
             }
         }
         assert_eq!(collected, body);
+        // An unaligned request offset is reported as the actual aligned start of the returned
+        // bytes (not the requested offset).
+        let res = g
+            .call(json!({"id": 1, "body_offset": 1, "body_limit": 6}), &ctx)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(v["response"]["body"], "好");
+        assert_eq!(v["response"]["body_offset"], 3, "aligned start byte offset");
+        assert_eq!(v["response"]["next_body_offset"], 6);
+        assert_eq!(v["response"]["body_truncated"], false);
     }
 
     #[test]
@@ -1869,7 +2025,7 @@ mod tests {
         assert_eq!(base64_decode(orig_req.body.as_deref().unwrap()).unwrap(), raw);
 
         let input = parse_replay_input(&json!({"id": 1})).unwrap();
-        let ok = execute_replay(&pool, &input).await.unwrap();
+        let ok = execute_replay(&pool, &input, &ReplayCaller::default()).await.unwrap();
         assert_eq!(ok.replayed_from, Some(1));
         assert_eq!(ok.entry_id, 2);
         let captured = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
@@ -1931,7 +2087,7 @@ mod tests {
         }));
 
         // Inheriting an unavailable body is rejected with a clear message.
-        let err = execute_replay(&pool, &parse_replay_input(&json!({"id": 1})).unwrap())
+        let err = execute_replay(&pool, &parse_replay_input(&json!({"id": 1})).unwrap(), &ReplayCaller::default())
             .await
             .unwrap_err();
         assert_eq!(err.status, 400);
@@ -1942,11 +2098,11 @@ mod tests {
         );
         // Explicit `body: null` (Some(None)) is an intentional override -> allowed.
         let input = parse_replay_input(&json!({"id": 1, "body": null})).unwrap();
-        let ok_null = execute_replay(&pool, &input).await.unwrap();
+        let ok_null = execute_replay(&pool, &input, &ReplayCaller::default()).await.unwrap();
         assert_eq!(ok_null.replayed_from, Some(1));
 
         // Inheriting a truncated body is rejected unless explicit body is provided.
-        let err = execute_replay(&pool, &parse_replay_input(&json!({"id": 2})).unwrap())
+        let err = execute_replay(&pool, &parse_replay_input(&json!({"id": 2})).unwrap(), &ReplayCaller::default())
             .await
             .unwrap_err();
         assert_eq!(err.status, 400);
@@ -1957,11 +2113,11 @@ mod tests {
         );
         // Explicit body override for the unavailable entry succeeds and fixes Content-Length.
         let input = parse_replay_input(&json!({"id": 1, "body": "hello!"})).unwrap();
-        let ok_override = execute_replay(&pool, &input).await.unwrap();
+        let ok_override = execute_replay(&pool, &input, &ReplayCaller::default()).await.unwrap();
         assert_eq!(ok_override.replayed_from, Some(1));
         // Explicit body override for the truncated entry succeeds.
         let input = parse_replay_input(&json!({"id": 2, "body": "fixed"})).unwrap();
-        let ok_fixed = execute_replay(&pool, &input).await.unwrap();
+        let ok_fixed = execute_replay(&pool, &input, &ReplayCaller::default()).await.unwrap();
         assert_eq!(ok_fixed.replayed_from, Some(2));
 
         let captured = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
@@ -2003,7 +2159,7 @@ mod tests {
                 "timestamp_ms": 1
             }
         }));
-        let err = execute_replay(&pool, &parse_replay_input(&json!({"id": 1})).unwrap())
+        let err = execute_replay(&pool, &parse_replay_input(&json!({"id": 1})).unwrap(), &ReplayCaller::default())
             .await
             .unwrap_err();
         assert_eq!(err.status, 400);
@@ -2028,7 +2184,7 @@ mod tests {
                 "body_truncated": false, "timestamp_ms": 2
             }
         }));
-        let err = execute_replay(&pool, &parse_replay_input(&json!({"id": 2})).unwrap())
+        let err = execute_replay(&pool, &parse_replay_input(&json!({"id": 2})).unwrap(), &ReplayCaller::default())
             .await
             .unwrap_err();
         assert_eq!(err.status, 400);
@@ -2045,7 +2201,7 @@ mod tests {
                 "body": null, "body_truncated": false, "timestamp_ms": 3
             }
         }));
-        let err = execute_replay(&pool, &parse_replay_input(&json!({"id": 3})).unwrap())
+        let err = execute_replay(&pool, &parse_replay_input(&json!({"id": 3})).unwrap(), &ReplayCaller::default())
             .await
             .unwrap_err();
         assert_eq!(err.status, 400);
@@ -2076,7 +2232,7 @@ mod tests {
                 "body": null, "timestamp_ms": 5
             }
         }));
-        let ok = execute_replay(&pool, &parse_replay_input(&json!({"id": 4})).unwrap())
+        let ok = execute_replay(&pool, &parse_replay_input(&json!({"id": 4})).unwrap(), &ReplayCaller::default())
             .await
             .unwrap();
         assert_eq!(ok.replayed_from, Some(4));
@@ -2085,6 +2241,7 @@ mod tests {
         let ok_partial = execute_replay(
             &pool,
             &parse_replay_input(&json!({"id": 1, "body": "override!"})).unwrap(),
+            &ReplayCaller::default(),
         )
         .await
         .unwrap();
@@ -2094,13 +2251,14 @@ mod tests {
         let ok_old = execute_replay(
             &pool,
             &parse_replay_input(&json!({"id": 2, "body": "fixed"})).unwrap(),
+            &ReplayCaller::default(),
         )
         .await
         .unwrap();
         assert_eq!(ok_old.replayed_from, Some(2));
 
         // 7) GET with no body and no Content-Length is unaffected.
-        let ok_get = execute_replay(&pool, &parse_replay_input(&json!({"id": 5})).unwrap())
+        let ok_get = execute_replay(&pool, &parse_replay_input(&json!({"id": 5})).unwrap(), &ReplayCaller::default())
             .await
             .unwrap();
         assert_eq!(ok_get.replayed_from, Some(5));
@@ -2147,7 +2305,7 @@ mod tests {
         // URL-only replay inherits the calling agent's session id.
         let res = tool.call(json!({"url": url, "method": "GET"}), &ctx).await.unwrap();
         assert!(!res.is_error, "{}", res.content);
-        // An explicit input session_id still wins over the context default.
+        // A model-supplied session_id cannot override the caller context session.
         let res2 = tool
             .call(json!({"url": url, "method": "GET", "session_id": "explicit-sess"}), &ctx)
             .await
@@ -2158,7 +2316,11 @@ mod tests {
         assert_eq!(rows.len(), 2);
         let row = |id: u64| rows.iter().find(|r| r.id == id).unwrap();
         assert_eq!(row(1).session_id.as_deref(), Some("agent-session-42"));
-        assert_eq!(row(2).session_id.as_deref(), Some("explicit-sess"));
+        assert_eq!(
+            row(2).session_id.as_deref(),
+            Some("agent-session-42"),
+            "caller session_id is not overridable by model input"
+        );
         // Replay entries carry the calling agent's project (no explicit project input).
         assert_eq!(row(1).project_id.as_deref(), Some("proj-replay"));
         assert_eq!(row(2).project_id.as_deref(), Some("proj-replay"));
@@ -2221,7 +2383,7 @@ mod tests {
     #[tokio::test]
     async fn annotate_tool_records_snapshot_upserts_and_reports_missing_traffic() {
         let (store, pool) = make_pool(BrowserPolicyConfig::default());
-        store.handle_notification_tagged(
+        store.handle_notification_for_project(
             &json!({
                 "key": "a1", "phase": "request", "owner": "main",
                 "request": {
@@ -2231,6 +2393,7 @@ mod tests {
             }),
             Some("sess-9"),
             Some("inst"),
+            Some("proj-ctx"),
         );
         store.handle_notification(&json!({
             "key": "a1", "phase": "response",
@@ -2241,11 +2404,16 @@ mod tests {
             }
         }));
         let id = store.query(&TrafficFilter::default())[0].id;
-        // Untagged entry so session/owner fall back to the tool context.
-        store.handle_notification(&json!({
-            "key": "a2", "phase": "request",
-            "request": {"method": "GET", "url": "http://plain.test/x", "headers": {}, "timestamp_ms": 2}
-        }));
+        // Untagged session/owner Fields so session/owner fall back to the tool context.
+        store.handle_notification_for_project(
+            &json!({
+                "key": "a2", "phase": "request",
+                "request": {"method": "GET", "url": "http://plain.test/x", "headers": {}, "timestamp_ms": 2}
+            }),
+            None,
+            None,
+            Some("proj-ctx"),
+        );
         let plain_id = store.query(&TrafficFilter::default())[0].id;
 
         let dir = TempDir::new("annotate-tool");
@@ -2440,7 +2608,7 @@ mod tests {
                     "method": "POST",
                     "category": "sqli",
                     "verdict": "confirmed",
-                    "param": "ID",
+                    "param": "id",
                     "poc": explicit_poc,
                     "note": "re-verified"
                 }),
@@ -2788,14 +2956,15 @@ mod tests {
         let policy = BrowserPolicyConfig { block_private: false, ..Default::default() };
         let (store, pool) = make_pool(policy);
         let url = format!("http://127.0.0.1:{port}/attr");
-        // Original entry attributed to sess-orig / orig-owner.
-        store.handle_notification_tagged(
+        // Original entry attributed to proj-ctx / sess-orig / orig-owner.
+        store.handle_notification_for_project(
             &json!({
                 "key": "orig-attr", "phase": "request", "owner": "orig-owner",
                 "request": {"method": "GET", "url": url, "headers": {}, "timestamp_ms": 1}
             }),
             Some("sess-orig"),
             Some("inst"),
+            Some("proj-ctx"),
         );
         store.handle_notification(&json!({
             "key": "orig-attr", "phase": "response",
@@ -2980,10 +3149,11 @@ mod tests {
         assert!(!res.content.contains("b.test/two"), "{}", res.content);
         assert!(res.content.contains("\"project_id\":\"proj-a\""), "{}", res.content);
 
-        // Explicit project_id overrides the caller project.
+        // Explicit project_id from the model cannot widen the caller's project scope.
         let res_b = q.call(json!({"project_id": "proj-b"}), &ctx).await.unwrap();
-        assert!(res_b.content.contains("Found 1 matching traffic entries"), "{}", res_b.content);
-        assert!(res_b.content.contains("b.test/two"), "{}", res_b.content);
+        assert!(res_b.content.contains("Found 2 matching traffic entries"), "{}", res_b.content);
+        assert!(res_b.content.contains("a.test/one") && res_b.content.contains("a.test/three"));
+        assert!(!res_b.content.contains("b.test/two"), "{}", res_b.content);
 
         // Truncation by `limit` reports skipped count in header + summary.
         let res_lim = q.call(json!({"limit": 1}), &ctx).await.unwrap();
@@ -3150,5 +3320,142 @@ mod tests {
         assert_eq!(store.len(), 1, "followed redirect records one repeater entry");
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn traffic_tools_enforce_project_scope_and_redact_get_output() {
+        let (store, pool) = make_pool(BrowserPolicyConfig::default());
+        let secret = "{{SECRET_zt6fby6k}}".to_string();
+        register_redaction_secrets([secret.clone()]);
+        store.handle_notification_for_project(
+            &json!({
+                "key": "pa", "phase": "request",
+                "request": {
+                    "method": "POST", "url": "http://a.test/login",
+                    "headers": {"Cookie": "c=v1", "Authorization": "Bearer tok", "X-Api-Key": "k1", "X-Trace": "1"},
+                    "body": format!("pass={secret}"), "body_encoding": "text", "timestamp_ms": 1
+                }
+            }),
+            Some("s1"), Some("i"), Some("proj-a"),
+        );
+        store.handle_notification(&json!({
+            "key": "pa", "phase": "response",
+            "response": {
+                "status": 200, "status_text": "OK", "mime": "text/plain",
+                "headers": {"Set-Cookie": "sid=server"},
+                "body": base64_encode(format!("echo-{secret}").as_bytes()),
+                "body_encoding": "base64", "body_truncated": false, "encoded_data_length": 10
+            }
+        }));
+        store.handle_notification_for_project(
+            &json!({
+                "key": "pb", "phase": "request",
+                "request": {"method": "GET", "url": "http://b.test/secret", "headers": {}, "timestamp_ms": 2}
+            }),
+            Some("s2"), Some("i"), Some("proj-b"),
+        );
+        store.handle_notification(&json!({
+            "key": "loose", "phase": "request",
+            "request": {"method": "GET", "url": "http://loose.test/x", "headers": {}, "timestamp_ms": 3}
+        }));
+        let rows = store.query(&TrafficFilter::default());
+        let id_a = rows.iter().find(|s| s.key == "pa").unwrap().id;
+        let id_b = rows.iter().find(|s| s.key == "pb").unwrap().id;
+        let id_loose = rows.iter().find(|s| s.key == "loose").unwrap().id;
+
+        // Write an annotation on project B's entry directly to verify query/get never leak it.
+        let snapshot_b = TrafficSnapshot::from_detail(&store.get(id_b).unwrap());
+        pool.vuln_store()
+            .add_or_update(
+                NewVuln {
+                    traffic_id: id_b,
+                    category: "sqli".into(),
+                    verdict: "confirmed".into(),
+                    note: Some("project-b-finding".into()),
+                    project_id: Some("proj-b".into()),
+                    ..Default::default()
+                },
+                snapshot_b,
+            )
+            .unwrap();
+
+        let dir = TempDir::new("traffic-tools-scope");
+        let mut ctx_a = dir.ctx();
+        ctx_a.project_id = Some("proj-a".into());
+        let q = TrafficQueryTool::with_pool(pool.clone());
+        let g = TrafficGetTool::with_pool(pool.clone());
+        let a = TrafficAnnotateTool::with_pool(pool.clone());
+        let r = TrafficReplayTool::with_pool(pool.clone());
+
+        // Query: explicit project_id B cannot widen the caller's project scope; annotations from
+        // project B never appear.
+        let res = q.call(json!({"project_id": "proj-b"}), &ctx_a).await.unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        assert!(res.content.contains("Found 1 matching traffic entries"), "{}", res.content);
+        assert!(res.content.contains("a.test/login"), "{}", res.content);
+        assert!(!res.content.contains("b.test/secret"), "{}", res.content);
+        assert!(!res.content.contains("project-b-finding"), "{}", res.content);
+        assert!(!res.content.contains(&secret), "{}", res.content);
+
+        // Get: mismatched project and unattributed entries both look like not found.
+        for id in [id_b, id_loose] {
+            let got = g.call(json!({"id": id}), &ctx_a).await.unwrap();
+            assert!(got.is_error, "id {id} must be hidden: {}", got.content);
+            assert!(got.content.contains("not found"), "{}", got.content);
+        }
+        // Own project entry: headers masked, body secret redacted, annotations limited to project.
+        let got = g.call(json!({"id": id_a}), &ctx_a).await.unwrap();
+        assert!(!got.is_error, "{}", got.content);
+        let v: Value = serde_json::from_str(&got.content).unwrap();
+        let req_headers = &v["request"]["headers"];
+        assert_eq!(req_headers["Cookie"], crate::traffic::REDACTED_HEADER_VALUE);
+        assert_eq!(req_headers["Authorization"], crate::traffic::REDACTED_HEADER_VALUE);
+        assert_eq!(req_headers["X-Api-Key"], crate::traffic::REDACTED_HEADER_VALUE);
+        assert_eq!(req_headers["X-Trace"], "1");
+        assert_eq!(v["response"]["headers"]["Set-Cookie"], crate::traffic::REDACTED_HEADER_VALUE);
+        assert!(!got.content.contains(&secret), "secret leaked through traffic_get: {}", got.content);
+        assert!(!got.content.contains("c=v1") && !got.content.contains("Bearer tok"));
+        assert!(got.content.contains("***"), "{}", got.content);
+
+        // Annotate: cross-project traffic_id and unattributed entries are rejected as not found;
+        // own entry works.
+        let denied = a
+            .call(
+                json!({"traffic_id": id_b, "category": "sqli", "verdict": "not_vulnerable"}),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(denied.is_error && denied.content.contains("not found"), "{}", denied.content);
+        let denied_loose = a
+            .call(
+                json!({"traffic_id": id_loose, "category": "sqli", "verdict": "not_vulnerable"}),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(denied_loose.is_error && denied_loose.content.contains("not found"), "{}", denied_loose.content);
+        let ok = a
+            .call(
+                json!({"traffic_id": id_a, "category": "xss", "verdict": "suspected"}),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(!ok.is_error, "{}", ok.content);
+        let ok_json: Value = serde_json::from_str(&ok.content).unwrap();
+        assert_eq!(ok_json["vuln"]["project_id"], "proj-a");
+
+        // Replay by id: project B / unattributed entries denied before any outbound request;
+        // the model cannot override the caller project_id/session_id.
+        for bad_id in [id_b, id_loose] {
+            let res = r
+                .call(json!({"id": bad_id, "project_id": "proj-b", "session_id": "other"}), &ctx_a)
+                .await
+                .unwrap();
+            assert!(res.is_error, "id {bad_id}: {}", res.content);
+            assert!(res.content.contains("403") && res.content.contains("cross-project"), "{}", res.content);
+            assert!(!res.content.contains("127.0.0.1"), "{}", res.content);
+        }
     }
 }

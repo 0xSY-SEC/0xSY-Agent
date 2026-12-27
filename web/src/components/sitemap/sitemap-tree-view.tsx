@@ -82,6 +82,10 @@ export interface SitemapTreeViewProps extends SitemapTreeSelectionProps {
   /** Resolved project scope forwarded to `/api/sitemap/tree|children` (`null` = all projects). */
   projectId?: string | null;
   refreshKey?: number | string;
+  /** Hide third-party CDN scripts in the "按 JS 文件" tree (default true). */
+  hideThirdParty?: boolean;
+  /** Reports the active sub-view ("按目录" / "按 JS 文件") so the parent can show matching filters. */
+  onTreeByChange?: (treeBy: "dir" | "js") => void;
 }
 
 export interface SitemapPathListProps extends SitemapTreeSelectionProps {
@@ -711,12 +715,14 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
     query,
     onlyHidden,
     includeAssets,
+    hideThirdParty = true,
     projectId = null,
     refreshKey = 0,
     selectedIds,
     onOpenDetail,
     onToggleSelect,
     onNodesLoaded,
+    onTreeByChange,
     selectedCount = 0,
     sending = false,
     onSendSelected,
@@ -740,6 +746,10 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
   const [scriptsLoading, setScriptsLoading] = React.useState(false);
   const [scriptsLoadingMore, setScriptsLoadingMore] = React.useState(false);
   const [scriptsError, setScriptsError] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    onTreeByChange?.(treeBy);
+  }, [treeBy, onTreeByChange]);
 
   const genRef = React.useRef(0);
   const mountedRef = React.useRef(true);
@@ -875,7 +885,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
           limit: SCRIPT_PAGE_SIZE,
           source,
           include_assets: includeAssets,
-          hide_third_party: true,
+          hide_third_party: hideThirdParty,
           project_id: projectId,
         });
         if (!mountedRef.current || gen !== genRef.current) return;
@@ -887,7 +897,9 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
           offset: res.offset,
           limit: res.limit,
           hasMore: res.has_more,
-          nextOffset: res.next_offset > res.offset ? res.next_offset : res.offset + nodes.length,
+          // Use the received page's offset + page node count (not the accumulated merged list
+          // length) when the backend omits next_offset, otherwise pagination skips items.
+          nextOffset: res.next_offset > res.offset ? res.next_offset : res.offset + res.nodes.length,
         };
         scriptsRef.current = nextPage;
         setScriptsPage(nextPage);
@@ -905,7 +917,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
         }
       }
     },
-    [browserInstance, siteOrigin, source, includeAssets, projectId, reportNodeList],
+    [browserInstance, siteOrigin, source, includeAssets, hideThirdParty, projectId, reportNodeList],
   );
 
   React.useEffect(() => {
@@ -1242,7 +1254,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
       data-browser-instance={browserInstance}
       data-site={siteOrigin}
       data-rows={rowCount}
-      className="flex h-full min-h-0 flex-col bg-background"
+      className="flex h-full min-h-0 flex-col"
     >
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b bg-muted/20 px-2.5 py-1.5 text-[11px]">
         <Globe className="size-3.5 shrink-0 text-emerald-500" />
@@ -1784,7 +1796,7 @@ export function SitemapPathList(props: SitemapPathListProps) {
       data-site={siteOrigin}
       data-rows={entries.length}
       data-offset={currentOffset}
-      className="flex h-full min-h-0 flex-col bg-background"
+      className="flex h-full min-h-0 flex-col"
     >
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b bg-muted/20 px-2.5 py-1.5 text-[11px]">
         <Globe className="size-3.5 shrink-0 text-emerald-500" />

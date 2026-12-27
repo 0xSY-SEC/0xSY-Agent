@@ -116,6 +116,13 @@ export function TrafficPage() {
   const searchParams = useSearchParams();
   const urlSessionParam = searchParams.get("session_id");
   const initialUrlSession = urlSessionParam?.trim() || "";
+  const urlEntryParam = searchParams.get("entry");
+  const urlEntryId = React.useMemo(() => {
+    const raw = urlEntryParam?.trim() ?? "";
+    if (!/^\d+$/.test(raw)) return null;
+    const value = Number(raw);
+    return Number.isSafeInteger(value) && value > 0 ? value : null;
+  }, [urlEntryParam]);
 
   const [entries, setEntries] = React.useState<TrafficSummary[]>([]);
   const [initialLoading, setInitialLoading] = React.useState(true);
@@ -166,6 +173,8 @@ export function TrafficPage() {
   const ownerFilterRef = React.useRef("all");
   const sourceFilterRef = React.useRef<TrafficSourceFilter>("all");
   const lastUrlSessionRef = React.useRef(initialUrlSession);
+  /** `?entry=` id already selected via the deep link (history.replaceState does not update it). */
+  const entryHandledRef = React.useRef<number | null>(null);
   const pendingEventsRef = React.useRef<TrafficStreamEvent[]>([]);
   const selectedIdRef = React.useRef<number | null>(null);
   const detailCacheRef = React.useRef<Map<number, TrafficDetail>>(new Map());
@@ -270,6 +279,12 @@ export function TrafficPage() {
       }
       setLoadError(null);
       snapshotOkRef.current = true;
+      // A snapshot (plus live events replayed after its start cursor) supersedes every paused
+      // frame buffered so far: drop them so resuming cannot resurrect entries cleared meanwhile.
+      if (pendingEventsRef.current.length > 0) {
+        pendingEventsRef.current = [];
+        setBufferedCount(0);
+      }
     },
     [rememberEntries, replayLiveAfter],
   );
@@ -308,9 +323,43 @@ export function TrafficPage() {
     }, DETAIL_REFRESH_DEBOUNCE_MS);
   }, [fetchDetailIntoState]);
 
-  const applyStreamEvents = React.useCallback(
-    (events: TrafficStreamEvent[]) => {
-      if (events.length === 0) return;
+  /** Clear the selected entry + detail pane (aborting in-flight detail work). */
+  const clearSelectedDetail = React.useCallback((opts?: { clearCache?: boolean }) => {
+    selectedIdRef.current = null;
+    setSelectedId(null);
+    setDetail(null);
+    setDetailError(null);
+    setDetailLoading(false);
+    detailSeqRef.current += 1;
+    detailAbortRef.current?.abort();
+    if (detailRefreshTimerRef.current !== null) {
+      window.clearTimeout(detailRefreshTimerRef.current);
+      detailRefreshTimerRef.current = null;
+    }
+    if (opts?.clearCache) detailCacheRef.current.clear();
+  }, []);
+
+  /** Drop `?entry=` from the live URL (without triggering a Next navigation). */
+  const clearEntryParam = React.useCallback(() => {
+    entryHandledRef.current = null;
+    try {
+      const url = new URL(window.location.href);
+      if (!url.searchParams.has("entry")) return;
+      url.searchParams.delete("entry");
+      const next = `${url.pathname}${url.search}${url.hash}`;
+      const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      if (next !== current) window.history.replaceState(window.history.state, "", next);
+    } catch {
+      // History API unavailable — ignore.
+    }
+  }, []);
+
+  /**
+   * Scope live events to the active filters and append them to the replay log. `log: false`
+   * replays already-recorded frames that were buffered while paused.
+   */
+  const collectStreamEvents = React.useCallback(
+    (events: TrafficStreamEvent[], log: boolean) => {
       let clearAll = false;
       const upserts = new Map<number, TrafficSummary>();
       // Live events arrive for every session/project/owner; keep only entries inside the current scope.
@@ -323,7 +372,7 @@ export function TrafficPage() {
         if (ev.action === "clear") {
           clearAll = true;
           upserts.clear();
-          logLiveEvent({ clear: true });
+          if (log) logLiveEvent({ clear: true });
         } else if (ev.entry) {
           const entry = ev.entry;
           if (!projectFilterMatches(entry.project_id, scopeValue, activeProjectIdRef.current)) continue;
@@ -332,10 +381,19 @@ export function TrafficPage() {
           if (ownerScope !== "all" && entry.owner !== ownerScope) continue;
           if (sourceScope !== "all" && normalizeTrafficSource(entry.source) !== sourceScope) continue;
           upserts.set(entry.id, entry);
-          logLiveEvent({ entry });
+          if (log) logLiveEvent({ entry });
         }
       }
       if (projectScoped.length > 0) rememberEntries(projectScoped);
+      return { clearAll, upserts };
+    },
+    [logLiveEvent, rememberEntries],
+  );
+
+  const applyStreamEvents = React.useCallback(
+    (events: TrafficStreamEvent[], opts?: { alreadyLogged?: boolean }) => {
+      if (events.length === 0) return;
+      const { clearAll, upserts } = collectStreamEvents(events, !opts?.alreadyLogged);
 
       if (clearAll) {
         setKnownSessions(new Set());
@@ -346,18 +404,8 @@ export function TrafficPage() {
         setHasMoreServer(false);
         setLoadError(null);
         snapshotOkRef.current = true;
-        selectedIdRef.current = null;
-        setSelectedId(null);
-        setDetail(null);
-        setDetailLoading(false);
-        setDetailError(null);
-        detailCacheRef.current.clear();
-        detailSeqRef.current += 1;
-        detailAbortRef.current?.abort();
-        if (detailRefreshTimerRef.current !== null) {
-          window.clearTimeout(detailRefreshTimerRef.current);
-          detailRefreshTimerRef.current = null;
-        }
+        clearSelectedDetail({ clearCache: true });
+        clearEntryParam();
         return;
       }
 
@@ -376,7 +424,7 @@ export function TrafficPage() {
         }
       }
     },
-    [logLiveEvent, rememberEntries, scheduleSelectedDetailRefresh],
+    [clearEntryParam, clearSelectedDetail, collectStreamEvents, scheduleSelectedDetailRefresh],
   );
 
   // Supplement session filter options from browser pool instances (best-effort, once on mount).
@@ -447,6 +495,10 @@ export function TrafficPage() {
       onEvent: (event) => {
         if (disposed) return;
         if (pausedRef.current) {
+          // Log the frame (scope-filtered) even though visible state stays frozen, so a
+          // reconnect snapshot + replay supersedes it instead of letting a later resume
+          // resurrect entries cleared while disconnected.
+          collectStreamEvents([event], true);
           pendingEventsRef.current.push(event);
           setBufferedCount(pendingEventsRef.current.length);
           return;
@@ -465,7 +517,7 @@ export function TrafficPage() {
         detailRefreshTimerRef.current = null;
       }
     };
-  }, [applySnapshotData, applyStreamEvents, currentProjectQuery, currentScopeKey]);
+  }, [applySnapshotData, applyStreamEvents, collectStreamEvents, currentProjectQuery, currentScopeKey]);
 
   const handleSelect = React.useCallback(
     (id: number) => {
@@ -490,14 +542,9 @@ export function TrafficPage() {
   );
 
   const handleCloseDetail = React.useCallback(() => {
-    selectedIdRef.current = null;
-    setSelectedId(null);
-    setDetail(null);
-    setDetailError(null);
-    setDetailLoading(false);
-    detailSeqRef.current += 1;
-    detailAbortRef.current?.abort();
-  }, []);
+    clearSelectedDetail();
+    clearEntryParam();
+  }, [clearEntryParam, clearSelectedDetail]);
 
   const handleTogglePause = React.useCallback(() => {
     if (!pausedRef.current) {
@@ -508,7 +555,8 @@ export function TrafficPage() {
       const buffered = pendingEventsRef.current.splice(0, pendingEventsRef.current.length);
       setBufferedCount(0);
       setPaused(false);
-      if (buffered.length > 0) applyStreamEvents(buffered);
+      // These frames were already recorded in the live log when they arrived while paused.
+      if (buffered.length > 0) applyStreamEvents(buffered, { alreadyLogged: true });
     }
   }, [applyStreamEvents]);
 
@@ -529,18 +577,8 @@ export function TrafficPage() {
       setKnownOwners(new Set());
       setLoadError(null);
       snapshotOkRef.current = true;
-      selectedIdRef.current = null;
-      setSelectedId(null);
-      setDetail(null);
-      setDetailError(null);
-      setDetailLoading(false);
-      detailCacheRef.current.clear();
-      detailSeqRef.current += 1;
-      detailAbortRef.current?.abort();
-      if (detailRefreshTimerRef.current !== null) {
-        window.clearTimeout(detailRefreshTimerRef.current);
-        detailRefreshTimerRef.current = null;
-      }
+      clearSelectedDetail({ clearCache: true });
+      clearEntryParam();
       setClearDialogOpen(false);
       toast.success("已清空流量记录");
     } catch (error) {
@@ -552,7 +590,7 @@ export function TrafficPage() {
     } finally {
       setClearing(false);
     }
-  }, [clearing, logLiveEvent]);
+  }, [clearEntryParam, clearSelectedDetail, clearing, logLiveEvent]);
 
   const handleToggleSort = React.useCallback(
     (key: TrafficSortKey) => {
@@ -601,9 +639,11 @@ export function TrafficPage() {
       setSessionFilter(value);
       // Drop out-of-scope rows immediately (keeps the count badge honest); the snapshot replaces them.
       setEntries((prev) => (value === "all" ? prev : prev.filter((entry) => entry.session_id === value)));
+      clearSelectedDetail();
+      clearEntryParam();
       void refetchScopeSnapshot("切换会话失败");
     },
-    [refetchScopeSnapshot],
+    [clearEntryParam, clearSelectedDetail, refetchScopeSnapshot],
   );
 
   const handleOwnerFilterChange = React.useCallback(
@@ -611,9 +651,11 @@ export function TrafficPage() {
       ownerFilterRef.current = value;
       setOwnerFilter(value);
       setEntries((prev) => (value === "all" ? prev : prev.filter((entry) => entry.owner === value)));
+      clearSelectedDetail();
+      clearEntryParam();
       void refetchScopeSnapshot("切换来源失败");
     },
-    [refetchScopeSnapshot],
+    [clearEntryParam, clearSelectedDetail, refetchScopeSnapshot],
   );
 
   const handleSourceFilterChange = React.useCallback(
@@ -623,14 +665,16 @@ export function TrafficPage() {
       setEntries((prev) =>
         value === "all" ? prev : prev.filter((entry) => normalizeTrafficSource(entry.source) === value),
       );
+      clearSelectedDetail();
+      clearEntryParam();
       void refetchScopeSnapshot("切换流量来源失败");
     },
-    [refetchScopeSnapshot],
+    [clearEntryParam, clearSelectedDetail, refetchScopeSnapshot],
   );
 
   // Project scope change: drop entries outside the new scope, clear the selection, and refetch.
   const handleProjectFilterChange = React.useCallback(
-    (value: string) => {
+    (value: string, opts?: { keepSelection?: boolean }) => {
       projectFilterRef.current = value;
       setProjectFilter(value);
       // Prune rows that no longer match immediately (keeps in-scope rows until the snapshot lands,
@@ -638,30 +682,27 @@ export function TrafficPage() {
       setEntries((prev) =>
         prev.filter((entry) => projectFilterMatches(entry.project_id, value, activeProjectIdRef.current)),
       );
-      selectedIdRef.current = null;
-      setSelectedId(null);
-      setDetail(null);
-      setDetailError(null);
-      detailCacheRef.current.clear();
-      detailSeqRef.current += 1;
-      detailAbortRef.current?.abort();
-      if (detailRefreshTimerRef.current !== null) {
-        window.clearTimeout(detailRefreshTimerRef.current);
-        detailRefreshTimerRef.current = null;
+      if (!opts?.keepSelection) {
+        clearSelectedDetail({ clearCache: true });
+        clearEntryParam();
       }
       void refetchScopeSnapshot("切换项目失败");
     },
-    [refetchScopeSnapshot],
+    [clearEntryParam, clearSelectedDetail, refetchScopeSnapshot],
   );
 
   // Follow sidebar project switches while the filter token is «当前项目»: refetch the snapshot
   // under the new project (the SSE connection itself stays open and is filtered client-side).
   const prevActiveProjectRef = React.useRef(activeProjectId);
   React.useEffect(() => {
-    if (prevActiveProjectRef.current === activeProjectId) return;
+    const previous = prevActiveProjectRef.current;
+    if (previous === activeProjectId) return;
     prevActiveProjectRef.current = activeProjectId;
     if (projectFilterRef.current !== PROJECT_FILTER_ACTIVE) return;
-    handleProjectFilterChange(PROJECT_FILTER_ACTIVE);
+    // The store resolves the active project asynchronously on a cold page load: keep a
+    // `?entry=` deep-link selection made before that resolution completed.
+    const keepSelection = previous === null && entryHandledRef.current !== null;
+    handleProjectFilterChange(PROJECT_FILTER_ACTIVE, { keepSelection });
   }, [activeProjectId, handleProjectFilterChange]);
 
   // Apply URL `?session_id=` changes (initial value handled by state initializer above).
@@ -672,6 +713,18 @@ export function TrafficPage() {
       handleSessionFilterChange(next);
     }
   }, [urlSessionParam, handleSessionFilterChange]);
+
+  // Deep link `?entry=<id>` (from the vulns page): fetch and select that entry directly, even
+  // when it is not part of the loaded page or current session filter.
+  React.useEffect(() => {
+    if (urlEntryId === null) {
+      entryHandledRef.current = null;
+      return;
+    }
+    if (entryHandledRef.current === urlEntryId) return;
+    entryHandledRef.current = urlEntryId;
+    handleSelect(urlEntryId);
+  }, [urlEntryId, handleSelect]);
 
   const resetFilters = React.useCallback(() => {
     setQuery("");

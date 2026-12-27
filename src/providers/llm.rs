@@ -422,6 +422,11 @@ pub struct LlmClient {
     max_tokens: i64,
     retry: LlmRetryConfig,
     sleep: RetrySleepFn,
+    /// Config snapshot used to route fallback candidates to their own protocol provider
+    /// (`None` for manually constructed test clients without a config).
+    base_cfg: Option<Config>,
+    /// Builds a provider for one fallback candidate model (fallbacks disabled).
+    router: Option<LlmFactory>,
 }
 
 impl LlmClient {
@@ -453,12 +458,19 @@ impl LlmClient {
                  Set ANTHROPIC_API_KEY and (for a gateway) ANTHROPIC_BASE_URL or OXSY_BASE_URL."
             ))
         })?;
+        let mut base_cfg = cfg.clone();
+        base_cfg.llm_fallback_models.clear();
+        let router_cfg = base_cfg.clone();
         Ok(Self {
             client,
             model: Mutex::new(cfg.model.clone()),
             max_tokens: cfg.max_tokens,
             retry: LlmRetryConfig::from_config(cfg),
             sleep,
+            base_cfg: Some(base_cfg),
+            router: Some(Arc::new(move |model: &str| {
+                crate::providers::routed_provider_for_model(&router_cfg, model)
+            })),
         })
     }
 
@@ -476,6 +488,8 @@ impl LlmClient {
             max_tokens,
             retry,
             sleep,
+            base_cfg: None,
+            router: None,
         }
     }
 
@@ -587,6 +601,84 @@ impl LlmClient {
                 );
                 if let Some(callback) = on_retry.as_deref_mut() {
                     callback(&notice);
+                }
+            }
+
+            // fallback candidate with a different protocol (e.g. `openai/gpt-4o` while this
+            // client talks Anthropic): build the matching provider for that candidate and try
+            // it as a whole turn (its own retries run inside that provider).
+            if model_index > 0
+                && let Some(routed) = self.routed_fallback_provider(model)
+            {
+                match routed {
+                    Err(err) => {
+                        last_error = LlmError::new(format!(
+                            "cannot build provider for fallback model `{model}`: {err}"
+                        ));
+                        continue;
+                    }
+                    Ok(provider) => {
+                        let routed_emitted = AtomicBool::new(false);
+                        replay.begin_attempt();
+                        let result = {
+                            let provider_ref: &dyn LlmProvider = provider.as_ref();
+                            let mut retry_forward = |notice: &crate::providers::LlmRetryNotice| {
+                                if let Some(callback) = on_retry.as_deref_mut() {
+                                    callback(notice);
+                                }
+                            };
+                            let mut guarded_text = |delta: &str| {
+                                let forwarded = replay.accept_text(delta);
+                                if !forwarded.is_empty() {
+                                    routed_emitted.store(true, Ordering::SeqCst);
+                                    on_text(&forwarded);
+                                }
+                            };
+                            let mut guarded_thinking = |delta: &str| {
+                                let forwarded = replay.accept_thinking(delta);
+                                if !forwarded.is_empty() {
+                                    routed_emitted.store(true, Ordering::SeqCst);
+                                    on_thinking(&forwarded);
+                                }
+                            };
+                            let request = LlmTurnRequest {
+                                system,
+                                messages,
+                                tools: tools.clone(),
+                                reasoning_effort,
+                                on_retry: Some(&mut retry_forward),
+                                usage,
+                            };
+                            provider_ref
+                                .stream_turn_cancellable(
+                                    request,
+                                    &mut guarded_text,
+                                    &mut guarded_thinking,
+                                    cancel.clone(),
+                                )
+                                .await
+                        };
+                        if is_cancel_requested(cancel.as_ref()) {
+                            return Err(LlmError::new(CANCELLED_REQUEST_ERROR));
+                        }
+                        match result {
+                            Ok(mut response) => {
+                                // Report the configured candidate id (e.g. `openai/gpt-4o`) so
+                                // sticky fallback / usage attribution route back to the same model.
+                                response.effective_model = model.clone();
+                                return Ok(response);
+                            }
+                            Err(err) => {
+                                if routed_emitted.load(Ordering::SeqCst)
+                                    && !self.retry.retry_mid_stream
+                                {
+                                    return Err(err);
+                                }
+                                last_error = err;
+                                continue;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -715,6 +807,25 @@ impl LlmClient {
         Err(last_error)
     }
 
+    /// When `model` belongs to a different provider protocol than this Anthropic client (for
+    /// example an `openai/gpt-4o` fallback candidate), return the routed provider for it.
+    /// Same-protocol candidates keep using this client (`None`).
+    fn routed_fallback_provider(
+        &self,
+        model: &str,
+    ) -> Option<Result<Arc<dyn LlmProvider>, LlmError>> {
+        let cfg = self.base_cfg.as_ref()?;
+        let mut scoped = cfg.clone();
+        scoped.model = model.trim().to_string();
+        if crate::providers::provider_kind_for_config(&scoped)
+            != crate::providers::ProviderKind::OpenAI
+        {
+            return None;
+        }
+        let router = self.router.as_ref()?;
+        Some(router(model))
+    }
+
     /// Perform one streaming attempt against `model`, tracking whether any delta or tool-use
     /// content was produced before a failure (needed for safe mid-stream retry decisions).
     async fn attempt_stream(
@@ -742,7 +853,7 @@ impl LlmClient {
             model,
             self.max_tokens,
             system,
-            messages,
+            &crate::providers::normalize_request_messages(messages),
             tools.to_vec(),
             reasoning_effort,
         );
@@ -2238,5 +2349,110 @@ mod tests {
 
         record_success(None, "ignored", "anthropic", &message);
         assert_eq!(store.query_all(&crate::usage::UsageFilter::default()).len(), 1);
+    }
+
+    /// Minimal one-connection OpenAI-compatible mock endpoint returning an SSE text reply,
+    /// recording `(path, body)` of each request.
+    async fn spawn_openai_mock(
+        reply: &'static str,
+    ) -> (String, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = socket.read(&mut chunk).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let content_length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_length {
+                        let Ok(n) = socket.read(&mut chunk).await else { break };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let end = (header_end + content_length).min(buf.len());
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&buf[header_end..end]).unwrap_or_default();
+                    recorded.lock().unwrap().push((path, body));
+                    let model = "gpt-4o";
+                    let sse = format!(
+                        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        serde_json::json!({"id":"c1","model":model,"choices":[{"index":0,"delta":{"content":reply},"finish_reason":null}]}),
+                        serde_json::json!({"id":"c1","model":model,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                        serde_json::json!({"id":"c1","model":model,"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}),
+                    );
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), requests)
+    }
+
+    #[tokio::test]
+    async fn fallback_to_openai_model_routes_to_openai_protocol() {
+        let anthropic = spawn_mock_gateway(vec![MockReply::Json {
+            status: 503,
+            body: error_body("overloaded_error", "service overloaded"),
+            retry_after: None,
+        }])
+        .await;
+        let (openai_base, openai_requests) = spawn_openai_mock("from openai").await;
+        let mut cfg = retry_test_config(&anthropic.base_url);
+        cfg.llm_max_retries = 0;
+        cfg.llm_fallback_models = vec!["openai/gpt-4o".into()];
+        cfg.openai_base_url = Some(openai_base);
+        cfg.openai_api_key = Some("sk-openai-test".into());
+        let (sleep, _) = instant_sleep();
+        let client = LlmClient::from_config_with_sleep(&cfg, sleep).unwrap();
+
+        let (result, text, notices) = collect_stream(&client, "hi").await;
+        let response = result.expect("openai/ fallback must be routed to the OpenAI provider");
+        assert_eq!(text, "from openai");
+        assert_eq!(response.message.text(), "from openai");
+        assert_eq!(response.provider, "openai");
+        assert_eq!(response.effective_model, "openai/gpt-4o");
+        assert_eq!(client.model(), "primary-model", "fallback never mutates the shared client");
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].phase, RETRY_PHASE_FALLBACK);
+        assert_eq!(notices[0].model, "openai/gpt-4o");
+
+        // The Anthropic gateway only saw the primary model; the OpenAI mock saw the fallback.
+        assert_eq!(anthropic.requests.lock().unwrap().len(), 1);
+        let requests = openai_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "/v1/chat/completions");
+        assert_eq!(requests[0].1["model"], "gpt-4o");
     }
 }

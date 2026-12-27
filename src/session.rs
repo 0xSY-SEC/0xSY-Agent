@@ -350,27 +350,93 @@ pub fn select_session(
     Ok(None)
 }
 
+/// Heuristic used by late/background writers to avoid resurrecting per-session files after a
+/// session was deleted: returns `true` when this session has no meta or transcript file while
+/// the session directory is clearly an initialized store (has `projects.json`/`index.json` or
+/// other session files). Fresh/standalone test directories with no store markers return
+/// `false` so callers (and unit tests) can create the first session file normally.
+pub fn session_looks_deleted(session_dir: &Path, session_id: &str) -> bool {
+    if validate_session_id(session_id).is_err() {
+        return false;
+    }
+    if crate::session_meta::meta_path(session_dir, session_id).exists() {
+        return false;
+    }
+    if session_dir
+        .join(format!("{session_id}.{SESSION_TRANSCRIPT_EXT}"))
+        .exists()
+    {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(session_dir) else {
+        return false;
+    };
+    let mut has_other_session_file = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == SESSION_INDEX_FILE || name == "projects.json" {
+            return true;
+        }
+        if name.ends_with(".meta.json")
+            || name.ends_with(&format!(".{SESSION_TRANSCRIPT_EXT}"))
+        {
+            has_other_session_file = true;
+        }
+    }
+    has_other_session_file
+}
+
 /// Append an autocompact summary to `<session_dir>/<session_id>.memory.md` (created on
 /// first use) under a UTC timestamped heading.
+///
+/// The header-check + open + write sequence is serialized with the shared session metadata IO
+/// lock so concurrent first appends write exactly one header; `create_new` makes the initial
+/// creation atomic and an existing zero-length file is re-seeded with the header. The same
+/// lock also serializes with session deletion (which removes session files under that lock),
+/// and a deleted session is skipped instead of recreating an orphan `.memory.md`.
 pub fn append_session_memory(
     session_dir: &Path,
     session_id: &str,
     summary: &str,
 ) -> Result<(), SessionError> {
     let path = memory_path(session_dir, session_id)?;
+    let _meta_guard = crate::web::lock_meta_io();
+    if session_looks_deleted(session_dir, session_id) {
+        tracing::debug!(
+            session_id,
+            dir = %session_dir.display(),
+            "skipping session memory append for deleted session"
+        );
+        return Ok(());
+    }
     std::fs::create_dir_all(session_dir).map_err(|source| SessionError::Io {
         path: session_dir.to_path_buf(),
         source,
     })?;
-    let existed = path.exists();
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
+    let (mut file, write_header) = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
         .open(&path)
-        .map_err(|source| SessionError::Io { path: path.clone(), source })?;
+    {
+        Ok(file) => (file, true),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing_len = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+            let file = OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .map_err(|source| SessionError::Io { path: path.clone(), source })?;
+            (file, existing_len == 0)
+        }
+        Err(source) => {
+            return Err(SessionError::Io {
+                path: path.clone(),
+                source,
+            });
+        }
+    };
 
     let mut text = String::new();
-    if !existed {
+    if write_header {
         text.push_str(&format!("# Session memory ({session_id})\n\n"));
     }
     text.push_str(&format!(
@@ -745,6 +811,47 @@ mod tests {
         let first = text.find("FIRST SUMMARY").unwrap();
         let second = text.find("SECOND SUMMARY").unwrap();
         assert!(first < second, "summaries are appended in order");
+    }
+
+    #[test]
+    fn concurrent_first_session_memory_appends_write_one_header() {
+        let dir = TempDir::new("session-memory-concurrent");
+        let sessions = dir.path().join("sessions");
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let sessions = sessions.clone();
+                scope.spawn(move || {
+                    append_session_memory(&sessions, "sess-race", &format!("SUMMARY-{i}")).unwrap();
+                });
+            }
+        });
+        let text = std::fs::read_to_string(sessions.join("sess-race.memory.md")).unwrap();
+        assert_eq!(text.matches("# Session memory").count(), 1, "one header only: {text}");
+        assert_eq!(text.matches("## Session summary — ").count(), 8, "{text}");
+        for i in 0..8 {
+            assert!(text.contains(&format!("SUMMARY-{i}")), "missing summary {i}: {text}");
+        }
+    }
+
+    #[test]
+    fn session_memory_is_not_recreated_for_a_deleted_session() {
+        let dir = TempDir::new("session-memory-deleted");
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        // Store marker (any Web/CLI session directory has projects.json or index.json), while
+        // this session's meta/transcript were removed by deletion.
+        std::fs::write(sessions.join("projects.json"), "{\"version\":1,\"projects\":[]}").unwrap();
+        append_session_memory(&sessions, "sess-deleted", "late summary").unwrap();
+        assert!(!sessions.join("sess-deleted.memory.md").exists(), "orphan memory file must not be recreated");
+
+        // Empty file left by a crash is re-seeded with the header on the next append.
+        let empty_path = memory_path(&sessions, "sess-empty").unwrap();
+        std::fs::write(&empty_path, "").unwrap();
+        std::fs::write(sessions.join("sess-empty.meta.json"), "{}").unwrap();
+        append_session_memory(&sessions, "sess-empty", "reseeded").unwrap();
+        let text = std::fs::read_to_string(&empty_path).unwrap();
+        assert!(text.starts_with("# Session memory (sess-empty)\n"), "{text}");
+        assert!(text.contains("reseeded"), "{text}");
     }
 
     #[test]

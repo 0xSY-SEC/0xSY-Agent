@@ -133,6 +133,7 @@ struct ServerEntry {
     has_resources: bool,
     consecutive_failures: u32,
     last_seen_tools_version: u64,
+    last_seen_prompts_version: u64,
     last_health_probe: Option<Instant>,
     refreshing: Arc<AtomicBool>,
     reconnecting: Arc<AtomicBool>,
@@ -253,6 +254,7 @@ impl ManagerCore {
                         entry.last_error = None;
                         entry.consecutive_failures = 0;
                         entry.last_seen_tools_version = data.last_seen_tools_version;
+                        entry.last_seen_prompts_version = data.last_seen_prompts_version;
                         entry.last_health_probe = Some(Instant::now());
                     }
                 }
@@ -295,6 +297,7 @@ struct ConnectedData {
     prompts: Vec<PromptDef>,
     has_resources: bool,
     last_seen_tools_version: u64,
+    last_seen_prompts_version: u64,
     latency_ms: u64,
 }
 
@@ -324,6 +327,7 @@ async fn connect_data(name: &str, config: &McpServerConfig, timeout_ms: u64) -> 
             .filter(|instructions| !instructions.is_empty())
             .map(str::to_string);
         let last_seen_tools_version = client.tools_list_version_now();
+        let last_seen_prompts_version = client.prompts_list_version_now();
         Ok(ConnectedData {
             client,
             tools,
@@ -332,6 +336,7 @@ async fn connect_data(name: &str, config: &McpServerConfig, timeout_ms: u64) -> 
             prompts,
             has_resources,
             last_seen_tools_version,
+            last_seen_prompts_version,
             latency_ms: started.elapsed().as_millis() as u64,
         })
     };
@@ -361,6 +366,22 @@ fn ensure_tool_search(registry: &ToolRegistry) {
     if registry.get(TOOL_SEARCH_NAME).is_none() && registry.has_deferred_tools() {
         registry.register_shared(Arc::new(ToolSearchTool::new()));
     }
+}
+
+/// Deduplicate MCP tools by model-facing name, keeping the first occurrence and warning on
+/// collisions (e.g. server `a__b` tool `c` vs server `a` tool `b__c`).
+fn dedup_tools_by_name(tools: impl Iterator<Item = Arc<dyn Tool>>) -> Vec<Arc<dyn Tool>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for tool in tools {
+        let name = tool.name().to_string();
+        if seen.insert(name.clone()) {
+            out.push(tool);
+        } else {
+            tracing::warn!(tool = %name, "duplicate MCP tool name across servers; keeping the first");
+        }
+    }
+    out
 }
 
 /// Manages the MCP servers of one session (safe to share as `Arc<McpManager>`).
@@ -423,6 +444,22 @@ impl McpManager {
         timeout_ms: u64,
         cwd: Option<PathBuf>,
     ) -> Self {
+        // Duplicate server names (e.g. `connect_servers` given two configs with the same
+        // name, or `a__b`/`a` name-shape collisions) are collapsed before connecting: the
+        // first entry wins and the rest are dropped with a warning so tools are never
+        // registered twice.
+        let mut seen_names = std::collections::HashSet::new();
+        let entries: Vec<(String, McpServerConfig)> = entries
+            .into_iter()
+            .filter(|(name, _)| {
+                if seen_names.insert(name.clone()) {
+                    true
+                } else {
+                    tracing::warn!(server = %name, "duplicate MCP server name in config; ignoring later entry");
+                    false
+                }
+            })
+            .collect();
         let futures: Vec<_> = entries
             .iter()
             .map(|(name, config)| {
@@ -459,6 +496,7 @@ impl McpManager {
                         has_resources: false,
                         consecutive_failures: 0,
                         last_seen_tools_version: 0,
+                        last_seen_prompts_version: 0,
                         last_health_probe: None,
                         refreshing: Arc::new(AtomicBool::new(false)),
                         reconnecting: Arc::new(AtomicBool::new(false)),
@@ -482,6 +520,7 @@ impl McpManager {
                         has_resources: data.has_resources,
                         consecutive_failures: 0,
                         last_seen_tools_version: data.last_seen_tools_version,
+                        last_seen_prompts_version: data.last_seen_prompts_version,
                         last_health_probe: Some(Instant::now()),
                         refreshing: Arc::new(AtomicBool::new(false)),
                         reconnecting: Arc::new(AtomicBool::new(false)),
@@ -505,6 +544,7 @@ impl McpManager {
                         has_resources: false,
                         consecutive_failures: 0,
                         last_seen_tools_version: 0,
+                        last_seen_prompts_version: 0,
                         last_health_probe: None,
                         refreshing: Arc::new(AtomicBool::new(false)),
                         reconnecting: Arc::new(AtomicBool::new(false)),
@@ -625,13 +665,15 @@ impl McpManager {
             .and_then(|entry| entry.client.clone())
     }
 
-    /// Tools of all connected servers, in server / discovery order.
+    /// Tools of all connected servers, in server / discovery order, deduplicated by
+    /// model-facing name (the first server wins on collision; a warning is logged).
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        self.read_servers()
+        let servers = self.read_servers();
+        let tools = servers
             .iter()
             .filter(|entry| entry.is_running())
-            .flat_map(|entry| entry.tools.iter().cloned())
-            .collect()
+            .flat_map(|entry| entry.tools.iter().cloned());
+        dedup_tools_by_name(tools)
     }
 
     /// Model-facing names of all connected-server tools.
@@ -872,6 +914,7 @@ impl McpManager {
                             entry.last_error = None;
                             entry.consecutive_failures = 0;
                             entry.last_seen_tools_version = data.last_seen_tools_version;
+                            entry.last_seen_prompts_version = data.last_seen_prompts_version;
                             entry.last_health_probe = Some(Instant::now());
                         }
                     }
@@ -903,19 +946,28 @@ impl McpManager {
     // tools/list_changed hot reload & health refresh
     // -----------------------------------------------------------------------
 
-    /// Non-blocking check for servers whose `tools/list_changed` notification counter moved
-    /// since the last observed value. Spawns at most one refresh task per server at a time
-    /// (per-server `AtomicBool` re-entry guard).
+    /// Non-blocking check for servers whose `tools/list_changed` or
+    /// `prompts/list_changed` notification counter moved since the last observed value.
+    /// Spawns at most one refresh task per server at a time (per-server `AtomicBool`
+    /// re-entry guard).
     pub fn check_tools_changed(&self) {
-        let candidates: Vec<(String, Arc<McpClient>, u64, Arc<AtomicBool>)> = self
+        let candidates: Vec<(String, Arc<McpClient>, bool, bool, Arc<AtomicBool>)> = self
             .read_servers()
             .iter()
             .filter(|entry| entry.is_running() && entry.client.is_some())
             .filter_map(|entry| {
                 let client = entry.client.as_ref().unwrap();
-                let current = client.tools_list_version_now();
-                (current != entry.last_seen_tools_version).then(|| {
-                    (entry.name.clone(), Arc::clone(client), current, Arc::clone(&entry.refreshing))
+                let tools_changed = client.tools_list_version_now() != entry.last_seen_tools_version;
+                let prompts_changed =
+                    client.prompts_list_version_now() != entry.last_seen_prompts_version;
+                (tools_changed || prompts_changed).then(|| {
+                    (
+                        entry.name.clone(),
+                        Arc::clone(client),
+                        tools_changed,
+                        prompts_changed,
+                        Arc::clone(&entry.refreshing),
+                    )
                 })
             })
             .collect();
@@ -925,13 +977,14 @@ impl McpManager {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
         let core = Arc::clone(&self.core);
 
-        for (name, client, _version, flag) in candidates {
+        for (name, client, tools_changed, prompts_changed, flag) in candidates {
             if flag.swap(true, Ordering::SeqCst) {
                 continue;
             }
             let core = Arc::clone(&core);
             runtime.spawn(async move {
-                refresh_tools_for_client(&core, &name, &client).await;
+                refresh_changed_for_client(&core, &name, &client, tools_changed, prompts_changed)
+                    .await;
                 flag.store(false, Ordering::SeqCst);
             });
         }
@@ -1156,18 +1209,60 @@ fn apply_tool_defs(
     changed
 }
 
-async fn refresh_tools_for_client(core: &Arc<ManagerCore>, name: &str, client: &Arc<McpClient>) {
+/// Refresh the tools and/or prompts cache of one server after a `list_changed` notification.
+async fn refresh_changed_for_client(
+    core: &Arc<ManagerCore>,
+    name: &str,
+    client: &Arc<McpClient>,
+    tools_changed: bool,
+    prompts_changed: bool,
+) {
     let timeout_ms = core.timeout_ms;
-    let result = if timeout_ms == 0 {
-        client.list_tools().await
-    } else {
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), client.list_tools()).await {
-            Ok(result) => result,
-            Err(_) => Err(McpError::Timeout { method: "tools/list".to_string(), timeout_ms }),
+    if tools_changed {
+        let result = if timeout_ms == 0 {
+            client.list_tools().await
+        } else {
+            match tokio::time::timeout(Duration::from_millis(timeout_ms), client.list_tools()).await {
+                Ok(result) => result,
+                Err(_) => Err(McpError::Timeout { method: "tools/list".to_string(), timeout_ms }),
+            }
+        };
+        if let Ok(defs) = result {
+            apply_tool_defs(core, name, client, defs);
         }
-    };
-    if let Ok(defs) = result {
-        apply_tool_defs(core, name, client, defs);
+    }
+    if prompts_changed {
+        let result = if timeout_ms == 0 {
+            client.list_prompts().await
+        } else {
+            match tokio::time::timeout(Duration::from_millis(timeout_ms), client.list_prompts()).await
+            {
+                Ok(result) => result,
+                Err(_) => Err(McpError::Timeout {
+                    method: "prompts/list".to_string(),
+                    timeout_ms,
+                }),
+            }
+        };
+        if let Ok(prompts) = result {
+            let version_now = client.prompts_list_version_now();
+            let still_current = {
+                let mut servers = core.write_servers();
+                if let Some(entry) = servers.iter_mut().find(|entry| entry.name == name) {
+                    if entry.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, client)) {
+                        entry.last_seen_prompts_version = version_now;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if still_current {
+                core.prompts.write().await.insert(name.to_string(), prompts);
+            }
+        }
     }
 }
 
@@ -1270,12 +1365,18 @@ pub struct McpRegistration {
 /// Register a connected manager's tools into `registry`: the MCP tools themselves,
 /// `tool_search` when any registered tool is deferred, and the MCP resource tools when at
 /// least one server is connected. Already-registered tools of the same name are left alone
-/// (so calling this twice is harmless for the helper tools).
+/// with a warning (never a panic), so calling this twice is harmless for the helper tools
+/// and a duplicate MCP tool name can never abort process startup.
 pub fn register_mcp_tools(registry: &mut ToolRegistry, manager: &Arc<McpManager>) -> McpRegistration {
     let tools = manager.tools();
-    let mut registration = McpRegistration { mcp_tools: tools.len(), ..Default::default() };
+    let mut registration = McpRegistration::default();
     for tool in tools {
+        if registry.get(tool.name()).is_some() {
+            tracing::warn!(tool = %tool.name(), "MCP tool name already registered; skipping");
+            continue;
+        }
         registry.register(tool);
+        registration.mcp_tools += 1;
     }
     if registry.get(TOOL_SEARCH_NAME).is_none() && registry.has_deferred_tools() {
         registry.register(Arc::new(
@@ -1645,6 +1746,85 @@ for line in sys.stdin:
             .filter_map(|tool| serde_json::to_value(tool).ok()?.get("name")?.as_str().map(str::to_string))
             .collect();
         assert!(sdk_names.contains(&"mcp__fake__echo".to_string()), "{sdk_names:?}");
+    }
+
+    #[tokio::test]
+    async fn duplicate_server_names_are_deduplicated_before_connecting() {
+        // First entry wins; the duplicate (which would try to spawn a missing command) is
+        // dropped before any connection attempt.
+        let first = McpServerConfig {
+            name: "dup".into(),
+            command: Some("oxsy-definitely-missing-command-xyz".into()),
+            disabled: true,
+            ..Default::default()
+        };
+        let second = McpServerConfig::stdio("dup", "oxsy-definitely-missing-command-xyz", vec![]);
+        let manager = McpManager::connect_servers(vec![first, second], 1_000).await;
+        assert_eq!(manager.servers().len(), 1);
+        assert_eq!(manager.state("dup").map(|s| s.label()), Some("disabled"));
+        assert_eq!(manager.status_summary(), "dup: disabled");
+    }
+
+    struct NamedTool(&'static str);
+
+    #[async_trait::async_trait]
+    impl Tool for NamedTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "named"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {}})
+        }
+        async fn call(
+            &self,
+            _input: serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> Result<crate::tools::contract::ToolResult, crate::tools::contract::ToolError> {
+            Ok(crate::tools::contract::ToolResult::ok("ok"))
+        }
+    }
+
+    #[test]
+    fn manager_tools_dedup_by_name_and_register_skips_conflicts() {
+        let tools = dedup_tools_by_name(
+            vec![
+                Arc::new(NamedTool("mcp__a__b")) as Arc<dyn Tool>,
+                Arc::new(NamedTool("mcp__a__b")),
+                Arc::new(NamedTool("mcp__c__d")),
+            ]
+            .into_iter(),
+        );
+        let names: Vec<String> = tools.iter().map(|t| t.name().to_string()).collect();
+        assert_eq!(names, vec!["mcp__a__b", "mcp__c__d"]);
+    }
+
+    #[tokio::test]
+    async fn register_mcp_tools_skips_existing_names_without_panicking() {
+        if !python3_available() {
+            eprintln!("skipping MCP stdio test: python3 is not available");
+            return;
+        }
+        let dir = TempDir::new("mcp-conflict");
+        let script = write_fake_server(dir.path(), FAKE_SERVER_PY);
+        let server = McpServerConfig::stdio("fake", "python3", vec![script.display().to_string()]);
+        let manager = Arc::new(McpManager::connect_servers(vec![server], 5_000).await);
+        assert_eq!(manager.tools().len(), 2);
+
+        let mut registry = ToolRegistry::new();
+        let existing: Arc<dyn Tool> = Arc::new(NamedTool("mcp__fake__echo"));
+        registry.register(existing);
+        let registration = register_mcp_tools(&mut registry, &manager);
+        assert_eq!(registration.mcp_tools, 1, "conflicting tool skipped, explode registered");
+        assert_eq!(registry.get("mcp__fake__echo").unwrap().description(), "named");
+        assert!(registry.get("mcp__fake__explode").is_some());
+        // Existing echo + explode + tool_search + list/read_mcp_resource helper tools.
+        assert!(registry.get("tool_search").is_some());
+        assert!(registry.get("list_mcp_resources").is_some());
+        assert!(registry.get("read_mcp_resource").is_some());
+        assert_eq!(registry.len(), 5);
     }
 
     #[tokio::test]

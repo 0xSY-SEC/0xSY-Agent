@@ -21,11 +21,15 @@ import { formatRelativeTime } from "@/lib/format";
 import { NAV_ITEMS } from "@/lib/nav";
 import { errorMessage, isAbortError } from "@/lib/utils";
 
+const KBD_CLASS =
+  "inline-flex h-4 min-w-4 items-center justify-center rounded border bg-muted px-1 font-mono text-[10px] leading-none text-muted-foreground";
+
 export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const navigate = useAppNavigate();
-  const { sessions, projects, activeProjectId, activeProject } = useAppStore();
+  const { sessions, projects, activeProjectId, activeProject, setActiveProject } = useAppStore();
   const { resolvedTheme, setTheme } = useTheme();
   const [query, setQuery] = React.useState("");
+  const [retryNonce, setRetryNonce] = React.useState(0);
   const [searchResults, setSearchResults] = React.useState<SessionSearchResult[]>([]);
   const [searchLoading, setSearchLoading] = React.useState(false);
   const [searchError, setSearchError] = React.useState<string | null>(null);
@@ -40,12 +44,15 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
     searchAbortRef.current?.abort();
     searchSeqRef.current += 1;
     setQuery("");
+    setRetryNonce(0);
     setSearchResults([]);
     setSearchLoading(false);
     setSearchError(null);
   }, [open]);
 
   // Cross-project full-text session search (no project_id → backend searches every project).
+  // `retryNonce` re-runs the same query after a failure when the user activates the retry row.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: retryNonce intentionally re-runs the same query after a failure
   React.useEffect(() => {
     const q = query.trim();
     searchAbortRef.current?.abort();
@@ -79,7 +86,7 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
       window.clearTimeout(timer);
       searchAbortRef.current?.abort();
     };
-  }, [query]);
+  }, [query, retryNonce]);
 
   const go = React.useCallback(
     (href: string) => {
@@ -172,6 +179,32 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
             切换主题（浅色 / 深色）
           </CommandItem>
         </CommandGroup>
+        {projects.length > 1 ? (
+          <>
+            <CommandSeparator />
+            <CommandGroup heading="切换项目">
+              {projects.map((project) => (
+                <CommandItem
+                  key={project.id}
+                  value={`切换项目 ${project.name} ${project.id}`}
+                  keywords={["switch", "project", "项目", project.name]}
+                  onSelect={() => {
+                    setActiveProject(project.id, { syncUrl: false });
+                    go(`/chat?${new URLSearchParams({ project: project.id }).toString()}`);
+                  }}
+                  data-testid="command-project-result"
+                  data-project-id={project.id}
+                >
+                  <FolderKanban />
+                  <span className="min-w-0 flex-1 truncate">{project.name}</span>
+                  {project.id === activeProjectId ? (
+                    <span className="shrink-0 text-xs text-muted-foreground">当前</span>
+                  ) : null}
+                </CommandItem>
+              ))}
+            </CommandGroup>
+          </>
+        ) : null}
         <CommandSeparator />
         <CommandGroup heading="页面">
           {NAV_ITEMS.map((item) => (
@@ -197,8 +230,15 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
                   正在搜索会话…
                 </CommandItem>
               ) : searchError ? (
-                <CommandItem value={`${searchQuery} error`} disabled>
-                  搜索失败：{searchError}
+                <CommandItem
+                  value={`${searchQuery} retry 重试`}
+                  keywords={["retry", "重试", searchQuery]}
+                  onSelect={() => setRetryNonce((n) => n + 1)}
+                  data-testid="command-search-retry"
+                >
+                  <MessageSquare />
+                  <span className="min-w-0 flex-1 truncate">搜索失败：{searchError}</span>
+                  <span className="shrink-0 text-xs text-sky-600 dark:text-sky-400">重试</span>
                 </CommandItem>
               ) : (
                 searchResults.map((result) => {
@@ -259,6 +299,33 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
           </CommandGroup>
         )}
       </CommandList>
+      <div
+        className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-t px-3 py-2 text-[11px] text-muted-foreground"
+        data-testid="command-palette-hints"
+      >
+        <span className="inline-flex items-center gap-1">
+          <kbd className={KBD_CLASS}>↑</kbd>
+          <kbd className={KBD_CLASS}>↓</kbd>
+          选择
+        </span>
+        <span className="inline-flex items-center gap-1">
+          <kbd className={KBD_CLASS}>↵</kbd>
+          打开
+        </span>
+        <span className="inline-flex items-center gap-1">
+          <kbd className={KBD_CLASS}>esc</kbd>
+          关闭
+        </span>
+        <span className="ml-auto hidden truncate tabular-nums sm:inline">
+          {searchQuery
+            ? searchLoading
+              ? "搜索中…"
+              : searchError
+                ? "搜索失败"
+                : `${searchResults.length} 条会话结果`
+            : `${recent.length} 个最近会话`}
+        </span>
+      </div>
     </CommandDialog>
   );
 }

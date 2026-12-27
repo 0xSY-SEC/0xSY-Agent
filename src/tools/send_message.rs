@@ -144,14 +144,23 @@ impl Tool for SendMessageTool {
             PushMessageOutcome::Terminal => {}
         }
 
-        // Terminal task: resume it in the background from its persisted transcript.
-        let parent = ctx.parent_agent.as_ref().ok_or_else(|| {
-            ToolError::new("send_message: no active parent agent context to resume the agent")
-        })?;
+        // Terminal task: resume it in the background from its persisted transcript. Any
+        // failure to start the resumed run keeps the message in `pending_messages` so the
+        // next claim/resume replays it instead of silently dropping it.
+        let Some(parent) = ctx.parent_agent.as_ref() else {
+            record_undelivered_pending(registry, &parsed.to, &parsed.message);
+            return Err(ToolError::new(
+                "send_message: no active parent agent context to resume the agent",
+            ));
+        };
         let status = registry
             .get(&parsed.to)
             .map(|task| task.status)
             .unwrap_or(task.status);
+        // If a previous failed resume already preserved this exact message in
+        // `pending_messages`, consume one copy before resuming: the resume itself appends the
+        // message as a user turn, and claim_run would otherwise replay the pending copy too.
+        registry.clear_pending_messages_exact(&parsed.to, std::slice::from_ref(&parsed.message));
         match resume_async_subagent(parent, &parsed.to, &task.output_file, &parsed.message) {
             Ok(_) => Ok(ToolResult::ok(format!(
                 "Agent {} was stopped ({status}); resumed it in the background with your message.",
@@ -170,15 +179,29 @@ impl Tool for SendMessageTool {
                         parsed.to, busy.status
                     ))
                     .with_summary(format!("message queued for {}", parsed.to))),
-                    _ => Err(ToolError::new(format!(
-                        "send_message: agent `{}` is still finishing its previous run; retry shortly",
-                        parsed.to
-                    ))),
+                    _ => {
+                        record_undelivered_pending(registry, &parsed.to, &parsed.message);
+                        Err(ToolError::new(format!(
+                            "send_message: agent `{}` is still finishing its previous run; retry shortly",
+                            parsed.to
+                        )))
+                    }
                 }
             }
-            Err(err @ ResumeError::Failed(_)) => Err(ToolError::new(err.message())),
+            Err(err @ ResumeError::Failed(_)) => {
+                record_undelivered_pending(registry, &parsed.to, &parsed.message);
+                Err(ToolError::new(err.message()))
+            }
         }
     }
+}
+
+/// Keep a message that could not be delivered to a terminal task in `pending_messages` so
+/// the next claim/resume replays it instead of losing it.
+fn record_undelivered_pending(registry: &TaskRegistry, task_id: &str, message: &str) {
+    registry.update(task_id, |state| {
+        state.pending_messages.push(message.to_string());
+    });
 }
 
 #[cfg(test)]
@@ -368,5 +391,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.message.contains("cannot read agent metadata"), "{}", err.message);
+        // A terminal resume failure keeps the message in pending_messages for the next claim.
+        assert_eq!(
+            registry.get("a3").unwrap().pending_messages,
+            vec!["resume".to_string()],
+            "failed resume must not drop the message"
+        );
     }
 }

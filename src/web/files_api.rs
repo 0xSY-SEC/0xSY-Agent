@@ -126,6 +126,8 @@ fn canonical_project_root(
 
 /// Resolve the file-browser root: an explicit `session_id` uses the session's effective cwd
 /// (`meta.cwd` → owning project's cwd → global cwd); otherwise the project cwd is used.
+/// Passing both `session_id` and a different `project_id` is a 400 conflict (never silently
+/// ignored).
 fn resolve_file_root(
     state: &WebState,
     query: &HashMap<String, String>,
@@ -134,19 +136,35 @@ fn resolve_file_root(
         .get("session_id")
         .map(|value| value.trim())
         .filter(|value| !value.is_empty());
+    let requested_project_id = query
+        .get("project_id")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty());
     if let Some(session_id) = session_id {
         crate::session::validate_session_id(session_id)
             .map_err(|err| json_error(StatusCode::BAD_REQUEST, err.to_string()))?;
         let meta = crate::session_meta::load(&state.session_dir, session_id);
+        let effective_project = state.session_project_id(meta.as_ref());
+        if let Some(requested) = requested_project_id {
+            validate_project_id(requested)?;
+            if effective_project.as_deref() != Some(requested) {
+                return Err(json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "session_id `{session_id}` and project_id `{requested}` conflict"
+                    ),
+                ));
+            }
+        }
         let raw = state.effective_session_cwd(meta.as_ref());
         let root = canonical_dir_root(&raw)?;
-        let project_id = state.session_project_id(meta.as_ref()).unwrap_or_default();
+        let project_id = effective_project.unwrap_or_default();
         let project_name = state
             .project_name(Some(project_id.as_str()))
             .unwrap_or_else(|| "会话工作目录".to_string());
         return Ok((root, project_id, project_name));
     }
-    let project = resolve_project(state, query.get("project_id").map(String::as_str))?;
+    let project = resolve_project(state, requested_project_id)?;
     let root = canonical_project_root(state, &project)?;
     Ok((root, project.id, project.name))
 }
@@ -191,6 +209,65 @@ fn join_rel_path(root: &Path, rel: &str) -> PathBuf {
         }
     }
     path
+}
+
+/// Path components that are never exposed through the file browser. Kept aligned with the
+/// browser `upload_file` blacklist (`src/tools/browser.rs`) so reading and uploading cannot be
+/// abused to exfiltrate credentials/keys.
+fn is_sensitive_component(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with(".env") {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        ".ssh"
+            | ".aws"
+            | ".gnupg"
+            | ".kube"
+            | ".docker"
+            | ".git"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | ".git-credentials"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | "authorized_keys"
+            | "known_hosts"
+            | "credentials"
+            | "credentials.json"
+            | "config.json"
+            | "secrets.json"
+            | "master.key"
+    )
+}
+
+/// Reject any sensitive component in the requested relative path or in the canonical target
+/// (resolved relative to `root`, so harmless-looking symlinks into `.env`/`.ssh` are blocked).
+fn check_not_sensitive(root: &Path, target: &Path, rel: &str) -> Result<(), Response> {
+    if let Some(segment) = rel.split('/').find(|segment| is_sensitive_component(segment)) {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            format!("refusing to access sensitive path component `{segment}`"),
+        ));
+    }
+    if let Ok(relative_target) = target.strip_prefix(root) {
+        for component in relative_target.components() {
+            if let std::path::Component::Normal(part) = component {
+                let name = part.to_string_lossy();
+                if is_sensitive_component(&name) {
+                    return Err(json_error(
+                        StatusCode::FORBIDDEN,
+                        format!("refusing to access sensitive path component `{name}`"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Canonicalize `rel` under `root` and ensure the resolved target stays inside `root`
@@ -260,7 +337,19 @@ async fn list_files(
     State(state): State<Arc<WebState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let (root, project_id, project_name) = match resolve_file_root(&state, &query) {
+    // Directory traversal / metadata reads can be slow on network filesystems; keep them off
+    // the async worker threads.
+    match tokio::task::spawn_blocking(move || list_files_blocking(&state, &query)).await {
+        Ok(response) => response,
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("filesystem task failed: {err}"),
+        ),
+    }
+}
+
+fn list_files_blocking(state: &WebState, query: &HashMap<String, String>) -> Response {
+    let (root, project_id, project_name) = match resolve_file_root(state, query) {
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
@@ -272,6 +361,9 @@ async fn list_files(
         Ok(target) => target,
         Err(response) => return response,
     };
+    if let Err(response) = check_not_sensitive(&root, &target, &rel) {
+        return response;
+    }
     match std::fs::metadata(&target) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => return json_error(StatusCode::BAD_REQUEST, "path is not a directory"),
@@ -332,7 +424,18 @@ async fn read_file(
     State(state): State<Arc<WebState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let (root, _project_id, _project_name) = match resolve_file_root(&state, &query) {
+    // File metadata / open / read are blocking; run them on the blocking pool.
+    match tokio::task::spawn_blocking(move || read_file_blocking(&state, &query)).await {
+        Ok(response) => response,
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("filesystem task failed: {err}"),
+        ),
+    }
+}
+
+fn read_file_blocking(state: &WebState, query: &HashMap<String, String>) -> Response {
+    let (root, _project_id, _project_name) = match resolve_file_root(state, query) {
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
@@ -351,6 +454,9 @@ async fn read_file(
         Ok(target) => target,
         Err(response) => return response,
     };
+    if let Err(response) = check_not_sensitive(&root, &target, &rel) {
+        return response;
+    }
     let metadata = match std::fs::metadata(&target) {
         Ok(metadata) => metadata,
         Err(err) => return fs_error(&format!("path not found: {rel}"), &err),
@@ -1152,5 +1258,197 @@ mod tests {
             body["root"],
             std::fs::canonicalize(dir.path()).unwrap().display().to_string()
         );
+    }
+
+    #[tokio::test]
+    async fn blocks_sensitive_files_and_sensitive_directory_listing() {
+        let dir = TempDir::new("files-api-sensitive");
+        let root = dir.path().join("work");
+        std::fs::create_dir_all(root.join(".ssh")).unwrap();
+        std::fs::create_dir_all(root.join(".aws")).unwrap();
+        std::fs::create_dir_all(root.join(".docker")).unwrap();
+        std::fs::create_dir_all(root.join(".gnupg")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(root.join(".ssh").join("id_rsa"), "PRIVATE KEY").unwrap();
+        std::fs::write(root.join(".aws").join("credentials"), "AKIA").unwrap();
+        std::fs::write(root.join(".docker").join("config.json"), "{}").unwrap();
+        std::fs::write(root.join(".gnupg").join("secring.gpg"), "gp").unwrap();
+        std::fs::write(root.join(".netrc"), "machine x").unwrap();
+        std::fs::write(root.join("sub").join("credentials.json"), "{}").unwrap();
+        std::fs::write(root.join("sub").join("config.json"), "{}").unwrap();
+        std::fs::write(root.join("ok.txt"), "fine").unwrap();
+
+        let state = test_state(&dir, None);
+        let app = crate::web::router(Arc::clone(&state));
+        let project = create_project(&app, "Work", &root).await;
+        let project_id = project["id"].as_str().unwrap().to_string();
+
+        for path in [
+            ".env",
+            ".ssh/id_rsa",
+            ".aws/credentials",
+            ".docker/config.json",
+            ".gnupg/secring.gpg",
+            ".netrc",
+            "sub/credentials.json",
+            "sub/config.json",
+        ] {
+            let (status, body) = get_json(
+                &app,
+                &format!("/api/files/read?project_id={project_id}&path={path}"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+            assert!(
+                body["error"].as_str().unwrap_or("").contains("sensitive"),
+                "{path}: {body}"
+            );
+            assert!(!body.to_string().contains("SECRET"), "{path}: {body}");
+            assert!(!body.to_string().contains("PRIVATE KEY"), "{path}: {body}");
+        }
+        for path in [".ssh", ".aws", ".docker", ".gnupg", "sub"] {
+            let uri = if path == "sub" {
+                format!("/api/files/list?project_id={project_id}&path=sub")
+            } else {
+                format!("/api/files/list?project_id={project_id}&path={path}")
+            };
+            let (status, body) = get_json(&app, &uri).await;
+            if path == "sub" {
+                // A normal subdirectory stays listable (entries are only metadata, not content).
+                assert_eq!(status, StatusCode::OK, "{body}");
+            } else {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+                assert!(
+                    body["error"].as_str().unwrap_or("").contains("sensitive"),
+                    "{uri}: {body}"
+                );
+            }
+        }
+
+        // Root listing still works and plain files remain readable.
+        let (status, body) = get_json(
+            &app,
+            &format!("/api/files/list?project_id={project_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let names: Vec<&str> = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&".env"), "names: {names:?}");
+        let (status, body) = get_json(
+            &app,
+            &format!("/api/files/read?project_id={project_id}&path=ok.txt"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["content"], "fine");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn blocks_inside_symlink_to_sensitive_file() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new("files-api-sensitive-link");
+        let root = dir.path().join("work");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1").unwrap();
+        std::fs::create_dir_all(root.join(".ssh")).unwrap();
+        std::fs::write(root.join(".ssh").join("id_rsa"), "PRIVATE KEY").unwrap();
+        symlink(root.join(".env"), root.join("harmless.txt")).unwrap();
+        symlink(
+            root.join(".ssh").join("id_rsa"),
+            root.join("not-a-key.txt"),
+        )
+        .unwrap();
+
+        let state = test_state(&dir, None);
+        let app = crate::web::router(Arc::clone(&state));
+        let project = create_project(&app, "Work", &root).await;
+        let project_id = project["id"].as_str().unwrap().to_string();
+
+        for path in ["harmless.txt", "not-a-key.txt"] {
+            let (status, body) = get_json(
+                &app,
+                &format!("/api/files/read?project_id={project_id}&path={path}"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+            assert!(
+                body["error"].as_str().unwrap_or("").contains("sensitive"),
+                "{path}: {body}"
+            );
+            assert!(!body.to_string().contains("SECRET"), "{path}: {body}");
+            assert!(!body.to_string().contains("PRIVATE KEY"), "{path}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn session_id_and_project_id_conflict_is_rejected_with_400() {
+        let dir = TempDir::new("files-api-project-conflict");
+        let root_a = dir.path().join("a");
+        let root_b = dir.path().join("b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        std::fs::write(root_a.join("a.txt"), "a").unwrap();
+        std::fs::write(root_b.join("b.txt"), "b").unwrap();
+
+        let state = test_state(&dir, None);
+        let app = crate::web::router(Arc::clone(&state));
+        let project_a = create_project(&app, "A", &root_a).await;
+        let project_a_id = project_a["id"].as_str().unwrap().to_string();
+        let project_b = create_project(&app, "B", &root_b).await;
+        let project_b_id = project_b["id"].as_str().unwrap().to_string();
+
+        let session_id = "conflict-session-1";
+        let meta = crate::session_meta::SessionMeta::fresh(
+            session_id,
+            "t",
+            root_a.to_string_lossy(),
+        )
+        .in_project(&project_a_id);
+        crate::session_meta::save(&state.session_dir, &meta).unwrap();
+
+        // Matching project_id keeps working.
+        let (status, body) = get_json(
+            &app,
+            &format!("/api/files/list?session_id={session_id}&project_id={project_a_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Conflicting project_id → 400 instead of silently ignoring project_id.
+        for uri in [
+            format!("/api/files/list?session_id={session_id}&project_id={project_b_id}"),
+            format!("/api/files/read?session_id={session_id}&project_id={project_b_id}&path=a.txt"),
+        ] {
+            let (status, body) = get_json(&app, &uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert!(
+                body["error"].as_str().unwrap_or("").contains("conflict"),
+                "{uri}: {body}"
+            );
+        }
+
+        // A session without meta resolves to the default project; another project conflicts.
+        let default_id = state.projects.default_project_id().unwrap();
+        let (status, body) = get_json(
+            &app,
+            &format!("/api/files/list?session_id=no-meta-session&project_id={project_b_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap_or("").contains("conflict"), "{body}");
+        let (status, body) = get_json(
+            &app,
+            &format!("/api/files/list?session_id=no-meta-session&project_id={default_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 }

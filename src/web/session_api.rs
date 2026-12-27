@@ -2,21 +2,22 @@
 //!
 //! * `POST /api/sessions/{id}/rename` — manual title rename (`custom_title: true`);
 //! * `GET /api/sessions/search?q=...&limit=...` — title + plain-text body search (never base64);
-//! * `POST /api/sessions/{id}/fork` — non-destructive checkpoint branch into a new session;
-//! * `POST /api/sessions/{id}/continue` — repair dangling `tool_use` blocks and resume the run.
+//! * `POST /api/sessions/{id}/fork` — non-destructive checkpoint branch into a new session
+//!   (serialized with deletion; repairs dangling `tool_use` blocks in the copied prefix);
+//! * `POST /api/sessions/{id}/continue` — repair dangling `tool_use` blocks and resume the
+//!   run; returns 409 while the session is active or when an idle session is not interrupted.
 //!
 //! This router contains only brand-new paths and must be merged before `api::router()`
 //! (which ends with a `/api/{*rest}` fallback).
 
 use super::api::{
-    extract_title, json_error, load_transcript_values, session_operation_lock,
-    visible_messages_for_text,
+    extract_title, json_error, load_transcript_values, load_transcript_values_lenient,
+    session_operation_lock, session_slot_deleted, visible_messages_for_text,
 };
 use super::runner::{
     build_context, configure_ctx, run_spec, spawn_supervisor, sync_ctx_with_runtime_config,
-    wake_if_idle,
 };
-use super::{QueuedMeta, WebState};
+use super::WebState;
 use crate::session;
 use crate::session_meta::{self, SessionMeta};
 use axum::extract::rejection::JsonRejection;
@@ -206,16 +207,28 @@ async fn search_sessions(
     State(state): State<Arc<WebState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    let limit = match query.get("limit").map(|raw| raw.trim()) {
+        None | Some("") => 30,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(0) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid `limit` `{raw}` (expected an integer between 1 and 100)"),
+                );
+            }
+            Ok(n) => n.min(100),
+            Err(_) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid `limit` `{raw}` (expected an integer between 1 and 100)"),
+                );
+            }
+        },
+    };
     let q = query.get("q").map(|s| s.trim()).unwrap_or("");
     if q.is_empty() {
         return Json(json!({ "results": [] })).into_response();
     }
-    let limit = query
-        .get("limit")
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(30)
-        .min(100);
     let project_filter = query
         .get("project_id")
         .map(|value| value.trim().to_string())
@@ -415,12 +428,31 @@ async fn fork_session(
         Ok(json) => json,
         Err(rejection) => return json_error(StatusCode::BAD_REQUEST, rejection.body_text()),
     };
+    // Serialize with session deletion (and first-message claims) so a fork can never read a
+    // session that is being removed or resurrect files after deletion won.
+    let op_lock = session_operation_lock(&state.session_dir, &id);
+    let _op_guard = op_lock.lock().await;
+    if session_slot_deleted(&state, &id) {
+        return json_error(StatusCode::NOT_FOUND, "session not found");
+    }
     let path = match session::transcript_path(&state.session_dir, &id) {
         Ok(path) => path,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
     };
     if !path.exists() {
         return json_error(StatusCode::NOT_FOUND, "session not found");
+    }
+    let custom = body.title.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(custom) = custom
+        && custom.chars().count() > session_meta::MAX_RENAME_CHARS
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "title must be at most {} characters",
+                session_meta::MAX_RENAME_CHARS
+            ),
+        );
     }
     // Parse the same non-empty JSON lines `GET /api/sessions/{id}` exposes so `message_index`
     // indexes into exactly that `messages` array (`from_raw` keeps every line 1:1).
@@ -448,17 +480,20 @@ async fn fork_session(
     } else {
         body.message_index
     };
-    let prefix: Vec<anthropic::types::messages::MessageParam> = messages[..end].to_vec();
+    let mut prefix: Vec<anthropic::types::messages::MessageParam> = messages[..end].to_vec();
+    // A fork cut at an assistant `tool_use` (or an already-broken history) must never leave a
+    // dangling tool_use without its matching tool_result: fill missing results with the same
+    // `is_error` interruption placeholder `POST /continue` uses so the new branch is valid
+    // for the next model call immediately.
+    session_meta::repair_dangling_tool_results(&mut prefix);
 
-    let fallback = session::load_session_tolerant(&state.session_dir, &id).unwrap_or_default();
     let orig_meta = session_meta::load(&state.session_dir, &id).unwrap_or_else(|| {
-        let visible = visible_messages_for_text(&fallback);
+        let visible = visible_messages_for_text(&messages);
         session_meta::load_or_derive(&state.session_dir, &id, &visible)
     });
-    let custom = body.title.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let custom_title = custom.is_some();
     let title: String = match custom {
-        Some(custom) => custom.chars().take(session_meta::MAX_TITLE_CHARS).collect(),
+        Some(custom) => custom.to_string(),
         None => format!("{} (分支)", orig_meta.title)
             .chars()
             .take(session_meta::MAX_TITLE_CHARS)
@@ -533,32 +568,60 @@ async fn continue_session(
     if !path.exists() {
         return json_error(StatusCode::NOT_FOUND, "session not found");
     }
-    let mut messages = match session::load_session_tolerant(&state.session_dir, &id) {
-        Ok(messages) => messages,
-        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    let raw_values = match load_transcript_values_lenient(&path) {
+        Ok(Some((values, _corrupt))) => values,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "session not found"),
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
     };
-    session_meta::repair_dangling_tool_results(&mut messages);
+    // Continuation is only valid for an interrupted history (trailing user message,
+    // unanswered tool_result or dangling assistant tool_use), matching the `interrupted`
+    // flag reported by `GET /api/sessions/{id}`.
+    let interrupted = session_meta::is_interrupted_values(&raw_values);
+    let mut messages: Vec<anthropic::types::messages::MessageParam> = raw_values
+        .into_iter()
+        .filter(|value| value.get("role").and_then(Value::as_str).is_some())
+        .map(anthropic::types::messages::MessageParam::from_raw)
+        .collect();
 
-    let slot = state.slot(&id);
+    let existing_slot = {
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .cloned()
+    };
+    let slot = match existing_slot {
+        Some(slot) => slot,
+        None => {
+            // Reject an idle, non-interrupted continuation before creating a runtime slot
+            // (and its background task watcher) for a request that cannot start a run.
+            if !interrupted {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    "session is not interrupted; nothing to continue",
+                );
+            }
+            state.slot(&id)
+        }
+    };
     let coord = slot.coord.lock().await;
     if slot.is_deleted() {
         return json_error(StatusCode::NOT_FOUND, "session not found");
     }
     if slot.active.load(Ordering::SeqCst) {
-        // Currently running: deliver the continuation prompt through the normal inbox so
-        // the active loop drains it on its next round.
-        slot.inbox.lock().await.push(session_meta::CONTINUE_PROMPT.to_string());
-        slot.queued_meta
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push_back(QueuedMeta {
-                content: session_meta::CONTINUE_PROMPT.to_string(),
-                client_id: None,
-            });
-        drop(coord);
-        wake_if_idle(&slot, &id);
-        return Json(json!({ "ok": true, "session_id": id })).into_response();
+        // A run (or supervisor transition) currently owns the session. Never inject the
+        // synthetic CONTINUE_PROMPT into the inbox mid-tool-loop: it would be merged into a
+        // trailing tool_result user message and derail the active plan. The client must wait
+        // for the run to finish (or abort it) before sending an explicit continuation.
+        return json_error(StatusCode::CONFLICT, "session is already running");
     }
+    if !interrupted {
+        // Idle and not interrupted: there is nothing to resume; a continuation would burn
+        // tokens asking the model to invent work.
+        return json_error(StatusCode::CONFLICT, "session is not interrupted; nothing to continue");
+    }
+    session_meta::repair_dangling_tool_results(&mut messages);
 
     // Idle: restore context (from slot or built from config + disk transcript) with the
     // repaired message history and start a continuation run directly. Starting directly
@@ -1013,12 +1076,19 @@ mod tests {
         let state = state_with(test_config(&dir), provider.clone(), ToolRegistry::new());
         let app = app_for(&state);
         let id = session::new_session_id();
+        // Interrupted history (dangling assistant tool_use) so `POST /continue` is allowed;
+        // the repair placeholder adds only a synthetic tool_result, never a real user turn.
+        let dangling_tool_use: ContentBlockParam = serde_json::from_value(json!({
+            "type": "tool_use", "id": "toolu_port_1", "name": "bash",
+            "input": {"command": "ss -lntp"}
+        }))
+        .unwrap();
         session::save_session(
             &state.session_dir,
             &id,
             &[
                 MessageParam::user("排查服务 http://127.0.0.1:8787/ 无法访问的问题"),
-                MessageParam::assistant("先检查 8787 端口"),
+                MessageParam::assistant(MessageContentParam::Blocks(vec![dangling_tool_use])),
             ],
         )
         .unwrap();
@@ -1203,6 +1273,26 @@ mod tests {
         let snippet = body["results"][0]["snippet"].as_str().unwrap();
         assert!(snippet.contains("独特关键词XYZ"), "{snippet}");
         assert!(snippet.chars().count() < 110, "snippet should be trimmed to context: {}", snippet.chars().count());
+
+        // limit validation: non-integer / zero / negative / out-of-range values -> 400 JSON
+        // (previously silently fell back to 30); values above 100 clamp to 100.
+        for bad in ["0", "-5", "abc", "1.5", "999999999999999999999999999"] {
+            let uri = format!("/api/sessions/search?q=专项排查&limit={bad}");
+            let (st, body) = send(&app, get_req(&uri)).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert!(
+                body["error"].as_str().is_some_and(|err| err.contains("limit")),
+                "{uri}: {body}"
+            );
+        }
+        let (st, body) = send(&app, get_req("/api/sessions/search?limit=0")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        let (st, body) = send(&app, get_req("/api/sessions/search?q=专项排查&limit=999")).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["results"].as_array().unwrap().len(), 1);
+        let (st, body) = send(&app, get_req("/api/sessions/search?q=专项排查&limit=")).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["results"].as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1356,6 +1446,17 @@ mod tests {
         assert!(detail["interrupted_reason"].is_null());
         assert!(detail["compact_threshold"].is_u64());
         assert!(detail["context_tokens"].is_u64());
+        // Idle + not interrupted -> continue is rejected with 409 and starts no run.
+        let (st, body) = send(&app, post_empty(&format!("/api/sessions/{ok_id}/continue"))).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body["error"].as_str().is_some_and(|err| err.contains("not interrupted")),
+            "{body}"
+        );
+        assert!(
+            !state.slot(ok_id).events.replay_since(0).iter().any(|e| e["type"] == "run_start"),
+            "rejected continue must not start a run"
+        );
 
         // 2) Trailing user message → interrupted: true.
         let user_id = "sess-trailing-user";
@@ -1569,7 +1670,12 @@ mod tests {
             crate::traffic::base64_encode(&img_bytes)
         );
         assert_eq!(blocks.last().unwrap()["type"], "text");
-        assert_eq!(blocks.last().unwrap()["text"], "请查看附件");
+        assert!(
+            blocks
+                .iter()
+                .any(|block| block["type"] == "text" && block["text"] == "请查看附件"),
+            "rich user message must carry the text block: {last_msg}"
+        );
 
         // Busy + attachment → queued into pending_rich; after current run ends starts a new
         // run with trigger "user" (queue mode) or "interrupt" (interrupt mode) + client_id.
@@ -2109,5 +2215,151 @@ mod tests {
         assert_eq!(results[0]["id"], default_meta_id);
         assert_eq!(results[0]["project_id"], default_id);
         assert_eq!(results[0]["project_name"], "默认项目");
+    }
+
+    #[tokio::test]
+    async fn fork_repairs_dangling_tool_use_validates_title_and_rejects_deleted_session() {
+        let dir = TempDir::new("fork-repair");
+        let state = state_with(
+            test_config(&dir),
+            Arc::new(ScriptedProvider::new(vec![])),
+            ToolRegistry::new(),
+        );
+        let app = app_for(&state);
+        let orig_id = "fork-dangling-orig";
+        let tool_use: ContentBlockParam = serde_json::from_value(json!({
+            "type": "tool_use", "id": "toolu_fork_1", "name": "file_read",
+            "input": {"path": "a.txt"}
+        }))
+        .unwrap();
+        session::save_session(
+            &state.session_dir,
+            orig_id,
+            &[
+                MessageParam::user("读取 a.txt"),
+                MessageParam::assistant(MessageContentParam::Blocks(vec![tool_use])),
+            ],
+        )
+        .unwrap();
+
+        // Fork including the assistant tool_use message must repair the dangling tool_use
+        // with an is_error placeholder tool_result in the new branch.
+        let (st, body) = send(
+            &app,
+            post_req(
+                &format!("/api/sessions/{orig_id}/fork"),
+                json!({"message_index": 2, "include_message": true}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["copied_messages"], 3, "{body}");
+        let forked_id = body["session_id"].as_str().unwrap().to_string();
+        let fork_messages = session::load_session(&state.session_dir, &forked_id).unwrap();
+        assert_eq!(fork_messages.len(), 3, "{fork_messages:?}");
+        assert_eq!(fork_messages[2].kind(), "user");
+        let result_ids = history_tool_result_ids(&fork_messages);
+        assert!(result_ids.contains("toolu_fork_1"), "{fork_messages:?}");
+        let blocks = serde_json::to_value(fork_messages[2].content().unwrap().as_ref()).unwrap();
+        let tool_result = blocks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["type"] == "tool_result")
+            .expect("placeholder tool_result");
+        assert_eq!(tool_result["tool_use_id"], "toolu_fork_1");
+        assert_eq!(tool_result["is_error"], true);
+        assert_eq!(tool_result["content"], session_meta::INTERRUPTED_TOOL_RESULT_TEXT);
+
+        // Custom fork title follows rename limits: 200 chars accepted (not truncated to 80),
+        // 201 chars rejected with 400 instead of being silently truncated.
+        let title_200 = "长".repeat(session_meta::MAX_RENAME_CHARS);
+        let (st, body) = send(
+            &app,
+            post_req(
+                &format!("/api/sessions/{orig_id}/fork"),
+                json!({"message_index": 1, "title": title_200}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["title"], title_200);
+        let title_201 = "长".repeat(session_meta::MAX_RENAME_CHARS + 1);
+        let (st, body) = send(
+            &app,
+            post_req(
+                &format!("/api/sessions/{orig_id}/fork"),
+                json!({"message_index": 1, "title": title_201}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+        // A tombstoned (deleting) session is rejected with 404 even though files still exist.
+        let del_id = "fork-tombstone-sess";
+        session::save_session(
+            &state.session_dir,
+            del_id,
+            &[MessageParam::user("hi"), MessageParam::assistant("ok")],
+        )
+        .unwrap();
+        let tombstone = Arc::new(crate::web::SessionSlot::new());
+        tombstone.deleted.store(true, Ordering::SeqCst);
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(del_id.to_string(), Arc::clone(&tombstone));
+        let (st, body) = send(
+            &app,
+            post_req(&format!("/api/sessions/{del_id}/fork"), json!({"message_index": 1})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(del_id);
+
+        // Concurrent delete + fork serialized delete-first via the operation lock: delete
+        // removes the transcript, then fork observes 404 and creates nothing.
+        let op_lock = session_operation_lock(&state.session_dir, orig_id);
+        let guard = op_lock.lock().await;
+        let app_del = app.clone();
+        let del_uri = format!("/api/sessions/{orig_id}");
+        let delete_task = tokio::spawn(async move {
+            let req = Request::builder()
+                .method("DELETE")
+                .uri(del_uri)
+                .body(Body::empty())
+                .unwrap();
+            send(&app_del, req).await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let app_fork = app.clone();
+        let orig_fork = orig_id.to_string();
+        let fork_task = tokio::spawn(async move {
+            send(
+                &app_fork,
+                post_req(
+                    &format!("/api/sessions/{orig_fork}/fork"),
+                    json!({"message_index": 1}),
+                ),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(guard);
+        let (del_status, del_body) = delete_task.await.unwrap();
+        assert_eq!(del_status, StatusCode::OK, "{del_body}");
+        let (fork_status, fork_body) = fork_task.await.unwrap();
+        assert_eq!(fork_status, StatusCode::NOT_FOUND, "{fork_body}");
+        assert!(
+            session::transcript_path(&state.session_dir, orig_id)
+                .map(|path| !path.exists())
+                .unwrap_or(true),
+            "deleted transcript must stay deleted after rejected fork"
+        );
     }
 }

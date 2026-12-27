@@ -9,7 +9,28 @@ use crate::memory::{self, MemoryEntry};
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Project memory directory for the calling context: project-scoped
+/// (`<cwd>/.0xsy/memory/<project-key>/`) when the caller has a `project_id`, otherwise the
+/// legacy `<cwd>/.0xsy/memory` root.
+fn ctx_project_memory_dir(ctx: &ToolContext) -> PathBuf {
+    memory::project_memory_dir_for(&ctx.cwd, ctx.project_id.as_deref())
+}
+
+/// A path guaranteed not to be a memory directory (used to exclude one scope from a
+/// two-directory helper without changing its public signature).
+fn excluded_memory_dir(ctx: &ToolContext, name: &str) -> PathBuf {
+    ctx.tool_output_dir.join(format!(".no-{name}-memory"))
+}
+
+/// After a project-scoped write, keep the legacy `<cwd>/.0xsy/memory` mirror current for old
+/// scripts (only the first project in a shared cwd mirrors; reads are always project-scoped).
+fn mirror_if_scoped(ctx: &ToolContext, dir: &Path) {
+    if let Some(project_id) = ctx.project_id.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        memory::mirror_project_memory_to_legacy(&ctx.cwd, project_id, dir);
+    }
+}
 
 /// Model-facing tool name.
 pub const MEMORY_TOOL_NAME: &str = "memory";
@@ -18,7 +39,7 @@ pub const MEMORY_DESCRIPTION: &str = "Read and write cross-session long-term mem
 kept in the user memory directory (`~/.0xsy/memory/`, shared across sessions) and the project memory directory \
 (`<cwd>/.0xsy/memory/`), each indexed in a `MEMORY.md` file whose entries are shown in your system prompt. Actions: \
 `search` (keywords matched case-insensitively against title, description and body; returns top hits with snippets), \
-`list` (list memories from both scopes, project first), `read` (`filename`: slug or `<slug>.md`; returns the body, \
+`list` (list memories; `scope` limits to project or user, omitted returns both scopes, project first), `search` (same scope handling) `read` (`filename`: slug or `<slug>.md`; returns the body, \
 using the project scope unless `scope` is given), `write` (`name` slug, `title`, `description`, `type`, \
 `content` markdown; `scope` defaults to `project`; creates or updates `<slug>.md` and its `MEMORY.md` line), and \
 `delete` (`filename` plus optional `scope`; defaults to the project scope; removes the file and its index line). \
@@ -229,18 +250,23 @@ impl MemoryTool {
         let scope = parsed.scope.unwrap_or(Scope::Project);
         let dir = match scope {
             Scope::User => memory::user_memory_dir(),
-            Scope::Project => memory::project_memory_dir(&ctx.cwd),
+            Scope::Project => ctx_project_memory_dir(ctx),
         };
         let content = parsed.content.as_deref().unwrap_or("");
         let title = parsed.title.as_deref().unwrap_or("");
         let description = parsed.description.as_deref().unwrap_or("");
         match memory::save_memory(&dir, &slug, title, description, &memory_type, content) {
-            Ok(path) => Ok(ToolResult::ok(format!(
-                "Saved memory \"{slug}\" to {} memory ({}) and updated MEMORY.md",
-                scope.as_str(),
-                path.display()
-            ))
-            .with_summary(format!("memory write {slug} → {}", scope.as_str()))),
+            Ok(path) => {
+                if scope == Scope::Project {
+                    mirror_if_scoped(ctx, &dir);
+                }
+                let path_display = path.display().to_string();
+                Ok(ToolResult::ok(format!(
+                    "Saved memory \"{slug}\" to {} memory ({path_display}) and updated MEMORY.md",
+                    scope.as_str(),
+                ))
+                .with_summary(format!("memory write {slug} → {}", scope.as_str())))
+            }
             Err(err) => Ok(ToolResult::error(format!(
                 "memory: failed to save memory \"{slug}\": {err}"
             ))
@@ -255,7 +281,7 @@ impl MemoryTool {
             Err(detail) => return Ok(slug_error(detail)),
         };
         let user_dir = memory::user_memory_dir();
-        let project_dir = memory::project_memory_dir(&ctx.cwd);
+        let project_dir = ctx_project_memory_dir(ctx);
         let candidates: Vec<(Scope, PathBuf)> = match parsed.scope {
             Some(Scope::User) => vec![(Scope::User, user_dir)],
             Some(Scope::Project) => vec![(Scope::Project, project_dir)],
@@ -307,7 +333,7 @@ impl MemoryTool {
             Err(detail) => return Ok(slug_error(detail)),
         };
         let user_dir = memory::user_memory_dir();
-        let project_dir = memory::project_memory_dir(&ctx.cwd);
+        let project_dir = ctx_project_memory_dir(ctx);
         let candidates: Vec<(Scope, PathBuf)> = match parsed.scope {
             Some(Scope::User) => vec![(Scope::User, user_dir)],
             Some(Scope::Project) => vec![(Scope::Project, project_dir)],
@@ -343,8 +369,16 @@ impl MemoryTool {
 
     fn list(&self, parsed: ParsedInput, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
         let user_dir = memory::user_memory_dir();
-        let project_dir = memory::project_memory_dir(&ctx.cwd);
-        let all = memory::list_memories(&user_dir, &project_dir);
+        let project_dir = ctx_project_memory_dir(ctx);
+        // Honor an explicit `scope`: project-only never returns user-global memories and vice
+        // versa. Omitted scope keeps the historical combined view (project first, then user).
+        let all = match parsed.scope {
+            Some(Scope::Project) => memory::list_project_memories(&project_dir),
+            Some(Scope::User) => {
+                memory::list_memories(&user_dir, &excluded_memory_dir(ctx, "project"))
+            }
+            None => memory::list_memories(&user_dir, &project_dir),
+        };
         let limit = match parsed.limit {
             None | Some(0) => memory::DEFAULT_SEARCH_LIMIT,
             Some(limit) => limit.min(memory::MAX_SEARCH_LIMIT),
@@ -365,13 +399,21 @@ impl MemoryTool {
 
     fn search(&self, parsed: ParsedInput, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
         let user_dir = memory::user_memory_dir();
-        let project_dir = memory::project_memory_dir(&ctx.cwd);
+        let project_dir = ctx_project_memory_dir(ctx);
         let query = parsed.query.as_deref().unwrap_or("").trim().to_string();
         let limit = match parsed.limit {
             None | Some(0) => memory::DEFAULT_SEARCH_LIMIT,
             Some(limit) => limit.min(memory::MAX_SEARCH_LIMIT),
         };
-        let hits = memory::search_memories(&user_dir, &project_dir, &query, limit);
+        let hits = match parsed.scope {
+            Some(Scope::Project) => {
+                memory::search_memories(&excluded_memory_dir(ctx, "user"), &project_dir, &query, limit)
+            }
+            Some(Scope::User) => {
+                memory::search_memories(&user_dir, &excluded_memory_dir(ctx, "project"), &query, limit)
+            }
+            None => memory::search_memories(&user_dir, &project_dir, &query, limit),
+        };
         if hits.is_empty() {
             let message = if query.is_empty() {
                 "No memories saved yet.".to_string()
@@ -500,7 +542,7 @@ fn memory_input_schema() -> Value {
             "scope": {
                 "type": "string",
                 "enum": ["user", "project"],
-                "description": "Target scope: `project` (default for read/write/delete; `<cwd>/.0xsy/memory`) or `user` (global `~/.0xsy/memory`). When omitted, operations target the project scope first; read/delete fall back to user memory only when no project memory with that slug exists."
+                "description": "Target/reported scope: `project` (default for read/write/delete; isolated per project under `<cwd>/.0xsy/memory/<project_id>`) or `user` (global `~/.0xsy/memory`). For `list`/`search`, passing `scope` restricts results to that scope only (`project` never returns user-global memories); omitting it returns both. When omitted for read/delete, operations target the project scope first and fall back to user memory only when no project memory with that slug exists."
             },
             "limit": {
                 "type": "integer",
@@ -1411,5 +1453,137 @@ mod tests {
             .unwrap();
         assert!(!deleted.is_error, "{}", deleted.content);
         assert!(!file.exists());
+    }
+
+    #[tokio::test]
+    async fn project_memory_is_isolated_by_project_id_and_scope_filters_list_and_search() {
+        let _lock = lock_env().await;
+        let root = TempDir::new("memory-project-isolation");
+        let home = root.path().join("oxsy-home");
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let _guard = EnvHomeGuard::set(&home);
+        let mut ctx_a = root.ctx();
+        ctx_a.cwd = project.clone();
+        ctx_a.project_id = Some("proj-aaaa".into());
+        let mut ctx_b = root.ctx();
+        ctx_b.cwd = project.clone();
+        ctx_b.project_id = Some("proj-bbbb".into());
+        let tool = MemoryTool::new();
+
+        // Same cwd, two different projects: same slug is stored in distinct directories.
+        let write = |ctx: ToolContext, name: &'static str, body: &'static str| {
+            let tool = MemoryTool::new();
+            async move {
+                tool.call(
+                    json!({
+                        "action": "write",
+                        "name": name,
+                        "title": name,
+                        "description": format!("desc for {name}"),
+                        "scope": "project",
+                        "content": body
+                    }),
+                    &ctx,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let wa = write(ctx_a.clone(), "target-fact", "project A secret fact").await;
+        assert!(!wa.is_error, "{}", wa.content);
+        let wb = write(ctx_b.clone(), "target-fact", "project B different fact").await;
+        assert!(!wb.is_error, "{}", wb.content);
+        // User-global memory.
+        let wu = tool
+            .call(
+                json!({
+                    "action": "write",
+                    "name": "user-pref",
+                    "title": "User pref",
+                    "description": "global preference",
+                    "scope": "user",
+                    "content": "user global preference"
+                }),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(!wu.is_error, "{}", wu.content);
+
+        let dir_a = memory::project_memory_dir_for(&project, Some("proj-aaaa"));
+        let dir_b = memory::project_memory_dir_for(&project, Some("proj-bbbb"));
+        assert_ne!(dir_a, dir_b);
+        assert!(dir_a.join("target-fact.md").is_file());
+        assert!(dir_b.join("target-fact.md").is_file());
+        assert!(dir_a.join("target-fact.md") != dir_b.join("target-fact.md"));
+
+        // Reads are isolated per project.
+        let read_a = tool
+            .call(json!({"action": "read", "filename": "target-fact"}), &ctx_a)
+            .await
+            .unwrap();
+        assert_eq!(read_a.content, "project A secret fact");
+        let read_b = tool
+            .call(json!({"action": "read", "filename": "target-fact"}), &ctx_b)
+            .await
+            .unwrap();
+        assert_eq!(read_b.content, "project B different fact");
+
+        // list with scope=project never returns user-global memories.
+        let list_project = tool
+            .call(json!({"action": "list", "scope": "project"}), &ctx_a)
+            .await
+            .unwrap();
+        assert!(list_project.content.contains("target-fact.md"), "{}", list_project.content);
+        assert!(!list_project.content.contains("user-pref.md"), "{}", list_project.content);
+        // list with scope=user never returns project memories.
+        let list_user = tool
+            .call(json!({"action": "list", "scope": "user"}), &ctx_a)
+            .await
+            .unwrap();
+        assert!(list_user.content.contains("user-pref.md"), "{}", list_user.content);
+        assert!(!list_user.content.contains("target-fact.md"), "{}", list_user.content);
+        // Omitted scope keeps the combined view.
+        let list_all = tool.call(json!({"action": "list"}), &ctx_a).await.unwrap();
+        assert!(list_all.content.contains("target-fact.md"), "{}", list_all.content);
+        assert!(list_all.content.contains("user-pref.md"), "{}", list_all.content);
+
+        // search honors scope too: project search in B never sees A's body or user-global.
+        let search_a = tool
+            .call(json!({"action": "search", "query": "fact", "scope": "project"}), &ctx_a)
+            .await
+            .unwrap();
+        assert!(search_a.content.contains("project A secret fact"), "{}", search_a.content);
+        assert!(!search_a.content.contains("project B different fact"), "{}", search_a.content);
+        let search_b = tool
+            .call(json!({"action": "search", "query": "fact", "scope": "project"}), &ctx_b)
+            .await
+            .unwrap();
+        assert!(search_b.content.contains("project B different fact"), "{}", search_b.content);
+        assert!(!search_b.content.contains("project A secret fact"), "{}", search_b.content);
+        let search_user = tool
+            .call(json!({"action": "search", "query": "preference", "scope": "user"}), &ctx_a)
+            .await
+            .unwrap();
+        assert!(search_user.content.contains("[user] User pref"), "{}", search_user.content);
+        assert!(!search_user.content.contains("target-fact"), "{}", search_user.content);
+        let search_user_only = tool
+            .call(json!({"action": "search", "query": "secret", "scope": "user"}), &ctx_a)
+            .await
+            .unwrap();
+        assert!(search_user_only.content.contains("No memories matching"), "{}", search_user_only.content);
+
+        // Legacy compatibility mirror exists for the first project in this cwd only; the
+        // project markers keep the shared root out of the unscoped prompt index.
+        let legacy = memory::project_memory_dir(&project);
+        assert!(legacy.join(memory::PROJECT_ISOLATION_MARKER).is_file());
+        assert!(legacy.join("target-fact.md").is_file());
+        assert_eq!(
+            std::fs::read_to_string(legacy.join("target-fact.md")).unwrap().contains("project A secret fact"),
+            true,
+            "first project mirrored into legacy root"
+        );
     }
 }

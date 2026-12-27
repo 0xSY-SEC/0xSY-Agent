@@ -13,7 +13,7 @@
 //! - `include_screenshot` (default `true` for `screenshot`, `false` otherwise) attaches the PNG as
 //!   a base64 `ToolImage` multimodal block AND keeps the `screenshot_url: ...` text line.
 
-use crate::browser::policy::check_url_policy_async;
+use crate::browser::policy::validate_and_normalize_url_async;
 use crate::browser::{
     BrowserError, BrowserManager, BrowserPolicyConfig, BrowserPool, resolve_pool_for_tool,
 };
@@ -39,6 +39,7 @@ pub const BROWSER_ACTIONS: &[&str] = &[
     "switch_tab",
     "new_tab",
     "close_tab",
+    "share_tab",
     "select_option",
     "hover",
     "press_key",
@@ -58,15 +59,18 @@ const BROWSER_DESCRIPTION: &str = "Control a web browser (Chrome via browser-use
 Core actions: `navigate` (`url`), `click` (`index`), `type` (`index` plus `text` OR `secret` name, optional `submit`), \
 `scroll` (`direction` down/up, `amount`), `back`, `forward`, `wait` (`seconds`), `get_state` (page `state_text` with \
 `[index]` markers), `screenshot` (`full_page`, `include_screenshot` default true -> returns image block + screenshot_url), \
-`tabs`, `switch_tab` (`index`). Extended actions: `new_tab` (`url?`), `close_tab` (`tab_index?`), `select_option` (`index`, \
+`tabs`, `switch_tab` (`index`). Extended actions: `new_tab` (`url?`), `close_tab` (`tab_index?`), `share_tab` (`tab_handle`, \
+`share_with`: owner id or list — only the tab_handle creator may grant another agent access; other agents cannot join a \
+handle by merely passing its string), `select_option` (`index`, \
 `values` or `value`), `hover` (`index` or `x`,`y`), `press_key` (`key` e.g. Escape, Control+a), `upload_file` (`index`, \
 `file_paths`), `evaluate_js` (`script`), `extract` (`selector`, optional `attribute`, `limit`), `download` (`url` or `index`), \
 `click_xy` (`x`, `y`), `find_elements` (`text` and/or `tag`, optional `limit` default 20 max 50 — targeted lookup in the \
 current selector map without a full state dump; returns matching elements with their live `[index]` markers). \
 `state_text` is compacted on long listing pages (first ~30 links / ~80 interactive lines, hard char cap, omission note \
 with counts; kept `[index]` markers are never renumbered). Optional params on any action: `include_screenshot` (attach PNG image to result), `browser_session` \
-(named browser instance handle to isolate parallel browser contexts within the session), `tab_handle` (explicit shared \
-tab handle — pass the same `tab_handle` across agents only when they should take turns operating the SAME tab; by default \
+(named browser instance handle to isolate parallel browser contexts within the session; `[A-Za-z0-9._-]{1,128}`), \
+`tab_handle` (explicit shared tab handle — the creator must call `share_tab` with `share_with` to authorize other agents; \
+other agents cannot join just by passing the same string; explicit sharing lets agents take turns on the SAME tab; by default \
 each agent gets its own tab while sharing session cookies/login state), `state_version` (optional state version from a prior \
 result for optimistic concurrency check), `secret` (name of an `OXSY_SECRET_<NAME>` / configured secret for `type`, never \
 echoed). Call `get_state` after page-changing actions to refresh `[index]` markers. \
@@ -142,7 +146,8 @@ impl Tool for BrowserTool {
                 "x": { "type": "number", "description": "Viewport X coordinate (`click_xy`, or `hover` without index)." },
                 "y": { "type": "number", "description": "Viewport Y coordinate (`click_xy`, or `hover` without index)." },
                 "tab_index": { "type": "integer", "minimum": 0, "description": "Tab position to close (`close_tab` optional)." },
-                "tab_handle": { "type": "string", "description": "Explicit shared tab handle: multiple agents passing the same tab_handle share that tab; omit for each agent's own tab (shares cookies)." },
+                "tab_handle": { "type": "string", "description": "Explicit shared tab handle: the creator shares it explicitly via `share_tab`; omit for each agent's own tab (shares cookies)." },
+                "share_with": { "anyOf": [ {"type": "string"}, {"type": "array", "items": {"type": "string"}} ], "description": "Owner id (or list of owner ids) to authorize on a `tab_handle` (`share_tab` only; creator only)." },
                 "state_version": { "type": "integer", "minimum": 0, "description": "Optional state_version from a previous result; sidecar rejects stale state if it changed." }
             },
             "required": ["action"]
@@ -242,7 +247,9 @@ impl Tool for BrowserTool {
                 }
             };
 
-        // E3 URL policy pre-check before sidecar execution.
+        // E3 URL policy pre-check before sidecar execution. Validation returns the WHATWG
+        // canonical URL (same parsing rules as Chrome), which is what gets forwarded to the
+        // sidecar instead of the raw model string (closes backslash/authority parser confusions).
         let policy_url: Option<&str> = match action.as_str() {
             "navigate" => input.get("url").and_then(Value::as_str),
             "new_tab" | "download" => input
@@ -252,10 +259,14 @@ impl Tool for BrowserTool {
                 .filter(|u| !u.is_empty()),
             _ => None,
         };
+        let mut normalized_policy_url: Option<String> = None;
         if let Some(u) = policy_url {
-            if let Err(reason) = check_url_policy_async(u, &policy).await {
-                return Ok(ToolResult::error(format!("blocked by policy: {reason}"))
-                    .with_summary(format!("browser {action}: blocked by policy")));
+            match validate_and_normalize_url_async(u, &policy).await {
+                Ok(canonical) => normalized_policy_url = Some(canonical),
+                Err(reason) => {
+                    return Ok(ToolResult::error(format!("blocked by policy: {reason}"))
+                        .with_summary(format!("browser {action}: blocked by policy")));
+                }
             }
         }
 
@@ -273,6 +284,11 @@ impl Tool for BrowserTool {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let (method, mut params) = build_sidecar_request(&action, &input, &ctx.cwd);
+        if let Some(canonical) = &normalized_policy_url {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("url".to_string(), json!(canonical));
+            }
+        }
         if action == "upload_file" {
             let paths = match validated_upload_paths(&input, Some(ctx)) {
                 Ok(p) => p,
@@ -424,6 +440,15 @@ fn non_empty_str<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// Valid `browser_session` handle charset: `[A-Za-z0-9._-]{1,128}`. Disallowing `:` keeps
+/// pool keys unambiguous (`session:browser_session`); pool_key also escapes separators.
+fn is_valid_browser_session_handle(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 /// Validate action-specific required fields (friendly error messages for the model).
 pub fn validate_browser_input(input: &Value) -> Result<(), String> {
     validate_browser_input_with_ctx(input, None)
@@ -440,8 +465,17 @@ fn validate_browser_input_with_ctx(input: &Value, ctx: Option<&ToolContext>) -> 
         }
     }
     if let Some(v) = input.get("browser_session").filter(|v| !v.is_null()) {
-        if !v.is_string() {
-            return Err("browser: `browser_session` must be a string".to_string());
+        match v.as_str() {
+            None => return Err("browser: `browser_session` must be a string".to_string()),
+            Some(s) => {
+                let s = s.trim();
+                if !is_valid_browser_session_handle(s) {
+                    return Err(
+                        "browser: `browser_session` must be 1-128 characters of [A-Za-z0-9._-] (no `:`, whitespace or control characters)"
+                            .to_string(),
+                    );
+                }
+            }
         }
     }
     if let Some(v) = input.get("tab_handle").filter(|v| !v.is_null()) {
@@ -554,6 +588,27 @@ fn validate_browser_input_with_ctx(input: &Value, ctx: Option<&ToolContext>) -> 
                 if t.as_u64().is_none() {
                     return Err("browser: `tab_index` must be an integer >= 0".to_string());
                 }
+            }
+        }
+        "share_tab" => {
+            if non_empty_str(input, "tab_handle").is_none() {
+                return Err("browser: `share_tab` requires a non-empty `tab_handle`".to_string());
+            }
+            let share_with_ok = match input.get("share_with") {
+                Some(Value::String(s)) => !s.trim().is_empty(),
+                Some(Value::Array(arr)) => {
+                    !arr.is_empty()
+                        && arr.iter().all(|v| {
+                            v.as_str().is_some_and(|s| !s.trim().is_empty())
+                        })
+                }
+                _ => false,
+            };
+            if !share_with_ok {
+                return Err(
+                    "browser: `share_tab` requires `share_with` (non-empty owner id string or list of strings)"
+                        .to_string(),
+                );
             }
         }
         "select_option" => {
@@ -805,6 +860,24 @@ fn build_sidecar_request(action: &str, input: &Value, cwd: &Path) -> (&'static s
             } else {
                 json!({"action": "close_tab"})
             }
+        }
+        "share_tab" => {
+            let share_with: Vec<String> = match input.get("share_with") {
+                Some(Value::String(s)) => s
+                    .trim()
+                    .is_empty()
+                    .then(Vec::new)
+                    .unwrap_or_else(|| vec![s.trim().to_string()]),
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            json!({"action": "share_tab", "share_with": share_with})
         }
         "select_option" => {
             let values: Vec<Value> = if let Some(arr) = input.get("values").and_then(Value::as_array).filter(|a| !a.is_empty()) {
@@ -1096,11 +1169,12 @@ mod tests {
         assert!(!tool.always_load());
         let schema = tool.input_schema();
         assert_eq!(schema["required"], json!(["action"]));
-        assert_eq!(schema["properties"]["action"]["enum"].as_array().unwrap().len(), 22);
+        assert_eq!(schema["properties"]["action"]["enum"].as_array().unwrap().len(), 23);
         for p in [
             "include_screenshot", "browser_session", "secret", "values", "value", "key",
             "file_paths", "script", "selector", "attribute", "limit", "x", "y", "tab_index",
             "full_page", "url", "index", "text", "tag", "submit", "direction", "amount", "seconds",
+            "share_with",
         ] {
             assert!(schema["properties"].get(p).is_some(), "schema missing property {p}");
         }
@@ -1222,6 +1296,17 @@ mod tests {
         assert!(check(json!({"action": "close_tab"})).is_ok());
         assert!(check(json!({"action": "close_tab", "tab_index": 0})).is_ok());
         assert!(check(json!({"action": "close_tab", "tab_index": -1})).is_err());
+        // share_tab requires tab_handle + share_with; browser_session charset rejects `:`.
+        assert!(check(json!({"action": "share_tab", "tab_handle": "t1", "share_with": "agent-b"})).is_ok());
+        assert!(check(json!({"action": "share_tab", "tab_handle": "t1", "share_with": ["a", "b"]})).is_ok());
+        assert!(check(json!({"action": "share_tab", "tab_handle": "t1"})).is_err());
+        assert!(check(json!({"action": "share_tab", "share_with": "a"})).is_err());
+        assert!(check(json!({"action": "share_tab", "tab_handle": "t1", "share_with": ""})).is_err());
+        assert!(check(json!({"action": "share_tab", "tab_handle": "t1", "share_with": []})).is_err());
+        assert!(check(json!({"action": "get_state", "browser_session": "tab2"})).is_ok());
+        assert!(check(json!({"action": "get_state", "browser_session": "A:B"})).is_err());
+        assert!(check(json!({"action": "get_state", "browser_session": "bad session"})).is_err());
+        assert!(check(json!({"action": "get_state", "browser_session": 5})).is_err());
         assert!(check(json!({"action": "select_option", "index": 3, "values": ["a"]})).is_ok());
         assert!(check(json!({"action": "select_option", "index": 3, "value": "b"})).is_ok());
         assert!(check(json!({"action": "select_option", "index": 3})).is_err());
@@ -1395,6 +1480,58 @@ mod tests {
             .unwrap();
         assert!(!up.is_error, "{}", up.content);
         assert!(up.content.contains("Uploaded 1 file(s)"));
+
+        // share_tab forwards normalized share_with list + tab_handle.
+        let shared = tool
+            .call(json!({"action": "share_tab", "tab_handle": "shared-1", "share_with": ["agent-b", "agent-c"]}), &ctx)
+            .await
+            .unwrap();
+        assert!(!shared.is_error, "{}", shared.content);
+        let log = std::fs::read_to_string(manager.screenshot_dir().join("rpc_log.jsonl")).unwrap();
+        let last_share = log
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["params"]["action"] == "share_tab")
+            .last()
+            .expect("share_tab RPC logged");
+        assert_eq!(last_share["params"]["tab_handle"], "shared-1");
+        assert_eq!(last_share["params"]["share_with"], json!(["agent-b", "agent-c"]));
+
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn navigate_forwards_whatwg_canonical_url_to_sidecar() {
+        let fake = FakeSidecar::new("tool-canon-url");
+        let mut cfg = fake.config();
+        cfg.policy.block_private = false;
+        let manager = Arc::new(BrowserManager::new(cfg));
+        let tool = BrowserTool::with_manager(manager.clone());
+        let (_dir, ctx) = test_ctx();
+
+        // Backslash is normalized by WHATWG parsing; host stays 127.0.0.1 and canonical URL
+        // (not the raw input) reaches the sidecar.
+        let res = tool
+            .call(json!({"action": "navigate", "url": "HTTP://127.0.0.1:9999\\foo"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        let log = std::fs::read_to_string(manager.screenshot_dir().join("rpc_log.jsonl")).unwrap();
+        let nav = log
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v["params"]["action"] == "navigate")
+            .expect("navigate RPC logged");
+        let sent = nav["params"]["url"].as_str().unwrap();
+        assert!(!sent.contains('\\'), "canonical URL must not contain backslash: {sent}");
+        assert!(sent.starts_with("http://127.0.0.1:9999/"), "{sent}");
+
+        // Raw backslash SSRF attempts (metadata always blocked) are rejected before sidecar.
+        let r = tool
+            .call(json!({"action": "navigate", "url": "http://169.254.169.254\\@evil.com/"}), &ctx)
+            .await
+            .unwrap();
+        assert!(r.is_error && r.content.contains("blocked by policy"), "{}", r.content);
 
         manager.shutdown().await;
     }

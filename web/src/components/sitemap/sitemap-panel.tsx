@@ -103,6 +103,16 @@ interface FilterState {
 }
 
 const PAGE_SIZE = 120;
+/** Tools whose inputs represent actual network targets; file-edit/bash text URLs must not light up AI traces. */
+const AI_TRACE_TOOLS = new Set([
+  "browser",
+  "browser_open",
+  "web_fetch",
+  "web_search",
+  "site_map",
+  "traffic_replay",
+  "http_request",
+]);
 
 function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -143,7 +153,7 @@ function FilterChip(props: {
         "inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors",
         props.active
           ? (props.activeClassName ?? "border-primary/40 bg-primary/10 text-primary")
-          : "border-border bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+          : "border-border bg-background/60 text-muted-foreground hover:bg-muted/60 hover:text-foreground",
       )}
     >
       {props.icon}
@@ -203,15 +213,13 @@ function SitemapPanelInner(props: SitemapPanelProps) {
   const { sessionId, embedded = false, onRequestFloat, onRequestDock, onClose } = props;
 
   const { projects, activeProjectId } = useAppStore();
-  // Live network/attack topology for the current session (SSE + persisted GET resync).
-  const topologyState = useSessionTopology(sessionId);
-  const topologyNodeCount = topologyState.topology?.nodes.length ?? 0;
   // Scope & filter state
   const [scope, setScope] = React.useState<"session" | "all">(sessionId ? "session" : "all");
   const activeSessionId = scope === "session" && sessionId ? sessionId : null;
   const [projectFilter, setProjectFilter] = React.useState(PROJECT_FILTER_ACTIVE);
   const filterProjectId = resolveProjectFilterId(projectFilter, activeProjectId);
   const [displayMode, setDisplayMode] = React.useState<"tree" | "list" | "graph">("tree");
+  const [treeBy, setTreeBy] = React.useState<"dir" | "js">("dir");
   const [browserFilter, setBrowserFilter] = React.useState("");
   const [treeSiteSel, setTreeSiteSel] = React.useState("");
   const [extraNodes, setExtraNodes] = React.useState<Record<string, SitemapNode>>({});
@@ -231,6 +239,11 @@ function SitemapPanelInner(props: SitemapPanelProps) {
   const panelMode = panelModeState.sessionId === sessionId ? panelModeState.mode : "web";
   const modeSessionRef = React.useRef<string | null>(sessionId);
   const manualModeRef = React.useRef(false);
+  // Live network/attack topology for the current session: only keep the SSE stream open while the
+  // topology view is visible (a one-shot GET still provides the node count for auto-selection),
+  // avoiding a second long-lived SSE competing with the AI trace stream.
+  const topologyState = useSessionTopology(sessionId, panelMode === "topology");
+  const topologyNodeCount = topologyState.topology?.nodes.length ?? 0;
 
   // Overview & lazy tree state
   const [browsers, setBrowsers] = React.useState<SitemapNode[]>([]);
@@ -276,6 +289,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
     loaded: new Map(),
   });
   const overviewReqRef = React.useRef(0);
+  const overviewCtrlRef = React.useRef<AbortController | null>(null);
   const refreshSeqRef = React.useRef(0);
   const autoExpandKeyRef = React.useRef<string>("");
   const autoExpandedOnceRef = React.useRef(false);
@@ -317,6 +331,8 @@ function SitemapPanelInner(props: SitemapPanelProps) {
       mountedRef.current = false;
       mountCtrlRef.current?.abort();
       mountCtrlRef.current = null;
+      overviewCtrlRef.current?.abort();
+      overviewCtrlRef.current = null;
     };
   }, []);
 
@@ -401,11 +417,12 @@ function SitemapPanelInner(props: SitemapPanelProps) {
         );
 
         if (!mountedRef.current || signal.aborted) return;
-        if (mode === "replace" && filterRef.current.querySig !== reqSig) {
-          // Filters changed while request was in flight; let the effect issue a fresh query.
+        if (filterRef.current.querySig !== reqSig) {
+          // Filters/scope changed while this request (replace, merge or append) was in flight:
+          // never apply stale children from the previous filter signature.
           return;
         }
-        if (mode === "replace") sigStateRef.current.loaded.set(parent.id, reqSig);
+        sigStateRef.current.loaded.set(parent.id, reqSig);
 
         const parentCtx = ctxByNodeRef.current.get(parent.id);
         for (const child of res.nodes) {
@@ -457,6 +474,17 @@ function SitemapPanelInner(props: SitemapPanelProps) {
         loadingParentsRef.current.delete(parent.id);
         if (mountedRef.current) {
           setLoadingParents((prev) => ({ ...prev, [parent.id]: false }));
+          const currentSig = filterRef.current.querySig;
+          // Self-heal when filters changed during a single-flight request: the effect could not
+          // start the new request while this parent was busy, so issue it now.
+          if (
+            currentSig !== reqSig &&
+            expandedRef.current[parent.id] &&
+            sigStateRef.current.loaded.get(parent.id) !== currentSig &&
+            sigStateRef.current.attempted.get(parent.id) !== currentSig
+          ) {
+            void loadChildren(parent, { mode: "replace" });
+          }
         }
       }
     },
@@ -467,10 +495,16 @@ function SitemapPanelInner(props: SitemapPanelProps) {
     async (opts?: { silent?: boolean }): Promise<boolean> => {
       const silent = opts?.silent === true;
       const reqId = ++overviewReqRef.current;
+      overviewCtrlRef.current?.abort();
+      const controller = new AbortController();
+      overviewCtrlRef.current = controller;
       if (!silent) setOverviewLoading(true);
       try {
-        const raw = await fetchSitemapOverview({ session_id: activeSessionId, project_id: filterProjectId }, undefined);
-        if (!mountedRef.current || reqId !== overviewReqRef.current) return false;
+        const raw = await fetchSitemapOverview(
+          { session_id: activeSessionId, project_id: filterProjectId },
+          controller.signal,
+        );
+        if (!mountedRef.current || reqId !== overviewReqRef.current || controller.signal.aborted) return false;
         const tree = overviewToTreeNodes(raw);
         setBrowsers(tree.browsers);
         const siteObj: Record<string, SitemapNode[]> = {};
@@ -529,7 +563,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
         if (!silent) setOverviewError(errorMessage(err));
         return false;
       } finally {
-        if (mountedRef.current && !silent && reqId === overviewReqRef.current) setOverviewLoading(false);
+        if (mountedRef.current && reqId === overviewReqRef.current) setOverviewLoading(false);
       }
     },
     [activeSessionId, filterProjectId, browserFilter, applyExpanded],
@@ -537,12 +571,27 @@ function SitemapPanelInner(props: SitemapPanelProps) {
 
   const sitemapOverviewEmpty = browsers.length === 0;
 
-  // Initial load + reload on scope or browser instance filter change.
+  // Initial load + reload on scope or browser instance filter change. Scope changes also drop the
+  // lazy child-node cache so children from the previous session/project/browser never linger.
   React.useEffect(() => {
+    childrenByParentRef.current = {};
+    childMetaRef.current = {};
+    sigStateRef.current.attempted.clear();
+    sigStateRef.current.loaded.clear();
+    logicalParentRef.current.clear();
+    ctxByNodeRef.current.clear();
+    loadingParentsRef.current.clear();
+    setChildrenByParent({});
+    setChildMeta({});
+    setLoadingParents({});
+    setExtraNodes({});
     setDetailNodeId(null);
     setSelectedNodeIds([]);
+    applyExpanded(() => ({}));
+    autoExpandKeyRef.current = "";
+    autoExpandedOnceRef.current = false;
     void loadOverview();
-  }, [loadOverview]);
+  }, [loadOverview, applyExpanded]);
 
   const handleSelectPanelMode = React.useCallback(
     (mode: "web" | "topology") => {
@@ -918,23 +967,31 @@ function SitemapPanelInner(props: SitemapPanelProps) {
     setAiTrace({});
   }
 
-  // AI trace session SSE subscription (live-only stream, recursive subagent events).
+  // AI trace session SSE subscription (live-only stream, recursive subagent events). Only one of
+  // the AI-trace / topology SSE streams is kept open at a time (topology view owns the stream
+  // there), keeping concurrent EventSource connections below the HTTP/1.1 per-origin limit.
   React.useEffect(() => {
-    if (!sessionId || !showAiTrace) {
+    if (!sessionId || !showAiTrace || panelMode !== "web") {
       setAiTraceConnected(false);
       return;
     }
     const controller = new AbortController();
     let cancelled = false;
-    const startWallMs = Date.now();
+    let lastSeq: number | null = null;
     setAiTraceConnected(false);
 
-    const handleEvent = (ev: unknown) => {
+    const handleEvent = (ev: unknown, seq: number | null) => {
       if (cancelled || controller.signal.aborted) return;
-      const evTime = (ev as { time?: unknown } | null)?.time;
-      if (typeof evTime === "number" && evTime > 0 && evTime < startWallMs - 10000) return;
+      // Deduplicate replayed events on reconnect using the backend's monotonic `seq`.
+      if (seq !== null && Number.isFinite(seq)) {
+        if (lastSeq !== null && seq <= lastSeq) return;
+        lastSeq = seq;
+      }
       const action = extractToolActionFromEvent(ev);
       if (!action) return;
+      // Only tools that actually target network resources count as AI touch; URLs embedded in
+      // `write`/`bash`/file-edit payloads must not light up paths.
+      if (!AI_TRACE_TOOLS.has(action.name)) return;
       const candidates = extractUrlsFromToolInput(action.name, action.input);
       if (candidates.length === 0) return;
       const items = matchItemsRef.current;
@@ -975,7 +1032,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
             onOpen: () => {
               if (!controller.signal.aborted) setAiTraceConnected(true);
             },
-            onEvent: (event) => handleEvent(event),
+            onEvent: (event, seq) => handleEvent(event, seq),
             onError: () => {
               if (!controller.signal.aborted) setAiTraceConnected(false);
             },
@@ -993,7 +1050,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
       cancelled = true;
       controller.abort();
     };
-  }, [sessionId, showAiTrace]);
+  }, [sessionId, showAiTrace, panelMode]);
 
   // Recompute node positions/traces object periodically? Keep trace glow edges fresh with a lightweight tick.
   const [traceTick, setTraceTick] = React.useState(0);
@@ -1175,14 +1232,14 @@ function SitemapPanelInner(props: SitemapPanelProps) {
 
   return (
     <div
-      className="flex min-h-0 flex-1 flex-col bg-background text-foreground"
+      className="flex min-h-0 flex-1 flex-col text-foreground"
       data-testid="sitemap-panel"
       data-embedded={embedded ? "true" : "false"}
     >
       {panelMode === "topology" ? (
         <>
           <div
-            className="flex shrink-0 flex-wrap items-center gap-1.5 border-b bg-background px-2.5 py-2"
+            className="flex shrink-0 flex-wrap items-center gap-1.5 border-b px-2.5 py-2"
             data-testid="sitemap-topology-topbar"
           >
             <PanelModeSwitch mode={panelMode} topologyNodeCount={topologyNodeCount} onChange={handleSelectPanelMode} />
@@ -1488,12 +1545,12 @@ function SitemapPanelInner(props: SitemapPanelProps) {
               >
                 含静态资源
               </FilterChip>
-              {displayMode === "graph" ? (
+              {displayMode === "graph" || (displayMode === "tree" && treeBy === "js") ? (
                 <FilterChip
                   active={hideThirdParty}
                   onClick={() => setHideThirdParty((v) => !v)}
                   testId="sitemap-filter-3p"
-                  title="隐藏第三方 CDN / 公共库脚本（默认开启）"
+                  title="隐藏第三方 CDN / 公共库脚本（默认开启；作用于关系图与「按 JS 文件」树）"
                 >
                   隐藏第三方库
                 </FilterChip>
@@ -1671,11 +1728,13 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                 query={query}
                 onlyHidden={onlyHidden}
                 includeAssets={includeAssets}
+                hideThirdParty={hideThirdParty}
                 refreshKey={treeRefreshKey}
                 selectedIds={selectedNodeIds}
                 onOpenDetail={handleTreeOpenDetail}
                 onToggleSelect={handleTreeToggleSelect}
                 onNodesLoaded={handleTreeNodesLoaded}
+                onTreeByChange={setTreeBy}
                 selectedCount={selectedRealNodes.length}
                 sending={batchBusy}
                 onSendSelected={() => void handleSendSelected()}

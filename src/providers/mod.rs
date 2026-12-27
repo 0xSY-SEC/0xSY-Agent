@@ -14,7 +14,71 @@ pub use models::{
 pub use openai::OpenAiClient;
 
 use crate::config::{Config, oxsy_home_dir};
+use anthropic::types::messages::{ContentBlockParam, MessageContentParam, MessageParam};
 use std::sync::Arc;
+
+/// Normalize the wire message list produced by `AgentContext::request_messages()`.
+///
+/// `request_messages()` prepends the user-context meta message (`<system-reminder>` with
+/// CLAUDE.md + current date) at index 0, which (a) creates two consecutive `user` messages
+/// (rejected by strict Anthropic-compatible gateways such as Bedrock) and (b) puts the
+/// volatile date at the start of the conversation, invalidating the whole prompt-cache prefix
+/// on a date rollover. The providers call this helper before building the API request:
+///
+/// * the leading meta message is removed from index 0 when the next message is the user's
+///   actual `user` turn;
+/// * the meta text is appended to the trailing `user` message (after any `tool_result`
+///   blocks, keeping the legal block order) or pushed as a trailing `user` message when the
+///   conversation ends with an assistant turn — never producing consecutive `user` messages.
+///
+/// Messages that do not start with the meta reminder are returned unchanged.
+pub fn normalize_request_messages(messages: &[MessageParam]) -> Vec<MessageParam> {
+    if messages.len() < 2 || messages[1].kind() != "user" {
+        return messages.to_vec();
+    }
+    let Some(meta_text) = leading_meta_text(&messages[0]) else {
+        return messages.to_vec();
+    };
+    let mut out: Vec<MessageParam> = messages[1..].to_vec();
+    match out.last_mut() {
+        Some(MessageParam::User(user)) => match &mut user.content {
+            MessageContentParam::Text(text) => {
+                if text.trim().is_empty() {
+                    *text = meta_text;
+                } else {
+                    text.push_str("\n\n");
+                    text.push_str(&meta_text);
+                }
+            }
+            MessageContentParam::Blocks(blocks) => {
+                blocks.push(ContentBlockParam::text(meta_text));
+            }
+            _ => {
+                out.push(MessageParam::user(meta_text));
+            }
+        },
+        _ => out.push(MessageParam::user(meta_text)),
+    }
+    out
+}
+
+/// Text of the leading `<system-reminder>` user-context meta message, if `message` is one.
+fn leading_meta_text(message: &MessageParam) -> Option<String> {
+    if message.kind() != "user" {
+        return None;
+    }
+    let MessageContentParam::Text(text) = message.content()?.as_ref().clone() else {
+        return None;
+    };
+    let trimmed = text.trim();
+    if trimmed.starts_with("<system-reminder>\nAs you answer the user's questions, you can use the following context:")
+        && trimmed.ends_with("</system-reminder>")
+    {
+        Some(text)
+    } else {
+        None
+    }
+}
 
 /// LLM backend family selected for a configuration / model id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,12 +118,23 @@ pub fn resolve_provider_kind(model: &str, env_provider: Option<&str>) -> Provide
 
 /// Resolve the provider kind for `cfg`:
 /// 1. `cfg.model` starting with `openai/` → [`ProviderKind::OpenAI`];
-/// 2. `OXSY_PROVIDER` env (`openai` / `anthropic`, case-insensitive; invalid ignored);
-/// 3. `<oxsy_home>/settings.json` `"provider"` field (`"openai"` / `"anthropic"`);
-/// 4. default [`ProviderKind::Anthropic`].
+/// 2. `cfg.provider` (merged from project/user settings and `OXSY_PROVIDER` by
+///    [`Config::resolve`]) when set to `openai` / `anthropic`;
+/// 3. `OXSY_PROVIDER` env (`openai` / `anthropic`, case-insensitive; invalid ignored) — for
+///    manually built configs that did not go through [`Config::resolve`];
+/// 4. legacy `<oxsy_home>/settings.json` `"provider"` fallback (also for manually built
+///    configs that did not resolve settings layers);
+/// 5. default [`ProviderKind::Anthropic`].
 pub fn provider_kind_for_config(cfg: &Config) -> ProviderKind {
     if cfg.model.trim().starts_with(openai::OPENAI_MODEL_PREFIX) {
         return ProviderKind::OpenAI;
+    }
+    if let Some(kind) = cfg
+        .provider
+        .as_deref()
+        .and_then(provider_kind_from_name)
+    {
+        return kind;
     }
     if let Ok(env_provider) = std::env::var("OXSY_PROVIDER") {
         if let Some(kind) = provider_kind_from_name(&env_provider) {
@@ -90,6 +165,24 @@ pub fn build_llm_client_for_config(cfg: &Config) -> Result<Arc<dyn LlmProvider>,
 pub fn routed_provider_for_model(cfg: &Config, model: &str) -> Result<Arc<dyn LlmProvider>, LlmError> {
     let mut scoped = cfg.clone();
     scoped.model = model.trim().to_string();
+    match provider_kind_for_config(&scoped) {
+        ProviderKind::OpenAI => Ok(Arc::new(OpenAiClient::from_config(&scoped)?)),
+        ProviderKind::Anthropic => Ok(Arc::new(LlmClient::from_config(&scoped)?)),
+    }
+}
+
+/// Build a provider for one explicit model with the model fallback chain disabled.
+///
+/// Used by the provider clients while walking `llm_fallback_models`: each candidate is routed
+/// to the protocol that serves it (`openai/...` → OpenAI, otherwise Anthropic) without
+/// re-entering another fallback chain.
+pub fn routed_provider_for_model_without_fallbacks(
+    cfg: &Config,
+    model: &str,
+) -> Result<Arc<dyn LlmProvider>, LlmError> {
+    let mut scoped = cfg.clone();
+    scoped.model = model.trim().to_string();
+    scoped.llm_fallback_models.clear();
     match provider_kind_for_config(&scoped) {
         ProviderKind::OpenAI => Ok(Arc::new(OpenAiClient::from_config(&scoped)?)),
         ProviderKind::Anthropic => Ok(Arc::new(LlmClient::from_config(&scoped)?)),
@@ -128,6 +221,94 @@ mod tests {
         assert_eq!(resolve_provider_kind("gpt-4.1", Some("invalid")), Anthropic);
         assert_eq!(resolve_provider_kind("gpt-4.1", None), Anthropic);
         assert_eq!(resolve_provider_kind("claude-sonnet-5", None), Anthropic);
+    }
+
+    #[test]
+    fn normalize_request_messages_moves_meta_to_tail_and_avoids_consecutive_user() {
+        use crate::context::user_context::UserContext;
+        use anthropic::types::messages::ContentBlockParam;
+
+        let meta = UserContext::date_only("2026-12-21").meta_message();
+        // Single user prompt: [meta, user] → one user message with prompt + reminder appended.
+        let history = vec![meta.clone(), MessageParam::user("hello")];
+        let normalized = normalize_request_messages(&history);
+        assert_eq!(normalized.len(), 1, "{normalized:?}");
+        assert_eq!(normalized[0].kind(), "user");
+        let Some(anthropic::types::messages::MessageContentParam::Text(text)) =
+            normalized[0].content().as_deref().cloned()
+        else {
+            panic!("merged user message must be text");
+        };
+        assert!(text.starts_with("hello\n\n<system-reminder>"), "{text}");
+        assert!(text.contains("# currentDate"), "{text}");
+        assert!(text.contains("Today's date is 2026-12-21."), "{text}");
+        // The original input is untouched.
+        assert_eq!(history.len(), 2);
+
+        // Tool-result turn: [meta, user, assistant(tool_use), user(tool_result)] → the meta
+        // reminder is appended after the tool_result block (legal block order), no consecutive
+        // user messages, first message is the real prompt.
+        let tool_use: ContentBlockParam = serde_json::from_value(serde_json::json!({
+            "type": "tool_use", "id": "t1", "name": "bash", "input": {}
+        }))
+        .unwrap();
+        let tool_result: ContentBlockParam = serde_json::from_value(serde_json::json!({
+            "type": "tool_result", "tool_use_id": "t1", "content": "ok"
+        }))
+        .unwrap();
+        let history = vec![
+            meta.clone(),
+            MessageParam::user("do it"),
+            MessageParam::assistant(anthropic::types::messages::MessageContentParam::Blocks(vec![tool_use])),
+            MessageParam::user(anthropic::types::messages::MessageContentParam::Blocks(vec![tool_result])),
+        ];
+        let normalized = normalize_request_messages(&history);
+        assert_eq!(normalized.len(), 3, "{normalized:?}");
+        let roles: Vec<&str> = normalized.iter().map(MessageParam::kind).collect();
+        assert_eq!(roles, vec!["user", "assistant", "user"]);
+        let last = serde_json::to_value(&normalized[2]).unwrap();
+        let blocks = last["content"].as_array().expect("blocks");
+        assert_eq!(blocks[0]["type"], "tool_result");
+        assert_eq!(blocks.last().unwrap()["type"], "text");
+        assert!(
+            blocks.last().unwrap()["text"].as_str().unwrap().contains("# currentDate"),
+            "{blocks:?}"
+        );
+
+        // A conversation ending with an assistant message gets the reminder as a new final
+        // user message (still no consecutive user messages).
+        let history = vec![meta.clone(), MessageParam::user("q"), MessageParam::assistant("a")];
+        let normalized = normalize_request_messages(&history);
+        assert_eq!(normalized.len(), 3);
+        assert_eq!(normalized[2].kind(), "user");
+        assert!(serde_json::to_string(&normalized[2]).unwrap().contains("# currentDate"));
+
+        // Non-meta histories pass through unchanged.
+        let plain = vec![MessageParam::user("only")];
+        assert_eq!(normalize_request_messages(&plain), plain);
+    }
+
+    #[test]
+    fn cfg_provider_field_selects_provider_before_legacy_env_and_settings() {
+        let cfg = Config {
+            model: "some-model".into(),
+            provider: Some("openai".into()),
+            ..Config::default()
+        };
+        assert_eq!(provider_kind_for_config(&cfg), ProviderKind::OpenAI);
+        let cfg = Config {
+            model: "some-model".into(),
+            provider: Some("anthropic".into()),
+            ..Config::default()
+        };
+        assert_eq!(provider_kind_for_config(&cfg), ProviderKind::Anthropic);
+        // Model prefix still wins over cfg.provider.
+        let prefixed = Config {
+            model: "openai/gpt-4o".into(),
+            provider: Some("anthropic".into()),
+            ..Config::default()
+        };
+        assert_eq!(provider_kind_for_config(&prefixed), ProviderKind::OpenAI);
     }
 
     #[test]

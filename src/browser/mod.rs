@@ -18,8 +18,9 @@ mod tests;
 
 pub use manager::{BrowserManager, BrowserManagerConfig, binary_exists};
 pub use policy::{
-    BrowserPolicyConfig, check_url_policy, check_url_policy_async, resolve_url_for_connect_async,
-    resolve_url_policy_async,
+    BrowserPolicyConfig, canonicalize_url, check_url_policy, check_url_policy_async,
+    parse_url_parts, resolve_url_for_connect_async, resolve_url_policy_async,
+    validate_and_normalize_url_async,
 };
 pub use pool::{BrowserInstance, BrowserPool, pool_key};
 

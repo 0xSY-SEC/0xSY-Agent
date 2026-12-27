@@ -18,6 +18,7 @@ import asyncio
 import base64
 import json
 import logging
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -262,8 +263,30 @@ class TabScope:
         self._snapshots: dict[str, TabSnapshot] = {}
         self._versions: dict[str, int] = {}
         self._shot_seq = 0
+        # Tabs whose main-frame navigation was blocked at the CDP Fetch layer (document
+        # requests failed before leaving Chrome); consumed by navigation callers to surface a
+        # policy error and abort the tab to about:blank.
+        self._blocked_navigations: dict[str, dict[str, Any]] = {}
         # Optional callback set by the sidecar: waits until traffic capture enabled Network on a new tab.
         self.network_ready: Any = None
+
+    def record_blocked_navigation(self, target_id: str, url: str, reason: str) -> None:
+        if target_id:
+            self._blocked_navigations[target_id] = {
+                "url": url,
+                "reason": reason,
+                "at": time.monotonic(),
+            }
+
+    def take_blocked_navigation(self, target_id: str | None) -> dict[str, Any] | None:
+        if not target_id:
+            return None
+        rec = self._blocked_navigations.pop(target_id, None)
+        if rec is None:
+            return None
+        if time.monotonic() - float(rec.get("at") or 0.0) > 10.0:
+            return None
+        return rec
 
     # ------------------------------------------------------------------ bindings
 
@@ -325,11 +348,9 @@ class TabScope:
             self._owner_targets.setdefault(owner, set()).add(target_id)
 
     def _startup_owners(self, owner: str, target_id: str, tab_handle: str | None) -> None:
+        # Track the target as visible to this owner. Shared access to a ``handle:*`` binding is
+        # NEVER granted implicitly here: the creator must call ``share_tab`` explicitly.
         self._record_owner_target(owner, target_id)
-        if tab_handle:
-            binding = self._bindings.get(f"handle:{tab_handle}")
-            if binding is not None and binding.owner != owner:
-                binding.shared_owners.add(owner)
 
     def _visible_target_ids(self, owner: str | None, tab_handle: str | None = None) -> set[str]:
         """Targets an owner may see: its own bindings/history plus explicitly shared handles."""
@@ -338,7 +359,11 @@ class TabScope:
         allowed = set(self._owner_targets.get(owner, set()))
         if tab_handle:
             binding = self._bindings.get(f"handle:{tab_handle}")
-            if binding is not None and binding.target_id:
+            if (
+                binding is not None
+                and binding.target_id
+                and (binding.owner == owner or owner in binding.shared_owners)
+            ):
                 allowed.add(binding.target_id)
         for binding in self._bindings.values():
             if binding.owner == owner or owner in binding.shared_owners:
@@ -396,9 +421,10 @@ class TabScope:
         binding = self._bindings.get(key)
         if binding is not None:
             if tab_handle and binding.key.startswith("handle:"):
+                # Explicit sharing only: the creator authorizes other owners via `share_tab`.
+                if binding.owner != owner and owner not in binding.shared_owners:
+                    return None
                 self._record_owner_target(owner, binding.target_id)
-                if binding.owner != owner:
-                    binding.shared_owners.add(owner)
             elif binding.key == f"owner:{owner}" or binding.owner == owner or owner in binding.shared_owners:
                 self._record_owner_target(owner, binding.target_id)
         return binding
@@ -425,6 +451,17 @@ class TabScope:
         binding = self._bindings.get(key)
         if binding is not None:
             if binding.target_id in infos:
+                if (
+                    tab_handle
+                    and binding.key.startswith("handle:")
+                    and binding.owner is not None
+                    and binding.owner != owner
+                    and owner not in binding.shared_owners
+                ):
+                    raise TabScopeError(
+                        f"tab_handle '{tab_handle}' is owned by '{binding.owner}' and has not been "
+                        f"shared with '{owner}' (the creator must call share_tab first)"
+                    )
                 self._startup_owners(owner, binding.target_id, tab_handle)
                 return binding, False
             self._drop_binding(key)
@@ -640,8 +677,28 @@ class TabScope:
             raise TabScopeError(f"cannot verify tab URL policy: {exc}") from exc
         await self._check_target_url(target_id, info.get("url") or "")
 
+    async def _enforce_target_policy_now(self, target_id: str) -> None:
+        """Immediately after ``Page.navigate`` returns: check the frame URL via
+        ``Page.getFrameTree`` (safe mid-navigation, no JS context required) and abort to
+        about:blank if the committed/redirected URL violates the policy. Falls back to the
+        regular DOM-based check if the frame tree is unavailable."""
+        try:
+            cdp = await self._cdp(target_id)
+            res = await asyncio.wait_for(
+                cdp.cdp_client.send.Page.getFrameTree(session_id=cdp.session_id),
+                timeout=5.0,
+            )
+        except Exception:
+            await self._enforce_target_policy(target_id)
+            return
+        tree = res.get("frameTree") if isinstance(res, dict) else None
+        frame = tree.get("frame") if isinstance(tree, dict) else None
+        url = frame.get("url") if isinstance(frame, dict) and isinstance(frame.get("url"), str) else ""
+        await self._check_target_url(target_id, url)
+
     async def _navigate_target(self, target_id: str, url: str, timeout: float = 20.0) -> None:
         cdp = await self._cdp(target_id)
+        self._blocked_navigations.pop(target_id, None)
         try:
             before = await self._doc_info(target_id)
         except TabScopeError:
@@ -657,6 +714,16 @@ class TabScope:
             raise TabScopeError(f"Navigation failed: {exc}") from exc
         if isinstance(res, dict) and res.get("errorText"):
             raise TabScopeError(f"Navigation failed: {res['errorText']}")
+        blocked = self.take_blocked_navigation(target_id)
+        if blocked is not None:
+            await self._abort_target_to_blank(target_id)
+            raise TabScopeError(
+                f"Navigation blocked by URL policy: {blocked.get('reason')} (blocked request {blocked.get('url')})"
+            )
+        # Enforce the URL policy immediately after Page.navigate returns (before waiting for
+        # load completion): a redirect to metadata/private space is aborted right away instead
+        # of only at the next capture/get_state.
+        await self._enforce_target_policy_now(target_id)
         loader_id = res.get("loaderId") if isinstance(res, dict) else None
         if not loader_id:
             # Same-document navigation (fragment/history API): already committed.
@@ -664,6 +731,12 @@ class TabScope:
             return
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            blocked = self.take_blocked_navigation(target_id)
+            if blocked is not None:
+                await self._abort_target_to_blank(target_id)
+                raise TabScopeError(
+                    f"Navigation blocked by URL policy: {blocked.get('reason')} (blocked request {blocked.get('url')})"
+                )
             try:
                 info = await self._doc_info(target_id)
             except TabScopeError:
@@ -672,9 +745,21 @@ class TabScope:
             changed = (info.get("timeOrigin") != before.get("timeOrigin")) or (info.get("url") != before.get("url"))
             blank_ok = url.lower() == "about:blank" and info.get("url") == "about:blank"
             if (changed or blank_ok) and info.get("ready") == "complete":
+                blocked = self.take_blocked_navigation(target_id)
+                if blocked is not None:
+                    await self._abort_target_to_blank(target_id)
+                    raise TabScopeError(
+                        f"Navigation blocked by URL policy: {blocked.get('reason')} (blocked request {blocked.get('url')})"
+                    )
                 await asyncio.sleep(0.05)
                 return
             await asyncio.sleep(0.05)
+        blocked = self.take_blocked_navigation(target_id)
+        if blocked is not None:
+            await self._abort_target_to_blank(target_id)
+            raise TabScopeError(
+                f"Navigation blocked by URL policy: {blocked.get('reason')} (blocked request {blocked.get('url')})"
+            )
         logger.debug("navigate ready wait timed out for %s (%s)", url, target_id[-6:])
 
     async def _wait_after_submit_target(self, target_id: str, before_url: str | None) -> None:
@@ -1042,6 +1127,14 @@ class TabScope:
             infos = await self._page_target_infos()
             if tab_id not in infos:
                 raise TabScopeError(f"tab_id {tab_id} not found")
+            if owner not in (None, ""):
+                if not isinstance(owner, str):
+                    raise TabScopeError("'owner' must be a string")
+                tab_handle = params.get("tab_handle") or None
+                if tab_handle is not None and not isinstance(tab_handle, str):
+                    raise TabScopeError("'tab_handle' must be a string")
+                if not self._target_accessible(owner, tab_id, tab_handle):
+                    raise TabScopeError("tab target is not owned by or shared with this owner")
             return tab_id, True
         if owner not in (None, ""):
             if not isinstance(owner, str):
@@ -1168,6 +1261,9 @@ class TabScope:
 
         if action == "close_tab":
             return await self._act_close_tab(owner, tab_handle, index)
+
+        if action == "share_tab":
+            return await self._act_share_tab(owner, tab_handle, params)
 
         # ---------------- actions bound to a tab ----------------
 
@@ -1546,11 +1642,18 @@ class TabScope:
             target_id = tabs[index]["tab_id"]
             if not self._target_accessible(owner, target_id, tab_handle or binding.tab_handle):
                 raise TabScopeError("switch_tab target is not owned by or shared with this owner")
+            if binding.key.startswith("handle:") and (
+                binding.owner != owner or bool(binding.shared_owners)
+            ):
+                # Never rewrite the global target_id of a shared tab_handle: other shared owners
+                # would silently be redirected to a different tab.
+                raise TabScopeError(
+                    "switch_tab cannot retarget a shared tab_handle binding; each owner keeps its own tab"
+                )
             binding.target_id = target_id
             self._record_owner_target(binding.owner or owner, target_id)
             for extra_owner in binding.shared_owners:
                 self._record_owner_target(extra_owner, target_id)
-            binding.shared_owners.clear()
             await self._enforce_target_policy(binding.target_id)
             return await self._with_state(binding, owner, f"Switched to tab {index}")
 
@@ -1561,6 +1664,57 @@ class TabScope:
         raise TabScopeError(f"unknown action: {action}")
 
     # ------------------------------------------------------------------ individual owner actions
+
+    async def _act_share_tab(
+        self, owner: str, tab_handle: str | None, params: dict
+    ) -> dict:
+        """Creator-only explicit grant of a ``tab_handle`` binding to other owners."""
+        if not tab_handle:
+            raise TabScopeError("share_tab requires 'tab_handle'")
+        key = self.binding_key(owner, tab_handle)
+        infos = await self._page_target_infos()
+        binding = self._bindings.get(key)
+        if binding is None or binding.target_id not in infos:
+            if binding is not None:
+                self._drop_binding(key)
+            raise TabScopeError(
+                f"tab_handle '{tab_handle}' is not bound to a live owner tab; navigate with it first"
+            )
+        if binding.owner != owner:
+            raise TabScopeError("only the creator of a tab_handle may share it")
+        raw = params.get("share_with")
+        if isinstance(raw, str):
+            raw = [raw]
+        if (
+            not isinstance(raw, list)
+            or not raw
+            or not all(isinstance(item, str) and item.strip() for item in raw)
+        ):
+            raise TabScopeError(
+                "share_tab requires 'share_with' (owner id string or non-empty list of owner ids)"
+            )
+        granted: list[str] = []
+        for item in raw:
+            target_owner = item.strip()
+            if not target_owner or target_owner == owner:
+                continue
+            if target_owner not in binding.shared_owners:
+                binding.shared_owners.add(target_owner)
+                granted.append(target_owner)
+            self._record_owner_target(target_owner, binding.target_id)
+        return {
+            "ok": True,
+            "message": (
+                f"Shared tab_handle '{tab_handle}' with {', '.join(granted)}"
+                if granted
+                else f"tab_handle '{tab_handle}' shared_with unchanged"
+            ),
+            "owner": owner,
+            "tab_handle": tab_handle,
+            "tab_id": binding.target_id,
+            "shared_with": sorted(binding.shared_owners),
+            "tabs": await self.tabs_list(owner, tab_handle),
+        }
 
     async def _act_new_tab(self, binding: Binding, target_url: str) -> None:
         infos = await self._page_target_infos()
@@ -1725,6 +1879,16 @@ class TabScope:
                 raise TabScopeError("download 'url' must be a string")
             target_url = await self._validate_url(url, allow_about_blank=False)
         self.download_dir.mkdir(parents=True, exist_ok=True)
+        # Only accept downloads triggered by this tab's frames (Browser.downloadWillBegin.frameId
+        # is checked against Page.getFrameTree of the bound target): concurrent downloads from
+        # other owners' tabs share the same Chrome download directory and must never be returned
+        # to this caller.
+        try:
+            own_frame_ids = await control.frame_ids_for_target(tid)
+        except Exception as exc:
+            raise TabScopeError(f"failed to resolve download frame ownership: {exc}") from exc
+        if not own_frame_ids:
+            raise TabScopeError("failed to resolve download frame ownership")
         try:
             await control.configure_downloads(str(self.download_dir))
         except Exception as exc:
@@ -1740,6 +1904,7 @@ class TabScope:
                 await asyncio.wait_for(control.page_navigate(tid, target_url), timeout=15.0)
             except Exception as exc:
                 logger.debug("owner download trigger navigate returned: %s", exc)
+            await self._enforce_target_policy_now(tid)
         else:
             if isinstance(index, bool) or not isinstance(index, (int, float)) or (
                 isinstance(index, float) and not index.is_integer()
@@ -1751,13 +1916,24 @@ class TabScope:
         started_at = time.time()
         trigger_time = time.monotonic()
         record: dict[str, Any] | None = None
+        own_download_started = False
         deadline = trigger_time + DOWNLOAD_TIMEOUT
         while True:
+            blocked = self.take_blocked_navigation(tid)
+            if blocked is not None:
+                await self._abort_target_to_blank(tid)
+                raise TabScopeError(
+                    f"Navigation blocked by URL policy: {blocked.get('reason')} (blocked request {blocked.get('url')})"
+                )
             new_guids = control.download_guids() - before_guids
             for guid in new_guids:
                 rec = control.download_record(guid)
                 if not rec:
                     continue
+                frame_id = rec.get("frame_id")
+                if not isinstance(frame_id, str) or frame_id not in own_frame_ids:
+                    continue  # download belongs to another owner's tab/frame
+                own_download_started = True
                 state = rec.get("state")
                 if state == "completed":
                     record = rec
@@ -1768,7 +1944,7 @@ class TabScope:
                 break
             if (
                 target_url is not None
-                and not new_guids
+                and not own_download_started
                 and time.monotonic() > trigger_time + 3.0
                 and control.download_guids() == before_guids
             ):
@@ -1781,31 +1957,43 @@ class TabScope:
             if time.monotonic() >= deadline:
                 raise TabScopeError(f"download timed out after {DOWNLOAD_TIMEOUT:.0f}s")
             await asyncio.sleep(0.05)
-        path = await self._resolve_download_path(record, self.download_dir, started_at)
+        raw_path = await self._resolve_download_path(record, self.download_dir, started_at)
+        path = self._move_to_owner_download_dir(tid, raw_path)
         await self._enforce_target_policy(tid)
         return path, f"下载完成: {path}"
+
+    def _move_to_owner_download_dir(self, target_id: str, src: str) -> str:
+        """Move a completed download into a per-target subdirectory so files from different
+        owners/tabs never collide or leak through a shared directory listing."""
+        src_path = Path(src)
+        safe = "".join(c if (c.isalnum() or c in "._-") else "_" for c in str(target_id))[:64]
+        dest_dir = self.download_dir / f"tab-{safe or 'target'}"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if src_path.resolve().parent == dest_dir.resolve():
+                return str(src_path.resolve())
+        except Exception:
+            pass
+        dest = dest_dir / src_path.name
+        if dest.exists():
+            stem, suffix = src_path.stem, src_path.suffix
+            n = 1
+            while dest.exists():
+                dest = dest_dir / f"{stem}-{n}{suffix}"
+                n += 1
+        shutil.move(str(src_path), str(dest))
+        return str(dest.resolve())
 
     async def _resolve_download_path(self, record: dict[str, Any], download_dir: Path, started_at: float) -> str:
         file_path = record.get("file_path")
         if isinstance(file_path, str) and file_path and Path(file_path).is_file():
             return str(Path(file_path).resolve())
-        suggested = record.get("suggested_filename") or ""
+        suggested_raw = record.get("suggested_filename") or ""
+        suggested = Path(str(suggested_raw)).name if suggested_raw else ""
         candidate = (download_dir / suggested) if suggested else None
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
             if candidate is not None and candidate.is_file():
                 return str(candidate.resolve())
-            newest: tuple[Path, float] | None = None
-            try:
-                for entry in download_dir.iterdir():
-                    if not entry.is_file() or entry.name.endswith(".crdownload"):
-                        continue
-                    mtime = entry.stat().st_mtime
-                    if mtime >= started_at - 2.0 and (newest is None or mtime > newest[1]):
-                        newest = (entry, mtime)
-            except Exception:
-                pass
-            if newest is not None:
-                return str(newest[0].resolve())
             await asyncio.sleep(0.1)
         raise TabScopeError("download completed but the downloaded file could not be located")

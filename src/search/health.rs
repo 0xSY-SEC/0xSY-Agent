@@ -109,9 +109,6 @@ impl HealthStore {
         retry_after_ms: Option<u64>,
         now: i64,
     ) {
-        if kind == FailureKind::Other {
-            return;
-        }
         {
             let mut map = lock_map(&self.inner);
             let entry = map.entry(key.to_string()).or_default();
@@ -133,7 +130,10 @@ impl HealthStore {
                     entry.last_strike_at_ms = now;
                     entry.reason = reason.to_string();
                 }
-                FailureKind::Server | FailureKind::Timeout | FailureKind::Network => {
+                FailureKind::Server | FailureKind::Timeout | FailureKind::Network | FailureKind::Other => {
+                    // `Other` covers RPC/tool-level errors and isError responses; repeated
+                    // failures still trip the breaker so a permanently broken provider cannot
+                    // stay in rotation forever.
                     if entry.strikes == 0 || now - entry.last_strike_at_ms > 10 * MINUTE_MS {
                         entry.strikes = 1;
                     } else {
@@ -145,10 +145,14 @@ impl HealthStore {
                         entry.until_ms = now + 5 * MINUTE_MS;
                     }
                 }
-                FailureKind::Other => {}
             }
         }
         self.persist();
+    }
+
+    /// Current consecutive failure strikes for `key` (testing / diagnostics).
+    pub fn strikes(&self, key: &str) -> u32 {
+        lock_map(&self.inner).get(key).map(|entry| entry.strikes).unwrap_or(0)
     }
 
     fn persist(&self) {
@@ -232,7 +236,14 @@ mod tests {
         let store = HealthStore::new(None);
         let now = 1_700_000_000_000i64;
         store.record_failure_at("tavily", FailureKind::Other, "isError", false, None, now);
-        assert!(store.cooldown_at("tavily", now).is_none());
+        assert!(store.cooldown_at("tavily", now).is_none(), "first Other strike does not cool down");
+
+        // Repeated Other failures (e.g. a provider always returning isError) cool down too.
+        store.record_failure_at("tavily", FailureKind::Other, "isError", false, None, now + 1_000);
+        assert_eq!(store.strikes("tavily"), 2);
+        assert!(store.cooldown_at("tavily", now + 1_000).is_some());
+        store.record_success("tavily");
+        assert!(store.cooldown_at("tavily", now + 1_000).is_none());
 
         store.record_failure_at("tavily", FailureKind::Auth, "401", false, None, now);
         assert_eq!(store.cooldown_at("tavily", now).unwrap().remaining_ms, 5 * 60 * 1000);

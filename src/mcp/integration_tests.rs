@@ -40,7 +40,9 @@ struct MockShared {
     init_fail_status: AtomicU64,
     fail_status: AtomicU64,
     expire_next_session: AtomicBool,
+    expire_status: AtomicU64,
     get_stream_list_changed: AtomicBool,
+    get_stream_sessions: Mutex<Vec<String>>,
     tools: Mutex<Vec<Value>>,
     prompts: Mutex<Vec<Value>>,
     prompt_reply_template: String,
@@ -65,7 +67,9 @@ impl MockShared {
             init_fail_status: AtomicU64::new(0),
             fail_status: AtomicU64::new(0),
             expire_next_session: AtomicBool::new(false),
+            expire_status: AtomicU64::new(404),
             get_stream_list_changed: AtomicBool::new(false),
+            get_stream_sessions: Mutex::new(Vec::new()),
             tools: Mutex::new(default_tools()),
             prompts: Mutex::new(default_prompts()),
             prompt_reply_template: "Explain {topic} in {lang}".to_string(),
@@ -161,6 +165,7 @@ impl MockMcpServer {
 
         let app = Router::new()
             .route("/mcp", post(handle_post).get(handle_get))
+            .route("/mcp-redirect", post(handle_mcp_redirect))
             .with_state(Arc::clone(&shared));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -190,6 +195,23 @@ impl MockMcpServer {
         self.shared.prompt_args_seen.lock().unwrap().clone()
     }
 
+    pub fn set_prompts(&self, prompts: Vec<Value>) {
+        *self.shared.prompts.lock().unwrap() = prompts;
+    }
+
+    pub fn get_stream_sessions(&self) -> Vec<String> {
+        self.shared.get_stream_sessions.lock().unwrap().clone()
+    }
+
+    pub fn expire_next_session_with(&self, status: u16) {
+        self.shared.expire_status.store(status as u64, Ordering::SeqCst);
+        self.shared.expire_next_session.store(true, Ordering::SeqCst);
+    }
+
+    pub fn enable_get_stream(&self) {
+        self.shared.get_stream_list_changed.store(true, Ordering::SeqCst);
+    }
+
     pub fn set_fail_status(&self, status: u64) {
         self.shared.fail_status.store(status, Ordering::SeqCst);
     }
@@ -198,6 +220,14 @@ impl MockMcpServer {
     pub fn initialize_count(&self) -> u64 {
         self.shared.initialize_count.load(Ordering::SeqCst)
     }
+}
+
+async fn handle_mcp_redirect() -> Response {
+    Response::builder()
+        .status(StatusCode::TEMPORARY_REDIRECT)
+        .header("location", "/mcp")
+        .body(Body::empty())
+        .unwrap()
 }
 
 fn json_response(status: StatusCode, value: &Value, session: Option<&str>) -> Response {
@@ -210,6 +240,50 @@ fn json_response(status: StatusCode, value: &Value, session: Option<&str>) -> Re
     builder.body(Body::from(serde_json::to_vec(value).unwrap())).unwrap()
 }
 
+/// Minimal HTTP server that answers every POST on `/redirect` with a configured redirect
+/// status + `Location` and records the first-hop request headers.
+struct Redirector {
+    url: String,
+    recorded: Arc<Mutex<Vec<HashMap<String, String>>>>,
+    handle: JoinHandle<()>,
+}
+
+impl Drop for Redirector {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+async fn start_redirector(status: StatusCode, location: String) -> Redirector {
+    let recorded: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let recs = Arc::clone(&recorded);
+    let app = Router::new().route(
+        "/redirect",
+        post(move |headers: HeaderMap| {
+            let recs = Arc::clone(&recs);
+            let location = location.clone();
+            async move {
+                let map: HashMap<String, String> = headers
+                    .iter()
+                    .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_ascii_lowercase(), v.to_string())))
+                    .collect();
+                recs.lock().unwrap().push(map);
+                Response::builder()
+                    .status(status)
+                    .header("location", location)
+                    .body(Body::empty())
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Redirector { url: format!("http://{}/redirect", addr), recorded, handle }
+}
+
 fn text_response(status: StatusCode, text: &str) -> Response {
     Response::builder()
         .status(status)
@@ -218,10 +292,16 @@ fn text_response(status: StatusCode, text: &str) -> Response {
         .unwrap()
 }
 
-async fn handle_get(State(shared): State<Arc<MockShared>>) -> Response {
+async fn handle_get(State(shared): State<Arc<MockShared>>, headers: HeaderMap) -> Response {
     if !shared.get_stream_list_changed.load(Ordering::SeqCst) {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
+    let session = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    shared.get_stream_sessions.lock().unwrap().push(session);
     // Emit one list_changed notification over a real SSE GET stream, then close.
     let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n";
     Response::builder()
@@ -287,7 +367,9 @@ async fn handle_post(State(shared): State<Arc<MockShared>>, headers: HeaderMap, 
     // Non-initialize requests with an active session.
     if shared.require_session {
         if shared.expire_next_session.swap(false, Ordering::SeqCst) {
-            return text_response(StatusCode::NOT_FOUND, "session expired");
+            let status = shared.expire_status.load(Ordering::SeqCst) as u16;
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::NOT_FOUND);
+            return text_response(status, "session expired");
         }
         let sent = headers.get("mcp-session-id").and_then(|v| v.to_str().ok());
         let expected = shared.current_session.lock().unwrap().clone();
@@ -319,9 +401,11 @@ async fn handle_post(State(shared): State<Arc<MockShared>>, headers: HeaderMap, 
                 "isError": false
             });
             if shared.sse_tools_call {
-                // Real chunked SSE stream: list_changed notification + unrelated id response +
-                // our matching response, with a TCP chunk boundary splitting an event.
+                // Real chunked SSE stream: tools + prompts list_changed notifications +
+                // unrelated id response + our matching response, with a TCP chunk boundary
+                // splitting an event.
                 let ev1 = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\r\n\r\n";
+                let ev1b = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/prompts/list_changed\"}\n\n";
                 let ev2 = format!(
                     "event: message\ndata: {}\n\n",
                     json!({"jsonrpc": "2.0", "id": 999_999, "result": {"content": [{"type": "text", "text": "WRONG"}]}})
@@ -330,8 +414,8 @@ async fn handle_post(State(shared): State<Arc<MockShared>>, headers: HeaderMap, 
                     "data: {}\n\n",
                     json!({"jsonrpc": "2.0", "id": id, "result": tool_result})
                 );
-                let combined = format!("{ev1}{ev2}{ev3}");
-                let split_at = ev1.len() + ev2.len() + ev3.len() / 2;
+                let combined = format!("{ev1}{ev1b}{ev2}{ev3}");
+                let split_at = ev1.len() + ev1b.len() + ev2.len() + ev3.len() / 2;
                 let part1 = combined.as_bytes()[..split_at].to_vec();
                 let part2 = combined.as_bytes()[split_at..].to_vec();
 
@@ -870,4 +954,140 @@ fn project_settings_persistence_prefers_project_file_that_defines_server() {
     assert_eq!(v["theme"], json!("dark"));
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+// ---------------------------------------------------------------------------
+// Redirects, session re-init edge cases, listener restart and prompts hot reload
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn http_400_and_401_session_expiry_also_reinitialize_and_retry() {
+    for status in [400u16, 401u16] {
+        let mock = MockMcpServer::start(MockMcpOptions::default()).await;
+        let client = McpClient::connect_http(&mock.server_config("r"), 5_000).await.unwrap();
+        assert_eq!(mock.initialize_count(), 1);
+        mock.expire_next_session_with(status);
+        let result = client.call_tool("greet", json!({})).await.unwrap();
+        assert_eq!(result.content[0]["text"], "result for greet", "status {status}");
+        assert_eq!(mock.initialize_count(), 2, "HTTP {status} must trigger one re-initialize");
+        let calls = mock.requests_for("tools/call");
+        assert_eq!(calls.len(), 2, "status {status}: original + retried call");
+    }
+}
+
+#[tokio::test]
+async fn http_same_origin_redirect_keeps_custom_headers_and_session() {
+    let mock = MockMcpServer::start(MockMcpOptions::default()).await;
+    let base = mock.url.trim_end_matches("/mcp").to_string();
+    let mut cfg = McpServerConfig::http("r", format!("{base}/mcp-redirect"));
+    cfg.headers.insert("X-Api-Key".into(), "same-origin-key".into());
+    let client = McpClient::connect_http(&cfg, 5_000).await.unwrap();
+    assert_eq!(client.list_tools().await.unwrap().len(), 1);
+
+    let list_reqs = mock.requests_for("tools/list");
+    let headers = &list_reqs.last().unwrap().headers;
+    assert_eq!(headers.get("x-api-key").map(String::as_str), Some("same-origin-key"));
+    assert_eq!(headers.get("mcp-session-id").map(String::as_str), Some("sess-1"));
+    assert_eq!(headers.get("mcp-protocol-version").map(String::as_str), Some("2025-03-26"));
+}
+
+#[tokio::test]
+async fn http_cross_origin_redirect_strips_custom_headers_session_and_validates_target() {
+    let mock = MockMcpServer::start(MockMcpOptions { require_session: false, ..Default::default() }).await;
+    let redirector = start_redirector(StatusCode::TEMPORARY_REDIRECT, mock.url.clone()).await;
+    let mut cfg = McpServerConfig::http("r", redirector.url.clone());
+    cfg.headers.insert("X-Api-Key".into(), "cross-origin-secret".into());
+    cfg.headers.insert("Authorization".into(), "Bearer cross-origin-token".into());
+
+    let client = McpClient::connect_http(&cfg, 5_000).await.unwrap();
+    assert_eq!(client.list_tools().await.unwrap().len(), 1);
+
+    // The first hop (to the configured redirector) legitimately carried the custom headers.
+    let hop_headers = redirector.recorded.lock().unwrap();
+    assert!(!hop_headers.is_empty());
+    assert_eq!(
+        hop_headers[0].get("x-api-key").map(String::as_str),
+        Some("cross-origin-secret"),
+        "first hop should carry configured headers"
+    );
+
+    // Every request that reached the cross-origin target stripped them, including session
+    // and protocol headers (initialize + tools/list).
+    for req in mock.requests() {
+        assert!(!req.headers.contains_key("x-api-key"), "leaked X-Api-Key: {:?}", req.headers);
+        assert!(!req.headers.contains_key("authorization"), "leaked Authorization: {:?}", req.headers);
+        assert!(!req.headers.contains_key("mcp-session-id"), "leaked session id: {:?}", req.headers);
+        assert!(!req.headers.contains_key("mcp-protocol-version"), "leaked protocol header: {:?}", req.headers);
+    }
+
+    // Redirects to cloud metadata or a different private host are blocked before any request.
+    for location in ["http://169.254.169.254/latest/meta-data/", "http://10.1.2.3/mcp"] {
+        let blocked = start_redirector(StatusCode::TEMPORARY_REDIRECT, location.to_string()).await;
+        let bad_cfg = McpServerConfig::http("blocked", blocked.url.clone());
+        let err = McpClient::connect_http(&bad_cfg, 2_000).await.err().expect("redirect must be blocked");
+        let msg = err.to_string();
+        assert!(msg.contains("redirect blocked"), "{location}: {msg}");
+    }
+}
+
+#[tokio::test]
+async fn http_reinitialize_restarts_get_listener_with_new_session() {
+    let mock = MockMcpServer::start(MockMcpOptions::default()).await;
+    mock.enable_get_stream();
+    let client = McpClient::connect_http(&mock.server_config("r"), 5_000).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if mock.get_stream_sessions().iter().any(|s| s == "sess-1") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "listener did not connect with sess-1: {:?}", mock.get_stream_sessions());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    mock.expire_next_session_with(404);
+    assert_eq!(client.list_tools().await.unwrap().len(), 1);
+    assert_eq!(mock.initialize_count(), 2);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if mock.get_stream_sessions().iter().any(|s| s == "sess-2") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "listener was not restarted with the new session: {:?}",
+            mock.get_stream_sessions()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn prompts_list_changed_notification_refreshes_cached_prompts() {
+    let mock = MockMcpServer::start(MockMcpOptions { sse_tools_call: true, ..Default::default() }).await;
+    let manager = Arc::new(McpManager::connect_servers(vec![mock.server_config("p")], 5_000).await);
+    assert_eq!(manager.prompts_for("p").await.len(), 1);
+
+    mock.set_prompts(vec![
+        json!({"name": "explain", "description": "Explain a topic", "arguments": []}),
+        json!({"name": "summarize", "description": "Summarize text", "arguments": []}),
+    ]);
+    let client = manager.client("p").unwrap();
+    // SSE tools/call response carries notifications/prompts/list_changed.
+    client.call_tool("greet", json!({})).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let _ = manager.server_statuses().await;
+        if manager.prompts_for("p").await.len() == 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "prompts cache was not refreshed after prompts/list_changed: {:?}",
+            manager.prompts_for("p").await
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }

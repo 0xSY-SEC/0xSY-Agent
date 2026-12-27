@@ -18,9 +18,10 @@ use base64::engine::general_purpose::STANDARD;
 use cache::{CachedPage, PageCache};
 use crate::browser::policy::{BrowserPolicyConfig, check_url_policy_async};
 use sha2::{Digest, Sha256};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use url::Url;
+use url::{Host, Url};
 
 use crate::tools::contract::{ToolContext, ToolImage};
 use crate::traffic::TrafficStore;
@@ -73,34 +74,155 @@ pub struct FetchOutput {
     pub warnings: Vec<String>,
 }
 
-/// Privacy / SSRF guard for the third-party remote reader: localhost, loopback and RFC1918
-/// addresses (and `.local`/`.internal` names) are never sent to external reader services.
-pub fn is_local_or_private_host(host: &str) -> bool {
-    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
-    if h.is_empty() {
-        return true;
+/// Whether `ip` is loopback / private / link-local / CGNAT / documentation / reserved /
+/// multicast — i.e. not a publicly routable internet address. IPv4-mapped IPv6 addresses are
+/// canonicalized so `::ffff:127.0.0.1` is caught like `127.0.0.1`.
+pub fn is_non_public_ip(ip: IpAddr) -> bool {
+    let canon: IpAddr = match ip {
+        IpAddr::V6(v6) => v6.to_canonical(),
+        other => other,
+    };
+    match canon {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT (incl. Alibaba metadata)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF protocol assignments
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmarking
+                || o[0] >= 240 // 240.0.0.0/4 reserved
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
+                || (seg[0] & 0xffc0) == 0xfe80 // link local fe80::/10
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation 2001:db8::/32
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b) // 64:ff9b::/96 NAT64 (well-known prefix)
+        }
     }
-    if h == "localhost"
-        || h == "0.0.0.0"
-        || h == "::1"
+}
+
+/// Local / private hostname suffix check (after lowercasing and stripping a trailing dot).
+fn is_private_hostname(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    h.is_empty()
+        || h == "localhost"
+        || h == "localhost.localdomain"
+        || h.ends_with(".localhost")
         || h.ends_with(".local")
         || h.ends_with(".internal")
-    {
+        || h.ends_with(".lan")
+        || h.ends_with(".home.arpa")
+        || h.ends_with(".localdomain")
+}
+
+/// Privacy / SSRF guard for the third-party remote reader: localhost, loopback and
+/// private/reserved addresses (and `.local`/`.internal`-style names) are never sent to
+/// external reader services. IP literals are normalized through WHATWG URL parsing so
+/// shorthand/decimal/hex forms (`127.1`, `2130706433`, `0x7f000001`, `[::ffff:127.0.0.1]`) are
+/// recognized. Hostnames are additionally resolved (fail-closed) by
+/// [`url_targets_non_public_network`] before the remote reader is used.
+pub fn is_local_or_private_host(host: &str) -> bool {
+    let raw = host.trim();
+    if raw.is_empty() {
         return true;
     }
-    if h.starts_with("127.") || h.starts_with("10.") || h.starts_with("192.168.") {
+    let lower = raw.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost" || lower == "localhost.localdomain" || lower.ends_with(".localhost") {
         return true;
     }
-    if let Some(rest) = h.strip_prefix("172.") {
+    // Try WHATWG URL host parsing (handles IPv4 shorthand/decimal/hex and IPv6 literals).
+    if let Ok(url) = Url::parse(&format!("http://{raw}/")) {
+        match url.host() {
+            Some(Host::Ipv4(ip)) => return is_non_public_ip(IpAddr::V4(ip)),
+            Some(Host::Ipv6(ip)) => return is_non_public_ip(IpAddr::V6(ip)),
+            Some(Host::Domain(domain)) => {
+                if is_private_hostname(&domain) {
+                    return true;
+                }
+            }
+            None => return true,
+        }
+    }
+    if is_private_hostname(&lower) {
+        return true;
+    }
+    // Fallbacks for bracket-less IPv6 literals that URL parsing rejected.
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        return is_non_public_ip(ip);
+    }
+    if lower.starts_with("127.") || lower.starts_with("10.") || lower.starts_with("192.168.") || lower.starts_with("169.254.") {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("172.") {
         let second = rest.split('.').next().unwrap_or("");
         if let Ok(n) = second.parse::<u8>()
             && (16..=31).contains(&n)
-            && h.split('.').count() == 4
+            && lower.split('.').count() == 4
         {
             return true;
         }
     }
     false
+}
+
+/// Full privacy check for the remote-reader fallback: resolves hostnames via DNS (3s
+/// timeout) and treats any private/reserved address, resolution failure or timeout as
+/// non-public (fail-closed) so internal URLs are never forwarded to a third party.
+pub async fn url_targets_non_public_network(url: &Url) -> bool {
+    match url.host() {
+        None => true,
+        Some(Host::Ipv4(ip)) => is_non_public_ip(IpAddr::V4(ip)),
+        Some(Host::Ipv6(ip)) => is_non_public_ip(IpAddr::V6(ip)),
+        Some(Host::Domain(domain)) => {
+            if is_private_hostname(&domain) {
+                return true;
+            }
+            let port = url.port_or_known_default().unwrap_or(443);
+            let lookup = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::net::lookup_host((domain, port)),
+            )
+            .await;
+            match lookup {
+                Ok(Ok(addrs)) => {
+                    let mut any = false;
+                    for addr in addrs {
+                        any = true;
+                        if is_non_public_ip(addr.ip()) {
+                            return true;
+                        }
+                    }
+                    // No addresses: fail closed.
+                    !any
+                }
+                // DNS error / timeout: fail closed.
+                _ => true,
+            }
+        }
+    }
+}
+
+/// Headers sent to the remote reader: `Accept: text/plain` plus an optional `Authorization`
+/// bearer when `JINA_API_KEY` is configured (used both for the request and for the
+/// content-affecting header fingerprint in the cache key).
+fn jina_request_headers() -> Vec<(String, String)> {
+    let mut headers = vec![("Accept".to_string(), "text/plain".to_string())];
+    if let Ok(key) = std::env::var("JINA_API_KEY") {
+        let key = key.trim();
+        if !key.is_empty() {
+            headers.push(("Authorization".to_string(), format!("Bearer {key}")));
+        }
+    }
+    headers
 }
 
 pub struct FetchEngine {
@@ -170,10 +292,16 @@ impl FetchEngine {
         opts: FetchOptions,
         tool_ctx: Option<&ToolContext>,
     ) -> Result<FetchOutput, String> {
+        let mut opts = opts;
         let url = Url::parse(&opts.url).map_err(|e| format!("invalid URL: {e}"))?;
         if url.scheme() != "http" && url.scheme() != "https" {
             return Err("only http and https URLs are supported".to_string());
         }
+        // Work with the WHATWG-normalized URL everywhere (policy check, cache key, site
+        // parsers, remote reader and browser fallback) so parser-differential tricks such as
+        // backslashes in the authority never reach a downstream component unnormalized.
+        let normalized_url = url.to_string();
+        opts.url = normalized_url.clone();
         // URL/SSRF policy applies before cache lookup, site parsers, local HTTP, remote reader
         // and browser rendering. Private/loopback/metadata targets are blocked by default.
         let policy = BrowserPolicyConfig::from(cfg);
@@ -181,7 +309,21 @@ impl FetchEngine {
             .await
             .map_err(|reason| format!("blocked by policy: {reason}"))?;
         let max_chars = effective_max_chars(&opts, cfg);
-        let cache_key = cache::cache_key(&opts.url, opts.raw, "default");
+        // Cache isolation: project + session scope, plus separate provider-mode keys for
+        // local/site/browser extraction vs the remote reader (and its credentials).
+        let scope = cache::cache_scope(
+            tool_ctx.and_then(|ctx| ctx.project_id.as_deref()),
+            tool_ctx.and_then(|ctx| ctx.session_id.as_deref()),
+        );
+        let local_cache_key = cache::scoped_cache_key(&opts.url, opts.raw, "local", &scope, &[]);
+        let jina_headers = jina_request_headers();
+        let jina_cache_key = cache::scoped_cache_key(
+            &opts.url,
+            opts.raw,
+            "jina",
+            &scope,
+            &jina_headers,
+        );
         let recorder = self.traffic_recorder(tool_ctx);
 
         let mut warnings: Vec<String> = Vec::new();
@@ -191,8 +333,12 @@ impl FetchEngine {
 
         // Non-Always modes run cache -> site parsers -> local static -> remote reader first.
         if !(opts.use_browser == UseBrowserMode::Always && !opts.raw) {
-            // Cache lookup (cache key already encodes `raw`).
-            if let Some(cached) = self.cache.get(&cache_key) {
+            // Cache lookup (keys already encode scope, `raw`, source mode and headers).
+            if let Some(cached) = self
+                .cache
+                .get(&local_cache_key)
+                .or_else(|| (!opts.raw).then(|| self.cache.get(&jina_cache_key)).flatten())
+            {
                 let images = self.fetch_images(&cached.image_urls, opts.include_images, recorder.as_ref(), &policy).await;
                 return Ok(build_output(&cached, &opts, max_chars, true, images, warnings, None));
             }
@@ -206,6 +352,7 @@ impl FetchEngine {
                 }
                 sctx.traffic = recorder.clone();
                 sctx.policy = Some(policy.clone());
+                sctx.cache_scope = Some(scope.clone());
                 if let Some(res) = sites::try_site_parser(&sctx, &url).await {
                     match res {
                         Ok(site) if !site.content.trim().is_empty() => {
@@ -228,7 +375,7 @@ impl FetchEngine {
                                 image_urls: site.image_urls,
                                 content_type: String::new(),
                             };
-                            self.cache.put(&cache_key, &page);
+                            self.cache.put(&local_cache_key, &page);
                             let images = self.fetch_images(&page.image_urls, opts.include_images, recorder.as_ref(), &policy).await;
                             return Ok(build_output(
                                 &page, &opts, max_chars, from_cache, images, warnings, None,
@@ -242,7 +389,7 @@ impl FetchEngine {
 
             // Local static HTTP fetch.
             match self
-                .fetch_local(&opts, &url, &cache_key, max_chars, warnings.clone(), tool_ctx, recorder.as_ref(), &policy)
+                .fetch_local(&opts, &url, &local_cache_key, max_chars, warnings.clone(), tool_ctx, recorder.as_ref(), &policy)
                 .await
             {
                 LocalStep::Done(out) => return Ok(out),
@@ -255,13 +402,20 @@ impl FetchEngine {
                 }
             }
 
-            // Remote reader fallback: skipped for raw and for local/private hosts.
+            // Remote reader fallback: skipped for raw and for local/private hosts. Full DNS
+            // + private/reserved check runs before any internal URL is sent to the third party.
             if local_err.is_some() && cfg.fetch_remote_fallback && !opts.raw {
                 let host = url.host_str().unwrap_or("");
-                if is_local_or_private_host(host) && !self.site_ctx.allow_remote_for_local_test {
+                let non_public = !self.site_ctx.allow_remote_for_local_test
+                    && (is_local_or_private_host(host)
+                        || url_targets_non_public_network(&url).await);
+                if non_public {
                     warnings.push("skipped remote reader fallback for local/private URL".to_string());
                 } else {
-                    match self.try_jina(&opts.url, &cache_key, recorder.as_ref(), &policy).await {
+                    match self
+                        .try_jina(&opts.url, &jina_cache_key, &jina_headers, recorder.as_ref(), &policy)
+                        .await
+                    {
                         Ok(page) => {
                             warnings.push("local fetch fell back to jina".to_string());
                             let images = self.fetch_images(&page.image_urls, opts.include_images, recorder.as_ref(), &policy).await;
@@ -315,7 +469,7 @@ impl FetchEngine {
                                 image_urls: Vec::new(),
                                 content_type: String::new(),
                             };
-                            self.cache.put(&cache_key, &page);
+                            self.cache.put(&local_cache_key, &page);
                             warnings.push("rendered via session browser".to_string());
                             return Ok(build_output(
                                 &page, &opts, max_chars, false, Vec::new(), warnings, None,
@@ -384,7 +538,7 @@ impl FetchEngine {
                 ));
             }
             if let Some(best) = self
-                .local_best_effort(&opts, &url, &cache_key, max_chars, warnings.clone(), tool_ctx, recorder.as_ref(), &policy)
+                .local_best_effort(&opts, &url, &local_cache_key, max_chars, warnings.clone(), tool_ctx, recorder.as_ref(), &policy)
                 .await
             {
                 return Ok(build_output(
@@ -687,6 +841,7 @@ Notes:
         &self,
         target_url: &str,
         cache_key: &str,
+        headers: &[(String, String)],
         traffic: Option<&http::FetchTrafficRecorder>,
         policy: &BrowserPolicyConfig,
     ) -> Result<CachedPage, String> {
@@ -695,13 +850,7 @@ Notes:
         } else {
             format!("{}/{}", self.site_ctx.jina_base.trim_end_matches('/'), target_url)
         };
-        let mut headers = vec![("Accept".to_string(), "text/plain".to_string())];
-        if let Ok(k) = std::env::var("JINA_API_KEY") {
-            let k = k.trim();
-            if !k.is_empty() {
-                headers.push(("Authorization".to_string(), format!("Bearer {k}")));
-            }
-        }
+        let headers = headers.to_vec();
 
         // Hard 15s cap around the entire request + streaming body read.
         let fut = http::download_recorded_with_policy(&self.client, &req_url, &headers, traffic, Some("XHR"), policy);

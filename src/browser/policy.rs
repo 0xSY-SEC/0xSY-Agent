@@ -21,9 +21,10 @@
 //!   returned `SocketAddr` list instead of re-resolving the hostname.
 
 use globset::GlobBuilder;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
+use url::{Host, Url};
 
 /// DNS resolution timeout for hostname policy checks.
 const DNS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -66,55 +67,59 @@ pub struct UrlParts {
     pub port: u16,
 }
 
-/// Parse `scheme://authority...` into `(scheme, host, port)` without pulling in a URL crate.
+/// Parse `scheme://authority...` into `(scheme, host, port)` using the WHATWG-compliant `url`
+/// crate (same parsing rules as Chrome: backslashes are path separators, credentials are
+/// stripped from the host, hosts are lowercased / IDNA-normalized, IPv4 shorthands are
+/// canonicalized). Hand-rolled authority splitting disagreed with Chrome on inputs such as
+/// `http://127.0.0.1\@evil.com/` (SSRF bypass) and `http://evil.com\@allowed.com/` (allowlist
+/// bypass), so all URL parsing goes through `url::Url` now.
 pub fn parse_url_parts(url: &str) -> Result<UrlParts, String> {
     let trimmed = url.trim();
-    let scheme_end = trimmed
-        .find("://")
-        .ok_or_else(|| format!("invalid URL `{trimmed}` (expected http:// or https:// URL)"))?;
-    let scheme = trimmed[..scheme_end].to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Err("invalid URL `` (expected http:// or https:// URL)".to_string());
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| format!("invalid URL `{trimmed}` (expected http:// or https:// URL)"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
-        return Err(format!("scheme `{scheme}` is not allowed (only http and https are permitted)"));
+        return Err(format!(
+            "scheme `{scheme}` is not allowed (only http and https are permitted)"
+        ));
     }
-    let rest = &trimmed[scheme_end + 3..];
-    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let raw_auth = &rest[..auth_end];
-    let authority = match raw_auth.rfind('@') {
-        Some(at) => &raw_auth[at + 1..],
-        None => raw_auth,
-    };
-    if authority.is_empty() {
-        return Err("URL host must not be empty".to_string());
-    }
-    let default_port = if scheme == "https" { 443 } else { 80 };
-    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
-        let close = after_open
-            .find(']')
-            .ok_or_else(|| "invalid bracketed IPv6 host in URL".to_string())?;
-        let host = after_open[..close].to_string();
-        let tail = &after_open[close + 1..];
-        let port = if let Some(p) = tail.strip_prefix(':') {
-            p.parse::<u16>().map_err(|_| format!("invalid port `{p}` in URL"))?
-        } else {
-            default_port
-        };
-        (host, port)
-    } else if let Some(colon) = authority.rfind(':') {
-        if authority[..colon].contains(':') {
-            // Unbracketed IPv6 literal without port.
-            (authority.to_string(), default_port)
-        } else {
-            let p = &authority[colon + 1..];
-            let port = p.parse::<u16>().map_err(|_| format!("invalid port `{p}` in URL"))?;
-            (authority[..colon].to_string(), port)
-        }
-    } else {
-        (authority.to_string(), default_port)
+    let host = match parsed.host() {
+        Some(Host::Domain(domain)) => domain.to_string(),
+        Some(Host::Ipv4(ip)) => ip.to_string(),
+        Some(Host::Ipv6(ip)) => ip.to_string(),
+        None => return Err("URL host must not be empty".to_string()),
     };
     if host.is_empty() {
         return Err("URL host must not be empty".to_string());
     }
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| format!("invalid URL `{trimmed}`: missing port"))?;
     Ok(UrlParts { scheme, host, port })
+}
+
+/// Parse and return the WHATWG-canonical URL string (what Chrome will actually navigate to).
+/// `about:blank` is returned as-is. Callers must still run the policy checks; passing the
+/// canonical string (instead of the raw model input) to the sidecar guarantees Rust and Chrome
+/// agree on the target that was validated.
+pub fn canonicalize_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok("about:blank".to_string());
+    }
+    parse_url_parts(trimmed)?;
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| format!("invalid URL `{trimmed}` (expected http:// or https:// URL)"))?;
+    Ok(parsed.to_string())
+}
+
+/// Normalize a host string for policy matching: lowercase and strip trailing FQDN dots
+/// (`metadata.google.internal.` == `metadata.google.internal`).
+fn normalize_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 fn glob_match(text: &str, pattern: &str) -> bool {
@@ -152,29 +157,38 @@ fn normalize_pattern_host(pattern: &str) -> String {
         }
     }
     if p.matches(':').count() == 1 {
-        return p.split(':').next().unwrap_or(p).to_string();
+        return p.split(':').next().unwrap_or(p).trim_end_matches('.').to_string();
     }
-    p.to_string()
+    p.trim_end_matches('.').to_string()
 }
 
 /// Whether `host` explicitly appears (no `*` wildcards) in `allow_domains`.
 pub fn is_exact_allow_host(host: &str, allow_domains: &[String]) -> bool {
+    let host = normalize_host(host);
     allow_domains.iter().any(|p| {
         let p = p.trim();
-        !p.contains('*') && normalize_pattern_host(p) == host.to_ascii_lowercase()
+        !p.contains('*') && normalize_pattern_host(p) == host
     })
 }
 
 fn matches_any_glob(host: &str, patterns: &[String]) -> bool {
+    let host = normalize_host(host);
     patterns.iter().any(|p| {
         let p = p.trim();
-        glob_match(&host.to_ascii_lowercase(), &normalize_pattern_host(p))
+        glob_match(&host, &normalize_pattern_host(p))
     })
 }
 
 fn is_metadata_host(host: &str) -> bool {
-    let h = host.to_ascii_lowercase();
+    let h = normalize_host(host);
     h == "metadata.google.internal" || h.ends_with(".metadata.google.internal")
+}
+
+/// Shared address space `100.64.0.0/10` (Carrier-Grade NAT; used by Alibaba Cloud metadata
+/// endpoint `100.100.100.200`).
+fn is_cgnat_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 100 && (o[1] & 0xc0) == 64
 }
 
 fn is_metadata_ip(ip: &IpAddr) -> bool {
@@ -182,7 +196,14 @@ fn is_metadata_ip(ip: &IpAddr) -> bool {
         IpAddr::V6(v6) => v6.to_canonical(),
         other => *other,
     };
-    matches!(canon, IpAddr::V4(v4) if v4.is_link_local())
+    match canon {
+        IpAddr::V4(v4) => v4.is_link_local() || is_cgnat_v4(v4),
+        IpAddr::V6(v6) => {
+            // AWS IPv6 IMDS `fd00:ec2::254` (fd00:ec2::/32).
+            let segs = v6.segments();
+            segs[0] == 0xfd00 && segs[1] == 0x0ec2
+        }
+    }
 }
 
 fn check_ip(
@@ -197,15 +218,21 @@ fn check_ip(
         IpAddr::V6(v6) => v6.to_canonical(),
         other => *other,
     };
-    // Cloud metadata / link-local is always blocked unless allow_metadata is explicitly set;
-    // an exact allow_domains entry never opens metadata.
+    // Cloud metadata / link-local / shared address space is always blocked unless
+    // allow_metadata is explicitly set; an exact allow_domains entry never opens metadata.
     if is_metadata_ip(&canon) && !metadata_allowed {
         return Err(format!(
-            "cloud metadata / link-local address `{ip}` (169.254.0.0/16) is blocked"
+            "cloud metadata / link-local address `{ip}` is blocked"
         ));
     }
     let private_or_local = match &canon {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_unspecified(),
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_unspecified()
+                || is_cgnat_v4(*v4)
+                || v4.is_link_local()
+        }
         IpAddr::V6(v6) => {
             let s0 = v6.segments()[0];
             let ula = (s0 & 0xfe00) == 0xfc00;
@@ -229,7 +256,7 @@ pub fn check_url_policy(url: &str, cfg: &BrowserPolicyConfig) -> Result<(), Stri
         return Ok(());
     }
     let parts = parse_url_parts(trimmed)?;
-    let host_lower = parts.host.to_ascii_lowercase();
+    let host_lower = normalize_host(&parts.host);
     let exact_allowed = is_exact_allow_host(&host_lower, &cfg.allow_domains);
     let metadata_allowed = cfg.allow_metadata;
 
@@ -244,6 +271,14 @@ pub fn check_url_policy(url: &str, cfg: &BrowserPolicyConfig) -> Result<(), Stri
     }
     if is_metadata_host(&host_lower) && !metadata_allowed {
         return Err(format!("cloud metadata hostname `{host_lower}` is blocked"));
+    }
+    if cfg.block_private
+        && !exact_allowed
+        && (host_lower == "localhost" || host_lower.ends_with(".localhost"))
+    {
+        return Err(format!(
+            "host `{host_lower}` is a local/private hostname (block_private)"
+        ));
     }
     if let Ok(ip) = IpAddr::from_str(&host_lower) {
         check_ip(&ip, &host_lower, cfg, exact_allowed, metadata_allowed)?;
@@ -265,13 +300,13 @@ pub async fn resolve_url_policy_async(
     cfg: &BrowserPolicyConfig,
     fail_closed_dns: bool,
 ) -> Result<Vec<SocketAddr>, String> {
-    check_url_policy(url, cfg)?;
     let trimmed = url.trim();
     if trimmed.eq_ignore_ascii_case("about:blank") {
         return Ok(Vec::new());
     }
+    check_url_policy(trimmed, cfg)?;
     let parts = parse_url_parts(trimmed)?;
-    let host_lower = parts.host.to_ascii_lowercase();
+    let host_lower = normalize_host(&parts.host);
     let exact_allowed = is_exact_allow_host(&host_lower, &cfg.allow_domains);
     let metadata_allowed = cfg.allow_metadata;
     if let Ok(ip) = IpAddr::from_str(&host_lower) {
@@ -280,7 +315,7 @@ pub async fn resolve_url_policy_async(
     let strict_dns = fail_closed_dns || cfg.block_private;
     let lookup = tokio::time::timeout(
         DNS_TIMEOUT,
-        tokio::net::lookup_host((parts.host.as_str(), parts.port)),
+        tokio::net::lookup_host((host_lower.as_str(), parts.port)),
     )
     .await;
     let addrs: Vec<SocketAddr> = match lookup {
@@ -330,6 +365,18 @@ pub async fn resolve_url_for_connect_async(
     cfg: &BrowserPolicyConfig,
 ) -> Result<Vec<SocketAddr>, String> {
     resolve_url_policy_async(url, cfg, true).await
+}
+
+/// Full async policy check that also returns the WHATWG-canonical URL to navigate to (the same
+/// string Chrome will use). Callers that forward a validated URL to the browser sidecar MUST
+/// use this canonical form instead of the raw model input.
+pub async fn validate_and_normalize_url_async(
+    url: &str,
+    cfg: &BrowserPolicyConfig,
+) -> Result<String, String> {
+    let canonical = canonicalize_url(url)?;
+    resolve_url_policy_async(&canonical, cfg, cfg.block_private).await?;
+    Ok(canonical)
 }
 
 #[cfg(test)]
@@ -473,5 +520,82 @@ mod tests {
         let addrs = resolve_url_for_connect_async("http://localhost:18099/", &open).await.unwrap();
         assert!(!addrs.is_empty());
         assert!(addrs.iter().all(|a| a.ip().is_loopback() && a.port() == 18099));
+    }
+
+    #[test]
+    fn url_crate_parse_catches_backslash_authority_confusion() {
+        // WHATWG/Chrome treat `\` as `/`: host is 127.0.0.1, not evil.com.
+        let parts = parse_url_parts("http://127.0.0.1\\@evil.com/").unwrap();
+        assert_eq!(parts.host, "127.0.0.1");
+        let parts = parse_url_parts("http://evil.com\\@allowed.com/").unwrap();
+        assert_eq!(parts.host, "evil.com");
+
+        for block_private in [true, false] {
+            let cfg = BrowserPolicyConfig { block_private, ..Default::default() };
+            assert!(check_url_policy("http://169.254.169.254\\@evil.com/", &cfg).is_err());
+            assert!(check_url_policy("http://metadata.google.internal\\@evil.com/", &cfg).is_err());
+        }
+        // Loopback is blocked by default (block_private=true); old parser saw host=evil.com
+        // and allowed the request while Chrome navigated to 127.0.0.1.
+        let strict = BrowserPolicyConfig::default();
+        assert!(check_url_policy("http://127.0.0.1\\@evil.com/", &strict).is_err());
+        // Reverse allowlist bypass: host is evil.com, NOT allowed.com.
+        let allowed = BrowserPolicyConfig {
+            allow_domains: vec!["allowed.com".into()],
+            block_private: true,
+            ..Default::default()
+        };
+        assert!(check_url_policy("http://evil.com\\@allowed.com/", &allowed).is_err());
+    }
+
+    #[test]
+    fn metadata_cgnat_ipv6_trailing_dot_and_canonical_url() {
+        for block_private in [true, false] {
+            let cfg = BrowserPolicyConfig { block_private, ..Default::default() };
+            // Alibaba Cloud metadata (100.64.0.0/10) and AWS IPv6 IMDS (fd00:ec2::/32).
+            assert!(check_url_policy("http://100.100.100.200/latest/meta-data/", &cfg).is_err());
+            assert!(check_url_policy("http://100.64.0.1/", &cfg).is_err());
+            assert!(check_url_policy("http://[fd00:ec2::254]/latest/meta-data/", &cfg).is_err());
+            // Trailing FQDN dot must not bypass metadata / private hostname checks.
+            assert!(check_url_policy("http://metadata.google.internal./x", &cfg).is_err());
+            if block_private {
+                assert!(check_url_policy("http://localhost./x", &cfg).is_err());
+            }
+        }
+        let open_local = BrowserPolicyConfig { block_private: false, ..Default::default() };
+        assert!(check_url_policy("http://100.100.100.200/", &open_local).is_err());
+        // Explicit allow_metadata opens metadata addresses (100.64/10 still blocked when block_private).
+        let allow_meta = BrowserPolicyConfig {
+            allow_metadata: true,
+            block_private: false,
+            ..Default::default()
+        };
+        assert!(check_url_policy("http://100.100.100.200/", &allow_meta).is_ok());
+        assert!(check_url_policy("http://[fd00:ec2::254]/", &allow_meta).is_ok());
+
+        // Canonical URL is what Chrome will navigate to.
+        assert_eq!(
+            canonicalize_url("HTTP://Example.COM\\@Path").unwrap(),
+            "http://example.com/@Path"
+        );
+        assert_eq!(canonicalize_url("about:blank").unwrap(), "about:blank");
+        assert_eq!(
+            canonicalize_url("http://127.0.0.1:8080").unwrap(),
+            "http://127.0.0.1:8080/"
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_and_normalize_returns_canonical_url() {
+        let cfg = BrowserPolicyConfig { block_private: false, ..Default::default() };
+        let canonical = validate_and_normalize_url_async("http://127.0.0.1:9/a", &cfg)
+            .await
+            .unwrap();
+        assert_eq!(canonical, "http://127.0.0.1:9/a");
+        assert!(
+            validate_and_normalize_url_async("http://169.254.169.254\\@evil.com/", &cfg)
+                .await
+                .is_err()
+        );
     }
 }

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextvars
 import ipaddress
 import json
 import logging
@@ -128,6 +129,68 @@ _VIEW_ACTIONS = frozenset(
 )
 _URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
+# Per-RPC total deadline budgets (seconds). Rust client timeouts are set with a grace margin
+# above these so a slow view write returns a JSON-RPC error instead of tripping the Rust hard
+# timeout; inner sub-steps share the remaining budget via `_remaining_timeout`.
+_VIEW_WRITE_BUDGET = 20.0
+_VIEW_STATE_BUDGET = 2.0
+_RPC_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "oxsy_rpc_deadline", default=None
+)
+
+
+def _rpc_budget_for(method: str, params: dict) -> float | None:
+    """Total wall-clock budget for one RPC (None = unlimited, e.g. start/stop)."""
+    if method in ("start", "stop"):
+        return None
+    if method == "view":
+        action = params.get("action", "state") if isinstance(params, dict) else "state"
+        return _VIEW_STATE_BUDGET if action == "state" else _VIEW_WRITE_BUDGET
+    if method == "act":
+        action = params.get("action") if isinstance(params, dict) else None
+        if action == "wait":
+            try:
+                secs = float((params or {}).get("seconds", 1.0))
+            except (TypeError, ValueError):
+                secs = 1.0
+            secs = max(0.0, min(secs, 300.0))
+            return secs + 15.0
+        if action in ("evaluate_js", "evaluate_js_raw", "extract"):
+            return 40.0
+        if action in ("download", "screenshot", "get_state"):
+            return 65.0
+        return 95.0
+    if method == "state":
+        return 65.0
+    if method == "takeover":
+        return 30.0
+    if method == "input":
+        return 12.0
+    if method == "screencast_start":
+        return 15.0
+    if method in ("screencast_stop", "bindings", "ping", "cancel"):
+        return 8.0
+    return 40.0
+
+
+def _remaining_timeout(cap: float) -> float:
+    """Clamp a sub-step timeout to the remaining per-RPC deadline budget."""
+    deadline = _RPC_DEADLINE.get()
+    if deadline is None:
+        return cap
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RpcError("RPC deadline exceeded")
+    return max(0.05, min(cap, remaining))
+
+
+async def _bounded_sleep(seconds: float) -> None:
+    deadline = _RPC_DEADLINE.get()
+    if deadline is not None:
+        seconds = min(seconds, max(0.0, deadline - time.monotonic()))
+    if seconds > 0:
+        await asyncio.sleep(seconds)
+
 
 def _normalize_view_url(raw: str) -> str:
     """Normalize a human-typed address-bar URL to http/https/about:blank (no policy check)."""
@@ -199,12 +262,35 @@ class Sidecar:
     def redact_text_value(self, text: str) -> str:
         return redact_text(text, secret_values(self._secrets))
 
+    def _rpc_budget(self, method: str, params: dict) -> float | None:
+        return _rpc_budget_for(method, params)
+
     async def handle(self, method: str, params: dict) -> dict:
         try:
-            if method in self._SERIALIZED_METHODS:
-                async with self._browser_lock:
-                    return await self._dispatch(method, params)
-            return await self._dispatch(method, params)
+            try:
+                budget = self._rpc_budget(method, params)
+            except Exception:
+                budget = None
+
+            async def _run() -> dict:
+                if method in self._SERIALIZED_METHODS:
+                    async with self._browser_lock:
+                        return await self._dispatch(method, params)
+                return await self._dispatch(method, params)
+
+            if budget is None or budget <= 0:
+                return await _run()
+            token = _RPC_DEADLINE.set(time.monotonic() + float(budget))
+            try:
+                return await asyncio.wait_for(_run(), timeout=float(budget))
+            except asyncio.TimeoutError:
+                # Prefer stopping the in-flight navigation over leaving a wedged page loading.
+                await self._best_effort_stop_loading()
+                raise RpcError(
+                    f"{method} timed out after {float(budget):g}s (RPC deadline exceeded)"
+                ) from None
+            finally:
+                _RPC_DEADLINE.reset(token)
         except RpcError as exc:
             message = self.redact_text_value(str(exc))
             if message != str(exc):
@@ -234,7 +320,94 @@ class Sidecar:
             return await self._view(params)
         if method == "bindings":
             return await self._bindings(params)
+        if method == "cancel":
+            return await self._cancel(params)
         raise RpcError(f"unknown method: {method}")
+
+    async def _cancel(self, params: dict) -> dict:
+        """Best-effort StopLoading on the active target (used by the Rust manager when a
+        control RPC times out); never kills Chrome."""
+        control = self._control
+        engine = self._engine
+        target_id: str | None = None
+        if isinstance(params, dict):
+            raw_tid = params.get("tab_id")
+            if isinstance(raw_tid, str) and raw_tid.strip():
+                target_id = raw_tid.strip()
+        if target_id is None and control is not None:
+            try:
+                target_id = control.screencast_target
+            except Exception:
+                target_id = None
+        if target_id is None and engine is not None and engine.started:
+            try:
+                target_id = engine.focus_target_id()
+            except Exception:
+                target_id = None
+        if target_id is None and control is not None:
+            try:
+                target_id = next(iter(control._sessions.keys()), None)
+            except Exception:
+                target_id = None
+        if control is not None and target_id:
+            try:
+                await asyncio.wait_for(
+                    control._send_on_target(target_id, "Page.stopLoading", {}), timeout=3.0
+                )
+            except Exception as exc:
+                logger.debug("cancel Page.stopLoading failed: %s", exc)
+        return {"ok": True, "target_id": target_id}
+
+    def _take_blocked_navigation(self, engine: BrowserEngine, target_id: str | None) -> dict | None:
+        if not target_id:
+            return None
+        scope = getattr(engine, "scope", None)
+        take = getattr(scope, "take_blocked_navigation", None)
+        if not callable(take):
+            return None
+        try:
+            return take(target_id)
+        except Exception:
+            return None
+
+    async def _raise_if_blocked_navigation(
+        self, engine: BrowserEngine, target_id: str | None, *, abort: bool = False
+    ) -> None:
+        blocked = self._take_blocked_navigation(engine, target_id)
+        if not blocked:
+            return
+        if abort and target_id:
+            scope = getattr(engine, "scope", None)
+            abort_fn = getattr(scope, "_abort_target_to_blank", None)
+            if callable(abort_fn):
+                try:
+                    await abort_fn(target_id)
+                except Exception:
+                    pass
+        raise RpcError(
+            "Navigation blocked by URL policy: "
+            f"{blocked.get('reason')} (blocked request {blocked.get('url')})"
+        )
+
+    async def _sleep_and_check_blocked(
+        self, engine: BrowserEngine, target_id: str | None, seconds: float
+    ) -> None:
+        deadline = time.monotonic() + seconds
+        rpc_deadline = _RPC_DEADLINE.get()
+        if rpc_deadline is not None:
+            deadline = min(deadline, rpc_deadline)
+        while True:
+            await self._raise_if_blocked_navigation(engine, target_id, abort=True)
+            now = time.monotonic()
+            if now >= deadline:
+                return
+            await asyncio.sleep(min(0.05, deadline - now))
+
+    async def _best_effort_stop_loading(self) -> None:
+        try:
+            await asyncio.wait_for(self._cancel({}), timeout=0.8)
+        except Exception as exc:
+            logger.debug("best-effort stopLoading failed: %s", exc)
 
     def _require_engine(self) -> BrowserEngine:
         if self._engine is None or not self._engine.started:
@@ -348,7 +521,9 @@ class Sidecar:
 
         if cdp_url_param:
             external = True
-            emitted_cdp_url, browser_ws_url = self._resolve_external_cdp(str(cdp_url_param))
+            emitted_cdp_url, browser_ws_url = await asyncio.to_thread(
+                self._resolve_external_cdp, str(cdp_url_param)
+            )
             if user_data_dir:
                 udd_path = Path(str(user_data_dir)).expanduser().resolve()
                 try:
@@ -359,7 +534,7 @@ class Sidecar:
             download_dir = Path(stored_udd) / "downloads" if stored_udd else Path(DEFAULT_DOWNLOAD_DIR)
         else:
             try:
-                executable, source = find_chromium()
+                executable, source = await asyncio.to_thread(find_chromium)
             except ChromiumNotFoundError as exc:
                 raise RpcError(str(exc)) from exc
             logger.info("using Chromium executable %s (%s)", executable, source)
@@ -381,8 +556,14 @@ class Sidecar:
                 temp_udd = udd
                 stored_udd = udd
             try:
-                instance: ChromeInstance = launch_chromium(
-                    executable, udd, headless=headless, window_size=(width, height)
+                # launch_chromium polls synchronously with time.sleep/urllib (up to ~100s);
+                # run it in a worker thread so ping/view/input RPCs never block on the event loop.
+                instance: ChromeInstance = await asyncio.to_thread(
+                    launch_chromium,
+                    executable,
+                    udd,
+                    headless=headless,
+                    window_size=(width, height),
                 )
             except Exception as exc:
                 if temp_udd:
@@ -430,6 +611,16 @@ class Sidecar:
             )
             if capture_traffic:
                 if browser_ws_url:
+                    def _on_blocked_request(target_id, url, reason, resource_type):
+                        try:
+                            if target_id and resource_type == "Document":
+                                scope = getattr(engine, "scope", None)
+                                recorder = getattr(scope, "record_blocked_navigation", None)
+                                if callable(recorder):
+                                    recorder(target_id, url, reason)
+                        except Exception:
+                            pass
+
                     traffic = TrafficCapture(
                         browser_ws_url,
                         emit=lambda p: self.notify("traffic", p),
@@ -438,6 +629,8 @@ class Sidecar:
                         script_max_body_bytes=params.get("script_max_body_bytes"),
                         upload_registry=upload_registry,
                         secrets=secrets,
+                        policy=policy,
+                        on_blocked=_on_blocked_request,
                     )
                     await traffic.start()
                     await traffic.wait_ready(timeout=10.0)
@@ -666,6 +859,22 @@ class Sidecar:
         target_id = self._engine.focus_target_id()
         if not target_id or target_id == control.screencast_target:
             return
+        # Never follow a focus change into another owner's tab (unpinned viewer must not see
+        # other agents' pages).
+        scope = getattr(self._engine, "scope", None)
+        if scope is not None:
+            try:
+                current_owner = scope.owner_for_target(control.screencast_target)
+                next_owner = scope.owner_for_target(target_id)
+            except Exception:
+                current_owner = next_owner = None
+            if current_owner and next_owner and current_owner != next_owner:
+                logger.warning(
+                    "screencast retarget skipped: focus target belongs to another owner (%s -> %s)",
+                    current_owner,
+                    next_owner,
+                )
+                return
         try:
             await control.screencast_retarget(target_id)
         except Exception as exc:
@@ -694,7 +903,8 @@ class Sidecar:
             )
         except EngineError as exc:
             raise RpcError(str(exc)) from exc
-        await self._sync_screencast()
+        # Owner actions never retarget the viewer's screencast (they must not drift to another
+        # owner's page); explicit view actions retarget via _ensure_view_on_screen instead.
         return self.redact(result)
 
     async def _act(self, params: dict) -> dict:
@@ -714,6 +924,10 @@ class Sidecar:
                 if not isinstance(url, str) or not url.strip():
                     raise RpcError("navigate requires a non-empty 'url'")
                 message = await engine.navigate(url)
+                await asyncio.sleep(0)
+                await self._raise_if_blocked_navigation(
+                    engine, engine.focus_target_id(), abort=True
+                )
                 return await self._act_result(engine, message, with_state=True)
 
             if action == "click":
@@ -820,6 +1034,11 @@ class Sidecar:
                 if url is not None and not isinstance(url, str):
                     raise RpcError("new_tab 'url' must be a string")
                 message = await engine.new_tab(url)
+                if url:
+                    await asyncio.sleep(0)
+                    await self._raise_if_blocked_navigation(
+                        engine, engine.focus_target_id(), abort=True
+                    )
                 await self._sync_screencast()
                 return await self._act_result(engine, message, with_state=True)
 
@@ -1002,6 +1221,13 @@ class Sidecar:
 
     async def _input(self, params: dict) -> dict:
         control = self._require_control()
+        if self._control_mode != "human":
+            # Sidecar-side defense line: raw mouse/key/text input is only accepted during
+            # explicit human takeover (the Web layer rejects this too).
+            raise RpcError(
+                "browser input rejected: instance control_mode is "
+                f"'{self._control_mode}' (expected 'human' — call takeover mode human first)"
+            )
         # Route input to the page the user actually sees: explicit tab_id/owner first,
         # then the active screencast target, falling back to the focused target.
         target_id = await self._resolve_view_target(params)
@@ -1017,12 +1243,17 @@ class Sidecar:
         """
         engine = self._require_engine()
         control = self._require_control()
+        owner, tab_handle = self._owner_params(params)
         target_id: str | None = None
         tab_id = params.get("tab_id")
         if isinstance(tab_id, str) and tab_id.strip():
             target_id = tab_id.strip()
+            if owner is not None:
+                scope = getattr(engine, "scope", None)
+                accessible = getattr(scope, "_target_accessible", None)
+                if callable(accessible) and not accessible(owner, target_id, tab_handle):
+                    raise RpcError("tab target is not owned by or shared with this owner")
         else:
-            owner, tab_handle = self._owner_params(params)
             if owner is not None:
                 try:
                     binding, _created = await engine.scope.ensure_binding(owner, tab_handle)
@@ -1044,12 +1275,33 @@ class Sidecar:
         if not target_id:
             return
         scope = getattr(engine, "scope", None)
-        if scope is None:
+        fn = getattr(scope, "_enforce_target_policy", None) if scope is not None else None
+        if not callable(fn):
             return
         try:
-            await scope._enforce_target_policy(target_id)
+            await asyncio.wait_for(fn(target_id), timeout=_remaining_timeout(6.0))
         except TabScopeError as exc:
             raise RpcError(str(exc)) from exc
+        except asyncio.TimeoutError as exc:
+            raise RpcError("URL policy verification timed out") from exc
+
+    async def _enforce_view_target_policy_now(
+        self, engine: BrowserEngine, target_id: str | None
+    ) -> None:
+        """Immediate post-Page.navigate policy check (frame tree, no JS context required)."""
+        if not target_id:
+            return
+        scope = getattr(engine, "scope", None)
+        fn = getattr(scope, "_enforce_target_policy_now", None) if scope is not None else None
+        if not callable(fn):
+            await self._enforce_view_target_policy(engine, target_id)
+            return
+        try:
+            await asyncio.wait_for(fn(target_id), timeout=_remaining_timeout(6.0))
+        except TabScopeError as exc:
+            raise RpcError(str(exc)) from exc
+        except asyncio.TimeoutError as exc:
+            raise RpcError("URL policy verification timed out") from exc
 
     async def _view(self, params: dict) -> dict:
         if not isinstance(params, dict):
@@ -1074,6 +1326,24 @@ class Sidecar:
         ignore_cache_param = params.get("ignore_cache")
         if ignore_cache_param is not None and not isinstance(ignore_cache_param, bool):
             raise RpcError("'ignore_cache' must be a boolean")
+
+        # Write actions are only accepted during explicit human takeover.
+        if action != "state" and self._control_mode != "human":
+            raise RpcError(
+                "browser view write actions require human takeover (instance control_mode is "
+                f"'{self._control_mode}'; call takeover mode human first)"
+            )
+
+        owner, tab_handle = self._owner_params(params)
+
+        def owner_allows(target_id: str) -> bool:
+            if owner is None:
+                return True
+            scope = getattr(engine, "scope", None)
+            acc = getattr(scope, "_target_accessible", None)
+            if callable(acc):
+                return bool(acc(owner, target_id, tab_handle))
+            return True
 
         norm_url: str | None = None
         if action == "navigate":
@@ -1105,10 +1375,18 @@ class Sidecar:
                 preferred = await self._resolve_view_target(params)
             except RpcError:
                 preferred = None
-            return await self._view_state(engine, control, preferred_target=preferred)
+            return await self._view_state(
+                engine,
+                control,
+                preferred_target=preferred,
+                owner=owner,
+                tab_handle=tab_handle,
+            )
 
         if action == "activate_tab":
             tab_id = tab_id_param.strip()
+            if not owner_allows(tab_id):
+                raise RpcError("tab target is not owned by or shared with this owner")
             fresh = await self._view_page_targets(engine)
             if fresh is not None and tab_id not in [t["target_id"] for t in fresh]:
                 raise RpcError(f"tab target not found: {tab_id}")
@@ -1119,41 +1397,65 @@ class Sidecar:
                     await control.screencast_retarget(tab_id)
                 except ControlError as exc:
                     raise RpcError(str(exc)) from exc
-            return await self._view_state(engine, control, selected_override=tab_id)
+            return await self._view_state(
+                engine,
+                control,
+                selected_override=tab_id,
+                owner=owner,
+                tab_handle=tab_handle,
+            )
 
         if action == "new_tab":
             new_target_id = await self._view_new_tab(engine, control, norm_url or "about:blank")
             await self._enforce_view_target_policy(engine, new_target_id)
-            return await self._view_state(engine, control, selected_override=new_target_id)
+            return await self._view_state(
+                engine,
+                control,
+                selected_override=new_target_id,
+                owner=owner,
+                tab_handle=tab_handle,
+            )
 
         # Remaining actions act on a single resolved page target.
         fresh = await self._view_page_targets(engine)
         target_id = await self._view_resolve_action_target(params, fresh)
+        if not owner_allows(target_id):
+            raise RpcError("tab target is not owned by or shared with this owner")
 
         if action == "navigate":
             try:
                 res = await asyncio.wait_for(
-                    control.page_navigate(target_id, norm_url or ""), timeout=15.0
+                    control.page_navigate(target_id, norm_url or ""),
+                    timeout=_remaining_timeout(15.0),
                 )
             except (ControlError, EngineError) as exc:
                 raise RpcError(str(exc)) from exc
             except asyncio.TimeoutError as exc:
                 raise RpcError("navigate timed out") from exc
-            await asyncio.sleep(0.6)
+            # Immediately enforce the URL policy after Page.navigate returns (redirects to
+            # metadata/private targets are aborted before the load finishes).
+            await self._raise_if_blocked_navigation(engine, target_id, abort=True)
+            await self._enforce_view_target_policy_now(engine, target_id)
+            await self._sleep_and_check_blocked(engine, target_id, 0.6)
             await self._ensure_view_on_screen(engine, control, target_id)
             await self._enforce_view_target_policy(engine, target_id)
             extra: dict[str, Any] = {}
             if isinstance(res, dict) and isinstance(res.get("errorText"), str) and res["errorText"]:
                 extra["warning"] = res["errorText"]
             return await self._view_state(
-                engine, control, preferred_target=target_id, extra=extra
+                engine,
+                control,
+                preferred_target=target_id,
+                extra=extra,
+                owner=owner,
+                tab_handle=tab_handle,
             )
 
         if action in ("back", "forward"):
             try:
                 hist = await asyncio.wait_for(
                     control._send_on_target(target_id, "Page.getNavigationHistory", {}),
-                    timeout=8.0,
+                    timeout=_remaining_timeout(8.0),
                 )
                 entries = hist.get("entries") or []
                 cur_idx = hist.get("currentIndex", 0)
@@ -1170,16 +1472,23 @@ class Sidecar:
                             "Page.navigateToHistoryEntry",
                             {"entryId": dest["id"]},
                         ),
-                        timeout=15.0,
+                        timeout=_remaining_timeout(15.0),
                     )
             except (ControlError, EngineError) as exc:
                 raise RpcError(str(exc)) from exc
             except asyncio.TimeoutError as exc:
                 raise RpcError(f"{action} timed out") from exc
-            await asyncio.sleep(0.4)
+            await self._enforce_view_target_policy_now(engine, target_id)
+            await self._sleep_and_check_blocked(engine, target_id, 0.4)
             await self._ensure_view_on_screen(engine, control, target_id)
             await self._enforce_view_target_policy(engine, target_id)
-            return await self._view_state(engine, control, preferred_target=target_id)
+            return await self._view_state(
+                engine,
+                control,
+                preferred_target=target_id,
+                owner=owner,
+                tab_handle=tab_handle,
+            )
 
         if action == "reload":
             ignore_cache = bool(ignore_cache_param) if ignore_cache_param is not None else False
@@ -1188,21 +1497,28 @@ class Sidecar:
                     control._send_on_target(
                         target_id, "Page.reload", {"ignoreCache": ignore_cache}
                     ),
-                    timeout=15.0,
+                    timeout=_remaining_timeout(15.0),
                 )
             except (ControlError, EngineError) as exc:
                 raise RpcError(str(exc)) from exc
             except asyncio.TimeoutError as exc:
                 raise RpcError("reload timed out") from exc
-            await asyncio.sleep(0.4)
+            await self._enforce_view_target_policy_now(engine, target_id)
+            await self._sleep_and_check_blocked(engine, target_id, 0.4)
             await self._ensure_view_on_screen(engine, control, target_id)
             await self._enforce_view_target_policy(engine, target_id)
-            return await self._view_state(engine, control, preferred_target=target_id)
+            return await self._view_state(
+                engine,
+                control,
+                preferred_target=target_id,
+                owner=owner,
+                tab_handle=tab_handle,
+            )
 
         # action == "close_tab"
         was_casting = bool(control.screencast_active)
         await self._view_close_tab(engine, control, target_id, was_casting=was_casting)
-        return await self._view_state(engine, control)
+        return await self._view_state(engine, control, owner=owner, tab_handle=tab_handle)
 
     async def _view_page_targets(self, engine: BrowserEngine) -> list[dict] | None:
         """Fresh page targets from ``Target.getTargets`` (filtered); ``None`` if unavailable."""
@@ -1211,7 +1527,8 @@ class Sidecar:
         if session is not None:
             try:
                 res = await asyncio.wait_for(
-                    session.cdp_client.send.Target.getTargets(), timeout=5.0
+                    session.cdp_client.send.Target.getTargets(),
+                    timeout=_remaining_timeout(5.0),
                 )
                 if isinstance(res, dict) and isinstance(res.get("targetInfos"), list):
                     raw_infos = res["targetInfos"]
@@ -1220,7 +1537,8 @@ class Sidecar:
         if raw_infos is None and self._control is not None:
             try:
                 res = await asyncio.wait_for(
-                    self._control._send("Target.getTargets", {}), timeout=5.0
+                    self._control._send("Target.getTargets", {}),
+                    timeout=_remaining_timeout(5.0),
                 )
                 if isinstance(res, dict) and isinstance(res.get("targetInfos"), list):
                     raw_infos = res["targetInfos"]
@@ -1247,9 +1565,22 @@ class Sidecar:
     ) -> str:
         tab_id_param = params.get("tab_id")
         has_explicit = isinstance(tab_id_param, str) and bool(tab_id_param.strip())
+        owner, tab_handle = self._owner_params(params)
         target_id = await self._resolve_view_target(params)
         if fresh is not None:
+            scope = getattr(self._engine, "scope", None) if self._engine is not None else None
+            vis = getattr(scope, "_visible_target_ids", None)
             ids = [t["target_id"] for t in fresh]
+            if owner is not None and callable(vis):
+                ids = [tid for tid in ids if tid in vis(owner, tab_handle)]
+            if owner is not None and target_id not in ids:
+                # The owner binding may have created a fresh tab after `fresh` was fetched.
+                fresh2 = await self._view_page_targets(self._engine)
+                if fresh2 is not None:
+                    fresh = fresh2
+                    ids = [t["target_id"] for t in fresh]
+                    if callable(vis):
+                        ids = [tid for tid in ids if tid in vis(owner, tab_handle)]
             if has_explicit and target_id not in ids:
                 raise RpcError(f"tab target not found: {target_id}")
             if not ids:
@@ -1265,11 +1596,13 @@ class Sidecar:
         focus_fn = getattr(engine, "_focus_target", None)
         if callable(focus_fn):
             try:
-                await asyncio.wait_for(focus_fn(target_id, label), timeout=10.0)
+                await asyncio.wait_for(focus_fn(target_id, label), timeout=_remaining_timeout(10.0))
             except Exception as exc:
                 logger.debug("%s: _focus_target failed: %s", label, exc)
         try:
-            await asyncio.wait_for(engine.activate_target(target_id), timeout=10.0)
+            await asyncio.wait_for(
+                engine.activate_target(target_id), timeout=_remaining_timeout(10.0)
+            )
         except Exception as exc:
             logger.debug("%s: activate_target failed: %s", label, exc)
 
@@ -1314,9 +1647,17 @@ class Sidecar:
         preferred_target: str | None = None,
         selected_override: str | None = None,
         extra: dict[str, Any] | None = None,
+        owner: str | None = None,
+        tab_handle: str | None = None,
     ) -> dict:
         fresh = await self._view_page_targets(engine)
         items = fresh or []
+        if owner is not None:
+            scope = getattr(engine, "scope", None)
+            vis = getattr(scope, "_visible_target_ids", None)
+            if callable(vis):
+                visible = vis(owner, tab_handle)
+                items = [t for t in items if t["target_id"] in visible]
         try:
             focus_tid = engine.focus_target_id()
         except Exception:
@@ -1329,6 +1670,9 @@ class Sidecar:
             active_target_id = (
                 screencast_target or preferred_target or focus_tid or None
             )
+        item_ids = [t["target_id"] for t in items]
+        if owner is not None and active_target_id not in item_ids:
+            active_target_id = item_ids[0] if item_ids else None
 
         url = ""
         title = ""
@@ -1338,9 +1682,11 @@ class Sidecar:
         if sel_info is not None:
             url = sel_info["url"] or ""
             title = sel_info["title"] or ""
-        elif active_target_id is not None or items:
+        elif (active_target_id is not None or items) and owner is None:
             try:
-                loc = await asyncio.wait_for(engine.get_location(), timeout=5.0)
+                loc = await asyncio.wait_for(
+                    engine.get_location(), timeout=_remaining_timeout(5.0)
+                )
                 if isinstance(loc, dict):
                     url = loc.get("url") or ""
                     title = loc.get("title") or ""
@@ -1368,13 +1714,12 @@ class Sidecar:
 
         can_go_back = False
         can_go_forward = False
-        item_ids = [t["target_id"] for t in items]
         hist_target = active_target_id if active_target_id in item_ids else (item_ids[0] if item_ids else None)
         if hist_target:
             try:
                 hist = await asyncio.wait_for(
                     control._send_on_target(hist_target, "Page.getNavigationHistory", {}),
-                    timeout=5.0,
+                    timeout=_remaining_timeout(5.0),
                 )
                 entries = hist.get("entries") or []
                 cur_idx = hist.get("currentIndex", 0)
@@ -1385,11 +1730,14 @@ class Sidecar:
                 logger.debug("view getNavigationHistory failed: %s", exc)
 
         # Never return live-view state for a tab whose URL violates the policy.
-        enforce_target = (
-            active_target_id
-            if active_target_id in item_ids
-            else (focus_tid if focus_tid in item_ids else (item_ids[0] if item_ids else None))
-        )
+        if owner is not None:
+            enforce_target = active_target_id if active_target_id in item_ids else None
+        else:
+            enforce_target = (
+                active_target_id
+                if active_target_id in item_ids
+                else (focus_tid if focus_tid in item_ids else (item_ids[0] if item_ids else None))
+            )
         if enforce_target:
             await self._enforce_view_target_policy(engine, enforce_target)
         result: dict[str, Any] = {
@@ -1415,7 +1763,8 @@ class Sidecar:
         if session is not None and hasattr(session, "_cdp_create_new_page"):
             try:
                 new_target_id = await asyncio.wait_for(
-                    session._cdp_create_new_page("about:blank"), timeout=15.0
+                    session._cdp_create_new_page("about:blank"),
+                    timeout=_remaining_timeout(15.0),
                 )
             except Exception as exc:
                 raise RpcError(f"new_tab failed to create page: {exc}") from exc
@@ -1423,7 +1772,7 @@ class Sidecar:
             try:
                 created = await asyncio.wait_for(
                     control._send("Target.createTarget", {"url": "about:blank"}),
-                    timeout=10.0,
+                    timeout=_remaining_timeout(10.0),
                 )
                 new_target_id = created.get("targetId")
             except Exception as exc:
@@ -1439,7 +1788,7 @@ class Sidecar:
                     session.event_bus.dispatch(
                         TabCreatedEvent(target_id=new_target_id, url=event_url)
                     ),
-                    timeout=15.0,
+                    timeout=_remaining_timeout(15.0),
                 )
             except Exception as exc:
                 logger.debug("new_tab TabCreatedEvent dispatch failed: %s", exc)
@@ -1449,13 +1798,16 @@ class Sidecar:
         if norm_url != "about:blank":
             try:
                 await asyncio.wait_for(
-                    control.page_navigate(new_target_id, norm_url), timeout=15.0
+                    control.page_navigate(new_target_id, norm_url),
+                    timeout=_remaining_timeout(15.0),
                 )
             except (ControlError, EngineError) as exc:
                 raise RpcError(str(exc)) from exc
             except asyncio.TimeoutError as exc:
                 raise RpcError("new_tab navigation timed out") from exc
-            await asyncio.sleep(0.5)
+            await self._raise_if_blocked_navigation(engine, new_target_id, abort=True)
+            await self._enforce_view_target_policy_now(engine, new_target_id)
+            await self._sleep_and_check_blocked(engine, new_target_id, 0.5)
 
         if control.screencast_active:
             try:
@@ -1484,7 +1836,9 @@ class Sidecar:
         closed_via_engine = False
         if hasattr(engine, "_tabs_internal") and hasattr(engine, "close_tab"):
             try:
-                internal_tabs = await asyncio.wait_for(engine._tabs_internal(), timeout=8.0)
+                internal_tabs = await asyncio.wait_for(
+                    engine._tabs_internal(), timeout=_remaining_timeout(8.0)
+                )
             except Exception:
                 internal_tabs = []
             idx = next(
@@ -1497,7 +1851,9 @@ class Sidecar:
             )
             if idx is not None:
                 try:
-                    await asyncio.wait_for(engine.close_tab(idx), timeout=20.0)
+                    await asyncio.wait_for(
+                        engine.close_tab(idx), timeout=_remaining_timeout(20.0)
+                    )
                     closed_via_engine = True
                 except Exception as exc:
                     logger.debug("view close_tab via engine failed, using CDP: %s", exc)
@@ -1521,7 +1877,7 @@ class Sidecar:
                         session.cdp_client.send.Target.closeTarget(
                             params={"targetId": target_id}
                         ),
-                        timeout=10.0,
+                        timeout=_remaining_timeout(10.0),
                     )
                     closed = True
                 except Exception as exc:
@@ -1530,12 +1886,12 @@ class Sidecar:
                 try:
                     await asyncio.wait_for(
                         control._send("Target.closeTarget", {"targetId": target_id}),
-                        timeout=10.0,
+                        timeout=_remaining_timeout(10.0),
                     )
                 except ControlError as exc:
                     raise RpcError(str(exc)) from exc
 
-        await asyncio.sleep(0.3)
+        await _bounded_sleep(0.3)
         after = await self._view_page_targets(engine)
         after_ids = [t["target_id"] for t in after] if after is not None else []
         try:
@@ -1578,7 +1934,8 @@ class Sidecar:
         if session is not None and hasattr(session, "_cdp_create_new_page"):
             try:
                 new_target_id = await asyncio.wait_for(
-                    session._cdp_create_new_page("about:blank"), timeout=15.0
+                    session._cdp_create_new_page("about:blank"),
+                    timeout=_remaining_timeout(15.0),
                 )
             except Exception as exc:
                 raise RpcError(f"close_tab failed to open replacement tab: {exc}") from exc
@@ -1586,7 +1943,7 @@ class Sidecar:
             try:
                 created = await asyncio.wait_for(
                     control._send("Target.createTarget", {"url": "about:blank"}),
-                    timeout=10.0,
+                    timeout=_remaining_timeout(10.0),
                 )
                 new_target_id = created.get("targetId")
             except Exception as exc:
@@ -1600,7 +1957,7 @@ class Sidecar:
                     session.event_bus.dispatch(
                         TabCreatedEvent(target_id=new_target_id, url="about:blank")
                     ),
-                    timeout=10.0,
+                    timeout=_remaining_timeout(10.0),
                 )
             except Exception as exc:
                 logger.debug("close_tab replacement TabCreatedEvent failed: %s", exc)

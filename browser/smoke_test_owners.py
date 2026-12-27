@@ -497,7 +497,14 @@ async def run_main_phase(checks: Checks, tmp: Path, base: str, ws_port: int, sit
         # ---------------- 3) state_version stale protection ----------------
         g1 = await c.request("act", {"action": "get_state", "owner": "alice", "tab_handle": "alice-tab"})
         v1 = g1["state_version"]
-        # bob navigates alice's shared tab via the same tab_handle
+        # sharing a tab_handle is explicit: the creator (alice) authorizes bob via share_tab
+        share_a = await c.request("act", {"action": "share_tab", "owner": "alice", "tab_handle": "alice-tab", "share_with": "bob"})
+        checks.check(
+            "alice explicitly shares tab_handle with bob via share_tab",
+            share_a.get("ok") is True and share_a.get("tab_id") == alice_tid and "bob" in (share_a.get("shared_with") or []),
+            str(share_a)[:200],
+        )
+        # bob navigates alice's shared tab via the same (explicitly shared) tab_handle
         nav = await c.request("act", {"action": "navigate", "url": base + "/c", "owner": "bob", "tab_handle": "alice-tab"})
         checks.check(
             "bob can drive alice's tab through the shared tab_handle (binding key handle:alice-tab)",
@@ -574,6 +581,21 @@ async def run_main_phase(checks: Checks, tmp: Path, base: str, ws_port: int, sit
         # ---------------- 4) tab_handle sharing + cookie sharing ----------------
         r_carol = await c.request("act", {"action": "navigate", "url": base + "/a", "owner": "carol", "tab_handle": "shared-x"})
         shared_tid = r_carol.get("tab_id")
+        # Dave is NOT allowed to join by merely passing "shared-x"; explicit creator grant required.
+        err_unauth = await expect_rpc_error(
+            c.request("act", {"action": "get_state", "owner": "dave", "tab_handle": "shared-x"})
+        )
+        checks.check(
+            "unshared tab_handle access is rejected (no self-declared sharing)",
+            "shared" in (err_unauth or "").lower() or "share_tab" in (err_unauth or ""),
+            err_unauth or "no error",
+        )
+        share_c = await c.request("act", {"action": "share_tab", "owner": "carol", "tab_handle": "shared-x", "share_with": ["dave"]})
+        checks.check(
+            "carol shares shared-x with dave via share_tab",
+            share_c.get("ok") is True and "dave" in (share_c.get("shared_with") or []),
+            str(share_c)[:200],
+        )
         r_dave = await c.request("act", {"action": "get_state", "owner": "dave", "tab_handle": "shared-x"})
         r_erin = await c.request("act", {"action": "get_state", "owner": "erin"})
         erin_tid = r_erin.get("tab_id")
@@ -703,11 +725,14 @@ async def run_main_phase(checks: Checks, tmp: Path, base: str, ws_port: int, sit
             f"new={new_alice_tid} tabs={len(tabs_before)}->{len(tabs_mid)}",
         )
         old_index = next((i for i, t in enumerate(tabs_mid) if t["tab_id"] == old_alice_tab), None)
-        sw = await c.request("act", {"action": "switch_tab", "index": old_index, "owner": "alice", "tab_handle": "alice-tab"})
+        # alice-tab is shared with bob, so switch_tab must not rewrite the shared handle's global target_id.
+        err_sw = await expect_rpc_error(
+            c.request("act", {"action": "switch_tab", "index": old_index, "owner": "alice", "tab_handle": "alice-tab"})
+        )
         checks.check(
-            "switch_tab(owner, index) moves only that owner's binding",
-            old_index is not None and sw.get("ok") is True and sw.get("tab_id") == old_alice_tab and sw.get("title") == "Page A",
-            str({k: sw.get(k) for k in ("ok", "tab_id", "title")}),
+            "switch_tab on a shared tab_handle is rejected (does not retarget shared binding)",
+            "shared tab_handle" in (err_sw or "").lower() or "retarget" in (err_sw or "").lower(),
+            err_sw or "no error",
         )
         cb = await c.request("act", {"action": "close_tab", "owner": "alice", "tab_handle": "alice-tab"})
         tabs_after_close = cb.get("tabs") or []
@@ -715,13 +740,13 @@ async def run_main_phase(checks: Checks, tmp: Path, base: str, ws_port: int, sit
         checks.check(
             "close_tab(owner) closes only that owner's bound tab; others untouched",
             cb.get("ok") is True and cb.get("tab_id") is None
-            and [t["tab_id"] for t in tabs_after_close] == [new_alice_tid]
+            and [t["tab_id"] for t in tabs_after_close] == [old_alice_tab]
             and len(all_tabs_after_close) == len(tabs_mid) - 1
-            and all(t["tab_id"] != old_alice_tab for t in all_tabs_after_close)
+            and all(t["tab_id"] != new_alice_tid for t in all_tabs_after_close)
             and any(t["tab_id"] == bob_tid for t in all_tabs_after_close)
             and any(t["tab_id"] == shared_tid for t in all_tabs_after_close)
-            and any(t["tab_id"] == new_alice_tid for t in all_tabs_after_close),
-            f"closed={old_alice_tab} owner_remaining={[t['tab_id'] for t in tabs_after_close]} "
+            and any(t["tab_id"] == old_alice_tab for t in all_tabs_after_close),
+            f"closed={new_alice_tid} owner_remaining={[t['tab_id'] for t in tabs_after_close]} "
             f"all_remaining={[t['tab_id'] for t in all_tabs_after_close]}",
         )
         # next call for the closed owner auto-creates/rebinds a tab

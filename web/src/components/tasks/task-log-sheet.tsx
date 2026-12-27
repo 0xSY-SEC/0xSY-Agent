@@ -1,6 +1,18 @@
 "use client";
 
-import { ArrowDown, Bot, CircleAlert, Eraser, Loader2, RefreshCw, Square, Terminal, X } from "lucide-react";
+import {
+  ArrowDown,
+  Bot,
+  Check,
+  CircleAlert,
+  Copy,
+  Eraser,
+  Loader2,
+  RefreshCw,
+  Square,
+  Terminal,
+  X,
+} from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -20,7 +32,7 @@ import {
   taskDisplayTitle,
   toEpochMs,
 } from "@/lib/tasks";
-import { cn, errorMessage, isAbortError } from "@/lib/utils";
+import { cn, copyText, errorMessage, isAbortError } from "@/lib/utils";
 import { TaskStatusBadge } from "./task-status-badge";
 
 const POLL_INTERVAL_MS = 1000;
@@ -55,10 +67,19 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
   const [endedNotice, setEndedNotice] = React.useState(false);
   const [clearedNotice, setClearedNotice] = React.useState(false);
   const [showJump, setShowJump] = React.useState(false);
+  const [copiedAll, setCopiedAll] = React.useState(false);
+  const copyTimerRef = React.useRef<number | null>(null);
 
   const scrollRef = React.useRef<HTMLDivElement>(null);
   const stickRef = React.useRef(true);
   const pullNowRef = React.useRef<() => void>(() => {});
+
+  React.useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
 
   // Sync status with board/list polling updates of the task record.
   React.useEffect(() => {
@@ -266,6 +287,21 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
     setClearedNotice(true);
   }, []);
 
+  const handleCopyAll = React.useCallback(async () => {
+    if (!output) return;
+    const ok = await copyText(output);
+    if (!ok) {
+      toast.error("复制失败", { description: "无法访问剪贴板" });
+      return;
+    }
+    setCopiedAll(true);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopiedAll(false), 1600);
+    toast.success(isAgentTask ? "已复制全部结果" : "已复制全部日志", {
+      description: `${output.length.toLocaleString()} 字符`,
+    });
+  }, [isAgentTask, output]);
+
   const handleStop = React.useCallback(async () => {
     if (!task || stopping || endedNotice || !isTaskActive(liveStatus)) return;
     const isAgent = task.kind === "agent";
@@ -436,7 +472,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                   aria-label={isAgentTask ? `停止子 Agent：${titleText}` : `停止进程：${titleText}`}
                   title={isAgentTask ? "停止该后台子 Agent 任务" : "终止该后台进程 / 任务"}
                   data-testid="task-log-stop"
-                  className="h-7 shrink-0 gap-1 px-2 text-xs text-muted-foreground hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
+                  className="h-8 shrink-0 gap-1 px-2.5 text-xs text-muted-foreground hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
                 >
                   {stopping ? (
                     <Loader2 className="size-3 animate-spin" aria-hidden="true" />
@@ -477,6 +513,24 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                 <span data-testid="task-log-tail-state">{tailStatusText}</span>
               </div>
               <div className="flex items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={!output}
+                  onClick={() => void handleCopyAll()}
+                  title={isAgentTask ? "复制全部结果文本" : "复制当前全部日志文本"}
+                  aria-label={isAgentTask ? "复制全部结果" : "复制全部日志"}
+                  data-testid="task-log-copy-all"
+                  className="h-8 gap-1 text-xs"
+                >
+                  {copiedAll ? (
+                    <Check className="size-3 text-emerald-600" aria-hidden="true" />
+                  ) : (
+                    <Copy className="size-3" aria-hidden="true" />
+                  )}
+                  复制全部
+                </Button>
                 {!isAgentTask ? (
                   <Button
                     type="button"
@@ -485,7 +539,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                     onClick={handleClearScreen}
                     title="只清空当前窗口显示，不会删除服务端日志文件"
                     data-testid="task-log-clear"
-                    className="h-7 text-xs text-muted-foreground hover:text-foreground"
+                    className="h-8 text-xs text-muted-foreground hover:text-foreground"
                   >
                     <Eraser className="size-3" aria-hidden="true" />
                     清空屏幕
@@ -498,7 +552,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                   onClick={handleRefresh}
                   title={isAgentTask ? "重新加载子 Agent 结果" : "从 offset=0 重新加载完整输出"}
                   data-testid="task-log-refresh"
-                  className="h-7 text-xs"
+                  className="h-8 text-xs"
                 >
                   <RefreshCw className="size-3" aria-hidden="true" />
                   刷新
@@ -515,7 +569,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
               </div>
             ) : null}
 
-            <div className="relative min-h-0 flex-1 bg-zinc-950 text-zinc-100">
+            <div className="relative min-h-0 flex-1 bg-muted/30 text-foreground dark:bg-zinc-950 dark:text-zinc-100">
               <div
                 ref={scrollRef}
                 onScroll={handleScroll}
@@ -529,7 +583,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                   {output}
                 </pre>
                 {!output ? (
-                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-6 text-center font-mono text-xs text-zinc-500">
+                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-6 text-center font-mono text-xs text-muted-foreground dark:text-zinc-500">
                     {initialLoading
                       ? isAgentTask
                         ? "正在读取结果…"
@@ -565,7 +619,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
               ) : null}
             </div>
 
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-background px-4 py-2.5 text-[11px] text-muted-foreground md:px-5">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-4 py-2.5 text-[11px] text-muted-foreground md:px-5">
               <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5">
                 {!isAgentTask ? (
                   <span className="font-mono tabular-nums" data-testid="task-log-offset">

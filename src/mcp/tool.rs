@@ -15,6 +15,7 @@ use crate::mcp::client::{McpCallToolResult, McpClient, McpToolDef};
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolImage, ToolResult};
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 /// Prefix of every MCP tool name (`mcp__<server>__<tool>`).
@@ -23,10 +24,82 @@ pub const MCP_TOOL_PREFIX: &str = "mcp__";
 pub const ALWAYS_LOAD_META_KEY: &str = "anthropic/alwaysLoad";
 /// `_meta` key with an extra search hint for `tool_search`.
 pub const SEARCH_HINT_META_KEY: &str = "anthropic/searchHint";
+/// Hard upper bound for a model-facing MCP tool name (most LLM gateways cap tool names at
+/// 64 characters; longer names are rejected with HTTP 400 for every request in the session).
+pub const MAX_MCP_TOOL_NAME_LEN: usize = 64;
+/// Maximum characters kept from the sanitized server name. Keeping this bounded guarantees
+/// `mcp_server_tool_prefix` stays a short, stable prefix of every generated tool name.
+const MAX_SERVER_KEY_LEN: usize = 24;
+
+/// Sanitize one MCP name component: anything outside `[A-Za-z0-9_-]` becomes `_`.
+fn sanitize_mcp_part(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push('_');
+    }
+    out
+}
+
+/// First 8 hex characters of SHA-256 over `text`.
+fn short_hash(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(text.as_bytes());
+    let mut out = String::with_capacity(8);
+    for byte in &digest[..4] {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Stable sanitized server key used both as the tool-name component and as the ownership
+/// prefix (`mcp__<server_key>__`). Long or unusual server names are truncated and suffixed
+/// with a hash so different servers never collapse to the same key.
+fn mcp_server_key(server: &str) -> String {
+    let sanitized = sanitize_mcp_part(server);
+    if sanitized.chars().count() <= MAX_SERVER_KEY_LEN {
+        return sanitized;
+    }
+    let hash = short_hash(server);
+    let keep = MAX_SERVER_KEY_LEN.saturating_sub(hash.len() + 1).max(1);
+    let truncated: String = sanitized.chars().take(keep).collect();
+    format!("{truncated}_{hash}")
+}
+
+/// Prefix shared by every MCP tool registered for `server` (`mcp__<sanitized_server>__`).
+/// Used by [`crate::tools::registry::ToolRegistry::replace_mcp_server_tools`] to identify
+/// which tools belong to a server even when the configured name needed sanitization.
+pub fn mcp_server_tool_prefix(server: &str) -> String {
+    format!("{MCP_TOOL_PREFIX}{}__", mcp_server_key(server))
+}
 
 /// Build the model-facing name of an MCP tool: `mcp__<server>__<tool>`.
+///
+/// Both components are sanitized to `[A-Za-z0-9_-]` (other characters become `_`), and the
+/// result is capped at [`MAX_MCP_TOOL_NAME_LEN`] characters. When the sanitized name would
+/// exceed the cap, the tool component is truncated and a deterministic hash suffix derived
+/// from the raw `(server, tool)` pair is appended, so distinct tools never collide on the
+/// truncated portion and the generated name stays stable across reconnects.
 pub fn mcp_tool_name(server: &str, tool: &str) -> String {
-    format!("{MCP_TOOL_PREFIX}{server}__{tool}")
+    let prefix = mcp_server_tool_prefix(server);
+    let tool_key = sanitize_mcp_part(tool);
+    let candidate = format!("{prefix}{tool_key}");
+    if candidate.chars().count() <= MAX_MCP_TOOL_NAME_LEN {
+        return candidate;
+    }
+    let suffix = format!("__{}", short_hash(&format!("{server}\u{0}{tool}")));
+    let budget = MAX_MCP_TOOL_NAME_LEN
+        .saturating_sub(prefix.chars().count() + suffix.chars().count())
+        .max(1);
+    let truncated: String = tool_key.chars().take(budget).collect();
+    format!("{prefix}{truncated}{suffix}")
 }
 
 /// Whether the MCP tool metadata requests eager loading (`_meta["anthropic/alwaysLoad"]`).
@@ -523,5 +596,46 @@ mod tests {
         assert!(err.contains("missing required input field(s): message"), "{err}");
         let err = tool.validate_input(&json!("not an object"), &ctx()).unwrap_err();
         assert!(err.contains("must be a JSON object"), "{err}");
+    }
+
+    #[test]
+    fn mcp_tool_name_sanitizes_characters_and_limits_length() {
+        // Spaces, punctuation and non-ASCII characters are replaced with `_`.
+        assert_eq!(mcp_tool_name("my server", "read files"), "mcp__my_server__read_files");
+        let cjk = mcp_tool_name("srv", "工具/读取");
+        assert!(cjk.starts_with("mcp__srv__"), "{cjk}");
+        assert!(cjk["mcp__srv__".len()..].chars().all(|c| c == '_'), "{cjk}");
+        assert_eq!(cjk.chars().filter(|c| *c == '_').count(), "mcp__srv__".chars().filter(|c| *c == '_').count() + 5);
+
+        // A normal name is unchanged.
+        assert_eq!(mcp_tool_name("fs", "read_file"), "mcp__fs__read_file");
+        assert_eq!(mcp_server_tool_prefix("fs"), "mcp__fs__");
+
+        // Very long server/tool names are capped at 64 chars and keep a stable prefix.
+        let long_tool = "x".repeat(200);
+        let long_name = mcp_tool_name("server", &long_tool);
+        assert_eq!(long_name.chars().count(), MAX_MCP_TOOL_NAME_LEN, "{long_name}");
+        assert!(long_name.starts_with("mcp__server__"), "{long_name}");
+        assert!(long_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        assert_eq!(long_name, mcp_tool_name("server", &long_tool), "deterministic");
+
+        // Distinct tools with the same long prefix get distinct hash suffixes.
+        let other = format!("{}y", "x".repeat(199));
+        assert_ne!(long_name, mcp_tool_name("server", &other));
+
+        // Long server names keep a bounded key that is still the ownership prefix.
+        let long_server = "s".repeat(120);
+        let server_prefix = mcp_server_tool_prefix(&long_server);
+        assert!(server_prefix.chars().count() <= MAX_MCP_TOOL_NAME_LEN);
+        let server_tool = mcp_tool_name(&long_server, "echo");
+        assert!(server_tool.starts_with(&server_prefix), "{server_tool} vs {server_prefix}");
+        assert!(server_tool.chars().count() <= MAX_MCP_TOOL_NAME_LEN);
+        // Different long servers with a shared prefix do not collide.
+        let other_server = format!("{}z", "s".repeat(119));
+        assert_ne!(mcp_server_tool_prefix(&long_server), mcp_server_tool_prefix(&other_server));
+
+        // `a__b` + `c` and `a` + `b__c` may still share the documented `mcp__a__b__c`
+        // shape; registry/manager dedupe handles that collision without panicking.
+        assert!(mcp_tool_name("a__b", "c").chars().count() <= MAX_MCP_TOOL_NAME_LEN);
     }
 }

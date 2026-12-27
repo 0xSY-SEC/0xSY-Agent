@@ -93,7 +93,7 @@ const EMPTY_HOOK_STATE: TopologyHookState = {
  * (`topology` events). The stream always runs for a non-null `sessionId` and reconnects
  * with a 3s backoff; each (re)connect performs a silent GET resync to catch missed events.
  */
-export function useSessionTopology(sessionId: string | null): UseSessionTopologyResult {
+export function useSessionTopology(sessionId: string | null, live = true): UseSessionTopologyResult {
   const [refreshNonce, setRefreshNonce] = React.useState(0);
   const [stored, setStored] = React.useState<TopologyHookState>(EMPTY_HOOK_STATE);
   const refresh = React.useCallback(() => setRefreshNonce((nonce) => nonce + 1), []);
@@ -195,9 +195,11 @@ export function useSessionTopology(sessionId: string | null): UseSessionTopology
     };
 
     void applyFetched(false);
-    void runStream();
+    // Only hold the session SSE stream open while the topology view is visible; otherwise a
+    // lightweight GET still keeps the node count fresh for auto-selection.
+    if (live) void runStream();
     return () => controller.abort();
-  }, [sessionId, refreshNonce]);
+  }, [sessionId, refreshNonce, live]);
 
   const current: TopologyHookState =
     stored.sessionId === sessionId
@@ -703,7 +705,7 @@ export function TopologyPanel({
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-background text-foreground" data-testid="topology-panel">
+    <div className="flex min-h-0 flex-1 flex-col text-foreground" data-testid="topology-panel">
       {/* Toolbar */}
       <div className="shrink-0 space-y-1.5 border-b px-2.5 py-2" data-testid="topology-toolbar">
         <div className="flex flex-wrap items-center gap-1.5">

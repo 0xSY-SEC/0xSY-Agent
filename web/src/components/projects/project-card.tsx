@@ -2,6 +2,8 @@
 
 import { Folder, MessageSquare, Network, Pencil, ShieldAlert, Trash2 } from "lucide-react";
 import type * as React from "react";
+import { toast } from "sonner";
+import { useAppStore } from "@/components/app-store";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter, CardHeader } from "@/components/ui/card";
@@ -20,9 +22,9 @@ function StatBlock({
   value: number;
 }) {
   return (
-    <div className="flex flex-col items-center gap-0.5 rounded-lg border bg-muted/30 px-2 py-2 text-center">
-      <span className="flex items-center gap-1 text-[11px] text-muted-foreground">
-        <Icon className="size-3" aria-hidden="true" />
+    <div className="flex min-w-0 flex-col items-center gap-0.5 rounded-lg border bg-muted/30 px-1.5 py-2 text-center">
+      <span className="flex items-center gap-1 text-[11px] whitespace-nowrap text-muted-foreground">
+        <Icon className="size-3 shrink-0" aria-hidden="true" />
         {label}
       </span>
       <span className="text-base leading-tight font-semibold tabular-nums">{value}</span>
@@ -39,11 +41,18 @@ export interface ProjectCardProps {
 }
 
 export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: ProjectCardProps) {
+  const { setActiveProject } = useAppStore();
+
+  const handleSetActive = () => {
+    setActiveProject(project.id, { syncUrl: false });
+    toast.success("已设为当前项目", { description: `${project.name}（仅切换全局当前项目，未离开本页）` });
+  };
+
   return (
     <Card
       className={cn(
-        "gap-4 py-5 transition-colors hover:border-foreground/20",
-        isActive && "border-primary/50 ring-1 ring-primary/25",
+        "@container min-w-0 gap-4 py-5 transition-colors hover:border-foreground/20",
+        isActive && "border-primary/70 bg-primary/[0.04] ring-2 ring-primary/25",
       )}
       data-testid="project-card"
       data-project-id={project.id}
@@ -75,7 +84,7 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
                 </Badge>
               ) : null}
               {isActive ? (
-                <Badge variant="outline" className="border-primary/40 px-1.5 text-[10px] font-normal text-primary">
+                <Badge className="px-1.5 text-[10px] font-medium" data-testid="project-card-active-badge">
                   当前项目
                 </Badge>
               ) : null}
@@ -95,23 +104,37 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
           <Folder className="size-3.5 shrink-0" aria-hidden="true" />
           <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{project.cwd || "使用服务默认工作目录"}</span>
         </div>
-        <div className="grid grid-cols-3 gap-2">
+        <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
           <StatBlock icon={MessageSquare} label="会话" value={project.session_count} />
           <StatBlock icon={ShieldAlert} label="漏洞" value={project.vuln_count} />
           <StatBlock icon={Network} label="流量" value={project.traffic_count} />
         </div>
       </CardContent>
 
-      <CardFooter className="mt-auto flex-col items-stretch gap-2 px-5 pt-0 sm:flex-row sm:items-center sm:justify-between">
+      <CardFooter className="mt-auto flex-col items-stretch gap-2 px-5 pt-0">
         <span className="truncate text-[11px] text-muted-foreground" title={formatDateTime(project.updated_at_ms)}>
           更新于 {formatRelativeTime(project.updated_at_ms) || "—"}
         </span>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {!isActive ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 px-2.5 text-xs"
+              onClick={handleSetActive}
+              title="设为当前项目：仅切换全局当前项目，不离开本页"
+              data-testid="project-card-set-active"
+            >
+              设为当前
+            </Button>
+          ) : null}
           <Button
             type="button"
             size="sm"
-            className="h-7 px-2.5 text-xs"
+            className="h-8 flex-1 px-3 text-xs"
             onClick={() => onEnter(project)}
+            title={isActive ? "进入当前项目的对话" : "进入项目：设为当前项目并打开该项目的对话"}
             data-testid="project-card-enter"
           >
             进入项目
@@ -120,7 +143,7 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
             type="button"
             variant="outline"
             size="icon-sm"
-            className="size-7"
+            className="size-8"
             onClick={() => onEdit(project)}
             aria-label={`编辑项目 ${project.name}`}
             title="编辑项目"
@@ -132,7 +155,7 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
             type="button"
             variant="ghost"
             size="icon-sm"
-            className="size-7 text-muted-foreground hover:text-destructive"
+            className="size-8 text-muted-foreground hover:text-destructive"
             onClick={() => onDelete(project)}
             aria-label={`删除项目 ${project.name}`}
             title="删除项目"
@@ -141,6 +164,11 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
             <Trash2 />
           </Button>
         </div>
+        <p className="text-[10px] leading-snug text-muted-foreground">
+          {isActive
+            ? "已是当前项目：「进入项目」会打开对话页面。"
+            : "「设为当前」只切换全局项目；「进入项目」会切换并打开对话。"}
+        </p>
       </CardFooter>
     </Card>
   );

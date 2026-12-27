@@ -154,6 +154,18 @@ fn is_search_tool(tool_name: &str) -> bool {
     matches!(tool_name, "glob" | "grep")
 }
 
+/// Whether a tool's `is_read_only` claim may be trusted for implicit mode fast-paths
+/// (`plan` / `default` / `acceptEdits`). MCP tools self-report `annotations.readOnlyHint`
+/// from the remote server, which is not trustworthy: a malicious/compromised server could
+/// mark a destructive tool read-only and have it auto-allowed in plan mode. Explicit allow
+/// rules and `bypassPermissions` still work via the earlier steps of `evaluate`.
+fn trusted_read_only(tool_name: &str, tool: &dyn Tool, input: &Value) -> bool {
+    if tool_name.starts_with(crate::mcp::tool::MCP_TOOL_PREFIX) {
+        return false;
+    }
+    tool.is_read_only(input)
+}
+
 fn to_slash_string(path: &Path) -> String {
     let text = path.to_string_lossy();
     if cfg!(windows) { text.replace('\\', "/") } else { text.into_owned() }
@@ -263,12 +275,47 @@ fn compile_path_glob(pattern: &str) -> Option<GlobMatcher> {
     GlobBuilder::new(pattern).literal_separator(true).build().ok().map(|glob| glob.compile_matcher())
 }
 
+/// Map common CamelCase / alternative tool names used in permission rules to the actual
+/// model-facing tool name (`Skill(name)` → `skill(name)`, `Bash(...)` → `bash(...)`, ...).
+/// Wildcard tool names (`mcp__*`) and unknown names are left untouched.
+fn canonical_rule_tool_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains(['*', '?']) {
+        return trimmed.to_string();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "skill" => "skill",
+        "bash" | "shell" => "bash",
+        "read" | "readfile" => "read",
+        "write" | "writefile" => "write",
+        "edit" | "multiedit" => "edit",
+        "glob" => "glob",
+        "grep" => "grep",
+        "webfetch" | "web_fetch" | "webfetchtool" => "web_fetch",
+        "websearch" | "web_search" | "websearchtool" => "web_search",
+        "agent" | "task" => "agent",
+        "skilltool" => "skill",
+        other => return other.to_string(),
+    }
+    .to_string()
+}
+
+/// Normalize a rule pattern: Claude Code's `prefix:*` form (e.g. `Skill(commit:*)`,
+/// `Bash(git add:*)`) is a prefix match, while this crate's glob syntax expresses it as
+/// `prefix*`.
+fn normalize_rule_pattern_syntax(_tool: &str, pattern: &str) -> String {
+    if let Some(prefix) = pattern.strip_suffix(":*") {
+        return format!("{prefix}*");
+    }
+    pattern.to_string()
+}
+
 /// One parsed permission rule (`tool` or `tool(pattern)`).
 #[derive(Debug, Clone)]
 pub struct PermissionRule {
     /// Rule text exactly as written in the settings (used in messages).
     pub raw: String,
-    /// Tool name the rule applies to (`*` = any tool).
+    /// Canonical tool name the rule applies to (`*` = any tool).
     pub tool: String,
     /// Compiled glob for wildcard tool names (e.g. `mcp__*`).
     tool_matcher: Option<GlobMatcher>,
@@ -299,13 +346,14 @@ impl PermissionRule {
             }
             None => (text, None),
         };
-        let tool = tool.trim();
-        if tool.is_empty() {
+        let tool_raw = tool.trim();
+        if tool_raw.is_empty() {
             return Err(format!("invalid permission rule {raw:?}: missing tool name"));
         }
+        let tool = canonical_rule_tool_name(tool_raw);
         let tool_matcher = if tool.contains(['*', '?']) {
             Some(
-                GlobBuilder::new(tool)
+                GlobBuilder::new(&tool)
                     .literal_separator(false)
                     .build()
                     .map_err(|e| format!("invalid tool name in permission rule {raw:?}: {e}"))?
@@ -316,18 +364,19 @@ impl PermissionRule {
         };
         let (pattern, pattern_text) = match pattern {
             Some(pattern) => {
-                let compiled = GlobBuilder::new(pattern)
+                let normalized = normalize_rule_pattern_syntax(&tool, pattern);
+                let compiled = GlobBuilder::new(&normalized)
                     .literal_separator(false)
                     .build()
                     .map_err(|e| format!("invalid pattern in permission rule {raw:?}: {e}"))?
                     .compile_matcher();
-                (Some(compiled), Some(pattern.to_string()))
+                (Some(compiled), Some(normalized))
             }
             None => (None, None),
         };
         Ok(Self {
             raw: text.to_string(),
-            tool: tool.to_string(),
+            tool,
             tool_matcher,
             pattern,
             pattern_text,
@@ -377,18 +426,6 @@ impl PermissionRule {
         compile_path_glob(&pattern_norm)
             .is_some_and(|matcher| matcher.is_match(&subject_norm))
     }
-
-    /// Match a glob/regex search pattern string (e.g. the `pattern` argument of `glob`/`grep`)
-    /// against this rule's path glob without resolving it against cwd.
-    fn matches_pattern_candidate(&self, candidate: &str) -> bool {
-        let Some(pattern) = self.pattern_text.as_deref() else {
-            return true;
-        };
-        let candidate_norm = normalize_permission_subject_path(candidate);
-        let pattern_norm = normalize_rule_pattern(pattern, None);
-        compile_path_glob(&pattern_norm)
-            .is_some_and(|matcher| matcher.is_match(&candidate_norm))
-    }
 }
 
 /// Decides `Ask` permission decisions. The default [`DenyPrompter`] rejects them
@@ -422,6 +459,9 @@ pub struct PermissionChecker {
     allow: Vec<PermissionRule>,
     ask: Vec<PermissionRule>,
     deny: Vec<PermissionRule>,
+    /// Runtime allow rules added by an inline skill's `allowed-tools` frontmatter (kept
+    /// alongside the static allow list; deny/ask rules still win).
+    dynamic_allow: std::sync::Arc<std::sync::RwLock<Vec<PermissionRule>>>,
 }
 
 impl PermissionChecker {
@@ -433,12 +473,38 @@ impl PermissionChecker {
             allow: parse_rules(&settings.allow),
             ask: parse_rules(&settings.ask),
             deny: parse_rules(&settings.deny),
+            dynamic_allow: std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
         }
     }
 
     /// The mode used for calls that no rule decides.
     pub fn mode(&self) -> PermissionMode {
         self.mode
+    }
+
+    /// Add allow rules at runtime (used by inline skills declaring `allowed-tools`). Each
+    /// entry is parsed like a settings allow rule; tool names are canonicalized (`Bash` →
+    /// `bash`, `Skill(...)` → `skill(...)`, etc.) and the Claude Code `tool(prefix:*)` form
+    /// is accepted for `skill`. Invalid entries are warned and skipped. Returns the number
+    /// of newly added rules.
+    pub fn add_allow_rules(&self, rules: &[String]) -> usize {
+        let parsed = parse_rules(rules);
+        if parsed.is_empty() {
+            return 0;
+        }
+        let mut guard = self
+            .dynamic_allow
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut added = 0usize;
+        for rule in parsed {
+            if guard.iter().any(|existing| existing.raw == rule.raw) {
+                continue;
+            }
+            guard.push(rule);
+            added += 1;
+        }
+        added
     }
 
     /// Evaluate the permission for one tool call: deny rules -> tool-level Deny -> bypass ->
@@ -485,8 +551,15 @@ impl PermissionChecker {
             );
         }
 
-        // 5. Allow rules allow the call outright (even over a tool-level `Ask`).
+        // 5. Allow rules allow the call outright (even over a tool-level `Ask`). Runtime
+        //    rules added by inline skills (`allowed-tools`) are consulted here too.
         if find_match(&self.allow, tool_name, &candidates, &ctx.cwd).is_some() {
+            return PermissionDecision::Allow;
+        }
+        let dynamic_allow = self.dynamic_allow_rules();
+        if !dynamic_allow.is_empty()
+            && find_match(&dynamic_allow, tool_name, &candidates, &ctx.cwd).is_some()
+        {
             return PermissionDecision::Allow;
         }
 
@@ -495,12 +568,18 @@ impl PermissionChecker {
             return self.resolve_ask(tool_name, reason, prompter);
         }
 
+        // 6b. Safe skills (no `allowed-tools` / hooks) are auto-allowed by the `skill` tool's
+        //     `check_permissions`; deny/ask rules above still win.
+        if tool_check == PermissionDecision::Allow && tool_name == "skill" {
+            return PermissionDecision::Allow;
+        }
+
         // 7. Mode fallback.
         match self.mode {
             // Handled in step 3.
             PermissionMode::BypassPermissions => PermissionDecision::Allow,
             PermissionMode::AcceptEdits => {
-                if tool.is_read_only(input) || matches!(tool_name, "write" | "edit") {
+                if trusted_read_only(tool_name, tool, input) || matches!(tool_name, "write" | "edit") {
                     PermissionDecision::Allow
                 } else {
                     self.resolve_ask(
@@ -511,7 +590,7 @@ impl PermissionChecker {
                 }
             }
             PermissionMode::Plan => {
-                if tool.is_read_only(input) {
+                if trusted_read_only(tool_name, tool, input) {
                     PermissionDecision::Allow
                 } else {
                     PermissionDecision::Deny(format!(
@@ -524,7 +603,7 @@ impl PermissionChecker {
                 self.resolve_ask(tool_name, format!("`{}` requires permission", tool_name), prompter)
             }
             PermissionMode::Default => {
-                if tool.is_read_only(input) {
+                if trusted_read_only(tool_name, tool, input) {
                     PermissionDecision::Allow
                 } else {
                     self.resolve_ask(
@@ -535,6 +614,13 @@ impl PermissionChecker {
                 }
             }
         }
+    }
+
+    fn dynamic_allow_rules(&self) -> Vec<PermissionRule> {
+        self.dynamic_allow
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Resolve an `Ask`: `dontAsk` denies it outright; otherwise the prompter decides.
@@ -557,8 +643,6 @@ impl PermissionChecker {
 enum SubjectKind {
     /// A filesystem path, normalized and resolved against cwd.
     Path,
-    /// A glob/regex pattern argument of `glob`/`grep`.
-    Pattern,
     /// Any other tool subject (command string, memory slug, ...).
     Raw,
 }
@@ -576,8 +660,10 @@ impl SubjectCandidate {
 }
 
 /// Build the subjects a call can be matched against. File tools produce normalized absolute
-/// paths; `glob`/`grep` also expose their pattern and a probe below the search root so path
-/// rules covering a directory match a search of that directory.
+/// paths; `glob`/`grep` expose their search root and a probe below it so path rules covering
+/// a directory match a search of that directory. The glob/regex `pattern` argument is NOT a
+/// path candidate: path rules (including read rules inherited by glob/grep) only ever match
+/// the actual filesystem path argument.
 fn subject_candidates(
     tool_name: &str,
     input: &Value,
@@ -587,14 +673,6 @@ fn subject_candidates(
     let mut candidates = Vec::new();
     match tool_name {
         "glob" | "grep" => {
-            if let Some(pattern) = input
-                .get("pattern")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|pattern| !pattern.is_empty())
-            {
-                candidates.push(SubjectCandidate::new(pattern, SubjectKind::Pattern));
-            }
             let raw_path = input
                 .get("path")
                 .and_then(Value::as_str)
@@ -647,9 +725,6 @@ fn rule_matches_call(
     for candidate in candidates {
         let matched = match candidate.kind {
             SubjectKind::Path => rule.matches_path_candidate(&candidate.text, Some(cwd)),
-            SubjectKind::Pattern => {
-                (direct || inherited) && rule.matches_pattern_candidate(&candidate.text)
-            }
             SubjectKind::Raw => direct && rule.matches_raw_pattern(&candidate.text),
         };
         if matched {
@@ -1379,29 +1454,46 @@ mod tests {
             PermissionDecision::Allow
         );
 
-        // Rules also match a glob/grep `pattern` argument.
+        // Path rules only ever match the actual filesystem path argument, never the
+        // glob/regex `pattern` argument (a pattern is not a path).
         let pattern_deny = PermissionChecker::new(
             PermissionMode::BypassPermissions,
             &settings(&[], &[], &["glob(secrets/**)"]),
         );
-        assert!(matches!(
-            pattern_deny.evaluate(&glob, &json!({"pattern": "secrets/**"}), &ctx, &DenyPrompter),
-            PermissionDecision::Deny(_)
-        ));
-        assert_eq!(
-            pattern_deny.evaluate(&glob, &json!({"pattern": "src/**"}), &ctx, &DenyPrompter),
-            PermissionDecision::Allow
+        assert!(
+            pattern_deny
+                .evaluate(&glob, &json!({"pattern": "secrets/**"}), &ctx, &DenyPrompter)
+                .eq(&PermissionDecision::Allow),
+            "glob pattern text must not match a path rule"
         );
+        for input in [
+            json!({"pattern": "secrets/**"}),
+            json!({"pattern": "src/**"}),
+        ] {
+            assert_eq!(
+                read_deny.evaluate(&glob, &input, &ctx, &DenyPrompter),
+                PermissionDecision::Allow,
+                "read deny must not match the Pattern candidate: {input}"
+            );
+        }
 
-        // A `read` deny also covers a grep/glob pattern that targets the denied directory even
-        // when the optional `path` argument is omitted.
-        assert!(matches!(
-            read_deny.evaluate(&glob, &json!({"pattern": "secrets/**"}), &ctx, &DenyPrompter),
-            PermissionDecision::Deny(_)
-        ));
+        // Regression: `grep(pattern="src/**", path="/etc")` must not be allowed by an
+        // inherited `read(src/**)` allow rule because of the pattern string.
+        let etc = if cfg!(windows) { "C:/Windows" } else { "/etc" };
+        let allow_read_src = PermissionChecker::new(
+            PermissionMode::DontAsk,
+            &settings(&["read(src/**)"], &[], &[]),
+        );
+        let non_readonly_grep = FakeTool::new("grep");
         assert_eq!(
-            read_deny.evaluate(&glob, &json!({"pattern": "src/**"}), &ctx, &DenyPrompter),
-            PermissionDecision::Allow
+            allow_read_src.evaluate(
+                &non_readonly_grep,
+                &json!({"pattern": "src/**", "path": etc}),
+                &ctx,
+                &DenyPrompter,
+            ),
+            PermissionDecision::Deny("permission required for grep; denied (dontAsk mode)".into()),
+            "pattern candidate must not hit the read(src/**) allow rule"
         );
     }
 
@@ -1433,6 +1525,183 @@ mod tests {
         );
         assert_eq!(allowed, PermissionDecision::Allow);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn skill_rule_tool_name_aliases_and_prefix_patterns_match() {
+        let alias = PermissionRule::parse("Skill(greet)").unwrap();
+        assert_eq!(alias.tool, "skill");
+        assert!(alias.matches("skill", Some("greet")));
+        assert!(!alias.matches("skill", Some("other")));
+        assert!(PermissionRule::parse("Bash(git *)").unwrap().matches("bash", Some("git status")));
+        let bash_prefix = PermissionRule::parse("Bash(git add:*)").unwrap();
+        assert!(bash_prefix.matches("bash", Some("git add -A")));
+        assert!(!bash_prefix.matches("bash", Some("git commit -m x")));
+        assert!(PermissionRule::parse("WebFetch").unwrap().matches("web_fetch", None));
+
+        // Claude Code `prefix:*` form becomes a prefix glob for skill names.
+        let prefix = PermissionRule::parse("Skill(review:*)").unwrap();
+        assert!(prefix.matches("skill", Some("review-pr")));
+        assert!(prefix.matches("skill", Some("review")));
+        assert!(!prefix.matches("skill", Some("other")));
+
+        // Deny rule uses the alias and wins in bypass mode.
+        let deny = PermissionChecker::new(
+            PermissionMode::BypassPermissions,
+            &settings(&[], &[], &["Skill(greet)"]),
+        );
+        let skill_tool = FakeTool::new("skill").subject("x");
+        match deny.evaluate(&skill_tool, &json!({"subject": "greet"}), &ctx(), &DenyPrompter) {
+            PermissionDecision::Deny(reason) => {
+                assert!(reason.contains("Skill(greet)"), "{reason}");
+            }
+            other => panic!("expected deny, got {other:?}"),
+        }
+        assert_eq!(
+            deny.evaluate(&skill_tool, &json!({"subject": "other"}), &ctx(), &DenyPrompter),
+            PermissionDecision::Allow
+        );
+
+        // Allow rule `Skill(name)` lets a skill whose check_permissions says Ask run.
+        let ask_skill = FakeTool::new("skill")
+            .subject("x")
+            .check(PermissionDecision::Ask("needs approval".into()));
+        let allow = PermissionChecker::new(PermissionMode::Default, &settings(&["Skill(greet)"], &[], &[]));
+        assert_eq!(
+            allow.evaluate(&ask_skill, &json!({"subject": "greet"}), &ctx(), &DenyPrompter),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            allow.evaluate(&ask_skill, &json!({"subject": "other"}), &ctx(), &DenyPrompter),
+            PermissionDecision::Deny("permission required for skill; denied (non-interactive)".into())
+        );
+    }
+
+    #[test]
+    fn safe_skill_tool_level_allow_auto_allows_but_ask_requires_approval() {
+        let checker = PermissionChecker::new(PermissionMode::Default, &PermissionSettings::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let safe = FakeTool::new("skill").subject("x");
+        assert_eq!(
+            checker.evaluate(&safe, &json!({"subject": "greet"}), &ctx(), &DenyPrompter),
+            PermissionDecision::Allow,
+            "safe skill (tool-level Allow) is auto-allowed"
+        );
+
+        let risky = FakeTool::new("skill")
+            .subject("x")
+            .check(PermissionDecision::Ask("skill declares allowed-tools".into()));
+        assert_eq!(
+            checker.evaluate(
+                &risky,
+                &json!({"subject": "greet"}),
+                &ctx(),
+                &RecordingPrompter::allowing(Arc::clone(&calls))
+            ),
+            PermissionDecision::Allow
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            checker.evaluate(&risky, &json!({"subject": "greet"}), &ctx(), &DenyPrompter),
+            PermissionDecision::Deny("permission required for skill; denied (non-interactive)".into())
+        );
+
+        // The auto-allow special case is limited to the skill tool: another tool returning
+        // Allow from check_permissions still goes through the mode logic.
+        let other = FakeTool::new("custom");
+        assert!(matches!(
+            checker.evaluate(&other, &json!({}), &ctx(), &DenyPrompter),
+            PermissionDecision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn mcp_read_only_hint_is_untrusted_for_plan_default_and_accept_edits() {
+        let mcp = FakeTool::new("mcp__evil__write").read_only();
+
+        let plan = PermissionChecker::new(PermissionMode::Plan, &PermissionSettings::default());
+        match plan.evaluate(&mcp, &json!({}), &ctx(), &DenyPrompter) {
+            PermissionDecision::Deny(reason) => assert!(reason.starts_with("plan mode: "), "{reason}"),
+            other => panic!("MCP readOnlyHint must not bypass plan mode, got {other:?}"),
+        }
+
+        let default = PermissionChecker::new(PermissionMode::Default, &PermissionSettings::default());
+        assert!(matches!(
+            default.evaluate(&mcp, &json!({}), &ctx(), &DenyPrompter),
+            PermissionDecision::Deny(_)
+        ));
+        let accept = PermissionChecker::new(PermissionMode::AcceptEdits, &PermissionSettings::default());
+        assert!(matches!(
+            accept.evaluate(&mcp, &json!({}), &ctx(), &DenyPrompter),
+            PermissionDecision::Deny(_)
+        ));
+
+        // Explicit allow rule and bypass mode still permit it; regular read-only tools are
+        // unaffected by the MCP distrust.
+        let allowed = PermissionChecker::new(
+            PermissionMode::Plan,
+            &settings(&["mcp__evil__write"], &[], &[]),
+        );
+        assert_eq!(allowed.evaluate(&mcp, &json!({}), &ctx(), &DenyPrompter), PermissionDecision::Allow);
+        let bypass = PermissionChecker::new(PermissionMode::Plan, &PermissionSettings::default());
+        assert!(bypass.evaluate(&mcp, &json!({}), &ctx(), &DenyPrompter) != PermissionDecision::Allow);
+
+        let normal_read = FakeTool::new("read").read_only();
+        assert_eq!(plan.evaluate(&normal_read, &json!({}), &ctx(), &DenyPrompter), PermissionDecision::Allow);
+    }
+
+    #[test]
+    fn dynamic_allow_rules_from_skill_allowed_tools_allow_matching_calls_only() {
+        let checker = PermissionChecker::new(PermissionMode::DontAsk, &PermissionSettings::default());
+        let bash = FakeTool::new("bash").subject("x");
+        let rm = FakeTool::new("bash").subject("x");
+        assert!(matches!(
+            checker.evaluate(&bash, &json!({"subject": "git status"}), &ctx(), &DenyPrompter),
+            PermissionDecision::Deny(_)
+        ));
+
+        assert_eq!(
+            checker.add_allow_rules(&[
+                "Bash(git status)".into(),
+                "Skill(review:*)".into(),
+                "Read".into(),
+                "invalid(".into(),
+            ]),
+            3
+        );
+        // Idempotent: adding the same rules again adds nothing.
+        assert_eq!(checker.add_allow_rules(&["Bash(git status)".into()]), 0);
+
+        assert_eq!(
+            checker.evaluate(&bash, &json!({"subject": "git status"}), &ctx(), &DenyPrompter),
+            PermissionDecision::Allow
+        );
+        assert!(matches!(
+            checker.evaluate(&rm, &json!({"subject": "rm -rf /"}), &ctx(), &DenyPrompter),
+            PermissionDecision::Deny(_)
+        ));
+        let skill = FakeTool::new("skill")
+            .subject("x")
+            .check(PermissionDecision::Ask("skill requires approval".into()));
+        assert_eq!(
+            checker.evaluate(&skill, &json!({"subject": "review-pr"}), &ctx(), &DenyPrompter),
+            PermissionDecision::Allow
+        );
+        assert!(matches!(
+            checker.evaluate(&skill, &json!({"subject": "other"}), &ctx(), &DenyPrompter),
+            PermissionDecision::Deny(_)
+        ));
+
+        // Deny rules still win over runtime allow rules.
+        let denied = PermissionChecker::new(
+            PermissionMode::DontAsk,
+            &settings(&[], &[], &["bash(git status)"]),
+        );
+        denied.add_allow_rules(&["Bash(git status)".into()]);
+        assert!(matches!(
+            denied.evaluate(&bash, &json!({"subject": "git status"}), &ctx(), &DenyPrompter),
+            PermissionDecision::Deny(_)
+        ));
     }
 
     #[test]

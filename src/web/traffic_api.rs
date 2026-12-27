@@ -53,6 +53,22 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
+/// Make the pool's configured `sensitive_data` values known to the traffic store's redaction
+/// registry (covers captures made before any agent tool ran).
+fn register_state_secrets(state: &WebState) {
+    let extra: Vec<String> = state
+        .browser_pool
+        .base_config()
+        .sensitive_data
+        .values()
+        .filter(|v| !v.is_empty())
+        .cloned()
+        .collect();
+    if !extra.is_empty() {
+        crate::traffic::register_redaction_secrets(extra);
+    }
+}
+
 fn parse_query_u64(query: &HashMap<String, String>, key: &str) -> Result<Option<u64>, String> {
     match query.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
         None => Ok(None),
@@ -128,6 +144,7 @@ async fn list_traffic(
     State(state): State<Arc<WebState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    register_state_secrets(&state);
     let limit = match query.get("limit").map(|s| s.trim()).filter(|s| !s.is_empty()) {
         None => DEFAULT_TRAFFIC_LIMIT,
         Some(raw) => match raw.parse::<usize>() {
@@ -152,6 +169,7 @@ async fn export_har(
     State(state): State<Arc<WebState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    register_state_secrets(&state);
     let filter = match parse_traffic_filters(&query, usize::MAX) {
         Ok(f) => f,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
@@ -180,6 +198,7 @@ async fn export_traffic_entry(
     Path(raw_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    register_state_secrets(&state);
     let id = match raw_id.trim().parse::<u64>() {
         Ok(id) => id,
         Err(_) => {
@@ -194,11 +213,26 @@ async fn export_traffic_entry(
         return json_error(StatusCode::NOT_FOUND, "traffic entry not found");
     };
     match export::export_content(&detail, fmt) {
-        Some((format_name, content)) => Json(json!({
-            "format": format_name,
-            "content": content,
-        }))
-        .into_response(),
+        Some((format_name, mut content)) => {
+            // P2-24: curl/python exports must warn when the capture is incomplete/truncated or
+            // when a base64 body cannot be decoded (previously the command silently produced
+            // wrong data).
+            if matches!(format_name, "curl" | "python") {
+                let warnings = export_warnings(&detail);
+                if !warnings.is_empty() {
+                    let prefix = warnings
+                        .iter()
+                        .map(|w| format!("# WARNING: {w}\n"))
+                        .collect::<String>();
+                    content = format!("{prefix}{content}");
+                }
+            }
+            Json(json!({
+                "format": format_name,
+                "content": content,
+            }))
+            .into_response()
+        }
         None => json_error(
             StatusCode::BAD_REQUEST,
             format!("invalid `format` `{fmt}` (expected `curl`, `python` or `har`)"),
@@ -206,7 +240,38 @@ async fn export_traffic_entry(
     }
 }
 
+/// Human-readable warnings prepended to curl/python exports for incomplete captures.
+fn export_warnings(detail: &crate::traffic::TrafficDetail) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    if let Some(req) = &detail.request {
+        if req.body_partial || req.body_unavailable {
+            out.push("抓包请求体不完整或未捕获，执行前请补全请求体");
+        }
+        if req.body_truncated {
+            out.push("抓包请求体已被截断，执行前请补全请求体");
+        }
+        if req.body_encoding == crate::traffic::BodyEncoding::Base64
+            && req.body.as_deref().is_some_and(|b| !b.is_empty())
+            && crate::traffic::base64_decode(req.body.as_deref().unwrap_or("")).is_err()
+        {
+            out.push("请求体 base64 解码失败（可能被截断），导出内容可能无法直接使用");
+        }
+    } else if detail.frames.is_empty() {
+        out.push("该流量条目没有捕获到请求详情（headers/body），执行前请补全");
+    }
+    if let Some(resp) = &detail.response {
+        if resp.body_partial || resp.body_unavailable {
+            out.push("抓包响应体不完整或未捕获");
+        }
+        if resp.body_truncated {
+            out.push("抓包响应体已被截断");
+        }
+    }
+    out
+}
+
 async fn replay_traffic(State(state): State<Arc<WebState>>, body: Bytes) -> Response {
+    register_state_secrets(&state);
     let value: serde_json::Value = if body.iter().all(|b| b.is_ascii_whitespace()) {
         json!({})
     } else {
@@ -215,7 +280,7 @@ async fn replay_traffic(State(state): State<Arc<WebState>>, body: Bytes) -> Resp
             Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")),
         }
     };
-    let mut input = match replay::parse_replay_input(&value) {
+    let input = match replay::parse_replay_input(&value) {
         Ok(i) => i,
         Err(e) => {
             return json_error(
@@ -224,20 +289,6 @@ async fn replay_traffic(State(state): State<Arc<WebState>>, body: Bytes) -> Resp
             );
         }
     };
-    // Attribute the replay entry to an explicit `project_id`, else inherit the original entry's
-    // project (handled by the replay engine), else fall back to the replay session's project.
-    if input.project_id.is_none() {
-        let orig_project = input
-            .id
-            .and_then(|id| state.traffic.get(id))
-            .and_then(|d| d.summary.project_id);
-        if orig_project.is_none() {
-            input.project_id = input
-                .session_id
-                .as_deref()
-                .and_then(|sid| state.projects.project_for_session(&state.session_dir, sid));
-        }
-    }
     if let Some(project_id) = input.project_id.as_deref()
         && state.projects.get(project_id).is_none()
     {
@@ -246,7 +297,37 @@ async fn replay_traffic(State(state): State<Arc<WebState>>, body: Bytes) -> Resp
             format!("unknown project_id `{project_id}`"),
         );
     }
-    match replay::execute_replay(&state.browser_pool, &input).await {
+    // Caller scope comes from the request's explicit `project_id` or from the project that owns
+    // `session_id` — NEVER from the original entry being replayed (auto-filling the original
+    // project into `input.project_id` used to bypass the cross-project check).
+    let session_project = input
+        .session_id
+        .as_deref()
+        .and_then(|sid| state.projects.project_for_session(&state.session_dir, sid));
+    if let (Some(explicit), Some(from_session)) =
+        (input.project_id.as_deref(), session_project.as_deref())
+        && explicit != from_session
+    {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            format!(
+                "cross-project replay denied: session_id belongs to project `{from_session}`, not `{explicit}`"
+            ),
+        );
+    }
+    let caller_project = input
+        .project_id
+        .clone()
+        .or_else(|| session_project.clone());
+    // The replay engine authorizes against `caller` (never `input.project_id`); when the caller
+    // is unscoped the engine falls back to the original entry's project only for recording
+    // attribution, not for authorization.
+    let caller = replay::ReplayCaller {
+        project_id: caller_project,
+        session_id: input.session_id.clone(),
+        owner: None,
+    };
+    match replay::execute_replay(&state.browser_pool, &input, &caller).await {
         Ok(success) => Json(success.to_json()).into_response(),
         Err(e) => json_error(
             StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -259,6 +340,7 @@ async fn get_traffic_detail(
     State(state): State<Arc<WebState>>,
     Path(raw_id): Path<String>,
 ) -> Response {
+    register_state_secrets(&state);
     let id = match raw_id.trim().parse::<u64>() {
         Ok(id) => id,
         Err(_) => {
@@ -382,5 +464,146 @@ mod tests {
         let details = store.query_details(&agent_only);
         assert_eq!(details.len(), 1);
         assert_eq!(details[0].summary.url, "https://agent.test/a");
+    }
+
+    #[test]
+    fn export_warnings_flag_truncated_incomplete_and_invalid_base64_bodies() {
+        use crate::traffic::{BodyEncoding, TrafficBody, TrafficDetail, TrafficState, TrafficSummary};
+        let mut detail = TrafficDetail {
+            summary: TrafficSummary {
+                id: 1,
+                key: "k".into(),
+                time: 1,
+                method: "POST".into(),
+                url: "https://x.test/a".into(),
+                host: "x.test".into(),
+                path: "/a".into(),
+                status: Some(200),
+                status_text: None,
+                mime: None,
+                size: 0,
+                body_bytes: 0,
+                wire_bytes: 0,
+                duration_ms: None,
+                ttfb_ms: None,
+                resource_type: None,
+                state: TrafficState::Complete,
+                session_id: None,
+                project_id: None,
+                instance_key: None,
+                source: "browser".into(),
+                owner: None,
+                tab_id: None,
+            },
+            request: Some(TrafficBody {
+                headers: std::collections::BTreeMap::new(),
+                body: Some("!!not-base64".into()),
+                body_encoding: BodyEncoding::Base64,
+                body_truncated: true,
+                body_unavailable: false,
+                body_partial: true,
+            }),
+            response: Some(TrafficBody {
+                headers: std::collections::BTreeMap::new(),
+                body: None,
+                body_encoding: BodyEncoding::Text,
+                body_truncated: false,
+                body_unavailable: true,
+                body_partial: false,
+            }),
+            error: None,
+            frames: Vec::new(),
+            replayed_from: None,
+        };
+        let warnings = export_warnings(&detail);
+        assert!(warnings.iter().any(|w| w.contains("不完整或未捕获")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("已被截断")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("base64 解码失败")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("响应体")), "{warnings:?}");
+
+        // Complete capture -> no warnings.
+        if let Some(req) = detail.request.as_mut() {
+            req.body = Some("b2s=".into());
+            req.body_truncated = false;
+            req.body_partial = false;
+        }
+        detail.response = None;
+        assert!(export_warnings(&detail).is_empty());
+    }
+
+    #[tokio::test]
+    async fn replay_http_uses_caller_project_scope_not_original_entry() {
+        use crate::agents::testing::{ScriptedProvider, TempDir};
+        use crate::config::Config;
+        use crate::mcp::McpManager;
+        use crate::tools::ToolRegistry;
+        use crate::web::{WebState, router};
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let dir = TempDir::new("traffic-replay-http-scope");
+        let cfg = Config {
+            model: "test-model".into(),
+            cwd: dir.path().to_path_buf(),
+            session_dir: Some(dir.path().join("sessions")),
+            wait_background_on_end: false,
+            traffic_persist: false,
+            browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
+            ..Config::default()
+        };
+        let state = Arc::new(WebState::new(
+            cfg,
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        ));
+        state.traffic.handle_notification_for_project(
+            &json!({
+                "key": "ka", "phase": "request",
+                "request": {
+                    "method": "GET", "url": "http://a.test/private",
+                    "headers": {}, "timestamp_ms": 1
+                }
+            }),
+            None,
+            None,
+            Some("proj-a-other"),
+        );
+        let id = state.traffic.query(&TrafficFilter::default())[0].id;
+        let default_id = state.projects.default_project_id().unwrap();
+        assert_ne!(default_id, "proj-a-other");
+        let app = router(state.clone());
+
+        let post = |body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/traffic/replay")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap()
+        };
+        // Explicit caller project different from the entry's project -> 403 before any request.
+        let res = app.clone().oneshot(post(json!({"id": id, "project_id": default_id}))).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("cross-project"), "{body}");
+
+        // Session-derived caller project (no explicit project_id) is also enforced: omitting
+        // project_id no longer inherits the original entry's project to bypass the check.
+        let res = app.clone().oneshot(post(json!({"id": id, "session_id": "sess-unknown"}))).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("cross-project"), "{body}");
+
+        // Unknown explicit project still -> 400.
+        let res = app.clone().oneshot(post(json!({"id": id, "project_id": "missing"}))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 }

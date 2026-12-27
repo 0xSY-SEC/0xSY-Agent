@@ -24,10 +24,10 @@ pub mod replay;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex as StdMutex;
+use std::sync::{Mutex as StdMutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
@@ -54,7 +54,192 @@ pub const MAX_CAPTURED_HEADER_VALUE_BYTES: usize = 8 * 1024;
 /// Maximum number of headers captured on one request/response.
 pub const MAX_CAPTURED_HEADERS: usize = 128;
 /// Replacement value stored for credential-bearing headers (`Authorization`, `Cookie`, ...).
-pub const REDACTED_HEADER_VALUE: &str = "[redacted]";
+pub const REDACTED_HEADER_VALUE: &str = "[REDACTED]";
+/// Replacement inserted for configured secret values found in captured bodies / WS frames.
+pub const SECRET_REDACTED_VALUE: &str = "***";
+/// Rewrite the JSONL snapshot after this many appended snapshot lines to keep the file bounded
+/// (the append log contains superseded full snapshots for every phase/update).
+pub const PERSIST_REWRITE_AFTER_APPENDS: u32 = 64;
+/// Rewrite the JSONL snapshot once the append log exceeds this many bytes.
+pub const PERSIST_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Values explicitly provided as `sensitive_data` / `OXSY_SECRET_*` and registered for
+/// in-store redaction. Values shorter than 3 characters are included when explicitly supplied.
+static REDACTION_SECRETS: OnceLock<RwLock<BTreeSet<String>>> = OnceLock::new();
+
+fn redaction_secret_set() -> &'static RwLock<BTreeSet<String>> {
+    REDACTION_SECRETS.get_or_init(|| RwLock::new(BTreeSet::new()))
+}
+
+/// Register secret values that must never be persisted or returned verbatim. Empty values are
+/// ignored; short values (< 3 chars) are kept because they were explicitly configured.
+pub fn register_redaction_secrets<I>(secrets: I)
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut set = redaction_secret_set().write().unwrap_or_else(|p| p.into_inner());
+    for secret in secrets {
+        if !secret.is_empty() {
+            set.insert(secret);
+        }
+    }
+}
+
+/// All active secret values (registered + `OXSY_SECRET_*` env), longest first so a longer secret
+/// is replaced before a shorter prefix.
+pub fn redaction_secrets() -> Vec<String> {
+    let mut values: BTreeSet<String> = redaction_secret_set()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    for (key, value) in std::env::vars() {
+        if key.starts_with("OXSY_SECRET_") && !key["OXSY_SECRET_".len()..].is_empty() && !value.is_empty() {
+            values.insert(value);
+        }
+    }
+    let mut out: Vec<String> = values.into_iter().collect();
+    out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    out
+}
+
+/// Merge extra secret values (e.g. a pool's `sensitive_data`) into the active redaction list.
+pub fn merge_redaction_secrets(extra: &[String]) -> Vec<String> {
+    let mut values: BTreeSet<String> = redaction_secrets().into_iter().collect();
+    for secret in extra {
+        if !secret.is_empty() {
+            values.insert(secret.clone());
+        }
+    }
+    let mut out: Vec<String> = values.into_iter().collect();
+    out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    out
+}
+
+/// Replace every occurrence of each secret value in `text` with [`SECRET_REDACTED_VALUE`].
+pub fn redact_secret_text(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        if !secret.is_empty() && out.contains(secret.as_str()) {
+            out = out.replace(secret.as_str(), SECRET_REDACTED_VALUE);
+        }
+    }
+    out
+}
+
+fn redact_secret_bytes_in_place(bytes: &mut Vec<u8>, secret: &[u8]) -> bool {
+    if secret.is_empty() {
+        return false;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    let mut changed = false;
+    while index < bytes.len() {
+        if bytes[index..].starts_with(secret) {
+            out.extend_from_slice(SECRET_REDACTED_VALUE.as_bytes());
+            index += secret.len();
+            changed = true;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    if changed {
+        *bytes = out;
+    }
+    changed
+}
+
+/// Replace configured secret byte sequences inside raw bytes with [`SECRET_REDACTED_VALUE`].
+pub fn redact_secret_bytes(bytes: &mut Vec<u8>, secrets: &[String]) -> bool {
+    let mut changed = false;
+    for secret in secrets {
+        if redact_secret_bytes_in_place(bytes, secret.as_bytes()) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Redact configured secret values inside a stored body string. Base64 bodies are decoded,
+/// scrubbed at the byte level, and re-encoded so secrets inside binary/multipart payloads are
+/// covered too.
+pub fn redact_body_string(text: &mut String, encoding: BodyEncoding, secrets: &[String]) {
+    if secrets.is_empty() || text.is_empty() {
+        return;
+    }
+    match encoding {
+        BodyEncoding::Text => {
+            if secrets.iter().any(|s| !s.is_empty() && text.contains(s.as_str())) {
+                *text = redact_secret_text(text, secrets);
+            }
+        }
+        BodyEncoding::Base64 => match base64_decode(text) {
+            Ok(mut bytes) => {
+                if redact_secret_bytes(&mut bytes, secrets) {
+                    *text = base64_encode(&bytes);
+                }
+            }
+            Err(_) => {
+                // Malformed/truncated base64: still try visible-substring redaction on the text.
+                if secrets.iter().any(|s| !s.is_empty() && text.contains(s.as_str())) {
+                    *text = redact_secret_text(text, secrets);
+                }
+            }
+        },
+    }
+}
+
+/// Recursively redact configured secret values from string leaves of a JSON value.
+pub fn redact_json_secrets(value: &mut Value, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    match value {
+        Value::String(text) => {
+            if secrets.iter().any(|s| !s.is_empty() && text.contains(s.as_str())) {
+                *text = redact_secret_text(text, secrets);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_json_secrets(item, secrets);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                redact_json_secrets(item, secrets);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Redact configured secrets from a [`TrafficBody`] (headers are not touched here; use
+/// [`sanitize_captured_headers`] for credential headers).
+pub fn redact_traffic_body(body: &mut TrafficBody, secrets: &[String]) {
+    if let Some(text) = body.body.as_mut() {
+        redact_body_string(text, body.body_encoding, secrets);
+    }
+}
+
+/// Redact configured secrets from one WebSocket frame payload (binary/opcode-2 frames are
+/// base64-encoded by CDP; decode, scrub bytes, re-encode).
+pub fn redact_ws_payload(data: &str, opcode: u16, secrets: &[String]) -> String {
+    if secrets.is_empty() || data.is_empty() {
+        return data.to_string();
+    }
+    if opcode == 2
+        && let Ok(mut bytes) = base64_decode(data)
+        && redact_secret_bytes(&mut bytes, secrets)
+    {
+        return base64_encode(&bytes);
+    }
+    if secrets.iter().any(|s| !s.is_empty() && data.contains(s.as_str())) {
+        redact_secret_text(data, secrets)
+    } else {
+        data.to_string()
+    }
+}
 
 fn jsonl_meta_line(next_id: u64) -> String {
     serde_json::json!({ JSONL_META_KEY: { "next_id": next_id } }).to_string()
@@ -396,6 +581,8 @@ pub fn is_sensitive_header(name: &str) -> bool {
             | "set-cookie"
             | "x-api-key"
             | "x-auth-token"
+            | "x-access-token"
+            | "api-key"
     )
 }
 
@@ -459,23 +646,35 @@ pub fn build_body_from_bytes(
     incoming_truncated: bool,
 ) -> TrafficBody {
     let take = bytes.len().min(max_body.max(1));
-    let slice = &bytes[..take];
+    let raw = &bytes[..take];
     let cut = take < bytes.len()
         || incoming_truncated
         || full_decoded_len > bytes.len() as u64;
-    let (text, encoding) = if is_textual_mime(mime) || std::str::from_utf8(slice).is_ok() {
-        (String::from_utf8_lossy(slice).into_owned(), BodyEncoding::Text)
+    let (text, encoding) = if is_textual_mime(mime) || std::str::from_utf8(raw).is_ok() {
+        // Never cut a multi-byte UTF-8 sequence in half: `from_utf8_lossy` would insert U+FFFD,
+        // inflating the stored byte length and desynchronising pagination offsets.
+        match std::str::from_utf8(raw) {
+            Ok(s) => (s.to_string(), BodyEncoding::Text),
+            Err(err) if err.error_len().is_none() => {
+                let valid = &raw[..err.valid_up_to()];
+                (String::from_utf8_lossy(valid).into_owned(), BodyEncoding::Text)
+            }
+            Err(_) => (String::from_utf8_lossy(raw).into_owned(), BodyEncoding::Text),
+        }
     } else {
-        (base64_encode(slice), BodyEncoding::Base64)
+        (base64_encode(raw), BodyEncoding::Base64)
     };
-    TrafficBody {
+    let mut body = TrafficBody {
         headers,
         body: Some(text),
         body_encoding: encoding,
         body_truncated: cut,
         body_unavailable: false,
         body_partial: false,
-    }
+    };
+    // Second-pass secret redaction for captured bytes (fetch / shell proxy / any builder).
+    redact_traffic_body(&mut body, &redaction_secrets());
+    body
 }
 
 fn header_value_ci<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
@@ -867,6 +1066,39 @@ struct StoreInner {
     entries: VecDeque<(u64, StoredEntry)>,
     by_key: HashMap<String, u64>,
     file: Option<std::fs::File>,
+    /// Appended JSONL snapshot lines since the last full atomic rewrite.
+    appends_since_rewrite: u32,
+    /// Approximate current JSONL file size in bytes (used for size-triggered compaction).
+    persist_bytes: u64,
+}
+
+impl StoreInner {
+    /// Keep `entries` sorted by ascending `id` (the store relies on this for newest-first
+    /// `iter().rev()` queries and deterministic eviction).
+    fn insert_entry_ordered(&mut self, id: u64, entry: StoredEntry) {
+        if self.entries.back().is_none_or(|(last_id, _)| *last_id < id) {
+            self.entries.push_back((id, entry));
+            return;
+        }
+        let pos = self.entries.partition_point(|(eid, _)| *eid < id);
+        self.entries.insert(pos, (id, entry));
+    }
+
+    /// Evict the oldest entries until `len() < max_entries`, removing their `by_key` mappings.
+    fn evict_for_capacity(&mut self, max_entries: usize) {
+        let mut evicted: Vec<(String, u64)> = Vec::new();
+        while self.entries.len() >= max_entries {
+            match self.entries.pop_front() {
+                Some((old_id, old_entry)) => evicted.push((old_entry.summary.key, old_id)),
+                None => break,
+            }
+        }
+        for (old_key, old_id) in evicted {
+            if self.by_key.get(&old_key) == Some(&old_id) {
+                self.by_key.remove(&old_key);
+            }
+        }
+    }
 }
 
 /// Thread-safe traffic store (ring buffer keyed by request/socket `key` + optional JSONL).
@@ -931,7 +1163,10 @@ impl TrafficStore {
         let mut by_key: HashMap<String, TrafficDetail> = HashMap::new();
         let mut persisted_next_id = 0u64;
         for line in reader.lines() {
-            let Ok(line) = line else { continue };
+            let Ok(line) = line else {
+                // Stop on IO errors instead of spinning on a non-advancing reader.
+                break;
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -954,7 +1189,16 @@ impl TrafficStore {
                 if is_inline_data_url(&detail.summary.url) {
                     continue;
                 }
-                by_key.insert(detail.summary.key.clone(), detail);
+                // Deduplicate by `key`: keep the snapshot with the highest `id` (later line wins
+                // on equal ids). A stale/out-of-order lower-id line must never shadow a newer
+                // snapshot of the same request key.
+                let replace = match by_key.get(&detail.summary.key) {
+                    None => true,
+                    Some(existing) => detail.summary.id >= existing.summary.id,
+                };
+                if replace {
+                    by_key.insert(detail.summary.key.clone(), detail);
+                }
             }
         }
         let mut all: Vec<TrafficDetail> = by_key.into_values().collect();
@@ -992,26 +1236,46 @@ impl TrafficStore {
             );
         }
         guard.file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
+        guard.appends_since_rewrite = 0;
+        guard.persist_bytes = content.len() as u64;
     }
 
-    fn persist_snapshot(file_slot: &mut Option<std::fs::File>, path: &Option<PathBuf>, entry: &StoredEntry) {
-        let Some(path) = path else { return };
-        if file_slot.is_none() {
-            if let Some(parent) = path.parent() {
+    /// Append one snapshot line and periodically rewrite/compact the JSONL file so superseded
+    /// snapshots cannot grow the file without bound.
+    fn persist_entry_locked(guard: &mut StoreInner, path: &Option<PathBuf>, idx: usize) {
+        let Some(path_buf) = path else { return };
+        let Some((_, entry)) = guard.entries.get(idx) else { return };
+        let Ok(json) = serde_json::to_string(&entry.to_detail()) else {
+            return;
+        };
+        if guard.file.is_none() {
+            if let Some(parent) = path_buf.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            match std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                Ok(f) => *file_slot = Some(f),
+            match std::fs::OpenOptions::new().create(true).append(true).open(path_buf) {
+                Ok(f) => {
+                    guard.persist_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    guard.file = Some(f);
+                }
                 Err(err) => {
-                    tracing::debug!(path = %path.display(), %err, "cannot open traffic JSONL for append");
+                    tracing::debug!(path = %path_buf.display(), %err, "cannot open traffic JSONL for append");
                     return;
                 }
             }
         }
-        if let (Some(file), Ok(json)) = (file_slot.as_mut(), serde_json::to_string(&entry.to_detail())) {
+        let line_len = json.len() as u64 + 1;
+        if let Some(file) = guard.file.as_mut() {
             if let Err(err) = writeln!(file, "{json}") {
                 tracing::debug!(%err, "failed to write traffic JSONL line");
+            } else {
+                guard.appends_since_rewrite = guard.appends_since_rewrite.saturating_add(1);
+                guard.persist_bytes = guard.persist_bytes.saturating_add(line_len);
             }
+        }
+        if guard.appends_since_rewrite >= PERSIST_REWRITE_AFTER_APPENDS
+            || guard.persist_bytes >= PERSIST_MAX_FILE_BYTES
+        {
+            Self::rewrite_snapshot(guard, path);
         }
     }
 
@@ -1099,7 +1363,16 @@ impl TrafficStore {
         let (p_owner, p_tab_id) = owner_tab_from_params(params);
 
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let existing_id = guard.by_key.get(key).copied();
+        let existing_id = guard
+            .by_key
+            .get(key)
+            .copied()
+            .filter(|id| guard.entries.iter().any(|(entry_id, _)| entry_id == id));
+        if existing_id.is_none() && guard.by_key.contains_key(key) {
+            // Stale mapping (entry was evicted/removed): allocate a fresh id instead of
+            // re-inserting the evicted id at the tail out of order.
+            guard.by_key.remove(key);
+        }
         if let Some(eid) = existing_id
             && guard
                 .entries
@@ -1116,18 +1389,7 @@ impl TrafficStore {
                 let Some(id) = allocate_id(&mut guard) else {
                     return false;
                 };
-                let mut evicted: Vec<(String, u64)> = Vec::new();
-                while guard.entries.len() >= max_entries {
-                    match guard.entries.pop_front() {
-                        Some((old_id, old_entry)) => evicted.push((old_entry.summary.key, old_id)),
-                        None => break,
-                    }
-                }
-                for (old_key, old_id) in evicted {
-                    if guard.by_key.get(&old_key) == Some(&old_id) {
-                        guard.by_key.remove(&old_key);
-                    }
-                }
+                guard.evict_for_capacity(max_entries);
                 guard.by_key.insert(key.to_string(), id);
                 (id, true)
             }
@@ -1181,14 +1443,13 @@ impl TrafficStore {
                 };
                 apply_phase(&mut entry, phase, params, &tcfg);
                 apply_tags(&mut entry, session_id, instance_key);
-                guard.entries.push_back((id, entry));
-                guard.entries.len() - 1
+                guard.insert_entry_ordered(id, entry);
+                guard.entries.iter().position(|(entry_id, _)| *entry_id == id).unwrap_or(0)
             }
         };
 
         let summary = guard.entries[idx].1.summary.clone();
-        let inner = &mut *guard;
-        Self::persist_snapshot(&mut inner.file, &self.persist_path, &inner.entries[idx].1);
+        Self::persist_entry_locked(&mut guard, &self.persist_path, idx);
         drop(guard);
         let _ = self.events.send(TrafficStreamEvent {
             event_type: "traffic".to_string(),
@@ -1248,7 +1509,10 @@ impl TrafficStore {
             .unwrap_or("received")
             .to_string();
         let opcode = params.get("opcode").and_then(Value::as_u64).unwrap_or(1) as u16;
-        let data = params.get("data").and_then(Value::as_str).unwrap_or("").to_string();
+        let raw_data = params.get("data").and_then(Value::as_str).unwrap_or("");
+        // Redact configured secret values from WS payloads (text and base64-encoded binary).
+        let secrets = redaction_secrets();
+        let data = redact_ws_payload(raw_data, opcode, &secrets);
         let truncated = params.get("truncated").and_then(Value::as_bool).unwrap_or(false);
         let data_len = data.len() as u64;
         let url_param = params.get("url").and_then(Value::as_str).filter(|u| !u.is_empty());
@@ -1256,7 +1520,14 @@ impl TrafficStore {
         let max_entries = self.config.max_entries;
 
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let existing_id = guard.by_key.get(&key).copied();
+        let existing_id = guard
+            .by_key
+            .get(&key)
+            .copied()
+            .filter(|id| guard.entries.iter().any(|(eid, _)| eid == id));
+        if existing_id.is_none() && guard.by_key.contains_key(&key) {
+            guard.by_key.remove(&key);
+        }
 
         let (id, is_new) = match existing_id {
             Some(id) => (id, false),
@@ -1264,18 +1535,7 @@ impl TrafficStore {
                 let Some(id) = allocate_id(&mut guard) else {
                     return false;
                 };
-                let mut evicted = Vec::new();
-                while guard.entries.len() >= max_entries {
-                    match guard.entries.pop_front() {
-                        Some((old_id, old_entry)) => evicted.push((old_entry.summary.key, old_id)),
-                        None => break,
-                    }
-                }
-                for (old_key, old_id) in evicted {
-                    if guard.by_key.get(&old_key) == Some(&old_id) {
-                        guard.by_key.remove(&old_key);
-                    }
-                }
+                guard.evict_for_capacity(max_entries);
                 guard.by_key.insert(key.clone(), id);
                 (id, true)
             }
@@ -1360,14 +1620,13 @@ impl TrafficStore {
                     replayed_from: None,
                     ws_total_bytes: data_len,
                 };
-                guard.entries.push_back((id, entry));
-                guard.entries.len() - 1
+                guard.insert_entry_ordered(id, entry);
+                guard.entries.iter().position(|(eid, _)| *eid == id).unwrap_or(0)
             }
         };
 
         let summary = guard.entries[idx].1.summary.clone();
-        let inner = &mut *guard;
-        Self::persist_snapshot(&mut inner.file, &self.persist_path, &inner.entries[idx].1);
+        Self::persist_entry_locked(&mut guard, &self.persist_path, idx);
         drop(guard);
         let _ = self.events.send(TrafficStreamEvent {
             event_type: "traffic".to_string(),
@@ -1426,8 +1685,8 @@ impl TrafficStore {
         &self,
         method: &str,
         url: &str,
-        request_body: TrafficBody,
-        response_body: TrafficBody,
+        mut request_body: TrafficBody,
+        mut response_body: TrafficBody,
         // Decoded full response body length before any capture truncation.
         response_body_bytes: u64,
         status: u16,
@@ -1441,24 +1700,19 @@ impl TrafficStore {
         owner: Option<String>,
     ) -> TrafficSummary {
         let max_entries = self.config.max_entries;
+        let secrets = redaction_secrets();
+        // Never persist credential-bearing headers or configured secrets from replays.
+        request_body.headers = sanitize_captured_headers(request_body.headers);
+        response_body.headers = sanitize_captured_headers(response_body.headers);
+        redact_traffic_body(&mut request_body, &secrets);
+        redact_traffic_body(&mut response_body, &secrets);
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let allocated = if max_entries > 0 { allocate_id(&mut guard) } else { None };
         let stored = allocated.is_some();
         let id = allocated.unwrap_or(0);
 
         if stored {
-            let mut evicted = Vec::new();
-            while guard.entries.len() >= max_entries {
-                match guard.entries.pop_front() {
-                    Some((old_id, old_entry)) => evicted.push((old_entry.summary.key, old_id)),
-                    None => break,
-                }
-            }
-            for (old_key, old_id) in evicted {
-                if guard.by_key.get(&old_key) == Some(&old_id) {
-                    guard.by_key.remove(&old_key);
-                }
-            }
+            guard.evict_for_capacity(max_entries);
         }
 
         let (host, path) = split_host_path(url);
@@ -1499,12 +1753,14 @@ impl TrafficStore {
             ws_total_bytes: 0,
         };
         entry.refresh_size();
-        // Bodies were already capped by the caller (`build_body_for_limit`).
+        // Bodies were already capped by the caller (`build_body_for_limit`) and redacted above.
         let summary = entry.summary.clone();
         if stored {
-            Self::persist_snapshot(&mut guard.file, &self.persist_path, &entry);
             guard.by_key.insert(entry.summary.key.clone(), id);
-            guard.entries.push_back((id, entry));
+            guard.insert_entry_ordered(id, entry);
+            if let Some(idx) = guard.entries.iter().position(|(eid, _)| *eid == id) {
+                Self::persist_entry_locked(&mut guard, &self.persist_path, idx);
+            }
         }
         drop(guard);
         if stored {
@@ -1548,6 +1804,7 @@ impl TrafficStore {
                 .filter(|m| !m.is_empty())
         });
         let script = is_script_resource(exchange.resource_type.as_deref(), mime.as_deref());
+        let secrets = redaction_secrets();
         // Full decoded lengths must be derived before capture truncation.
         let request_body_bytes = exchange.request_body_bytes.or_else(|| {
             exchange.request.as_ref().and_then(|r| r.body.as_ref().map(|_| decoded_body_len(r)))
@@ -1555,11 +1812,25 @@ impl TrafficStore {
         let response_body_bytes = exchange.response_body_bytes.or_else(|| {
             exchange.response.as_ref().and_then(|r| r.body.as_ref().map(|_| decoded_body_len(r)))
         });
-        let request = exchange.request.map(|b| cap_captured_body(b, tcfg.max_body_bytes));
-        let response = exchange.response.map(|b| {
+        let request = exchange.request.map(|mut b| {
+            b.headers = sanitize_captured_headers(b.headers);
+            redact_traffic_body(&mut b, &secrets);
+            cap_captured_body(b, tcfg.max_body_bytes)
+        });
+        let response = exchange.response.map(|mut b| {
             let limit = if script { tcfg.script_max_body_bytes } else { tcfg.max_body_bytes };
+            b.headers = sanitize_captured_headers(b.headers);
+            redact_traffic_body(&mut b, &secrets);
             cap_captured_body(b, limit)
         });
+        let frames: Vec<WsFrame> = exchange
+            .frames
+            .into_iter()
+            .map(|mut f| {
+                f.data = redact_ws_payload(&f.data, f.opcode, &secrets);
+                f
+            })
+            .collect();
         let (host, path) = split_host_path(url);
         let trim_opt = |v: Option<String>| {
             v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
@@ -1573,7 +1844,22 @@ impl TrafficStore {
         let time = exchange.time.unwrap_or_else(now_unix_ms);
 
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let existing_id = explicit_key.as_deref().and_then(|k| guard.by_key.get(k).copied());
+        // Only treat `explicit_key` as an update when the mapped entry still lives in memory;
+        // otherwise an evicted id would be re-inserted at the tail (breaking id ordering) or
+        // collide with a newer entry.
+        let existing_id = explicit_key.as_deref().and_then(|k| {
+            guard
+                .by_key
+                .get(k)
+                .copied()
+                .filter(|id| guard.entries.iter().any(|(eid, _)| eid == id))
+        });
+        if let Some(k) = explicit_key.as_deref()
+            && existing_id.is_none()
+            && guard.by_key.contains_key(k)
+        {
+            guard.by_key.remove(k);
+        }
         let (id, key, is_new) = match existing_id {
             Some(id) => {
                 let key = guard
@@ -1600,18 +1886,7 @@ impl TrafficStore {
                         candidate
                     }
                 };
-                let mut evicted: Vec<(String, u64)> = Vec::new();
-                while guard.entries.len() >= max_entries {
-                    match guard.entries.pop_front() {
-                        Some((old_id, old_entry)) => evicted.push((old_entry.summary.key, old_id)),
-                        None => break,
-                    }
-                }
-                for (old_key, old_id) in evicted {
-                    if guard.by_key.get(&old_key) == Some(&old_id) {
-                        guard.by_key.remove(&old_key);
-                    }
-                }
+                guard.evict_for_capacity(max_entries);
                 guard.by_key.insert(key.clone(), id);
                 (id, key, true)
             }
@@ -1652,25 +1927,23 @@ impl TrafficStore {
             request_body_bytes,
             response_body_bytes,
             error: exchange.error,
-            frames: exchange.frames,
+            frames,
             replayed_from: exchange.replayed_from,
             ws_total_bytes: 0,
         };
         entry.refresh_size();
         let summary = entry.summary.clone();
-        match guard.entries.iter().position(|(eid, _)| *eid == id) {
+        let idx = match guard.entries.iter().position(|(eid, _)| *eid == id) {
             Some(idx) => {
                 guard.entries[idx].1 = entry;
+                idx
             }
             None => {
-                guard.entries.push_back((id, entry));
+                guard.insert_entry_ordered(id, entry);
+                guard.entries.iter().position(|(eid, _)| *eid == id).unwrap_or(0)
             }
-        }
-        let inner = &mut *guard;
-        {
-            let idx = inner.entries.iter().position(|(eid, _)| *eid == id).unwrap_or(inner.entries.len() - 1);
-            Self::persist_snapshot(&mut inner.file, &self.persist_path, &inner.entries[idx].1);
-        }
+        };
+        Self::persist_entry_locked(&mut guard, &self.persist_path, idx);
         drop(guard);
         let _ = self.events.send(TrafficStreamEvent {
             event_type: "traffic".to_string(),
@@ -1703,6 +1976,8 @@ impl TrafficStore {
                     .append(true)
                     .open(path)
                     .ok();
+                guard.appends_since_rewrite = 0;
+                guard.persist_bytes = content.len() as u64;
             }
         }
         let _ = self.events.send(TrafficStreamEvent {
@@ -1937,6 +2212,8 @@ impl TrafficStore {
             .append(true)
             .open(path)
             .ok();
+        guard.appends_since_rewrite = 0;
+        guard.persist_bytes = content.len() as u64;
     }
 }
 
@@ -2097,8 +2374,11 @@ pub fn build_body_for_limit(
     body_partial: bool,
     max_body: usize,
 ) -> TrafficBody {
+    let secrets = redaction_secrets();
     let (body_str, cut) = match body {
-        Some(text) => {
+        Some(mut text) => {
+            // Redact before truncation so a secret is scrubbed even when it straddles the cap.
+            redact_body_string(&mut text, encoding, &secrets);
             let (s, cut) = truncate_body(&text, max_body, encoding);
             (Some(s), cut)
         }
@@ -3650,6 +3930,19 @@ mod tests {
         assert_eq!(map.get("Cookie").map(String::as_str), Some(REDACTED_HEADER_VALUE));
         assert_eq!(map.get("Set-Cookie").map(String::as_str), Some(REDACTED_HEADER_VALUE));
         assert_eq!(map.get("X-Custom").map(String::as_str), Some("one, two"));
+        let extra = sanitize_captured_headers([
+            ("Api-Key".to_string(), "k".to_string()),
+            ("X-Access-Token".to_string(), "t".to_string()),
+            ("X-Api-Key".to_string(), "a".to_string()),
+            ("X-Auth-Token".to_string(), "b".to_string()),
+        ]);
+        for name in ["Api-Key", "X-Access-Token", "X-Api-Key", "X-Auth-Token"] {
+            assert_eq!(
+                extra.get(name).map(String::as_str),
+                Some(REDACTED_HEADER_VALUE),
+                "{name} must be redacted"
+            );
+        }
         let xlong = map.get("X-Long").unwrap();
         assert!(xlong.len() > MAX_CAPTURED_HEADER_VALUE_BYTES);
         assert!(xlong.ends_with("…[truncated]"));
@@ -3802,6 +4095,257 @@ mod tests {
         assert_eq!(std::fs::read_to_string(target_dir.join("keep.txt")).unwrap(), "old");
         assert!(has_temp_leftover(&dir).is_none(), "failed write cleans its temp file");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_redaction_covers_text_base64_ws_frames_and_short_secrets() {
+        // Unique values so the process-wide redaction registry cannot affect other tests.
+        let long_secret = "OXSY_REDACT_SECRET_ZQ9!".to_string();
+        let short_secret = "ΩΩ".to_string();
+        register_redaction_secrets([long_secret.clone(), short_secret.clone()]);
+
+        let store = TrafficStore::new(TrafficConfig::default());
+        // Text request body with both secrets.
+        let text_body = format!("user=admin&pass={long_secret}&pin={short_secret}");
+        store.handle_notification(&json!({
+            "key": "s1", "phase": "request",
+            "request": {
+                "method": "POST", "url": "http://secret.test/login",
+                "headers": {
+                    "Api-Key": "raw-api-key-value",
+                    "X-Access-Token": "raw-access-token",
+                    "X-Custom": "keep"
+                },
+                "body": text_body, "body_encoding": "text", "timestamp_ms": 1
+            }
+        }));
+        // Base64 response body whose decoded bytes contain the secret.
+        let raw = format!("\u{0}prefix-{long_secret}-suffix\u{1}").into_bytes();
+        store.handle_notification(&json!({
+            "key": "s1", "phase": "response",
+            "response": {
+                "status": 200, "headers": {"Content-Type": "application/octet-stream"},
+                "body": base64_encode(&raw), "body_encoding": "base64",
+                "body_truncated": false, "encoded_data_length": raw.len()
+            }
+        }));
+        // WS frame redaction: opcode 1 text and opcode 2 base64 binary.
+        let ws_bin = format!("bin-{long_secret}-tail").into_bytes();
+        store.handle_ws_notification(
+            &json!({"socket_key": "ws-secret", "url": "wss://ws.test/", "direction": "sent",
+                    "opcode": 1, "data": format!("hello {long_secret}"), "timestamp_ms": 10}),
+            None,
+            None,
+        );
+        store.handle_ws_notification(
+            &json!({"socket_key": "ws-secret", "url": "wss://ws.test/", "direction": "received",
+                    "opcode": 2, "data": base64_encode(&ws_bin), "timestamp_ms": 11}),
+            None,
+            None,
+        );
+
+        let detail = store.get(1).unwrap();
+        let req = detail.request.unwrap();
+        assert_eq!(req.headers.get("Api-Key").map(String::as_str), Some(REDACTED_HEADER_VALUE));
+        assert_eq!(
+            req.headers.get("X-Access-Token").map(String::as_str),
+            Some(REDACTED_HEADER_VALUE)
+        );
+        assert_eq!(req.headers.get("X-Custom").map(String::as_str), Some("keep"));
+        let req_text = req.body.unwrap();
+        assert!(!req_text.contains(&long_secret), "text body leaked secret: {req_text}");
+        assert!(!req_text.contains(&short_secret), "short secret leaked: {req_text}");
+        assert!(req_text.contains(SECRET_REDACTED_VALUE));
+
+        let resp = detail.response.unwrap();
+        let decoded = base64_decode(resp.body.as_deref().unwrap()).unwrap();
+        let decoded_text = String::from_utf8_lossy(&decoded);
+        assert!(!decoded_text.contains(&long_secret), "base64 body leaked secret: {decoded_text:?}");
+        assert!(decoded_text.contains(SECRET_REDACTED_VALUE), "{decoded_text:?}");
+        // Non-secret bytes are preserved.
+        assert!(decoded.starts_with(&[0]) && decoded.ends_with(&[1]));
+
+        let ws = store
+            .query(&TrafficFilter::default())
+            .into_iter()
+            .find(|s| s.key.starts_with("ws:"))
+            .unwrap();
+        let ws_detail = store.get(ws.id).unwrap();
+        let text_frame = ws_detail.frames.iter().find(|f| f.opcode == 1).unwrap();
+        assert!(!text_frame.data.contains(&long_secret), "WS text leaked: {}", text_frame.data);
+        assert!(text_frame.data.contains(SECRET_REDACTED_VALUE));
+        let bin_frame = ws_detail.frames.iter().find(|f| f.opcode == 2).unwrap();
+        let bin_decoded = base64_decode(&bin_frame.data).unwrap();
+        let bin_text = String::from_utf8_lossy(&bin_decoded);
+        assert!(!bin_text.contains(&long_secret), "WS binary leaked: {bin_text:?}");
+        assert!(bin_text.contains(SECRET_REDACTED_VALUE));
+    }
+
+    #[test]
+    fn build_body_from_bytes_truncates_utf8_on_char_boundary_without_replacement() {
+        let text = "你好世界"; // 12 bytes, 3 bytes per char
+        let bytes = text.as_bytes();
+        // max_body=4 lands inside the second character; must truncate to 3 bytes ("你").
+        let body = build_body_from_bytes(BTreeMap::new(), bytes, bytes.len() as u64, Some("text/plain"), 4, false);
+        assert_eq!(body.body_encoding, BodyEncoding::Text);
+        assert_eq!(body.body.as_deref(), Some("你"));
+        assert_eq!(body.body.as_deref().unwrap().len(), 3);
+        assert!(!body.body.as_deref().unwrap().contains('\u{fffd}'));
+        assert!(body.body_truncated);
+        // max_body=7 -> two whole characters (6 bytes), no replacement char.
+        let body7 = build_body_from_bytes(BTreeMap::new(), bytes, bytes.len() as u64, Some("text/plain"), 7, false);
+        assert_eq!(body7.body.as_deref(), Some("你好"));
+        assert_eq!(body7.body.as_deref().unwrap().len(), 6);
+        assert!(body7.body_truncated);
+        // Full body fits -> untouched and not truncated.
+        let full = build_body_from_bytes(BTreeMap::new(), bytes, bytes.len() as u64, Some("text/plain"), 64, false);
+        assert_eq!(full.body.as_deref(), Some(text));
+        assert!(!full.body_truncated);
+        // Non-textual invalid bytes stay base64.
+        let bin = build_body_from_bytes(BTreeMap::new(), &[0, 255, 1, 2], 4, Some("application/octet-stream"), 16, false);
+        assert_eq!(bin.body_encoding, BodyEncoding::Base64);
+        assert_eq!(base64_decode(bin.body.as_deref().unwrap()).unwrap(), vec![0, 255, 1, 2]);
+    }
+
+    #[test]
+    fn record_exchange_reassigns_evicted_ids_in_order() {
+        let dir = std::env::temp_dir().join(format!("oxsy-traffic-exchange-evict-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("traffic.jsonl");
+        let store = TrafficStore::new(TrafficConfig {
+            enabled: true,
+            max_entries: 2,
+            max_body_bytes: 1024,
+            ..TrafficConfig::default()
+        })
+        .with_persist_path(&path);
+        let mk = |key: &str, url: &str| NewTrafficExchange {
+            key: Some(key.to_string()),
+            url: url.to_string(),
+            method: "GET".to_string(),
+            status: Some(200),
+            ..NewTrafficExchange::default()
+        };
+        let a = store.record_exchange(mk("a", "http://x.test/a")).unwrap();
+        let b = store.record_exchange(mk("b", "http://x.test/b")).unwrap();
+        let c = store.record_exchange(mk("c", "http://x.test/c")).unwrap();
+        assert_eq!((a.id, b.id, c.id), (1, 2, 3));
+        assert!(store.get(1).is_none(), "a evicted");
+
+        // Updating the evicted key with an explicit key must allocate a fresh id and insert it
+        // in ascending id order (not re-use the evicted id or push out of order).
+        let a2 = store.record_exchange(mk("a", "http://x.test/a2")).unwrap();
+        assert_eq!(a2.id, 4, "evicted key gets a fresh id");
+        let ids: Vec<u64> = store
+            .query(&TrafficFilter::default())
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, vec![4, 3], "entries stay sorted by ascending id internally");
+        assert_eq!(store.get(4).unwrap().summary.url, "http://x.test/a2");
+
+        // Persisted reload keeps ascending order / max_entries (2) and next_id continues at 5.
+        let reloaded = TrafficStore::new(TrafficConfig {
+            enabled: true,
+            max_entries: 2,
+            max_body_bytes: 1024,
+            ..TrafficConfig::default()
+        })
+        .with_persist_path(&path);
+        let ids: Vec<u64> = reloaded
+            .query(&TrafficFilter::default())
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, vec![4, 3]);
+        let next = reloaded.record_exchange(mk("next", "http://x.test/next")).unwrap();
+        assert_eq!(next.id, 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_dedupes_same_key_by_max_id_not_last_line() {
+        let dir = std::env::temp_dir().join(format!("oxsy-traffic-dedupe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("traffic.jsonl");
+        let seed = TrafficStore::new(TrafficConfig::default());
+        seed.handle_notification(&json!({
+            "key": "dup", "phase": "request",
+            "request": {"method": "GET", "url": "http://dup.test/v5", "headers": {}, "timestamp_ms": 1}
+        }));
+        seed.handle_notification(&json!({
+            "key": "dup", "phase": "response",
+            "response": {"status": 200, "status_text": "OK", "headers": {}, "body": "new", "body_encoding": "text", "encoded_data_length": 3}
+        }));
+        let mut newer = seed.get(1).unwrap();
+        newer.summary.id = 5;
+        newer.summary.url = "http://dup.test/v5".into();
+        let mut older = newer.clone();
+        older.summary.id = 3;
+        older.summary.url = "http://dup.test/v3".into();
+        older.summary.status = Some(500);
+        // Appended out of order: newer id first, then a stale lower-id snapshot.
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&newer).unwrap(),
+                serde_json::to_string(&older).unwrap()
+            ),
+        )
+        .unwrap();
+        let reopened = TrafficStore::new(TrafficConfig::default()).with_persist_path(&path);
+        let rows = reopened.query(&TrafficFilter::default());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, 5, "highest id wins for the same key");
+        assert_eq!(rows[0].url, "http://dup.test/v5");
+        assert_eq!(rows[0].status, Some(200));
+        // Reload compacts the file to one snapshot line + meta.
+        let compacted = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(compacted.lines().count(), 2, "{compacted}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn periodic_snapshot_rewrite_keeps_jsonl_bounded() {
+        let dir = std::env::temp_dir().join(format!("oxsy-traffic-compact-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("traffic.jsonl");
+        let store = TrafficStore::new(TrafficConfig {
+            enabled: true,
+            max_entries: 2,
+            max_body_bytes: 1024,
+            ..TrafficConfig::default()
+        })
+        .with_persist_path(&path);
+        for i in 0..(PERSIST_REWRITE_AFTER_APPENDS as u64 + 10) {
+            store.handle_notification(&json!({
+                "key": format!("k{}", i % 3), "phase": "request",
+                "request": {
+                    "method": "GET", "url": format!("http://c.test/{i}"),
+                    "headers": {}, "timestamp_ms": i
+                }
+            }));
+        }
+        assert_eq!(store.len(), 2);
+        let content = std::fs::read_to_string(&path).unwrap();
+        let lines = content.lines().count();
+        assert!(
+            lines <= PERSIST_REWRITE_AFTER_APPENDS as usize + 5,
+            "append log must be compacted periodically, got {lines} lines"
+        );
+        // At most max_entries snapshots + meta remain after a rewrite/load.
+        let reopened = TrafficStore::new(TrafficConfig {
+            enabled: true,
+            max_entries: 2,
+            max_body_bytes: 1024,
+            ..TrafficConfig::default()
+        })
+        .with_persist_path(&path);
+        assert_eq!(reopened.len(), 2);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(after.lines().count(), 3, "compacted to 2 entries + meta: {after}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

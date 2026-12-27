@@ -600,6 +600,70 @@ fn infer_callsite(src: &str, lit_start: usize, lit_end: usize) -> (Option<String
     (None, false)
 }
 
+/// Redact secret-looking values from JS code snippets / raw samples before they are stored
+/// in the site map, returned by `site_map`, or persisted in snapshot JSON.
+///
+/// Covers quoted/unquoted assignments to common secret keys (`api_key`, `token`, `secret`,
+/// `password`, `authorization`, `cookie`, `session_*`, ...), `Bearer`/`Basic` credentials,
+/// JWTs, common token prefixes (OpenAI/GitHub/AWS/Slack) and PEM private-key headers.
+pub fn redact_text(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    static PEM_RE: OnceLock<Regex> = OnceLock::new();
+    static AUTH_SCHEME_RE: OnceLock<Regex> = OnceLock::new();
+    static ASSIGN_RE: OnceLock<Regex> = OnceLock::new();
+    static JWT_RE: OnceLock<Regex> = OnceLock::new();
+    static PREFIX_RE: OnceLock<Regex> = OnceLock::new();
+
+    let mut out = input.to_string();
+    let pem = PEM_RE.get_or_init(|| {
+        Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").expect("pem regex")
+    });
+    out = pem.replace_all(&out, "[REDACTED PRIVATE KEY]").into_owned();
+
+    let auth_scheme = AUTH_SCHEME_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}").expect("auth scheme regex")
+    });
+    out = auth_scheme.replace_all(&out, "$1 [REDACTED]").into_owned();
+
+    let assign = ASSIGN_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)((?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|password|passwd|passphrase|pwd|secret|token|credential|authorization|cookie|session[_-]?(?:id|key|token))["']?\s*[:=]\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|`([^`\r\n]*)`|([A-Za-z0-9._~+/=-]+))"#,
+        )
+        .expect("secret assignment regex")
+    });
+    out = assign
+        .replace_all(&out, |caps: &regex::Captures<'_>| {
+            let prefix = &caps[1];
+            if caps.get(2).is_some() {
+                format!("{prefix}\"[REDACTED]\"")
+            } else if caps.get(3).is_some() {
+                format!("{prefix}'[REDACTED]'")
+            } else if caps.get(4).is_some() {
+                format!("{prefix}`[REDACTED]`")
+            } else {
+                format!("{prefix}[REDACTED]")
+            }
+        })
+        .into_owned();
+
+    let jwt = JWT_RE.get_or_init(|| {
+        Regex::new(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b")
+            .expect("jwt regex")
+    });
+    out = jwt.replace_all(&out, "[REDACTED]").into_owned();
+
+    let prefix = PREFIX_RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{8,})\b",
+        )
+        .expect("token prefix regex")
+    });
+    out = prefix.replace_all(&out, "[REDACTED]").into_owned();
+    out
+}
+
 fn make_snippet(src: &str, start: usize, end: usize) -> String {
     let s = floor_boundary(src, start.min(src.len()));
     let e = floor_boundary(src, end.min(src.len())).max(s);
@@ -817,8 +881,11 @@ pub fn extract(source: &str, default_origin: &str) -> (Vec<ExtractedEndpoint>, O
         // identical (origin, path) entries into first occurrence below via store-side merge.
         let (inferred_method, is_callsite) = infer_callsite(source, lit.start, lit.end);
         let column = lit.start.saturating_sub(line_start) + 1;
-        let snippet = make_snippet(source, lit.start, lit.end);
-        let raw_sample: String = lit.inner_raw.chars().take(160).collect();
+        let snippet: String = redact_text(&make_snippet(source, lit.start, lit.end))
+            .chars()
+            .take(240)
+            .collect();
+        let raw_sample: String = redact_text(&lit.inner_raw).chars().take(160).collect();
         let resolved_url = format!("{}{}", c.resolved_origin, c.path);
         // Single-segment PascalCase strings (`"/AcroForm"`, `"/FontDescriptor"`, PDF dictionary
         // keys baked into vendor bundles) are not callsite-confirmed API paths: classify them
@@ -1071,6 +1138,37 @@ fetch('/real/api/list');
         let list = ex(&src);
         let hit = find(&list, "/api/after-long-regex");
         assert_eq!(hit.confidence, "callsite");
+    }
+
+
+    #[test]
+    fn redact_text_masks_secrets_and_extract_snippets_are_redacted() {
+        assert_eq!(redact_text("const api_key = 'sk-test0000000000000001';"), "const api_key = '[REDACTED]';");
+        assert_eq!(redact_text("headers: { Authorization: \"Bearer abcdef1234567890\" }"), "headers: { Authorization: \"[REDACTED]\" }");
+        assert_eq!(redact_text("Bearer abcdef1234567890"), "Bearer [REDACTED]");
+        assert_eq!(redact_text("fetch('/api/x?token=testtoken12345')"), "fetch('/api/x?token=[REDACTED]')");
+        assert_eq!(redact_text("password: \"hunter2\""), "password: \"[REDACTED]\"");
+        assert_eq!(
+            redact_text("jwt=eyJxHyoIcZKFbQ7YxC9.agFliFPuEnLaOkB1XOF1LCxpFi2.vkczsNduZ7L0cAvKCk7w3B_OgA5i6Z5GlCRP9UHjN8E"),
+            "jwt=[REDACTED]"
+        );
+        assert!(redact_text("key AKIAIOSFODNN7EXAMPLE end").contains("[REDACTED]"));
+        assert!(redact_text("-----BEGIN RSA PRIVATE KEY-----").contains("[REDACTED PRIVATE KEY]"));
+        assert_eq!(redact_text("fetch('/api/merge')"), "fetch('/api/merge')", "normal paths stay readable");
+
+        let src = r#"
+            const api_key = "sk-test0000000000000001";
+            fetch('/api/users?token=testtoken12345', { headers: { Authorization: "Bearer abcdef1234567890" } });
+        "#;
+        let found = ex(src);
+        let user = find(&found, "/api/users");
+        assert!(!user.snippet.contains("sk-test0000000000000001"), "{}", user.snippet);
+        assert!(!user.snippet.contains("testtoken12345"), "{}", user.snippet);
+        assert!(!user.snippet.contains("abcdef1234567890"), "{}", user.snippet);
+        assert!(user.snippet.contains("[REDACTED]"), "{}", user.snippet);
+        assert!(user.snippet.chars().count() <= 240);
+        assert!(!user.raw_sample.contains("testtoken12345"), "{}", user.raw_sample);
+        assert!(user.raw_sample.contains("[REDACTED]"), "{}", user.raw_sample);
     }
 
 }

@@ -330,10 +330,32 @@ def main():
                 raise RuntimeError("isolated oxsy did not become ready in 90s; log:\n" + open(log_path, errors="replace").read()[-3000:])
             time.sleep(0.5)
 
-        code, sess = api.req("POST", "/api/sessions", body={}, expected=200)
+        _, projects_body = api.req("GET", "/api/projects", expected=200)
+        projects = projects_body.get("projects") if isinstance(projects_body, dict) else []
+        project_id = None
+        if isinstance(projects, list):
+            chosen = next(
+                (p for p in projects if isinstance(p, dict) and p.get("is_default")),
+                None,
+            )
+            if chosen is None:
+                chosen = projects[0] if projects and isinstance(projects[0], dict) else None
+            if isinstance(chosen, dict) and chosen.get("id"):
+                project_id = str(chosen["id"])
+        if not project_id:
+            _, created = api.req("POST", "/api/projects", body={"name": "E2E Sitemap View"}, expected=200)
+            proj = created.get("project") if isinstance(created, dict) and isinstance(created.get("project"), dict) else created
+            project_id = str(proj.get("id") or "") if isinstance(proj, dict) else ""
+            assert project_id, f"no project id in {created}"
+        code, sess = api.req(
+            "POST",
+            "/api/sessions",
+            body={"project_id": project_id},
+            expected=200,
+        )
         sid = sess.get("id") or (sess.get("session") or {}).get("id")
         assert sid, f"no session id in {sess}"
-        print(f"[setup] temp session: {sid}", flush=True)
+        print(f"[setup] temp session: {sid} (project {project_id})", flush=True)
 
         # ---------------- Part 1: HITL browser view action API ----------------
         print("[part 1] browser view actions (navigate / tabs / back / reload / policy)", flush=True)

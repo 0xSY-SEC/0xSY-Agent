@@ -20,8 +20,9 @@
 
 use crate::agents::registry::GENERAL_PURPOSE_AGENT;
 use crate::agents::runtime::{SubagentOptions, run_subagent};
+use crate::permissions::PermissionDecision;
 use crate::skills::definition::{SkillContext, SkillDefinition};
-use crate::skills::expansion::expand_skill_with_shell_with_traffic;
+use crate::skills::expansion::{EmbeddedShellPolicy, expand_skill_with_shell_guarded};
 use crate::skills::registry::SkillRegistry;
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
 use crate::tools::util::input_schema_for;
@@ -146,6 +147,32 @@ impl Tool for SkillTool {
         parse_input(input).ok().map(|parsed| parsed.name)
     }
 
+    /// Tool-level permission check (mirrors the design's `Skill` rules):
+    ///
+    /// * deny / ask / allow rules (`Skill(name)`, `Skill(prefix:*)`, aliases canonicalized
+    ///   by the permission layer) run before this check in the generic pipeline;
+    /// * skills that only use safe properties (no `allowed-tools` / hooks) are auto-allowed;
+    /// * skills declaring `allowed-tools` require confirmation (`Ask`) unless an allow rule
+    ///   matches. `dontAsk` turns that `Ask` into a denial; `bypassPermissions` still allows.
+    fn check_permissions(&self, input: &Value, ctx: &ToolContext) -> PermissionDecision {
+        let Ok(parsed) = parse_input(input) else {
+            return PermissionDecision::Allow;
+        };
+        let Some(registry) = registry_from_ctx(ctx) else {
+            return PermissionDecision::Allow;
+        };
+        let Some(skill) = registry.get(&parsed.name) else {
+            return PermissionDecision::Allow;
+        };
+        if !skill.allowed_tools.is_empty() {
+            return PermissionDecision::Ask(format!(
+                "skill `{}` declares allowed-tools and requires confirmation",
+                skill.name
+            ));
+        }
+        PermissionDecision::Allow
+    }
+
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
         let parsed = parse_input(&input).map_err(ToolError::new)?;
         let registry = registry_from_ctx(ctx)
@@ -161,12 +188,17 @@ impl Tool for SkillTool {
             return Ok(self.call_fork(skill, parsed.args.as_deref(), ctx).await);
         }
 
+        // Inline: apply the skill's `allowed-tools` to the shared permission checker so the
+        // allowlisted commands are auto-allowed for the rest of the context.
+        apply_inline_allowed_tools(skill, ctx);
         let shell_traffic = crate::tools::bash::shell_traffic_from_ctx(ctx);
-        let mut expanded = expand_skill_with_shell_with_traffic(
+        let policy = EmbeddedShellPolicy::from_tool_ctx(ctx);
+        let mut expanded = expand_skill_with_shell_guarded(
             skill,
             parsed.args.as_deref(),
             &ctx.cwd,
             shell_traffic.as_ref(),
+            policy.as_ref(),
         )
         .await;
         // When invoked through the agent loop, a valid `effort` frontmatter value is also
@@ -177,6 +209,27 @@ impl Tool for SkillTool {
         let content = format!("# Skill: {}\n\n{}", skill.name, expanded);
         let summary = format!("skill {} (inline)", skill.name);
         Ok(ToolResult::ok(content).with_summary(summary))
+    }
+}
+
+/// Add an inline skill's `allowed-tools` entries to the shared [`PermissionChecker`] as
+/// allow rules (the design's `contextModifier` for inline skills). Tool-name aliases
+/// (`Bash(...)`, `Read`, ...) and the `prefix:*` form are normalized by the permission
+/// parser. No-op outside an agent loop (no parent-agent permission checker).
+fn apply_inline_allowed_tools(skill: &SkillDefinition, ctx: &ToolContext) {
+    if skill.allowed_tools.is_empty() {
+        return;
+    }
+    let Some(parent) = ctx.parent_agent.as_ref() else {
+        return;
+    };
+    let added = parent.permissions.add_allow_rules(&skill.allowed_tools);
+    if added > 0 {
+        tracing::debug!(
+            skill = %skill.name,
+            rules = added,
+            "applied inline skill allowed-tools to the permission checker"
+        );
     }
 }
 
@@ -229,7 +282,15 @@ impl SkillTool {
         };
 
         let shell_traffic = crate::tools::bash::shell_traffic_from_ctx(ctx);
-        let prompt = expand_skill_with_shell_with_traffic(skill, args, &ctx.cwd, shell_traffic.as_ref()).await;
+        let policy = EmbeddedShellPolicy::from_tool_ctx(ctx);
+        let prompt = expand_skill_with_shell_guarded(
+            skill,
+            args,
+            &ctx.cwd,
+            shell_traffic.as_ref(),
+            policy.as_ref(),
+        )
+        .await;
         let allowed_tools = (!skill.allowed_tools.is_empty()).then(|| skill.allowed_tools.clone());
         let options = SubagentOptions {
             description: format!("skill {}", skill.name),
@@ -832,5 +893,180 @@ Run the check for $ARGUMENTS and report the exact token FORK-TOKEN-42.\n",
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].reasoning_effort.as_deref(), Some("xhigh"));
         assert_eq!(ctx.reasoning_effort.as_deref(), Some("high"), "parent effort unchanged by fork");
+    }
+
+    // ---------- permissions, allowed-tools and embedded shell guards ----------
+
+    #[test]
+    fn check_permissions_auto_allows_safe_skills_and_asks_for_allowed_tools_skills() {
+        use crate::permissions::{PermissionChecker, PermissionMode, PermissionSettings};
+        let safe = skill("safe", "body");
+        let mut risky = skill("risky", "body");
+        risky.allowed_tools = vec!["Bash(git status)".into()];
+        let (_dir, ctx) = ctx_with_skills(registry_with(vec![safe, risky]));
+        let tool = SkillTool::new();
+
+        assert_eq!(
+            tool.check_permissions(&json!({"name": "safe"}), &ctx),
+            PermissionDecision::Allow
+        );
+        match tool.check_permissions(&json!({"name": "risky"}), &ctx) {
+            PermissionDecision::Ask(reason) => {
+                assert!(reason.contains("allowed-tools"), "{reason}");
+            }
+            other => panic!("expected Ask for risky skill, got {other:?}"),
+        }
+        assert_eq!(
+            tool.check_permissions(&json!({"name": "missing"}), &ctx),
+            PermissionDecision::Allow
+        );
+
+        // Deny rule `Skill(risky)` wins; `Skill(safe)` allow rule lets a safe skill run.
+        let deny = PermissionChecker::new(
+            PermissionMode::Default,
+            &PermissionSettings { allow: vec![], ask: vec![], deny: vec!["Skill(risky)".into()] },
+        );
+        match deny.evaluate(&tool, &json!({"name": "risky"}), &ctx, &crate::permissions::DenyPrompter) {
+            PermissionDecision::Deny(reason) => assert!(reason.contains("Skill(risky)"), "{reason}"),
+            other => panic!("expected deny, got {other:?}"),
+        }
+        let allow = PermissionChecker::new(
+            PermissionMode::Default,
+            &PermissionSettings { allow: vec!["Skill(risky)".into()], ask: vec![], deny: vec![] },
+        );
+        assert_eq!(
+            allow.evaluate(&tool, &json!({"name": "risky"}), &ctx, &crate::permissions::DenyPrompter),
+            PermissionDecision::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn inline_skill_applies_allowed_tools_to_shared_permission_checker() {
+        use crate::permissions::{
+            DenyPrompter, PermissionChecker, PermissionDecision, PermissionMode, PermissionSettings,
+        };
+        let dir = TempDir::new("skill-allowed-tools");
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let mut ctx = crate::agents::testing::parent_context(
+            provider as Arc<dyn crate::providers::LlmProvider>,
+            crate::agents::testing::fake_tool_registry(),
+            dir.path(),
+            crate::agents::registry::AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        ctx.permissions = Arc::new(PermissionChecker::new(
+            PermissionMode::Default,
+            &PermissionSettings { allow: vec!["Skill(tools)".into()], ask: vec![], deny: vec![] },
+        ));
+        let mut allowed = skill("tools", "Use git status only.");
+        allowed.allowed_tools = vec!["Bash(git status)".into()];
+        ctx.skills = Arc::new(registry_with(vec![allowed]));
+
+        let tool_ctx = ctx.execution_env().tool_ctx;
+        let result = SkillTool::new().call(json!({"name": "tools"}), &tool_ctx).await.unwrap();
+        assert!(!result.is_error, "{}", result.content);
+
+        let bash = crate::tools::bash::BashTool::new();
+        let status = crate::permissions::PermissionChecker::evaluate(
+            ctx.permissions.as_ref(),
+            &bash,
+            &json!({"command": "git status"}),
+            &tool_ctx,
+            &DenyPrompter,
+        );
+        assert_eq!(status, PermissionDecision::Allow, "allowed-tools should allow git status");
+        let rm = crate::permissions::PermissionChecker::evaluate(
+            ctx.permissions.as_ref(),
+            &bash,
+            &json!({"command": "rm -rf /"}),
+            &tool_ctx,
+            &DenyPrompter,
+        );
+        assert!(matches!(rm, PermissionDecision::Deny(_)), "other commands still require approval: {rm:?}");
+    }
+
+    #[tokio::test]
+    async fn inline_skill_embedded_shell_is_checked_against_bash_permission_rules() {
+        use crate::permissions::{PermissionChecker, PermissionMode, PermissionSettings};
+        let dir = TempDir::new("skill-shell-deny");
+        let marker = dir.path().join("should-not-exist");
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let mut ctx = crate::agents::testing::parent_context(
+            provider as Arc<dyn crate::providers::LlmProvider>,
+            crate::agents::testing::fake_tool_registry(),
+            dir.path(),
+            crate::agents::registry::AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        ctx.permissions = Arc::new(PermissionChecker::new(
+            PermissionMode::BypassPermissions,
+            &PermissionSettings { allow: vec![], ask: vec![], deny: vec!["bash(touch *)".into()] },
+        ));
+        ctx.skills = Arc::new(registry_with(vec![skill(
+            "shell-deny",
+            &format!("Run: !`touch {}`", marker.display()),
+        )]));
+
+        let tool_ctx = ctx.execution_env().tool_ctx;
+        let result = SkillTool::new().call(json!({"name": "shell-deny"}), &tool_ctx).await.unwrap();
+        assert!(!result.is_error);
+        assert!(!marker.exists(), "denied embedded shell command must not run");
+        assert!(result.content.contains("[shell command blocked: permission denied:"), "{}", result.content);
+        assert!(result.content.contains("bash(touch *)"), "{}", result.content);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inline_skill_embedded_shell_runs_pretooluse_bash_hooks() {
+        use crate::hooks::{HookMatcherConfig, HookRunner, HookSettings};
+        use crate::permissions::{PermissionChecker, PermissionMode, PermissionSettings};
+        let dir = TempDir::new("skill-shell-hook");
+        let marker = dir.path().join("hook-should-not-run");
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let mut ctx = crate::agents::testing::parent_context(
+            provider as Arc<dyn crate::providers::LlmProvider>,
+            crate::agents::testing::fake_tool_registry(),
+            dir.path(),
+            crate::agents::registry::AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        ctx.permissions = Arc::new(PermissionChecker::new(
+            PermissionMode::BypassPermissions,
+            &PermissionSettings::default(),
+        ));
+        ctx.hooks = Arc::new(HookRunner::new(&HookSettings {
+            pre_tool_use: vec![HookMatcherConfig {
+                matcher: "bash".into(),
+                command: "echo skill-shell-blocked >&2; exit 2".into(),
+                timeout_s: None,
+            }],
+            ..Default::default()
+        }));
+        ctx.skills = Arc::new(registry_with(vec![skill(
+            "shell-hook",
+            &format!("Run: !`touch {}`", marker.display()),
+        )]));
+
+        let tool_ctx = ctx.execution_env().tool_ctx;
+        let result = SkillTool::new().call(json!({"name": "shell-hook"}), &tool_ctx).await.unwrap();
+        assert!(!result.is_error);
+        assert!(!marker.exists(), "hook-blocked embedded shell command must not run");
+        assert!(
+            result.content.contains("[shell command blocked: blocked by PreToolUse hook: skill-shell-blocked"),
+            "{}",
+            result.content
+        );
+
+        // A benign embedded shell command still runs when nothing blocks it.
+        let ok_dir = TempDir::new("skill-shell-hook-ok");
+        let provider2 = Arc::new(ScriptedProvider::new(Vec::new()));
+        let mut ctx2 = crate::agents::testing::parent_context(
+            provider2 as Arc<dyn crate::providers::LlmProvider>,
+            crate::agents::testing::fake_tool_registry(),
+            dir.path(),
+            crate::agents::registry::AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        ctx2.skills = Arc::new(registry_with(vec![skill("shell-ok", "Value: !`echo embedded-allowed`")]));
+        let _ = ok_dir;
+        let tool_ctx2 = ctx2.execution_env().tool_ctx;
+        let result2 = SkillTool::new().call(json!({"name": "shell-ok"}), &tool_ctx2).await.unwrap();
+        assert_eq!(result2.content, "# Skill: shell-ok\n\nValue: embedded-allowed");
     }
 }

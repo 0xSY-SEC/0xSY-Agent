@@ -15,6 +15,8 @@ interface TrendSegment {
   dotClass: string;
 }
 
+const Y_LEVELS = [0, 25, 50, 75, 100] as const;
+
 function dayTotal(day: UsageDayRow): number {
   return day.input_tokens + day.output_tokens + day.cache_read_input_tokens + day.cache_creation_input_tokens;
 }
@@ -62,11 +64,22 @@ function dayAriaLabel(day: UsageDayRow): string {
 
 export function UsageTrendChart({ days, loading }: { days: UsageDayRow[]; loading: boolean }) {
   const [hoveredDay, setHoveredDay] = React.useState<string | null>(null);
+  const [pinnedDay, setPinnedDay] = React.useState<string | null>(null);
 
   const maxTotal = React.useMemo(() => Math.max(1, ...days.map((day) => dayTotal(day))), [days]);
   const hasCacheWrite = React.useMemo(() => days.some((day) => day.cache_creation_input_tokens > 0), [days]);
-  const active = days.find((day) => day.day === hoveredDay) ?? days[days.length - 1] ?? null;
+  const selectedDay = hoveredDay ?? pinnedDay;
+  const active = days.find((day) => day.day === selectedDay) ?? days[days.length - 1] ?? null;
   const labelEvery = days.length <= 14 ? 1 : Math.ceil(days.length / 10);
+
+  const yTicks = React.useMemo(
+    () =>
+      Y_LEVELS.map((level) => ({
+        level,
+        label: level === 0 ? "0" : formatTokens(Math.round((maxTotal * level) / 100)),
+      })),
+    [maxTotal],
+  );
 
   const legend: { key: string; label: string; dotClass: string }[] = [
     { key: "input", label: "输入（未缓存）", dotClass: "bg-sky-500" },
@@ -82,7 +95,7 @@ export function UsageTrendChart({ days, loading }: { days: UsageDayRow[]; loadin
           <div className="min-w-0">
             <h2 className="text-sm font-semibold">每日趋势</h2>
             <p className="text-xs text-muted-foreground">
-              按天堆叠输入（未缓存）、缓存读、缓存写与输出 Token，悬停查看当天明细。
+              按天堆叠输入（未缓存）、缓存读、缓存写与输出 Token，悬停或点击柱子查看当天明细。
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
@@ -101,6 +114,11 @@ export function UsageTrendChart({ days, loading }: { days: UsageDayRow[]; loadin
             aria-live="polite"
           >
             <span className="font-medium tabular-nums">{active.day}</span>
+            {pinnedDay && !hoveredDay ? (
+              <span className="rounded border border-border bg-muted/50 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                已固定 · 再次点击取消
+              </span>
+            ) : null}
             <span className="text-muted-foreground">
               总计{" "}
               <span
@@ -142,63 +160,81 @@ export function UsageTrendChart({ days, loading }: { days: UsageDayRow[]; loadin
       ) : (
         <div className="px-4 pt-4 pb-3">
           <div className="overflow-x-auto">
-            <div className="relative h-[228px] min-w-[520px]">
-              <div className="pointer-events-none absolute inset-x-0 top-0 bottom-5">
-                {[0, 25, 50, 75].map((level) => (
-                  <div
-                    key={level}
-                    className="absolute inset-x-0 border-t border-dashed border-border/60"
-                    style={{ bottom: `${level}%` }}
-                    aria-hidden="true"
-                  />
+            <div className="flex min-w-[580px] gap-2 py-1.5">
+              <div className="relative h-[228px] w-11 shrink-0" aria-hidden="true">
+                {yTicks.map((tick) => (
+                  <span
+                    key={tick.level}
+                    data-testid={`usage-trend-y-${tick.level}`}
+                    className="absolute right-0 translate-y-1/2 text-[10px] leading-none tabular-nums text-muted-foreground"
+                    style={{ bottom: `${tick.level}%` }}
+                  >
+                    {tick.label}
+                  </span>
                 ))}
               </div>
-              <div className="relative flex h-full items-stretch gap-1">
-                {days.map((day, index) => {
-                  const total = dayTotal(day);
-                  const heightPct = total > 0 ? Math.max((total / maxTotal) * 100, 1.5) : 0;
-                  const segments = segmentsFor(day);
-                  const isActive = hoveredDay === day.day;
-                  const showLabel = index % labelEvery === 0 || index === days.length - 1;
-                  return (
-                    <button
-                      key={day.day}
-                      type="button"
-                      onMouseEnter={() => setHoveredDay(day.day)}
-                      onMouseLeave={() => setHoveredDay((current) => (current === day.day ? null : current))}
-                      onFocus={() => setHoveredDay(day.day)}
-                      onBlur={() => setHoveredDay((current) => (current === day.day ? null : current))}
-                      aria-label={dayAriaLabel(day)}
-                      title={dayAriaLabel(day)}
-                      data-testid={`usage-trend-col-${day.day}`}
-                      className={cn(
-                        "group flex h-full min-w-0 flex-1 flex-col items-center gap-1 rounded-md px-0.5 pt-1 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/40",
-                        isActive ? "bg-accent/60" : "hover:bg-accent/30",
-                      )}
-                    >
-                      <span className="relative flex min-h-0 w-full flex-1 items-end justify-center">
-                        <span
-                          className={cn(
-                            "absolute bottom-0 left-1/2 flex w-full max-w-[38px] -translate-x-1/2 flex-col overflow-hidden rounded-t-[3px] transition-opacity",
-                            isActive ? "opacity-100" : "opacity-85 group-hover:opacity-100",
-                          )}
-                          style={{ height: `${heightPct}%` }}
-                        >
-                          {segments.map((segment) => (
-                            <span
-                              key={segment.key}
-                              className={cn("block w-full shrink-0", segment.barClass)}
-                              style={{ flexGrow: segment.value, flexBasis: 0, minHeight: 1 }}
-                            />
-                          ))}
+              <div className="relative h-[228px] min-w-0 flex-1">
+                <div className="pointer-events-none absolute inset-x-0 top-0 bottom-5">
+                  {[0, 25, 50, 75].map((level) => (
+                    <div
+                      key={level}
+                      className="absolute inset-x-0 border-t border-dashed border-border/60"
+                      style={{ bottom: `${level}%` }}
+                      aria-hidden="true"
+                    />
+                  ))}
+                </div>
+                <div className="relative flex h-full items-stretch gap-1">
+                  {days.map((day, index) => {
+                    const total = dayTotal(day);
+                    const heightPct = total > 0 ? Math.max((total / maxTotal) * 100, 1.5) : 0;
+                    const segments = segmentsFor(day);
+                    const isActive = selectedDay === day.day;
+                    const isPinned = pinnedDay === day.day;
+                    const showLabel = index % labelEvery === 0 || index === days.length - 1;
+                    return (
+                      <button
+                        key={day.day}
+                        type="button"
+                        onMouseEnter={() => setHoveredDay(day.day)}
+                        onMouseLeave={() => setHoveredDay((current) => (current === day.day ? null : current))}
+                        onFocus={() => setHoveredDay(day.day)}
+                        onBlur={() => setHoveredDay((current) => (current === day.day ? null : current))}
+                        onClick={() => setPinnedDay((current) => (current === day.day ? null : day.day))}
+                        aria-pressed={isPinned}
+                        aria-label={dayAriaLabel(day)}
+                        title={dayAriaLabel(day)}
+                        data-testid={`usage-trend-col-${day.day}`}
+                        data-active={isActive ? "true" : undefined}
+                        className={cn(
+                          "group flex h-full min-w-0 flex-1 flex-col items-center gap-1 rounded-md px-0.5 pt-1 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/40",
+                          isActive ? "bg-accent/60" : "hover:bg-accent/30",
+                        )}
+                      >
+                        <span className="relative flex min-h-0 w-full flex-1 items-end justify-center">
+                          <span
+                            className={cn(
+                              "absolute bottom-0 left-1/2 flex w-full max-w-[38px] -translate-x-1/2 flex-col overflow-hidden rounded-t-[3px] transition-opacity",
+                              isActive ? "opacity-100" : "opacity-85 group-hover:opacity-100",
+                            )}
+                            style={{ height: `${heightPct}%` }}
+                          >
+                            {segments.map((segment) => (
+                              <span
+                                key={segment.key}
+                                className={cn("block w-full shrink-0", segment.barClass)}
+                                style={{ flexGrow: segment.value, flexBasis: 0, minHeight: 1 }}
+                              />
+                            ))}
+                          </span>
                         </span>
-                      </span>
-                      <span className="flex h-4 items-center justify-center text-[10px] tabular-nums text-muted-foreground">
-                        {showLabel ? shortDay(day.day) : ""}
-                      </span>
-                    </button>
-                  );
-                })}
+                        <span className="flex h-4 items-center justify-center text-[10px] tabular-nums text-muted-foreground">
+                          {showLabel ? shortDay(day.day) : ""}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
           </div>

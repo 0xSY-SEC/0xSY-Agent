@@ -4,6 +4,7 @@
 //!   everything else is forced to `attachment` + `application/octet-stream`);
 //! - `GET /api/sessions/{id}/attachments` — list a session's attachments.
 
+use super::api::{session_operation_lock, session_slot_deleted};
 use crate::attachments::{self, MAX_ATTACHMENT_BYTES};
 use crate::session;
 use crate::session_meta;
@@ -75,7 +76,12 @@ async fn upload(
     if let Err(e) = session::validate_session_id(&session_id) {
         return json_error(StatusCode::BAD_REQUEST, e.to_string());
     }
-    if !session_exists(&state, &session_id) {
+    // Serialize with session deletion: either upload wins (then deletion removes the
+    // attachment directory after us) or deletion wins (then we observe the removed session /
+    // tombstone and answer 404 without recreating the attachment directory).
+    let op_lock = session_operation_lock(&state.session_dir, &session_id);
+    let _op_guard = op_lock.lock().await;
+    if session_slot_deleted(&state, &session_id) || !session_exists(&state, &session_id) {
         return json_error(StatusCode::NOT_FOUND, "session not found");
     }
     let body = match body {
@@ -235,7 +241,7 @@ mod tests {
         }
     }
 
-    fn make_app(dir: &TempDir) -> AxumRouter {
+    fn make_state(dir: &TempDir) -> Arc<WebState> {
         let cfg = Config {
             cwd: dir.path().to_path_buf(),
             session_dir: Some(dir.path().join("sessions")),
@@ -243,13 +249,17 @@ mod tests {
             browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
             ..Config::default()
         };
-        let state = Arc::new(WebState::new(
+        Arc::new(WebState::new(
             cfg,
             Arc::new(ScriptedProvider::new(vec![])),
             Arc::new(ToolRegistry::new()),
             Arc::new(McpManager::empty()),
             None,
-        ));
+        ))
+    }
+
+    fn make_app(dir: &TempDir) -> AxumRouter {
+        let state = make_state(dir);
         router().with_state(state)
     }
 
@@ -567,6 +577,87 @@ mod tests {
         let up = body_json(&body);
         assert!(up.get("path").is_none(), "{up}");
         assert!(!String::from_utf8_lossy(&body).contains("attachments"), "{}", String::from_utf8_lossy(&body));
+    }
+
+    #[tokio::test]
+    async fn upload_after_delete_or_tombstone_does_not_recreate_directory() {
+        let tmp = TempDir::new("att-api-delete-race");
+        let state = make_state(&tmp);
+        let app = crate::web::router(Arc::clone(&state));
+        let sid = format!("w1bc-att-del-{}", Uuid::new_v4().simple());
+        seed_session(&tmp, &sid);
+        let sdir = attachments::session_dir_in(&attachments::attachments_root(), &sid);
+        let _cleanup = SessionCleanup(sdir.clone());
+
+        // 1) A deleted tombstone slot with files still on disk -> 404, no directory created.
+        let tombstone = Arc::new(crate::web::SessionSlot::new());
+        tombstone.deleted.store(true, std::sync::atomic::Ordering::SeqCst);
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(sid.clone(), Arc::clone(&tombstone));
+        let uri = format!("/api/sessions/{sid}/attachments?filename=tomb.txt");
+        let (st, _, body) = call(&app, "POST", &uri, b"tombstoned".to_vec()).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{}", String::from_utf8_lossy(&body));
+        assert!(!sdir.exists(), "tombstoned upload must not create the attachment directory");
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&sid);
+
+        // 2) Concurrent delete + upload serialized delete-first via the operation lock:
+        // deletion wins, upload answers 404 and never recreates the directory afterwards.
+        let op_lock = crate::web::api::session_operation_lock(&state.session_dir, &sid);
+        let guard = op_lock.lock().await;
+
+        let app_del = app.clone();
+        let sid_del = sid.clone();
+        let delete_task = tokio::spawn(async move {
+            call(
+                &app_del,
+                "DELETE",
+                &format!("/api/sessions/{sid_del}"),
+                Vec::new(),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let app_up = app.clone();
+        let sid_up = sid.clone();
+        let upload_task = tokio::spawn(async move {
+            call(
+                &app_up,
+                "POST",
+                &format!("/api/sessions/{sid_up}/attachments?filename=late.txt"),
+                b"late upload".to_vec(),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        drop(guard);
+
+        let (delete_status, _, delete_body) = delete_task.await.unwrap();
+        assert_eq!(
+            delete_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&delete_body)
+        );
+        let (upload_status, _, upload_body) = upload_task.await.unwrap();
+        assert_eq!(
+            upload_status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            String::from_utf8_lossy(&upload_body)
+        );
+        assert!(
+            !sdir.exists(),
+            "upload after deletion must not recreate the attachment directory"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(!sdir.exists(), "attachment directory must stay deleted");
     }
 
     #[tokio::test]

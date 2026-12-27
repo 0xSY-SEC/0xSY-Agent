@@ -19,7 +19,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { type AppConfig, type ConfigPatch, updateConfig } from "@/lib/config-api";
 import { REASONING_LABELS, REASONING_LEVELS } from "@/lib/models";
-import { errorMessage } from "@/lib/utils";
+import { cn, errorMessage } from "@/lib/utils";
 
 const PERMISSION_OPTIONS = [
   { value: "bypassPermissions", label: "bypassPermissions（默认放行）" },
@@ -137,9 +137,11 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
     ...PERMISSION_OPTIONS.map((option) => option.value),
     ...(PERMISSION_OPTIONS.some((option) => option.value === draft.permission_mode) ? [] : [draft.permission_mode]),
   ];
+  const trimmedModel = draft.model.trim();
+  const showLongModelValue = trimmedModel.length > 24;
 
   return (
-    <div className="space-y-5">
+    <div className={cn("space-y-5", dirty && "pb-20 sm:pb-24")}>
       <datalist id="model-options">
         {modelChoices.map((id) => (
           <option key={id} value={id}>
@@ -169,15 +171,27 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
               type="text"
               placeholder="输入模型 ID 或从下拉建议中选择"
               value={draft.model}
+              title={trimmedModel || undefined}
               aria-invalid={Boolean(errors.model)}
+              aria-describedby={errors.model ? "cfg-model-error" : "cfg-model-hint"}
               autoComplete="off"
               className="font-mono text-xs md:text-sm"
               onChange={(event) => patchDraft("model", event.target.value)}
             />
+            {showLongModelValue ? (
+              <p
+                className="rounded-md border bg-muted/30 px-2 py-1.5 font-mono text-[11px] leading-relaxed break-all text-muted-foreground"
+                data-testid="cfg-model-full-value"
+              >
+                当前模型 ID：<span className="text-foreground">{trimmedModel}</span>
+              </p>
+            ) : null}
             {errors.model ? (
-              <p className="text-xs text-destructive">{errors.model}</p>
+              <p id="cfg-model-error" role="alert" className="text-xs text-destructive">
+                {errors.model}
+              </p>
             ) : (
-              <p className="text-xs text-muted-foreground">
+              <p id="cfg-model-hint" className="text-xs text-muted-foreground">
                 支持从 /api/meta 模型目录下拉建议中选择，也可以自由输入模型 ID。保存后对后续会话即时生效。
               </p>
             )}
@@ -224,6 +238,7 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
               min={NUMERIC_FIELD_LIMITS.max_tokens.min}
               value={draft.max_tokens}
               error={errors.max_tokens}
+              restartRequired
               hint="单次模型回复的最大输出 token 数，整数 ≥ 256；共享 provider 已创建，需重启服务生效。"
               onChange={(value) => patchDraft("max_tokens", value)}
             />
@@ -245,7 +260,15 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
 
           <div className="space-y-2 md:col-span-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <Label htmlFor="cfg-models">备用模型链</Label>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Label htmlFor="cfg-models">备用模型链</Label>
+                <span
+                  className="rounded border border-amber-500/40 bg-amber-500/10 px-1 py-px text-[10px] leading-4 font-normal text-amber-700 dark:text-amber-300"
+                  title="保存后需重启 oxsy web 才能生效"
+                >
+                  需重启
+                </span>
+              </div>
               <span className="font-mono text-[11px] text-muted-foreground/80">逗号分隔</span>
             </div>
             <Input
@@ -384,6 +407,7 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
             min={NUMERIC_FIELD_LIMITS.browser_idle_timeout_ms.min}
             value={draft.browser_idle_timeout_ms}
             error={errors.browser_idle_timeout_ms}
+            restartRequired
             hint="浏览器空闲多久后自动回收关闭（毫秒），0 表示禁用空闲回收；对已启动实例需重启生效。"
             onChange={(value) => patchDraft("browser_idle_timeout_ms", value)}
           />
@@ -392,6 +416,7 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
             label="无头浏览器（browser_headless）"
             description="以无界面模式运行浏览器；保存后新启动的浏览器实例生效，已运行的实例需重启浏览器。"
             checked={draft.browser_headless}
+            restartRequired
             onCheckedChange={(checked) => patchDraft("browser_headless", checked)}
           />
           <SwitchField
@@ -399,6 +424,7 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
             label="拦截内网地址（browser_block_private）"
             description="拦截内网与回环段地址访问；云元数据地址始终拦截。保存后新启动的浏览器实例生效。"
             checked={draft.browser_block_private}
+            restartRequired
             onCheckedChange={(checked) => patchDraft("browser_block_private", checked)}
           />
         </CardContent>
@@ -422,6 +448,7 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
             max={NUMERIC_FIELD_LIMITS.llm_max_retries.max}
             value={draft.llm_max_retries}
             error={errors.llm_max_retries}
+            restartRequired
             hint="0 表示关闭自动重试；范围 0 – 20，需重启服务生效。"
             onChange={(value) => patchDraft("llm_max_retries", value)}
           />
@@ -432,6 +459,7 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
             min={NUMERIC_FIELD_LIMITS.llm_retry_base_ms.min}
             value={draft.llm_retry_base_ms}
             error={errors.llm_retry_base_ms}
+            restartRequired
             hint="首次重试前的基础等待毫秒数，需重启服务生效。"
             onChange={(value) => patchDraft("llm_retry_base_ms", value)}
           />
@@ -442,6 +470,7 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
             min={NUMERIC_FIELD_LIMITS.llm_retry_max_ms.min}
             value={draft.llm_retry_max_ms}
             error={errors.llm_retry_max_ms}
+            restartRequired
             hint="指数退避后的单次重试最大等待毫秒数，需重启服务生效。"
             onChange={(value) => patchDraft("llm_retry_max_ms", value)}
           />
@@ -457,31 +486,50 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
         </div>
       ) : null}
 
-      {/* Sticky action bar */}
-      <div className="sticky bottom-3 z-20 flex flex-col gap-3 rounded-xl border bg-card/95 px-4 py-3 shadow-md backdrop-blur sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-          {dirty ? (
-            <span className="inline-flex items-center gap-1.5 text-sm font-medium text-amber-600 dark:text-amber-400">
+      {/* Sticky action bar — only rendered while there are unsaved edits so it never covers the
+          form on first load; compact single-row layout on mobile. */}
+      {dirty ? (
+        <div className="glass-strong sticky bottom-2 z-20 flex items-center justify-between gap-2 rounded-[18px] px-3 py-1.5 sm:bottom-3 sm:px-4 sm:py-2.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium text-amber-700 sm:text-sm dark:text-amber-400">
               <span className="size-2 rounded-full bg-amber-500" />
-              有未保存更改
+              <span className="sm:hidden">未保存</span>
+              <span className="hidden sm:inline">有未保存更改</span>
             </span>
-          ) : (
-            <span className="text-xs text-muted-foreground">当前配置已同步，无未保存更改</span>
-          )}
-          {!valid && errorMessages[0] ? <span className="text-xs text-destructive">{errorMessages[0]}</span> : null}
-        </div>
+            {!valid && errorMessages[0] ? (
+              <span className="min-w-0 truncate text-[11px] text-destructive sm:text-xs" title={errorMessages[0]}>
+                {errorMessages[0]}
+              </span>
+            ) : null}
+          </div>
 
-        <div className="flex shrink-0 items-center justify-end gap-2">
-          <Button type="button" variant="outline" size="sm" onClick={handleDiscard} disabled={!dirty || saving}>
-            <RotateCcw />
-            放弃更改
-          </Button>
-          <Button type="button" size="sm" onClick={() => void handleSave()} disabled={!dirty || saving || !valid}>
-            {saving ? <Loader2 className="animate-spin" /> : <Save />}
-            {saving ? "保存中" : "保存更改"}
-          </Button>
+          <div className="flex shrink-0 items-center justify-end gap-1.5 sm:gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleDiscard}
+              disabled={saving}
+              aria-label="放弃更改"
+              className="h-8 px-2.5 text-xs sm:h-8"
+            >
+              <RotateCcw />
+              <span className="hidden sm:inline">放弃更改</span>
+              <span className="sm:hidden">放弃</span>
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => void handleSave()}
+              disabled={saving || !valid}
+              className="h-8 px-2.5 text-xs"
+            >
+              {saving ? <Loader2 className="animate-spin" /> : <Save />}
+              {saving ? "保存中" : "保存更改"}
+            </Button>
+          </div>
         </div>
-      </div>
+      ) : null}
     </div>
   );
 }

@@ -18,7 +18,6 @@
 
 use crate::mcp::config::{McpServerConfig, McpTransportKind};
 use crate::mcp::http_client::HttpTransport;
-use crate::tools::bash::is_sensitive_env_var;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -28,7 +27,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -44,6 +43,9 @@ pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
 const MAX_LIST_PAGES: usize = 50;
 /// How many stderr lines are kept for diagnostics.
 const STDERR_TAIL_LINES: usize = 20;
+/// Maximum size of one JSON-RPC line/message read from an MCP stdio server (8 MiB). A
+/// runaway or malicious server cannot exhaust client memory with an unbounded line.
+pub const MAX_MCP_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Errors produced by the MCP client / transports.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,8 +247,20 @@ pub trait McpTransport: Send + Sync {
         Ok(())
     }
 
+    /// Reset an in-flight transport after a client-side timeout/cancel so late responses
+    /// cannot pollute the next request. The stdio transport kills its child process (the
+    /// caller must reconnect); HTTP transports rely on their per-request cancellation.
+    async fn reset(&self) -> Result<(), McpError> {
+        Ok(())
+    }
+
     /// Shared counter incremented on `notifications/tools/list_changed` (HTTP transports).
     fn tools_list_version(&self) -> Option<Arc<AtomicU64>> {
+        None
+    }
+
+    /// Shared counter incremented on `notifications/prompts/list_changed` (HTTP transports).
+    fn prompts_list_version(&self) -> Option<Arc<AtomicU64>> {
         None
     }
 }
@@ -267,6 +281,9 @@ struct StdioConnection {
     stdout: BufReader<ChildStdout>,
     next_id: u64,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    /// Set after a timeout/reset killed the child; subsequent requests fail fast instead of
+    /// reading stale responses from the dead pipe.
+    dead: bool,
 }
 
 impl Drop for StdioConnection {
@@ -347,6 +364,7 @@ impl StdioTransport {
                 stdout: BufReader::new(stdout),
                 next_id: 1,
                 stderr_tail,
+                dead: false,
             }),
         })
     }
@@ -357,12 +375,58 @@ impl StdioTransport {
     }
 }
 
-/// Give the child a clean environment: inherit the parent variables minus sensitive ones
-/// (`KEY` / `SECRET` / `TOKEN` in the name), then apply the explicit `config.env` entries.
+/// Minimal environment inherited by stdio MCP servers. Everything else from the parent
+/// process is dropped; servers needing additional variables must declare them in
+/// `mcp_servers.<name>.env` (which is applied after this whitelist and is never filtered).
+fn mcp_env_allowed(name: &str) -> bool {
+    const ALLOWED: &[&str] = &[
+        // Cross-platform essentials
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "TZ",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+        // Windows process/runtime essentials
+        "SYSTEMROOT",
+        "WINDIR",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "PATHEXT",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "USERNAME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "OS",
+    ];
+    ALLOWED.iter().any(|allowed| allowed.eq_ignore_ascii_case(name))
+}
+
+/// Give the child a minimal environment: only the whitelisted runtime variables above are
+/// inherited (never API keys, tokens, passwords, database URLs or other parent secrets),
+/// then the explicit `config.env` entries are applied verbatim.
 fn apply_env(cmd: &mut Command, extra: &HashMap<String, String>) {
     cmd.env_clear();
     for (name, value) in std::env::vars_os() {
-        if name.to_str().is_some_and(is_sensitive_env_var) {
+        if !name.to_str().is_some_and(mcp_env_allowed) {
             continue;
         }
         cmd.env(name, value);
@@ -424,26 +488,69 @@ impl StdioConnection {
     }
 
     async fn read_line(&mut self, server: &str) -> Result<String, McpError> {
-        let mut line = String::new();
-        let read = self.stdout.read_line(&mut line).await.map_err(|err| {
+        match read_line_bounded(&mut self.stdout, MAX_MCP_MESSAGE_BYTES, server).await {
+            Ok(Some(line)) => Ok(line),
+            Ok(None) => {
+                let mut message = format!("MCP server `{server}` closed stdout unexpectedly (EOF)");
+                match self.exit_detail().await {
+                    Some(detail) => message.push_str(&format!(" ({detail})")),
+                    None => message.push_str("; process not responding"),
+                }
+                Err(McpError::Transport(message))
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// Read one newline-terminated UTF-8 line with a hard byte cap. Returns `Ok(None)` on EOF
+/// before any byte was read; a partial trailing line at EOF is returned as a line.
+async fn read_line_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    server: &str,
+) -> Result<Option<String>, McpError> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let available = reader.fill_buf().await.map_err(|err| {
             McpError::Transport(format!("MCP server `{server}`: failed to read stdout: {err}"))
         })?;
-        if read == 0 {
-            let mut message = format!("MCP server `{server}` closed stdout unexpectedly (EOF)");
-            match self.exit_detail().await {
-                Some(detail) => message.push_str(&format!(" ({detail})")),
-                None => message.push_str("; process not responding"),
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
             }
-            return Err(McpError::Transport(message));
+            break;
         }
-        Ok(line)
+        let (consume, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(index) => (index + 1, true),
+            None => (available.len(), false),
+        };
+        if buf.len().saturating_add(consume) > max_bytes {
+            return Err(McpError::Protocol(format!(
+                "MCP server `{server}` sent a message exceeding the {max_bytes}-byte limit"
+            )));
+        }
+        buf.extend_from_slice(&available[..consume]);
+        reader.consume(consume);
+        if done {
+            break;
+        }
     }
+    String::from_utf8(buf).map(Some).map_err(|err| {
+        McpError::Protocol(format!("MCP server `{server}` sent invalid UTF-8 on stdout: {err}"))
+    })
 }
 
 #[async_trait]
 impl McpTransport for StdioTransport {
     async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
         let mut conn = self.conn.lock().await;
+        if conn.dead {
+            return Err(McpError::Transport(format!(
+                "MCP server `{}` connection was reset after a timeout; reconnect required",
+                self.server_name
+            )));
+        }
         let id = conn.next_id;
         conn.next_id = conn.next_id.saturating_add(1);
         let mut message = json!({"jsonrpc": "2.0", "id": id, "method": method});
@@ -501,6 +608,12 @@ impl McpTransport for StdioTransport {
 
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
         let mut conn = self.conn.lock().await;
+        if conn.dead {
+            return Err(McpError::Transport(format!(
+                "MCP server `{}` connection was reset after a timeout; reconnect required",
+                self.server_name
+            )));
+        }
         let mut message = json!({"jsonrpc": "2.0", "method": method});
         if let Some(params) = params {
             message["params"] = params;
@@ -510,7 +623,17 @@ impl McpTransport for StdioTransport {
 
     async fn close(&self) -> Result<(), McpError> {
         let mut conn = self.conn.lock().await;
+        conn.dead = true;
         crate::tools::bash::kill_process_tree(&mut conn.child);
+        Ok(())
+    }
+
+    async fn reset(&self) -> Result<(), McpError> {
+        let mut conn = self.conn.lock().await;
+        if !conn.dead {
+            conn.dead = true;
+            crate::tools::bash::kill_process_tree(&mut conn.child);
+        }
         Ok(())
     }
 }
@@ -539,7 +662,7 @@ impl McpClient {
         let result = client.request("initialize", Some(params)).await?;
         let initialize: InitializeResult = serde_json::from_value(result)
             .map_err(|err| McpError::Protocol(format!("invalid `initialize` result: {err}")))?;
-        client.transport.notify("notifications/initialized", None).await?;
+        client.notify("notifications/initialized", None).await?;
         client.initialize = initialize;
         Ok(client)
     }
@@ -589,6 +712,14 @@ impl McpClient {
         self.tools_list_version().map(|counter| counter.load(Ordering::SeqCst)).unwrap_or(0)
     }
 
+    /// Current `notifications/prompts/list_changed` counter value (`0` for stdio).
+    pub fn prompts_list_version_now(&self) -> u64 {
+        self.transport
+            .prompts_list_version()
+            .map(|counter| counter.load(Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+
     /// Result of the `initialize` request.
     pub fn initialize_result(&self) -> &InitializeResult {
         &self.initialize
@@ -619,7 +750,8 @@ impl McpClient {
         self.timeout_ms
     }
 
-    /// Send a raw JSON-RPC request, bounded by the configured timeout.
+    /// Send a raw JSON-RPC request, bounded by the configured timeout. On timeout the
+    /// transport is reset so a late response cannot pollute the next request.
     pub async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
         let timeout_ms = self.timeout_ms;
         let future = self.transport.request(method, params);
@@ -628,13 +760,28 @@ impl McpClient {
         }
         match tokio::time::timeout(Duration::from_millis(timeout_ms), future).await {
             Ok(result) => result,
-            Err(_) => Err(McpError::Timeout { method: method.to_string(), timeout_ms }),
+            Err(_) => {
+                let _ = self.transport.reset().await;
+                Err(McpError::Timeout { method: method.to_string(), timeout_ms })
+            }
         }
     }
 
-    /// Send a raw JSON-RPC notification.
+    /// Send a raw JSON-RPC notification, bounded by the configured timeout (a child whose
+    /// stdin pipe is full must never deadlock the connection).
     pub async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
-        self.transport.notify(method, params).await
+        let timeout_ms = self.timeout_ms;
+        let future = self.transport.notify(method, params);
+        if timeout_ms == 0 {
+            return future.await;
+        }
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), future).await {
+            Ok(result) => result,
+            Err(_) => {
+                let _ = self.transport.reset().await;
+                Err(McpError::Timeout { method: method.to_string(), timeout_ms })
+            }
+        }
     }
 
     /// Fetch the server's tools (`tools/list`, following `nextCursor` pagination). A server
@@ -949,6 +1096,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notify_times_out_and_resets_the_transport() {
+        struct SlowNotify {
+            reset: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait]
+        impl McpTransport for SlowNotify {
+            async fn request(&self, _method: &str, _params: Option<Value>) -> Result<Value, McpError> {
+                Ok(json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "slow-notify", "version": "1"}
+                }))
+            }
+            async fn notify(&self, _method: &str, _params: Option<Value>) -> Result<(), McpError> {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(())
+            }
+            async fn reset(&self) -> Result<(), McpError> {
+                self.reset.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let reset = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started = Instant::now();
+        let err = McpClient::connect(Arc::new(SlowNotify { reset: Arc::clone(&reset) }), 40)
+            .await
+            .err()
+            .expect("notify must time out");
+        assert!(
+            matches!(&err, McpError::Timeout { method, timeout_ms: 40 } if method == "notifications/initialized"),
+            "{err:?}"
+        );
+        assert!(reset.load(Ordering::SeqCst), "transport must be reset after notify timeout");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
     async fn resources_list_and_read_round_trip() {
         let fake = FakeTransport::new(|method, params| match method {
             "initialize" => Ok(initialize_result()),
@@ -989,5 +1175,146 @@ mod tests {
         let err = McpClient::connect_stdio(&empty, 100).await.err().unwrap();
         assert!(matches!(err, McpError::Transport(_)), "{err:?}");
         assert!(err.to_string().contains("missing `command`"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_enforces_byte_limit_and_handles_eof() {
+        let mut reader = BufReader::new(&b"short\nnext"[..]);
+        assert_eq!(
+            read_line_bounded(&mut reader, 64, "srv").await.unwrap().as_deref(),
+            Some("short\n")
+        );
+        assert_eq!(
+            read_line_bounded(&mut reader, 64, "srv").await.unwrap().as_deref(),
+            Some("next")
+        );
+        assert_eq!(read_line_bounded(&mut reader, 64, "srv").await.unwrap(), None);
+
+        let mut huge = BufReader::new(&b"0123456789abcdef\n"[..]);
+        let err = read_line_bounded(&mut huge, 8, "srv").await.unwrap_err();
+        assert!(matches!(err, McpError::Protocol(_)), "{err:?}");
+        assert!(err.to_string().contains("byte limit"), "{err}");
+
+        let mut invalid = BufReader::new(&[0xffu8, b'\n'][..]);
+        let err = read_line_bounded(&mut invalid, 64, "srv").await.unwrap_err();
+        assert!(matches!(err, McpError::Protocol(_)), "{err:?}");
+    }
+
+    #[test]
+    fn mcp_stdio_env_whitelist_excludes_secrets() {
+        for allowed in ["PATH", "HOME", "LANG", "SystemRoot", "APPDATA"] {
+            assert!(mcp_env_allowed(allowed), "{allowed} should be inherited");
+        }
+        for blocked in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+            "DATABASE_URL",
+            "REDIS_URL",
+            "MYSQL_PWD",
+            "PGPASSWORD",
+            "MY_PASSWORD",
+            "AUTH_TOKEN",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "HTTP_PROXY",
+            "OXSY_TEST_SECRET_X",
+        ] {
+            assert!(!mcp_env_allowed(blocked), "{blocked} must not be inherited by MCP stdio");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_stdio_env_applies_minimal_whitelist_and_explicit_env() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: unique test-only names guarded by ENV_LOCK.
+        unsafe {
+            std::env::set_var("OXSY_TEST_MCP_LEAK_PASSWORD", "should-not-leak");
+        }
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                // SAFETY: see above.
+                unsafe { std::env::remove_var("OXSY_TEST_MCP_LEAK_PASSWORD") };
+            }
+        }
+        let _guard = Guard;
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "env"]);
+        let extra = HashMap::from([("EXPLICIT_MCP_TOKEN".to_string(), "explicit-ok".to_string())]);
+        apply_env(&mut cmd, &extra);
+        let output = cmd.output().await.unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("EXPLICIT_MCP_TOKEN=explicit-ok"), "{text}");
+        assert!(text.contains("PATH="), "PATH must be inherited: {text}");
+        assert!(!text.contains("should-not-leak"), "secret leaked: {text}");
+        assert!(!text.contains("OXSY_TEST_MCP_LEAK_PASSWORD="), "{text}");
+        for line in text.lines() {
+            let name = line.split('=').next().unwrap_or("");
+            assert!(
+                mcp_env_allowed(name) || name == "EXPLICIT_MCP_TOKEN" || name == "PWD" || name == "SHLVL" || name == "_",
+                "unexpected inherited env var: {name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_timeout_resets_connection_and_rejects_stale_pipeline() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            eprintln!("skipping stdio timeout test: python3 is not available");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("oxsy-mcp-timeout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("slow_server.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if mid is None:
+        continue
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+            "serverInfo": {"name": "slow", "version": "1"}}}), flush=True)
+    elif method == "tools/list":
+        time.sleep(5)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"tools": []}}), flush=True)
+"#,
+        )
+        .unwrap();
+        let cfg = McpServerConfig::stdio("slow", "python3", vec![script.display().to_string()]);
+        let mut client = McpClient::connect_stdio(&cfg, 2_000).await.unwrap();
+        client.timeout_ms = 150;
+
+        let started = std::time::Instant::now();
+        let err = client.list_tools().await.unwrap_err();
+        assert!(matches!(err, McpError::Timeout { .. }), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(2), "timeout must fire promptly");
+
+        // The timed-out transport was reset: the next request fails fast instead of reading
+        // the late response or blocking on the old child.
+        let started = std::time::Instant::now();
+        let err = client.list_tools().await.unwrap_err();
+        assert!(matches!(err, McpError::Transport(_)), "{err:?}");
+        assert!(err.to_string().contains("reset after a timeout"), "{err}");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

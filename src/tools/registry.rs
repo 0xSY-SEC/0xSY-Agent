@@ -41,21 +41,24 @@ impl ToolRegistry {
         Self::default()
     }
 
-    /// Register a tool. Panics on a duplicate name: names are the model-facing contract and
-    /// must be unique.
+    /// Register a tool. A duplicate name is skipped with a warning (first registration wins)
+    /// so a misbehaving plugin/MCP server can never abort process startup with a panic.
     pub fn register(&mut self, tool: Arc<dyn Tool>) -> &mut Self {
         self.register_shared(tool);
         self
     }
 
     /// Register a tool through `&self` (interior mutability, for runtime / shared owners).
-    /// Panics on a duplicate name (same contract as [`Self::register`]); use
+    /// Duplicate names are skipped with a warning (the existing tool is kept); use
     /// [`Self::replace_mcp_server_tools`] for idempotent MCP server replacement.
     pub fn register_shared(&self, tool: Arc<dyn Tool>) {
         let mut tools = self.tools.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut index = self.index.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         let name = tool.name().to_string();
-        assert!(!index.contains_key(&name), "duplicate tool name registered: {name}");
+        if index.contains_key(&name) {
+            tracing::warn!(tool = %name, "duplicate tool name registered; keeping the existing tool");
+            return;
+        }
         index.insert(name, Arc::clone(&tool));
         tools.push(tool);
     }
@@ -160,15 +163,20 @@ impl ToolRegistry {
     ///   appended at the end if the server had no tools registered);
     /// * activation state of removed tools is dropped (kept for tools that still exist).
     pub fn replace_mcp_server_tools(&self, server: &str, new_tools: Vec<Arc<dyn Tool>>) {
-        let prefix = format!("mcp__{server}__");
+        let prefix = crate::mcp::tool::mcp_server_tool_prefix(server);
         let mut tools = self.tools.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut index = self.index.write().unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        // Deduplicate incoming tools by name, ignoring names owned by non-MCP/other tools.
+        // Deduplicate incoming tools by name, ignoring names owned by non-MCP/other tools or
+        // belonging to a different server prefix.
         let mut seen_new: HashSet<String> = HashSet::new();
         let mut incoming: Vec<Arc<dyn Tool>> = Vec::with_capacity(new_tools.len());
         for tool in new_tools {
             let name = tool.name().to_string();
+            if !name.starts_with(&prefix) {
+                tracing::warn!(server, tool = %name, "ignoring MCP tool whose name does not belong to the server prefix");
+                continue;
+            }
             if let Some(existing) = index.get(&name) {
                 if !existing.name().starts_with(&prefix) {
                     continue;
@@ -489,5 +497,44 @@ mod tests {
         registry.register_shared(Arc::new(EchoTool));
         assert_eq!(registry.len(), 1);
         assert!(registry.get("echo").is_some());
+    }
+
+    #[test]
+    fn duplicate_registration_is_skipped_without_panicking() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(EchoTool));
+        // Same name again: must not panic, and the first tool stays registered.
+        registry.register(Arc::new(Deferred { name: "echo", always_load: false }));
+        assert_eq!(registry.len(), 1);
+        assert_eq!(registry.names(), vec!["echo"]);
+        assert_eq!(registry.get("echo").unwrap().description(), "echo back");
+
+        // Registration through &self shares the same contract.
+        let shared = std::sync::Arc::new(ToolRegistry::new());
+        shared.register_shared(Arc::new(EchoTool));
+        shared.register_shared(Arc::new(Deferred { name: "echo", always_load: false }));
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared.get("echo").unwrap().description(), "echo back");
+    }
+
+    #[test]
+    fn replace_mcp_server_tools_dedups_incoming_and_uses_sanitized_prefix() {
+        let registry = std::sync::Arc::new(ToolRegistry::new());
+        registry.replace_mcp_server_tools(
+            "my server",
+            vec![
+                named_deferred("mcp__my_server__a"),
+                named_deferred("mcp__my_server__a"),
+                named_deferred("mcp__my_server__b"),
+                named_deferred("mcp__other__stray"),
+            ],
+        );
+        assert_eq!(registry.names(), vec!["mcp__my_server__a", "mcp__my_server__b"]);
+
+        // Replacing by the raw server name removes the sanitized-prefix tools.
+        registry.replace_mcp_server_tools("my server", vec![named_deferred("mcp__my_server__c")]);
+        assert_eq!(registry.names(), vec!["mcp__my_server__c"]);
+        registry.remove_mcp_server_tools("my server");
+        assert!(registry.is_empty());
     }
 }

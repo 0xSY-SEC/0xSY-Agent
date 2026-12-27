@@ -170,6 +170,9 @@ pub struct FetchFileSettings {
 #[serde(default)]
 pub struct FileSettings {
     pub model: Option<String>,
+    /// LLM provider family override (`"openai"` or `"anthropic"`); the `openai/` model
+    /// prefix still takes precedence. Resolved with normal user/project/env layering.
+    pub provider: Option<String>,
     /// OpenAI-compatible endpoint base URL (settings `openai_base_url`; `OPENAI_BASE_URL` wins).
     /// Independent of the Anthropic `base_url` / `ANTHROPIC_BASE_URL` channel.
     pub openai_base_url: Option<String>,
@@ -341,6 +344,10 @@ pub struct TrafficFileSettings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub model: String,
+    /// Resolved LLM provider family override (`"openai"` / `"anthropic"`), merged from
+    /// settings layers and `OXSY_PROVIDER`. `None` keeps the historical routing rules
+    /// (`openai/` model prefix, then env/settings, then Anthropic).
+    pub provider: Option<String>,
     /// Normalized reasoning effort level (`none` disables thinking; default `"none"`).
     pub reasoning_effort: Option<String>,
     pub max_turns: u32,
@@ -500,6 +507,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             model: DEFAULT_MODEL.to_string(),
+            provider: None,
             reasoning_effort: Some(DEFAULT_REASONING_EFFORT.to_string()),
             max_turns: DEFAULT_MAX_TURNS,
             bash_timeout_ms: DEFAULT_BASH_TIMEOUT_MS,
@@ -841,6 +849,21 @@ impl Config {
                     cfg.model = model.trim().to_string();
                 }
             }
+            if let Some(raw) = &layer.provider {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let norm = trimmed.to_ascii_lowercase();
+                    if norm == "openai" || norm == "anthropic" {
+                        cfg.provider = Some(norm);
+                    } else {
+                        return Err(ConfigError::InvalidSetting {
+                            key: "provider",
+                            value: raw.clone(),
+                            expected: "one of openai, anthropic",
+                        });
+                    }
+                }
+            }
             if let Some(raw) = &layer.reasoning_effort {
                 if !raw.trim().is_empty() {
                     let Some(level) = normalize_reasoning_effort(raw) else {
@@ -1146,6 +1169,14 @@ impl Config {
 
         if let Some(model) = env_str("OXSY_MODEL") {
             cfg.model = model;
+        }
+        if let Some(raw) = env_str("OXSY_PROVIDER") {
+            let norm = raw.trim().to_ascii_lowercase();
+            if norm == "openai" || norm == "anthropic" {
+                cfg.provider = Some(norm);
+            }
+            // Invalid OXSY_PROVIDER values are ignored for backward compatibility with the
+            // historical provider resolution (they fall through to the default provider).
         }
         if let Some(raw) = env_str("OXSY_REASONING_EFFORT") {
             let Some(level) = normalize_reasoning_effort(&raw) else {
@@ -1531,7 +1562,78 @@ impl Config {
             cfg.search_providers.entry("searxng".to_string()).or_default().api_key = Some(t);
         }
 
+        if cfg.llm_retry_base_ms > cfg.llm_retry_max_ms {
+            return Err(ConfigError::InvalidSetting {
+                key: "llm_retry_base_ms",
+                value: cfg.llm_retry_base_ms.to_string(),
+                expected: "<= llm_retry_max_ms",
+            });
+        }
+
         Ok(cfg)
+    }
+
+    /// Validate the invariants of an already-merged [`Config`] (used by the Web config API to
+    /// reject invalid on-disk settings before they are injected into the runtime).
+    pub fn validate_effective(&self) -> Result<(), ConfigError> {
+        validate_setting_min("max_turns", self.max_turns, 1, "a positive integer")?;
+        validate_setting_min(
+            "bash_timeout_ms",
+            self.bash_timeout_ms,
+            1,
+            "a positive integer (milliseconds)",
+        )?;
+        validate_setting_min("max_tokens", self.max_tokens, 1, "a positive integer")?;
+        validate_setting_min(
+            "max_result_size_chars",
+            self.max_result_size_chars,
+            MIN_MAX_RESULT_SIZE_CHARS,
+            "an integer >= 1000 (characters)",
+        )?;
+        validate_setting_min(
+            "auto_compact_threshold_tokens",
+            self.auto_compact_threshold_tokens,
+            MIN_AUTO_COMPACT_THRESHOLD_TOKENS,
+            "an integer >= 1000 (tokens)",
+        )?;
+        validate_setting_range(
+            "subagent_max_turns",
+            self.subagent_max_turns,
+            1,
+            MAX_SUBAGENT_MAX_TURNS,
+            "an integer between 1 and 500",
+        )?;
+        validate_setting_range(
+            "llm_max_retries",
+            self.llm_max_retries,
+            0,
+            MAX_LLM_MAX_RETRIES,
+            "an integer between 0 and 20",
+        )?;
+        if self.llm_retry_base_ms > self.llm_retry_max_ms {
+            return Err(ConfigError::InvalidSetting {
+                key: "llm_retry_base_ms",
+                value: self.llm_retry_base_ms.to_string(),
+                expected: "<= llm_retry_max_ms",
+            });
+        }
+        validate_setting_min(
+            "mcp_timeout_ms",
+            self.mcp_timeout_ms,
+            1,
+            "a positive integer (milliseconds)",
+        )?;
+        if let Some(provider) = &self.provider {
+            let norm = provider.trim().to_ascii_lowercase();
+            if norm != "openai" && norm != "anthropic" {
+                return Err(ConfigError::InvalidSetting {
+                    key: "provider",
+                    value: provider.clone(),
+                    expected: "one of openai, anthropic",
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2715,5 +2817,57 @@ mod tests {
         assert_eq!(cfg.microcompact_keep_tool_results, 0);
         assert_eq!(cfg.skill_listing_char_budget, 0);
         assert_eq!(cfg.async_task_wait_timeout_ms, 0);
+    }
+
+    #[test]
+    fn resolve_merges_provider_and_validates_retry_cross_field() {
+        let user: FileSettings = serde_json::from_str(r#"{"provider":"openai"}"#).unwrap();
+        let project: FileSettings =
+            serde_json::from_str(r#"{"provider":"anthropic","llm_retry_base_ms":900,"llm_retry_max_ms":100}"#)
+                .unwrap();
+        // Project beats user, and base > max is rejected by the cross-field check.
+        let err = Config::resolve(Path::new("/tmp"), Some(&user), Some(&project), |_| None)
+            .unwrap_err();
+        assert!(err.to_string().contains("llm_retry_base_ms"), "{err}");
+
+        let project_ok: FileSettings =
+            serde_json::from_str(r#"{"llm_retry_base_ms":50,"llm_retry_max_ms":500}"#).unwrap();
+        let cfg = Config::resolve(Path::new("/tmp"), Some(&user), Some(&project_ok), |_| None).unwrap();
+        assert_eq!(cfg.provider.as_deref(), Some("openai"));
+        // Env OXSY_PROVIDER beats file layers.
+        let cfg = Config::resolve(Path::new("/tmp"), Some(&user), Some(&project_ok), |name| {
+            (name == "OXSY_PROVIDER").then(|| "Anthropic".to_string())
+        })
+        .unwrap();
+        assert_eq!(cfg.provider.as_deref(), Some("anthropic"));
+        // Invalid provider value in a layer is rejected.
+        let bad: FileSettings = serde_json::from_str(r#"{"provider":"gemini"}"#).unwrap();
+        let err = Config::resolve(Path::new("/tmp"), Some(&bad), None, |_| None).unwrap_err();
+        assert!(err.to_string().contains("provider"), "{err}");
+        // Invalid OXSY_PROVIDER env is ignored for backward compatibility.
+        let cfg = Config::resolve(Path::new("/tmp"), None, None, |name| {
+            (name == "OXSY_PROVIDER").then(|| "bogus".to_string())
+        })
+        .unwrap();
+        assert!(cfg.provider.is_none());
+
+        // validate_effective rejects invalid effective values including retry ordering.
+        let mut invalid = Config::default();
+        invalid.max_turns = 0;
+        assert!(invalid.validate_effective().is_err());
+        let mut invalid = Config::default();
+        invalid.bash_timeout_ms = 0;
+        assert!(invalid.validate_effective().is_err());
+        let mut invalid = Config::default();
+        invalid.max_tokens = -1;
+        assert!(invalid.validate_effective().is_err());
+        let mut invalid = Config::default();
+        invalid.llm_retry_base_ms = 5_000;
+        invalid.llm_retry_max_ms = 100;
+        assert!(invalid.validate_effective().is_err());
+        let mut invalid = Config::default();
+        invalid.provider = Some("bogus".into());
+        assert!(invalid.validate_effective().is_err());
+        assert!(Config::default().validate_effective().is_ok());
     }
 }

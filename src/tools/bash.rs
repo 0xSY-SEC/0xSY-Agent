@@ -43,9 +43,44 @@ const SUMMARY_COMMAND_MAX_CHARS: usize = 80;
 
 /// Environment variable that disables the child environment filter when set to `1`.
 pub const KEEP_ENV_VAR: &str = "OXSY_BASH_KEEP_ENV";
-/// Case-insensitive substrings that mark an environment variable name as sensitive
-/// (design doc §5.8: strip `*KEY*` / `*SECRET*` / `*TOKEN*` by default).
-const SENSITIVE_ENV_MARKERS: [&str; 3] = ["KEY", "SECRET", "TOKEN"];
+/// Case-insensitive substrings that mark an environment variable name as sensitive.
+/// Covers API keys / tokens / secrets (design doc §5.8) plus passwords, credentials, auth
+/// material, cookies/sessions and database/connection URLs that commonly embed passwords
+/// (`DATABASE_URL`, `REDIS_URL`, `postgres://user:pass@host`, ...).
+const SENSITIVE_ENV_MARKERS: [&str; 12] = [
+    "KEY",
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "AUTH",
+    "COOKIE",
+    "SESSION",
+    "DATABASE_URL",
+    "REDIS_URL",
+    "CONNECTION_STRING",
+];
+/// Additional sensitive substrings that only match as a suffix/whole name so ordinary
+/// variables like `PWD` / `OLDPWD` are kept while `MYSQL_PWD` is stripped.
+const SENSITIVE_ENV_SUFFIXES: [&str; 2] = ["_PWD", "_DSN"];
+/// Exact names (case-insensitive) treated as sensitive even though they contain none of the
+/// markers above.
+const SENSITIVE_ENV_EXACT: [&str; 13] = [
+    "DSN",
+    "PGPASSFILE",
+    "MONGO_URL",
+    "MONGO_URI",
+    "MONGODB_URI",
+    "MYSQL_URL",
+    "POSTGRES_URL",
+    "POSTGRESQL_URL",
+    "DB_URL",
+    "PROXY_URL",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+];
 
 const BASH_DESCRIPTION: &str = "Run a shell command in the working directory. \
 On Unix the command runs as `bash -lc <command>`; on Windows as `cmd /C <command>`. \
@@ -484,12 +519,20 @@ fn build_command(
     Ok(cmd)
 }
 
-/// Whether an environment variable name looks sensitive: its name contains `KEY`, `SECRET`
-/// or `TOKEN` (case-insensitive). Examples: `ANTHROPIC_API_KEY`, `GITHUB_TOKEN`,
-/// `MY_SECRET`; `PATH`, `HOME` and `OXSY_MODEL` are kept.
+/// Whether an environment variable name looks sensitive (case-insensitive). Matches names
+/// containing `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `AUTH`,
+/// `COOKIE`, `SESSION`, `DATABASE_URL`, `REDIS_URL` or `CONNECTION_STRING`, names ending in
+/// `_PWD` / `_DSN` (e.g. `MYSQL_PWD`), and exact connection/proxy variables such as `DSN`
+/// or `MONGO_URL`. `PATH`, `HOME`, `PWD`, `OXSY_MODEL` and `ANTHROPIC_BASE_URL` are kept.
 pub fn is_sensitive_env_var(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    SENSITIVE_ENV_MARKERS.iter().any(|marker| upper.contains(marker))
+    if SENSITIVE_ENV_MARKERS.iter().any(|marker| upper.contains(marker)) {
+        return true;
+    }
+    if SENSITIVE_ENV_SUFFIXES.iter().any(|suffix| upper.ends_with(suffix)) {
+        return true;
+    }
+    SENSITIVE_ENV_EXACT.iter().any(|exact| upper == *exact)
 }
 
 /// Whether a value of `OXSY_BASH_KEEP_ENV` disables the environment filter (only `1` does).
@@ -925,10 +968,33 @@ mod tests {
             "MONKEY",
             "keyboard",
             "SECRETS",
+            "DB_PASSWORD",
+            "MYSQL_PASSWD",
+            "PGPASSWORD",
+            "MYSQL_PWD",
+            "DATABASE_URL",
+            "REDIS_URL",
+            "AWS_CREDENTIALS",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "BASIC_AUTH",
+            "SESSION_COOKIE",
+            "DSN",
+            "MONGO_URL",
+            "SOME_API_CONNECTION_STRING",
         ] {
             assert!(is_sensitive_env_var(name), "{name} should be treated as sensitive");
         }
-        for name in ["PATH", "HOME", "OXSY_MODEL", "OXSY_BASH_KEEP_ENV", "ANTHROPIC_BASE_URL", "LANG"] {
+        for name in [
+            "PATH",
+            "HOME",
+            "PWD",
+            "OLDPWD",
+            "OXSY_MODEL",
+            "OXSY_BASH_KEEP_ENV",
+            "ANTHROPIC_BASE_URL",
+            "LANG",
+            "TERM",
+        ] {
             assert!(!is_sensitive_env_var(name), "{name} should be kept");
         }
     }

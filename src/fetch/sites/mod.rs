@@ -19,6 +19,8 @@ pub struct SiteContext {
     pub arxiv_api_base: String,
     /// Optional cache used by GitHub API ETag revalidation (`gh:<url>` keys).
     pub cache: Option<PageCache>,
+    /// Project/session isolation scope for dedicated-parser cache keys (set by `FetchEngine`).
+    pub cache_scope: Option<String>,
     /// Test-only switch that allows jina remote reader requests against 127.0.0.1 mock servers.
     pub allow_remote_for_local_test: bool,
     /// Optional `web_fetch` traffic recorder set by `FetchEngine` for site-parser HTTP calls.
@@ -49,6 +51,7 @@ impl SiteContext {
             arxiv_html_base: env_or("OXSY_ARXIV_BASE", "https://arxiv.org"),
             arxiv_api_base: env_or("OXSY_ARXIV_API_BASE", "https://export.arxiv.org"),
             cache: None,
+            cache_scope: None,
             allow_remote_for_local_test: false,
             traffic: None,
             policy: None,

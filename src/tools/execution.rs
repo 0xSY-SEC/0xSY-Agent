@@ -29,6 +29,11 @@ use uuid::Uuid;
 /// Maximum accepted size of one image's base64 payload (~4 MB). Larger images are dropped
 /// and a note is appended to the text result instead of blowing up the request/history.
 pub const MAX_TOOL_IMAGE_BASE64_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of inline images kept in one tool result. A malicious MCP server returning
+/// many multi-megabyte images would otherwise build a huge request body (e.g. 100 × 3.9 MB).
+pub const MAX_TOOL_IMAGES_PER_RESULT: usize = 10;
+/// Maximum total base64 payload size of all inline images kept in one tool result (~16 MB).
+pub const MAX_TOOL_IMAGES_TOTAL_BASE64_BYTES: usize = 16 * 1024 * 1024;
 
 /// Everything one tool call needs from the agent context: the tool context (cwd, timeouts,
 /// result budget, output dir) plus the permission and hook policy.
@@ -180,25 +185,51 @@ async fn execute_tool_inner(
     ToolExecutionOutcome { content, is_error, summary, duration_ms: 0, images }
 }
 
-/// Drop images whose base64 payload exceeds [`MAX_TOOL_IMAGE_BASE64_BYTES`] and note the
-/// omission in the text result. Returns the kept images.
+/// Enforce per-image, per-result count and total-size limits on inline images. Omitted
+/// images are reported in the text result so the model knows why they are missing.
 fn enforce_image_limits(images: Vec<ToolImage>, content: &mut String) -> Vec<ToolImage> {
-    let mut kept = Vec::with_capacity(images.len());
-    let mut omitted = 0usize;
+    let mut kept = Vec::with_capacity(images.len().min(MAX_TOOL_IMAGES_PER_RESULT));
+    let mut omitted_large = 0usize;
+    let mut omitted_count = 0usize;
+    let mut omitted_total = 0usize;
+    let mut total_bytes = 0usize;
     for image in images {
         if image.data_base64.len() > MAX_TOOL_IMAGE_BASE64_BYTES {
-            omitted += 1;
-        } else {
-            kept.push(image);
+            omitted_large += 1;
+            continue;
         }
+        if kept.len() >= MAX_TOOL_IMAGES_PER_RESULT {
+            omitted_count += 1;
+            continue;
+        }
+        if total_bytes.saturating_add(image.data_base64.len()) > MAX_TOOL_IMAGES_TOTAL_BASE64_BYTES {
+            omitted_total += 1;
+            continue;
+        }
+        total_bytes += image.data_base64.len();
+        kept.push(image);
     }
-    if omitted > 0 {
+    let mut notes: Vec<String> = Vec::new();
+    if omitted_large > 0 {
+        notes.push(format!(
+            "[{omitted_large} image(s) too large and omitted: 图片过大已省略]"
+        ));
+    }
+    if omitted_count > 0 {
+        notes.push(format!(
+            "[{omitted_count} image(s) omitted: per-result image limit of {MAX_TOOL_IMAGES_PER_RESULT} reached]"
+        ));
+    }
+    if omitted_total > 0 {
+        notes.push(format!(
+            "[{omitted_total} image(s) omitted: total inline image size limit reached]"
+        ));
+    }
+    for note in notes {
         if !content.is_empty() && !content.ends_with('\n') {
             content.push('\n');
         }
-        content.push_str(&format!(
-            "[{omitted} image(s) too large and omitted: 图片过大已省略]"
-        ));
+        content.push_str(&note);
     }
     kept
 }
@@ -834,6 +865,28 @@ mod tests {
         );
         assert_eq!(kept.len(), 1);
         assert_eq!(content, "ok");
+    }
+
+    #[test]
+    fn image_count_and_total_size_are_capped_per_result() {
+        // 100 small images: only MAX_TOOL_IMAGES_PER_RESULT are kept.
+        let images: Vec<ToolImage> = (0..100)
+            .map(|i| ToolImage::new("image/png", format!("data-{i}")))
+            .collect();
+        let mut content = "many".to_string();
+        let kept = enforce_image_limits(images, &mut content);
+        assert_eq!(kept.len(), MAX_TOOL_IMAGES_PER_RESULT);
+        assert_eq!(kept[0].data_base64, "data-0");
+        assert!(content.contains("per-result image limit of 10 reached"), "{content}");
+
+        // Large images hit the total size cap before the count cap (4 × 4 MB = 16 MB kept,
+        // the fifth is omitted for total size).
+        let big = "B".repeat(MAX_TOOL_IMAGE_BASE64_BYTES);
+        let images: Vec<ToolImage> = (0..5).map(|_| ToolImage::new("image/png", big.clone())).collect();
+        let mut content = String::new();
+        let kept = enforce_image_limits(images, &mut content);
+        assert_eq!(kept.len(), 4, "total inline image budget should keep four 4MB images");
+        assert!(content.contains("total inline image size limit reached"), "{content}");
     }
 
     #[tokio::test]

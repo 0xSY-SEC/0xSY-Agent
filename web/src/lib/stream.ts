@@ -130,12 +130,12 @@ function appendAssistantText(
   runId?: number,
 ): TimelineItem[] {
   const last = items[items.length - 1];
-  // Never merge across run generations: an auto-continue run has no user bubble separating it.
-  if (last && last.kind === "assistant_text" && last.runId === runId) {
+  // Never merge across run generations or turns: a turn that interleaves thinking with text
+  // (`text A → thinking → text B`) produces separate blocks and must not concatenate them.
+  if (last && last.kind === "assistant_text" && last.runId === runId && (last.turn ?? 0) === turn) {
     const updated: AssistantTextItem = {
       ...last,
       text: merge ? mergeText(last.text, text) : last.text + text,
-      turn: last.turn ?? turn,
     };
     const next = items.slice();
     next[next.length - 1] = updated;
@@ -145,6 +145,66 @@ function appendAssistantText(
     ...items,
     { kind: "assistant_text", id: nextId("text"), text, turn, ...(runId !== undefined ? { runId } : {}) },
   ];
+}
+
+/**
+ * Reconcile the live assistant text blocks of one turn with the canonical full turn text from
+ * `assistant_message`. A turn can interleave text and thinking (`text A → thinking → text B`),
+ * so overwriting the last block with the full text would duplicate `A`. Align the full text
+ * against the existing blocks in order instead: append a missing tail, or canonicalize a
+ * single block after a reconnect that only delivered a suffix.
+ */
+function alignAssistantTurnText(items: TimelineItem[], fullText: string, turn: number, runId: number): TimelineItem[] {
+  const indices: number[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (item.kind === "assistant_text" && item.runId === runId && (item.turn ?? 0) === turn) indices.push(i);
+  }
+  if (indices.length === 0) {
+    return [...items, { kind: "assistant_text", id: nextId("text"), text: fullText, turn, runId }];
+  }
+  const blocks = indices.map((index) => items[index] as AssistantTextItem);
+  const combined = blocks.map((block) => block.text).join("");
+  if (combined === fullText) return items;
+  // Normal streaming case: canonical text extends exactly what deltas already produced.
+  if (fullText.startsWith(combined)) {
+    const tail = fullText.slice(combined.length);
+    if (!tail) return items;
+    const next = items.slice();
+    const lastIndex = indices[indices.length - 1];
+    const lastBlock = next[lastIndex] as AssistantTextItem;
+    next[lastIndex] = { ...lastBlock, text: lastBlock.text + tail };
+    return next;
+  }
+  if (indices.length === 1) {
+    // Single block: authoritative full text replaces any partial / suffix-only delta text.
+    const next = items.slice();
+    next[indices[0]] = { ...blocks[0], text: fullText };
+    return next;
+  }
+  // Multiple blocks after a reconnect: align from the end using the last block's suffix.
+  const lastBlock = blocks[blocks.length - 1];
+  if (lastBlock.text && fullText.endsWith(lastBlock.text)) {
+    const prefix = fullText.slice(0, fullText.length - lastBlock.text.length);
+    const next = items.slice();
+    // Earlier blocks together cover `prefix`; keep the first block for it and clear the
+    // intermediate text blocks so no segment is rendered twice around the interleaved thinking.
+    const firstIndex = indices[0];
+    next[firstIndex] = { ...(next[firstIndex] as AssistantTextItem), text: prefix };
+    for (let k = 1; k < indices.length - 1; k += 1) {
+      const idx = indices[k];
+      next[idx] = { ...(next[idx] as AssistantTextItem), text: "" };
+    }
+    return next;
+  }
+  // Fallback: keep the full canonical text in the first block and clear the rest (never duplicate).
+  const next = items.slice();
+  next[indices[0]] = { ...(next[indices[0]] as AssistantTextItem), text: fullText };
+  for (let k = 1; k < indices.length; k += 1) {
+    const idx = indices[k];
+    next[idx] = { ...(next[idx] as AssistantTextItem), text: "" };
+  }
+  return next;
 }
 
 function findToolIndex(items: TimelineItem[], id: string): number {
@@ -255,15 +315,29 @@ function finalizeStreaming(items: TimelineItem[]): TimelineItem[] {
 
 /** End streaming on top-level thinking items of the current run (optionally scoped to one turn). */
 function stopTurnThinking(items: TimelineItem[], turn: number, runId: number): TimelineItem[] {
-  let changed = false;
-  const next = items.map((item) => {
-    if (item.kind !== "thinking" || !item.streaming) return item;
-    if (item.runId !== runId) return item;
-    if (turn !== 0 && item.turn !== undefined && item.turn !== turn) return item;
-    changed = true;
-    return { ...item, streaming: false };
-  });
-  return changed ? next : items;
+  // Fast path (called for every text_delta): only the trailing text blocks of the current run +
+  // turn (and at most a handful of current-run streaming thinking blocks) can be affected, so
+  // walk backwards instead of mapping the entire (possibly very long) timeline on every token.
+  let index = items.length - 1;
+  while (index >= 0) {
+    const item = items[index];
+    if (item.kind === "assistant_text" && item.runId === runId && (item.turn ?? 0) === turn) {
+      index -= 1;
+      continue;
+    }
+    if (item.kind === "thinking" && item.streaming) {
+      if (item.runId !== runId) return items;
+      if (turn !== 0 && item.turn !== undefined && item.turn !== turn) {
+        index -= 1;
+        continue;
+      }
+      const next = items.slice();
+      next[index] = { ...item, streaming: false };
+      return next;
+    }
+    return items;
+  }
+  return items;
 }
 
 /** Place a new thinking item before any trailing assistant text of the same run + turn. */
@@ -308,15 +382,6 @@ function findLiveThinkingIndex(items: TimelineItem[], turn: number, runId: numbe
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const item = items[i];
     if (item.kind === "thinking" && item.live && item.runId === runId && item.turn === turn) return i;
-  }
-  return -1;
-}
-
-/** Find the live assistant text block of the current run generation + turn (never history). */
-function findLiveAssistantTextIndex(items: TimelineItem[], turn: number, runId: number): number {
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    const item = items[i];
-    if (item.kind === "assistant_text" && item.runId === runId && (item.turn ?? 0) === turn) return i;
   }
   return -1;
 }
@@ -540,15 +605,31 @@ interface DeliverUserOptions {
   viaQueue: boolean;
   /** Append a delivered bubble when no local optimistic bubble matches (user_message only). */
   appendIfMissing: boolean;
+  /** Optional image attachments carried by the event (kept on restored / appended bubbles). */
+  images?: string[];
+}
+
+/** Pull an optional `images: string[]` field off an SSE event without widening the typed union. */
+function extractEventImages(event: unknown): string[] | undefined {
+  if (!isRecord(event) || !Array.isArray(event.images)) return undefined;
+  const images = event.images.filter((value): value is string => typeof value === "string" && value.length > 0);
+  return images.length > 0 ? images : undefined;
 }
 
 function deliverUserBubble(items: TimelineItem[], opts: DeliverUserOptions): TimelineItem[] {
-  const { clientId, text, viaQueue, appendIfMissing } = opts;
+  const { clientId, text, viaQueue, appendIfMissing, images } = opts;
   const markDelivered = (index: number): TimelineItem[] => {
     const current = items[index] as UserItem;
     const queuedDelivery = viaQueue || Boolean(current.queuedDelivery);
-    if (current.status === "delivered" && Boolean(current.queuedDelivery) === queuedDelivery) return items;
-    const updated: UserItem = { ...current, status: "delivered", queuedDelivery };
+    const needsImages = Boolean(images && images.length > 0 && !(current.images && current.images.length > 0));
+    if (current.status === "delivered" && Boolean(current.queuedDelivery) === queuedDelivery && !needsImages)
+      return items;
+    const updated: UserItem = {
+      ...current,
+      status: "delivered",
+      queuedDelivery,
+      ...(needsImages && images ? { images } : {}),
+    };
     return [...items.slice(0, index), updated, ...items.slice(index + 1)];
   };
 
@@ -558,19 +639,17 @@ function deliverUserBubble(items: TimelineItem[], opts: DeliverUserOptions): Tim
     if (index >= 0) return markDelivered(index);
   }
   if (text !== undefined) {
-    // 2. Fallback: oldest pending optimistic bubble with the same text (FIFO).
+    // 2. Fallback: oldest pending optimistic bubble with the same text (FIFO). Each `user_message`
+    // event is a distinct delivery, so an already-delivered bubble with the same text (e.g. an
+    // earlier "继续") must never swallow a new one — only pending optimistic bubbles match here.
     const pending = items.findIndex(
       (item) => item.kind === "user" && item.status !== undefined && item.status !== "delivered" && item.text === text,
     );
     if (pending >= 0) return markDelivered(pending);
-    // 3. Already-delivered optimistic bubble with the same text → duplicate event, no-op.
-    const delivered = items.findIndex(
-      (item) => item.kind === "user" && item.status === "delivered" && item.text === text,
-    );
-    if (delivered >= 0) return items;
   }
   if (!appendIfMissing || !text?.trim()) return items;
-  // 4. No local bubble (e.g. sent from another tab): append a delivered user bubble.
+  // 3. No local bubble (sent from another tab, or a queued message restored after a refresh):
+  // append a delivered bubble, preserving any image attachments carried by the event.
   return [
     ...items,
     {
@@ -580,6 +659,7 @@ function deliverUserBubble(items: TimelineItem[], opts: DeliverUserOptions): Tim
       status: "delivered",
       queuedDelivery: viaQueue,
       ...(clientId ? { clientId } : {}),
+      ...(images && images.length > 0 ? { images } : {}),
     },
   ];
 }
@@ -595,8 +675,9 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
       // Keep the existing timeline; only demote previous runs' live markers and reset per-run state.
       const clientId = typeof event.client_id === "string" && event.client_id ? event.client_id : undefined;
       const viaQueue = event.trigger === "continuation" || event.trigger === "auto_continue";
+      const images = extractEventImages(event);
       const delivered = clientId
-        ? deliverUserBubble(state.items, { clientId, viaQueue, appendIfMissing: false })
+        ? deliverUserBubble(state.items, { clientId, viaQueue, appendIfMissing: false, images })
         : state.items;
       return {
         ...state,
@@ -615,7 +696,11 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
       // net for older backends that still publish it as a `user_message` event).
       if (isContinuePromptText(text)) return state;
       const clientId = typeof event.client_id === "string" && event.client_id ? event.client_id : undefined;
-      const items = deliverUserBubble(state.items, { clientId, text, viaQueue: true, appendIfMissing: true });
+      // Only inbox-queued deliveries (`source: "queued"`) earn the 已送达 badge; other sources
+      // are ordinary delivered messages.
+      const viaQueue = event.source === "queued";
+      const images = extractEventImages(event);
+      const items = deliverUserBubble(state.items, { clientId, text, viaQueue, appendIfMissing: true, images });
       return items === state.items ? state : { ...state, items };
     }
 
@@ -690,25 +775,7 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
       }
       items = stopTurnThinking(items, turn, state.runId);
       if (text) {
-        const liveText = findLiveAssistantTextIndex(items, turn, state.runId);
-        if (liveText >= 0) {
-          // Canonical text is authoritative for the live turn: replace any partial delta prefix
-          // (identical in the normal stream, restores pre-refresh content after a reconnect).
-          const prev = items[liveText] as AssistantTextItem;
-          if (prev.text !== text) {
-            const updated: AssistantTextItem = { ...prev, text };
-            items = [...items.slice(0, liveText), updated, ...items.slice(liveText + 1)];
-          }
-        } else {
-          // Non-streaming gateway, or deltas were recorded without a surviving live item
-          // (e.g. a history reset raced the stream): append the canonical text for this turn.
-          const last = items[items.length - 1];
-          if (last && last.kind === "assistant_text" && last.runId === state.runId && (last.turn ?? 0) === turn) {
-            items = appendAssistantText(items, text, true, turn, state.runId);
-          } else {
-            items = [...items, { kind: "assistant_text", id: nextId("text"), text, turn, runId: state.runId }];
-          }
-        }
+        items = alignAssistantTurnText(items, text, turn, state.runId);
       }
       const usage = normalizeUsage(event.usage) ?? state.usage;
       let phase: Phase = state.phase;
@@ -1010,6 +1077,59 @@ export function coalesceDeltaEvents(events: SseEvent[]): SseEvent[] {
   return out;
 }
 
+/**
+ * Keep local optimistic user bubbles (those with a `status`) that the authoritative history does
+ * not contain yet — sending/queued messages, a delivered message whose transcript write has not
+ * landed, or a failed send — in their original relative order after the history items. History
+ * bubbles are matched FIFO by exact text, then by prefix (attachment messages append `[附件]`
+ * notes to the stored text).
+ */
+function mergeReconciledItems(history: TimelineItem[], local: TimelineItem[]): TimelineItem[] {
+  const historyUserIndices: number[] = [];
+  for (let i = 0; i < history.length; i += 1) {
+    const item = history[i];
+    if (item.kind === "user" && item.status === undefined) historyUserIndices.push(i);
+  }
+  const used = new Set<number>();
+  const pending: UserItem[] = [];
+  for (const item of local) {
+    if (item.kind !== "user" || item.status === undefined) continue;
+    let matched = -1;
+    for (const idx of historyUserIndices) {
+      if (used.has(idx)) continue;
+      if ((history[idx] as UserItem).text === item.text) {
+        matched = idx;
+        break;
+      }
+    }
+    const trimmed = item.text.trim();
+    if (matched < 0 && trimmed) {
+      for (const idx of historyUserIndices) {
+        if (used.has(idx)) continue;
+        if ((history[idx] as UserItem).text.startsWith(trimmed)) {
+          matched = idx;
+          break;
+        }
+      }
+    }
+    if (matched < 0 && !trimmed) {
+      // Attachment-only optimistic bubbles have empty text; the backend stores them as
+      // `请查看附件…` (plus `[附件]` notes for non-inline files).
+      for (const idx of historyUserIndices) {
+        if (used.has(idx)) continue;
+        if ((history[idx] as UserItem).text.trim().startsWith("请查看附件")) {
+          matched = idx;
+          break;
+        }
+      }
+    }
+    if (matched >= 0) used.add(matched);
+    else pending.push(item);
+  }
+  if (pending.length === 0) return history;
+  return [...history, ...pending];
+}
+
 function applyEvents(state: RunState, events: SseEvent[]): RunState {
   let next = state;
   for (const event of coalesceDeltaEvents(events)) next = applyEvent(next, event);
@@ -1021,14 +1141,11 @@ export function runReducer(state: RunState, action: RunAction): RunState {
     case "reset":
       return { ...initialRunState, items: action.items };
     case "reconcile": {
-      // Authoritative server history after a resumed run settles; keep only optimistic user
-      // bubbles the server has not confirmed yet (sending / queued).
-      const pending = state.items.filter(
-        (item): item is UserItem => item.kind === "user" && (item.status === "sending" || item.status === "queued"),
-      );
+      // Authoritative server history after a resumed run / SSE reset settles; keep local
+      // optimistic user bubbles the server has not confirmed or persisted yet, in order.
       return {
         ...state,
-        items: [...action.items, ...pending],
+        items: mergeReconciledItems(action.items, state.items),
         phase: "idle",
         cancelledNoted: false,
         deltaTurns: [],

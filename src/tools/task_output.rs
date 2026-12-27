@@ -115,6 +115,22 @@ fn registry<'a>(ctx: &'a ToolContext) -> Result<&'a TaskRegistry, ToolError> {
         .ok_or_else(|| ToolError::new("task_output: task registry is not available"))
 }
 
+/// Whether the calling agent is the root/main agent (mirrors `update_plan` / `send_message`).
+/// Fork children inherit the parent's exact tool array, so the tool must reject them in code.
+fn caller_is_main(ctx: &ToolContext) -> bool {
+    let depth = ctx
+        .parent_agent
+        .as_ref()
+        .map(|parent| parent.agent_depth)
+        .unwrap_or(0);
+    let caller_ok = ctx
+        .caller_id
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(|id| id.is_empty() || id == "main");
+    depth == 0 && caller_ok
+}
+
 /// Render a task state for the model: status always, plus result / error / progress.
 pub(crate) fn format_task_output(task: &TaskState) -> String {
     let mut out = String::new();
@@ -213,14 +229,16 @@ pub(crate) fn utf8_complete_prefix_len(buf: &[u8]) -> usize {
     good
 }
 
-fn read_file_slice(path: &Path, offset: u64, limit_bytes: u64) -> (u64, u64, String) {
+fn read_file_slice(path: &Path, offset: u64, limit_bytes: u64, terminal: bool) -> (u64, u64, String) {
     let Ok(mut file) = std::fs::File::open(path) else {
         return (0, offset, String::new());
     };
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let start = offset.min(file_len);
+    // A log that was truncated/replaced underneath the cursor must not silently skip the
+    // new content: restart from the beginning when the offset is past the current EOF.
+    let start = if offset > file_len { 0 } else { offset };
     if start >= file_len {
-        return (file_len, start, String::new());
+        return (file_len, file_len, String::new());
     }
     if file.seek(SeekFrom::Start(start)).is_err() {
         return (file_len, start, String::new());
@@ -230,14 +248,24 @@ fn read_file_slice(path: &Path, offset: u64, limit_bytes: u64) -> (u64, u64, Str
         return (file_len, start, String::new());
     }
     let valid = utf8_complete_prefix_len(&buf);
-    let text = String::from_utf8_lossy(&buf[..valid]).into_owned();
-    (file_len, start + valid as u64, text)
+    let mut text = String::from_utf8_lossy(&buf[..valid]).into_owned();
+    let mut next_offset = start + valid as u64;
+    // At a terminal EOF the tail may be an incomplete/invalid UTF-8 sequence (binary output):
+    // emit it lossily and advance the cursor to the file length so `eof` can become true
+    // instead of leaving the model stuck re-reading an empty slice forever.
+    let reached_eof = start + buf.len() as u64 >= file_len;
+    if terminal && reached_eof && valid < buf.len() {
+        text.push_str(&String::from_utf8_lossy(&buf[valid..]));
+        next_offset = file_len;
+    }
+    (file_len, next_offset, text)
 }
 
 /// Read one non-blocking incremental slice of a Bash task's log file starting at `offset`.
 pub(crate) fn read_bash_log_once(task: &TaskState, offset: u64, limit_bytes: u64) -> BashLogSlice {
     let limit = limit_bytes.clamp(MIN_BASH_LIMIT_BYTES, MAX_BASH_LIMIT_BYTES);
-    let (file_len, next_offset, text) = read_file_slice(&task.output_file, offset, limit);
+    let (file_len, next_offset, text) =
+        read_file_slice(&task.output_file, offset, limit, task.status.is_terminal());
     BashLogSlice { text, next_offset, file_len, status: task.status }
 }
 
@@ -335,6 +363,11 @@ impl Tool for TaskOutputTool {
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
         let parsed = parse_input(&input).map_err(ToolError::new)?;
+        if !caller_is_main(ctx) {
+            return Err(ToolError::new(
+                "task_output: only the main agent can inspect background task output",
+            ));
+        }
         let registry = registry(ctx)?;
         let initial = registry.get(&parsed.task_id).ok_or_else(|| {
             ToolError::new(format!("task_output: unknown task id `{}`", parsed.task_id))
@@ -919,5 +952,64 @@ mod tests {
         assert_eq!(value["status"], "failed");
         assert_eq!(value["exit_code"], 7);
         assert_eq!(value["command"], "echo bad-news; exit 7");
+    }
+
+    #[tokio::test]
+    async fn fork_child_caller_cannot_read_task_output() {
+        let tool = TaskOutputTool::new();
+        let (mut ctx, registry) = ctx_with_registry();
+        let mut task = running_task("a-fork-target", "child job");
+        task.status = TaskStatus::Completed;
+        task.result = Some("secret result".into());
+        registry.register(task);
+        ctx.caller_id = Some("aforkchild".to_string());
+        let err = tool
+            .call(serde_json::json!({"task_id": "a-fork-target", "block": false}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("only the main agent"), "{}", err.message);
+    }
+
+    #[test]
+    fn terminal_log_with_incomplete_utf8_tail_reaches_eof() {
+        let dir = std::env::temp_dir().join(format!("oxsy-task-output-utf8-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("partial.log");
+        // "ok" followed by the first two bytes of a 3-byte UTF-8 character.
+        std::fs::write(&log, [b'o', b'k', 0xE4, 0xB8]).unwrap();
+        let mut task = TaskState::new_bash("utf8", "cmd", &dir, "desc", &log);
+        task.status = TaskStatus::Completed;
+
+        let slice = read_bash_log_once(&task, 0, 1024);
+        assert_eq!(slice.file_len, 4);
+        assert_eq!(slice.next_offset, 4, "cursor must advance to file length at terminal EOF");
+        assert!(slice.is_eof(), "eof must become true despite the incomplete UTF-8 tail");
+        assert!(slice.text.starts_with("ok"), "{:?}", slice.text);
+        assert!(slice.text.contains('\u{FFFD}'), "incomplete tail rendered lossily: {:?}", slice.text);
+
+        // While running, the incomplete tail is still held back for the next read.
+        let mut running = task.clone();
+        running.status = TaskStatus::Running;
+        let slice = read_bash_log_once(&running, 0, 1024);
+        assert_eq!(slice.next_offset, 2);
+        assert!(!slice.is_eof());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offset_past_eof_after_log_truncation_restarts_from_zero() {
+        let dir = std::env::temp_dir().join(format!("oxsy-task-output-trunc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("trunc.log");
+        std::fs::write(&log, b"fresh content").unwrap();
+        let mut task = TaskState::new_bash("trunc", "cmd", &dir, "desc", &log);
+        task.status = TaskStatus::Completed;
+
+        let slice = read_bash_log_once(&task, 9_999, 1024);
+        assert_eq!(slice.text, "fresh content");
+        assert_eq!(slice.next_offset, "fresh content".len() as u64);
+        assert!(slice.is_eof());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

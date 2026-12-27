@@ -468,6 +468,102 @@ async fn all_cooling_candidates_probe_with_warning_and_limit_validation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anti_hijack_only_is_reported_as_failure_not_clean_empty() {
+    // Exa ignores the domain filter (rejected), parallel fails with 500. The search must
+    // report an error instead of an is_error=false empty list, and exa must not be tripped.
+    let server = start_mock(|path, _h, _b| {
+        if path.contains("exa") {
+            let urls: Vec<String> = (0..5).map(|i| format!("https://offtopic{i}.example.org/p")).collect();
+            let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+            let inner = json!({"results": refs.iter().map(|u| json!({"title": "other", "url": u, "text": "body"})).collect::<Vec<_>>()}).to_string();
+            (200, "application/json", mcp_body(&inner))
+        } else {
+            (500, "text/plain", "boom".into())
+        }
+    })
+    .await;
+
+    let mut cfg = mocked_base_cfg();
+    cfg.search_priority = vec!["exa".into(), "parallel".into()];
+    set_base(&mut cfg, "exa", server.url("/exa"), None);
+    set_base(&mut cfg, "parallel", server.url("/parallel"), None);
+
+    let engine = engine_with(test_client(), HealthStore::new(None));
+    let mut o = opts("something");
+    o.domains = vec!["x.com".into()];
+    let err = engine.search(&cfg, o).await.unwrap_err();
+    assert!(err.contains("all search providers failed"), "{err}");
+    assert!(err.contains("domain filter ignored"), "attempt should note the rejection: {err}");
+    assert!(engine.health().cooldown("exa").is_none(), "anti-hijack must not trip the breaker");
+}
+
+/// Start a TCP listener that accepts connections and never sends a response; used to model
+/// a hanging provider without blocking any runtime worker thread.
+async fn start_hanging_server() -> (String, JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overall_timeout_after_clean_empty_returns_empty_and_records_timeout_strike() {
+    let empty_server = start_mock(|_path, _h, _b| {
+        (200, "application/json", mcp_body("{\"results\":[]}"))
+    })
+    .await;
+    let (hang_base, hang_handle) = start_hanging_server().await;
+
+    let mut cfg = mocked_base_cfg();
+    cfg.search_priority = vec!["exa".into(), "parallel".into()];
+    set_base(&mut cfg, "exa", empty_server.url("/exa"), None);
+    set_base(&mut cfg, "parallel", format!("{hang_base}/parallel"), None);
+
+    // Generous deadline so the fast empty provider reliably completes before it fires.
+    let engine = engine_with(test_client(), HealthStore::new(None)).with_overall_timeout_ms(800);
+    let res = engine.search(&cfg, opts("timeout after empty")).await.unwrap();
+    assert!(res.hits.is_empty(), "clean empty from exa must win over the timeout: {:?}", res.hits);
+    assert!(
+        res.attempts.iter().any(|a| a.contains("exa: ok (0 results)")),
+        "attempts: {:?}",
+        res.attempts
+    );
+    assert_eq!(
+        engine.health().strikes("parallel"),
+        1,
+        "provider dropped by the overall timeout must accrue a timeout strike"
+    );
+    assert!(engine.health().cooldown("parallel").is_none(), "first strike does not cool down yet");
+    hang_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overall_timeout_without_empty_is_error_and_trips_breaker_after_two_strikes() {
+    let (hang_base, hang_handle) = start_hanging_server().await;
+    let mut cfg = mocked_base_cfg();
+    set_base(&mut cfg, "exa", format!("{hang_base}/exa"), None);
+
+    let engine = engine_with(test_client(), HealthStore::new(None)).with_overall_timeout_ms(100);
+    let mut o = opts("hang");
+    o.provider = Some("exa".into());
+    let err = engine.search(&cfg, o.clone()).await.unwrap_err();
+    assert!(err.contains("search timed out after 100ms"), "{err}");
+    assert!(err.contains("in-flight: exa"), "{err}");
+    assert_eq!(engine.health().strikes("exa"), 1);
+
+    // A second timeout in the same window trips the breaker for the hanging provider.
+    let _ = engine.search(&cfg, o).await.unwrap_err();
+    assert_eq!(engine.health().strikes("exa"), 2);
+    assert!(engine.health().cooldown("exa").is_some(), "repeated overall timeouts should cool down");
+    hang_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyed_rest_adapters_hit_mock_endpoints_with_expected_params() {
     let server = start_mock(|path, headers, body| {
         if path == "/tavily" {

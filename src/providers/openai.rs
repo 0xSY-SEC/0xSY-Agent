@@ -6,9 +6,9 @@
 //! [`super::llm::LlmClient`], so `agent_loop`, compaction and subagents consume it unchanged.
 
 use super::llm::{
-    CANCELLED_REQUEST_ERROR, LlmError, LlmProvider, LlmRetryConfig, LlmRetryNotice, LlmTurnRequest,
-    LlmTurnResponse, MAX_RETRY_AFTER_MS, RETRY_PHASE_FALLBACK, RETRY_PHASE_RETRY, ReplayGuard,
-    RetrySleepFn, TextCallback, ThinkingCallback, is_cancel_requested, record_success,
+    CANCELLED_REQUEST_ERROR, LlmError, LlmFactory, LlmProvider, LlmRetryConfig, LlmRetryNotice,
+    LlmTurnRequest, LlmTurnResponse, MAX_RETRY_AFTER_MS, RETRY_PHASE_FALLBACK, RETRY_PHASE_RETRY,
+    ReplayGuard, RetrySleepFn, TextCallback, ThinkingCallback, is_cancel_requested, record_success,
     sleep_with_cancel, wait_for_cancel,
 };
 use crate::config::Config;
@@ -27,6 +27,10 @@ pub const OPENAI_MODEL_PREFIX: &str = "openai/";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 /// Maximum response body bytes read for error previews.
 const ERROR_BODY_READ_CAP: usize = 16 * 1024;
+/// Maximum bytes accepted for a non-streaming JSON response body.
+pub const MAX_JSON_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum bytes accepted for one streamed SSE response (protects against runaway gateways).
+pub const MAX_SSE_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum characters of response body included in error messages.
 const ERROR_BODY_DISPLAY_CHARS: usize = 500;
 /// Connect timeout for OpenAI HTTP clients.
@@ -610,7 +614,7 @@ impl StreamAccumulator {
         on_text: &mut (dyn FnMut(&str) + Send),
         on_thinking: &mut (dyn FnMut(&str) + Send),
         progress: &mut StreamProgress,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, ChunkError> {
         let trimmed = data.trim();
         if trimmed.is_empty() {
             return Ok(false);
@@ -623,8 +627,10 @@ impl StreamAccumulator {
             // Ignore non-JSON keep-alive / heartbeat payloads.
             return Ok(false);
         }
-        let value: Value = serde_json::from_str(trimmed)
-            .map_err(|err| format!("failed to decode OpenAI SSE chunk JSON: {err}"))?;
+        let value: Value = serde_json::from_str(trimmed).map_err(|err| ChunkError {
+            reason: format!("failed to decode OpenAI SSE chunk JSON: {err}"),
+            retryable: false,
+        })?;
 
         if value.get("choices").is_none() {
             if let Some(error) = value.get("error") {
@@ -633,10 +639,14 @@ impl StreamAccumulator {
                     .and_then(Value::as_str)
                     .map(str::to_string)
                     .unwrap_or_else(|| error.to_string());
-                return Err(format!(
-                    "OpenAI stream returned an error event: {}",
-                    truncate_for_error(&msg)
-                ));
+                let retryable = is_retryable_stream_error(error, &msg);
+                return Err(ChunkError {
+                    reason: format!(
+                        "OpenAI stream returned an error event: {}",
+                        truncate_for_error(&msg)
+                    ),
+                    retryable,
+                });
             }
         }
 
@@ -979,6 +989,47 @@ struct AttemptFailure {
     progress: StreamProgress,
 }
 
+/// Error raised while decoding one SSE data payload (malformed JSON or an in-stream error).
+#[derive(Debug)]
+struct ChunkError {
+    reason: String,
+    retryable: bool,
+}
+
+/// Whether an in-stream `{"error": ...}` frame is worth retrying. Business errors such as
+/// `invalid_request_error` / `authentication_error` returned with HTTP 200 must fail fast
+/// instead of re-sending through every retry and fallback model.
+fn is_retryable_stream_error(error: &Value, message: &str) -> bool {
+    let kind = error
+        .get("type")
+        .and_then(Value::as_str)
+        .or_else(|| error.get("code").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match kind.as_str() {
+        "invalid_request_error"
+        | "authentication_error"
+        | "permission_error"
+        | "not_found_error"
+        | "invalid_api_key"
+        | "context_length_exceeded"
+        | "content_policy_violation"
+        | "bad_request" => false,
+        "rate_limit_error" | "server_error" | "overloaded_error" | "api_error" | "timeout"
+        | "temporarily_unavailable" => true,
+        _ => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("overloaded")
+                || lower.contains("rate limit")
+                || lower.contains("temporarily")
+                || lower.contains("timeout")
+                || lower.contains("try again")
+                || lower.contains("service unavailable")
+        }
+    }
+}
+
 fn is_retryable_status(status: u16, body_preview: &str) -> bool {
     match status {
         400 | 401 | 403 | 404 | 422 => false,
@@ -992,9 +1043,73 @@ fn is_retryable_send_error(err: &reqwest::Error) -> bool {
 }
 
 fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    // Prefer the explicit millisecond header used by several OpenAI-compatible gateways.
+    if let Some(raw) = headers.get("retry-after-ms").and_then(|value| value.to_str().ok()) {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            return Some(ms.min(MAX_RETRY_AFTER_MS));
+        }
+    }
     let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
-    let seconds: u64 = raw.parse().ok()?;
-    Some(seconds.saturating_mul(1_000).min(MAX_RETRY_AFTER_MS))
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return Some(seconds.saturating_mul(1_000).min(MAX_RETRY_AFTER_MS));
+    }
+    // HTTP-date form (RFC 7231 IMF-fixdate, e.g. `Wed, 21 Oct 2015 07:28:00 GMT`).
+    parse_http_date_ms(raw)
+}
+
+/// Parse an IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into milliseconds from now, clamped
+/// to [`MAX_RETRY_AFTER_MS`]. Returns `None` for malformed or already-past dates.
+fn parse_http_date_ms(raw: &str) -> Option<u64> {
+    // Strip the optional weekday prefix (`Wed,`).
+    let rest = raw.split_once(',').map(|(_, rest)| rest).unwrap_or(raw).trim();
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    let day: i64 = parts[0].parse().ok()?;
+    let month = match parts[1].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    let mut time_parts = parts[3].split(':');
+    let hour: i64 = time_parts.next()?.parse().ok()?;
+    let minute: i64 = time_parts.next()?.parse().ok()?;
+    let second: i64 = time_parts.next()?.parse().ok()?;
+    if time_parts.next().is_some()
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    // Days since 1970-01-01 (Howard Hinnant's civil-from-days inverse).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let target = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis() as i64;
+    let delta_ms = target.saturating_mul(1_000).saturating_sub(now);
+    if delta_ms <= 0 {
+        return None;
+    }
+    Some((delta_ms as u64).min(MAX_RETRY_AFTER_MS))
 }
 
 fn compute_retry_delay_ms(
@@ -1052,6 +1167,11 @@ pub struct OpenAiClient {
     sleep: RetrySleepFn,
     /// Idle timeout while waiting for the next stream chunk.
     stream_idle_timeout: Duration,
+    /// Config snapshot used to route fallback candidates to their own protocol provider
+    /// (`None` for manually constructed test clients without a config).
+    base_cfg: Option<Config>,
+    /// Builds a provider for one fallback candidate model (fallbacks disabled).
+    router: Option<LlmFactory>,
 }
 
 impl OpenAiClient {
@@ -1068,6 +1188,9 @@ impl OpenAiClient {
         let (base_url, api_key) =
             resolve_openai_config(cfg, &|name| std::env::var(name).ok())?;
         let http = build_openai_http_client()?;
+        let mut base_cfg = cfg.clone();
+        base_cfg.llm_fallback_models.clear();
+        let router_cfg = base_cfg.clone();
         Ok(Self {
             http,
             base_url,
@@ -1077,6 +1200,10 @@ impl OpenAiClient {
             retry: LlmRetryConfig::from_config(cfg),
             sleep,
             stream_idle_timeout: OPENAI_STREAM_IDLE_TIMEOUT,
+            base_cfg: Some(base_cfg),
+            router: Some(Arc::new(move |model: &str| {
+                crate::providers::routed_provider_for_model(&router_cfg, model)
+            })),
         })
     }
 
@@ -1120,6 +1247,8 @@ impl OpenAiClient {
             retry,
             sleep,
             stream_idle_timeout: OPENAI_STREAM_IDLE_TIMEOUT,
+            base_cfg: None,
+            router: None,
         }
     }
 
@@ -1216,9 +1345,21 @@ impl OpenAiClient {
         let current = self.current_model();
         let mut model_chain = vec![current];
         for candidate in &self.retry.fallback_models {
-            let candidate = strip_openai_prefix(candidate);
-            if !candidate.is_empty() && !model_chain.iter().any(|m| m == &candidate) {
-                model_chain.push(candidate);
+            let candidate = candidate.trim();
+            if candidate.is_empty() {
+                continue;
+            }
+            let request_model = strip_openai_prefix(candidate);
+            if request_model.is_empty() {
+                continue;
+            }
+            // Keep the original candidate string so protocol routing sees the `openai/`
+            // prefix; dedupe on the request model name actually sent to OpenAI.
+            if !model_chain
+                .iter()
+                .any(|m| strip_openai_prefix(m) == request_model)
+            {
+                model_chain.push(candidate.to_string());
             }
         }
         let fallback_count = model_chain.len().saturating_sub(1);
@@ -1229,17 +1370,18 @@ impl OpenAiClient {
             if is_cancel_requested(cancel.as_ref()) {
                 return Err(LlmError::new(CANCELLED_REQUEST_ERROR));
             }
+            let request_model = strip_openai_prefix(model);
             if model_index > 0 {
                 let notice = LlmRetryNotice {
                     attempt: model_index as u32,
                     max_attempts: fallback_count as u32,
                     delay_ms: 0,
                     reason: last_error.message.clone(),
-                    model: model.clone(),
+                    model: request_model.clone(),
                     phase: RETRY_PHASE_FALLBACK.to_string(),
                 };
                 tracing::warn!(
-                    model = %model,
+                    model = %request_model,
                     attempt = notice.attempt,
                     max_attempts = notice.max_attempts,
                     reason = %notice.reason,
@@ -1247,6 +1389,81 @@ impl OpenAiClient {
                 );
                 if let Some(callback) = on_retry.as_deref_mut() {
                     callback(&notice);
+                }
+            }
+
+            // fallback candidate that belongs to another protocol (e.g. a Claude model
+            // while this client talks OpenAI): build the routed provider and run the turn on it.
+            if model_index > 0
+                && let Some(routed) = self.routed_fallback_provider(model)
+            {
+                match routed {
+                    Err(err) => {
+                        last_error = LlmError::new(format!(
+                            "cannot build provider for fallback model `{model}`: {err}"
+                        ));
+                        continue;
+                    }
+                    Ok(provider) => {
+                        let routed_emitted = AtomicBool::new(false);
+                        replay.begin_attempt();
+                        let result = {
+                            let provider_ref: &dyn LlmProvider = provider.as_ref();
+                            let mut retry_forward = |notice: &LlmRetryNotice| {
+                                if let Some(callback) = on_retry.as_deref_mut() {
+                                    callback(notice);
+                                }
+                            };
+                            let mut guarded_text = |delta: &str| {
+                                let forwarded = replay.accept_text(delta);
+                                if !forwarded.is_empty() {
+                                    routed_emitted.store(true, Ordering::SeqCst);
+                                    on_text(&forwarded);
+                                }
+                            };
+                            let mut guarded_thinking = |delta: &str| {
+                                let forwarded = replay.accept_thinking(delta);
+                                if !forwarded.is_empty() {
+                                    routed_emitted.store(true, Ordering::SeqCst);
+                                    on_thinking(&forwarded);
+                                }
+                            };
+                            let request = LlmTurnRequest {
+                                system,
+                                messages,
+                                tools: tools.clone(),
+                                reasoning_effort,
+                                on_retry: Some(&mut retry_forward),
+                                usage,
+                            };
+                            provider_ref
+                                .stream_turn_cancellable(
+                                    request,
+                                    &mut guarded_text,
+                                    &mut guarded_thinking,
+                                    cancel.clone(),
+                                )
+                                .await
+                        };
+                        if is_cancel_requested(cancel.as_ref()) {
+                            return Err(LlmError::new(CANCELLED_REQUEST_ERROR));
+                        }
+                        match result {
+                            Ok(mut response) => {
+                                response.effective_model = model.clone();
+                                return Ok(response);
+                            }
+                            Err(err) => {
+                                if routed_emitted.load(Ordering::SeqCst)
+                                    && !self.retry.retry_mid_stream
+                                {
+                                    return Err(err);
+                                }
+                                last_error = err;
+                                continue;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1271,7 +1488,7 @@ impl OpenAiClient {
                         }
                     };
                     self.attempt_stream(
-                        model,
+                        &request_model,
                         system,
                         messages,
                         &tools,
@@ -1296,11 +1513,11 @@ impl OpenAiClient {
                                 max_attempts: 1,
                                 delay_ms: 0,
                                 reason: "empty completion response".to_string(),
-                                model: model.clone(),
+                                model: request_model.clone(),
                                 phase: RETRY_PHASE_RETRY.to_string(),
                             };
                             tracing::warn!(
-                                model = %model,
+                                model = %request_model,
                                 reason = %notice.reason,
                                 "OpenAI LLM returned an empty completion; retrying once"
                             );
@@ -1311,7 +1528,11 @@ impl OpenAiClient {
                         }
                         // Never write a fallback model (or upstream response metadata) back
                         // into `self.model`; the client may be shared across Web sessions.
-                        response.effective_model = model.clone();
+                        response.effective_model = if model_index == 0 {
+                            request_model.clone()
+                        } else {
+                            model.clone()
+                        };
                         response.provider = "openai".to_string();
                         record_success(
                             usage,
@@ -1349,11 +1570,11 @@ impl OpenAiClient {
                             max_attempts: self.retry.max_retries as u32,
                             delay_ms,
                             reason: failure.reason.clone(),
-                            model: model.clone(),
+                            model: request_model.clone(),
                             phase: RETRY_PHASE_RETRY.to_string(),
                         };
                         tracing::warn!(
-                            model = %model,
+                            model = %request_model,
                             attempt = notice.attempt,
                             max_attempts = notice.max_attempts,
                             delay_ms,
@@ -1371,6 +1592,37 @@ impl OpenAiClient {
             }
         }
         Err(last_error)
+    }
+
+    /// When `model` clearly belongs to another provider protocol than this OpenAI client
+    /// (for example a Claude model while the configured main model uses OpenAI), return the
+    /// routed provider for it. `openai/...` and plain OpenAI-style model ids keep using this
+    /// client (`None`).
+    fn routed_fallback_provider(
+        &self,
+        model: &str,
+    ) -> Option<Result<Arc<dyn LlmProvider>, LlmError>> {
+        if model.trim().starts_with(OPENAI_MODEL_PREFIX) {
+            return None;
+        }
+        let cfg = self.base_cfg.as_ref()?;
+        let mut scoped = cfg.clone();
+        scoped.model = model.trim().to_string();
+        if crate::providers::provider_kind_for_config(&scoped)
+            != crate::providers::ProviderKind::Anthropic
+        {
+            return None;
+        }
+        let normalized = scoped.model.to_ascii_lowercase();
+        let explicitly_anthropic = cfg.provider.as_deref() == Some("anthropic");
+        let looks_anthropic = normalized.starts_with("claude") || normalized.contains("claude-");
+        if !explicitly_anthropic && !looks_anthropic {
+            // Plain OpenAI-compatible names (e.g. `gpt-4o-mini`) stay on the OpenAI client
+            // when the main model was routed to OpenAI by its `openai/` prefix.
+            return None;
+        }
+        let router = self.router.as_ref()?;
+        Some(router(model))
     }
 
     async fn attempt_stream(
@@ -1392,7 +1644,7 @@ impl OpenAiClient {
             model,
             self.max_tokens,
             system,
-            messages,
+            &crate::providers::normalize_request_messages(messages),
             tools,
             reasoning_effort,
         );
@@ -1514,7 +1766,19 @@ impl OpenAiClient {
                 },
             };
             match chunk {
-                Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+                Ok(Some(chunk)) => {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_JSON_RESPONSE_BYTES {
+                        return Err(AttemptFailure {
+                            reason: format!(
+                                "OpenAI JSON response exceeded the {MAX_JSON_RESPONSE_BYTES}-byte limit"
+                            ),
+                            retryable: false,
+                            retry_after_ms: None,
+                            progress: StreamProgress::default(),
+                        });
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
                 Ok(None) => break,
                 Err(err) => {
                     return Err(AttemptFailure {
@@ -1528,7 +1792,7 @@ impl OpenAiClient {
         }
         let value: Value = serde_json::from_slice(&bytes).map_err(|err| AttemptFailure {
             reason: format!("failed to decode OpenAI JSON response: {err}"),
-            retryable: true,
+            retryable: false,
             retry_after_ms: None,
             progress: StreamProgress::default(),
         })?;
@@ -1554,6 +1818,7 @@ impl OpenAiClient {
         let mut decoder = SseDecoder::new();
         let mut acc = StreamAccumulator::new(model);
         let mut progress = StreamProgress::default();
+        let mut total_bytes: usize = 0;
 
         loop {
             if is_cancel_requested(cancel) {
@@ -1581,10 +1846,10 @@ impl OpenAiClient {
                         match acc.apply_data(&data, &mut *on_text, &mut *on_thinking, &mut progress) {
                             Ok(true) => return finish_sse_accumulator(acc, progress),
                             Ok(false) => {}
-                            Err(reason) => {
+                            Err(err) => {
                                 return Err(AttemptFailure {
-                                    reason,
-                                    retryable: true,
+                                    reason: err.reason,
+                                    retryable: err.retryable,
                                     retry_after_ms: None,
                                     progress,
                                 });
@@ -1602,6 +1867,17 @@ impl OpenAiClient {
                     });
                 }
             };
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > MAX_SSE_RESPONSE_BYTES {
+                return Err(AttemptFailure {
+                    reason: format!(
+                        "OpenAI streamed response exceeded the {MAX_SSE_RESPONSE_BYTES}-byte limit"
+                    ),
+                    retryable: false,
+                    retry_after_ms: None,
+                    progress,
+                });
+            }
 
             for data in decoder.push(&chunk) {
                 if is_cancel_requested(cancel) {
@@ -1610,10 +1886,10 @@ impl OpenAiClient {
                 match acc.apply_data(&data, &mut *on_text, &mut *on_thinking, &mut progress) {
                     Ok(true) => return finish_sse_accumulator(acc, progress),
                     Ok(false) => {}
-                    Err(reason) => {
+                    Err(err) => {
                         return Err(AttemptFailure {
-                            reason,
-                            retryable: true,
+                            reason: err.reason,
+                            retryable: err.retryable,
                             retry_after_ms: None,
                             progress,
                         });
@@ -3594,5 +3870,189 @@ mod tests {
         // A failed turn (non-retryable 400) records nothing.
         assert!(run_turn_with_usage(&client, &messages, Some(&meta)).await.0.is_err());
         assert_eq!(store.query_all(&crate::usage::UsageFilter::default()).len(), 1);
+    }
+
+    #[test]
+    fn retry_after_supports_ms_header_and_http_date() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after-ms", HeaderValue::from_static("1500"));
+        assert_eq!(parse_retry_after_ms(&headers), Some(1_500));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("2"));
+        assert_eq!(parse_retry_after_ms(&headers), Some(2_000));
+
+        // HTTP-date far in the future is clamped to MAX_RETRY_AFTER_MS.
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("Wed, 21 Oct 2099 07:28:00 GMT"));
+        assert_eq!(parse_retry_after_ms(&headers), Some(MAX_RETRY_AFTER_MS));
+
+        // Past HTTP-date / malformed / unknown values are ignored.
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"));
+        assert_eq!(parse_retry_after_ms(&headers), None);
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("not a date"));
+        assert_eq!(parse_retry_after_ms(&headers), None);
+    }
+
+    #[tokio::test]
+    async fn http_stream_error_frame_business_error_is_not_retried() {
+        let error_sse = format!(
+            "data: {}\n\n",
+            json!({"error": {"type": "invalid_request_error", "message": "bad model"}})
+        );
+        let server = spawn_mock_server(move |_idx, _b| MockResponse::sse(error_sse.clone())).await;
+        let (sleep, delays) = instant_sleep();
+        let client = test_openai_client(
+            &server,
+            "openai/mock-main",
+            "k",
+            3,
+            vec!["openai/backup"],
+            sleep,
+        );
+        let messages = vec![MessageParam::user("hi")];
+        let (result, _t, _th, notices) = run_turn(&client, &messages, Vec::new(), None).await;
+        let err = match result {
+            Ok(_) => panic!("invalid_request_error frame must fail"),
+            Err(err) => err,
+        };
+        assert!(err.message.contains("error event"), "{}", err.message);
+        assert!(err.message.contains("bad model"), "{}", err.message);
+        assert!(notices.is_empty(), "business error must not retry or fallback: {notices:?}");
+        assert!(delays.lock().unwrap().is_empty());
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn http_stream_error_frame_transient_error_is_retried() {
+        let error_sse = format!(
+            "data: {}\n\n",
+            json!({"error": {"type": "rate_limit_error", "message": "slow down"}})
+        );
+        let ok_sse = text_sse_string(&["recovered"], 2, 1);
+        let server = spawn_mock_server(move |idx, _b| {
+            if idx == 0 {
+                MockResponse::sse(error_sse.clone())
+            } else {
+                MockResponse::sse(ok_sse.clone())
+            }
+        })
+        .await;
+        let (sleep, _) = instant_sleep();
+        let client = test_openai_client(&server, "openai/mock-main", "k", 1, vec![], sleep);
+        let messages = vec![MessageParam::user("hi")];
+        let (result, text, _th, notices) = run_turn(&client, &messages, Vec::new(), None).await;
+        assert_eq!(text, "recovered");
+        assert!(result.is_ok());
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].phase, RETRY_PHASE_RETRY);
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn http_malformed_sse_chunk_and_json_body_fail_without_retrying() {
+        // Malformed SSE JSON chunk: non-retryable.
+        let server = spawn_mock_server(|_idx, _b| MockResponse::sse("data: {not json}\n\n".into())).await;
+        let (sleep, _) = instant_sleep();
+        let client = test_openai_client(&server, "openai/mock-main", "k", 2, vec!["openai/backup"], sleep);
+        let messages = vec![MessageParam::user("hi")];
+        let (result, _t, _th, notices) = run_turn(&client, &messages, Vec::new(), None).await;
+        assert!(result.is_err());
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+
+        // Malformed non-streaming JSON body: non-retryable.
+        let server = spawn_mock_server(|_idx, _b| MockResponse {
+            status: 200,
+            content_type: "application/json".into(),
+            extra_headers: Vec::new(),
+            body: "{broken json".into(),
+            splits: Vec::new(),
+            truncated: false,
+            delay_before_body: Duration::ZERO,
+        })
+        .await;
+        let (sleep, _) = instant_sleep();
+        let client = test_openai_client(&server, "openai/mock-main", "k", 2, vec![], sleep);
+        let (result, _t, _th, notices) = run_turn(&client, &messages, Vec::new(), None).await;
+        let err = match result {
+            Ok(_) => panic!("broken JSON body must fail"),
+            Err(err) => err,
+        };
+        assert!(err.message.contains("failed to decode OpenAI JSON response"), "{}", err.message);
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn http_json_response_body_cap_is_enforced() {
+        let big_body = format!("{{\"pad\":\"{}\"}}", "a".repeat(MAX_JSON_RESPONSE_BYTES));
+        let server = spawn_mock_server(move |_idx, _b| MockResponse {
+            status: 200,
+            content_type: "application/json".into(),
+            extra_headers: Vec::new(),
+            body: big_body.clone(),
+            splits: Vec::new(),
+            truncated: false,
+            delay_before_body: Duration::ZERO,
+        })
+        .await;
+        let (sleep, _) = instant_sleep();
+        let client = test_openai_client(&server, "openai/mock-main", "k", 0, vec![], sleep);
+        let messages = vec![MessageParam::user("hi")];
+        let (result, _t, _th, _notices) = run_turn(&client, &messages, Vec::new(), None).await;
+        let err = match result {
+            Ok(_) => panic!("oversized JSON response must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.message.contains("exceeded"), "{}", err.message);
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn wire_request_moves_user_context_meta_to_trailing_user_message() {
+        use crate::context::user_context::UserContext;
+        let server = spawn_mock_server(move |_idx, _b| {
+            MockResponse::sse(text_sse_string(&["ok"], 1, 1))
+        })
+        .await;
+        let (sleep, _) = instant_sleep();
+        let client = test_openai_client(&server, "openai/mock-main", "k", 0, vec![], sleep);
+        let meta = UserContext::date_only("2026-12-21").meta_message();
+        let messages = vec![meta, MessageParam::user("hello")];
+        let (result, _t, _th, _notices) = run_turn(&client, &messages, Vec::new(), None).await;
+        assert!(result.is_ok());
+        let reqs = server.requests.lock().unwrap();
+        let body_messages = reqs[0].body["messages"].as_array().unwrap();
+        // system + one user (no consecutive user messages, no leading meta message).
+        assert_eq!(body_messages.len(), 2, "{body_messages:?}");
+        assert_eq!(body_messages[0]["role"], "system");
+        assert_eq!(body_messages[1]["role"], "user");
+        let user_text = body_messages[1]["content"].as_str().unwrap_or_default();
+        assert!(user_text.starts_with("hello"), "{user_text}");
+        assert!(user_text.contains("# currentDate"), "{user_text}");
+    }
+
+    #[tokio::test]
+    async fn routed_fallback_provider_routes_claude_models_to_anthropic() {
+        let cfg = Config {
+            model: "openai/main".into(),
+            base_url: Some("http://127.0.0.1:1".into()),
+            api_key: Some("sk-ant-test".into()),
+            openai_base_url: Some("http://127.0.0.1:9/v1".into()),
+            openai_api_key: Some("sk-openai-test".into()),
+            ..Config::default()
+        };
+        let client = OpenAiClient::from_config_with_sleep(&cfg, instant_sleep().0).unwrap();
+        // A plain Claude model resolves to Anthropic → routed provider is built.
+        let routed = client.routed_fallback_provider("claude-sonnet-5");
+        assert!(matches!(routed, Some(Ok(_))), "claude fallback must route to Anthropic");
+        // openai/ and plain OpenAI-style candidates stay on this OpenAI client.
+        assert!(client.routed_fallback_provider("openai/gpt-4o").is_none());
+        assert!(client.routed_fallback_provider("gpt-4o-mini").is_none());
     }
 }

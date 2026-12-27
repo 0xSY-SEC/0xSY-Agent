@@ -208,7 +208,7 @@ export function McpServerCard({ server, busyAction = null, onReconnect, onToggle
               onClick={() => void handleCopyTarget()}
               aria-label="复制服务器地址或命令"
               title="复制"
-              className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              className="relative mt-0.5 flex size-7 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors after:absolute after:-inset-1 after:content-[''] hover:bg-accent hover:text-foreground"
             >
               {copiedTarget ? <Check className="size-3.5 text-emerald-600" /> : <Copy className="size-3.5" />}
             </button>

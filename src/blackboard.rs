@@ -14,10 +14,10 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum number of entries kept on one session blackboard.
@@ -48,6 +48,36 @@ pub fn with_blackboard_lock<T>(f: impl FnOnce() -> T) -> T {
     let _guard = BLACKBOARD_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f()
+}
+
+/// Run `f` while holding a per-session blackboard lock. Mutations of different sessions do not
+/// block each other (unlike the process-wide [`BLACKBOARD_LOCK`]); locks are kept in a weak
+/// map so idle sessions are reclaimed automatically. The tool runs these closures on Tokio's
+/// blocking pool so file I/O never blocks an async worker thread.
+pub fn with_session_blackboard_lock<T>(
+    session_dir: &Path,
+    session_id: &str,
+    f: impl FnOnce() -> T,
+) -> T {
+    static SESSION_LOCKS: OnceLock<Mutex<HashMap<(PathBuf, String), Weak<Mutex<()>>>>> =
+        OnceLock::new();
+    let key = (session_dir.to_path_buf(), session_id.to_string());
+    let lock = {
+        let mut map = SESSION_LOCKS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            existing
+        } else {
+            let new_lock = Arc::new(Mutex::new(()));
+            map.insert(key, Arc::downgrade(&new_lock));
+            new_lock
+        }
+    };
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     f()
 }
 
@@ -221,9 +251,47 @@ pub fn load_blackboard(session_dir: &Path, session_id: &str) -> Blackboard {
         }
         Err(err) => {
             tracing::warn!(session_id, %err, "ignoring corrupt session blackboard file");
-            Blackboard::default()
+            // Keep the polling generation monotonic: recover any parseable `version` field
+            // from the damaged payload and bump it by one so `since_version` callers observe
+            // that the board was reset instead of treating the reset board as "no change".
+            match recover_version(&bytes) {
+                Some(version) => Blackboard {
+                    version: version.saturating_add(1),
+                    updated_at_ms: now_ms(),
+                    entries: Vec::new(),
+                },
+                None => Blackboard::default(),
+            }
         }
     }
+}
+
+/// Best-effort recovery of the persisted `version` from corrupt blackboard bytes. Tries a
+/// tolerant JSON value parse first and falls back to scanning for `"version": <digits>` so a
+/// truncated file still preserves a monotonic mutation counter.
+fn recover_version(bytes: &[u8]) -> Option<u64> {
+    if let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(bytes)
+        && let Some(version) = object.get("version").and_then(Value::as_u64)
+    {
+        return Some(version);
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let mut search = text.as_ref();
+    while let Some(pos) = search.find("\"version\"") {
+        let after = search[pos + "\"version\"".len()..].trim_start();
+        if let Some(rest) = after.strip_prefix(':') {
+            let digits: String = rest
+                .trim_start()
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if let Ok(version) = digits.parse::<u64>() {
+                return Some(version);
+            }
+        }
+        search = &search[pos + 1..];
+    }
+    None
 }
 
 /// Persist `board` atomically to `<session_dir>/<session_id>.blackboard.json`.
@@ -972,6 +1040,36 @@ mod tests {
         assert!(save_blackboard(&dir, "../evil", &Blackboard::default()).is_err());
         delete_blackboard(&dir, "../evil").unwrap();
         assert_eq!(load_blackboard(&dir, "../evil"), Blackboard::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_blackboard_recovers_monotonic_version_for_since_version_callers() {
+        let dir = temp_dir("corrupt-version");
+        let sid = "sess-corrupt-version";
+        let path = blackboard_path(&dir, sid).unwrap();
+        // Truncated/corrupt payload still contains a parseable version field.
+        fs::write(&path, br#"{"version": 41, "updated_at_ms": 123, "entries": [{"key":"k","content":]"#).unwrap();
+        let loaded = load_blackboard(&dir, sid);
+        assert!(loaded.entries.is_empty());
+        assert_eq!(loaded.version, 42, "recovered version is bumped so pollers see the reset");
+        let mut board = loaded;
+        post_entry(&mut board, post(Some("k"), None, Some("body")), "main", 500).unwrap();
+        assert_eq!(board.version, 43, "mutations stay monotonic after recovery");
+        save_blackboard(&dir, sid, &board).unwrap();
+        let reloaded = load_blackboard(&dir, sid);
+        assert_eq!(reloaded.version, 43);
+        assert_eq!(reloaded.entries.len(), 1);
+
+        // Malformed JSON object with a readable version field via value parse.
+        fs::write(&path, br#"{"version": 7, "entries": "not-an-array"}"#).unwrap();
+        let loaded = load_blackboard(&dir, sid);
+        assert_eq!(loaded.version, 8);
+        assert!(loaded.entries.is_empty());
+
+        // Completely unreadable payload degrades to the empty default board.
+        fs::write(&path, b"{not json").unwrap();
+        assert_eq!(load_blackboard(&dir, sid), Blackboard::default());
         let _ = fs::remove_dir_all(&dir);
     }
 

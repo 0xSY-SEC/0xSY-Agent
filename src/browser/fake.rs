@@ -251,6 +251,7 @@ def screencast_loop(ev):
                 "data": b64,
                 "width": 1280,
                 "height": 800,
+                "target_id": screencast_target_flag or "fake-target-1",
                 "metadata": {"deviceWidth": 1280, "deviceHeight": 800},
             },
         })
@@ -323,6 +324,8 @@ for raw in sys.stdin:
         with open(os.path.join(screenshot_dir or "/tmp", "input_events.jsonl"), "a") as f:
             f.write(json.dumps(params) + "\n")
         send({"id": mid, "result": {"ok": True}})
+    elif method == "cancel":
+        send({"id": mid, "result": {"ok": True, "target_id": None}})
     elif method == "view":
         def ensure_view():
             global view_active_tid, view_tab_seq
@@ -394,6 +397,9 @@ for raw in sys.stdin:
             continue
 
         ensure_view()
+        delay_ms = params.get("delay_ms")
+        if isinstance(delay_ms, (int, float)) and delay_ms > 0:
+            time.sleep(min(float(delay_ms) / 1000.0, 10.0))
         if vaction == "state":
             send({"id": mid, "result": vres()})
         elif vaction == "navigate":
@@ -599,6 +605,11 @@ for raw in sys.stdin:
             send({"id": mid, "result": act_result("Opened new tab", {"state_text": state_text()})})
         elif action == "close_tab":
             send({"id": mid, "result": act_result("Closed tab", {"state_text": state_text()})})
+        elif action == "share_tab":
+            share_with = params.get("share_with") or []
+            if isinstance(share_with, str):
+                share_with = [share_with]
+            send({"id": mid, "result": act_result("Shared tab_handle " + str(params.get("tab_handle")) + " with " + ",".join(str(x) for x in share_with))})
         elif action == "select_option":
             vals = params.get("values") or ([params.get("value")] if params.get("value") is not None else [])
             if not isinstance(vals, list) or not vals:

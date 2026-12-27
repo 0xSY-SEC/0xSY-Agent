@@ -47,9 +47,22 @@ async fn get_blackboard(
         return json_error(StatusCode::BAD_REQUEST, format!("invalid session id `{id}`"));
     }
     // Share the process-wide lock with the tool so version/entries are read consistently.
-    let board = blackboard::with_blackboard_lock(|| {
-        blackboard::load_blackboard(&state.session_dir, &id)
-    });
+    // The global lock and disk read are blocking, so keep them off the async worker pool.
+    let session_dir = state.session_dir.clone();
+    let board_id = id.clone();
+    let board = match tokio::task::spawn_blocking(move || {
+        blackboard::with_blackboard_lock(|| blackboard::load_blackboard(&session_dir, &board_id))
+    })
+    .await
+    {
+        Ok(board) => board,
+        Err(err) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("blackboard task failed: {err}"),
+            );
+        }
+    };
     if let Some(key) = query
         .key
         .as_deref()
@@ -256,5 +269,47 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["version"], 0);
         assert_eq!(body["entries"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn blackboard_read_waits_for_global_lock_without_blocking_runtime() {
+        let dir = TempDir::new("web-blackboard-lock-async");
+        let state = make_state(&dir);
+        let app = super::super::router(Arc::clone(&state));
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            blackboard::with_blackboard_lock(|| {
+                let _ = acquired_tx.send(());
+                std::thread::sleep(std::time::Duration::from_millis(600));
+            });
+        });
+        acquired_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("holder acquired blackboard lock");
+        let tick_task = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            true
+        });
+        let started = tokio::time::Instant::now();
+        let (status, body) = send(&app, "GET", "/api/sessions/sess-lock/blackboard").await;
+        let waited = started.elapsed();
+        // If the handler waited on the std mutex on the async worker, `tick_task` would not
+        // have been scheduled during the wait and would still need its 100ms sleep here.
+        let tick_scheduled = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            tick_task,
+        )
+        .await;
+        holder.join().unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["version"], 0);
+        assert!(
+            waited.as_millis() >= 300,
+            "GET must wait for the global blackboard lock: {waited:?}"
+        );
+        assert!(
+            tick_scheduled.is_ok(),
+            "blackboard GET blocked the async runtime while waiting for the global lock"
+        );
     }
 }

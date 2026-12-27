@@ -35,6 +35,8 @@ export interface AiTraceInfo {
 
 export const SITEMAP_MIN_W = 560;
 export const SITEMAP_MIN_H = 380;
+/** Below this viewport width the floating workbench fills (almost) the whole screen. */
+export const SITEMAP_COMPACT_BREAKPOINT = 640;
 
 const STORAGE_KEY = "rm_float_pos_v1";
 const PINNED_STORAGE_KEY = "rm_pinned_v1";
@@ -45,12 +47,23 @@ function clamp(n: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, n));
 }
 
-function clampSize(size: SitemapFloatSize): SitemapFloatSize {
-  const maxW = typeof window !== "undefined" ? Math.max(SITEMAP_MIN_W, window.innerWidth - 16) : 4000;
-  const maxH = typeof window !== "undefined" ? Math.max(SITEMAP_MIN_H, window.innerHeight - 16) : 3000;
+/** Minimum size never exceeds the viewport, so narrow phones get a near-fullscreen panel. */
+function minFloatSize(): SitemapFloatSize {
+  if (typeof window === "undefined") return { w: SITEMAP_MIN_W, h: SITEMAP_MIN_H };
   return {
-    w: Math.round(clamp(size.w, SITEMAP_MIN_W, maxW)),
-    h: Math.round(clamp(size.h, SITEMAP_MIN_H, maxH)),
+    w: Math.min(SITEMAP_MIN_W, Math.max(280, window.innerWidth - 16)),
+    h: Math.min(SITEMAP_MIN_H, Math.max(240, window.innerHeight - 16)),
+  };
+}
+
+function clampSize(size: SitemapFloatSize): SitemapFloatSize {
+  if (typeof window === "undefined") return { w: Math.round(size.w), h: Math.round(size.h) };
+  const min = minFloatSize();
+  const maxW = Math.max(min.w, window.innerWidth - 16);
+  const maxH = Math.max(min.h, window.innerHeight - 16);
+  return {
+    w: Math.round(clamp(size.w, min.w, maxW)),
+    h: Math.round(clamp(size.h, min.h, maxH)),
   };
 }
 
@@ -198,8 +211,8 @@ export const sitemapUiActions = {
 /** Clamp a floating window position so the whole panel stays on screen when it fits. */
 function clampVisiblePos(pos: SitemapFloatPos, size: SitemapFloatSize): SitemapFloatPos {
   if (typeof window === "undefined") return pos;
-  const maxX = Math.max(8, window.innerWidth - size.w - 12);
-  const maxY = Math.max(8, window.innerHeight - size.h - 12);
+  const maxX = Math.max(8, window.innerWidth - size.w - 8);
+  const maxY = Math.max(8, window.innerHeight - size.h - 8);
   return {
     x: Math.round(clamp(pos.x, 8, maxX)),
     y: Math.round(clamp(pos.y, 8, maxY)),

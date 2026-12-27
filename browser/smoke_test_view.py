@@ -257,12 +257,13 @@ class MockControl:
         return {"frameId": "F1", "loaderId": "L1"}
 
 
-def make_mock_sidecar():
+def make_mock_sidecar(control_mode: str = "human"):
     sc = Sidecar(lambda _line: None)
     engine = MockEngine()
     control = MockControl(engine)
     sc._engine = engine
     sc._control = control
+    sc._control_mode = control_mode
     return sc, engine, control
 
 
@@ -294,6 +295,16 @@ async def run_mock_tests() -> tuple[int, int]:
     sc, engine, control = make_mock_sidecar()
     for bad_action in ["teleport", 123, True, None]:
         await expect_rpc_error(f"invalid action {bad_action!r} -> RpcError", sc._dispatch("view", {"action": bad_action}))
+
+    # Write actions require explicit human takeover; state stays read-only in agent mode.
+    sc_agent, _eng_agent, _ctl_agent = make_mock_sidecar(control_mode="agent")
+    await expect_rpc_error(
+        "view write action rejected in agent mode",
+        sc_agent._dispatch("view", {"action": "navigate", "url": "http://a.com"}),
+        "human",
+    )
+    agent_state = await sc_agent._dispatch("view", {"action": "state"})
+    check("view state allowed in agent mode", agent_state.get("ok") is True, str(agent_state)[:200])
 
     default_state = await sc._dispatch("view", {})
     check("omitted action defaults to state", default_state.get("ok") is True and default_state.get("running") is True, str(default_state)[:200])

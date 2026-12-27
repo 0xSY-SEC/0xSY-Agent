@@ -98,9 +98,153 @@ pub fn user_memory_dir() -> PathBuf {
     }
 }
 
-/// Project-level memory directory: `<cwd>/.0xsy/memory`.
+/// Project-level memory directory (legacy shared layout): `<cwd>/.0xsy/memory`.
+///
+/// Project memory written by project-scoped sessions/tools lives under
+/// [`project_memory_dir_for`] (`<cwd>/.0xsy/memory/<project-key>/`) so two projects sharing the
+/// same `cwd` no longer share memories. This helper keeps the legacy path for unscoped CLI
+/// callers and old scripts.
 pub fn project_memory_dir(cwd: &Path) -> PathBuf {
     cwd.join(".0xsy").join(MEMORY_DIR_NAME)
+}
+
+/// Marker written in the legacy memory root once any project-scoped memory directory has been
+/// used in this `cwd`. When present the system-prompt index stops reading the shared legacy root
+/// (preventing cross-project leaks); project-scoped callers should use
+/// [`index_prompt_section_for`].
+pub const PROJECT_ISOLATION_MARKER: &str = ".project-isolated";
+/// Records the first project that mirrored its memories into the legacy root (compatibility).
+const LEGACY_MIRROR_MARKER: &str = ".legacy-mirror-project";
+
+/// Deterministic, filesystem-safe directory key for a project id. Plain `[A-Za-z0-9_-]` ids
+/// (UUIDs etc.) are used verbatim; anything else is sanitized and suffixed with a short hash so
+/// distinct ids cannot collide or escape the memory root.
+pub fn project_memory_key(project_id: &str) -> String {
+    let trimmed = project_id.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= 80
+        && trimmed != "."
+        && trimmed != ".."
+        && trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        return trimmed.to_string();
+    }
+    let sanitized: String = trimmed
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .take(60)
+        .collect();
+    let sanitized = if sanitized.is_empty() {
+        "project".to_string()
+    } else {
+        sanitized
+    };
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(trimmed.as_bytes());
+    let mut suffix = String::with_capacity(8);
+    for byte in digest.iter().take(4) {
+        use std::fmt::Write as _;
+        let _ = write!(suffix, "{byte:02x}");
+    }
+    format!("{sanitized}-{suffix}")
+}
+
+/// Project-scoped memory directory: `<cwd>/.0xsy/memory/<project-key>/` when `project_id` is
+/// set, otherwise the legacy `<cwd>/.0xsy/memory` root.
+pub fn project_memory_dir_for(cwd: &Path, project_id: Option<&str>) -> PathBuf {
+    match project_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => project_memory_dir(cwd).join(project_memory_key(id)),
+        None => project_memory_dir(cwd),
+    }
+}
+
+/// Write/update the compatibility mirror of a project-scoped memory directory into the legacy
+/// `<cwd>/.0xsy/memory` root (only the first project to use this `cwd` mirrors; later projects
+/// never write into the shared root). Also marks the root as project-isolated so the system
+/// prompt stops exposing legacy shared entries.
+pub fn mirror_project_memory_to_legacy(cwd: &Path, project_id: &str, scoped_dir: &Path) {
+    let legacy = project_memory_dir(cwd);
+    if scoped_dir == legacy {
+        return;
+    }
+    let key = project_memory_key(project_id);
+    with_memory_dir_lock(&legacy, || {
+        if std::fs::create_dir_all(&legacy).is_err() {
+            return;
+        }
+        let _ = atomic_write(&legacy.join(PROJECT_ISOLATION_MARKER), &format!("{key}\n"));
+        let mirror_owner = std::fs::read_to_string(legacy.join(LEGACY_MIRROR_MARKER))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(owner) = mirror_owner.as_deref()
+            && owner != key
+        {
+            return;
+        }
+        let _ = atomic_write(&legacy.join(LEGACY_MIRROR_MARKER), &format!("{key}\n"));
+        let Ok(entries) = std::fs::read_dir(scoped_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else { continue };
+            if !file_type.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name != MEMORY_INDEX_FILENAME && !is_memory_markdown(&name) {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                let _ = atomic_write(&legacy.join(&name), &text);
+            }
+        }
+    });
+}
+
+/// SHA-256 hex digest of a memory file's raw bytes (`None` when the file is absent).
+pub fn memory_file_hash(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(&bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    Some(out)
+}
+
+/// Map of memory slug -> raw file content hash for every memory file in `dir` (used for
+/// optimistic-concurrency CAS in background memory automation).
+pub fn memory_snapshot_hashes(dir: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else { continue };
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_memory_markdown(&name) {
+            continue;
+        }
+        let slug = slug_from_filename(&name);
+        if let Some(hash) = memory_file_hash(&entry.path()) {
+            out.insert(slug, hash);
+        }
+    }
+    out
 }
 
 /// Directory name for custom-agent persistent memory (project scope and user scope).
@@ -803,9 +947,32 @@ pub fn index_prompt_section_at(user_dir: &Path, project_dir: &Path) -> Option<St
 }
 
 /// System-prompt section for `cwd`: reads the user memory dir (`OXSY_HOME` aware) and the
-/// project memory dir (`<cwd>/.0xsy/memory`). See [`index_prompt_section_at`].
+/// legacy project memory dir (`<cwd>/.0xsy/memory`). Once project-scoped memory isolation has
+/// been activated in this `cwd` (marker present), the shared legacy project directory is no
+/// longer exposed in the prompt (project-scoped callers should use
+/// [`index_prompt_section_for`]).
 pub fn index_prompt_section(cwd: &Path) -> Option<String> {
-    index_prompt_section_at(&user_memory_dir(), &project_memory_dir(cwd))
+    let legacy = project_memory_dir(cwd);
+    if legacy.join(PROJECT_ISOLATION_MARKER).is_file() {
+        // Passing a file path ensures no project index lines are read from the shared root.
+        return index_prompt_section_at(&user_memory_dir(), &legacy.join(PROJECT_ISOLATION_MARKER));
+    }
+    index_prompt_section_at(&user_memory_dir(), &legacy)
+}
+
+/// Project-aware system-prompt section: user memory plus the caller project's isolated memory
+/// directory (`<cwd>/.0xsy/memory/<project-key>/`). Equivalent to [`index_prompt_section`] for
+/// `None` (legacy layout).
+pub fn index_prompt_section_for(cwd: &Path, project_id: Option<&str>) -> Option<String> {
+    let project_dir = project_memory_dir_for(cwd, project_id);
+    if project_id
+        .map(str::trim)
+        .is_some_and(|p| !p.is_empty())
+    {
+        index_prompt_section_at(&user_memory_dir(), &project_dir)
+    } else {
+        index_prompt_section(cwd)
+    }
 }
 
 fn excerpt(text: &str, max_chars: usize) -> String {
@@ -1676,5 +1843,73 @@ mod tests {
         if let Some(weak) = map.get(&memory_dir_lock_key(&final_dir)) {
             assert_eq!(weak.strong_count(), 0, "map must hold only weak references");
         }
+    }
+
+    #[test]
+    fn project_memory_dir_is_isolated_per_project_id_and_keys_are_safe() {
+        let cwd = Path::new("/tmp/shared-cwd");
+        let legacy = project_memory_dir(cwd);
+        assert_eq!(legacy, cwd.join(".0xsy").join("memory"));
+        let a = project_memory_dir_for(cwd, Some("proj-aaaa"));
+        let b = project_memory_dir_for(cwd, Some("proj-bbbb"));
+        assert_ne!(a, b, "different projects sharing a cwd get distinct memory dirs");
+        assert_eq!(a, legacy.join("proj-aaaa"));
+        assert_eq!(b, legacy.join("proj-bbbb"));
+        assert_eq!(project_memory_dir_for(cwd, None), legacy);
+        assert_eq!(project_memory_dir_for(cwd, Some("   ")), legacy);
+        // Path traversal / odd characters are sanitized with a hash suffix (no escape).
+        let evil = project_memory_dir_for(cwd, Some("../../etc/passwd"));
+        let evil_key = evil.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(!evil_key.contains('/') && !evil_key.contains('\\') && !evil_key.contains(".."));
+        assert!(evil.starts_with(&legacy));
+        // Distinct unsafe ids never collide after sanitization.
+        let x = project_memory_key("a/b");
+        let y = project_memory_key("a:b");
+        assert_ne!(x, y);
+        assert_eq!(project_memory_key(" 950a-uuid  "), "950a-uuid");
+    }
+
+    #[test]
+    fn isolated_legacy_mirror_marks_root_and_prompt_for_uses_project_dir() {
+        let tmp = TempDir::new("isolated-mirror");
+        let cwd = tmp.path();
+        let scoped = project_memory_dir_for(cwd, Some("proj-a"));
+        save_memory(&scoped, "fact-a", "Fact A", "desc a", "project", "body a").unwrap();
+        mirror_project_memory_to_legacy(cwd, "proj-a", &scoped);
+        let legacy = project_memory_dir(cwd);
+        assert!(legacy.join(PROJECT_ISOLATION_MARKER).is_file());
+        // Compatibility mirror contains the project's files and index.
+        assert!(legacy.join("fact-a.md").is_file());
+        assert!(std::fs::read_to_string(legacy.join(MEMORY_INDEX_FILENAME))
+            .unwrap()
+            .contains("fact-a.md"));
+        // Another project never mirrors into the shared legacy root and reads its own dir.
+        let scoped_b = project_memory_dir_for(cwd, Some("proj-b"));
+        save_memory(&scoped_b, "fact-b", "Fact B", "desc b", "project", "body b").unwrap();
+        mirror_project_memory_to_legacy(cwd, "proj-b", &scoped_b);
+        assert!(!legacy.join("fact-b.md").exists(), "second project must not write shared root");
+        assert_eq!(
+            list_project_memories(&scoped_b)
+                .into_iter()
+                .map(|e| e.filename)
+                .collect::<Vec<_>>(),
+            vec!["fact-b.md".to_string()]
+        );
+        assert!(list_project_memories(&scoped)
+            .iter()
+            .all(|e| e.filename != "fact-b.md"));
+
+        // Prompt index for an isolated cwd stops exposing the shared legacy root...
+        if let Some(section) = index_prompt_section(cwd) {
+            assert!(!section.contains("fact-a.md"), "{section}");
+            assert!(!section.contains("fact-b.md"), "{section}");
+        }
+        // ...while the project-aware helper shows only the requested project's index.
+        let section_a = index_prompt_section_for(cwd, Some("proj-a")).expect("proj-a section");
+        assert!(section_a.contains("fact-a.md"), "{section_a}");
+        assert!(!section_a.contains("fact-b.md"), "{section_a}");
+        let section_b = index_prompt_section_for(cwd, Some("proj-b")).expect("proj-b section");
+        assert!(section_b.contains("fact-b.md"), "{section_b}");
+        assert!(!section_b.contains("fact-a.md"), "{section_b}");
     }
 }

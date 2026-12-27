@@ -8,25 +8,37 @@
 //! (CLAUDE.md + current date) as a meta user message that is never stored in history.
 
 use crate::context::attachments::ContextView;
-use crate::context::compact::{AutoCompactOutcome, autocompact, microcompact, should_microcompact};
-use crate::core::context::AgentContext;
+use crate::context::compact::{
+    AutoCompactOutcome, autocompact_with_retry, microcompact, should_microcompact,
+};
+use crate::core::context::{AgentContext, LiveToolImage};
 use crate::core::events::{AgentEvent, AssistantTurn, ToolUseInfo, TurnDone, UsageTotals};
 use crate::core::structured::{self, STRUCTURED_OUTPUT_TOOL_NAME};
-use crate::providers::LlmTurnRequest;
+use crate::providers::{LlmProvider, LlmTurnRequest};
 use crate::providers::llm::wait_for_cancel;
 use crate::tools::orchestrator::execute_tool_uses_with_pre_errors;
 use crate::usage::{UsageMeta, UsageSource};
 use anthropic::types::messages::{
-    ContentBlock, ContentBlockParam, MessageContentParam, MessageParam, StopReason,
-    TextBlockParam, ToolResultBlockParam, ToolUseBlock, Usage,
+    ContentBlock, ContentBlockParam, ImageBlockParamSource, MessageContentParam, MessageParam,
+    StopReason, TextBlockParam, ToolResultBlockParam, ToolResultBlockParamContent,
+    ToolResultBlockParamContentItem, ToolUseBlock, Usage,
 };
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
 pub use crate::core::structured::{MAX_END_TURN_REMINDERS, MAX_STRUCT_RETRIES, extract_json_candidate};
+
+/// Maximum number of consecutive `stop_reason=pause_turn` rounds before the loop gives up
+/// instead of burning the whole `max_turns` budget on a model that never resumes.
+pub const MAX_CONSECUTIVE_PAUSE_TURNS: u32 = 5;
+
+/// User continuation sent after a `stop_reason=pause_turn` assistant message so the history
+/// stays strictly alternating (`assistant` is never followed by another `assistant`).
+pub const PAUSE_CONTINUE_PROMPT: &str = "<system-reminder>\nThe previous response paused (stop_reason=pause_turn). Continue from where you left off without repeating what you already said.\n</system-reminder>";
 
 /// Error message returned when a background agent is cancelled (`task_stop`).
 pub const CANCELLED_ERROR_MESSAGE: &str = "agent was cancelled";
@@ -89,6 +101,9 @@ struct RepeatedToolCallTracker {
     streak: u32,
     warned_this_streak: bool,
     warnings_injected: u32,
+    /// Model turn the `warnings_injected` budget belongs to; resets the budget when the turn
+    /// advances so `MAX_ANOMALY_WARNINGS_PER_TURN` is genuinely per turn.
+    budget_turn: Option<u32>,
     pending_reminders: Vec<String>,
 }
 
@@ -99,6 +114,7 @@ impl RepeatedToolCallTracker {
             streak: 0,
             warned_this_streak: false,
             warnings_injected: 0,
+            budget_turn: None,
             pending_reminders: Vec::new(),
         }
     }
@@ -107,6 +123,8 @@ impl RepeatedToolCallTracker {
         self.last_key = None;
         self.streak = 0;
         self.warned_this_streak = false;
+        self.warnings_injected = 0;
+        self.budget_turn = None;
     }
 
     fn observe(
@@ -115,6 +133,10 @@ impl RepeatedToolCallTracker {
         turn: u32,
         tx: &mpsc::UnboundedSender<AgentEvent>,
     ) {
+        if self.budget_turn != Some(turn) {
+            self.budget_turn = Some(turn);
+            self.warnings_injected = 0;
+        }
         let key = format!("{}\u{0}{}", block.name, stable_json(&block.input));
         if self.last_key.as_deref() == Some(key.as_str()) {
             self.streak = self.streak.saturating_add(1);
@@ -172,7 +194,23 @@ pub fn spawn_agent_loop(mut ctx: AgentContext) -> mpsc::UnboundedReceiver<AgentE
 ///
 /// Turn accounting: one loop iteration (one model request) is one turn. `max_turns` bounds
 /// the number of model requests per call.
+///
+/// Structured output (`output_schema`) is scoped to this single run: the schema is cleared
+/// when the loop returns (the captured `structured_output` stays readable for the caller),
+/// so a later ordinary run is never forced to keep emitting JSON.
 pub async fn run_agent_loop(
+    ctx: &mut AgentContext,
+    tx: mpsc::UnboundedSender<AgentEvent>,
+) -> Result<TurnDone, AgentLoopError> {
+    // Sticky fallback is per run: a new run starts from the configured primary model.
+    ctx.run_effective_model = None;
+    ctx.run_effective_llm = None;
+    let result = run_agent_loop_inner(ctx, tx).await;
+    ctx.output_schema = None;
+    result
+}
+
+async fn run_agent_loop_inner(
     ctx: &mut AgentContext,
     tx: mpsc::UnboundedSender<AgentEvent>,
 ) -> Result<TurnDone, AgentLoopError> {
@@ -185,6 +223,7 @@ pub async fn run_agent_loop(
     let mut end_turn_reminders: u32 = 0;
     let mut repeated_tools = RepeatedToolCallTracker::new();
     let mut retrying_empty_tool_use = false;
+    let mut consecutive_pause_turns: u32 = 0;
     // Last non-empty assistant text produced so far. Embedded in the `max_turns` / structured
     // output failure messages so a cut-off run still surfaces the model's final summary.
     let mut last_assistant_text = String::new();
@@ -229,7 +268,7 @@ pub async fn run_agent_loop(
         }
 
         // Context pipeline for this request: microcompact → autocompact → attachments.
-        prepare_request_context(ctx, turn).await;
+        prepare_request_context(ctx, turn, &tx).await;
         // The context pipeline can be interrupted (autocompact races the cancel flag).
         if is_cancelled(ctx) {
             return Err(cancel_agent_loop(turn, &tx));
@@ -259,12 +298,22 @@ pub async fn run_agent_loop(
         // Structured output: append the schema instructions to a per-request clone of the
         // system prompt (leaving `ctx.system_prompt` untouched) and advertise the virtual
         // `structured_output` tool. Neither touches normal runs when `output_schema` is None.
-        let schema_system_prompt = ctx.output_schema.as_ref().map(|schema| {
-            let mut sys = ctx.system_prompt.clone();
-            sys.push_dynamic(structured::system_prompt_section(schema));
-            sys
-        });
-        if let Some(schema) = ctx.output_schema.as_ref() {
+        // If a real registered tool already owns the `structured_output` name (for example an
+        // MCP server), never shadow or intercept it — the real tool executes normally.
+        let virtual_structured_enabled = ctx.output_schema.is_some()
+            && ctx.tools.get(STRUCTURED_OUTPUT_TOOL_NAME).is_none();
+        let schema_system_prompt = if virtual_structured_enabled {
+            ctx.output_schema.as_ref().map(|schema| {
+                let mut sys = ctx.system_prompt.clone();
+                sys.push_dynamic(structured::system_prompt_section(schema));
+                sys
+            })
+        } else {
+            None
+        };
+        if virtual_structured_enabled
+            && let Some(schema) = ctx.output_schema.as_ref()
+        {
             sdk_tools.push(structured::structured_output_tool(schema));
         }
         let system_prompt = schema_system_prompt.as_ref().unwrap_or(&ctx.system_prompt);
@@ -277,56 +326,129 @@ pub async fn run_agent_loop(
         // text deltas actually reached the client so structured-output early returns know
         // whether the frontend will already ignore `assistant_message.text` for this turn.
         let mut emitted_text_this_turn = false;
-        let response = {
-            let mut on_text = |delta: &str| {
-                if !delta.is_empty() {
-                    emitted_text_this_turn = true;
-                }
-                let _ = tx.send(AgentEvent::TextDelta { turn, text: delta.to_string() });
-            };
-            let mut on_thinking = |delta: &str| {
-                let _ = tx.send(AgentEvent::ThinkingDelta { turn, text: delta.to_string() });
-            };
-            let mut on_retry = |notice: &crate::providers::LlmRetryNotice| {
-                let _ = tx.send(AgentEvent::LlmRetry {
-                    attempt: notice.attempt,
-                    max_attempts: notice.max_attempts,
-                    delay_ms: notice.delay_ms,
-                    reason: notice.reason.clone(),
-                    model: notice.model.clone(),
-                    phase: notice.phase.clone(),
-                });
-            };
-            let cancel = ctx.cancel_flag.clone();
-            let response_future = ctx.llm.stream_turn_cancellable(
-                LlmTurnRequest {
-                    system: system_prompt,
-                    messages: &request_messages,
-                    tools: sdk_tools,
-                    reasoning_effort: ctx.reasoning_effort.as_deref(),
-                    on_retry: Some(&mut on_retry),
-                    usage: usage_meta.as_ref(),
-                },
-                &mut on_text,
-                &mut on_thinking,
-                cancel.clone(),
-            );
-            match cancel {
-                Some(flag) => {
-                    tokio::select! {
-                        biased;
-                        result = response_future => result,
-                        _ = wait_for_cancel(flag) => {
-                            return Err(cancel_agent_loop(turn, &tx));
-                        }
+        // Sticky fallback: once this run switched to a fallback model, start later turns
+        // of the same run from that model instead of re-paying the primary model's retries.
+        let normalize_model = |model: &str| {
+            let trimmed = model.trim();
+            trimmed.strip_prefix("openai/").unwrap_or(trimmed).to_string()
+        };
+        let mut sticky_llm: Option<Arc<dyn LlmProvider>> = None;
+        if let Some(effective) = ctx
+            .run_effective_model
+            .clone()
+            .filter(|model| !model.trim().is_empty() && normalize_model(model) != normalize_model(&ctx.model))
+        {
+            if let Some(existing) = ctx.run_effective_llm.clone() {
+                sticky_llm = Some(existing);
+            } else if let Some(factory) = ctx.llm_factory.clone() {
+                match factory(&effective) {
+                    Ok(provider) => {
+                        ctx.run_effective_llm = Some(Arc::clone(&provider));
+                        sticky_llm = Some(provider);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            model = %effective,
+                            "cannot build sticky fallback provider; retrying the primary model"
+                        );
+                        ctx.run_effective_model = None;
+                        ctx.run_effective_llm = None;
                     }
                 }
-                None => response_future.await,
+            } else {
+                ctx.run_effective_model = None;
+            }
+        }
+        let mut using_sticky = sticky_llm.is_some();
+        let cancel = ctx.cancel_flag.clone();
+        let response = loop {
+            let provider: Arc<dyn LlmProvider> = if using_sticky {
+                Arc::clone(sticky_llm.as_ref().expect("sticky provider present"))
+            } else {
+                Arc::clone(&ctx.llm)
+            };
+            let attempt = {
+                let mut on_text = |delta: &str| {
+                    if !delta.is_empty() {
+                        emitted_text_this_turn = true;
+                    }
+                    let _ = tx.send(AgentEvent::TextDelta { turn, text: delta.to_string() });
+                };
+                let mut on_thinking = |delta: &str| {
+                    let _ = tx.send(AgentEvent::ThinkingDelta { turn, text: delta.to_string() });
+                };
+                let mut on_retry = |notice: &crate::providers::LlmRetryNotice| {
+                    let _ = tx.send(AgentEvent::LlmRetry {
+                        attempt: notice.attempt,
+                        max_attempts: notice.max_attempts,
+                        delay_ms: notice.delay_ms,
+                        reason: notice.reason.clone(),
+                        model: notice.model.clone(),
+                        phase: notice.phase.clone(),
+                    });
+                };
+                let response_future = provider.stream_turn_cancellable(
+                    LlmTurnRequest {
+                        system: system_prompt,
+                        messages: &request_messages,
+                        tools: sdk_tools.clone(),
+                        reasoning_effort: ctx.reasoning_effort.as_deref(),
+                        on_retry: Some(&mut on_retry),
+                        usage: usage_meta.as_ref(),
+                    },
+                    &mut on_text,
+                    &mut on_thinking,
+                    cancel.clone(),
+                );
+                match cancel.as_ref() {
+                    Some(flag) => {
+                        tokio::select! {
+                            biased;
+                            result = response_future => result,
+                            _ = wait_for_cancel(Arc::clone(flag)) => {
+                                return Err(cancel_agent_loop(turn, &tx));
+                            }
+                        }
+                    }
+                    None => response_future.await,
+                }
+            };
+            match attempt {
+                Ok(response) => break Ok(response),
+                Err(err) if using_sticky => {
+                    tracing::warn!(
+                        %err,
+                        "sticky fallback model failed; falling back to the primary model"
+                    );
+                    ctx.run_effective_model = None;
+                    ctx.run_effective_llm = None;
+                    sticky_llm = None;
+                    using_sticky = false;
+                    continue;
+                }
+                Err(err) => break Err(err),
             }
         };
 
         let response = match response {
-            Ok(response) => response,
+            Ok(response) => {
+                let effective = response.effective_model.clone();
+                if !effective.trim().is_empty()
+                    && normalize_model(&effective) != normalize_model(&ctx.model)
+                {
+                    ctx.run_effective_model = Some(effective);
+                    ctx.run_effective_llm = if using_sticky {
+                        sticky_llm.clone()
+                    } else {
+                        None
+                    };
+                } else if ctx.run_effective_model.is_some() {
+                    ctx.run_effective_model = None;
+                    ctx.run_effective_llm = None;
+                }
+                response
+            }
             Err(err) => {
                 if is_cancelled(ctx) {
                     return Err(cancel_agent_loop(turn, &tx));
@@ -428,7 +550,9 @@ pub async fn run_agent_loop(
         // carries the final JSON text (no duplicate AssistantMessage with the same turn, which
         // previously got dropped by the frontend when the turn had streamed text deltas).
         let structured_preview = preview_accepted_structured_output(
-            ctx.output_schema.as_ref(),
+            ctx.output_schema
+                .as_ref()
+                .filter(|_| virtual_structured_enabled),
             &tool_uses,
             &malformed_tool_calls,
         );
@@ -478,27 +602,24 @@ pub async fn run_agent_loop(
         let tool_use_turn = matches!(stop_reason.as_ref(), Some(StopReason::ToolUse))
             || provider_stop_mismatch;
         if tool_use_turn {
+                consecutive_pause_turns = 0;
                 if !tool_uses.is_empty() {
                     for block in &tool_uses {
                         repeated_tools.observe(block, turn, &tx);
                     }
                 }
-                for (id, error) in &malformed_tool_calls {
-                    if tool_uses.is_empty() {
-                        break;
-                    }
-                    let tool_name = tool_uses
-                        .iter()
-                        .find(|block| &block.id == id)
-                        .map(|block| block.name.clone());
+                for block in &tool_uses {
+                    let Some(error) = malformed_tool_calls.get(&block.id) else {
+                        continue;
+                    };
                     let _ = tx.send(AgentEvent::ModelAnomalyWarning {
                         turn,
                         category: "malformed_tool_call".to_string(),
                         severity: "warning".to_string(),
                         observed_count: 1,
                         threshold: 0,
-                        tool_name,
-                        tool_call_id: Some(id.clone()),
+                        tool_name: Some(block.name.clone()),
+                        tool_call_id: Some(block.id.clone()),
                         warning_injected: false,
                         message: error.clone(),
                     });
@@ -619,7 +740,12 @@ pub async fn run_agent_loop(
                 let results: Vec<ToolResultBlockParam> = if let Some(schema) = ctx
                     .output_schema
                     .as_ref()
-                    .filter(|_| tool_uses.iter().any(|b| b.name == STRUCTURED_OUTPUT_TOOL_NAME))
+                    .filter(|_| {
+                        virtual_structured_enabled
+                            && tool_uses
+                                .iter()
+                                .any(|b| b.name == STRUCTURED_OUTPUT_TOOL_NAME)
+                    })
                     .cloned()
                 {
                     let other_uses: Vec<ToolUseBlock> = tool_uses
@@ -725,6 +851,14 @@ pub async fn run_agent_loop(
                     .await
                 };
 
+                // Surface inline tool-result images to the live partial transcript writer of a
+                // background subagent before the next model event is emitted, and wake the
+                // writer so it can flush this turn's results while the next request streams.
+                publish_live_tool_images(ctx, &tool_uses, &results);
+                if let Some(notify) = &ctx.live_transcript_notify {
+                    notify.notify_one();
+                }
+
                 // Inline skills with `effort` frontmatter apply their reasoning effort to
                 // this context (persists on `ctx` until the next override).
                 apply_inline_skill_efforts(ctx, &tool_uses, &results);
@@ -796,6 +930,7 @@ pub async fn run_agent_loop(
             }
             match stop_reason {
             Some(StopReason::EndTurn) | Some(StopReason::StopSequence) => {
+                consecutive_pause_turns = 0;
                 let reply_text = message.text();
                 ctx.messages.push(message.into());
                 persist_main_session(ctx);
@@ -836,10 +971,20 @@ pub async fn run_agent_loop(
                 }
             }
             Some(StopReason::PauseTurn) => {
-                // Send the paused reply back as-is on the next request so the model continues.
+                consecutive_pause_turns += 1;
+                if consecutive_pause_turns > MAX_CONSECUTIVE_PAUSE_TURNS {
+                    let error = format!(
+                        "model paused (stop_reason=pause_turn) {consecutive_pause_turns} consecutive times on turn {turn}; giving up"
+                    );
+                    let _ = tx.send(AgentEvent::Error { turn, message: error.clone() });
+                    return Err(AgentLoopError::new(turn, error));
+                }
+                // Keep the paused reply, then append a user continuation so the next request
+                // never ends with (or produces) two consecutive assistant messages.
                 if !abnormal_tool_stop || !message.content.is_empty() {
                     ctx.messages.push(message.into());
                 }
+                ctx.messages.push(MessageParam::user(PAUSE_CONTINUE_PROMPT));
                 persist_main_session(ctx);
             }
             Some(StopReason::MaxTokens) => {
@@ -898,6 +1043,47 @@ pub async fn run_agent_loop(
             }
             }
         }
+    }
+}
+
+/// Record inline base64 images from this turn's tool results in the shared live-image map
+/// (when attached), keyed by `tool_use` id, so a background runner can include them in its
+/// live partial transcript while the subagent is still running.
+fn publish_live_tool_images(
+    ctx: &AgentContext,
+    tool_uses: &[ToolUseBlock],
+    results: &[ToolResultBlockParam],
+) {
+    let Some(map) = &ctx.live_tool_images else { return };
+    let mut collected: Vec<(String, Vec<LiveToolImage>)> = Vec::new();
+    for (block, result) in tool_uses.iter().zip(results.iter()) {
+        let Some(ToolResultBlockParamContent::Blocks(items)) = &result.content else {
+            continue;
+        };
+        let mut images = Vec::new();
+        for item in items {
+            let ToolResultBlockParamContentItem::Image(image) = item else {
+                continue;
+            };
+            if let ImageBlockParamSource::Base64(source) = &image.source {
+                images.push(LiveToolImage {
+                    media_type: source.media_type.as_str().to_string(),
+                    data_base64: source.data.clone(),
+                });
+            }
+        }
+        if !images.is_empty() {
+            collected.push((block.id.clone(), images));
+        }
+    }
+    if collected.is_empty() {
+        return;
+    }
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (id, images) in collected {
+        guard.insert(id, images);
     }
 }
 
@@ -1292,7 +1478,11 @@ fn build_usage_meta(ctx: &AgentContext, source: UsageSource, turn: u32) -> Optio
 ///    summary; a failure is logged and never interrupts the main loop;
 /// 3. **attachments** — collect volatile context (e.g. a date rollover) and append each as
 ///    a meta user message.
-async fn prepare_request_context(ctx: &mut AgentContext, turn: u32) {
+async fn prepare_request_context(
+    ctx: &mut AgentContext,
+    turn: u32,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) {
     if should_microcompact(&ctx.messages, ctx.last_context_tokens, &ctx.compact) {
         let estimate_before = crate::context::estimate_tokens(&ctx.messages);
         let stats = microcompact(&mut ctx.messages, ctx.compact.microcompact_keep_tool_results);
@@ -1329,14 +1519,25 @@ async fn prepare_request_context(ctx: &mut AgentContext, turn: u32) {
         // agent attribution as this round's chat call.
         let compact_usage = build_usage_meta(ctx, UsageSource::ContextCompact, turn);
         let cancel = ctx.cancel_flag.clone();
+        let mut on_compact_retry = |notice: &crate::providers::LlmRetryNotice| {
+            let _ = tx.send(AgentEvent::LlmRetry {
+                attempt: notice.attempt,
+                max_attempts: notice.max_attempts,
+                delay_ms: notice.delay_ms,
+                reason: notice.reason.clone(),
+                model: notice.model.clone(),
+                phase: notice.phase.clone(),
+            });
+        };
         let outcome = match cancel {
             Some(flag) => {
-                let compact_future = autocompact(
+                let compact_future = autocompact_with_retry(
                     &mut ctx.messages,
                     ctx.llm.as_ref(),
                     &ctx.compact,
                     ctx.last_context_tokens,
                     compact_usage.as_ref(),
+                    Some(&mut on_compact_retry),
                 );
                 tokio::select! {
                     biased;
@@ -1348,12 +1549,13 @@ async fn prepare_request_context(ctx: &mut AgentContext, turn: u32) {
                 }
             }
             None => Some(
-                autocompact(
+                autocompact_with_retry(
                     &mut ctx.messages,
                     ctx.llm.as_ref(),
                     &ctx.compact,
                     ctx.last_context_tokens,
                     compact_usage.as_ref(),
+                    Some(&mut on_compact_retry),
                 )
                 .await,
             ),
@@ -1377,7 +1579,10 @@ async fn prepare_request_context(ctx: &mut AgentContext, turn: u32) {
                 }
             }
             AutoCompactOutcome::Failed { message } => {
-                tracing::warn!(turn, %message, "autocompact failed; continuing without compaction");
+                tracing::warn!(turn, %message, "autocompact failed; continuing with local degradation");
+                // Local deterministic truncation happened inside autocompact; reset the
+                // measured size so the next request re-estimates from the trimmed history.
+                ctx.last_context_tokens = None;
             }
             AutoCompactOutcome::Skipped { .. } => {}
         }
@@ -2164,7 +2369,8 @@ mod tests {
         // microcompact cleanup below.
         ctx.last_context_tokens = Some(5_000);
 
-        prepare_request_context(&mut ctx, 1).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        prepare_request_context(&mut ctx, 1, &tx).await;
 
         assert!(
             provider.seen().is_empty(),
@@ -2216,7 +2422,8 @@ mod tests {
             trigger.store(true, Ordering::SeqCst);
         });
         let started = std::time::Instant::now();
-        prepare_request_context(&mut ctx, 1).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        prepare_request_context(&mut ctx, 1, &tx).await;
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "cancel flag must interrupt the autocompact summarizer call (took {:?})",
@@ -2381,8 +2588,13 @@ mod tests {
             .collect();
         assert_eq!(deltas, vec!["part 1 ", "part 2"]);
         let seen = provider.seen();
-        assert_eq!(seen[1].messages.as_array().unwrap().len(), 2 + META_OFFSET);
-        assert_eq!(seen[1].messages[META_OFFSET + 1]["role"], "assistant");
+        let messages = seen[1].messages.as_array().unwrap();
+        assert_eq!(messages.len(), 4, "{messages:?}");
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[2]["role"], "assistant");
+        assert_eq!(messages[3]["role"], "user", "pause_turn must append a user continuation");
+        let pause_text = serde_json::to_string(&messages[3]).unwrap();
+        assert!(pause_text.contains("pause_turn"), "{pause_text}");
     }
 
     #[tokio::test]
@@ -4450,5 +4662,334 @@ mod tests {
             registry.register(Arc::new(NamedTool(name)));
         }
         assert!(registry.get("bash").is_some());
+    }
+
+    #[tokio::test]
+    async fn output_schema_applies_to_one_run_only_and_is_cleared_afterward() {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: Vec::new(),
+                message: message_json(
+                    json!([tool_use_block("s1", "structured_output", json!({"name": "Ada"}))]),
+                    "tool_use",
+                ),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["plain".into()],
+                message: message_json(json!([text_block("plain")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        ctx.set_output_format(json!({
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"]
+        }));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert!(ctx.output_schema.is_none(), "output_schema must not persist after the run");
+        assert_eq!(ctx.structured_output, Some(json!({"name": "Ada"})));
+
+        // A later ordinary message must not be forced into the old schema.
+        ctx.push_user_message("hello again");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert!(ctx.structured_output.is_none(), "captured result reset for the next run");
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].tool_names.contains(&"structured_output".to_string()));
+        assert!(
+            !seen[1].tool_names.contains(&"structured_output".to_string()),
+            "second run must not advertise the virtual tool: {:?}",
+            seen[1].tool_names
+        );
+    }
+
+    #[tokio::test]
+    async fn real_registered_structured_output_tool_is_not_intercepted() {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: Vec::new(),
+                message: message_json(
+                    json!([tool_use_block("real1", "structured_output", json!({"anything": 1}))]),
+                    "tool_use",
+                ),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["{\"x\":1}".into()],
+                message: message_json(json!([text_block("{\"x\":1}")]), "end_turn"),
+            },
+        ]);
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(NamedTool("structured_output")));
+        let cfg = crate::config::Config {
+            model: "test-model".into(),
+            max_turns: 10,
+            cwd: PathBuf::from("."),
+            ..crate::config::Config::default()
+        };
+        let mut ctx = AgentContext::from_config(&cfg, Arc::new(provider.clone()), Arc::new(registry));
+        ctx.system_prompt = "test system prompt".into();
+        ctx.user_context = UserContext::date_only("2026-01-01");
+        ctx.tool_ctx.tool_output_dir = std::env::temp_dir().join("oxsy-agent-loop-tests");
+        isolate_session(&mut ctx);
+        ctx.push_user_message("hi");
+        ctx.set_output_format(json!({"type": "object", "required": ["x"], "properties": {"x": {"type": "number"}}}));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+        let events = drain_events(&mut rx);
+        let tool_results: Vec<(String, bool, String)> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolResult { id, is_error, content, .. } => {
+                    Some((id.clone(), *is_error, content.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tool_results,
+            vec![("real1".to_string(), false, "ok".to_string())],
+            "the real tool named structured_output must execute"
+        );
+        assert_eq!(
+            provider.seen()[0]
+                .tool_names
+                .iter()
+                .filter(|name| name.as_str() == "structured_output")
+                .count(),
+            1,
+            "virtual tool must not shadow/duplicate the registered one"
+        );
+        assert_eq!(ctx.structured_output, Some(json!({"x": 1})));
+    }
+
+    #[tokio::test]
+    async fn sticky_fallback_starts_later_turns_of_same_run_from_fallback() {
+        struct StickyMain {
+            inner: ScriptedProvider,
+            calls: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl LlmProvider for StickyMain {
+            async fn stream_turn<'a>(
+                &'a self,
+                req: LlmTurnRequest<'a>,
+                on_text: TextCallback<'a>,
+                on_thinking: ThinkingCallback<'a>,
+            ) -> Result<LlmTurnResponse, LlmError> {
+                self.calls.lock().unwrap().push("main".to_string());
+                let mut response = self.inner.stream_turn(req, on_text, on_thinking).await?;
+                if matches!(response.stop_reason, Some(StopReason::ToolUse)) {
+                    response.effective_model = "backup-model".to_string();
+                }
+                Ok(response)
+            }
+        }
+        struct StickyBackup {
+            calls: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl LlmProvider for StickyBackup {
+            async fn stream_turn<'a>(
+                &'a self,
+                _req: LlmTurnRequest<'a>,
+                _on_text: TextCallback<'a>,
+                _on_thinking: ThinkingCallback<'a>,
+            ) -> Result<LlmTurnResponse, LlmError> {
+                self.calls.lock().unwrap().push("backup".to_string());
+                let message: Message =
+                    serde_json::from_value(message_json(json!([text_block("from backup")]), "end_turn"))
+                        .unwrap();
+                let stop_reason = message.stop_reason.clone();
+                Ok(LlmTurnResponse {
+                    message,
+                    stop_reason,
+                    malformed_tool_calls: Default::default(),
+                    effective_model: "backup-model".into(),
+                    provider: "anthropic".into(),
+                })
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let inner = ScriptedProvider::new(vec![
+            ScriptedReply::Message {
+                deltas: Vec::new(),
+                message: message_json(
+                    json!([tool_use_block("t1", "echo", json!({"text": "hi"}))]),
+                    "tool_use",
+                ),
+            },
+            ScriptedReply::Message {
+                deltas: vec!["unused".into()],
+                message: message_json(json!([text_block("unused")]), "end_turn"),
+            },
+        ]);
+        let main: Arc<dyn LlmProvider> = Arc::new(StickyMain {
+            inner,
+            calls: Arc::clone(&calls),
+        });
+        let backup: Arc<dyn LlmProvider> = Arc::new(StickyBackup {
+            calls: Arc::clone(&calls),
+        });
+        let backup_for_factory = Arc::clone(&backup);
+        let calls_for_factory = Arc::clone(&calls);
+        let factory: crate::providers::LlmFactory = Arc::new(move |model: &str| {
+            calls_for_factory
+                .lock()
+                .unwrap()
+                .push(format!("factory:{model}"));
+            Ok(Arc::clone(&backup_for_factory))
+        });
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(EchoTool));
+        let cfg = crate::config::Config {
+            model: "test-model".into(),
+            max_turns: 5,
+            cwd: PathBuf::from("."),
+            ..crate::config::Config::default()
+        };
+        let mut ctx = AgentContext::from_config(&cfg, Arc::clone(&main), Arc::new(registry));
+        ctx.system_prompt = "test system prompt".into();
+        ctx.user_context = UserContext::date_only("2026-01-01");
+        ctx.tool_ctx.tool_output_dir = std::env::temp_dir().join("oxsy-agent-loop-tests");
+        ctx.llm_factory = Some(factory);
+        isolate_session(&mut ctx);
+        ctx.push_user_message("go");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let done = run_agent_loop(&mut ctx, tx).await.unwrap();
+        assert_eq!(done.turns, 2);
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            ["main".to_string(), "factory:backup-model".to_string(), "backup".to_string()],
+            "turn 2 must use the sticky fallback provider instead of retrying the primary"
+        );
+        assert_eq!(ctx.run_effective_model.as_deref(), Some("backup-model"));
+    }
+
+    #[tokio::test]
+    async fn repeated_tool_call_warning_budget_is_per_turn_and_reset_restores_it() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut tracker = RepeatedToolCallTracker::new();
+        let block = |name: &str| -> anthropic::types::messages::ToolUseBlock {
+            serde_json::from_value(tool_use_block(&format!("id-{name}"), name, json!({}))).unwrap()
+        };
+        let mut results = Vec::new();
+        // Four distinct repeated streaks in the same turn: only three reminders may inject.
+        for name in ["a", "b", "c", "d"] {
+            for _ in 0..REPEATED_TOOL_CALL_WARNING_THRESHOLD {
+                tracker.observe(&block(name), 1, &tx);
+            }
+        }
+        results.extend(tracker.take_reminders());
+        assert_eq!(results.len(), MAX_ANOMALY_WARNINGS_PER_TURN as usize);
+        assert!(!tracker.pending_reminders.is_empty() || results.len() == 3);
+        // Warnings from the same turn after the budget are emitted with warning_injected=false.
+        let probe = block("a");
+        tracker.reset();
+        assert_eq!(tracker.warnings_injected, 0, "reset clears the per-turn budget");
+        tracker.observe(&probe, 2, &tx);
+        tracker.observe(&probe, 2, &tx);
+        tracker.observe(&probe, 2, &tx);
+        assert_eq!(tracker.take_reminders().len(), 1, "a new turn/streak can inject again");
+    }
+
+    #[tokio::test]
+    async fn pause_turn_loop_has_a_consecutive_limit() {
+        let replies: Vec<ScriptedReply> = (0..=MAX_CONSECUTIVE_PAUSE_TURNS)
+            .map(|index| ScriptedReply::Message {
+                deltas: vec![format!("part{index}")],
+                message: message_json(json!([text_block(&format!("part{index}"))]), "pause_turn"),
+            })
+            .collect();
+        let provider = ScriptedProvider::new(replies);
+        let mut ctx = test_ctx(provider.clone(), 20);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let err = run_agent_loop(&mut ctx, tx).await.unwrap_err();
+        assert!(err.message.contains("pause_turn") && err.message.contains("consecutive"), "{}", err.message);
+        assert_eq!(provider.seen().len(), (MAX_CONSECUTIVE_PAUSE_TURNS + 1) as usize);
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_call_warnings_follow_tool_use_order() {
+        struct TwoMalformedProvider {
+            calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl LlmProvider for TwoMalformedProvider {
+            async fn stream_turn<'a>(
+                &'a self,
+                _req: LlmTurnRequest<'a>,
+                _on_text: TextCallback<'a>,
+                _on_thinking: ThinkingCallback<'a>,
+            ) -> Result<LlmTurnResponse, LlmError> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let message: Message = serde_json::from_value(message_json(
+                        json!([
+                            tool_use_block("id_b", "echo", json!({})),
+                            tool_use_block("id_a", "echo", json!({}))
+                        ]),
+                        "tool_use",
+                    ))
+                    .unwrap();
+                    let stop_reason = message.stop_reason.clone();
+                    return Ok(LlmTurnResponse {
+                        message,
+                        stop_reason,
+                        malformed_tool_calls: std::collections::HashMap::from([
+                            ("id_a".to_string(), "bad a".to_string()),
+                            ("id_b".to_string(), "bad b".to_string()),
+                        ]),
+                        effective_model: "test-model".into(),
+                        provider: "anthropic".into(),
+                    });
+                }
+                let message: Message =
+                    serde_json::from_value(message_json(json!([text_block("ok")]), "end_turn")).unwrap();
+                let stop_reason = message.stop_reason.clone();
+                Ok(LlmTurnResponse {
+                    message,
+                    stop_reason,
+                    malformed_tool_calls: Default::default(),
+                    effective_model: "test-model".into(),
+                    provider: "anthropic".into(),
+                })
+            }
+        }
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(EchoTool));
+        let cfg = crate::config::Config {
+            model: "test-model".into(),
+            max_turns: 5,
+            cwd: PathBuf::from("."),
+            ..crate::config::Config::default()
+        };
+        let provider = Arc::new(TwoMalformedProvider { calls: AtomicUsize::new(0) });
+        let mut ctx = AgentContext::from_config(&cfg, provider, Arc::new(registry));
+        ctx.system_prompt = "test system prompt".into();
+        ctx.user_context = UserContext::date_only("2026-01-01");
+        ctx.tool_ctx.tool_output_dir = std::env::temp_dir().join("oxsy-agent-loop-tests");
+        isolate_session(&mut ctx);
+        ctx.push_user_message("go");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run_agent_loop(&mut ctx, tx).await.unwrap();
+        let events = drain_events(&mut rx);
+        let ids: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ModelAnomalyWarning { category, tool_call_id, .. }
+                    if category == "malformed_tool_call" =>
+                {
+                    tool_call_id.clone()
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["id_b".to_string(), "id_a".to_string()]);
     }
 }

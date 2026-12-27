@@ -310,8 +310,10 @@ impl Tool for CoverageTool {
         })
     }
 
-    fn is_read_only(&self, _input: &Value) -> bool {
-        false
+    fn is_read_only(&self, input: &Value) -> bool {
+        // `overview` only reads the ledger (plus an idempotent site-map sync); every other
+        // action mutates claims/results and must remain permission-gated in Plan mode.
+        matches!(input.get("action").and_then(Value::as_str), Some("overview"))
     }
 
     fn is_concurrency_safe(&self, _input: &Value) -> bool {
@@ -439,24 +441,36 @@ impl Tool for CoverageTool {
                         .collect()
                 };
                 // Keep the claimed batch inside the tool result budget: if serializing every
-                // claimed path would overflow, release the excess entries back to `pending`
-                // instead of leaving invisible `in_progress` claims behind.
+                // claimed path (including the final metadata fields) would overflow, release
+                // the excess entries back to their prior state instead of leaving invisible
+                // `in_progress` claims behind. The count reported below is always the number
+                // actually returned.
                 let mut kept = claimed;
                 let mut items = render_items(&kept);
                 let mut overflow_released = 0usize;
                 let probe_hint = "把本批路径分派给 worker（每批约 5~10 条）：每条先看方法/参数/鉴权，做非破坏性 PoC，结束时必须 coverage(action=\"mark\") 回填；发现漏洞同时 traffic_annotate。";
-                while items.len() > 1 {
-                    let probe = json!({
+                loop {
+                    let pending_now = cov
+                        .items
+                        .iter()
+                        .filter(|i| i.status == CoverageStatus::Pending)
+                        .count();
+                    let mut probe = json!({
                         "ok": true,
                         "mode": "src",
-                        "claimed": items.len(),
-                        "remaining_pending": total,
+                        "claimed": kept.len(),
+                        "remaining_pending": pending_now,
                         "total": total,
                         "items": items,
                         "hint": probe_hint,
                     });
+                    if overflow_released > 0
+                        && let Some(obj) = probe.as_object_mut()
+                    {
+                        obj.insert("omitted_overflow".to_string(), json!(overflow_released));
+                    }
                     let chars = serde_json::to_string(&probe).map(|s| s.chars().count()).unwrap_or(0);
-                    if chars <= MAX_RESULT_CHARS {
+                    if chars <= MAX_RESULT_CHARS || kept.is_empty() {
                         break;
                     }
                     if let Some(item) = kept.pop() {
@@ -483,6 +497,8 @@ impl Tool for CoverageTool {
                 let hint = if claimed_count == 0 {
                     if total == 0 {
                         "站点地图暂无端点：先用 browser 或 web_fetch 浏览目标以生成站点地图。"
+                    } else if overflow_released > 0 {
+                        "本批路径过多，超出单次输出预算的领取已全部释放；请用更小的 limit 或 prefix/site 分批领取。"
                     } else if in_progress > 0 {
                         "没有新的待测路径可领取（其余路径已被领取，租约到期后自动回收，或用 coverage(action=\"release\") 释放）。"
                     } else {
@@ -595,20 +611,39 @@ impl Tool for CoverageTool {
             _ => unreachable!("action validated by check_input"),
         };
 
-        if cov != snapshot
-            && let Err(err) = coverage::save_coverage(&session_dir, &session_id, &cov)
-        {
-            tracing::warn!(session_id = %session_id, %err, "failed to persist session coverage ledger");
-            return Ok(ToolResult::error(format!(
-                "coverage: 台账保存失败（{err}）；本次 {action} 结果未落盘，请检查会话目录权限/磁盘后重试"
-            )));
+        if cov != snapshot {
+            let saved = {
+                // Serialize with session deletion and skip recreating an orphan ledger when the
+                // session was removed while this tool call was in flight.
+                let _meta_guard = crate::web::lock_meta_io();
+                if crate::session::session_looks_deleted(&session_dir, &session_id) {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "session has been deleted",
+                    ))
+                } else {
+                    coverage::save_coverage(&session_dir, &session_id, &cov)
+                }
+            };
+            if let Err(err) = saved {
+                tracing::warn!(session_id = %session_id, %err, "failed to persist session coverage ledger");
+                return Ok(ToolResult::error(format!(
+                    "coverage: 台账保存失败（{err}）；本次 {action} 结果未落盘，请检查会话目录权限/磁盘后重试"
+                )));
+            }
         }
         let array_key = match action {
             "overview" => "sites",
             "mark" => "results",
             _ => "items",
         };
-        let content = bound_json(result, array_key);
+        // `next` already enforces the output budget by releasing excess claims and counting
+        // only the returned items; generic truncation would drop items without releasing them.
+        let content = if action == "next" {
+            serde_json::to_string(&result).unwrap_or_else(|_| "{\"ok\":true}".to_string())
+        } else {
+            bound_json(result, array_key)
+        };
         Ok(ToolResult::ok(content).with_summary(summary))
     }
 }
@@ -712,6 +747,9 @@ mod tests {
         assert_eq!(tool.name(), COVERAGE_TOOL_NAME);
         let input = json!({});
         assert!(!tool.is_read_only(&input));
+        assert!(tool.is_read_only(&json!({"action": "overview"})), "overview is read-only");
+        assert!(!tool.is_read_only(&json!({"action": "next"})));
+        assert!(!tool.is_read_only(&json!({"action": "mark"})));
         assert!(!tool.is_concurrency_safe(&input));
         assert!(!tool.should_defer());
         assert!(tool.description().contains("SRC"));
@@ -898,6 +936,50 @@ mod tests {
         let first_ov = tool.call(json!({"action": "overview"}), &main).await.unwrap();
         let v: Value = serde_json::from_str(&first_ov.content).unwrap();
         assert_eq!(v["total"], 4);
+    }
+
+    #[tokio::test]
+    async fn coverage_tool_next_releases_overflow_claims_and_reports_returned_count() {
+        let dir = TempDir::new("coverage-tool-budget");
+        let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+        let pool = pool_for(dir.path(), traffic);
+        let tool = CoverageTool::with_pool(pool);
+        let session = "cov-session-budget";
+        let sessions = dir.path().join("sessions");
+        let mut cov = SessionCoverage::default();
+        for i in 0..20 {
+            let path = format!("/api/{i:03}/{}", "a".repeat(1700));
+            let key = coverage::coverage_key("https://budget.test", "GET", &path);
+            cov.items.push(coverage::CoverageItem {
+                key,
+                site: "https://budget.test".into(),
+                method: "GET".into(),
+                path,
+                ..coverage::CoverageItem::default()
+            });
+        }
+        coverage::save_coverage(&sessions, session, &cov).unwrap();
+
+        let main = parent_ctx(dir.path(), session, EngagementMode::Src, 0, "main");
+        let res = tool.call(json!({"action": "next", "limit": 20}), &main).await.unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        assert!(res.content.chars().count() <= MAX_RESULT_CHARS, "result must stay within budget");
+        let v: Value = serde_json::from_str(&res.content).unwrap();
+        let claimed = v["claimed"].as_u64().unwrap() as usize;
+        let returned = v["items"].as_array().unwrap().len();
+        let omitted = v["omitted_overflow"].as_u64().unwrap_or(0) as usize;
+        assert!(omitted > 0, "overflow entries must be released: {}", res.content);
+        assert_eq!(claimed, returned, "claimed count must equal returned items");
+        assert_eq!(claimed + omitted, 20);
+        assert_eq!(v["total"], 20);
+
+        // The released entries are back to pending, not stuck as invisible in_progress leases.
+        let stored = coverage::load_coverage(&sessions, session).unwrap();
+        let in_progress = stored.items.iter().filter(|i| i.status == CoverageStatus::InProgress).count();
+        let pending = stored.items.iter().filter(|i| i.status == CoverageStatus::Pending).count();
+        assert_eq!(in_progress, claimed);
+        assert_eq!(pending, 20 - claimed);
+        assert!(stored.items.iter().all(|i| matches!(i.status, CoverageStatus::InProgress | CoverageStatus::Pending)));
     }
 
     #[tokio::test]

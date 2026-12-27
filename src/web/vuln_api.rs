@@ -1,7 +1,7 @@
 //! HTTP + SSE routes for vulnerability/finding annotations (`/api/vulns*`).
 //!
 //! * `GET /api/vulns` — filtered, newest-first list (`?session_id&traffic_id&category&verdict&q&project_id&unassigned&offset&limit`).
-//!   `limit` defaults to 200 and is clamped to `1..=500`; invalid numeric/known-enum params -> 400
+//!   `limit` defaults to 200 and is clamped to `0..=500` (0 returns only counts); invalid numeric/known-enum params -> 400
 //!   `{"error":"..."}`. Response:
 //!   `{"ok":true,"items":[...],"total":N,"offset":0,"limit":200,"counts":{...},"categories":{...}}`
 //!   where `total` is the full-filter match count (ignoring `offset`/`limit`) and
@@ -29,7 +29,10 @@
 //!   changing `category` on a manual (synthetic traffic_id) record -> 409
 //!   `{"error":...,"code":"manual_category_locked"}`.
 //! * `DELETE /api/vulns/{id}` — `{"ok":true,"deleted":bool}`.
-//! * `DELETE /api/vulns` — clears all records, returns `{"ok":true}`.
+//! * `DELETE /api/vulns` — requires an explicit scope: `?project_id=...` and/or `?session_id=...`
+//!   deletes matching records, or `?all=true` clears the whole library; a bare DELETE -> 400.
+//!   Returns `{"ok":true,"deleted":N}`.
+//! * Text fields (`poc`/`payload`/`note`/`param`) are length-capped (P2-17).
 
 use super::WebState;
 use crate::vulns::{
@@ -52,6 +55,23 @@ use tokio_stream::wrappers::ReceiverStream;
 
 const DEFAULT_VULN_LIMIT: usize = 200;
 const MAX_VULN_LIMIT: usize = 500;
+/// P2-17: request body length caps (bytes) so a single record cannot bloat list responses.
+const MAX_POC_BYTES: usize = 32 * 1024;
+const MAX_PAYLOAD_BYTES: usize = 16 * 1024;
+const MAX_NOTE_BYTES: usize = 16 * 1024;
+const MAX_PARAM_BYTES: usize = 1024;
+
+fn capped_text(key: &str, value: Option<String>, max: usize) -> Result<Option<String>, String> {
+    if let Some(text) = value.as_deref()
+        && text.len() > max
+    {
+        return Err(format!(
+            "`{key}` is too large ({} bytes; max {max} bytes)",
+            text.len()
+        ));
+    }
+    Ok(value)
+}
 
 pub(super) fn router() -> Router<Arc<WebState>> {
     Router::new()
@@ -77,6 +97,22 @@ fn json_error_code(status: StatusCode, code: &str, message: impl Into<String>) -
         Json(json!({ "error": message.into(), "code": code })),
     )
         .into_response()
+}
+
+/// Register the pool's configured `sensitive_data` for traffic/body redaction before generating
+/// PoCs from possibly pre-registration captures.
+fn register_state_secrets(state: &WebState) {
+    let extra: Vec<String> = state
+        .browser_pool
+        .base_config()
+        .sensitive_data
+        .values()
+        .filter(|v| !v.is_empty())
+        .cloned()
+        .collect();
+    if !extra.is_empty() {
+        crate::traffic::register_redaction_secrets(extra);
+    }
 }
 
 /// Parse an optional boolean query param using the same accepted spellings as `/api/usage/*`.
@@ -211,7 +247,7 @@ async fn list_vulns(
     let limit = match query.get("limit").map(|s| s.trim()).filter(|s| !s.is_empty()) {
         None => DEFAULT_VULN_LIMIT,
         Some(raw) => match raw.parse::<usize>() {
-            Ok(n) => n.clamp(1, MAX_VULN_LIMIT),
+            Ok(n) => n.min(MAX_VULN_LIMIT),
             Err(_) => {
                 return json_error(
                     StatusCode::BAD_REQUEST,
@@ -299,6 +335,7 @@ fn path_from_url(url: &str) -> String {
 }
 
 async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Response {
+    register_state_secrets(&state);
     let obj = match parse_json_object(&body) {
         Ok(obj) => obj,
         Err(resp) => return resp,
@@ -310,10 +347,10 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
             Some(raw) => Some(validate_confidence(&raw)?),
             None => None,
         };
-        let param = parse_optional_string(&obj, "param")?;
-        let payload = parse_optional_string(&obj, "payload")?;
-        let poc = parse_optional_string(&obj, "poc")?;
-        let note = parse_optional_string(&obj, "note")?;
+        let param = capped_text("param", parse_optional_string(&obj, "param")?, MAX_PARAM_BYTES)?;
+        let payload = capped_text("payload", parse_optional_string(&obj, "payload")?, MAX_PAYLOAD_BYTES)?;
+        let poc = capped_text("poc", parse_optional_string(&obj, "poc")?, MAX_POC_BYTES)?;
+        let note = capped_text("note", parse_optional_string(&obj, "note")?, MAX_NOTE_BYTES)?;
         let related_traffic_ids = parse_related_ids(&obj, "related_traffic_ids")?.unwrap_or_default();
         let session_id = parse_optional_string(&obj, "session_id")?.map(|s| s.trim().to_string());
         if let Some(raw_sid) = session_id.as_deref()
@@ -391,6 +428,27 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
                 format!("traffic entry {traffic_id} not found"),
             );
         };
+        // P1-4: `(project_id, traffic_id)` ownership check — an explicit project_id must match
+        // the traffic entry's owning project (otherwise a caller could upsert another project's
+        // finding under a forged project).
+        let traffic_project = detail
+            .summary
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        if let (Some(explicit), Some(owner)) =
+            (new.project_id.as_deref().map(str::trim), traffic_project)
+            && !explicit.is_empty()
+            && explicit != owner
+        {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "traffic entry {traffic_id} belongs to project `{owner}`; refusing to record it under project `{explicit}`"
+                ),
+            );
+        }
         if new.poc.is_none() {
             new.poc = Some(crate::vulns::repro_poc_from_detail(&detail));
         }
@@ -464,6 +522,7 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
 async fn patch_vuln(
     State(state): State<Arc<WebState>>,
     Path(raw_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
     let id = match parse_path_id(&raw_id) {
@@ -509,11 +568,23 @@ async fn patch_vuln(
             }
         }
         for key in ["param", "payload", "poc", "note"] {
+            let max = match key {
+                "poc" => MAX_POC_BYTES,
+                "payload" => MAX_PAYLOAD_BYTES,
+                "note" => MAX_NOTE_BYTES,
+                _ => MAX_PARAM_BYTES,
+            };
             if let Some(v) = obj.get(key) {
                 match v {
                     Value::Null => patch.clear.push(key.to_string()),
                     Value::String(s) if s.trim().is_empty() => patch.clear.push(key.to_string()),
                     Value::String(s) => {
+                        if s.len() > max {
+                            return Err(format!(
+                                "`{key}` is too large ({} bytes; max {max} bytes)",
+                                s.len()
+                            ));
+                        }
                         let value = Some(s.clone());
                         match key {
                             "param" => patch.param = value,
@@ -552,6 +623,51 @@ async fn patch_vuln(
         );
     }
     let store = state.browser_pool.vuln_store();
+    // P1-4: when the caller declares a project/session scope (`?project_id=` / `?session_id=`),
+    // the record's current and new project must stay inside that scope; cross-scope
+    // re-attribution / clearing is rejected. Unscoped local admin calls keep the ability to
+    // reassign manual records.
+    let scope_project = clean_str(&query, "project_id");
+    let scope_session = clean_str(&query, "session_id");
+    if scope_project.is_some() || scope_session.is_some() {
+        let Some(existing) = store.get(id) else {
+            return json_error(StatusCode::NOT_FOUND, "vuln record not found");
+        };
+        if let Some(scope) = scope_project.as_deref() {
+            if existing.project_id.as_deref() != Some(scope) {
+                return json_error(
+                    StatusCode::FORBIDDEN,
+                    format!("vuln record {id} is outside project scope `{scope}`"),
+                );
+            }
+            let new_project = if patch.clear_project {
+                None
+            } else {
+                patch
+                    .project_id
+                    .as_deref()
+                    .or(existing.project_id.as_deref())
+            };
+            if new_project != Some(scope) {
+                return json_error_code(
+                    StatusCode::FORBIDDEN,
+                    "project_scope_violation",
+                    format!(
+                        "vuln record {id} cannot be moved/cleared outside project scope `{scope}`"
+                    ),
+                );
+            }
+        }
+        if let Some(session) = scope_session.as_deref()
+            && let Some(record_session) = existing.session_id.as_deref()
+            && record_session != session
+        {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                format!("vuln record {id} belongs to another session"),
+            );
+        }
+    }
     match store.update(id, patch) {
         Ok(Some(item)) => Json(item).into_response(),
         Ok(None) => json_error(StatusCode::NOT_FOUND, "vuln record not found"),
@@ -583,9 +699,45 @@ async fn delete_vuln(
     Json(json!({ "ok": true, "deleted": deleted })).into_response()
 }
 
-async fn clear_vulns(State(state): State<Arc<WebState>>) -> Response {
-    state.browser_pool.vuln_store().clear();
-    Json(json!({ "ok": true })).into_response()
+async fn clear_vulns(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let all = match parse_query_bool(&query, "all") {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    let store = state.browser_pool.vuln_store();
+    if all {
+        let deleted = store.clear();
+        return Json(json!({ "ok": true, "deleted": deleted })).into_response();
+    }
+    let project_id = clean_str(&query, "project_id");
+    let session_id = clean_str(&query, "session_id");
+    if project_id.is_none() && session_id.is_none() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "refusing to delete all vulnerability records: specify `project_id` or `session_id`, or pass `all=true` to confirm",
+        );
+    }
+    if let Some(pid) = project_id.as_deref()
+        && state.projects.get(pid).is_none()
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown project_id `{pid}`"),
+        );
+    }
+    if let Some(sid) = session_id.as_deref()
+        && crate::session::validate_session_id(sid).is_err()
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid `session_id` `{sid}`"),
+        );
+    }
+    let deleted = store.remove_matching(project_id.as_deref(), session_id.as_deref());
+    Json(json!({ "ok": true, "deleted": deleted })).into_response()
 }
 
 /// Backfill/upgrade reproducible PoCs on existing records. Records with a linked captured
@@ -596,12 +748,14 @@ async fn clear_vulns(State(state): State<Arc<WebState>>) -> Response {
 /// a minimal HTTP request packet when empty or still a legacy minimal curl and a `url` is
 /// known. Idempotent: a second call updates nothing.
 async fn backfill_vuln_pocs(State(state): State<Arc<WebState>>) -> Response {
+    register_state_secrets(&state);
     let store = state.browser_pool.vuln_store();
     let traffic = Arc::clone(&state.traffic);
     let mut from_traffic = 0usize;
     let mut minimal = 0usize;
     let mut skipped = 0usize;
     let updated = store.refresh_poc(|record| {
+        let raw_poc = record.poc.as_deref().unwrap_or("");
         let existing = record
             .poc
             .as_deref()
@@ -619,7 +773,17 @@ async fn backfill_vuln_pocs(State(state): State<Arc<WebState>>) -> Response {
                 .find_map(|related| traffic.get(*related))
         });
         if let Some(detail) = detail {
-            if existing.is_some_and(|poc| !crate::vulns::poc_looks_auto_generated(poc)) {
+            // P2-23: only replace PoCs that are auto-generated AND match this record/detail
+            // (a hand-written packet for another request must never be overwritten).
+            if existing.is_some_and(|_| {
+                !crate::vulns::poc_looks_auto_generated_for(
+                    raw_poc,
+                    Some(&detail),
+                    record.url.as_deref(),
+                    record.method.as_deref(),
+                    record.path.as_deref(),
+                )
+            }) {
                 skipped += 1;
                 return None;
             }
@@ -635,7 +799,15 @@ async fn backfill_vuln_pocs(State(state): State<Arc<WebState>>) -> Response {
         // minimal HTTP skeleton / captured curl) to the current minimal PoC; hand-written curl
         // commands (with -H/--data) and HTTP packets with extra headers/body are preserved.
         let replaceable = existing.is_none()
-            || existing.is_some_and(crate::vulns::poc_looks_auto_generated);
+            || existing.is_some_and(|_| {
+                crate::vulns::poc_looks_auto_generated_for(
+                    raw_poc,
+                    None,
+                    record.url.as_deref(),
+                    record.method.as_deref(),
+                    record.path.as_deref(),
+                )
+            });
         if let Some(url) = record.url.as_deref().map(str::trim).filter(|url| !url.is_empty()) {
             if !replaceable {
                 skipped += 1;
@@ -1157,7 +1329,7 @@ mod tests {
                     "method": "get",
                     "category": "sqli",
                     "verdict": "confirmed",
-                    "param": "ID",
+                    "param": "id",
                     "note": "re-verified"
                 }),
             ),
@@ -1391,11 +1563,16 @@ mod tests {
         assert_eq!(v["counts"]["total"], 4);
         assert_eq!(v["categories"]["sqli"], 2);
 
-        // limit clamps to 1..=500.
+        // limit clamps to 0..=500; limit=0 returns only counts/total with no items.
         let (_, _, body) = send(&app, get("/api/vulns?limit=9999")).await;
         assert_eq!(body_json(&body)["limit"], 500);
         let (_, _, body) = send(&app, get("/api/vulns?limit=0")).await;
-        assert_eq!(body_json(&body)["limit"], 1);
+        let zero = body_json(&body);
+        assert_eq!(zero["limit"], 0);
+        assert_eq!(zero["items"], json!([]));
+        assert_eq!(zero["total"], 4);
+        assert_eq!(zero["counts"]["total"], 4);
+        assert_eq!(zero["categories"]["sqli"], 2);
 
         // Invalid params -> 400.
         for uri in [
@@ -1514,20 +1691,181 @@ mod tests {
         let (st, _, _) = send(&app, get(&format!("/api/vulns/{id}"))).await;
         assert_eq!(st, StatusCode::NOT_FOUND);
 
-        // Create two more then DELETE collection clears all.
+        // Recreate two records for the collection-level delete tests.
         for category in ["sqli", "xss"] {
-            let (st, _, _) = send(
+            let (st, _, body) = send(
                 &app,
-                json_req("POST", "/api/vulns", json!({"traffic_id": t1, "category": category, "verdict": "suspected"})),
+                json_req(
+                    "POST",
+                    "/api/vulns",
+                    json!({"traffic_id": t1, "category": category, "verdict": "suspected"}),
+                ),
             )
             .await;
-            assert_eq!(st, StatusCode::OK);
+            assert_eq!(st, StatusCode::OK, "{body}");
         }
+
+        // Bare DELETE /api/vulns must not wipe the whole library.
         let (st, _, body) = send(&app, delete("/api/vulns")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("all=true"), "{body}");
+        let (_, _, body) = send(&app, get("/api/vulns")).await;
+        assert_eq!(body_json(&body)["total"], 2);
+
+        // DELETE collection with explicit `all=true` clears everything.
+        let (st, _, body) = send(&app, delete("/api/vulns?all=true")).await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(body_json(&body), json!({"ok": true}));
+        assert_eq!(body_json(&body), json!({"ok": true, "deleted": 2}));
         let (_, _, body) = send(&app, get("/api/vulns")).await;
         assert_eq!(body_json(&body)["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn ownership_length_caps_and_scoped_patch_guards() {
+        let dir = TempDir::new("vuln-api-guards");
+        let state = make_state(&dir);
+        let default_project = state.projects.default_project_id().unwrap();
+        let custom_cwd = dir.path().join("proj-b-cwd");
+        std::fs::create_dir_all(&custom_cwd).unwrap();
+        let project_b = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: "Proj B".into(),
+                description: None,
+                color: None,
+                cwd: Some(custom_cwd.to_string_lossy().into_owned()),
+            })
+            .unwrap();
+        let t_b2 = {
+            // Re-ingest a project-tagged flow.
+            state.traffic.handle_notification_for_project(
+                &json!({
+                    "key": "kb2", "phase": "request",
+                    "request": {"method": "POST", "url": "https://b.test/owned", "headers": {}, "timestamp_ms": 10}
+                }),
+                Some("sess-b"),
+                Some("inst"),
+                Some(project_b.id.as_str()),
+            );
+            let id = state
+                .traffic
+                .query(&TrafficFilter { limit: 100, ..Default::default() })
+                .into_iter()
+                .find(|e| e.url == "https://b.test/owned")
+                .unwrap()
+                .id;
+            state.traffic.handle_notification(&json!({
+                "key": "kb2", "phase": "response",
+                "response": {"status": 200, "status_text": "OK", "mime": "text/plain", "headers": {}, "body": "ok", "body_encoding": "text", "body_truncated": false}
+            }));
+            id
+        };
+        let app = router(state.clone());
+
+        // POST with project_id A + traffic owned by B -> 403 (forged-project upsert denied).
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({"traffic_id": t_b2, "category": "sqli", "verdict": "confirmed", "project_id": default_project}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("belongs to project"), "{body}");
+
+        // Matching project succeeds and is attributed to B.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({"traffic_id": t_b2, "category": "sqli", "verdict": "confirmed", "project_id": project_b.id}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let id = body_json(&body)["item"]["id"].as_u64().unwrap();
+
+        // Length caps: oversized poc/payload/note/param -> 400 on both POST and PATCH.
+        let big_poc = "A".repeat(MAX_POC_BYTES + 1);
+        let (st, _, body) = send(
+            &app,
+            json_req("POST", "/api/vulns", json!({"traffic_id": t_b2, "category": "xss", "verdict": "suspected", "poc": big_poc})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("poc"), "{body}");
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "POST",
+                "/api/vulns",
+                json!({"url": "https://b.test/x", "category": "xss", "verdict": "suspected", "payload": "B".repeat(MAX_PAYLOAD_BYTES + 1)}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        let big_note = "N".repeat(MAX_NOTE_BYTES + 1);
+        let (st, _, body) = send(
+            &app,
+            json_req("PATCH", &format!("/api/vulns/{id}"), json!({"note": big_note})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+        // Scoped PATCH: record belongs to project B; a caller with project B scope cannot move
+        // it to the default project or clear the project.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "PATCH",
+                &format!("/api/vulns/{id}?project_id={}", project_b.id),
+                json!({"project_id": default_project}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("project_scope_violation"), "{body}");
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "PATCH",
+                &format!("/api/vulns/{id}?project_id={}", project_b.id),
+                json!({"project_id": null}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        // A caller scoped to another project cannot even touch the record.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "PATCH",
+                &format!("/api/vulns/{id}?project_id={default_project}"),
+                json!({"verdict": "not_vulnerable"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        // Unscoped local admin PATCH still works.
+        let (st, _, body) = send(
+            &app,
+            json_req("PATCH", &format!("/api/vulns/{id}"), json!({"verdict": "confirmed"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+
+        // DELETE collection scoped by project removes only that project's records.
+        let (st, _, body) = send(&app, delete(&format!("/api/vulns?project_id={}", project_b.id))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body_json(&body)["deleted"], 1);
+        // Unknown project / invalid session -> 400; session-scoped delete works.
+        let (st, _, _) = send(&app, delete("/api/vulns?project_id=nope")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _, _) = send(&app, delete("/api/vulns?session_id=../bad")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -1761,8 +2099,8 @@ mod tests {
         assert_eq!(ev["id"], 1);
         assert!(ev.get("item").is_none());
 
-        // Clear collection -> clear.
-        let (st, _, _) = send(&app, delete("/api/vulns")).await;
+        // Clear collection (explicit `all=true` confirmation) -> clear.
+        let (st, _, _) = send(&app, delete("/api/vulns?all=true")).await;
         assert_eq!(st, StatusCode::OK);
         let (_, ev) = next_data_frame(&mut body).await;
         assert_eq!(ev["action"], "clear");
@@ -2023,5 +2361,56 @@ mod tests {
         let (st, _, body) = send(&app, json_req("POST", "/api/vulns/backfill-poc", json!({}))).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body_json(&body)["updated"], 0);
+    }
+
+    #[tokio::test]
+    async fn backfill_never_overwrites_minimal_packet_for_a_different_request() {
+        let dir = TempDir::new("vuln-api-backfill-context");
+        let state = make_state(&dir);
+        let t1 = feed_traffic(&state.traffic, "c1", "POST", "https://alpha.test/login", "sess-c", "main");
+        let t2 = feed_traffic(&state.traffic, "c2", "GET", "https://alpha.test/item?id=2", "sess-c", "main");
+        let snapshot = TrafficSnapshot::from_detail(&state.traffic.get(t1).unwrap());
+        let store = state.browser_pool.vuln_store();
+        // Minimal packet that matches the *shape* but belongs to another request.
+        let foreign = "GET /other HTTP/1.1\r\nHost: alpha.test\r\n\r\n";
+        store
+            .add_or_update(
+                NewVuln {
+                    traffic_id: t1,
+                    category: "sqli".into(),
+                    verdict: "confirmed".into(),
+                    poc: Some(foreign.into()),
+                    author: Some("main".into()),
+                    ..Default::default()
+                },
+                snapshot.clone(),
+            )
+            .unwrap();
+        // Minimal packet that genuinely matches record t2 (auto-generated form).
+        let matching = "GET /item?id=2 HTTP/1.1\r\nHost: alpha.test\r\n\r\n";
+        store
+            .add_or_update(
+                NewVuln {
+                    traffic_id: t2,
+                    category: "xss".into(),
+                    verdict: "suspected".into(),
+                    poc: Some(matching.into()),
+                    author: Some("main".into()),
+                    ..Default::default()
+                },
+                snapshot,
+            )
+            .unwrap();
+        let app = router(state.clone());
+        let (st, _, body) = send(&app, json_req("POST", "/api/vulns/backfill-poc", json!({}))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let v = body_json(&body);
+        assert_eq!(v["updated"], 1, "{v}");
+        let records = store.list(&VulnFilter::default()).0;
+        let r1 = records.iter().find(|r| r.traffic_id == t1).unwrap();
+        assert_eq!(r1.poc.as_deref(), Some(foreign), "hand-written/foreign packet preserved");
+        let r2 = records.iter().find(|r| r.traffic_id == t2).unwrap();
+        let updated_poc = r2.poc.as_deref().unwrap();
+        assert!(updated_poc.contains("\r\nX-Test: 1\r\n"), "matching minimal packet upgraded: {updated_poc:?}");
     }
 }

@@ -363,6 +363,85 @@ async fn manager_view_updates_status_and_tabs_without_bindings_rpc() {
 }
 
 #[tokio::test]
+async fn manager_view_timeout_keeps_browser_alive_and_sends_cancel() {
+    let fake = FakeSidecar::new("mgr-view-timeout");
+    let manager = fake.manager();
+    manager.ensure_running().await.unwrap();
+
+    let err = manager
+        .request(
+            "view",
+            json!({"action": "state", "delay_ms": 700}),
+            Some(Duration::from_millis(120)),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrowserError::Timeout { .. }), "got {err}");
+    assert!(
+        manager.is_running(),
+        "ordinary view RPC timeout must not terminate the sidecar/Chrome"
+    );
+    assert_eq!(manager.in_flight_count(), 0);
+
+    // Soft timeout issues a best-effort `cancel` RPC; the sidecar finishes its delayed reply
+    // (dropped) and the next view call succeeds on the same process.
+    let st = manager
+        .request("view", json!({"action": "state"}), Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert_eq!(st["ok"], true);
+    let log = std::fs::read_to_string(manager.screenshot_dir().join("rpc_log.jsonl"))
+        .unwrap_or_default();
+    assert!(
+        log.lines().any(|l| {
+            serde_json::from_str::<Value>(l)
+                .map(|v| v["method"] == "cancel")
+                .unwrap_or(false)
+        }),
+        "cancel RPC must be issued on view timeout: {log}"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn sidecar_client_soft_timeout_does_not_kill_view_sidecar() {
+    let fake = FakeSidecar::new("client-soft-timeout");
+    let on_notification = Arc::new(|_: &str, _: &Value| {});
+    let on_exit = Arc::new(|_: &str| {});
+    let cfg = fake.config();
+    let argv = cfg.launch_argv.clone().unwrap();
+    let launch = SidecarLaunch {
+        program: argv[0].clone().into(),
+        args: argv[1..].to_vec(),
+        cwd: Some(fake.path().to_path_buf()),
+        extra_env: Vec::new(),
+        python_path_prepend: None,
+    };
+    let client = SidecarClient::spawn(&launch, on_notification, on_exit).unwrap();
+    client
+        .request("start", json!({"screenshot_dir": fake.path().join("shots")}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let err = client
+        .request(
+            "view",
+            json!({"action": "state", "delay_ms": 500}),
+            Duration::from_millis(80),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrowserError::Timeout { .. }), "{err}");
+    assert!(client.is_alive(), "view timeout must not kill the sidecar client");
+    // Still responsive for later requests after the delayed response drains.
+    let ok = client
+        .request("ping", json!({}), Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(ok["pong"], true);
+    client.kill("done");
+}
+
+#[tokio::test]
 async fn manager_takeover_human_refreshes_view_cache_best_effort() {
     let fake = FakeSidecar::new("mgr-takeover-view");
     let manager = fake.manager();

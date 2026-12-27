@@ -276,9 +276,18 @@ impl Tool for UpdateTopologyTool {
         })
     }
 
-    /// User-visible bookkeeping for the topology graph: safe in the default permission mode.
-    fn is_read_only(&self, _input: &Value) -> bool {
-        true
+    /// Any input carrying topology mutation fields writes the persisted session topology, so
+    /// Plan mode must gate it like any other write. Inputs without any mutation field are
+    /// rejected by `parse_topology_input` before any state change.
+    fn is_read_only(&self, input: &Value) -> bool {
+        !input.as_object().is_some_and(|object| {
+            object.keys().any(|key| {
+                matches!(
+                    key.as_str(),
+                    "title" | "nodes" | "edges" | "remove_nodes" | "remove_edges" | "clear"
+                )
+            })
+        })
     }
 
     /// Topology updates must be applied in call order (each call merges into the prior graph).
@@ -327,6 +336,9 @@ impl Tool for UpdateTopologyTool {
                     %err,
                     "failed to persist session topology"
                 );
+                return Ok(ToolResult::error(format!(
+                    "failed to persist session topology: {err}"
+                )));
             }
         }
         if let Some(tx) = &ctx.subagent_event_tx {
@@ -399,7 +411,12 @@ mod tests {
     fn update_topology_schema_and_flags() {
         let tool = UpdateTopologyTool::new();
         assert_eq!(tool.name(), UPDATE_TOPOLOGY_TOOL_NAME);
-        assert!(tool.is_read_only(&json!({})));
+        assert!(
+            !tool.is_read_only(&json!({"nodes": [{"id": "a"}]})),
+            "topology updates write session state"
+        );
+        assert!(!tool.is_read_only(&json!({"clear": true})));
+        assert!(!tool.is_read_only(&json!({"title": "x"})));
         assert!(!tool.is_concurrency_safe(&json!({})));
         assert!(!tool.should_defer());
         assert!(tool.description().contains("WriteOwner"));
@@ -633,6 +650,26 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn update_topology_reports_persist_failure_and_does_not_emit_event() {
+        let dir = TempDir::new("topology-persist-failure");
+        // Make `<session_dir>` a regular file so creating the topology file fails.
+        std::fs::write(dir.path().join("sessions"), b"not a directory").unwrap();
+        let parent = parent_state(dir.path(), "sess-fail", 0);
+        let tool = UpdateTopologyTool::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let result = tool
+            .call(
+                json!({"nodes": [{"id": "a"}]}),
+                &base_ctx(Some("main"), Some(tx), Some(parent)),
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error, "persist failure must not be reported as success: {}", result.content);
+        assert!(result.content.contains("failed to persist session topology"), "{}", result.content);
+        assert!(rx.try_recv().is_err(), "no topology event on persist failure");
     }
 
     #[test]

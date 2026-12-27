@@ -322,7 +322,9 @@ class CdpControl:
         frame_session = params.get("sessionId")
         if session_id is not None and frame_session is not None:
             self._spawn(self._ack_frame(session_id, frame_session))
-        if self._cast_session is not None and session_id != self._cast_session:
+        # Drop frames that do not belong to the active cast session (including late frames
+        # after stop/detach when `_cast_session` is None).
+        if self._cast_session is None or session_id != self._cast_session:
             return
         data = params.get("data")
         if not isinstance(data, str) or not data:
@@ -337,7 +339,15 @@ class CdpControl:
         except (TypeError, ValueError):
             height = 0
         self._cast_frames += 1
-        self._notify("screencast", {"data": data, "width": width, "height": height})
+        self._notify(
+            "screencast",
+            {
+                "data": data,
+                "width": width,
+                "height": height,
+                "target_id": self._cast_target or "",
+            },
+        )
 
     async def _ack_frame(self, outer_session_id: str, frame_session_id: Any) -> None:
         try:
@@ -380,6 +390,30 @@ class CdpControl:
             self._session_targets.pop(session_id, None)
             session_id = await self.ensure_session(target_id)
             return await self._send(method, params, session_id)
+
+    async def frame_ids_for_target(self, target_id: str) -> set[str]:
+        """All frame ids (main frame + descendants) belonging to a page target.
+
+        Used to attribute downloads (``Browser.downloadWillBegin.frameId``) to the owner tab
+        that triggered them instead of handing another owner's file to the caller.
+        """
+        res = await self._send_on_target(target_id, "Page.getFrameTree", {})
+        tree = res.get("frameTree") if isinstance(res, dict) else None
+        ids: set[str] = set()
+
+        def collect(node: Any) -> None:
+            if not isinstance(node, dict):
+                return
+            frame = node.get("frame")
+            if isinstance(frame, dict):
+                fid = frame.get("id")
+                if isinstance(fid, str) and fid:
+                    ids.add(fid)
+            for child in node.get("childFrames") or []:
+                collect(child)
+
+        collect(tree)
+        return ids
 
     # ------------------------------------------------------------------ screencast
 
@@ -513,10 +547,12 @@ class CdpControl:
         guid = params.get("guid")
         if not isinstance(guid, str) or not guid:
             return
+        frame_id = params.get("frameId")
         self._downloads[guid] = {
             "guid": guid,
             "url": str(params.get("url") or ""),
             "suggested_filename": str(params.get("suggestedFilename") or ""),
+            "frame_id": frame_id if isinstance(frame_id, str) and frame_id else None,
             "state": "inProgress",
             "file_path": None,
             "total_bytes": 0,
@@ -533,6 +569,7 @@ class CdpControl:
                 "guid": guid,
                 "url": "",
                 "suggested_filename": "",
+                "frame_id": None,
                 "state": "inProgress",
                 "file_path": None,
                 "total_bytes": 0,

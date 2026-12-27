@@ -63,7 +63,10 @@ export function UsageProjectLabel({
   // Never let a stale snapshot override the live project name from the store / filters.
   const name = known?.name || (projectName ?? "").trim() || "未知项目";
   const color = known ? projectColorHex(known.color) : "#64748b";
-  if (projectExists === false) {
+  // Backend `project_exists` wins; when an older backend omits it, a loaded project store that
+  // no longer contains this id is a reliable fallback (deleted project → no dead link).
+  const resolvedExists = projectExists ?? (projects.length > 0 ? Boolean(known) : undefined);
+  if (resolvedExists === false) {
     return (
       <span
         className={cn(

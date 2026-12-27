@@ -30,7 +30,7 @@ use anthropic::types::messages::{
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Default for `memory_auto_extract` in loaded settings.
@@ -150,22 +150,40 @@ struct SessionQueue {
 }
 
 static SESSION_QUEUES: OnceLock<Mutex<HashMap<String, SessionQueue>>> = OnceLock::new();
-static PROJECT_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+/// Per-project-memory-directory async locks, held weakly so entries vanish once no job uses
+/// them. Keys are canonicalized paths so symlinked / relative spellings share one lock.
+static PROJECT_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
 
 fn session_queues() -> &'static Mutex<HashMap<String, SessionQueue>> {
     SESSION_QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn project_lock_key(dir: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(dir) {
+        return canonical;
+    }
+    if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name())
+        && let Ok(canonical_parent) = std::fs::canonicalize(parent)
+    {
+        return canonical_parent.join(name);
+    }
+    dir.to_path_buf()
+}
+
 fn project_lock(dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    let key = project_lock_key(dir);
     let mut map = PROJECT_LOCKS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    Arc::clone(
-        map.entry(dir.to_path_buf())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-    )
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    map.retain(|_, weak| weak.strong_count() > 0);
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    lock
 }
 
 fn now_ms() -> u64 {
@@ -556,11 +574,17 @@ fn existing_project_map(dir: &Path) -> HashMap<String, memory::MemoryEntry> {
         .collect()
 }
 
+/// Content hashes captured before the model call, used for optimistic-concurrency CAS.
+type MemoryHashes = HashMap<String, String>;
+
 /// Apply a validated plan to `<project memory>/`. Existing values are compared before saving
-/// so repeated extraction does not rewrite unchanged files.
+/// so repeated extraction does not rewrite unchanged files. A baseline snapshot is taken at
+/// apply time (direct callers) and enforced as a CAS guard.
+#[cfg(test)]
 fn apply_plan(dir: &Path, plan: &MemoryPlan, origin_session_id: &str) -> ApplySummary {
     memory::with_memory_dir_lock(dir, || {
-        apply_plan_locked(dir, plan, origin_session_id, false).unwrap_or_default()
+        let baseline = memory::memory_snapshot_hashes(dir);
+        apply_plan_locked(dir, plan, origin_session_id, false, Some(&baseline)).unwrap_or_default()
     })
 }
 
@@ -568,17 +592,48 @@ fn apply_plan(dir: &Path, plan: &MemoryPlan, origin_session_id: &str) -> ApplySu
 /// so a partially failed plan can never erase the existing memories. When `protect_non_empty`
 /// is set (dream consolidation), the delete phase also verifies from the actual directory
 /// contents that at least one memory will remain.
+///
+/// `baseline` is the content-hash snapshot captured before the model call. Saves and deletes
+/// only touch files whose current content hash still matches the snapshot; files created,
+/// modified or deleted concurrently (e.g. by the `memory` tool while the model was running)
+/// are skipped so a stale plan can never clobber fresh writes.
 fn apply_plan_locked(
     dir: &Path,
     plan: &MemoryPlan,
     origin_session_id: &str,
     protect_non_empty: bool,
+    baseline: Option<&MemoryHashes>,
 ) -> Result<ApplySummary, String> {
+    let computed_baseline: MemoryHashes;
+    let baseline = match baseline {
+        Some(b) => b,
+        None => {
+            computed_baseline = memory::memory_snapshot_hashes(dir);
+            &computed_baseline
+        }
+    };
     let existing = existing_project_map(dir);
     let mut summary = ApplySummary::default();
     let mut saved_slugs = HashSet::new();
     let mut save_failed = false;
     for save in &plan.saves {
+        let path = dir.join(format!("{}.md", save.slug));
+        let current_hash = memory::memory_file_hash(&path);
+        let snapshot_hash = baseline.get(&save.slug);
+        let unchanged_since_snapshot = match (snapshot_hash, current_hash.as_deref()) {
+            (None, None) => true,
+            (Some(expected), Some(current)) => expected == current,
+            _ => false,
+        };
+        if !unchanged_since_snapshot {
+            summary.skipped += 1;
+            saved_slugs.insert(save.slug.clone());
+            tracing::info!(
+                slug = %save.slug,
+                "memory automation skipped save: file changed concurrently after snapshot"
+            );
+            continue;
+        }
         if let Some(current) = existing.get(&save.slug) {
             let same = current.body.trim() == save.content.trim()
                 && current.description.trim() == save.description.trim()
@@ -616,8 +671,22 @@ fn apply_plan_locked(
     let mut candidate_deletes: Vec<String> = Vec::new();
     let mut seen_deletes = HashSet::new();
     for slug in &plan.deletes {
-        if saved_slugs.contains(slug) || !existing.contains_key(slug) {
+        if saved_slugs.contains(slug) {
             summary.skipped += 1;
+            continue;
+        }
+        // Only delete files that existed at snapshot time and are still byte-identical to it.
+        let Some(snapshot_hash) = baseline.get(slug) else {
+            summary.skipped += 1;
+            continue;
+        };
+        let current_hash = memory::memory_file_hash(&dir.join(format!("{slug}.md")));
+        if current_hash.as_deref() != Some(snapshot_hash.as_str()) {
+            summary.skipped += 1;
+            tracing::info!(
+                %slug,
+                "memory automation skipped delete: file changed concurrently after snapshot"
+            );
             continue;
         }
         if !seen_deletes.insert(slug.clone()) {
@@ -725,17 +794,28 @@ fn consolidation_user_prompt(existing: &str, transcript: Option<&str>) -> String
 async fn extract_locked(
     llm: &Arc<dyn LlmProvider>,
     cwd: &Path,
+    project_id: Option<&str>,
     session_id: &str,
     transcript: &str,
     usage: Option<&UsageMeta>,
 ) -> Result<ApplySummary, String> {
-    let dir = memory::project_memory_dir(cwd);
-    let existing = format_project_memories(&dir);
+    let dir = memory::project_memory_dir_for(cwd, project_id);
+    // Snapshot the existing memories + content hashes under the directory lock BEFORE the
+    // model call; the hashes serve as the CAS baseline when applying the returned plan.
+    let (existing, baseline) = memory::with_memory_dir_lock(&dir, || {
+        (format_project_memories(&dir), memory::memory_snapshot_hashes(&dir))
+    });
     let prompt = extraction_user_prompt(&existing, transcript);
     let raw = call_memory_model(llm, EXTRACTION_SYSTEM_PROMPT, prompt, usage).await?;
     let plan = parse_memory_plan(&raw, MAX_SAVES_EXTRACT, MAX_DELETES_EXTRACT)
         .ok_or_else(|| "memory extraction returned invalid JSON".to_string())?;
-    Ok(apply_plan(&dir, &plan, session_id))
+    let summary = memory::with_memory_dir_lock(&dir, || {
+        apply_plan_locked(&dir, &plan, session_id, false, Some(&baseline))
+    })?;
+    if let Some(pid) = project_id.map(str::trim).filter(|p| !p.is_empty()) {
+        memory::mirror_project_memory_to_legacy(cwd, pid, &dir);
+    }
+    Ok(summary)
 }
 
 fn consolidation_stamp_path(dir: &Path) -> PathBuf {
@@ -751,7 +831,12 @@ fn last_consolidated_ms(dir: &Path) -> u64 {
 
 /// Whether automatic consolidation should run now (enough memories and the interval elapsed).
 pub fn consolidation_due(cwd: &Path) -> bool {
-    let dir = memory::project_memory_dir(cwd);
+    consolidation_due_for(cwd, None)
+}
+
+/// Project-aware [`consolidation_due`] using the isolated project memory directory.
+pub fn consolidation_due_for(cwd: &Path, project_id: Option<&str>) -> bool {
+    let dir = memory::project_memory_dir_for(cwd, project_id);
     if memory::project_memory_count(&dir) < DEFAULT_CONSOLIDATE_MIN_FILES {
         return false;
     }
@@ -761,26 +846,29 @@ pub fn consolidation_due(cwd: &Path) -> bool {
 async fn consolidate_locked(
     llm: &Arc<dyn LlmProvider>,
     cwd: &Path,
+    project_id: Option<&str>,
     session_id: &str,
     transcript: Option<&str>,
     usage: Option<&UsageMeta>,
 ) -> Result<ApplySummary, String> {
-    let dir = memory::project_memory_dir(cwd);
+    let dir = memory::project_memory_dir_for(cwd, project_id);
     let existing_count = memory::project_memory_count(&dir);
     if existing_count == 0 {
         return Ok(ApplySummary::default());
     }
-    let existing = format_project_memories(&dir);
+    let (existing, baseline) = memory::with_memory_dir_lock(&dir, || {
+        (format_project_memories(&dir), memory::memory_snapshot_hashes(&dir))
+    });
     let prompt = consolidation_user_prompt(&existing, transcript);
     let raw = call_memory_model(llm, CONSOLIDATION_SYSTEM_PROMPT, prompt, usage).await?;
     let plan = parse_memory_plan(&raw, MAX_SAVES_CONSOLIDATE, MAX_DELETES_CONSOLIDATE)
         .ok_or_else(|| "memory consolidation returned invalid JSON".to_string())?;
     // Apply and stamp under the shared memory-directory lock. The guard inside
-    // `apply_plan_locked` uses the actual post-save directory contents and skips all deletes
-    // if any save failed; the stamp is only written after a fully successful pass that left
-    // at least one memory behind.
-    memory::with_memory_dir_lock(&dir, || -> Result<ApplySummary, String> {
-        let summary = apply_plan_locked(&dir, &plan, session_id, true)?;
+    // `apply_plan_locked` uses the CAS baseline + actual post-save directory contents and
+    // skips all deletes if any save failed; the stamp is only written after a fully successful
+    // pass that left at least one memory behind.
+    let summary = memory::with_memory_dir_lock(&dir, || -> Result<ApplySummary, String> {
+        let summary = apply_plan_locked(&dir, &plan, session_id, true, Some(&baseline))?;
         if summary.failed > 0 {
             return Err(format!(
                 "memory consolidation had {} failed operation(s); skipped deletes and did not update the consolidation stamp",
@@ -799,7 +887,11 @@ async fn consolidate_locked(
         memory::atomic_write(&consolidation_stamp_path(&dir), &format!("{}\n", now_ms()))
             .map_err(|err| format!("cannot write consolidation stamp: {err}"))?;
         Ok(summary)
-    })
+    })?;
+    if let Some(pid) = project_id.map(str::trim).filter(|p| !p.is_empty()) {
+        memory::mirror_project_memory_to_legacy(cwd, pid, &dir);
+    }
+    Ok(summary)
 }
 
 /// Build the usage attribution metadata for one background memory model call.
@@ -825,7 +917,7 @@ fn memory_usage_meta(job: &ExtractionJob, source: UsageSource, agent: &str) -> O
 }
 
 async fn run_job(job: ExtractionJob) {
-    let dir = memory::project_memory_dir(&job.cwd);
+    let dir = memory::project_memory_dir_for(&job.cwd, job.project_id.as_deref());
     let lock = project_lock(&dir);
     let _guard = lock.lock().await;
     if job.extract {
@@ -833,6 +925,7 @@ async fn run_job(job: ExtractionJob) {
         match extract_locked(
             &job.llm,
             &job.cwd,
+            job.project_id.as_deref(),
             &job.session_id,
             &job.transcript,
             usage.as_ref(),
@@ -857,11 +950,12 @@ async fn run_job(job: ExtractionJob) {
             }
         }
     }
-    if job.consolidate && consolidation_due(&job.cwd) {
+    if job.consolidate && consolidation_due_for(&job.cwd, job.project_id.as_deref()) {
         let usage = memory_usage_meta(&job, UsageSource::MemoryConsolidate, "memory-consolidator");
         match consolidate_locked(
             &job.llm,
             &job.cwd,
+            job.project_id.as_deref(),
             &job.session_id,
             Some(&job.transcript),
             usage.as_ref(),
@@ -962,7 +1056,8 @@ pub fn schedule_from_context(
         return false;
     };
     let want_extract = auto_extract && !turn.direct_write;
-    let want_consolidate = auto_consolidate && consolidation_due(&ctx.cwd);
+    let want_consolidate = auto_consolidate
+        && consolidation_due_for(&ctx.cwd, ctx.tool_ctx.project_id.as_deref());
     if !want_extract && !want_consolidate {
         return false;
     }
@@ -1181,6 +1276,7 @@ mod tests {
         let summary = extract_locked(
             &llm_dyn,
             dir.path(),
+            None,
             "sess-llm",
             "user: Please remember I prefer concise Chinese reports.\nassistant: Noted.",
             None,
@@ -1219,6 +1315,7 @@ mod tests {
         let summary = consolidate_locked(
             &llm_dyn,
             dir.path(),
+            None,
             "sess-dream",
             Some("user: cleanup\nassistant: ok"),
             None,
@@ -1241,6 +1338,7 @@ mod tests {
         let err = consolidate_locked(
             &wipe_dyn,
             dir.path(),
+            None,
             "sess-dream",
             None,
             None,
@@ -1401,7 +1499,7 @@ mod tests {
         let reply = r#"{"memories":[{"name":"bad-save","title":"Bad","description":"bad","type":"reference","content":"new content"}],"delete":["old-a"]}"#;
         let llm = Arc::new(ScriptedProvider::new(vec![end_turn_reply(reply)]));
         let llm_dyn: Arc<dyn LlmProvider> = llm.clone();
-        let err = consolidate_locked(&llm_dyn, dir.path(), "sess-dream-fail", None, None)
+        let err = consolidate_locked(&llm_dyn, dir.path(), None, "sess-dream-fail", None, None)
             .await
             .unwrap_err();
         assert!(err.contains("failed"), "{err}");
@@ -1509,6 +1607,7 @@ mod tests {
         let summary = consolidate_locked(
             &llm_dyn,
             dir.path(),
+            None,
             "sess-cons",
             None,
             Some(&meta),
@@ -1529,5 +1628,122 @@ mod tests {
         assert_eq!(record.session_title.as_deref(), Some("Session Cons"));
         assert_eq!(record.run_id.as_deref(), Some("run-cons"));
         assert_eq!(record.turn, None);
+    }
+
+    #[test]
+    fn apply_plan_cas_preserves_concurrent_writes_and_only_deletes_unchanged_files() {
+        let dir = TempDir::new("mem-auto-cas");
+        let mem = dir.path().join("scoped-memory");
+        std::fs::create_dir_all(&mem).unwrap();
+        memory::save_memory(&mem, "fact", "Fact", "d", "project", "old fact").unwrap();
+        memory::save_memory(&mem, "obsolete", "Obs", "d", "project", "obsolete body").unwrap();
+        memory::save_memory(&mem, "plain-old", "Plain", "d", "project", "delete me").unwrap();
+        let baseline = memory::memory_snapshot_hashes(&mem);
+        assert_eq!(baseline.len(), 3);
+
+        // Concurrent writes happen while the model is running (baseline is now stale).
+        memory::save_memory(&mem, "fact", "Fact", "d", "project", "fresh concurrent write").unwrap();
+        memory::save_memory(&mem, "obsolete", "Obs", "d", "project", "obsolete concurrently changed")
+            .unwrap();
+        memory::save_memory(&mem, "new-slug", "New", "d", "project", "created concurrently").unwrap();
+
+        let plan = MemoryPlan {
+            saves: vec![
+                PlannedMemory {
+                    slug: "fact".into(),
+                    title: "Fact".into(),
+                    description: "d".into(),
+                    memory_type: "project".into(),
+                    content: "stale model overwrite".into(),
+                },
+                PlannedMemory {
+                    slug: "new-slug".into(),
+                    title: "New".into(),
+                    description: "d".into(),
+                    memory_type: "project".into(),
+                    content: "model tries to overwrite concurrent create".into(),
+                },
+                PlannedMemory {
+                    slug: "brand-new".into(),
+                    title: "Brand new".into(),
+                    description: "d".into(),
+                    memory_type: "project".into(),
+                    content: "brand new saved".into(),
+                },
+            ],
+            deletes: vec!["obsolete".into(), "plain-old".into(), "fact".into()],
+        };
+        let summary = memory::with_memory_dir_lock(&mem, || {
+            apply_plan_locked(&mem, &plan, "sess-cas", false, Some(&baseline))
+        })
+        .unwrap();
+        assert_eq!(summary.saved, 1, "only the brand-new slug is saved: {summary:?}");
+        assert_eq!(summary.deleted, 1, "only the unchanged obsolete file is deleted: {summary:?}");
+        assert_eq!(summary.failed, 0);
+        assert!(summary.skipped >= 3, "{summary:?}");
+
+        let fact = std::fs::read_to_string(mem.join("fact.md")).unwrap();
+        assert!(fact.contains("fresh concurrent write"), "{fact}");
+        assert!(!fact.contains("stale model overwrite"), "{fact}");
+        let obsolete = std::fs::read_to_string(mem.join("obsolete.md")).unwrap();
+        assert!(obsolete.contains("obsolete concurrently changed"), "{obsolete}");
+        let new_slug = std::fs::read_to_string(mem.join("new-slug.md")).unwrap();
+        assert!(new_slug.contains("created concurrently"), "{new_slug}");
+        assert!(!mem.join("plain-old.md").exists(), "unchanged file was deleted");
+        assert!(mem.join("brand-new.md").is_file());
+    }
+
+    #[test]
+    fn project_lock_canonicalizes_paths_and_prunes_dead_weak_entries() {
+        let dir = TempDir::new("mem-lock-weak");
+        let base = dir.path().join("root");
+        std::fs::create_dir_all(&base).unwrap();
+        let mem = base.join("mem");
+        let a = project_lock(&mem);
+        let b = project_lock(&base.join(".").join("mem"));
+        assert!(Arc::ptr_eq(&a, &b), "canonicalized spellings share one lock");
+        let key = project_lock_key(&mem);
+        drop(a);
+        drop(b);
+        // Locking another directory prunes weak entries whose strong count reached zero.
+        let other = base.join("other");
+        let _c = project_lock(&other);
+        let map = PROJECT_LOCKS.get().unwrap().lock().unwrap();
+        assert!(!map.contains_key(&key), "dead weak lock entry was pruned");
+        assert!(map.get(&project_lock_key(&other)).is_some_and(|w| w.strong_count() > 0));
+    }
+
+    #[tokio::test]
+    async fn extract_with_project_id_writes_isolated_dir_and_mirrors_legacy_root() {
+        let dir = TempDir::new("mem-auto-isolated");
+        let llm = Arc::new(ScriptedProvider::new(vec![end_turn_reply(
+            r#"{"memories":[{"name":"iso-fact","title":"Iso fact","description":"isolated","type":"project","content":"Why: test.\nHow to apply: isolate."}],"delete":[]}"#,
+        )]));
+        let llm_dyn: Arc<dyn LlmProvider> = llm.clone();
+        let summary = extract_locked(
+            &llm_dyn,
+            dir.path(),
+            Some("proj-iso-a"),
+            "sess-iso",
+            "user: Please remember this project-specific fact.",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.saved, 1);
+        let scoped_a = memory::project_memory_dir_for(dir.path(), Some("proj-iso-a"));
+        let scoped_b = memory::project_memory_dir_for(dir.path(), Some("proj-iso-b"));
+        assert!(scoped_a.join("iso-fact.md").is_file());
+        assert!(!scoped_b.join("iso-fact.md").exists(), "other project is isolated");
+        assert!(memory::list_project_memories(&scoped_b).is_empty());
+        // Compatibility mirror + isolation marker in the legacy root.
+        let legacy = memory::project_memory_dir(dir.path());
+        assert!(legacy.join(memory::PROJECT_ISOLATION_MARKER).is_file());
+        assert!(legacy.join("iso-fact.md").is_file());
+        // Project-aware prompt index exposes it only for the owning project.
+        let section = memory::index_prompt_section_for(dir.path(), Some("proj-iso-a")).unwrap_or_default();
+        assert!(section.contains("iso-fact.md"), "{section}");
+        let other_section = memory::index_prompt_section_for(dir.path(), Some("proj-iso-b")).unwrap_or_default();
+        assert!(!other_section.contains("iso-fact.md"), "{other_section}");
     }
 }

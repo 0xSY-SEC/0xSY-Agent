@@ -21,6 +21,7 @@
 //! The store also exposes [`migrate_legacy_sessions`], the idempotent startup migration that
 //! assigns pre-project sessions to the default project.
 
+use crate::scope::ScopePolicy;
 use crate::session;
 use crate::session_meta;
 use serde::{Deserialize, Serialize};
@@ -73,6 +74,10 @@ pub struct Project {
     pub created_at_ms: u64,
     /// Last update timestamp (unix milliseconds).
     pub updated_at_ms: u64,
+    /// Optional project scope hard gate (domains / CIDRs / ports). Missing in older
+    /// `projects.json` files → `None` (no scope restriction).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ScopePolicy>,
 }
 
 impl Default for Project {
@@ -86,6 +91,7 @@ impl Default for Project {
             is_default: false,
             created_at_ms: 0,
             updated_at_ms: 0,
+            scope: None,
         }
     }
 }
@@ -141,17 +147,20 @@ pub struct ProjectInput {
     pub description: Option<String>,
     pub color: Option<String>,
     pub cwd: Option<String>,
+    pub scope: Option<ScopePolicy>,
 }
 
 /// Partial update parameters (`PATCH /api/projects/{id}`).
 ///
-/// `None` means "leave unchanged"; `color: Some(None)` clears the color.
+/// `None` means "leave unchanged"; `color: Some(None)` clears the color; an empty scope
+/// policy (`{"domains": [], "cidrs": []}` or `ScopePolicy::default()`) clears the scope.
 #[derive(Debug, Clone, Default)]
 pub struct ProjectPatch {
     pub name: Option<String>,
     pub description: Option<String>,
     pub color: Option<Option<String>>,
     pub cwd: Option<String>,
+    pub scope: Option<ScopePolicy>,
 }
 
 /// Current unix timestamp in milliseconds.
@@ -207,6 +216,16 @@ pub fn validate_color(raw: Option<&str>) -> Result<Option<String>, ProjectError>
         ));
     }
     Ok(Some(raw.to_string()))
+}
+
+/// Validate an optional project scope policy (domains cap + CIDR syntax).
+pub fn validate_scope(scope: &ScopePolicy) -> Result<(), ProjectError> {
+    scope.validate().map_err(ProjectError::Validation)
+}
+
+/// Normalize a persisted scope: an empty policy is stored as `None`.
+fn normalize_scope(scope: Option<&ScopePolicy>) -> Option<ScopePolicy> {
+    scope.filter(|policy| !policy.is_empty()).cloned()
 }
 
 /// Validate a project working directory: must be an existing absolute directory inside an
@@ -449,6 +468,9 @@ impl ProjectStore {
             .as_deref()
             .ok_or_else(|| ProjectError::Validation("cwd is required".to_string()))?;
         validate_cwd(cwd)?;
+        if let Some(scope) = &input.scope {
+            validate_scope(scope)?;
+        }
         Ok(())
     }
 
@@ -468,6 +490,9 @@ impl ProjectStore {
             if !cwd.trim().is_empty() {
                 validate_cwd(cwd)?;
             }
+        }
+        if let Some(scope) = &patch.scope {
+            validate_scope(scope)?;
         }
         Ok(())
     }
@@ -530,6 +555,7 @@ impl ProjectStore {
             is_default: true,
             created_at_ms: now,
             updated_at_ms: now,
+            scope: None,
         };
         let mut next = projects.clone();
         next.push(project.clone());
@@ -552,6 +578,10 @@ impl ProjectStore {
             .as_deref()
             .ok_or_else(|| ProjectError::Validation("cwd is required".to_string()))?;
         let cwd = validate_cwd(raw_cwd)?;
+        if let Some(scope) = &input.scope {
+            validate_scope(scope)?;
+        }
+        let scope = normalize_scope(input.scope.as_ref());
         let _guard = self.lock_write();
         let mut projects = self.projects.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         let has_default = projects.iter().any(|project| project.is_default);
@@ -565,6 +595,7 @@ impl ProjectStore {
             is_default: !has_default,
             created_at_ms: now,
             updated_at_ms: now,
+            scope,
         };
         let mut next = projects.clone();
         next.push(project.clone());
@@ -599,6 +630,11 @@ impl ProjectStore {
             } else {
                 validate_cwd(cwd)?
             };
+        }
+        if let Some(scope) = &patch.scope {
+            validate_scope(scope)?;
+            // An empty policy object (e.g. `{"domains": [], "cidrs": []}`) clears the scope.
+            updated.scope = normalize_scope(Some(scope));
         }
         updated.updated_at_ms = now_unix_ms().max(projects[index].updated_at_ms);
         let mut next = projects.clone();
@@ -854,6 +890,7 @@ mod tests {
             description: None,
             color: None,
             cwd: Some(cwd.to_string_lossy().into_owned()),
+            scope: None,
         }
     }
 
@@ -958,6 +995,7 @@ mod tests {
             description: Some("new desc".into()),
             color: Some(Some("#ff0000".into())),
             cwd: Some(dir.path().to_string_lossy().into_owned()),
+            scope: None,
         };
         let updated = store.update(&created.id, &patch).unwrap();
         assert_eq!(updated.name, "项目 B");
@@ -1031,6 +1069,7 @@ mod tests {
             is_default: false,
             created_at_ms: 1,
             updated_at_ms: 1,
+            scope: None,
         };
         let file = ProjectFile {
             version: PROJECTS_FILE_VERSION,
@@ -1083,6 +1122,7 @@ mod tests {
             project_id: None,
             last_context_tokens: None,
             engagement_mode: crate::engagement::EngagementMode::RedTeam,
+            scope: None,
         };
         session_meta::save(&session_dir, &meta).unwrap();
 
@@ -1150,6 +1190,7 @@ mod tests {
                 description: None,
                 color: None,
                 cwd: Some(dir.path().to_string_lossy().into_owned()),
+                scope: None,
             })
             .unwrap();
 
@@ -1326,5 +1367,100 @@ mod tests {
         assert_eq!(store.get(&created.id).unwrap().cwd, "");
         assert_eq!(default.cwd, dir.path().to_string_lossy());
         assert!(session_dir.join(PROJECTS_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn scope_roundtrip_clear_validation_and_legacy_json_compat() {
+        let dir = TempDir::new("projects-scope");
+        let (session_dir, store) = make_store(&dir);
+        let default = store.ensure_initialized(dir.path()).unwrap();
+        assert_eq!(default.scope, None, "default project has no scope");
+
+        let scope = ScopePolicy {
+            domains: vec!["example.com".into(), "*.example.com".into()],
+            exclude_domains: vec!["cdn.example.com".into()],
+            cidrs: vec!["192.168.111.0/24".into()],
+            ports: vec![80, 443],
+            allow_ip_direct: false,
+        };
+        let mut create = input("Scoped", dir.path());
+        create.scope = Some(scope.clone());
+        let created = store.create(&create).unwrap();
+        assert_eq!(created.scope.as_ref(), Some(&scope));
+
+        // Persisted and reloaded from disk.
+        let reopened = ProjectStore::open(&session_dir);
+        assert_eq!(reopened.get(&created.id).unwrap().scope.as_ref(), Some(&scope));
+
+        // Update replaces the scope.
+        let patched_scope = ScopePolicy {
+            domains: vec!["only.example.org".into()],
+            ..ScopePolicy::default()
+        };
+        let updated = store
+            .update(
+                &created.id,
+                &ProjectPatch { scope: Some(patched_scope.clone()), ..Default::default() },
+            )
+            .unwrap();
+        assert_eq!(updated.scope.as_ref(), Some(&patched_scope));
+        assert_eq!(
+            ProjectStore::open(&session_dir).get(&created.id).unwrap().scope.as_ref(),
+            Some(&patched_scope)
+        );
+
+        // An empty policy object clears the scope.
+        let cleared = store
+            .update(&created.id, &ProjectPatch { scope: Some(ScopePolicy::default()), ..Default::default() })
+            .unwrap();
+        assert_eq!(cleared.scope, None);
+
+        // Invalid CIDR / too many domains are rejected without mutating the project.
+        let bad_cidr = ScopePolicy { cidrs: vec!["10.0.0.0/33".into()], ..ScopePolicy::default() };
+        assert!(matches!(
+            store.create(&ProjectInput { scope: Some(bad_cidr.clone()), ..create.clone() }),
+            Err(ProjectError::Validation(_))
+        ));
+        assert!(matches!(
+            store.update(&created.id, &ProjectPatch { scope: Some(bad_cidr), ..Default::default() }),
+            Err(ProjectError::Validation(_))
+        ));
+        let too_many = ScopePolicy {
+            domains: (0..=crate::scope::MAX_SCOPE_DOMAINS).map(|i| format!("d{i}.example.com")).collect(),
+            ..ScopePolicy::default()
+        };
+        assert!(matches!(
+            ProjectStore::validate_patch(&ProjectPatch { scope: Some(too_many), ..Default::default() }),
+            Err(ProjectError::Validation(_))
+        ));
+        assert_eq!(store.get(&created.id).unwrap().scope, None);
+
+        // Legacy projects.json without a `scope` key still loads (scope = None).
+        let legacy = serde_json::json!({
+            "version": 1,
+            "projects": [{
+                "id": "legacy-1",
+                "name": "Legacy",
+                "description": "",
+                "color": null,
+                "cwd": dir.path().to_string_lossy(),
+                "is_default": false,
+                "created_at_ms": 1,
+                "updated_at_ms": 2
+            }]
+        });
+        std::fs::write(session_dir.join(PROJECTS_FILE_NAME), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let legacy_store = ProjectStore::open(&session_dir);
+        let loaded = legacy_store.get("legacy-1").expect("legacy project loads");
+        assert_eq!(loaded.scope, None);
+        // None scopes are omitted from the serialized JSON.
+        let raw = std::fs::read_to_string(session_dir.join(PROJECTS_FILE_NAME)).unwrap();
+        assert!(raw.contains("legacy-1"));
+        legacy_store
+            .update("legacy-1", &ProjectPatch { scope: Some(scope.clone()), ..Default::default() })
+            .unwrap();
+        let persisted = std::fs::read_to_string(session_dir.join(PROJECTS_FILE_NAME)).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(parsed["projects"][0]["scope"]["domains"][0], "example.com");
     }
 }

@@ -176,6 +176,14 @@ impl Tool for BashTool {
         if parsed.command.trim().is_empty() {
             return Err(ToolError::new("bash: `command` must not be empty"));
         }
+        // Project scope hard gate: pre-check every http(s) URL in the command text before
+        // spawning either a foreground or background shell.
+        if let Some(scope) = ctx.scope() {
+            if let Err(e) = scope.check_bash_command(&parsed.command) {
+                return Ok(ToolResult::error(format!("blocked by project scope: {e}"))
+                    .with_summary("bash: out of scope"));
+            }
+        }
         if parsed.run_in_background.unwrap_or(false) {
             return run_bash_background(&parsed, ctx).await;
         }
@@ -208,11 +216,12 @@ impl Tool for BashTool {
 /// context has no traffic store (CLI) or capture is disabled, so proxy startup is skipped.
 pub(crate) fn shell_traffic_from_ctx(ctx: &ToolContext) -> Option<ShellTraffic> {
     let store = ctx.traffic.as_ref()?;
-    ShellTraffic::from_store(
+    ShellTraffic::from_store_with_scope(
         Arc::clone(store),
         ctx.caller_id.as_deref(),
         ctx.session_id.as_deref(),
         ctx.project_id.as_deref(),
+        ctx.scope(),
     )
 }
 
@@ -1155,6 +1164,57 @@ mod tests {
             store.query(&TrafficFilter::default()).len(),
             1,
             "context without a traffic store must not capture"
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_scope_gate_blocks_out_of_scope_urls_foreground_and_background() {
+        use crate::scope::ScopePolicy;
+        use crate::tools::contract::tool_ctx_with_test_scope;
+
+        let dir = TestDir::new();
+        let ctx = tool_ctx_with_test_scope(
+            dir.ctx(10_000, 30_000),
+            ScopePolicy {
+                domains: vec!["allowed.example".into()],
+                ..ScopePolicy::default()
+            },
+        );
+
+        for input in [
+            json!({"command": "curl -sS https://evil.example/x"}),
+            json!({"command": "curl -sS https://evil.example/x", "run_in_background": true}),
+        ] {
+            let result = BashTool::new().call(input, &ctx).await.unwrap();
+            assert!(result.is_error, "{}", result.content);
+            assert!(result.content.contains("blocked by project scope"), "{}", result.content);
+            assert!(result.content.contains("out of scope: host `evil.example`"), "{}", result.content);
+            assert_eq!(result.summary.as_deref(), Some("bash: out of scope"));
+        }
+
+        // In-scope URL is allowed through the gate and executes normally.
+        let ok = BashTool::new()
+            .call(json!({"command": "echo https://allowed.example/a"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!ok.is_error, "{}", ok.content);
+        assert!(ok.content.contains("https://allowed.example/a"), "{}", ok.content);
+
+        // --noproxy argument values are not treated as outbound targets.
+        let ok = BashTool::new()
+            .call(json!({"command": "echo --noproxy https://evil.example"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!ok.is_error, "{}", ok.content);
+
+        // The capture proxy handle built from the tool context carries the same scope.
+        let store = Arc::new(crate::traffic::TrafficStore::new(crate::traffic::TrafficConfig::default()));
+        let mut traffic_ctx = ctx.clone();
+        traffic_ctx.traffic = Some(store);
+        let handle = shell_traffic_from_ctx(&traffic_ctx).expect("traffic handle");
+        assert_eq!(
+            handle.config.scope.as_ref().map(|s| s.domains.clone()),
+            Some(vec!["allowed.example".to_string()])
         );
     }
 }

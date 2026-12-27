@@ -66,9 +66,11 @@ Memory types:
 - reference: pointers to external resources (URLs, dashboards, docs) to consult later.
 
 Rules:
-- Save only reusable, long-lived facts. Never save secrets, credentials, API keys, tokens, transient task state, one-off command output, or facts already captured by an existing memory unless you are correcting or updating it.
+- Base the extraction ONLY on the latest conversation turn provided below. Do not call any tools, scan the source code, or re-visit targets to verify anything — decide from this turn alone.
+- Save only reusable, long-lived facts. If nothing in this turn is worth persisting, return an empty plan (`{\"memories\":[],\"delete\":[]}`).
+- Never save secrets, credentials, API keys, tokens, transient task progress, one-off scan output, or facts already documented in CLAUDE.md or the codebase, unless you are correcting or updating an existing memory.
 - Existing project memories are listed below by slug. Reuse an existing slug to update that memory instead of creating a duplicate. Delete a slug only when the latest turn clearly makes it obsolete or wrong.
-- Keep one fact per file; titles are short, descriptions are one line for recall, bodies are concise Markdown.
+- Keep one fact per file; titles are short, descriptions are one line for recall, bodies are concise Markdown. Convert relative dates (for example \"yesterday\" or \"next Friday\") to absolute dates when the context makes them known.
 - Return STRICT JSON only, with no Markdown fences and no commentary:
 {\"memories\":[{\"name\":\"kebab-slug\",\"title\":\"short title\",\"description\":\"one-line recall description\",\"type\":\"user|feedback|project|reference\",\"content\":\"markdown body\"}],\"delete\":[\"existing-slug\"]}
 - Use empty arrays when nothing should change. Save at most 8 memories and delete at most 4. Slugs must match [a-z0-9][a-z0-9-]{0,63}.";
@@ -778,7 +780,8 @@ async fn call_memory_model(
 
 fn extraction_user_prompt(existing: &str, transcript: &str) -> String {
     format!(
-        "## Existing project memories\n{existing}\n\n## Latest conversation turn\n{transcript}"
+        "## Existing project memories\n{existing}\n\n## Latest conversation turn\n\
+Extract memories only from the conversation turn below. Do not call tools, scan the source code, or re-visit targets to verify it. If nothing is worth persisting, return an empty plan.\n\n{transcript}"
     )
 }
 
@@ -1198,6 +1201,32 @@ mod tests {
             assistant("Done."),
         ];
         assert!(!analyze_turn(&direct_read, 0).unwrap().direct_write);
+    }
+
+    #[test]
+    fn extraction_prompt_limits_extraction_to_recent_turn_and_rejects_transient_facts() {
+        let system = EXTRACTION_SYSTEM_PROMPT.to_lowercase();
+        assert!(system.contains("only on the latest conversation turn"), "{system}");
+        assert!(system.contains("do not call any tools"), "{system}");
+        assert!(system.contains("scan the source code"), "{system}");
+        assert!(system.contains("re-visit targets"), "{system}");
+        assert!(system.contains("empty plan"), "{system}");
+        assert!(system.contains("transient task progress"), "{system}");
+        assert!(system.contains("one-off scan output"), "{system}");
+        assert!(system.contains("claude.md"), "{system}");
+        assert!(system.contains("codebase"), "{system}");
+        assert!(system.contains("relative dates"), "{system}");
+        assert!(system.contains("absolute dates"), "{system}");
+
+        let prompt = extraction_user_prompt("(none yet)", "user: remember X\nassistant: ok");
+        let lower = prompt.to_lowercase();
+        assert!(lower.contains("latest conversation turn"), "{prompt}");
+        assert!(lower.contains("only from the conversation turn below"), "{prompt}");
+        assert!(lower.contains("do not call tools"), "{prompt}");
+        assert!(lower.contains("scan the source code"), "{prompt}");
+        assert!(lower.contains("re-visit targets"), "{prompt}");
+        assert!(lower.contains("empty plan"), "{prompt}");
+        assert!(prompt.contains("user: remember X"), "{prompt}");
     }
 
     #[test]

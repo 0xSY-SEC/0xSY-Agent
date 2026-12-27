@@ -1,6 +1,8 @@
 //! HTTP + SSE routes for the site/JS URL roadmap (`/api/sitemap/*`).
 
-use crate::sitemap::index::{ChildrenParams, TreeParams};
+use crate::sitemap::index::{
+    ChildrenParams, TreeParams, validate_category_tag_filter,
+};
 use crate::web::WebState;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -34,6 +36,11 @@ fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
 
 fn clean_param(q: &HashMap<String, String>, key: &str) -> Option<String> {
     q.get(key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Parse and validate the optional `category_tag` query parameter (`empty`/`all` -> `None`).
+fn parse_category_tag_param(q: &HashMap<String, String>) -> Result<Option<String>, String> {
+    validate_category_tag_filter(clean_param(q, "category_tag").as_deref())
 }
 
 fn parse_usize_param(q: &HashMap<String, String>, key: &str) -> Result<Option<usize>, String> {
@@ -115,6 +122,10 @@ async fn children(
         Ok(v) => v,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
+    let category_tag = match parse_category_tag_param(&q) {
+        Ok(v) => v,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
     let params = ChildrenParams {
         parent_kind: q.get("parent_kind").cloned().unwrap_or_default(),
         browser_instance: q.get("browser_instance").cloned().unwrap_or_default(),
@@ -130,7 +141,11 @@ async fn children(
         project_id: clean_param(&q, "project_id"),
     };
     let store = state.browser_pool.sitemap_store();
-    match store.children_json(Some(&state.browser_pool), &params) {
+    match store.children_json_with_category_tag(
+        Some(&state.browser_pool),
+        &params,
+        category_tag.as_deref(),
+    ) {
         Ok(v) => Json(v).into_response(),
         Err(msg) => json_error(StatusCode::BAD_REQUEST, msg),
     }
@@ -156,6 +171,10 @@ async fn tree(
         Ok(v) => v,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
+    let category_tag = match parse_category_tag_param(&q) {
+        Ok(v) => v,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
     let params = TreeParams {
         browser_instance: q.get("browser_instance").cloned().unwrap_or_default(),
         site: q.get("site").cloned().unwrap_or_default(),
@@ -171,7 +190,11 @@ async fn tree(
         project_id: clean_param(&q, "project_id"),
     };
     let store = state.browser_pool.sitemap_store();
-    match store.tree_json(Some(&state.browser_pool), &params) {
+    match store.tree_json_with_category_tag(
+        Some(&state.browser_pool),
+        &params,
+        category_tag.as_deref(),
+    ) {
         Ok(v) => Json(v).into_response(),
         Err(msg) => json_error(StatusCode::BAD_REQUEST, msg),
     }
@@ -312,4 +335,24 @@ async fn stream(State(state): State<Arc<WebState>>) -> Response {
     Sse::new(ReceiverStream::new(out_rx))
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn category_tag_query_param_is_validated_and_normalized() {
+        let mut q = HashMap::new();
+        assert_eq!(parse_category_tag_param(&q), Ok(None));
+        q.insert("category_tag".to_string(), "".to_string());
+        assert_eq!(parse_category_tag_param(&q), Ok(None));
+        q.insert("category_tag".to_string(), "all".to_string());
+        assert_eq!(parse_category_tag_param(&q), Ok(None));
+        q.insert("category_tag".to_string(), " Export ".to_string());
+        assert_eq!(parse_category_tag_param(&q), Ok(Some("export".to_string())));
+        q.insert("category_tag".to_string(), "bogus".to_string());
+        let err = parse_category_tag_param(&q).unwrap_err();
+        assert!(err.contains("invalid `category_tag`"), "{err}");
+    }
 }

@@ -1,7 +1,9 @@
 //! AI tool `site_map`: query the site -> JS -> URL path roadmap built from browser traffic.
 
 use crate::browser::{BrowserPool, resolve_pool_for_tool};
-use crate::sitemap::index::{EndpointRecord, SiteSummary, TreeParams};
+use crate::sitemap::index::{
+    EndpointRecord, SiteSummary, TreeParams, validate_category_tag_filter,
+};
 use crate::sitemap::normalize::{normalize_path, origin_of, path_from_full_url};
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
 use async_trait::async_trait;
@@ -58,11 +60,17 @@ fn check_input(input: &Value) -> Result<(), String> {
             "invalid action {shown} (expected one of overview, list_groups, list_endpoints, list_scripts, endpoint_context)"
         ));
     }
-    for key in ["browser_instance", "session_id", "owner", "site", "script", "q", "path_prefix", "prefix", "project_id"] {
+    for key in ["browser_instance", "session_id", "owner", "site", "script", "q", "path_prefix", "prefix", "project_id", "category_tag"] {
         if let Some(v) = input.get(key).filter(|v| !v.is_null())
             && !v.is_string()
         {
             return Err(format!("site_map: `{key}` must be a string"));
+        }
+    }
+    if let Some(v) = input.get("category_tag").filter(|v| !v.is_null()) {
+        let raw = v.as_str().unwrap_or("");
+        if let Err(msg) = validate_category_tag_filter(Some(raw)) {
+            return Err(format!("site_map: {msg}"));
         }
     }
     if let Some(v) = input.get("source").filter(|v| !v.is_null()) {
@@ -193,6 +201,11 @@ impl Tool for SiteMapTool {
                 "owner": { "type": "string", "description": "Owner filter: 'self' uses caller_id, or an explicit owner id." },
                 "site": { "type": "string", "description": "Site origin or host substring filter." },
                 "source": { "type": "string", "enum": ["all", "js_only", "requested_only"], "description": "Endpoint source filter (default all)." },
+                "category_tag": {
+                    "type": "string",
+                    "enum": ["list", "get", "add", "update", "delete", "export", "upload", "auth", "other"],
+                    "description": "Semantic endpoint tag filter (list/get/add/update/delete/export/upload/auth/other)."
+                },
                 "script": { "type": "string", "description": "JS URL, script node id or filename substring filter." },
                 "q": { "type": "string", "description": "Case-insensitive substring filter on path / url." },
                 "path_prefix": { "type": "string", "description": "Only paths starting with this prefix." },
@@ -330,7 +343,11 @@ impl Tool for SiteMapTool {
                     limit,
                     project_id: project_id.clone(),
                 };
-                match store.tree_json(Some(pool.as_ref()), &params) {
+                match store.tree_json_with_category_tag(
+                    Some(pool.as_ref()),
+                    &params,
+                    non_empty_str(&input, "category_tag").as_deref(),
+                ) {
                     Ok(v) => Ok(ToolResult::ok(to_bounded_string(v, "entries"))),
                     Err(msg) => Ok(ToolResult::error(msg)),
                 }
@@ -490,6 +507,12 @@ impl Tool for SiteMapTool {
                 let path_prefix = non_empty_str(&input, "path_prefix");
                 let status = input.get("status").and_then(Value::as_u64).map(|n| n as u16);
                 let script_filter = non_empty_str(&input, "script");
+                let category_filter = validate_category_tag_filter(
+                    non_empty_str(&input, "category_tag").as_deref(),
+                )
+                .ok()
+                .flatten();
+                let endpoint_meta = store.site_endpoint_meta_snapshot(&chosen_key);
 
                 let matching_script_nodes: Option<HashSet<String>> = script_filter.as_deref().map(|sq| {
                     let sql = sq.to_ascii_lowercase();
@@ -545,6 +568,15 @@ impl Tool for SiteMapTool {
                         {
                             return false;
                         }
+                        if let Some(want) = category_filter.as_deref() {
+                            let actual = endpoint_meta
+                                .get(&e.key)
+                                .map(|(tag, _)| tag.as_str())
+                                .unwrap_or("other");
+                            if actual != want {
+                                return false;
+                            }
+                        }
                         true
                     })
                     .collect();
@@ -567,6 +599,21 @@ impl Tool for SiteMapTool {
                         } else {
                             Value::Null
                         };
+                        let (category_tag, base_inferred) = endpoint_meta
+                            .get(&e.key)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                let method = e
+                                    .methods
+                                    .iter()
+                                    .next()
+                                    .map(String::as_str)
+                                    .or(e.inferred_method.as_deref());
+                                (
+                                    crate::jsintel::eval::category_tag(&e.path, method).to_string(),
+                                    false,
+                                )
+                            });
                         json!({
                             "path": e.path,
                             "url": e.resolved_url,
@@ -576,6 +623,8 @@ impl Tool for SiteMapTool {
                             "last_status": e.last_status,
                             "param_hints": e.param_hints.iter().take(10).cloned().collect::<Vec<_>>(),
                             "inferred_from": inferred_from,
+                            "category_tag": category_tag,
+                            "base_inferred": base_inferred,
                         })
                     })
                     .collect();
@@ -722,5 +771,153 @@ impl Tool for SiteMapTool {
             }
             _ => Ok(ToolResult::error("invalid action")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::testing::TempDir;
+    use crate::browser::BrowserManagerConfig;
+    use crate::sitemap::ScriptSourceInput;
+    use crate::traffic::{TrafficConfig, TrafficStore};
+    use std::path::Path;
+
+    fn test_ctx(dir: &Path, session: &str) -> ToolContext {
+        ToolContext {
+            caller_id: None,
+            session_id: Some(session.to_string()),
+            project_id: None,
+            cwd: dir.to_path_buf(),
+            bash_timeout_ms: 1_000,
+            max_result_size_chars: 30_000,
+            tool_output_dir: dir.join("tool-output"),
+            parent_agent: None,
+            parent_tool_use_id: None,
+            subagent_event_tx: None,
+            skills: None,
+            tasks: None,
+            tools: None,
+            traffic: None,
+        }
+    }
+
+    fn test_pool(dir: &Path) -> Arc<BrowserPool> {
+        let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+        Arc::new(BrowserPool::new(
+            BrowserManagerConfig::default(),
+            traffic,
+            dir.join("profiles"),
+            dir.join("screenshots"),
+        ))
+    }
+
+    #[tokio::test]
+    async fn site_map_category_tag_filters_endpoints_and_groups() {
+        let dir = TempDir::new("sitemap-category-tag");
+        let pool = test_pool(dir.path());
+        let store = pool.sitemap_store();
+        let source = r#"
+fetch("/api/user/list");
+fetch("/api/user/export");
+fetch("/api/auth/login");
+fetch("/api/user/delete");
+"#;
+        let touched = store.ingest_script_source(ScriptSourceInput {
+            script_url: "https://t.test/app.js".to_string(),
+            origin: "https://t.test".to_string(),
+            source: source.to_string(),
+            session_id: Some("s1".to_string()),
+            project_id: None,
+            instance_key: "session:s1".to_string(),
+            extra_endpoints: Vec::new(),
+        });
+        assert!(touched >= 4, "touched endpoints: {touched}");
+
+        let tool = SiteMapTool::with_pool(Arc::clone(&pool));
+        let ctx = test_ctx(dir.path(), "s1");
+        let schema = tool.input_schema();
+        assert_eq!(
+            schema["properties"]["category_tag"]["enum"],
+            json!(["list", "get", "add", "update", "delete", "export", "upload", "auth", "other"])
+        );
+
+        // Invalid tags are rejected before execution.
+        let bad = json!({
+            "action": "list_endpoints",
+            "site": "https://t.test",
+            "category_tag": "bogus",
+        });
+        assert!(tool.validate_input(&bad, &ctx).is_err());
+        let res = tool.call(bad, &ctx).await.unwrap();
+        assert!(res.is_error, "{}", res.content);
+
+        // list_endpoints filtered by semantic tag.
+        let res = tool
+            .call(
+                json!({
+                    "action": "list_endpoints",
+                    "site": "https://t.test",
+                    "source": "js_only",
+                    "category_tag": "export",
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        let value: Value = serde_json::from_str(&res.content).unwrap();
+        let items = value["items"].as_array().expect("items");
+        assert!(!items.is_empty(), "{}", res.content);
+        assert!(
+            items.iter().all(|i| i["category_tag"] == "export"),
+            "{}",
+            res.content
+        );
+        assert!(items.iter().any(|i| i["path"] == "/api/user/export"));
+        assert!(items.iter().all(|i| i["base_inferred"] == false));
+
+        // list_groups (tree_json_with_category_tag), flat mode via q.
+        let res = tool
+            .call(
+                json!({
+                    "action": "list_groups",
+                    "site": "https://t.test",
+                    "source": "js_only",
+                    "category_tag": "auth",
+                    "q": "login",
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        let value: Value = serde_json::from_str(&res.content).unwrap();
+        let entries = value["entries"].as_array().expect("entries");
+        assert!(!entries.is_empty(), "{}", res.content);
+        assert!(
+            entries
+                .iter()
+                .all(|e| e["node"]["endpoint"]["category_tag"] == "auth"),
+            "{}",
+            res.content
+        );
+        assert!(entries.iter().any(|e| e["path"] == "/api/auth/login"));
+
+        // Old requests without category_tag keep working and see every endpoint.
+        let res = tool
+            .call(
+                json!({
+                    "action": "list_endpoints",
+                    "site": "https://t.test",
+                    "source": "js_only",
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        let value: Value = serde_json::from_str(&res.content).unwrap();
+        assert!(value["total"].as_u64().unwrap_or(0) >= 4, "{}", res.content);
     }
 }

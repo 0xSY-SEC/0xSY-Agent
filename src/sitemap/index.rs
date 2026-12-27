@@ -1,7 +1,9 @@
 //! In-memory site/JS/endpoint graph with traffic subscription, dedup, quotas and snapshots.
 
 use crate::browser::BrowserPool;
-use crate::sitemap::extract::{extract, is_third_party_script};
+use crate::jsintel::eval::category_tag;
+use crate::jsintel::IntelEndpoint;
+use crate::sitemap::extract::{extract, is_third_party_script, redact_text};
 use crate::sitemap::normalize::{host_of, normalize_path, origin_of, path_from_full_url, query_keys_of};
 use crate::sitemap::persist::{self, PersistSite};
 use crate::sitemap::SitemapConfig;
@@ -59,8 +61,9 @@ fn site_node_id(inst_key: &str, origin: &str) -> String {
 
 fn conf_rank(c: &str) -> u8 {
     match c {
-        "traffic" => 3,
-        "callsite" => 2,
+        "traffic" => 4,
+        "callsite" => 3,
+        "string" => 2,
         _ => 1,
     }
 }
@@ -227,6 +230,33 @@ pub struct ScriptRecord {
     pub owned_ep_keys: BTreeSet<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct EndpointMeta {
+    #[serde(default)]
+    category_tag: String,
+    #[serde(default)]
+    base_inferred: bool,
+}
+
+/// Input for [`SiteMapStore::ingest_script_source`]: a JS source obtained outside normal
+/// browser `Script` traffic (e.g. `js_analyze` local dir scan or direct fetch), plus any
+/// endpoints inferred by the JS intelligence evaluator (including `base_inferred` items).
+#[derive(Debug, Clone, Default)]
+pub struct ScriptSourceInput {
+    /// Full URL (local files may use `file://...` for idempotency).
+    pub script_url: String,
+    /// Owning page/site origin (not a CDN origin).
+    pub origin: String,
+    /// Full JS source text.
+    pub source: String,
+    pub session_id: Option<String>,
+    pub project_id: Option<String>,
+    /// Defaults to `session:<session_id>` (or `"default"`) when empty.
+    pub instance_key: String,
+    /// Extra endpoints from `jsintel::eval` (with `base_inferred` / `category_tag`).
+    pub extra_endpoints: Vec<IntelEndpoint>,
+}
+
 struct SiteData {
     key: String,
     node_id: String,
@@ -245,6 +275,9 @@ struct SiteData {
     first_seen: u64,
     scripts: HashMap<String, ScriptRecord>,
     endpoints: HashMap<String, EndpointRecord>,
+    /// Side table keyed by endpoint key storing `category_tag` / `base_inferred`
+    /// (kept out of `EndpointRecord` to preserve struct-literal compatibility for callers).
+    endpoint_meta: HashMap<String, EndpointMeta>,
 }
 
 impl SiteData {
@@ -265,6 +298,7 @@ impl SiteData {
             first_seen: time,
             scripts: HashMap::new(),
             endpoints: HashMap::new(),
+            endpoint_meta: HashMap::new(),
         }
     }
 
@@ -326,6 +360,66 @@ impl SiteData {
             .values()
             .filter(|e| !e.asset && !e.from_traffic)
             .count()
+    }
+
+    fn endpoint_tag_of(&self, e: &EndpointRecord) -> String {
+        if let Some(meta) = self.endpoint_meta.get(&e.key)
+            && !meta.category_tag.is_empty()
+        {
+            return meta.category_tag.clone();
+        }
+        let method = e
+            .methods
+            .iter()
+            .next()
+            .map(String::as_str)
+            .or(e.inferred_method.as_deref());
+        category_tag(&e.path, method).to_string()
+    }
+
+    fn endpoint_base_inferred(&self, e: &EndpointRecord) -> bool {
+        self.endpoint_meta
+            .get(&e.key)
+            .map(|m| m.base_inferred)
+            .unwrap_or(false)
+    }
+
+    /// Merge endpoint metadata: keep an existing non-`other` category tag, otherwise take the
+    /// new value; `base_inferred` is `true` only if every source that touched the endpoint was
+    /// base-inferred (`AND` semantics).
+    fn merge_endpoint_meta(&mut self, ep_key: &str, tag: &str, base_inferred: bool) {
+        let new_tag = tag.trim();
+        let new_tag = if new_tag.is_empty() { "other" } else { new_tag };
+        match self.endpoint_meta.get_mut(ep_key) {
+            Some(meta) => {
+                if (meta.category_tag.is_empty() || meta.category_tag == "other")
+                    && (new_tag != "other" || meta.category_tag.is_empty())
+                {
+                    meta.category_tag = new_tag.to_string();
+                }
+                meta.base_inferred = meta.base_inferred && base_inferred;
+            }
+            None => {
+                self.endpoint_meta.insert(
+                    ep_key.to_string(),
+                    EndpointMeta {
+                        category_tag: new_tag.to_string(),
+                        base_inferred,
+                    },
+                );
+            }
+        }
+    }
+
+    fn endpoint_tag_counts(&self) -> BTreeMap<String, usize> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for e in self.endpoints.values() {
+            if e.asset {
+                continue;
+            }
+            *counts.entry(self.endpoint_tag_of(e)).or_insert(0) += 1;
+        }
+        counts
     }
 
     fn script_hidden_count(&self, s: &ScriptRecord) -> usize {
@@ -421,6 +515,7 @@ impl IndexInner {
             if let Some(ep) = site.endpoints.remove(ep_key) {
                 node_locs.remove(&ep.node_id);
             }
+            site.endpoint_meta.remove(ep_key);
             for s in site.scripts.values_mut() {
                 s.owned_ep_keys.remove(ep_key);
             }
@@ -445,6 +540,7 @@ impl IndexInner {
         }
         for (ep_key, node_id) in to_remove {
             site.endpoints.remove(&ep_key);
+            site.endpoint_meta.remove(&ep_key);
             node_locs.remove(&node_id);
         }
     }
@@ -683,6 +779,7 @@ impl IndexInner {
             }
             for (ep_key, node_id) in dead_eps {
                 site.endpoints.remove(&ep_key);
+                site.endpoint_meta.remove(&ep_key);
                 node_locs.remove(&node_id);
                 for script in site.scripts.values_mut() {
                     script.owned_ep_keys.remove(&ep_key);
@@ -925,6 +1022,8 @@ fn endpoint_node_value(site: &SiteData, e: &EndpointRecord, parent_id: &str) -> 
             "traffic_ids": traffic_ids,
             "js_count": e.js_set.len(),
             "owners": e.owners.iter().take(20).cloned().collect::<Vec<_>>(),
+            "category_tag": site.endpoint_tag_of(e),
+            "base_inferred": site.endpoint_base_inferred(e),
         },
     })
 }
@@ -941,7 +1040,41 @@ fn traffic_sample_value(s: &crate::traffic::TrafficSummary) -> Value {
     })
 }
 
-fn pass_ep_filters(e: &EndpointRecord, q: Option<&str>, source: &str, include_assets: bool) -> bool {
+/// Allowed semantic endpoint tags (plus `all` / empty meaning no filter).
+pub const CATEGORY_TAGS: [&str; 9] = [
+    "list", "get", "add", "update", "delete", "export", "upload", "auth", "other",
+];
+
+/// Validate/normalize a `category_tag` filter parameter (`None` / empty / `all` → `None`).
+pub fn validate_category_tag_filter(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    let t = raw.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("all") {
+        return Ok(None);
+    }
+    let lower = t.to_ascii_lowercase();
+    if CATEGORY_TAGS.contains(&lower.as_str()) {
+        Ok(Some(lower))
+    } else {
+        Err(format!(
+            "invalid `category_tag` `{raw}` (expected one of: all, list, get, add, update, delete, export, upload, auth, other)"
+        ))
+    }
+}
+
+/// Alias for [`validate_category_tag_filter`].
+pub fn normalize_category_tag_filter(raw: Option<&str>) -> Result<Option<String>, String> {
+    validate_category_tag_filter(raw)
+}
+
+fn pass_ep_filters(
+    site: &SiteData,
+    e: &EndpointRecord,
+    q: Option<&str>,
+    source: &str,
+    include_assets: bool,
+    category_filter: Option<&str>,
+) -> bool {
     if e.asset && !include_assets {
         return false;
     }
@@ -949,6 +1082,12 @@ fn pass_ep_filters(e: &EndpointRecord, q: Option<&str>, source: &str, include_as
         "js_only" if !(e.from_js && !e.from_traffic) => return false,
         "requested_only" if !e.from_traffic => return false,
         _ => {}
+    }
+    if let Some(want) = category_filter
+        && !want.is_empty()
+        && site.endpoint_tag_of(e) != want
+    {
+        return false;
     }
     if let Some(ql) = q.map(str::trim).filter(|s| !s.is_empty()) {
         let ql = ql.to_ascii_lowercase();
@@ -1242,6 +1381,159 @@ pub struct SiteSummary {
     pub last_seen: u64,
 }
 
+struct ScriptIngestMeta {
+    inst_key: String,
+    site_origin: String,
+    script_url: String,
+    traffic_id: u64,
+    size_bytes: u64,
+    status: Option<u16>,
+    time: u64,
+    session_id: Option<String>,
+    project_id: Option<String>,
+    owner: Option<String>,
+    body_truncated: bool,
+}
+
+struct IngestEp {
+    resolved_origin: String,
+    path: String,
+    query_keys: Vec<String>,
+    raw_sample: String,
+    param_hints: Vec<String>,
+    inferred_method: Option<String>,
+    confidence: String,
+    asset: bool,
+    line: usize,
+    column: usize,
+    offset: usize,
+    snippet: String,
+    category_tag: String,
+    base_inferred: bool,
+}
+
+impl IngestEp {
+    fn from_extracted(ex: crate::sitemap::extract::ExtractedEndpoint) -> Self {
+        let tag = if ex.category_tag.trim().is_empty() {
+            category_tag(&ex.path, ex.inferred_method.as_deref()).to_string()
+        } else {
+            ex.category_tag.trim().to_ascii_lowercase()
+        };
+        Self {
+            resolved_origin: ex.resolved_origin,
+            path: ex.path,
+            query_keys: ex.query_keys,
+            raw_sample: ex.raw_sample,
+            param_hints: ex.param_hints,
+            inferred_method: ex.inferred_method.map(|m| m.trim().to_ascii_uppercase()),
+            confidence: ex.confidence,
+            asset: ex.asset,
+            line: ex.line.max(1),
+            column: ex.column.max(1),
+            offset: ex.offset,
+            snippet: ex.snippet,
+            category_tag: tag,
+            base_inferred: ex.base_inferred,
+        }
+    }
+
+    fn from_intel(ep: IntelEndpoint, site_origin: &str) -> Option<Self> {
+        let raw_url = ep.resolved_url.trim();
+        let ep_path = ep.path.trim();
+        let absolute = raw_url.starts_with("http://")
+            || raw_url.starts_with("https://")
+            || raw_url.starts_with("ws://")
+            || raw_url.starts_with("wss://");
+        let (resolved_origin, path) = if absolute {
+            let origin = origin_of(raw_url).unwrap_or_else(|| site_origin.to_string());
+            let url_path = path_from_full_url(raw_url);
+            let path = if url_path == "/" && !ep_path.is_empty() && ep_path != "/" {
+                ep_path.to_string()
+            } else {
+                url_path
+            };
+            (origin, path)
+        } else {
+            let p = if !ep_path.is_empty() {
+                if ep_path.starts_with('/') {
+                    ep_path.to_string()
+                } else {
+                    format!("/{ep_path}")
+                }
+            } else if raw_url.starts_with('/') {
+                raw_url.to_string()
+            } else if !raw_url.is_empty() {
+                format!("/{raw_url}")
+            } else {
+                return None;
+            };
+            (site_origin.trim_end_matches('/').to_string(), p)
+        };
+        let path = {
+            let no_frag = path.split('#').next().unwrap_or(&path);
+            let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+            if no_query.is_empty() {
+                "/".to_string()
+            } else {
+                no_query.to_string()
+            }
+        };
+        if path == "/" {
+            return None;
+        }
+        let inferred_method = ep
+            .method
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_ascii_uppercase);
+        let tag_raw = ep.category_tag.trim();
+        let tag = if tag_raw.is_empty() {
+            category_tag(&path, inferred_method.as_deref()).to_string()
+        } else {
+            tag_raw.to_ascii_lowercase()
+        };
+        let mut query_keys: Vec<String> = Vec::new();
+        for k in query_keys_of(raw_url).into_iter().chain(query_keys_of(&ep.path).into_iter()) {
+            if query_keys.len() >= 30 {
+                break;
+            }
+            if !query_keys.contains(&k) {
+                query_keys.push(k);
+            }
+        }
+        let param_hints: Vec<String> = ep
+            .param_hints
+            .into_iter()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .take(MAX_PARAM_HINTS)
+            .collect();
+        let snippet: String = redact_text(&ep.snippet).chars().take(240).collect();
+        let confidence = if ep.confidence.trim().is_empty() {
+            "string".to_string()
+        } else {
+            ep.confidence.trim().to_string()
+        };
+        Some(Self {
+            resolved_origin,
+            path,
+            query_keys,
+            raw_sample: String::new(),
+            param_hints,
+            inferred_method,
+            confidence,
+            asset: ep.asset,
+            line: ep.line.max(1),
+            column: 1,
+            offset: 0,
+            snippet,
+            category_tag: tag,
+            base_inferred: ep.base_inferred,
+        })
+    }
+}
+
 /// Shared in-memory roadmap store attached to [`BrowserPool`].
 pub struct SiteMapStore {
     pub config: SitemapConfig,
@@ -1288,7 +1580,22 @@ impl SiteMapStore {
                     site.scripts.insert(s.script_key.clone(), s);
                 }
                 for e in ps.endpoints {
-                    site.endpoints.insert(e.key.clone(), e);
+                    let method = e
+                        .methods
+                        .iter()
+                        .next()
+                        .map(String::as_str)
+                        .or(e.inferred_method.as_deref());
+                    let tag = category_tag(&e.path, method).to_string();
+                    let key = e.key.clone();
+                    site.endpoints.insert(key.clone(), e);
+                    site.endpoint_meta.insert(
+                        key,
+                        EndpointMeta {
+                            category_tag: tag,
+                            base_inferred: false,
+                        },
+                    );
                 }
                 inner.sites.insert(sk, site);
             }
@@ -1536,6 +1843,95 @@ impl SiteMapStore {
         }
     }
 
+    /// Ingest a JS source obtained outside normal browser `Script` traffic (e.g. `js_analyze`
+    /// local dir scan or direct fetch). Bypasses `processed_traffic` and the `source == "agent"`
+    /// non-Document filter, but still respects enabled/quota/dedup by sha256.
+    ///
+    /// Returns the number of new/updated non-asset endpoints (0 when the same content was
+    /// already ingested).
+    pub fn ingest_script_source(&self, input: ScriptSourceInput) -> usize {
+        if !self.enabled {
+            return 0;
+        }
+        let script_url = input
+            .script_url
+            .trim()
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if script_url.is_empty() {
+            return 0;
+        }
+        let origin_raw = input.origin.trim();
+        let site_origin = if !origin_raw.is_empty() {
+            if origin_raw.contains("://") {
+                origin_of(origin_raw).unwrap_or_else(|| origin_raw.trim_end_matches('/').to_string())
+            } else {
+                origin_raw.trim_end_matches('/').to_string()
+            }
+        } else {
+            origin_of(&script_url).unwrap_or_default()
+        };
+        if site_origin.is_empty() {
+            return 0;
+        }
+        let session_id = input
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let project_id = input
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let inst_key = {
+            let k = input.instance_key.trim();
+            if !k.is_empty() {
+                k.to_string()
+            } else if let Some(sid) = &session_id {
+                format!("session:{sid}")
+            } else {
+                "default".to_string()
+            }
+        };
+        let meta = ScriptIngestMeta {
+            inst_key,
+            site_origin: site_origin.clone(),
+            script_url,
+            traffic_id: 0,
+            size_bytes: input.source.len() as u64,
+            status: None,
+            time: now_unix_ms(),
+            session_id,
+            project_id,
+            owner: None,
+            body_truncated: false,
+        };
+        let source = input.source;
+        let extra = input.extra_endpoints;
+        let (changed, count) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.ingest_script_inner(meta, source.as_bytes(), extra)
+        })) {
+            Ok(v) => v,
+            Err(_) => {
+                tracing::warn!(origin = %site_origin, "sitemap ingest_script_source panicked; skipping");
+                (false, 0)
+            }
+        };
+        if changed {
+            self.notify_changed();
+            if self.config.persist {
+                self.persist_now();
+            }
+        }
+        count
+    }
+
     fn ingest_detail_inner(&self, d: &crate::traffic::TrafficDetail) -> bool {
         let s = &d.summary;
         let inst_key = instance_key_of(s);
@@ -1584,13 +1980,6 @@ impl SiteMapStore {
             } else {
                 body.as_bytes().to_vec()
             };
-            let full_len = raw_bytes.len();
-            let body_sha256 = sha256_hex(&raw_bytes);
-            let cap = self.config.max_script_bytes.max(1);
-            let capped = raw_bytes.len() > cap;
-            let slice = if capped { &raw_bytes[..cap] } else { &raw_bytes[..] };
-            let text = String::from_utf8_lossy(slice).into_owned();
-
             let Some(script_own_origin) = origin_of(url) else {
                 return false;
             };
@@ -1616,220 +2005,22 @@ impl SiteMapStore {
                 }
             };
             let script_url = url.split('#').next().unwrap_or(url).to_string();
-            let (extracted, sourcemap) = extract(&text, &site_origin);
-            let third_party = is_third_party_script(&script_url, &site_origin);
-            let script_key = format!("{site_origin}\n{script_url}");
-            let node_id = format!("js_{}", hash16_hex(&script_key));
-            let filename = crate::sitemap::normalize::script_filename(&script_url);
-            let truncated_flag = resp.body_truncated || capped;
-            let size_bytes = if s.size > 0 { s.size } else { full_len as u64 };
-
-            let site_key = site_map_key(&inst_key, &site_origin);
-            {
-                let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
-                let IndexInner { sites, node_locs, .. } = &mut *g;
-                let site = sites
-                    .entry(site_key.clone())
-                    .or_insert_with(|| SiteData::new(&inst_key, &site_origin, time));
-                site.touch_meta(time, &session_id, &owner);
-                site.push_project(project_id.as_deref());
-                site.push_session_project(&session_id, project_id.as_deref());
-                node_locs.insert(
-                    site.node_id.clone(),
-                    NodeLocator::Site { site_key: site_key.clone() },
-                );
-
-                if let Some(old) = site.scripts.get(&script_key)
-                    && old.body_sha256 == body_sha256
-                    && old.truncated == truncated_flag
-                {
-                    if let Some(m) = site.scripts.get_mut(&script_key) {
-                        m.traffic_id = s.id;
-                        m.last_seen = m.last_seen.max(time);
-                        m.status = s.status.or(m.status);
-                        if let Some(sid) = &session_id {
-                            m.session_ids.insert(sid.clone());
-                        }
-                        if let Some(o) = &owner
-                            && m.owners.len() < MAX_OWNERS
-                        {
-                            m.owners.insert(o.clone());
-                        }
-                    }
-                    return false;
-                }
-
-                // Clean old script references before merging new extraction.
-                let prev_script = site.scripts.remove(&script_key);
-                if let Some(old) = &prev_script {
-                    node_locs.remove(&old.node_id);
-                    let mut stale_eps = Vec::new();
-                    for ep_key in &old.owned_ep_keys {
-                        if let Some(ep) = site.endpoints.get_mut(ep_key) {
-                            ep.js_set.remove(&old.node_id);
-                            ep.from_js = !ep.js_set.is_empty();
-                            ep.snippets
-                                .retain(|sn| sn.script_node_id != old.node_id && sn.script_node_id != node_id);
-                            if ep.js_set.is_empty() && !ep.from_traffic {
-                                stale_eps.push((ep_key.clone(), ep.node_id.clone()));
-                            }
-                        }
-                    }
-                    for (ek, nid) in stale_eps {
-                        site.endpoints.remove(&ek);
-                        node_locs.remove(&nid);
-                    }
-                }
-
-                let mut owned = BTreeSet::new();
-                for ex in extracted {
-                    let ep_key = format!("{}{}", ex.resolved_origin, ex.path);
-                    owned.insert(ep_key.clone());
-                    if !site.endpoints.contains_key(&ep_key) {
-                        let mut ep = EndpointRecord::new(
-                            &site.node_id,
-                            &site_origin,
-                            &inst_key,
-                            &ex.resolved_origin,
-                            &ex.path,
-                            time,
-                        );
-                        ep.asset = ex.asset;
-                        node_locs.insert(
-                            ep.node_id.clone(),
-                            NodeLocator::Endpoint {
-                                site_key: site_key.clone(),
-                                ep_key: ep_key.clone(),
-                            },
-                        );
-                        site.endpoints.insert(ep_key.clone(), ep);
-                    }
-                    if let Some(ep) = site.endpoints.get_mut(&ep_key) {
-                        ep.from_js = true;
-                        ep.js_set.insert(node_id.clone());
-                        ep.last_seen = ep.last_seen.max(time);
-                        ep.first_seen = ep.first_seen.min(time);
-                        if conf_rank(&ex.confidence) >= conf_rank(&ep.confidence) && !ep.from_traffic {
-                            ep.confidence = ex.confidence.clone();
-                        }
-                        if let Some(m) = &ex.inferred_method {
-                            ep.inferred_method = Some(m.clone());
-                            ep.methods.insert(m.clone());
-                        }
-                        if !ex.raw_sample.is_empty()
-                            && ep.raw_samples.len() < MAX_RAW_SAMPLES
-                            && !ep.raw_samples.contains(&ex.raw_sample)
-                        {
-                            ep.raw_samples.push(ex.raw_sample.clone());
-                        }
-                        ep.push_query_keys(ex.query_keys);
-                        ep.push_owner(&owner);
-                        ep.push_session(&session_id);
-                        for h in ex.param_hints {
-                            if ep.param_hints.len() >= MAX_PARAM_HINTS {
-                                break;
-                            }
-                            if !ep.param_hints.contains(&h) {
-                                ep.param_hints.push(h);
-                            }
-                        }
-                        let has_script_snippet =
-                            ep.snippets.iter().any(|sn| sn.script_node_id == node_id);
-                        if !has_script_snippet && ep.snippets.len() < MAX_SNIPPETS {
-                            ep.snippets.push(SnippetRecord {
-                                script_node_id: node_id.clone(),
-                                script_url: script_url.clone(),
-                                snippet: ex.snippet.chars().take(240).collect(),
-                                line: ex.line,
-                                column: ex.column,
-                                offset: ex.offset,
-                                inferred_method: ex.inferred_method.clone(),
-                            });
-                        }
-                    }
-                }
-
-                let mut merged_owners = prev_script
-                    .as_ref()
-                    .map(|p| p.owners.clone())
-                    .unwrap_or_default();
-                if let Some(o) = owner.as_deref().map(str::trim).filter(|o| !o.is_empty())
-                    && merged_owners.len() < MAX_OWNERS
-                {
-                    merged_owners.insert(o.to_string());
-                }
-                let mut session_ids = prev_script
-                    .as_ref()
-                    .map(|p| p.session_ids.clone())
-                    .unwrap_or_default();
-                if let Some(sid) = &session_id {
-                    session_ids.insert(sid.clone());
-                }
-                let first_seen = prev_script
-                    .as_ref()
-                    .map(|p| p.first_seen.min(time))
-                    .unwrap_or(time);
-
-                let mut rec = ScriptRecord {
-                    script_key: script_key.clone(),
-                    node_id: node_id.clone(),
-                    script_url,
-                    filename,
-                    site_origin: site_origin.clone(),
-                    browser_instance_key: inst_key.clone(),
-                    traffic_id: s.id,
-                    size_bytes,
-                    body_sha256,
-                    truncated: truncated_flag,
-                    status: s.status,
-                    third_party,
-                    sourcemap,
-                    extracted_count: 0,
-                    asset_count: 0,
-                    last_seen: time,
-                    first_seen,
-                    owners: merged_owners,
-                    session_ids,
-                    owned_ep_keys: owned,
-                };
-                let (non_asset, asset_cnt) = {
-                    let mut na = 0usize;
-                    let mut ac = 0usize;
-                    for k in &rec.owned_ep_keys {
-                        if let Some(ep) = site.endpoints.get(k) {
-                            if ep.asset {
-                                ac += 1;
-                            } else {
-                                na += 1;
-                            }
-                        }
-                    }
-                    (na, ac)
-                };
-                rec.extracted_count = non_asset;
-                rec.asset_count = asset_cnt;
-                node_locs.insert(
-                    rec.node_id.clone(),
-                    NodeLocator::Script {
-                        site_key: site_key.clone(),
-                        script_key: script_key.clone(),
-                    },
-                );
-                site.scripts.insert(script_key.clone(), rec);
-            }
-
-            {
-                let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
-                g.enforce_quotas(
-                    &site_key,
-                    self.config.max_endpoints_per_site,
-                    self.config.max_scripts_per_site,
-                );
-                g.enforce_global_quota(GLOBAL_MAX_ENDPOINTS);
-            }
-            return true;
+            let meta = ScriptIngestMeta {
+                inst_key,
+                site_origin,
+                script_url,
+                traffic_id: s.id,
+                size_bytes: s.size,
+                status: s.status,
+                time,
+                session_id,
+                project_id,
+                owner,
+                body_truncated: resp.body_truncated,
+            };
+            let (changed, _count) = self.ingest_script_inner(meta, &raw_bytes, Vec::new());
+            return changed;
         }
-
         let skip_rt = matches!(
             rt,
             Some("Image" | "Stylesheet" | "Font" | "Media" | "Manifest" | "TextTrack")
@@ -1950,6 +2141,13 @@ impl SiteMapStore {
                     }
                 }
             }
+            let traffic_method = if s.method.trim().is_empty() {
+                None
+            } else {
+                Some(s.method.trim().to_ascii_uppercase())
+            };
+            let traffic_tag = category_tag(&path, traffic_method.as_deref()).to_string();
+            site.merge_endpoint_meta(&ep_key, &traffic_tag, false);
         }
         {
             let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
@@ -1961,6 +2159,264 @@ impl SiteMapStore {
             g.enforce_global_quota(GLOBAL_MAX_ENDPOINTS);
         }
         true
+    }
+
+    /// Shared script ingest path used by both `ingest_detail` (browser Script traffic) and
+    /// `ingest_script_source` (external JS sources). Dedup key is
+    /// `(script_key, body_sha256, truncated)`.
+    fn ingest_script_inner(
+        &self,
+        meta: ScriptIngestMeta,
+        raw_bytes: &[u8],
+        extra: Vec<IntelEndpoint>,
+    ) -> (bool, usize) {
+        let full_len = raw_bytes.len();
+        let body_sha256 = sha256_hex(raw_bytes);
+        let cap = self.config.max_script_bytes.max(1);
+        let capped = raw_bytes.len() > cap;
+        let slice = if capped { &raw_bytes[..cap] } else { raw_bytes };
+        let text = String::from_utf8_lossy(slice).into_owned();
+        let site_origin = meta.site_origin.trim().trim_end_matches('/').to_string();
+        if site_origin.is_empty() {
+            return (false, 0);
+        }
+        let script_url = meta
+            .script_url
+            .trim()
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if script_url.is_empty() {
+            return (false, 0);
+        }
+        let (extracted, sourcemap) = extract(&text, &site_origin);
+        let mut ingest_eps: Vec<IngestEp> = extracted.into_iter().map(IngestEp::from_extracted).collect();
+        for ep in extra {
+            if let Some(n) = IngestEp::from_intel(ep, &site_origin) {
+                ingest_eps.push(n);
+            }
+        }
+        let third_party = is_third_party_script(&script_url, &site_origin);
+        let script_key = format!("{site_origin}\n{script_url}");
+        let node_id = format!("js_{}", hash16_hex(&script_key));
+        let filename = crate::sitemap::normalize::script_filename(&script_url);
+        let truncated_flag = meta.body_truncated || capped;
+        let size_bytes = if meta.size_bytes > 0 { meta.size_bytes } else { full_len as u64 };
+        let site_key = site_map_key(&meta.inst_key, &site_origin);
+        let touched_non_asset;
+        {
+            let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            let IndexInner { sites, node_locs, .. } = &mut *g;
+            let site = sites
+                .entry(site_key.clone())
+                .or_insert_with(|| SiteData::new(&meta.inst_key, &site_origin, meta.time));
+            site.touch_meta(meta.time, &meta.session_id, &meta.owner);
+            site.push_project(meta.project_id.as_deref());
+            site.push_session_project(&meta.session_id, meta.project_id.as_deref());
+            node_locs.insert(
+                site.node_id.clone(),
+                NodeLocator::Site { site_key: site_key.clone() },
+            );
+
+            if let Some(old) = site.scripts.get(&script_key)
+                && old.body_sha256 == body_sha256
+                && old.truncated == truncated_flag
+            {
+                if let Some(m) = site.scripts.get_mut(&script_key) {
+                    m.traffic_id = meta.traffic_id;
+                    m.last_seen = m.last_seen.max(meta.time);
+                    m.status = meta.status.or(m.status);
+                    if let Some(sid) = &meta.session_id {
+                        m.session_ids.insert(sid.clone());
+                    }
+                    if let Some(o) = &meta.owner
+                        && m.owners.len() < MAX_OWNERS
+                    {
+                        m.owners.insert(o.clone());
+                    }
+                }
+                return (false, 0);
+            }
+
+            // Clean old script references before merging new extraction.
+            let prev_script = site.scripts.remove(&script_key);
+            if let Some(old) = &prev_script {
+                node_locs.remove(&old.node_id);
+                let mut stale_eps = Vec::new();
+                for ep_key in &old.owned_ep_keys {
+                    if let Some(ep) = site.endpoints.get_mut(ep_key) {
+                        ep.js_set.remove(&old.node_id);
+                        ep.from_js = !ep.js_set.is_empty();
+                        ep.snippets
+                            .retain(|sn| sn.script_node_id != old.node_id && sn.script_node_id != node_id);
+                        if ep.js_set.is_empty() && !ep.from_traffic {
+                            stale_eps.push((ep_key.clone(), ep.node_id.clone()));
+                        }
+                    }
+                }
+                for (ek, nid) in stale_eps {
+                    site.endpoints.remove(&ek);
+                    site.endpoint_meta.remove(&ek);
+                    node_locs.remove(&nid);
+                }
+            }
+
+            let mut owned = BTreeSet::new();
+            let mut touched_keys: BTreeSet<String> = BTreeSet::new();
+            for ex in ingest_eps {
+                let ep_key = format!("{}{}", ex.resolved_origin, ex.path);
+                owned.insert(ep_key.clone());
+                touched_keys.insert(ep_key.clone());
+                if !site.endpoints.contains_key(&ep_key) {
+                    let mut ep = EndpointRecord::new(
+                        &site.node_id,
+                        &site_origin,
+                        &meta.inst_key,
+                        &ex.resolved_origin,
+                        &ex.path,
+                        meta.time,
+                    );
+                    ep.asset = ex.asset;
+                    node_locs.insert(
+                        ep.node_id.clone(),
+                        NodeLocator::Endpoint {
+                            site_key: site_key.clone(),
+                            ep_key: ep_key.clone(),
+                        },
+                    );
+                    site.endpoints.insert(ep_key.clone(), ep);
+                }
+                {
+                    let Some(ep) = site.endpoints.get_mut(&ep_key) else { continue };
+                    ep.from_js = true;
+                    ep.js_set.insert(node_id.clone());
+                    ep.last_seen = ep.last_seen.max(meta.time);
+                    ep.first_seen = ep.first_seen.min(meta.time);
+                    if conf_rank(&ex.confidence) >= conf_rank(&ep.confidence) && !ep.from_traffic {
+                        ep.confidence = ex.confidence.clone();
+                    }
+                    if let Some(m) = &ex.inferred_method {
+                        ep.inferred_method = Some(m.clone());
+                        ep.methods.insert(m.clone());
+                    }
+                    if !ex.raw_sample.is_empty()
+                        && ep.raw_samples.len() < MAX_RAW_SAMPLES
+                        && !ep.raw_samples.contains(&ex.raw_sample)
+                    {
+                        ep.raw_samples.push(ex.raw_sample.clone());
+                    }
+                    ep.push_query_keys(ex.query_keys.iter().cloned());
+                    ep.push_owner(&meta.owner);
+                    ep.push_session(&meta.session_id);
+                    for h in &ex.param_hints {
+                        if ep.param_hints.len() >= MAX_PARAM_HINTS {
+                            break;
+                        }
+                        if !ep.param_hints.contains(h) {
+                            ep.param_hints.push(h.clone());
+                        }
+                    }
+                    let has_script_snippet =
+                        ep.snippets.iter().any(|sn| sn.script_node_id == node_id);
+                    if !has_script_snippet && ep.snippets.len() < MAX_SNIPPETS {
+                        ep.snippets.push(SnippetRecord {
+                            script_node_id: node_id.clone(),
+                            script_url: script_url.clone(),
+                            snippet: ex.snippet.chars().take(240).collect(),
+                            line: ex.line,
+                            column: ex.column,
+                            offset: ex.offset,
+                            inferred_method: ex.inferred_method.clone(),
+                        });
+                    }
+                }
+                site.merge_endpoint_meta(&ep_key, &ex.category_tag, ex.base_inferred);
+            }
+            touched_non_asset = touched_keys
+                .iter()
+                .filter(|k| site.endpoints.get(*k).is_some_and(|e| !e.asset))
+                .count();
+
+            let mut merged_owners = prev_script
+                .as_ref()
+                .map(|p| p.owners.clone())
+                .unwrap_or_default();
+            if let Some(o) = meta.owner.as_deref().map(str::trim).filter(|o| !o.is_empty())
+                && merged_owners.len() < MAX_OWNERS
+            {
+                merged_owners.insert(o.to_string());
+            }
+            let mut session_ids = prev_script
+                .as_ref()
+                .map(|p| p.session_ids.clone())
+                .unwrap_or_default();
+            if let Some(sid) = &meta.session_id {
+                session_ids.insert(sid.clone());
+            }
+            let first_seen = prev_script
+                .as_ref()
+                .map(|p| p.first_seen.min(meta.time))
+                .unwrap_or(meta.time);
+
+            let mut rec = ScriptRecord {
+                script_key: script_key.clone(),
+                node_id: node_id.clone(),
+                script_url,
+                filename,
+                site_origin: site_origin.clone(),
+                browser_instance_key: meta.inst_key.clone(),
+                traffic_id: meta.traffic_id,
+                size_bytes,
+                body_sha256,
+                truncated: truncated_flag,
+                status: meta.status,
+                third_party,
+                sourcemap,
+                extracted_count: 0,
+                asset_count: 0,
+                last_seen: meta.time,
+                first_seen,
+                owners: merged_owners,
+                session_ids,
+                owned_ep_keys: owned,
+            };
+            let (non_asset, asset_cnt) = {
+                let mut na = 0usize;
+                let mut ac = 0usize;
+                for k in &rec.owned_ep_keys {
+                    if let Some(ep) = site.endpoints.get(k) {
+                        if ep.asset {
+                            ac += 1;
+                        } else {
+                            na += 1;
+                        }
+                    }
+                }
+                (na, ac)
+            };
+            rec.extracted_count = non_asset;
+            rec.asset_count = asset_cnt;
+            node_locs.insert(
+                rec.node_id.clone(),
+                NodeLocator::Script {
+                    site_key: site_key.clone(),
+                    script_key: script_key.clone(),
+                },
+            );
+            site.scripts.insert(script_key.clone(), rec);
+        }
+        {
+            let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            g.enforce_quotas(
+                &site_key,
+                self.config.max_endpoints_per_site,
+                self.config.max_scripts_per_site,
+            );
+            g.enforce_global_quota(GLOBAL_MAX_ENDPOINTS);
+        }
+        (true, touched_non_asset)
     }
 
     fn build_persist_groups(&self) -> Vec<(String, Vec<PersistSite>)> {
@@ -2117,6 +2573,25 @@ impl SiteMapStore {
             .unwrap_or_default()
     }
 
+    /// Side-table metadata snapshot for a site's endpoints: endpoint key → `(category_tag, base_inferred)`.
+    pub fn site_endpoint_meta_snapshot(&self, site_key: &str) -> HashMap<String, (String, bool)> {
+        let g = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        g.sites
+            .get(site_key)
+            .map(|s| {
+                s.endpoints
+                    .values()
+                    .map(|e| {
+                        (
+                            e.key.clone(),
+                            (s.endpoint_tag_of(e), s.endpoint_base_inferred(e)),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn site_scripts_snapshot(&self, site_key: &str) -> Vec<ScriptRecord> {
         let g = self.inner.read().unwrap_or_else(|p| p.into_inner());
         g.sites
@@ -2245,6 +2720,7 @@ impl SiteMapStore {
                     "endpoint_count": s.visible_endpoint_count(),
                     "hidden_count": s.hidden_count(),
                     "unauthorized_count": s.unauthorized_count(),
+                    "category_tags": s.endpoint_tag_counts(),
                     "last_seen": s.last_seen,
                 }));
             }
@@ -2328,6 +2804,17 @@ impl SiteMapStore {
         pool: Option<&BrowserPool>,
         p: &ChildrenParams,
     ) -> Result<Value, String> {
+        self.children_json_with_category_tag(pool, p, None)
+    }
+
+    /// [`SiteMapStore::children_json`] with an optional semantic `category_tag` filter.
+    pub fn children_json_with_category_tag(
+        &self,
+        pool: Option<&BrowserPool>,
+        p: &ChildrenParams,
+        category_tag: Option<&str>,
+    ) -> Result<Value, String> {
+        let tag_filter = validate_category_tag_filter(category_tag)?;
         if p.parent_kind != "site" && p.parent_kind != "script" {
             return Err(format!(
                 "invalid `parent_kind` `{}` (expected `site` or `script`)",
@@ -2417,7 +2904,16 @@ impl SiteMapStore {
             let mut eps: Vec<&EndpointRecord> = site
                 .endpoints
                 .values()
-                .filter(|e| pass_ep_filters(e, p.q.as_deref(), &p.source, p.include_assets))
+                .filter(|e| {
+                    pass_ep_filters(
+                        site,
+                        e,
+                        p.q.as_deref(),
+                        &p.source,
+                        p.include_assets,
+                        tag_filter.as_deref(),
+                    )
+                })
                 .collect();
             eps.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.resolved_origin.cmp(&b.resolved_origin)));
             let total = eps.len();
@@ -2455,7 +2951,16 @@ impl SiteMapStore {
             .owned_ep_keys
             .iter()
             .filter_map(|k| site.endpoints.get(k))
-            .filter(|e| pass_ep_filters(e, p.q.as_deref(), &p.source, p.include_assets))
+            .filter(|e| {
+                pass_ep_filters(
+                    site,
+                    e,
+                    p.q.as_deref(),
+                    &p.source,
+                    p.include_assets,
+                    tag_filter.as_deref(),
+                )
+            })
             .collect();
         eps.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.resolved_origin.cmp(&b.resolved_origin)));
         let total = eps.len();
@@ -2470,6 +2975,17 @@ impl SiteMapStore {
 
     /// Directory-tree / flat-search view of a site's endpoints.
     pub fn tree_json(&self, pool: Option<&BrowserPool>, p: &TreeParams) -> Result<Value, String> {
+        self.tree_json_with_category_tag(pool, p, None)
+    }
+
+    /// [`SiteMapStore::tree_json`] with an optional semantic `category_tag` filter.
+    pub fn tree_json_with_category_tag(
+        &self,
+        pool: Option<&BrowserPool>,
+        p: &TreeParams,
+        category_tag: Option<&str>,
+    ) -> Result<Value, String> {
+        let tag_filter = validate_category_tag_filter(category_tag)?;
         if p.browser_instance.trim().is_empty() {
             return Err("`browser_instance` is required and must be non-empty".to_string());
         }
@@ -2542,13 +3058,31 @@ impl SiteMapStore {
             .endpoints
             .values()
             .filter(|e| owned_ep_keys.as_ref().is_none_or(|keys| keys.contains(&e.key)))
-            .filter(|e| pass_ep_filters(e, None, &p.source, p.include_assets))
+            .filter(|e| {
+                pass_ep_filters(
+                    site,
+                    e,
+                    None,
+                    &p.source,
+                    p.include_assets,
+                    tag_filter.as_deref(),
+                )
+            })
             .collect();
 
         if flat_mode {
             let mut matched: Vec<&EndpointRecord> = scope_eps
                 .into_iter()
-                .filter(|e| pass_ep_filters(e, q_opt, &p.source, p.include_assets))
+                .filter(|e| {
+                    pass_ep_filters(
+                        site,
+                        e,
+                        q_opt,
+                        &p.source,
+                        p.include_assets,
+                        tag_filter.as_deref(),
+                    )
+                })
                 .filter(|e| path_under_prefix(&e.path, &prefix))
                 .collect();
             matched.sort_by(|a, b| {
@@ -3002,5 +3536,208 @@ impl SiteMapStore {
 
     pub fn endpoint_aggregate_key(resolved_origin: &str, path: &str) -> String {
         format!("{}{}", resolved_origin.trim_end_matches('/'), normalize_path(path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::{BrowserManagerConfig, BrowserPool};
+    use crate::jsintel::eval::evaluate_endpoints;
+    use crate::traffic::TrafficConfig;
+    use std::sync::Arc;
+
+    fn new_store() -> (Arc<TrafficStore>, Arc<SiteMapStore>) {
+        let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+        let store = SiteMapStore::new(SitemapConfig::default(), traffic.clone());
+        (traffic, store)
+    }
+
+    fn pool_for(traffic: &Arc<TrafficStore>) -> Arc<BrowserPool> {
+        let dir = std::env::temp_dir().join(format!(
+            "oxsy-sitemap-index-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        Arc::new(BrowserPool::new(
+            BrowserManagerConfig::default(),
+            traffic.clone(),
+            dir.join("profiles"),
+            dir.join("screenshots"),
+        ))
+    }
+
+    #[test]
+    fn ingest_script_source_bypasses_traffic_filter_and_dedups_with_tags() {
+        let (traffic, store) = new_store();
+        let pool = pool_for(&traffic);
+        let source = r#"
+const BASE = "/prod-api";
+const api = axios.create({ baseURL: BASE });
+fetch("/system/user/list");
+axios.post("/system/user/export");
+"#;
+        let extra = evaluate_endpoints(source, "https://target.com", "file:///tmp/app.js");
+        assert!(
+            extra.iter().any(|e| e.base_inferred
+                && e.resolved_url == "https://target.com/prod-api/system/user/list"),
+            "eval must produce base-inferred endpoint: {extra:#?}"
+        );
+        let make_input = || ScriptSourceInput {
+            script_url: "file:///tmp/app.js".to_string(),
+            origin: "https://target.com".to_string(),
+            source: source.to_string(),
+            session_id: Some("s1".to_string()),
+            project_id: Some("p1".to_string()),
+            instance_key: "session:s1".to_string(),
+            extra_endpoints: extra.clone(),
+        };
+        let touched = store.ingest_script_source(make_input());
+        assert!(touched >= 2, "touched non-asset endpoints: {touched}");
+        // Same content re-ingested (dedup by sha256) must not add/update endpoints.
+        assert_eq!(store.ingest_script_source(make_input()), 0);
+
+        let ov = store.overview_json(pool.as_ref(), None, None, None);
+        let sites = ov["browsers"][0]["sites"].as_array().expect("sites array");
+        let site = sites
+            .iter()
+            .find(|s| s["origin"] == "https://target.com")
+            .expect("target site present");
+        let count_before = site["endpoint_count"].as_u64().unwrap();
+        assert!(count_before >= 2, "overview endpoint_count: {count_before}");
+        assert!(site["category_tags"]["list"].as_u64().unwrap_or(0) >= 1, "{site}");
+
+        let params = ChildrenParams {
+            parent_kind: "site".to_string(),
+            browser_instance: "session:s1".to_string(),
+            site: "https://target.com".to_string(),
+            script: None,
+            view: "paths".to_string(),
+            offset: 0,
+            limit: 200,
+            q: None,
+            source: "all".to_string(),
+            include_assets: false,
+            hide_third_party: true,
+            project_id: Some("p1".to_string()),
+        };
+        let ch = store
+            .children_json_with_category_tag(Some(pool.as_ref()), &params, None)
+            .unwrap();
+        let nodes = ch["nodes"].as_array().expect("nodes");
+        let base_node = nodes
+            .iter()
+            .find(|n| {
+                n["endpoint"]["base_inferred"] == true && n["path"] == "/prod-api/system/user/list"
+            })
+            .unwrap_or_else(|| panic!("missing base-inferred node in {nodes:#?}"));
+        assert_eq!(base_node["endpoint"]["category_tag"], "list");
+        let export_node = nodes
+            .iter()
+            .find(|n| n["path"] == "/system/user/export")
+            .expect("export node");
+        assert_eq!(export_node["endpoint"]["category_tag"], "export");
+        assert_eq!(export_node["endpoint"]["base_inferred"], false);
+
+        let ch_export = store
+            .children_json_with_category_tag(Some(pool.as_ref()), &params, Some("export"))
+            .unwrap();
+        let export_nodes = ch_export["nodes"].as_array().expect("filtered nodes");
+        assert!(!export_nodes.is_empty());
+        assert!(export_nodes
+            .iter()
+            .all(|n| n["endpoint"]["category_tag"] == "export"));
+        assert!(ch_export["total"].as_u64().unwrap() >= 1);
+        assert!(store
+            .children_json_with_category_tag(Some(pool.as_ref()), &params, Some("bogus"))
+            .is_err());
+
+        // tree_json_with_category_tag also filters.
+        let tree_params = TreeParams {
+            browser_instance: "session:s1".to_string(),
+            site: "https://target.com".to_string(),
+            prefix: String::new(),
+            script: None,
+            q: None,
+            flat: true,
+            source: "all".to_string(),
+            include_assets: false,
+            sort: "path".to_string(),
+            offset: 0,
+            limit: 200,
+            project_id: Some("p1".to_string()),
+        };
+        let tree = store
+            .tree_json_with_category_tag(Some(pool.as_ref()), &tree_params, Some("export"))
+            .unwrap();
+        let entries = tree["entries"].as_array().expect("tree entries");
+        assert!(!entries.is_empty());
+        assert!(entries
+            .iter()
+            .all(|e| e["node"]["endpoint"]["category_tag"] == "export"));
+
+        // Duplicate ingest did not change overview counts.
+        let ov2 = store.overview_json(pool.as_ref(), None, None, None);
+        let site2 = ov2["browsers"][0]["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["origin"] == "https://target.com")
+            .unwrap();
+        assert_eq!(site2["endpoint_count"].as_u64().unwrap(), count_before);
+    }
+
+    #[test]
+    fn ingest_script_source_dedups_endpoint_metadata_across_sources() {
+        let (traffic, store) = new_store();
+        let pool = pool_for(&traffic);
+        let src = r#"fetch("/api/user/list");"#;
+        let base_input = |url: &str, extra: Vec<IntelEndpoint>| ScriptSourceInput {
+            script_url: url.to_string(),
+            origin: "https://target.com".to_string(),
+            source: src.to_string(),
+            session_id: None,
+            project_id: None,
+            instance_key: "inst-meta".to_string(),
+            extra_endpoints: extra,
+        };
+        store.ingest_script_source(base_input("https://target.com/a.js", vec![]));
+        let extra = vec![IntelEndpoint {
+            path: "/api/user/list".to_string(),
+            resolved_url: "https://target.com/api/user/list".to_string(),
+            method: Some("GET".to_string()),
+            category_tag: "list".to_string(),
+            confidence: "base_inferred".to_string(),
+            base_inferred: true,
+            asset: false,
+            script_url: "https://target.com/b.js".to_string(),
+            line: 1,
+            param_hints: Vec::new(),
+            snippet: String::new(),
+        }];
+        store.ingest_script_source(base_input("https://target.com/b.js", extra));
+        let params = ChildrenParams {
+            parent_kind: "site".to_string(),
+            browser_instance: "inst-meta".to_string(),
+            site: "https://target.com".to_string(),
+            script: None,
+            view: "paths".to_string(),
+            offset: 0,
+            limit: 100,
+            q: None,
+            source: "all".to_string(),
+            include_assets: false,
+            hide_third_party: true,
+            project_id: None,
+        };
+        let ch = store.children_json(Some(pool.as_ref()), &params).unwrap();
+        let nodes = ch["nodes"].as_array().unwrap();
+        let node = nodes
+            .iter()
+            .find(|n| n["path"] == "/api/user/list")
+            .expect("shared endpoint");
+        // Merging a non-base-inferred source clears base_inferred.
+        assert_eq!(node["endpoint"]["base_inferred"], false);
+        assert_eq!(node["endpoint"]["category_tag"], "list");
+        assert_eq!(node["endpoint"]["js_count"], 2);
     }
 }

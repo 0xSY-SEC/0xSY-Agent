@@ -25,6 +25,8 @@ pub const LISTING_TRUNCATION_NOTE: &str =
 pub const COMMIT_SKILL_NAME: &str = "commit";
 /// Built-in skill for web search and online research methodology.
 pub const WEB_RESEARCH_SKILL_NAME: &str = "web-research";
+/// Built-in skill for JS attack-surface mapping methodology.
+pub const JS_ATTACK_SURFACE_SKILL_NAME: &str = "js-attack-surface";
 
 const COMMIT_SKILL_DESCRIPTION: &str = "Create a git commit for the current changes";
 const COMMIT_SKILL_WHEN_TO_USE: &str =
@@ -120,6 +122,69 @@ const WEB_RESEARCH_SKILL_BODY: &str = r#"# 联网搜索与网页调研方法论
 - **先消化摘要再深读**：先读完已有搜索摘要与 `objective` 抽取结果，确认缺口后再决定是否补抓或续读，不对同一 URL 反复无 `objective` 全量抓取。
 - **引用必须附来源 URL**：回答中的关键事实、数字、版本、引文都要附上来源 URL（Markdown 链接形式），查不到可靠来源就明说，绝不编造链接或数据。"#;
 
+const JS_ATTACK_SURFACE_SKILL_DESCRIPTION: &str =
+    "JS 攻击面测绘与接口挖掘方法论：框架识别、JS 端点与隐藏接口提取、硬编码凭据与配置提取、限速路径 Fuzzing 与子域横向。当用户说「JS 提取」「挖接口」「分析前端 JS」「攻击面测绘」「框架识别」「找隐藏接口」「路径 fuzz」「子域名横向」「信息收集」时使用。";
+const JS_ATTACK_SURFACE_SKILL_WHEN_TO_USE: &str =
+    "用户需要对 Web 目标做 JS 逆向提取、接口挖掘、技术栈识别或攻击面测绘时";
+const JS_ATTACK_SURFACE_SKILL_BODY: &str = r#"# JS 攻击面测绘方法论（工具做执行 + Skill 做编排）
+
+按「先 Scope、再提取、后验证、慎横向」推进。所有批量扫描与 JS 解析必须调用原生工具完成，禁止用 `bash` 写临时脚本 grep 大段 JS 或裸跑无限制 fuzz。
+
+## 零、执行角色（先看这里）
+
+- **主 Agent（dispatch-only 角色）**：不要自己内联跑完整流程，也不要直接调用 `browser`/`traffic_replay` 批量探测。用 `agent` 工具派发 `subagent_type: "recon"` 子 Agent：
+  - 单目标快速摸底：派 1 个 `recon`（`run_in_background: false` 可同步拿结果，或后台运行）。
+  - 大型目标 / 多模块并行：派 2–3 个 `recon` 后台并行，按**互不重叠的范围**分工（例如 A 负责主站 JS 与端点提取，B 负责指定子域的端点与指纹，C 负责定向路径探测与验证），在各自 prompt 里写清分工边界避免重复扫描。
+  - 派出后台子 Agent 后简短告知用户正在测绘，不要空等 `task_output(block=true)`；收到 `<task-notification>` 后读取各报告，汇总技术栈、端点与漏洞，并用 `update_topology` 把关键子域/主机/服务关系画到拓扑图。
+- **`recon` 子 Agent（worker）**：直接按下方「执行配方」调用工具完成分配给你的阶段，不要越界做别的 worker 负责的部分。
+
+## 一、前置 Scope 检查（必做）
+
+1. 先确认项目是否配置了授权 Scope（域名 / CIDR）。`js_analyze` 返回的 `scope_enforced` 字段会告诉你硬门是否启用。
+2. 如果 `scope_enforced == false`：
+   - 用户只要求「提取 JS / 分析接口 / 看技术栈」：可以正常执行 `js_analyze` 静态分析。
+   - 用户要求「路径 Fuzzing / 批量探测 / 子域横向」：主 Agent **必须先向用户确认授权域名范围**，并在项目设置中配置 Scope（或请用户配置后再继续），不要在没有 scope 的情况下让 worker 强行探测。SRC 模式下无 scope 一律不做主动探测。
+3. 把用户口头给出的授权范围（如「只测 `*.example.com`，不测 `cdn.example.com`」）明确写进每个 `recon` 子 Agent 的 prompt，并提醒其工具层也会强制拦截。
+
+## 二、五阶段执行配方（worker 按分配执行）
+
+### 阶段 1：JS 获取与框架识别
+- 首选直接调 `js_analyze`（`action="analyze"`, `use_captured_js=true`, `url=<目标URL>`），它会自动提取 `<script src>`、inline JS、webpack/Vite chunk 映射并补抓懒加载 chunk（最多 30 个）。
+- 若后台管理系统大量业务 chunk 需要登录或点击菜单才加载：用 `browser` 打开目标（必要时让用户先登录或接管登录），点击主要菜单/路由触发懒加载，然后再跑一次 `js_analyze`（`use_captured_js=true`）把新抓到的 JS 合并分析。
+- 若用户给的是本地 JS 目录：调 `js_analyze` 传 `dir=<目录>`（工具自动优先业务 chunk、跳过 vendor/polyfill，不要自己 `find | head` 截断）。
+- 产出：技术栈表格（前端框架/构建工具、后端框架、WAF、组件版本），已自动写入黑板 `intel:tech-stack`。
+
+### 阶段 2：API 端点提取与分类
+- 端点已由 `js_analyze` 写入路径图（含 `baseURL` 拼接补全与 `category_tag` 语义标签）。
+- 用 `site_map` 按需查询，不要一次拉全量：
+  - `site_map(action="list_groups")` 看目录模块分布；
+  - `site_map(action="list_endpoints", source="js_only", category_tag="export")` 找只在 JS 里出现的导出/下载接口；
+  - 同理查 `upload`（上传）、`auth`（认证）、`list`/`get`（查询）、`delete`/`update`（写操作，验证时格外小心）。
+- 用 `site_map(action="endpoint_context", ...)` 查看某个接口在 JS 里的调用上下文与参数线索。
+
+### 阶段 3：凭据与配置提取
+- `js_analyze` 已提取掩码凭据候选（黑板 `intel:secrets`）与配置对象/多环境地址（黑板 `intel:config`）。
+- 凭据候选只是线索：需要验证某个密钥/token 是否有效时，先用 `traffic_get` 按来源 `traffic_id` 查看原始 JS 上下文确认它是不是真实密钥（排除示例/占位符），再做**最小化只读验证**（如用该 token 调一个只读 `whoami`/用户信息接口），验证成功后用 `traffic_annotate` 记录（category 用 `info_leak` 或 `auth_bypass`，verdict `confirmed`），注意 PoC 与 note 中不要粘贴无关敏感数据。
+- 多环境配置（`dev`/`test`/`staging` URL）：先确认是否在 scope 内，scope 外只汇报不探测。
+
+### 阶段 4：定向验证与路径 Fuzzing
+- **指纹驱动字典**：根据阶段 1 识别到的后端指纹选择探测路径（Spring Boot 才优先探 `/actuator`、`/v2/api-docs`、`/swagger-resources`、`/druid/index.html`；识别到 Nacos 才探 `/nacos/...`），不要盲目对所有目标打全量 Java 字典。
+- **批量探测**：统一调 `traffic_replay` 的 `batch` 参数（`method="GET"`, `rate_per_sec=3~5`, `concurrency=4`, `max_paths≤60`）。工具会自动做 scope 校验、限速、记录流量并标注 `likely_soft_404`。
+- **路径衍生**：根据已知接口命名规律（如 `/auth/findAllGroup` → `findAllUser`/`findAllRole`/`findAllMenu`）生成 ≤30 个候选路径放进 `batch.paths` 探测，重点看 `interesting`（非 soft-404）结果。
+- **绕过测试（仅红队模式、仅针对 401/403）**：只有某路径明确返回 401/403 鉴权拦截时，才尝试少量绕过变体（如 `;.js`、幽灵字符编码），每批 ≤5 个，并在 `batch` 传 `allow_bypass: true`。SRC 模式严禁绕过测试。
+- 所有确认的漏洞立即 `traffic_annotate` 入库（带 `traffic_id`、准确 `category`、`verdict`、可复现 `poc`）。
+
+### 阶段 5：横向扩展（仅在用户要求且 scope 已配置时）
+- **子域存活**：只对 `js_analyze` 结果中 `in_scope=true` 的子域用 `batch` 探测根路径；scope 外子域列入报告「Scope 外线索」。
+- **同后端确认**：对存活的 scope 内子域，用 `traffic_replay` 重放同一个**只读 GET** 接口，对比状态码、响应大小与 body 哈希判断是否同一后端/同套代码。禁止跨子域重放 POST/PUT/DELETE。
+- **源站 IP 直连**：默认禁止（scope 会拦截裸 IP）。除非用户明确授权该 IP 且项目 scope 已包含该 IP/CIDR，否则不做 IP 直连；即使做也必须保持 `Host` 为授权域名。
+- **FOFA / Hunter 建议**：用 `js_analyze(action="favicon_hash", url=...)` 拿 favicon mmh3 hash，结合页面标题、特有 JS 路径、Header 生成查询语法写在报告里（只给语法，不自动请求 FOFA/Hunter）。
+
+## 三、交付与汇报纪律
+
+- 主 Agent 汇总各 `recon` 报告时去重合并，向用户呈现：① 技术栈表格；② 端点统计与高价值隐藏接口（告知可在「路径图」查看完整列表）；③ 凭据/配置线索（掩码）；④ 已入库漏洞（可在「漏洞库」查看 PoC）；⑤ Scope 外未探测线索（提醒用户如需测试请先扩大授权范围）；⑥ FOFA/Hunter 语法建议。
+- 不要把几百条端点或完整 JS 片段直接刷到对话里。"#;
+
 /// The built-in skills shipped with the agent, in fixed order.
 pub fn builtin_skills() -> Vec<SkillDefinition> {
     vec![
@@ -159,6 +224,27 @@ pub fn builtin_skills() -> Vec<SkillDefinition> {
             .into_iter()
             .map(String::from)
             .collect(),
+            argument_hint: None,
+            arguments: Vec::new(),
+            model: None,
+            effort: None,
+            disable_model_invocation: false,
+            user_invocable: true,
+            context: SkillContext::Inline,
+            agent: None,
+            paths: Vec::new(),
+            base_dir: None,
+            source: SkillSource::Builtin,
+        },
+        SkillDefinition {
+            name: JS_ATTACK_SURFACE_SKILL_NAME.to_string(),
+            description: JS_ATTACK_SURFACE_SKILL_DESCRIPTION.to_string(),
+            when_to_use: Some(JS_ATTACK_SURFACE_SKILL_WHEN_TO_USE.to_string()),
+            body: JS_ATTACK_SURFACE_SKILL_BODY.to_string(),
+            allowed_tools: vec!["agent", "task_output", "send_message", "blackboard", "site_map"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
             argument_hint: None,
             arguments: Vec::new(),
             model: None,
@@ -558,10 +644,10 @@ mod tests {
         assert!(commit.user_invocable);
         assert_eq!(commit.base_dir, None);
         assert!(registry.get("missing").is_none());
-        assert_eq!(registry.names(), vec!["commit", "web-research"]);
-        assert_eq!(registry.len(), 2);
-        assert_eq!(registry.list().len(), 2);
-        assert_eq!(registry.model_invocable_skills().len(), 2);
+        assert_eq!(registry.names(), vec!["commit", "web-research", "js-attack-surface"]);
+        assert_eq!(registry.len(), 3);
+        assert_eq!(registry.list().len(), 3);
+        assert_eq!(registry.model_invocable_skills().len(), 3);
 
         let web = registry.get(WEB_RESEARCH_SKILL_NAME).expect("builtin web-research skill");
         assert_eq!(web.name, "web-research");
@@ -590,6 +676,68 @@ mod tests {
     }
 
     #[test]
+    fn js_attack_surface_skill_is_listed_and_expandable() {
+        let project = TempDir::new("js-skill");
+        let registry = SkillRegistry::with_dirs(project.path(), None);
+
+        let listed = registry.list();
+        assert!(
+            listed.iter().any(|s| s.name == JS_ATTACK_SURFACE_SKILL_NAME),
+            "SkillRegistry::list must include {JS_ATTACK_SURFACE_SKILL_NAME}: {:?}",
+            registry.names()
+        );
+        let listing = registry.render_listing(10_000);
+        assert!(listing.contains("- js-attack-surface:"), "{listing}");
+        assert!(listing.contains("攻击面测绘"), "{listing}");
+
+        let skill = registry
+            .get(JS_ATTACK_SURFACE_SKILL_NAME)
+            .expect("builtin js-attack-surface skill");
+        assert_eq!(skill.name, "js-attack-surface");
+        assert_eq!(skill.source, SkillSource::Builtin);
+        assert_eq!(skill.context, SkillContext::Inline);
+        assert!(skill.user_invocable);
+        assert!(!skill.disable_model_invocation);
+        assert_eq!(skill.when_to_use.as_deref(), Some(JS_ATTACK_SURFACE_SKILL_WHEN_TO_USE));
+        assert!(skill.description.contains("JS 攻击面测绘"), "{}", skill.description);
+        assert!(skill.description.contains("挖接口"), "{}", skill.description);
+        for tool in ["agent", "task_output", "send_message", "blackboard", "site_map"] {
+            assert!(
+                skill.allowed_tools.contains(&tool.to_string()),
+                "missing allowed tool {tool}"
+            );
+        }
+
+        // Expand through the same path the skill tool uses; the full playbook is present.
+        let expanded = crate::skills::expansion::expand_skill(skill, Some("https://example.com"));
+        assert_eq!(expanded, skill.body, "inline skill without placeholders expands to its body");
+        for needle in [
+            "零、执行角色",
+            "一、前置 Scope 检查",
+            "二、五阶段执行配方",
+            "阶段 1：JS 获取与框架识别",
+            "阶段 2：API 端点提取与分类",
+            "阶段 3：凭据与配置提取",
+            "阶段 4：定向验证与路径 Fuzzing",
+            "阶段 5：横向扩展",
+            "三、交付与汇报纪律",
+            "scope_enforced",
+            "js_analyze",
+            "traffic_replay",
+            "traffic_annotate",
+            "site_map",
+            "黑板",
+            "subagent_type: \"recon\"",
+            "likely_soft_404",
+            "FOFA / Hunter",
+            "未探测",
+            "禁止用 `bash`",
+        ] {
+            assert!(expanded.contains(needle), "js-attack-surface body missing {needle}");
+        }
+    }
+
+    #[test]
     fn paths_glob_filters_skills_by_cwd() {
         let root = TempDir::new("paths-filter");
         let cwd = root.path().join("src");
@@ -613,7 +761,10 @@ mod tests {
         let listing = registry.render_listing(10_000);
         assert!(listing.contains("src-only"), "{listing}");
         assert!(!listing.contains("docs-only"), "{listing}");
-        assert_eq!(registry.names(), vec!["commit", "web-research", "always", "src-only"]);
+        assert_eq!(
+            registry.names(),
+            vec!["commit", "web-research", "js-attack-surface", "always", "src-only"]
+        );
 
         // from_skills has no cwd context and keeps path-scoped definitions for direct tests.
         let mut direct_skill = skill("scoped", "scoped", SkillSource::Project);
@@ -676,8 +827,11 @@ mod tests {
         assert_eq!(nested.base_dir, Some(project_dir.join("group").join("nested")));
 
         // Builtin order kept for overridden entries; new skills appended in scan order.
-        assert_eq!(registry.names(), vec!["commit", "web-research", "user-only", "nested"]);
-        assert_eq!(registry.len(), 4);
+        assert_eq!(
+            registry.names(),
+            vec!["commit", "web-research", "js-attack-surface", "user-only", "nested"]
+        );
+        assert_eq!(registry.len(), 5);
         assert!(registry.get("broken").is_none());
 
         // Without the project layer the user layer still overrides the built-in.
@@ -690,9 +844,13 @@ mod tests {
 
         // Without either layer the built-ins are untouched.
         let builtin_only = SkillRegistry::with_dirs(&root.path().join("empty-project"), None);
-        assert_eq!(builtin_only.len(), 2);
+        assert_eq!(builtin_only.len(), 3);
         assert_eq!(builtin_only.get("commit").unwrap().source, SkillSource::Builtin);
         assert_eq!(builtin_only.get("web-research").unwrap().source, SkillSource::Builtin);
+        assert_eq!(
+            builtin_only.get("js-attack-surface").unwrap().source,
+            SkillSource::Builtin
+        );
     }
 
     #[test]

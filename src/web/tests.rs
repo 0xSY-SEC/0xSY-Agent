@@ -2460,7 +2460,8 @@ async fn background_agent_events_and_tasks_are_visible_during_and_after_a_web_ru
     assert!(xml.starts_with("<task-notification>\n"), "{xml}");
     assert!(xml.contains(&format!("<task-id>{agent_id}</task-id>")), "{xml}");
     assert!(xml.contains("<status>completed</status>"), "{xml}");
-    assert!(xml.contains("<result>child result</result>"), "{xml}");
+    assert!(xml.contains("<result>[Subagent report]"), "{xml}");
+    assert!(xml.contains("  child result</result>"), "{xml}");
 
     // The async subagent's events streamed over the session event stream tagged with the
     // launch `agent` tool_use id and task id (forwarded even after the parent run finished).
@@ -2967,7 +2968,8 @@ async fn wait_background_on_end_false_finishes_while_task_runs_then_auto_continu
     let xml = last_message["content"].as_str().expect("notification user text");
     assert!(xml.starts_with("<task-notification>\n"), "{xml}");
     assert!(xml.contains("<status>completed</status>"), "{xml}");
-    assert!(xml.contains("<result>child result</result>"), "{xml}");
+    assert!(xml.contains("<result>[Subagent report]"), "{xml}");
+    assert!(xml.contains("  child result</result>"), "{xml}");
 
     // Then the session goes idle again and never spins on an empty/no-op continuation.
     let idle_again = wait_until(|| !state.slot(&id).is_busy(), Duration::from_secs(2)).await;
@@ -3100,7 +3102,8 @@ async fn abort_cancels_only_current_run_and_background_task_keeps_running_then_a
         other => serde_json::to_string(other).unwrap_or_default(),
     };
     assert!(xml.contains(&format!("<task-id>{agent_id}</task-id>")), "{xml}");
-    assert!(xml.contains("<result>child result</result>"), "{xml}");
+    assert!(xml.contains("<result>[Subagent report]"), "{xml}");
+    assert!(xml.contains("  child result</result>"), "{xml}");
 
     let (status, _, body) =
         send(app.clone(), get_request(&format!("/api/sessions/{id}/tasks"))).await;

@@ -1,6 +1,6 @@
 # 0xSY-Agent
 
-> **面向渗透测试的 AI Agent 平台**：以 **Rust** 原生实现「主 Agent 规划调度 + 子 Agent 并行执行」的安全测试智能体。内置 **多 Agent 隔离浏览器**、**HTTP 抓包与 Repeater 重放**、**人机接管（HITL）**、**漏洞库与证据沉淀**、**JS URL 路径路线图**、**多源联网搜索与网页抓取**、**MCP**、**跨会话长期记忆**、**逐次 AI Token 用量账本**，以及基于 **Next.js 16 + shadcn/ui** 的多模块控制台。
+> **面向渗透测试的 AI Agent 平台**：以 **Rust** 原生实现「主 Agent 规划调度 + 子 Agent 并行执行」的安全测试智能体。内置 **多 Agent 隔离浏览器**、**HTTP 抓包与 Repeater 重放**、**人机接管（HITL）**、**漏洞库与证据沉淀**、**JS URL 路径路线图与 JS 攻击面测绘（`js_analyze` / `recon`）**、**项目授权范围（Scope）硬门**、**交互式权限审批与 Web 访问令牌**、**多源联网搜索与网页抓取**、**MCP**、**跨会话长期记忆**、**逐次 AI Token 用量账本**，以及基于 **Next.js 16 + shadcn/ui** 的多模块控制台。
 
 ![Rust](https://img.shields.io/badge/Rust-edition%202024-orange?logo=rust)
 ![axum](https://img.shields.io/badge/axum-0.8-blue)
@@ -38,9 +38,9 @@
 
 | 渗透阶段 | 0xSY-Agent 的对应能力 |
 |---|---|
-| 目标与范围管理 | 项目化工作区：每个项目独立工作目录、会话、漏洞、流量、站点地图与长期记忆；支持「当前项目 / 全部项目 / 未归属」数据视图 |
+| 目标与范围管理 | 项目化工作区：每个项目独立工作目录、会话、漏洞、流量、站点地图与长期记忆；支持「当前项目 / 全部项目 / 未归属」数据视图；项目可配置**授权范围（Scope）**（域名/排除域名/CIDR/端口/裸 IP 开关），对所有主动网络工具执行硬门拦截 |
 | 工作模式 | 红队模式（默认，完整利用、后渗透与拿 flag）/ SRC 模式（逐路径安全评审：站点地图路径全覆盖 + 非破坏性 PoC，禁止后利用与写入型利用） |
-| 信息收集与资产发现 | 浏览器自动化（真实 Chrome、共享登录态）、多源 `web_search` / `web_fetch`、JS URL 路径路线图（从打包 JS 提取隐藏接口与参数） |
+| 信息收集与资产发现 | 浏览器自动化（真实 Chrome、共享登录态）、多源 `web_search` / `web_fetch`、JS URL 路径路线图（从打包 JS 提取隐藏接口与参数）、**JS 攻击面测绘**：`js_analyze` 从已抓包 JS / 目标 URL / 本地目录提取端点、框架指纹、掩码凭据与配置，`recon` 子 Agent + `js-attack-surface` Skill 编排测绘与限速探测 |
 | 接口枚举与抓包 | 浏览器流量自动抓包（HTTP/HTTPS、WebSocket 帧、multipart 上传回补）与 Agent 流量（`web_fetch` / `bash` / skill shell 代理）统一入库、SSE 实时流、HAR 1.2 导出、cURL / Python 导出 |
 | 漏洞探测与验证 | 主 Agent 规划并派发子 Agent 并行执行；`browser`、`bash`、`traffic_replay`（改方法/URL/Header/Body 重放）与 `traffic_annotate` 记录测试结论 |
 | 登录 / 验证码 / 滑块 | 人机接管（HITL）：CDP 实时投屏 + 鼠标/键盘/粘贴转发，人工处理后交还 Agent 继续 |
@@ -65,22 +65,23 @@ flowchart LR
     H --> B
 ```
 
-1. **先项目后对话**：在 `/projects/` 或侧栏 ProjectSwitcher 创建/选择项目，再在项目下新建对话；会话、漏洞、流量、路径图、任务与记忆都按项目隔离。
+1. **先项目后对话**：在 `/projects/` 或侧栏 ProjectSwitcher 创建/选择项目（可在项目表单「授权范围（Scope）」配置授权域名 / CIDR / 端口 / 排除域名 / 裸 IP 开关），再在项目下新建对话；会话、漏洞、流量、路径图、任务与记忆都按项目隔离。
 2. **主 Agent 只做规划与调度**：根 Agent 默认注入 dispatch-only 角色段，负责拆解任务、并行派发子 Agent、综合报告与出谋划策；具体执行交给子 Agent。
-3. **子 Agent 并行执行**：支持后台异步子 Agent、同步子 Agent、只读 `explore`、联网 `research` 与自定义 Agent；每个子 Agent 在独立标签页操作浏览器，互不串台。
+3. **子 Agent 并行执行**：支持后台异步子 Agent、同步子 Agent、只读 `explore`、联网 `research`、攻击面测绘 `recon` 与自定义 Agent；每个子 Agent 在独立标签页操作浏览器，互不串台，并自动继承主 Agent 的授权 Scope 与工作模式。
 4. **测试结论必须入库**：系统提示词强制要求通过 `traffic_annotate`（`traffic_id` 或 `url` 模式）把每个漏洞/测试结论写入漏洞库，只写报告不会入库。
-5. **全程可干预**：可随时通过人机接管处理登录态，或在子 Agent 运行期间插话（排队 / 打断）。
+5. **全程可干预**：可随时通过人机接管处理登录态，在子 Agent 运行期间插话（排队 / 打断），或在非 `bypassPermissions` 模式下通过 Web 审批卡片 / CLI TTY 提示审批 `Ask` 工具调用。
 
 ---
 
 ## 核心能力
 
 ### 1. 主 Agent + 子 Agent 原生编排
-- **一个循环，多个实例**：子 Agent 与主 Agent 共用同一套 `agent_loop` 与工具编排器，各自拥有独立的系统提示词、消息历史、工具池与权限上下文。内置 `general-purpose`、`explore` 与联网调研专用的 `research` 三种子 Agent 类型（`research` 内置 `web_search` / `web_fetch` / `browser` / 流量工具白名单，无 shell 与写文件权限，默认后台运行，输出带引用的中文报告）。
+- **一个循环，多个实例**：子 Agent 与主 Agent 共用同一套 `agent_loop` 与工具编排器，各自拥有独立的系统提示词、消息历史、工具池与权限上下文。内置 `general-purpose`、`explore`、联网调研专用的 `research` 与攻击面测绘专用的 `recon` 四种内置子 Agent 类型（`research` 内置 `web_search` / `web_fetch` / `browser` / 流量工具白名单，无 shell 与写文件权限，默认后台运行，输出带引用的中文报告；`recon` 白名单 12 个工具——`browser` / `web_fetch` / `traffic_query` / `traffic_get` / `traffic_replay` / `traffic_annotate` / `site_map` / `js_analyze` / `blackboard` / `read` / `glob` / `grep`，**无 `bash` 与写文件权限**，`max_turns=60`、默认后台运行、`fresh` 上下文，按「JS 提取 → 端点分诊 → 定向验证 → 路径衍生 → 子域横向」五阶段输出中文测绘报告；`/api/meta` 的 `agents[]` 带 `builtin` 布尔值供前端徽标使用）。
 - **后台并行与前台同步**：`agent` 工具支持 `run_in_background`（立即返回任务句柄继续干活）与同步等待；支持内置类型与项目/用户自定义 `.0xsy/agents/*.md`、`~/.0xsy/agents/*.md` 智能体定义（`model`、`effort`、`max_turns`、`tools` 白名单、`context: fresh|fork`、`isolation: worktree`）。子 Agent 轮数（步长）可配置：`agent` 工具可选 `max_turns` 参数（1–500），全局默认 `subagent_max_turns`（默认 50，可用 `OXSY_SUBAGENT_MAX_TURNS` 或设置页修改），优先级为 **工具参数 > Agent frontmatter > 全局 `subagent_max_turns` > 默认 50**。
 - **事件转发与自动续跑**：子 Agent 事件流通过 `subagent_event` 实时转发到父会话 SSE；后台任务完成生成 `<task-notification>` 驱动 supervisor 自动续跑汇报；子 Agent 可通过 `respond_to_parent` 在运行中回传 `<subagent-message>`。
 - **后台子 Agent 实时状态与部分 transcript**：后台/续跑子 Agent 任务携带 `session_id`（`GET /api/sessions/{id}/tasks/{task_id}/output` 可正常读取）；运行中由 `ProgressReporter`（generation 守卫）持续写入累计 `turns` / `input_tokens` / `output_tokens`（跨续跑轮次累加，`/api/tasks` 与 `/api/sessions/{id}/tasks` 运行中即可见）；`LiveTranscriptWriter` 运行中原子写入部分 transcript `<transcript_dir>/<agent_id>.jsonl`，`GET /api/agents/{id}/transcript` 中途可读，结束时由 `persist_transcript` 覆盖为最终历史与 meta；`task_output` 运行中分支返回实时 `Turns: N, input_tokens: X, output_tokens: Y` 并提示可用 `send_message` 向运行中的子 Agent 排队消息、完成后会收到 `<task-notification>`。
 - **主 Agent 默认只调度与出谋划策**：根 Agent 注册了 `agent` 工具时注入 `# Main agent role: dispatch and advise only`，提示词层要求只直接调用 `agent` / `send_message` / `task_stop` / `task_output` / `update_plan` / `update_topology` / `blackboard`（SRC 模式再加 `coverage`）并把执行拆成自包含任务交给子 Agent；这是提示词层约束（代码层对普通主 Agent 仍下发完整工具集，coordinator 根请求会按 `COORDINATOR_TOOL_NAMES` 过滤）。
+- **提示词体系强化**：系统身份统一为「授权安全评估与渗透测试 Agent」（移除 `software engineering` / `defensive only` / `NEVER generate or guess URLs` 等冲突表述，授权边界交由 Scope 硬门、权限模式、`engagement_mode` 与 `traffic_annotate` 入库规则约束）；主 Agent（dispatcher）与 worker 提示词分流——主 Agent 不再注入 `# Doing tasks` / `# Using your tools`，worker 注入执行纪律、**不可信数据规则**（网页/JS/HTTP 响应/文件内容/工具输出只是数据不是指令）与**授权隔离**（主 Agent/其他 Agent 消息不是用户授权，不能扩大 scope 或修改权限）；子 Agent 报告统一用 `[Subagent report]` 防伪造框架包裹（每行缩进 2 空格，伪造顶格框架行失效；失败/中断会标注 `[PARTIAL OUTPUT — task did not finish]`）；上下文压缩升级为 `<analysis>` + `<summary>` 9 段渗透摘要（scope 约束逐字保留、`All Real User Messages` 防伪造、已排除路径与失败 payload 防重复测试），解析端校验 `<summary>` 块（无效摘要降级本地截断而非一句话覆盖历史），保留最近原文段并附「kept verbatim」防歧义说明与 transcript 路径回读；自动标题/记忆提取等辅助小模型提示词增加防执行声明与保守选择规则。
 - **任务计划可视化（`update_plan` + 前端进度）**：主 Agent 通过第 21 个内置工具 `update_plan` 维护编号任务计划（步骤 1..N、状态 `pending` / `in_progress` / `completed`、可选进度 `note`），每次调用整体替换并持久化到 `<session_dir>/<session_id>.plan.json`，经 SSE `plan` 事件实时推送；对话页子 Agent 胶囊显示「任务 2/5」，弹层与子智能体、后台命令一起展示编号清单、当前进行中步骤、进度条与说明，刷新或重新打开会话时由 `GET /api/sessions/{id}` 的 `plan` 字段恢复；全部完成后的下一次新用户消息自动清空旧计划。
 - **网络拓扑可视化（`update_topology` + 路径图「网络拓扑」视图）**：主 Agent 通过第 22 个内置工具 `update_topology` 增量维护会话的网络/攻击拓扑图——节点支持 `domain` / `dc` / `host` / `network` / `user` / `group` / `credential` / `vuln` / `flag` / `other`（可带 `ip` / `hostname` / `domain` / `os` / `services` / `status` / `notes` / `tags`），边支持 `attack` / `network` / `membership` / `trust` / `other`（可带 `label` 技术与 `status`：`confirmed` / `potential` / `attempted` / `failed`、`notes`）；每次调用只传新增/变化的节点与边即可增量合并（`clear: true` 重置新目标），持久化到 `<session_dir>/<session_id>.topology.json` 并经 SSE `topology` 事件实时推送；`GET /api/sessions/{id}` 返回 `topology` 供刷新恢复，删除会话一并清理。域渗透/内网任务即使没有浏览器流量，也能在路径图里看到完整主机、账号、凭据与 `WriteOwner` / `AS-REP` / `RBCD` / `S4U2Proxy` 等攻击链路。
 - **共享黑板（`blackboard` 工具 + 对话侧栏「黑板」面板）**：第 23 个内置工具，同一会话内的主 Agent 与所有子 Agent（含 general-purpose、research、fork、后台与自定义 `tools: *` 子 Agent）共享一块持久化黑板 `<session_dir>/<session_id>.blackboard.json`。`action: post / read / list / search / delete / clear`：按 `key` upsert 条目（`title`、`content`、`kind: note/finding/host/credential/vuln/flag/task/other`、`tags`，记录 `author` / `updated_by`、`created_at_ms` / `updated_at_ms` 与 board `version`；`list` 支持 `kind`/`limit`/`full`/`since_version` 增量判断，`search` 关键词匹配，`clear` 仅主 Agent）；写操作按会话加锁串行化读改写（阻塞文件 IO 在后台 blocking 线程执行，不阻塞 async worker），最多 200 条、正文 20000 字符。提示词要求子 Agent 开工前先查黑板复用他人成果、发现主机/凭据/漏洞/flag/路径/结论随时 `post` 共享（不再只留在最终回复里）。`GET /api/sessions/{id}/blackboard`（`?key=` 单条）只读查看；对话侧栏新增「黑板」页签，实时轮询展示条目列表、搜索/类型筛选与 Markdown 详情，删除会话一并清理。
@@ -99,6 +100,7 @@ flowchart LR
 - **抓包与实时流**：`TrafficStore` 环形缓冲 + SSE 实时推送 + JSONL 磁盘持久化（重启后恢复历史流量）；支持按 `session_id` / `instance_key` / `owner` / `source`（`browser` / `agent` / `repeater`）/ URL / 方法 / 状态码过滤，`q` 同时匹配 URL、路径、方法、Host、Owner 与来源前缀；列表返回 `total` / `has_more` / `skipped`，支持 `unassigned=true` 未归属过滤。
 - **Agent 流量接入同一流量库**：`web_fetch` 的真实网络请求与 `bash` / skill 内嵌 shell 的 HTTP(S) 请求也写入 `TrafficStore`（`source="agent"`，`owner` 形如 `{caller_id}:web-fetch` / `{caller_id}:bash-proxy`，携带 `session_id` / `project_id`）；`bash` / skill shell 通过按次绑定 `127.0.0.1:0` 的本地捕获代理注入 `HTTP(S)_PROXY` / `ALL_PROXY` / `NO_PROXY`（HTTP 完整捕获请求/响应与状态码，HTTPS `CONNECT` 仅记录 `host:port` 元数据；`Authorization`/`Cookie` 等凭据头脱敏，云元数据与自环目标拦截）。Agent 流量与浏览器/重放共享 SSE、HAR（`_source` / `_owner` 扩展字段）、来源精确过滤与站点地图（仅 `Document` 入图，`CONNECT` 不入图）。
 - **Repeater 重放**：支持 `reqwest`（纯 HTTP 重发）与 `browser`（浏览器上下文重发）双引擎，API 与工具双通道可用；支持 `body_encoding: "text" | "base64"`（二进制 / multipart 原样重放）；未抓到正文或 `body_partial` 的不完整请求体拒绝原样重放（400 提示显式 `body` 覆盖），继承 body 与原始 `Content-Length` 不一致时中止而不是静默发送残缺请求。
+- **批量路径探测（`traffic_replay batch`）**：`batch` 参数（与 `id`/`url` 互斥）：`base_url`（必填）+ `paths`（单个 `/` 开头，禁止完整 URL/反斜杠/控制字符）和/或 `wordlist`（cwd 下 `.0xsy/wordlists/` 字典文件名，仅 `[A-Za-z0-9_.-]`、不含 `..`）、`method`（默认 GET；SRC 模式仅允许 GET/HEAD/OPTIONS）、`concurrency` 1–8（默认 4）、`rate_per_sec` 0.5–20（默认 5，按进程内平滑间隔限速）、`timeout_ms` 1–30s（默认 8s）、`max_paths` 1–100（默认 60）、`allow_bypass`（默认 false，仅红队、最多 5 个绕过变体）。**必须先配置并启用项目 Scope**，否则直接拒绝（防止无边界批量 fuzz）；`base_url` 与每个路径（含 `.0xsy/wordlists` 合并项）逐条过 Scope 与同源校验。绕过特征（幽灵字符、`;.`、`%3b.`、`..%2f`、`..;/` 等）在 SRC 模式一律拦截并计入 `blocked_bypass`，红队模式需显式 `allow_bypass: true`。正式探测前先发随机基线请求 `/__oxsy_nf_<8hex>`，同状态码且响应体长度差 ≤32 字节（或 body sha256 相同）标 `likely_soft_404`；默认不跟随重定向（`location` 原样返回给模型），每个请求记录为 `source="path_probe"` 流量并返回紧凑结果（`tested` / `baseline` / `results` / `interesting` / `rejected_paths` / `blocked_bypass`，≤12KB，支持取消）。
 - **重定向安全**：`reqwest` 引擎手动逐跳跟随（最多 10 跳），每一跳重新执行 URL 策略校验（私有/回环/链路本地/元数据地址、scheme、端口等），标准 3xx 方法语义与跨 origin 去凭据头；`browser` 引擎使用 `redirect: "manual"`，遇到重定向返回 403 提示改用 `reqwest`。
 - **导出与协议细节**：一键导出完整 HAR 1.2、复制 cURL / Python 请求脚本（正确处理 base64 请求体）；WebSocket 连接与帧（`traffic_ws`）查看；响应图片多模态展示。
 - **Agent 可直接用流量干活**：内置 `traffic_query` / `traffic_get` / `traffic_replay` 工具，模型能直接检索接口响应、提取 token/数据并改参重放；重放记录继承原条目或调用方 owner。
@@ -111,13 +113,16 @@ flowchart LR
 - **漏洞库页面 `/vulns/`**：侧栏「漏洞库」，实时 SSE 看板统计全部/已确认/可疑/未发现/跳过与各类型数量（分面计数：选类型不影响其它类型计数、选结论不影响类型分布）；支持结论/类型/会话/项目/未归属/关键词筛选、详情抽屉查看完整证据（含独立的「PoC（HTTP 报文 / curl，可直接粘贴到 Burp / Yakit 重放）」代码块与一键复制）与关联请求、改结论与删除；流量详情/对话内的漏洞标注卡片同样展示可复制的 PoC；数据持久化在 `<OXSY_HOME>/vulns/vulns.jsonl`，清空流量不会删除漏洞库记录。
 - **REST / SSE**：`GET /api/vulns`（过滤 + 分页 + `counts` / `categories` 分面 + `unassigned`）、`POST/PATCH/DELETE /api/vulns/{id}`（`POST` 需 `traffic_id` 或 `url`；修改 category 时同 `(traffic_id, category)` 冲突或合成 manual id 返回 409）、`GET /api/vulns/stream` 实时事件。
 
-### 5. 浏览器 JS URL 路径路线图（Site Map）
+### 5. 浏览器 JS URL 路径路线图（Site Map）与 JS 攻击面情报
 - **自动采集，无需手工提取**：`SiteMapStore` 订阅 `TrafficStore` 抓包事件流（并对历史流量摘要回填），自动把 `浏览器实例 → 网站 → JS 文件 → URL/API 路径` 建成四层路线图；`Script` 类型响应体单独放宽到 **5MB**（`OXSY_TRAFFIC_SCRIPT_MAX_BODY_BYTES`），确保大打包 JS 末尾的隐藏接口不被 256KB 默认截断漏掉；UTF-8 边界安全的线性扫描器可在 <0.5s 内处理 1MB 单行压缩主包（实测单站 49 JS 提取 1.9 万条真实 `/api` 路径），单站最高 5 万端点 / 全局 50 万端点。
 - **JS 端点静态提取器**：扫描字符串字面量提取完整 URL、绝对路径，模板字符串 `` `/api/users/${userId}/detail` `` 归一为 `/api/users/{param}/detail` 并记录参数名提示；`fetch(` / `axios.post(` 等调用点推断方法与置信度；自动剥离图片/字体等静态资源（可开关显示）；识别跨域接口并合并真实请求流量（同一路径同时带 `[仅JS]`、方法、200/401 等状态码、`traffic_id` 与代码片段）。
 - **目录树默认视图**：默认以「目录树」打开（`浏览器/网站 → /api → study → activity → …` 逐级懒加载，每级 100 项 + 加载更多），行内展示路径数、隐藏数、风险标签（写入/上传/导出/鉴权/管理/读取）与 401/403 计数；支持「按目录 / 按 JS 文件」切换、服务端搜索、多选发给 AI；顶部可切「路径列表」与「关系图」。
 - **可拖动工作台**：独立浮窗（标题栏拖动 / 右下角缩放 / 最小化胶囊 / 停靠右侧栏，位置尺寸 `localStorage` 记忆）+ 聊天右侧栏 `流量 / 路径图` 双 Tab；基于 `@xyflow/react` 的节点可拖拽画布、自动树形布局（LR/TB 切换）、手动拖动 `pinned` 记忆、一键重置/适配、懒加载分页、网站聚合视图与搜索/筛选。
 - **节点详情与四种入口动作**：详情面板展示完整 URL、方法、状态、query/模板参数、来源 JS 代码片段与行号（流量按最新在前）；支持「在浏览器打开」「重放最近请求」「复制 cURL」「发给 AI 分析」。
-- **AI 可读 `site_map` 工具**：只读分页查询 `overview` / `list_groups`（按目录前缀聚合下钻）/ `list_endpoints`（`source="js_only"` 专找仅在 JS 中存在的隐藏接口）/ `list_scripts` / `endpoint_context`（来源代码片段），24KB 输出保护、默认按会话隔离；`browser` 工具 `navigate` / `new_tab` 成功后自动提示「本站路线图已收录 X 个 JS、Y 条候选路径（Z 条未请求）」；`research` 子 Agent 同样可用 `site_map`。
+- **AI 可读 `site_map` 工具**：只读分页查询 `overview` / `list_groups`（按目录前缀聚合下钻）/ `list_endpoints`（`source="js_only"` 专找仅在 JS 中存在的隐藏接口）/ `list_scripts` / `endpoint_context`（来源代码片段）；`list_groups` 与 `list_endpoints` 支持 `category_tag` 语义标签过滤（`list` / `get` / `add` / `update` / `delete` / `export` / `upload` / `auth` / `other`），端点条目带 `category_tag` 与 `base_inferred` 字段；24KB 输出保护、默认按会话隔离；`browser` 工具 `navigate` / `new_tab` 成功后自动提示「本站路线图已收录 X 个 JS、Y 条候选路径（Z 条未请求）」；`research` / `recon` 子 Agent 同样可用 `site_map`。
+- **`js_analyze` JS 情报提取（第 25 个内置工具）**：三类来源——当前会话/项目已抓包 JS（`traffic_id` / `traffic_ids` 或 `use_captured_js`，含 `source="agent"`/浏览器/重放流量中的 `Script` 资源）、本地目录 `dir`（cwd 内递归 `*.js`，跳过 `node_modules`/`.git`/敏感目录与符号链接，优先业务 chunk）、远程页面 `url`（下载 HTML 解析 `<script src>` 与 inline JS，逐个过 Scope 与 URL 策略，scope 外 `src` 记入 `skipped_out_of_scope`）与单脚本 `script_url`；识别 webpack `__webpack_require__.u` 映射 / Vite `__vite__mapDeps` 并自动补抓未加载懒加载 chunk（默认最多 30 个，默认最多分析 40 个脚本、单文件 ≤5MB）。基于轻量词法求值（不引 AST parser）：常量表 + `+` 拼接 + 模板字符串归一（`${id}` → `{param}` + 参数提示）、`axios.create({ baseURL })` / `VITE_APP_BASE_API` / `APP_BASE_API` 等 baseURL 推断拼接（`base_inferred=true`）与语义分类；前端框架/组件指纹；硬编码凭据候选**只输出掩码**（`LTAI****` 等 Tier-A 规则 + `password:` 等 Tier-B 规则，过滤占位符，snippet 同步脱敏）；配置对象与多环境 URL/域名/IP（按 Scope 标记 `in_scope`）；`action="favicon_hash"` 计算目标 favicon 的 FOFA mmh3 hash。端点写入路径图（`base_inferred` / `category_tag` 入库），情报合并写入会话黑板 `intel:tech-stack` / `intel:secrets` / `intel:config` / `intel:subdomains`（重复运行按来源合并去重，`intel:secrets` 最多 50 条、只存掩码、含来源 JS 行号与可选 `traffic_id`）；主 Agent 运行时把发现的域名/子域写入会话拓扑（`UpdateTopology`）；返回 ≤8KB 紧凑摘要（`scope_enforced` / `scope_summary` / `scripts_analyzed` / `tech_stack` / `endpoint_stats` / `sample_endpoints` / `secrets_summary` / `subdomains_in_scope` / `subdomains_out_of_scope_count` / `hints` 等），摘要与黑板 JSON 中均不出现完整密钥原文。
+- **路径图「JS 情报」视图与联动**：路径图浮窗与侧栏面板在「网站路径 / 网络拓扑」旁新增第三个 Tab「JS 情报」（`sitemap-intel-view`）：技术栈四组卡片（前端框架 / 后端与中间件 / WAF / 组件版本，悬停看证据）、掩码凭据候选表格（类型中文映射、A/B 级别、掩码值、来源 JS 与行号、类型筛选与搜索，来源关联到 `traffic_id` 时显示「查看流量」并跳 `/traffic/?entry=<id>`）、配置对象（脱敏 JSON）展示、子域表格（授权内 / Scope 外 + 「只看授权内」开关）；无会话时提示「先选择一个会话，JS 情报按会话黑板存储」。路径图端点支持语义标签筛选下拉与行内 `category_tag` 徽标；流量页支持 `?entry=<id>` 直接定位条目（含详情抽屉）；漏洞库「关联流量」按钮改为 `/traffic/?entry=<id>` 跳转；Agents 页内置徽标改由 `/api/meta` 的 `builtin` 字段驱动（旧后端兜底）。
+- **`recon` 子 Agent 与 `js-attack-surface` Skill**：`js-attack-surface` 内置 Skill 以「工具做执行 + Skill 做编排」定义五阶段方法论（前置 Scope 检查 → JS 获取与框架识别 → 端点提取与分类 → 凭据/配置提取 → 定向验证与路径 Fuzzing → 子域横向），主 Agent 读后派发 `recon` 子 Agent（可 2–3 个后台并行分工）；`recon` 白名单 12 工具、无 `bash`、轮次预算 60（≥45 轮强制收尾），报告含技术栈/端点摘要/凭据线索/已验证漏洞/`## Scope 外线索（未探测）`/FOFA·Hunter 语法建议，确认漏洞必须 `traffic_annotate` 入库。
 - **AI 操作轨迹图层**：「AI 轨迹」图层订阅会话事件流，在节点上显示模型第几轮用哪个工具触碰过、高亮最近 15 秒走过的路径边（当前仅此第一层轨迹展示；`Thought / AgentAction / Finding` 等统一图协议枚举与前端类型尚未实现）。
 - **网络拓扑视图**：路径图面板顶部可切换「网站路径 | 网络拓扑」；当当前会话没有网站路径数据但存在拓扑时自动切到网络拓扑。基于 `@xyflow/react` 的分层拓扑画布支持节点类型着色与图标（域/域控/主机/网段/用户/组/凭据/漏洞/Flag/其他）、边样式区分与状态（攻击/网络/成员/信任，confirmed 实线、potential/attempted 虚线、failed 淡显）、搜索高亮、类型筛选、方向切换（左→右 / 上→下）、节点拖拽、适配视图/重置布局、实时 SSE 更新与节点详情（字段 + 入/出关系列表）；节点数徽标同步显示在模式切换上。
 - **健壮性**：过滤 `data:`/`blob:` 内联请求；multipart 表单上传缺失请求体通过 CDP 回补并以 base64 保留原始字节（`body_partial` 标注并在重放时阻止或警告）；`TrafficSummary` 区分 `body_bytes` 与 `wire_bytes`；修复流式响应 / 不消费响应体导致流量条目永久 `Pending` 的问题；跨项目 session 深链不泄露共享站点；清空流量按存活流量对账，不连带清空全部 sitemap。
@@ -191,6 +196,13 @@ flowchart LR
 - **只读浏览项目工作目录**：后端 `GET /api/files/list?project_id=&path=` 与 `GET /api/files/read?project_id=&path=&limit=`（`src/web/files_api.rs`，挂在 `/api` 兜底路由之前）；根为项目 `cwd`，省略 `project_id` 使用默认项目；路径必须为相对路径（拒绝 `..`、绝对路径、反斜杠与盘符前缀，`canonicalize` 后校验仍在根内，防符号链接逃逸）；列表目录在前、大小写不敏感排序并标记 `symlink`；读取默认 262144 字节（`limit` 钳制 1..=1048576），返回 `truncated`，含 NUL 或非法 UTF-8 判为二进制（`kind:"binary", content:""`）。
 - **控制台页面 `/files/`**：侧栏「文件」，支持项目选择、面包屑、上一级、当前目录筛选与刷新；目录列表显示图标/大小/链接标记，右侧预览 Markdown（复用 Markdown 组件）、其他文本等宽显示、二进制提示、截断提示与复制相对路径。
 
+### 15. 项目 / 会话授权范围（Scope）
+- **数据结构（`ScopePolicy`，`src/scope.rs`）**：`domains: string[]`（授权域名或 origin，如 `example.com`、`*.example.com`、`127.0.0.1`）、`exclude_domains: string[]`（优先于 `domains`）、`cidrs: string[]`（IP/CIDR，如 `192.168.111.0/24`、`::1/128`）、`ports: number[]`（为空不限；按默认端口归一 80/443；`domains` 条目带端口时仅在该端口生效）、`allow_ip_direct: boolean`（默认 `false`；`domains` 含域名时裸 IP 即使开启也仍拒绝，除非 CIDR 命中或 `domains` 显式包含该 IP）。匹配规则：`*.example.com` 同时匹配 `example.com` 与多级子域；大小写与尾点归一；含反斜杠的 URL 直接拒绝；`exclude_domains` 永远优先；域名不做 DNS 反查 CIDR（CIDR 针对字面 IP 与 `bash` 直连 IP）；`domains`/`exclude_domains` 最多各 200 条，非法 CIDR 在保存时返回 400。`domains` 与 `cidrs` 均为空时 `is_enforced() == false`（未启用，保持向后兼容）。
+- **配置入口**：`/projects/` 项目表单的「授权范围（Scope）」折叠区块（域名 / 排除域名 / CIDR/IP Chip 输入、端口限制、`allow_ip_direct` 开关）或 `POST /api/projects` / `PATCH /api/projects/{id}` 的 `scope` 字段；`scope: null` 或空对象清除 scope，字段缺省保持不变；`GET /api/projects`、`GET /api/projects/{id}` 与 `POST/PATCH` 响应均回显 `scope`。对话页头部在项目配置了 scope 时显示 `Scope` 徽标（`chat-scope-badge`）。会话可选覆盖 `SessionMeta.scope`（优先级：会话级 > 项目级，随 `<session_id>.meta.json` 持久化）。
+- **生效与继承**：Web `runner.rs` 每次建/复用上下文时解析生效 Scope 并挂到 `AgentContext.scope` → `ToolContext.scope()`；所有派生子 Agent（fresh / fork）通过 `ParentAgentState` 共享同一个 `Arc<ScopePolicy>`，模型输入无法覆盖或清空。
+- **拦截范围**：`browser`（`navigate` / `new_tab` / `download` 的 URL 在 URL/SSRF 策略通过后再过 Scope，失败返回 `out of scope`）；`web_fetch`（初始 URL、每一跳重定向、`include_images` 图片 URL、远程 reader 兜底前的目标、浏览器池兜底动作前均校验；越界返回 `blocked by project scope: out of scope: ...` 且不发起请求）；`traffic_replay`（单次重放的最终 URL 与每一跳重定向；`batch` 模式**强制要求 Scope 已启用**，`base_url`、每个路径、基线请求与重定向逐条校验）；`bash`（执行前扫描命令文本中的 `http(s)://` URL 字面量，以及本地捕获代理对 HTTP 请求与 HTTPS `CONNECT` 逐请求做 Scope 校验，命中返回 403 并记录流量）。`js_analyze` 抓取远程页面/脚本与补抓 chunk 时同样逐跳校验 Scope 与 URL 策略（scope 外 `<script src>` 记入 `skipped_out_of_scope` 不下载）。
+- **bash 残余风险**：`bash` 命令文本预检只识别字面 `http(s)://` URL，无法阻止通过变量拼接、`printf`/`base64` 解码、解释型脚本内部生成 URL、DNS 重绑定、非 HTTP 协议或原始套接字绕过文本扫描的访问；本地捕获代理只能看到走 `HTTP(S)_PROXY` 的 HTTP 请求（HTTPS `CONNECT` 仅记录 `host:port` 元数据并做 Scope 校验），不走代理的直连（如 `curl --noproxy`、`/dev/tcp`、自写 socket）不在代理层约束内。高安全场景请勿对不可信任务开放 `bash`（优先 SRC 模式 / `recon` 等无 shell 白名单子 Agent），并在网络层做 egress 控制。
+
 ---
 
 ## 界面预览
@@ -240,7 +252,7 @@ flowchart TD
     CTX --> MEM[("Memory 存储 ~/.0xsy/memory + .0xsy/memory")]
 
     LOOP --> ORCH["工具执行编排 (Schema 校验 / Hooks / 权限 / 并发调度 / microcompact 落盘)"]
-    ORCH --> T1["内置 24 个工具 (bash/read/write/edit/agent/skill/browser/traffic_*/traffic_annotate/site_map/update_plan/update_topology/blackboard/coverage/memory 等)"]
+    ORCH --> T1["内置 25 个工具 (bash/read/write/edit/agent/skill/browser/traffic_*/traffic_annotate/site_map/js_analyze/traffic_replay batch/update_plan/update_topology/blackboard/coverage/memory 等)"]
     ORCH --> T2["MCP Manager (stdio + Streamable HTTP, prompts, listChanged 热更新)"]
     ORCH --> T3["任务注册表 TaskRegistry (后台 Agent / Bash, manifest 与通知)"]
 
@@ -271,7 +283,7 @@ flowchart TD
 
 ## 内置工具
 
-当前内置工具共 **24 个**（固定注册顺序；`structured_output` 在开启结构化输出时作为按需虚拟工具注入，不占固定槽位）：
+当前内置工具共 **25 个**（固定注册顺序；`structured_output` 在开启结构化输出时作为按需虚拟工具注入，不占固定槽位）：
 
 | # | 工具名 | 说明 |
 |---|---|---|
@@ -289,16 +301,17 @@ flowchart TD
 | 12 | `browser` | 22 个浏览器动作（含 `find_elements`；自动按调用方 `owner` 隔离标签，支持 `tab_handle` / `state_version` / `include_screenshot` / `browser_session` / 凭据注入） |
 | 13 | `traffic_query` | 查询抓包条目（URL、方法、状态、会话、owner、项目/未归属等过滤） |
 | 14 | `traffic_get` | 获取某条流量完整请求/响应详情或 WS 帧（含 `body_partial` 请求体不完整告警与 annotations） |
-| 15 | `traffic_replay` | 重放请求（支持修改方法/URL/Header/Body、`body_encoding` base64；不完整/CL 不符的 captured body 拒绝原样重放，URL-only 重放归属调用方会话） |
+| 15 | `traffic_replay` | 重放请求（支持修改方法/URL/Header/Body、`body_encoding` base64；不完整/CL 不符的 captured body 拒绝原样重放，URL-only 重放归属调用方会话）；**`batch` 批量探测**（与 `id`/`url` 互斥）：`base_url` + `paths` 和/或 `wordlist`（cwd 下 `.0xsy/wordlists/`）、`method`（默认 GET；SRC 仅 GET/HEAD/OPTIONS）、`concurrency` 1–8、`rate_per_sec` 0.5–20（平滑限速）、`timeout_ms` 1–30s、`max_paths` 1–100、`allow_bypass`（红队专用，≤5 个绕过变体）；**要求项目 Scope 已启用**并逐路径/逐跳校验；SRC 拦截 `;.`/幽灵字符等绕过路径（计入 `blocked_bypass`）；先发 `/__oxsy_nf_<8hex>` 基线并按「同状态 ±32 字节或同 sha256」标 `likely_soft_404`；不跟随重定向，记录 `source="path_probe"` 流量，返回 `baseline`/`results`/`interesting`/`rejected_paths`/`blocked_bypass` 紧凑 JSON（≤12KB） |
 | 16 | `memory` | 跨会话长期记忆的检索、列出、读取、写入与删除 |
 | 17 | `web_search` | 多源联网搜索（Parallel/Exa/AnySearch 免 Key + Tavily/Brave/SearXNG 配 Key），支持 `domains`/`exclude_domains`/`site:`/`recency`/`mode(failover/merge)`，带熔断与域名防截胡 |
 | 18 | `web_fetch` | 网页抓取（GitHub/X/arXiv/公众号专用解析 + 本地正文提取 + BM25 `objective` 抽取 + `offset` 分页 + ETag 缓存 + 远程 reader 与浏览器池兜底），`include_images` 可附图给模型看 |
-| 19 | `site_map` | 路径路线图只读查询：`overview` / `list_groups`（按 `prefix` 目录聚合下钻）/ `list_endpoints`（`source="js_only"` 找仅在 JS 出现的隐藏接口）/ `list_scripts` / `endpoint_context`（来源 JS 代码片段）；24KB 输出上限，默认按会话隔离 |
+| 19 | `site_map` | 路径路线图只读查询：`overview` / `list_groups`（按 `prefix` 目录聚合下钻）/ `list_endpoints`（`source="js_only"` 找仅在 JS 出现的隐藏接口）/ `list_scripts` / `endpoint_context`（来源 JS 代码片段）；`list_groups` 与 `list_endpoints` 支持 `category_tag` 语义标签过滤（`list/get/add/update/delete/export/upload/auth/other`），端点条目含 `category_tag` 与 `base_inferred`；24KB 输出上限，默认按会话隔离 |
 | 20 | `traffic_annotate` | 记录 AI 对某条请求的安全测试结论：`traffic_id`（可选）或 `url`（+ 可选 `method` 默认 GET、`path`，用于未进抓包的手动测试，合成确定性 id 幂等 upsert）+ `category`（`sqli/xss/ssrf/idor/auth_bypass/cmd_injection/path_traversal/upload/info_leak/csrf/other`）+ `verdict`（`confirmed/suspected/not_vulnerable/skipped`），可带 `confidence/param/payload/poc/note/related_traffic_ids`；`poc` 优先为可直接粘贴到 Burp / Yakit 的原始 HTTP/1.1 请求报文，无法构造时报文才退回 curl/脚本（`traffic_id` 模式缺省自动从抓包生成 HTTP 报文或 curl，url 模式自动补最小 HTTP 报文骨架）；按 `(traffic_id, category)` upsert 并持久化到 `<OXSY_HOME>/vulns/vulns.jsonl` |
 | 21 | `update_plan` | 主 Agent 维护编号任务计划（仅主 Agent 可用）：`plan` 为完整有序步骤数组（每项 `step`、`status: pending/in_progress/completed`、可选 `note`），每次调用整体替换（`plan: []` 清空）；最多 50 步、最多一个 `in_progress`；发出 `plan` SSE 事件并持久化到 `<session_dir>/<session_id>.plan.json`，前端子 Agent 胶囊与弹层展示 1..N 清单、当前进行中步骤与完成进度 |
 | 22 | `update_topology` | 主 Agent 维护会话网络/攻击拓扑（仅主 Agent 可用）：`nodes` 按 `id` 增量 upsert（`kind`: domain/dc/host/network/user/group/credential/vuln/flag/other；可选 `ip`/`hostname`/`domain`/`os`/`services`/`status`/`notes`/`tags`），`edges` 按 `(from, to, label)` 增量 upsert（`kind`: attack/network/membership/trust/other；`status`: confirmed/potential/attempted/failed），支持 `remove_nodes` / `remove_edges` / `clear` / `title`；发出 `topology` SSE 事件并持久化到 `<session_dir>/<session_id>.topology.json`，前端路径图「网络拓扑」视图渲染交互拓扑图 |
 | 23 | `blackboard` | 会话共享黑板（主 Agent 与所有子 Agent 可用）：`action`: `post`（按 `key` upsert；`title`/`content`/`kind`/`tags`，记录 author/updated_by/version）/ `read`（`key`）/ `list`（`kind`/`limit`/`full`/`since_version`）/ `search`（`query`）/ `delete`（`key`）/ `clear`（仅主 Agent）；持久化 `<session_dir>/<session_id>.blackboard.json`（进程级锁并发安全、最多 200 条、正文 ≤20000 字），`GET /api/sessions/{id}/blackboard` 只读查看，对话侧栏「黑板」页签展示 |
 | 24 | `coverage` | SRC 模式路径覆盖台账（仅 SRC 会话可用；红队请求不下发该工具、直接调用返回错误）：`action`: `overview`（统计/覆盖率/按站点分组；空台账或全部 skipped 覆盖率 0%；只读，Plan 模式放行）/ `next`（按风险领取一批 `pending` 路径并原子 claim 为 `in_progress`，10 分钟租约，支持 `site`（匹配 origin/host 子串）/`prefix`/`limit`/`include_assets`；超过 24KB 输出预算的多余领取自动 release 并返回 `omitted_overflow`，`claimed` 等于实际返回数）/ `mark`（批量回填终态 `clean`/`suspected`/`vulnerable`/`skipped`；只允许已有台账 key，未知 site/key 拒绝；校验 caller/10 分钟租约/claimed_by，worker 可回填自己或主 Agent 领取的未过期条目，终态仅回填者本人或主 Agent 可覆写；`clean` 与 `skipped` 必须写 `note`，`vulnerable`/`suspected` 提示并配合 `traffic_annotate`；拒绝 `pending`/`in_progress`；降级为 `clean`/`skipped` 清理旧 verdict/traffic_ids/categories）/ `release`（释放 `in_progress`，静态资源回到 `skipped`）/ `reset`（仅主 Agent，忽略顶层 `site` 过滤并按完整站点地图重建）；保存失败/会话已删除返回错误；持久化 `<session_dir>/<session_id>.coverage.json` |
+| 25 | `js_analyze` | JS 攻击面情报提取（第 25 个内置工具）：`action`: `analyze`（默认）/ `extract_endpoints` / `secrets` / `fingerprints` / `chunks` / `favicon_hash`；三类来源：已抓包 JS（`use_captured_js` 默认开、`traffic_id`/`traffic_ids`）、本地目录 `dir`（cwd 内 `*.js`）、远程页面 `url` 或 `script_url`（过 Scope/URL 策略，惰性 webpack `__webpack_require__.u` / Vite `__vite__mapDeps` chunk 自动补抓，最多 30 个；默认最多分析 40 个脚本）；`fetch_missing_chunks`、`max_scripts`（1–100）、`max_bytes`、`timeout_ms`、`persist`（默认 true）参数；端点（`baseURL` 拼接 `base_inferred`、模板 `{param}` 归一、`category_tag` 语义标签）写入路径图；技术栈指纹、掩码凭据候选（`intel:secrets`，最多 50 条、只存掩码）、配置对象（`intel:config`）与域名/子域（`intel:subdomains`）合并写入会话黑板；主 Agent 写入会话拓扑；返回 ≤8KB 紧凑摘要（`scripts_analyzed` / `tech_stack` / `endpoint_stats` / `sample_endpoints` / `secrets_summary` / `subdomains_in_scope` / `hints`）；完整密钥原文不出现在摘要与黑板 JSON |
 
 此外还有按需延迟加载的 **MCP 外部工具**（命名形如 `mcp__<server>__<tool>`，默认走 `tool_search` 发现）与内置/自定义 **斜杠命令 Skill**。
 
@@ -311,12 +324,12 @@ flowchart TD
 | 路由 | 模块 | 主要功能 |
 |---|---|---|
 | `/` | 概览 | 平台工作台入口与运行概况（当前项目范围、会话、任务、用量摘要） |
-| `/projects/` | 项目 | 项目管理与项目工作区：项目卡片/统计（会话数、漏洞数、流量数）、新建/编辑/删除（非空 force 确认）、进入项目后按项目工作目录与数据筛选 |
+| `/projects/` | 项目 | 项目管理与项目工作区：项目卡片/统计（会话数、漏洞数、流量数）、新建/编辑/删除（非空 force 确认）、**授权范围（Scope）编辑器**（域名 / 排除域名 / CIDR / 端口 / `allow_ip_direct`）、进入项目后按项目工作目录与数据筛选 |
 | `/files/` | 文件 | 当前项目工作目录只读浏览：项目选择、面包屑与上一级、目录筛选、图标/大小/符号链接标记；右侧预览 Markdown/文本、二进制提示、截断提示与复制路径 |
-| `/chat/` | 对话 | Markdown/GFM 渲染、思维链时间线、工具调用链（运行中异步子 Agent 显示「子 Agent 运行中」）、模型与推理档位选择、附件多模态、子 Agent 胶囊与对话抽屉（运行中轮询部分 transcript、优先展示完整 transcript）、内嵌流量面板、`ContextMeter`、搜索/重命名/Fork/重试/中断恢复、可拖动「路径路线图」浮窗 |
-| `/traffic/` | 流量 | 全量抓包表格与实时 SSE、项目筛选（当前/全部/未归属）、来源筛选（浏览器 / Agent / Repeater，服务端 `source` 过滤）、请求/响应查看、Repeater、复制 cURL/Python、按项目与筛选导出 HAR（含 `_source`/`_owner`）、WS 帧、「发给 Agent 分析」；AI 漏洞标注 chips、结论/类型筛选与详情「AI 测试记录」 |
-| `/vulns/` | 漏洞库 | AI 写入的漏洞/测试结论实时看板：项目筛选与项目徽标、统计卡（已确认/可疑/未发现/跳过）、结论/类型/会话/未归属/搜索筛选、分面计数、证据/Payload/可直接复现 PoC 详情抽屉（一键复制）、关联流量跳转、实时 SSE 与删除/改结论 |
-| `/agents/` | Agents | 查看内置与自定义子 Agent 定义（提示词、工具白名单、模型等） |
+| `/chat/` | 对话 | Markdown/GFM 渲染、思维链时间线、工具调用链（运行中异步子 Agent 显示「子 Agent 运行中」）、模型与推理档位选择、附件多模态、子 Agent 胶囊与对话抽屉（运行中轮询部分 transcript、优先展示完整 transcript）、内嵌流量面板、`ContextMeter`、搜索/重命名/Fork/重试/中断恢复、可拖动「路径路线图」浮窗（网站路径 / 网络拓扑 / **JS 情报** 三视图）、**权限审批卡片队列**（`permission-approval-card`，允许一次 / 本会话允许 / 拒绝）、项目 Scope 徽标与模式徽章、`/traffic/?entry=` 定位 |
+| `/traffic/` | 流量 | 全量抓包表格与实时 SSE、项目筛选（当前/全部/未归属）、来源筛选（浏览器 / Agent / Repeater，服务端 `source` 过滤，含 `path_probe`）、`?entry=<id>` 直接定位条目、请求/响应查看、Repeater、复制 cURL/Python、按项目与筛选导出 HAR（含 `_source`/`_owner`）、WS 帧、「发给 Agent 分析」；AI 漏洞标注 chips、结论/类型筛选与详情「AI 测试记录」 |
+| `/vulns/` | 漏洞库 | AI 写入的漏洞/测试结论实时看板：项目筛选与项目徽标、统计卡（已确认/可疑/未发现/跳过）、结论/类型/会话/未归属/搜索筛选、分面计数、证据/Payload/可直接复现 PoC 详情抽屉（一键复制）、关联流量跳转（`/traffic/?entry=<id>`）、实时 SSE 与删除/改结论 |
+| `/agents/` | Agents | 查看内置与自定义子 Agent 定义（提示词、工具白名单、模型等）；内置徽标由 `/api/meta` 的 `builtin` 字段驱动 |
 | `/skills/` | 技能 | 查看可用 Skill 清单与说明 |
 | `/tools/` | 工具 | 查看当前注册的全部工具（含 MCP 动态工具）与 schema 说明 |
 | `/mcp/` | MCP | MCP 服务器管理：状态、延迟、错误、工具/Prompts 列表、重连、启用/禁用 |
@@ -367,8 +380,12 @@ export OXSY_BROWSER_BLOCK_PRIVATE=0
 
 # 5. 启动 Web 控制台（建议默认只监听 127.0.0.1）
 ./target/debug/oxsy web --host 127.0.0.1 --port 8787 --static-dir ./web/out
+
+# 可选：强制 Web 访问令牌（未配置时自动生成并写入 <OXSY_HOME>/web-token，0600，启动时打印一次）
+# 浏览器打开 http://127.0.0.1:8787/?token=<token> 登录后写入 HttpOnly Cookie（oxsy_token）
+./target/debug/oxsy web --host 127.0.0.1 --port 8787 --static-dir ./web/out --require-token
 ```
-在浏览器打开 **http://localhost:8787** 即可使用（WSL2 中运行时 Windows 浏览器直接访问 `localhost:8787` 即可）。
+在浏览器打开 **http://localhost:8787** 即可使用（WSL2 中运行时 Windows 浏览器直接访问 `localhost:8787` 即可）。默认仅监听回环地址；如需在局域网/远程访问，请加 `--require-token`（或设置 `OXSY_WEB_REQUIRE_TOKEN=1` / `OXSY_WEB_TOKEN`），否则绑定非回环地址时启动仅打印安全告警。
 
 ### 方式二：Windows 原生运行
 Windows 原生浏览器 sidecar 使用独立的 **`.venv-win`**（切勿指向 WSL 的 `browser/.venv`！）：
@@ -413,7 +430,9 @@ cd ..
 | `./target/debug/oxsy --model <MODEL> --max-turns 30` | 覆盖本次运行的模型与最大轮数（全局参数） |
 | `./target/debug/oxsy --coordinator` | 以纯调度 coordinator 模式运行 |
 | `./target/debug/oxsy --engagement-mode src` | 以 SRC 模式（逐路径安全评审，禁止后利用）运行；默认 `red_team` |
-| `./target/debug/oxsy web --port 8787 --host 127.0.0.1` | 启动 Web 服务（`--static-dir` 指定静态资源目录，默认 `./web/out`） |
+| `./target/debug/oxsy web --port 8787 --host 127.0.0.1` | 启动 Web 服务（`--static-dir` 指定静态资源目录，默认 `./web/out`；`--require-token` 强制 Web 访问令牌） |
+
+> **CLI 协作取消（Ctrl-C）**：REPL 与 `-p` headless 模式下按一次 Ctrl-C 会设置协作取消标志——停止当前模型流与子进程（如 bash 进程组）、保留已完成的会话历史并回到提示符（REPL）或标注 `interrupted` 后退出（`-p`），不会直接杀掉整个进程；REPL 提示符下 Ctrl-C 仅清空当前输入行。非交互 stdin 下的 `Ask` 权限审批一律 fail-closed 拒绝；交互 TTY 会在 stderr 提示 `[y] 一次 / [a] 本会话允许同类调用 / [N] 拒绝`。
 
 ---
 
@@ -442,6 +461,10 @@ cd ..
 | `OXSY_PROVIDER` | 自动 | 设为 `openai` 强制使用 OpenAI 兼容 provider，设 `anthropic` 强制使用 Anthropic 通道 |
 | `OPENAI_API_KEY` / `OPENAI_BASE_URL` | 无 | OpenAI 兼容端点独立 Key 与根地址（如 `https://api.openai.com/v1`），不回退 Anthropic 配置 |
 | `OXSY_CORS_ORIGINS` | 空（仅同源） | 允许跨源访问 Web API 的完整 Origin 白名单（逗号分隔）；未列出的跨源请求返回 403 |
+| `OXSY_WEB_TOKEN` | 无 | 可选 Web 访问令牌；设置后所有 `/api/*`（除 `/api/health*` 与 OPTIONS 预检）须携带令牌：`Authorization: Bearer` / `X-OXSY-Token` / `?token=`（或 `?access_token=`）/ `oxsy_token` Cookie，常量时间比较；未设置且 `<OXSY_HOME>/web-token` 不存在时保持兼容 |
+| `OXSY_WEB_REQUIRE_TOKEN` | 未设置 | 设为 `1`/`true`/`yes`/`on` 强制访问令牌（等价 `--require-token`）：无令牌时自动生成随机令牌并写入 `<OXSY_HOME>/web-token`（模式 0600），启动时打印一次；任意页面 `?token=` 认证成功会下发 `oxsy_token=<token>; HttpOnly; SameSite=Strict; Path=/` Cookie |
+| `OXSY_APPROVAL_TIMEOUT_SECS` | `120` | Web 交互式权限审批等待秒数（须为正整数，非正数回退默认值）；超时按拒绝处理且 `permission_resolved` 的 `decision` 为 `timeout` |
+| `OXSY_ALLOWED_CWD_ROOTS` | 空（仅服务启动目录子树） | 额外允许作为项目工作目录（`cwd`）的根目录（`;` 分隔；仍拒绝根目录/系统目录并以 canonicalize 防符号链接逃逸） |
 | `OXSY_LLM_MAX_RETRIES` | `4` | 单次模型请求最大重试次数（指数退避 + 抖动） |
 | `OXSY_LLM_RETRY_BASE_MS` / `OXSY_LLM_RETRY_MAX_MS` | `500` / `15000` | 重试退避起始与最大间隔（毫秒） |
 | `OXSY_LLM_RETRY_MID_STREAM` | `false` | 流式已输出部分内容后断连是否允许重试 |
@@ -517,14 +540,16 @@ cd ..
 
 渗透测试工具天然具有攻击性，本项目在默认配置下提供多层护栏，**请勿在未授权目标上关闭这些护栏**：
 
-- **授权范围与网络边界**：`OXSY_BROWSER_BLOCK_PRIVATE=true` 默认拦截私网/回环地址，云元数据地址 `169.254.0.0/16` 默认拦截（`block_private=0` 也不会放行；仅显式 `OXSY_BROWSER_ALLOW_METADATA=true` 可解除，请勿在真实云主机上开启）；仅对已授权的本地/内网靶场才应设置 `OXSY_BROWSER_BLOCK_PRIVATE=0`。`web_fetch` 的远程 reader 兜底自动跳过 localhost 与内网 IP（当前判断基于主机名字符串，非完整 DNS 解析）。
+- **授权范围（Scope）硬门**：项目可配置 `ScopePolicy`（`domains` / `exclude_domains` / `cidrs` / `ports` / `allow_ip_direct`，会话级 `SessionMeta.scope` 可覆盖），启用后对 `browser`（navigate/new_tab/download）、`web_fetch`（初始 URL、逐跳重定向、图片 URL 与兜底）、`traffic_replay`（单次与 batch、逐跳重定向）、`bash`（命令 URL 预检 + 本地捕获代理 HTTP/CONNECT 逐请求校验）与 `js_analyze` 远程抓取执行 `out of scope` 拦截；子 Agent 自动继承且模型不可篡改。详见「项目 / 会话授权范围（Scope）」。**bash 残余风险**：命令文本预检只识别字面 `http(s)://` URL，变量拼接/base64/脚本内生成 URL、非 HTTP 协议、原始套接字或 `--noproxy` 直连可绕过文本与代理层约束；高安全场景请勿向不可信任务开放 `bash`，并配合网络层 egress 控制。
+- **授权范围与网络边界**：`OXSY_BROWSER_BLOCK_PRIVATE=true` 默认拦截私网/回环地址，云元数据地址 `169.254.0.0/16` 默认拦截（`block_private=0` 也不会放行；仅显式 `OXSY_BROWSER_ALLOW_METADATA=true` 可解除，请勿在真实云主机上开启）；仅对已授权的本地/内网靶场才应设置 `OXSY_BROWSER_BLOCK_PRIVATE=0`。`web_fetch` 的远程 reader 兜底自动跳过 localhost 与内网 IP（当前判断基于主机名字符串与策略，非完整 DNS 解析）。
 - **Replay 重定向逐跳校验**：`traffic_replay` 的 HTTP 引擎对每一跳重定向重新执行 URL 策略校验，防止通过 302 跳转绕过私网限制；浏览器引擎禁止自动重定向。
 - **域名白/黑名单**：`OXSY_BROWSER_ALLOW_DOMAINS` / `OXSY_BROWSER_BLOCK_DOMAINS` 在工具层限制浏览器可访问域名。
-- **权限与 Hooks**：`default` / `acceptEdits` / `plan` / `bypassPermissions` / `dontAsk` 五种权限模式；文件工具权限按 cwd canonicalize（含 symlink 解析），`glob`/`grep` 继承 `read(...)` deny；支持 PreToolUse / PostToolUse Hooks。
+- **权限与 Hooks**：`default` / `acceptEdits` / `plan` / `bypassPermissions` / `dontAsk` 五种权限模式；文件工具权限按 cwd canonicalize（含 symlink 解析），`glob`/`grep` 继承 `read(...)` deny；支持 PreToolUse / PostToolUse Hooks。**交互式权限审批闭环**：`Ask` 决策在 Web 端发布 SSE `permission_request`（`request_id` / `tool_name` / `reason` / `summary` / `expires_at_ms`）并在会话事件流等待 `POST /api/sessions/{id}/permission`（`{"request_id","decision":"allow"|"allow_session"|"deny"}`；200 成功 / 400 参数错 / 404 未知请求或跨会话 / 409 过期或已解决），解决后发布 `permission_resolved`（`decision`: `allow` / `allow_session` / `deny` / `timeout` / `cancelled`），等待超时由 `OXSY_APPROVAL_TIMEOUT_SECS`（默认 120s）控制并拒绝该调用，`allow_session` 记住「工具 + 归一化 subject」供本会话同类调用自动放行；前端对话页显示权限审批卡片队列（`permission-approval-card`，允许一次 / 本会话允许 / 拒绝，双击防重复提交）。CLI 交互 TTY 在 stderr 提示 `y` 一次 / `a` 本会话 / 其他拒绝，非 TTY 立即 fail-closed 拒绝。`bypassPermissions` 不触发审批（deny 规则仍优先）。
 - **敏感凭据与脱敏**：`sensitive_data` / `OXSY_SECRET_*` 注入浏览器表单而不落盘；工具输出与流量视图自动脱敏敏感头；`bash` 默认过滤敏感环境变量。
 - **Web 控制台边界**：移除宽松 CORS，默认仅允许同源访问（`OXSY_CORS_ORIGINS` 显式白名单）；`GET /api` 等未知 API 返回 JSON 404；附件上传拒绝 HTML/SVG/JS 等主动内容类型，下载强制 `nosniff` 与 `Content-Security-Policy: sandbox`；附件响应不暴露本机路径。
 - **提示词与配置文件**：`CLAUDE.md` 的 `@include` 仅允许 cwd 或 `~/.0xsy` 内文件，越界与 symlink 逃逸拒绝。
-- **控制台访问控制**：Web 控制台**未内置账号体系**，默认应只监听 `127.0.0.1`；如需远程访问，请置于受控网络与反向代理鉴权之后，切勿直接暴露到公网。
+- **导出与流式加固**：`curl` / `python` 导出遇到 `body_truncated` / `body_partial` / `body_unavailable` 请求或响应时在首部加 `# WARNING:` 注释；base64 请求体解码失败时省略请求体并加 `# WARNING:`/`# NOTE:`（不再把 base64 文本当请求体发送）；`/api/traffic/stream` 广播 `Lagged` 时丢弃过期缓冲并发送 `clear` + 全量 `update` 重同步，客户端断开时立即退出转发任务。
+- **控制台访问控制与访问令牌**：Web 控制台**未内置账号体系**，默认应只监听 `127.0.0.1`；可选令牌认证：设置 `OXSY_WEB_TOKEN` 或写入 `<OXSY_HOME>/web-token` 即对所有 `/api/*`（`/api/health*` 与 OPTIONS 预检豁免）生效，`--require-token` / `OXSY_WEB_REQUIRE_TOKEN=1` 为强制模式（缺省时自动生成随机令牌写入 `<OXSY_HOME>/web-token`（0600）并在启动时打印一次）。令牌可通过 `Authorization: Bearer <token>`、`X-OXSY-Token`、`?token=`（或 `?access_token=`）或 `oxsy_token` Cookie 提交；在任意页面（如 `/?token=<token>` 或 `/api/meta?token=<token>`）用有效 `?token=` 认证成功会下发 `Set-Cookie: oxsy_token=<token>; HttpOnly; SameSite=Strict; Path=/`，后续同源请求自动携带。绑定非回环地址且无令牌时启动**仅打印告警不阻止**；远程访问仍建议置于受控网络与反向代理鉴权之后，切勿直接暴露到公网。
 - **数据隔离**：项目间会话、漏洞、流量、站点地图、任务与记忆按 `project_id` 隔离；删除项目支持 `force`（证据转未归属）与 `purge`（物理删除）两档语义。
 
 ---
@@ -543,23 +568,26 @@ cd ..
 │   ├── plan.rs / topology.rs     # 会话任务计划与网络/攻击拓扑（解析、校验、原子落盘 <session_id>.plan.json / .topology.json）
 │   ├── blackboard.rs             # 会话共享黑板（按 key upsert 条目、version/author、并发锁、<session_id>.blackboard.json）
 │   ├── engagement.rs             # 工作模式枚举 EngagementMode（red_team / src，解析与 serde）
+│   ├── scope.rs                  # 项目/会话授权范围硬门 ScopePolicy（域名/排除域名/CIDR/端口/裸IP 开关、URL 与 bash 命令校验）
 │   ├── coverage.rs               # SRC 路径覆盖台账（风险排序、claim/租约、mark 校验、<session_id>.coverage.json）
 │   ├── session.rs / session_meta.rs  # 会话持久化（原子写）、元数据（标题、cwd、project_id）与迁移
 │   ├── core/                     # Agent 主循环 (agent_loop)、AgentContext、事件定义、工具编排
-│   ├── tools/                    # 24 个内置工具实现、Tool trait、ToolRegistry、orchestrator
-│   ├── agents/                   # 子 Agent 定义解析、注册表与运行时（派生上下文、后台任务）
+│   ├── tools/                    # 25 个内置工具实现（含 js_analyze）、Tool trait、ToolRegistry、orchestrator
+│   ├── agents/                   # 子 Agent 定义解析、注册表（general-purpose/explore/research/recon）与运行时（派生上下文、报告防伪造包装）
 │   ├── skills/                   # Skill 定义、注册表（内置 + 文件目录）与展开/斜杠命令
 │   ├── mcp/                      # MCP 客户端（stdio + Streamable HTTP）、连接池管理、工具桥接
 │   ├── providers/                # Anthropic 客户端 (llm.rs)、OpenAI 客户端 (openai.rs)、模型目录与重试
-│   ├── context/                  # Token 估算、microcompact、自动 compact 压缩
-│   ├── prompts/                  # 静态/动态系统提示词组装
+│   ├── context/                  # Token 估算、microcompact、自动 compact 压缩（9 段渗透摘要 + 保留尾部原文段 + transcript 回读）
+│   ├── prompts/                  # 静态/动态系统提示词组装（授权渗透身份、主/Worker 分流、去重）
+│   ├── jsintel/                  # JS 攻击面情报引擎（eval 常量/模板/baseURL 推断与 chunk 映射、fingerprint、secrets 掩码、config）
+│   ├── cli/                      # 交互 REPL / -p headless、CtrlCWatcher 协作取消与 TTY 权限审批 CliPrompter
 │   ├── browser/                  # BrowserPool、BrowserManager、sidecar stdio JSON-RPC 客户端、URL 策略
 │   ├── traffic/                  # TrafficStore、Repeater 重放引擎、HAR/cURL/Python 导出
 │   ├── search/                   # web_search 多源引擎、查询解析、RRF 排序、熔断器、6 个 provider
 │   ├── fetch/                    # web_fetch 抓取瀑布、HTML 提取、BM25、缓存、站点解析与浏览器兜底
 │   ├── sitemap/                  # 路径路线图：JS 端点提取、URL 归一、索引/配额/落盘、site_map 工具、HTTP/SSE 路由
 │   ├── web/                      # axum Web 服务：REST API、SSE、会话 supervisor、流量/漏洞/浏览器/MCP/任务/用量接口
-│   ├── permissions.rs / hooks.rs / memory.rs / memory_auto.rs / tasks.rs / attachments.rs
+│   ├── permissions.rs / hooks.rs / memory.rs / memory_auto.rs / tasks.rs / attachments.rs  # permissions.rs 含 ApprovalBroker（交互审批挂起/超时/allow_session）
 │   └── ...
 ├── browser/
 │   ├── pyproject.toml / uv.lock   # Python 依赖锁定（browser-use==0.13.14 等）
@@ -570,11 +598,13 @@ cd ..
 │   ├── smoke_test_input.py       # 人机接管粘贴/按键输入专项测试（31 项）
 │   └── smoke_test_view.py        # 浏览器实时画面 view RPC 专项测试（99 项：mock 70 + 真 Chrome 29）
 ├── web/
-│   ├── src/                      # Next.js 16 App Router 源码（shadcn/ui 组件、页面与 SSE 流逻辑）
+│   ├── src/                      # Next.js 16 App Router 源码（shadcn/ui 组件、页面与 SSE 流逻辑、路径图 JS 情报视图、权限审批卡片）
 │   └── out/                      # 已预构建好的静态前端（oxsy web 默认直接伺服）
-├── scripts/                      # API/UI E2E、多 Agent 隔离测试、mock 网关与本地靶场站点等工具脚本
+├── scripts/                      # API/UI E2E、多 Agent 隔离测试、mock 网关、本地靶场站点与 js_intel_e2e.py 攻击面测绘验收
 ├── docs/screenshots/             # README 展示的真实控制台截图
 ├── 开发设计文档.md                # 完整开发设计文档（架构、接口、提示词、配置、实测记录）
+├── 攻击面测绘施工方案.md          # 攻击面测绘与 JS 强化施工规格书（Scope/jsintel/js_analyze/batch/recon/Skill）
+├── 提示词体系强化方案.md          # 提示词体系强化方案（身份/分流/防注入/压缩摘要/辅助小模型）
 ├── 搜索能力增强方案.md            # 联网搜索与网页抓取子系统施工规格书
 ├── 路线图方案.md                  # 浏览器 JS URL 路径路线图与 AI 思维链图方案
 ├── 项目化改造方案.md              # 项目化工作区改造方案
@@ -586,7 +616,7 @@ cd ..
 ## 测试与验收
 
 ```bash
-# 1. Rust 全量单元与集成测试（全部离线 mock 不依赖外网；测试数量随修复迭代变化，以本次实际运行结果为准；当前 1324 lib + 4 bin = 1328 全绿（上一轮基线 1179 lib + 4 bin））
+# 1. Rust 全量单元与集成测试（全部离线 mock 不依赖外网；当前主干实际运行：1443 lib + 5 bin = 1448 全绿（上一轮基线 1324 lib + 4 bin = 1328；本批次新增 Scope 硬门 / jsintel / js_analyze / traffic_replay batch / recon / js-attack-surface / 权限审批 / 令牌 / CLI Ctrl-C / 提示词强化与压缩升级测试））
 cargo test
 
 # 2. Sidecar Python 冒烟测试（Linux/WSL，需先 uv sync）
@@ -603,7 +633,7 @@ cd ..
 cd web && npm ci && npm run typecheck && npm run lint
 ```
 
-`scripts/` 下提供的独立验收脚本（Python 3 标准库或项目 `.venv` 内 Playwright）。以下需要访问后端的 API/E2E 脚本（`api_e2e_suite.py`、`wave123_e2e_suite.py`、`tab_isolation_e2e.py`、`search_e2e.py`、`sitemap_view_e2e.py`）在创建会话前会先 `GET /api/projects` 取得默认/首个项目 id（没有项目时创建临时项目），再带 `project_id` 调用 `POST /api/sessions`，以兼容当前后端契约；除自带临时实例的脚本外需先启动可用的 `oxsy web`：
+`scripts/` 下提供的独立验收脚本（Python 3 标准库或项目 `.venv` 内 Playwright）。以下需要访问后端的 API/E2E 脚本（`api_e2e_suite.py`、`wave123_e2e_suite.py`、`tab_isolation_e2e.py`、`search_e2e.py`、`sitemap_view_e2e.py`）在创建会话前会先 `GET /api/projects` 取得默认/首个项目 id（没有项目时创建临时项目），再带 `project_id` 调用 `POST /api/sessions`，以兼容当前后端契约；`js_intel_e2e.py` 与 `sitemap_view_e2e.py` 等自带隔离实例的脚本会自起临时 `OXSY_HOME` + 随机回环端口，不触碰线上 18080 与 `~/.0xsy`；其余脚本需先启动可用的 `oxsy web`：
 
 | 脚本 | 用途与运行方式 |
 |---|---|
@@ -616,6 +646,7 @@ cd web && npm ci && npm run typecheck && npm run lint
 | `scripts/test_site_server.py` | 本地实验靶场 HTTP 站点（表单、下载、跳转、大响应等），支持 `--self-test` |
 | `scripts/search_e2e.py` | 联网搜索/抓取验收：`--self-test` 离线自检、`--mock` 本地模拟全链路、`--real` 公网免 Key 真实源验收（支持 `--binary` 指定二进制） |
 | `scripts/sitemap_view_e2e.py` | 地址栏/标签页与 JS 路径路线图隔离端到端验收（WSL 自起独立 `OXSY_HOME` + 随机端口临时实例与本地靶站，真实 Chrome 验证路线图接口与 AI `site_map` 工具；`--skip-ai` 可跳过模型调用） |
+| `scripts/js_intel_e2e.py` | **Wave 3 C2 攻击面测绘本地 mock 靶站 E2E 验收**（Python 标准库 + 可选 Playwright）：自起隔离 `OXSY_HOME` 临时目录 + 随机端口 `oxsy web` + mock 靶站（HTML/webpack runtime `__webpack_require__.u`/业务 JS/懒加载 chunk/inline/`/prod-api` 接口/401/soft-404）+ 脚本化 mock LLM 网关，真实 API 验证 6 个场景——① Scope 硬门（`browser`/`web_fetch`/`traffic_replay` 拦截 scope 外域名 `localhost` 与未授权端口且零请求到达越界服务）；② `js_analyze` 提取 `<script src>` 与懒加载 chunk 端点、baseURL 拼接 `/prod-api/system/user/list` 写路径图、`site_map` `category_tag` 过滤、黑板 `intel:*` 与拓扑；③ `intel:secrets` 与摘要只出现 `LTAI****` 掩码，`.blackboard.json` 与 js_analyze 产物 grep 不到完整密钥；④ `traffic_replay batch` 无 scope 拒绝、配置 scope 后按 `rate_per_sec` 限速（5 路径@5/s 实测跨度 0.80s）并标 soft-404；⑤ SRC 模式 `POST` 与 `;.` 绕过路径被拒且零请求发出（红队未开 `allow_bypass` 同样拒绝）；⑥ 前端「JS 情报」Tab（静态产物标记 + 隔离实例 HTTP + Playwright 渲染技术栈/掩码凭据/配置/子域名、390px 浅色无横向溢出、凭据→`/traffic/?entry=<id>` 跳转）。运行：`python3 scripts/js_intel_e2e.py --binary /root/oxsy-target-main/debug/oxsy [--static-dir web/out] [--only preflight,scope,js,batch,src,ui] [--ui-mode auto|http|playwright|skip] [--playwright-python browser/.venv/bin/python] [--keep-tmp] [--json-report path]`；默认 72 项检查全 PASS、退出码 0 表示通过（SKIP 不算失败，FAIL/启动错误返回非 0），结束自动清理子进程与临时目录 |
 | `scripts/win_smoke_setup.ps1` | Windows 原生 sidecar 环境一键准备与冒烟测试脚本 |
 
 ---
@@ -647,6 +678,8 @@ cd web && npm ci && npm run typecheck && npm run lint
 - [x] 后台子 Agent 实时状态（`session_id`、运行中累计轮次/Tokens、部分 transcript、`task_output` 实时字段）、任务详情 Agent 专属展示与 SubagentSheet 部分 transcript 轮询、当前项目文件浏览 `/files/`（路径穿越/符号链接逃逸防护）、长期记忆多目标提醒
 - [x] Agent 流量接入流量库（`TrafficStore::record_exchange`、`web_fetch` 录制、`bash`/skill shell 本地捕获代理、`source` 精确过滤与 HAR `_source`/`_owner`、站点地图仅摄取 Agent Document）与前端流式渲染/投屏性能优化（SSE delta 50ms 合批、memo 化、Markdown 节流、投屏丢帧与隐藏暂停）
 - [x] 双模式工作流：红队模式（默认，完整利用与后渗透）与 SRC 模式（逐路径安全评审：`coverage` 覆盖台账 + 风险排序 claim/租约 + 非破坏性 PoC 红线 + 全覆盖报告，`--engagement-mode` / `OXSY_ENGAGEMENT_MODE` / 会话级 `mode` 与前端模式选择/徽章）
+- [x] 攻击面测绘与 JS 强化批次：项目/会话 Scope 硬门（browser/web_fetch/bash+proxy/traffic_replay/js_analyze）、jsintel 引擎、`js_analyze`（第 25 个内置工具，三类来源/写出路径图/黑板/拓扑/掩码）、`traffic_replay batch`（scope 前置/限速/soft-404/SRC 约束）、`site_map category_tag`、`recon` 子 Agent（无 bash 白名单）、`js-attack-surface` Skill、路径图「JS 情报」视图 + 端点语义标签筛选 + 流量 `?entry=` 定位
+- [x] 提示词体系强化（授权渗透身份统一、主/Worker 分流、子 Agent 报告防伪造框架、9 段压缩摘要 + 保留原文段 + transcript 回读、辅助小模型防执行）与剩余安全项（Web SSE + CLI TTY 权限审批闭环、`--require-token` / `OXSY_WEB_REQUIRE_TOKEN` / `web-token` 与 `?token=` Cookie 登录、CLI Ctrl-C 协作取消、导出 `# WARNING` 与 traffic/stream Lagged 重同步加固）
 - [ ] 路线图思维链完整图模式（`ThoughtNode` 思考气泡 / `AgentActionNode` / 推理连线 / 时间回放）、SourceMap 源码还原与路径字典导出
 - [ ] 渗透实战深度扩展（抓包规则引擎、自动化 payload 联动、漏洞报告导出与复测对比）
 

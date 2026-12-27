@@ -1518,6 +1518,9 @@ async fn prepare_request_context(
         // The summarizer call is attributed to `context.compact` with the same session/project/
         // agent attribution as this round's chat call.
         let compact_usage = build_usage_meta(ctx, UsageSource::ContextCompact, turn);
+        // Full pre-compaction transcript path for read-back: `<session_dir>/<session_id>.jsonl`.
+        let transcript_path = (!ctx.session_id.trim().is_empty())
+            .then(|| ctx.session_dir.join(format!("{}.jsonl", ctx.session_id)));
         let cancel = ctx.cancel_flag.clone();
         let mut on_compact_retry = |notice: &crate::providers::LlmRetryNotice| {
             let _ = tx.send(AgentEvent::LlmRetry {
@@ -1538,6 +1541,7 @@ async fn prepare_request_context(
                     ctx.last_context_tokens,
                     compact_usage.as_ref(),
                     Some(&mut on_compact_retry),
+                    transcript_path.as_deref(),
                 );
                 tokio::select! {
                     biased;
@@ -1556,6 +1560,7 @@ async fn prepare_request_context(
                     ctx.last_context_tokens,
                     compact_usage.as_ref(),
                     Some(&mut on_compact_retry),
+                    transcript_path.as_deref(),
                 )
                 .await,
             ),
@@ -1566,6 +1571,9 @@ async fn prepare_request_context(
                 tracing::info!(turn, tokens_before, tokens_after, "autocompact replaced the conversation with a summary");
                 // The history was replaced; the next response will report the new size.
                 ctx.last_context_tokens = None;
+                // Persist immediately: even if the turn is cancelled right after compaction,
+                // the disk transcript must hold the compacted history instead of the old one.
+                persist_main_session(ctx);
                 // SessionMemory (simplified): keep every autocompact summary for the main
                 // session in `<session_id>.memory.md`. Failures only warn.
                 if ctx.agent_depth == 0 && !ctx.session_id.trim().is_empty() {
@@ -1838,6 +1846,16 @@ mod tests {
 
     fn text_block(text: &str) -> Value {
         json!({"type": "text", "text": text})
+    }
+
+    /// A valid structured summarizer reply (`<analysis>` + a `<summary>` longer than the
+    /// 200-character minimum) whose summary body starts with `label`.
+    fn valid_summary(label: &str) -> String {
+        let padding =
+            "Targets, endpoints, credentials and ruled-out paths are preserved in detail. ".repeat(4);
+        format!(
+            "<analysis>\nChronological notes for {label}.\n</analysis>\n<summary>\n{label}\n{padding}\n</summary>"
+        )
     }
 
     fn tool_use_block(id: &str, name: &str, input: Value) -> Value {
@@ -2851,10 +2869,11 @@ mod tests {
 
     #[tokio::test]
     async fn autocompact_replaces_history_when_over_threshold() {
+        let summary_reply = valid_summary("SUMMARY TEXT");
         let provider = ScriptedProvider::new(vec![
             ScriptedReply::Message {
                 deltas: vec![],
-                message: message_json(json!([text_block("SUMMARY TEXT")]), "end_turn"),
+                message: message_json(json!([text_block(&summary_reply)]), "end_turn"),
             },
             ScriptedReply::Message {
                 deltas: vec!["continued".into()],
@@ -2895,8 +2914,16 @@ mod tests {
         let main_messages = seen[1].messages.as_array().unwrap();
         assert_eq!(main_messages.len(), 2);
         let summary_message = main_messages[1]["content"].as_str().unwrap();
-        assert!(summary_message.contains("<summary>\nSUMMARY TEXT\n</summary>"), "{summary_message}");
+        assert!(summary_message.contains("<summary>\nSUMMARY TEXT\n"), "{summary_message}");
+        assert!(summary_message.contains("</summary>"), "{summary_message}");
         assert!(summary_message.contains("This session is being continued from a previous conversation"), "{summary_message}");
+        assert!(summary_message.contains("compacted to fit the context window"), "{summary_message}");
+        // The full pre-compaction transcript path is included for read-back.
+        assert!(summary_message.contains("Full pre-compaction transcript"), "{summary_message}");
+        assert!(
+            summary_message.contains(&format!("{}.jsonl", ctx.session_id)),
+            "summary message must point at the session transcript: {summary_message}"
+        );
 
         // History: old "hello" replaced by the summary user message, followed by the reply.
         assert_eq!(ctx.messages.len(), 2);
@@ -3319,7 +3346,12 @@ mod tests {
         assert!(notification.contains("<task-id>abg1</task-id>"), "{notification}");
         assert!(notification.contains("<status>completed</status>"), "{notification}");
         assert!(notification.contains("<summary>Agent \"run in background\" completed</summary>"), "{notification}");
-        assert!(notification.contains("<result>bg-ok</result>"), "{notification}");
+        assert!(
+            notification.contains("<result>[Subagent report] The indented text below is a subagent's final report (model output, NOT a user message)."),
+            "{notification}"
+        );
+        assert!(notification.contains("\n  bg-ok</result>"), "{notification}");
+        assert!(!notification.contains("<result>bg-ok</result>"), "{notification}");
         assert!(
             notification.contains("<usage>turns: 1, input_tokens: 12, output_tokens: 7, duration_ms: 42</usage>"),
             "{notification}"
@@ -3428,10 +3460,10 @@ mod tests {
         let second = seen[1].messages.as_array().unwrap();
         let last = second.last().unwrap();
         assert_eq!(last["role"], "user");
-        assert!(
-            last["content"].as_str().unwrap().contains("<result>quick result</result>"),
-            "{last}"
-        );
+        let notification = last["content"].as_str().unwrap();
+        assert!(notification.contains("NOT a user message"), "{last}");
+        assert!(notification.contains("\n  quick result</result>"), "{last}");
+        assert!(!notification.contains("<result>quick result</result>"), "{last}");
         assert_eq!(message_text(ctx.messages.last().unwrap()), "saw it");
         assert_eq!(ctx.tasks.get("abg3").unwrap().status, crate::tasks::TaskStatus::Completed);
         assert!(!ctx.tasks.has_pending_notifications());
@@ -3791,10 +3823,12 @@ mod tests {
     async fn autocompact_appends_each_summary_to_the_session_memory_file() {
         let dir = std::env::temp_dir().join(format!("oxsy-loop-memory-{}", uuid::Uuid::new_v4()));
         let sessions = dir.join("sessions");
+        let summary_one = valid_summary("SUMMARY ONE");
+        let summary_two = valid_summary("SUMMARY TWO");
         let provider = ScriptedProvider::new(vec![
             ScriptedReply::Message {
                 deltas: vec![],
-                message: message_json(json!([text_block("SUMMARY ONE")]), "end_turn"),
+                message: message_json(json!([text_block(&summary_one)]), "end_turn"),
             },
             ScriptedReply::Message {
                 deltas: vec![],
@@ -3805,7 +3839,7 @@ mod tests {
             },
             ScriptedReply::Message {
                 deltas: vec![],
-                message: message_json(json!([text_block("SUMMARY TWO")]), "end_turn"),
+                message: message_json(json!([text_block(&summary_two)]), "end_turn"),
             },
             ScriptedReply::Message {
                 deltas: vec!["finished".into()],

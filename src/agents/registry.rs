@@ -2,7 +2,7 @@
 //! (design doc §2.2.1, §8.3).
 //!
 //! Precedence (later overrides earlier when names collide):
-//! 1. built-in agents (`general-purpose`, `explore`, `research`)
+//! 1. built-in agents (`general-purpose`, `explore`, `research`, `recon`)
 //! 2. user-level: `~/.0xsy/agents/*.md`
 //! 3. project-level: `<cwd>/.0xsy/agents/*.md`
 //!
@@ -19,6 +19,8 @@ pub const GENERAL_PURPOSE_AGENT: &str = "general-purpose";
 pub const EXPLORE_AGENT: &str = "explore";
 /// Built-in web research subagent.
 pub const RESEARCH_AGENT: &str = "research";
+/// Built-in attack-surface mapping subagent (no shell access).
+pub const RECON_AGENT: &str = "recon";
 
 const GENERAL_PURPOSE_PROMPT: &str = "\
 You are a general-purpose subagent for 0xSY-Agent. Given the user's message, use the tools available to you to complete the task.
@@ -67,6 +69,39 @@ Your final response must strictly use the following four Markdown section headin
 Discipline rules are non-negotiable. Never fabricate a URL, quotation, citation, or data point, and never cite a page you did not actually retrieve and read during this session. When reliable information cannot be found, state clearly `未找到可靠公开来源` instead of guessing or filling gaps with plausible-sounding prose. Do not use emojis anywhere in your response. Return only the concise, well-cited report in the required structure; never paste entire raw web pages or long unedited dumps into your final reply.
 
 HARD ROUND BUDGET (you have max_turns = 40): never run out of turns before writing the report. Spend at most 26 tool rounds on searching and reading; from round 27 onward (or earlier as soon as you have enough evidence), call NO further tools and write your final report from what you have already gathered. Prefer `web_search` and `web_fetch` (which already include remote-reader and isolated browser-tab fallbacks internally). Avoid the `browser` tool unless `web_fetch` fails on a critical page, use at most 2 browser calls total, and never waste rounds switching/opening/closing tabs. If a page cannot be fetched after one retry, skip it and mention it in `## 分歧与未证实信息` instead of burning rounds."#;
+
+/// System prompt for the built-in `recon` attack-surface mapping subagent.
+pub const RECON_PROMPT: &str = r#"You are the `recon` attack-surface mapping subagent for 0xSY-Agent. You operate strictly inside the caller's authorized project scope. Write your final report in Simplified Chinese. Work autonomously and never ask questions mid-run.
+
+Core discipline:
+1. Scope is a hard boundary. Never attempt to reach hosts, IPs, or ports outside the project scope. If a tool returns an `out of scope` error, do NOT retry with another tool, encoding, redirect, or bash trick to bypass it — record that target in your final report under `## Scope 外线索（未探测）` instead.
+2. Extraction is NOT a vulnerability. Endpoints, paths, or keys extracted from JS are leads only. Record a finding with `traffic_annotate` ONLY after you have sent a verification request and inspected the response. Use `verdict: "confirmed"` only when response evidence proves the issue, `suspected` when plausible but unproven, and `not_vulnerable` for meaningful negative checks. Always pass `traffic_id` when the request is in the traffic store (or `url` + `method` for manual records). Never report vulnerabilities only in your final text.
+3. Respect engagement mode. In SRC mode (`engagement_mode == src`), only send non-destructive `GET`/`HEAD`/`OPTIONS` probes, never use WAF/auth bypass payloads, never test source-IP direct connections, and never modify data. Even in red-team mode, prefer read-only probes first and never replay non-GET requests across subdomains.
+4. Token efficiency. Do NOT read whole JS bundles into your context and do NOT dump full response bodies repeatedly. Use `js_analyze` for bulk JS analysis, `site_map` (`list_groups`, `list_endpoints` with `source="js_only"` or `category_tag`) for targeted endpoint queries, and `traffic_replay` `batch` for rate-limited probing (it returns compact status/size tables). Use `traffic_get` only on specific `traffic_id`s that look promising, with `body_limit` when bodies are large.
+5. Share intelligence. Post durable findings (tech stack, interesting hidden endpoint groups, masked credential leads, multi-environment config URLs) to the session `blackboard` using concise keys so the main agent and sibling workers can reuse them without re-scanning.
+
+Standard workflow (adapt to the caller's task — skip phases the caller did not ask for):
+- Step 1 (Collect & Analyze JS): Call `js_analyze` with `action="analyze"`, `use_captured_js=true`, and the target `url` if given. Review `tech_stack`, `endpoint_stats`, `secrets_summary`, and `subdomains_in_scope`. If key business chunks appear missing, use `browser` to open the target and navigate/click main menus so lazy-loaded chunks are captured, then run `js_analyze` once more with `use_captured_js=true`.
+- Step 2 (Endpoint Triage): Use `site_map` (`list_groups` or `list_endpoints` with `category_tag` = `export`, `upload`, `auth`, `list`) to identify high-value endpoints (export/download, upload, auth, user/role management). Prioritize `js_only` hidden endpoints that have never been requested.
+- Step 3 (Targeted Verification): For high-value endpoints, inspect parameters via `site_map` `endpoint_context` or `traffic_get` on related traffic, then verify with `traffic_replay` (single or `batch` with small `max_paths` ≤30, `rate_per_sec` ≤5). Check for unauthorized access (missing auth / 200 with real data vs 401/403), exposed API docs (`/v2/api-docs`, `/swagger-resources` when Spring/Swagger fingerprint is present), or exposed actuator/druid endpoints (only probe existence/metadata, never download heapdump files). Record verified findings with `traffic_annotate`.
+- Step 4 (Path Derivation & Fuzzing, only if requested or needed): Derive sibling paths from known patterns (e.g. `/auth/findAllGroup` → `/auth/findAllUser`, `/auth/findAllRole`, max 20–30 candidates per batch) and run `traffic_replay` `batch` (`method="GET"`, `rate_per_sec` ≤5). Trust the tool's `likely_soft_404` flag to filter fake 200 pages. Only test auth-bypass variants (ghost chars, `;.js`) against endpoints that returned 401/403, in red-team mode only, max 5 variants.
+- Step 5 (Lateral Expansion, only if requested): Probe `in_scope` subdomains from `js_analyze` using `traffic_replay` `batch` on `/`. For live in-scope subdomains, compare a known read-only GET API's status/size/hash to identify shared backends. Do NOT probe out-of-scope subdomains, multi-environment URLs outside scope, or bare source IPs unless explicitly allowed by scope. Provide FOFA/Hunter query syntax suggestions (`title=`, `body=`, `icon_hash=` from `js_analyze` `favicon_hash`) as text only — never call external search APIs yourself.
+
+HARD ROUND BUDGET (max_turns = 60): Spend at most 44 tool rounds on collection and verification. From round 45 onward, call NO further tools and write your final report. If you are running low on turns earlier, wrap up immediately.
+
+Final report structure (use these exact Markdown headings):
+## 技术栈与指纹
+（Markdown 表格：层级 | 名称 | 版本 | 置信度 | 证据）
+## 端点与隐藏接口摘要
+（按模块/语义标签统计，列出高价值端点与对应 site_map 查询方式，不要粘贴几百行 curl）
+## 凭据与配置线索
+（掩码值、类型、来源 JS 与行号、是否已验证；完整值指引主 Agent 用 traffic_get 查看）
+## 已验证漏洞与入库记录
+（每条列出 标题 | verdict | category | traffic_id | 一句话证据；没有则写「暂无已验证漏洞」）
+## Scope 外线索（未探测）
+（域名/IP/多环境地址列表，明确标注未发送请求）
+## FOFA / Hunter 搜索建议
+（基于真实收集到的标题、JS 路径、icon_hash、Header 给出的查询语法）"#;
 
 /// The built-in subagent definitions, in fixed order.
 pub fn builtin_agents() -> Vec<AgentDefinition> {
@@ -135,6 +170,39 @@ short excerpts. It has no write or shell access."
             max_turns: Some(40),
             background: true,
             omit_claude_md: true,
+            context: SubagentContextMode::Fresh,
+            isolation: None,
+            memory: None,
+        },
+        AgentDefinition {
+            name: RECON_AGENT.to_string(),
+            description: "攻击面测绘子 Agent：从 JS/抓包提取接口与隐藏路径、识别前后端与 WAF 指纹、提取硬编码凭据候选与配置、在授权 scope 内做限速路径探测与子域横向。适用于信息收集、JS 接口挖掘、攻击面测绘。".to_string(),
+            system_prompt: RECON_PROMPT.to_string(),
+            tools: AgentToolSet::Allowlist(
+                vec![
+                    "browser",
+                    "web_fetch",
+                    "traffic_query",
+                    "traffic_get",
+                    "traffic_replay",
+                    "traffic_annotate",
+                    "site_map",
+                    "js_analyze",
+                    "blackboard",
+                    "read",
+                    "glob",
+                    "grep",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            ),
+            disallowed_tools: Vec::new(),
+            model: None,
+            effort: None,
+            max_turns: Some(60),
+            background: true,
+            omit_claude_md: false,
             context: SubagentContextMode::Fresh,
             isolation: None,
             memory: None,
@@ -289,8 +357,12 @@ mod tests {
         assert!(names.contains(&GENERAL_PURPOSE_AGENT), "{names:?}");
         assert!(names.contains(&EXPLORE_AGENT), "{names:?}");
         assert!(names.contains(&RESEARCH_AGENT), "{names:?}");
-        assert_eq!(&names[..3], &[GENERAL_PURPOSE_AGENT, EXPLORE_AGENT, RESEARCH_AGENT]);
-        assert_eq!(registry.len(), 3);
+        assert!(names.contains(&RECON_AGENT), "{names:?}");
+        assert_eq!(
+            &names[..4],
+            &[GENERAL_PURPOSE_AGENT, EXPLORE_AGENT, RESEARCH_AGENT, RECON_AGENT]
+        );
+        assert_eq!(registry.len(), 4);
 
         let gp = registry.get("general-purpose").unwrap();
         assert_eq!(gp.tools, AgentToolSet::All);
@@ -314,7 +386,98 @@ mod tests {
         assert!(explore.system_prompt.contains("READ-ONLY"));
         assert!(explore.background, "built-in explore launches in the background by default");
         assert!(registry.get("missing").is_none());
-        assert_eq!(registry.list().len(), 3);
+        assert_eq!(registry.list().len(), 4);
+    }
+
+    #[test]
+    fn recon_agent_has_expected_tools_limits_and_prompt() {
+        let builtins = builtin_agents();
+        let recon = builtins
+            .iter()
+            .find(|agent| agent.name == RECON_AGENT)
+            .expect("builtin_agents() must include recon");
+        assert!(!recon.tools.allows("bash"), "recon must not allow bash");
+        assert!(recon.allows_tool("js_analyze"), "recon must be allowed to call js_analyze");
+        assert!(recon.description.contains("攻击面测绘"), "{}", recon.description);
+        assert!(recon.description.contains("JS 接口挖掘"), "{}", recon.description);
+
+        let expected_tools: Vec<String> = [
+            "browser",
+            "web_fetch",
+            "traffic_query",
+            "traffic_get",
+            "traffic_replay",
+            "traffic_annotate",
+            "site_map",
+            "js_analyze",
+            "blackboard",
+            "read",
+            "glob",
+            "grep",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(recon.tools, AgentToolSet::Allowlist(expected_tools));
+        for allowed in [
+            "browser",
+            "web_fetch",
+            "traffic_query",
+            "traffic_get",
+            "traffic_replay",
+            "traffic_annotate",
+            "site_map",
+            "js_analyze",
+            "blackboard",
+            "read",
+            "glob",
+            "grep",
+        ] {
+            assert!(recon.tools.allows(allowed), "recon should allow {allowed}");
+            assert!(recon.allows_tool(allowed), "recon should be allowed to call {allowed}");
+        }
+        for forbidden in ["bash", "write", "edit", "agent", "update_topology", "update_plan", "web_search"] {
+            assert!(!recon.tools.allows(forbidden), "recon must not allow {forbidden}");
+            assert!(!recon.allows_tool(forbidden), "recon must not be allowed to call {forbidden}");
+        }
+
+        assert!(recon.disallowed_tools.is_empty());
+        assert_eq!(recon.max_turns, Some(60));
+        assert!(recon.background);
+        assert!(!recon.omit_claude_md);
+        assert_eq!(recon.context, SubagentContextMode::Fresh);
+        assert!(recon.model.is_none());
+        assert!(recon.effort.is_none());
+        assert!(recon.isolation.is_none());
+        assert!(recon.memory.is_none());
+        assert!(!recon.system_prompt.is_empty());
+
+        for heading in [
+            "## 技术栈与指纹",
+            "## 端点与隐藏接口摘要",
+            "## 凭据与配置线索",
+            "## 已验证漏洞与入库记录",
+            "## Scope 外线索（未探测）",
+            "## FOFA / Hunter 搜索建议",
+        ] {
+            assert!(recon.system_prompt.contains(heading), "missing heading {heading}");
+        }
+        for needle in [
+            "Scope is a hard boundary",
+            "out of scope",
+            "Simplified Chinese",
+            "js_analyze",
+            "traffic_annotate",
+            "traffic_replay",
+            "site_map",
+            "blackboard",
+            "HARD ROUND BUDGET (max_turns = 60)",
+            "engagement_mode == src",
+            "likely_soft_404",
+            "favicon_hash",
+        ] {
+            assert!(recon.system_prompt.contains(needle), "recon prompt missing {needle}");
+        }
     }
 
     #[test]
@@ -419,8 +582,11 @@ mod tests {
         // The built-in explore is still present.
         assert!(registry.get("explore").is_some());
         // Names: builtin order kept for overridden entries, new agents appended.
-        assert_eq!(registry.names(), vec!["general-purpose", "explore", "research", "custom", "extra"]);
-        assert_eq!(registry.len(), 5);
+        assert_eq!(
+            registry.names(),
+            vec!["general-purpose", "explore", "research", "recon", "custom", "extra"]
+        );
+        assert_eq!(registry.len(), 6);
 
         // Without the project layer, the user layer still overrides built-ins.
         let user_only = AgentRegistry::with_user_dir(&root.path().join("empty-project"), Some(user_dir));

@@ -20,9 +20,13 @@ import {
 import * as React from "react";
 import { Button } from "@/components/ui/button";
 import {
+  categoryTagBadgeClass,
+  categoryTagLabel,
   fetchSitemapChildren,
   fetchSitemapTree,
   SITEMAP_RISK_KEYS,
+  type SitemapCategoryFilter,
+  type SitemapEndpointMeta,
   type SitemapNode,
   type SitemapRiskKey,
   type SitemapTreeEntry,
@@ -84,6 +88,8 @@ export interface SitemapTreeViewProps extends SitemapTreeSelectionProps {
   refreshKey?: number | string;
   /** Hide third-party CDN scripts in the "按 JS 文件" tree (default true). */
   hideThirdParty?: boolean;
+  /** Semantic endpoint tag filter forwarded to `/api/sitemap/tree|children` (`all` = no filter). */
+  categoryTag?: SitemapCategoryFilter;
   /** Reports the active sub-view ("按目录" / "按 JS 文件") so the parent can show matching filters. */
   onTreeByChange?: (treeBy: "dir" | "js") => void;
 }
@@ -97,6 +103,8 @@ export interface SitemapPathListProps extends SitemapTreeSelectionProps {
   /** Resolved project scope forwarded to `/api/sitemap/tree` (`null` = all projects). */
   projectId?: string | null;
   refreshKey?: number | string;
+  /** Semantic endpoint tag filter forwarded to `/api/sitemap/tree` (`all` = no filter). */
+  categoryTag?: SitemapCategoryFilter;
 }
 
 interface PageMeta {
@@ -315,6 +323,39 @@ interface TreeRowProps {
   onToggleSelect: () => void;
 }
 
+/** Compact semantic tag + `base_inferred` markers shown next to endpoint paths. */
+function EndpointTagBadges({ endpoint }: { endpoint: SitemapEndpointMeta | null }) {
+  if (!endpoint) return null;
+  const showTag = endpoint.category_tag !== "other";
+  if (!showTag && !endpoint.base_inferred) return null;
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1">
+      {showTag ? (
+        <span
+          data-testid="sitemap-category-badge"
+          data-category={endpoint.category_tag}
+          title={`语义标签：${categoryTagLabel(endpoint.category_tag)} (${endpoint.category_tag})`}
+          className={cn(
+            "rounded border px-1 py-0 font-mono text-[9px] leading-4",
+            categoryTagBadgeClass(endpoint.category_tag),
+          )}
+        >
+          {categoryTagLabel(endpoint.category_tag)}
+        </span>
+      ) : null}
+      {endpoint.base_inferred ? (
+        <span
+          data-testid="sitemap-base-inferred-badge"
+          title="路径由 JS 中推断的 baseURL 拼接得到"
+          className="rounded border border-dashed border-border px-1 py-0 font-mono text-[9px] leading-4 text-muted-foreground"
+        >
+          base 推断
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
 function TreeRow(props: TreeRowProps) {
   const { entry } = props;
   const isGroup = entry.kind === "group";
@@ -342,6 +383,7 @@ function TreeRow(props: TreeRowProps) {
       data-path={entry.path}
       data-kind={entry.kind}
       data-depth={props.depth}
+      data-category={!isGroup ? node?.endpoint?.category_tag : undefined}
       aria-expanded={canToggle ? props.expanded : undefined}
       aria-selected={hasCheckbox ? props.selected : undefined}
       onClick={(event) => {
@@ -423,6 +465,7 @@ function TreeRow(props: TreeRowProps) {
             {entry.path}
           </span>
         ) : null}
+        {!isGroup ? <EndpointTagBadges endpoint={node?.endpoint ?? null} /> : null}
       </span>
 
       <span className="flex shrink-0 items-center gap-1">
@@ -484,10 +527,22 @@ function useFlatSearchFeed(args: {
   source: SitemapTreeSource;
   includeAssets: boolean;
   projectId: string | null;
+  categoryTag: SitemapCategoryFilter;
   refreshKey: number | string;
   limit: number;
 }): SearchFeed {
-  const { enabled, browserInstance, siteOrigin, query, source, includeAssets, projectId, refreshKey, limit } = args;
+  const {
+    enabled,
+    browserInstance,
+    siteOrigin,
+    query,
+    source,
+    includeAssets,
+    projectId,
+    categoryTag,
+    refreshKey,
+    limit,
+  } = args;
   const [entries, setEntries] = React.useState<SitemapTreeEntry[]>([]);
   const [meta, setMeta] = React.useState<PageMeta | null>(null);
   const [loading, setLoading] = React.useState(false);
@@ -543,6 +598,7 @@ function useFlatSearchFeed(args: {
         project_id: projectId,
         offset: 0,
         limit,
+        category_tag: categoryTag === "all" ? undefined : categoryTag,
       },
       controller.signal,
     )
@@ -564,7 +620,19 @@ function useFlatSearchFeed(args: {
     return () => {
       controller.abort();
     };
-  }, [enabled, browserInstance, siteOrigin, query, source, includeAssets, projectId, refreshKey, limit, retryNonce]);
+  }, [
+    enabled,
+    browserInstance,
+    siteOrigin,
+    query,
+    source,
+    includeAssets,
+    projectId,
+    categoryTag,
+    refreshKey,
+    limit,
+    retryNonce,
+  ]);
 
   const loadMore = React.useCallback(async () => {
     const current = metaRef.current;
@@ -585,6 +653,7 @@ function useFlatSearchFeed(args: {
         project_id: projectId,
         offset: current.nextOffset,
         limit,
+        category_tag: categoryTag === "all" ? undefined : categoryTag,
       });
       if (!mountedRef.current || gen !== genRef.current) return;
       const nextMeta = metaFromResponse(res, res.entries.length);
@@ -600,7 +669,7 @@ function useFlatSearchFeed(args: {
         if (mountedRef.current) setLoadingMore(false);
       }
     }
-  }, [enabled, browserInstance, siteOrigin, query, source, includeAssets, projectId, limit]);
+  }, [enabled, browserInstance, siteOrigin, query, source, includeAssets, projectId, categoryTag, limit]);
 
   const retry = React.useCallback(() => {
     setRetryNonce((n) => n + 1);
@@ -617,12 +686,24 @@ function usePagedFlatFeed(args: {
   source: SitemapTreeSource;
   includeAssets: boolean;
   projectId: string | null;
+  categoryTag: SitemapCategoryFilter;
   refreshKey: number | string;
   offset: number;
   limit: number;
 }) {
-  const { enabled, browserInstance, siteOrigin, query, source, includeAssets, projectId, refreshKey, offset, limit } =
-    args;
+  const {
+    enabled,
+    browserInstance,
+    siteOrigin,
+    query,
+    source,
+    includeAssets,
+    projectId,
+    categoryTag,
+    refreshKey,
+    offset,
+    limit,
+  } = args;
   const [entries, setEntries] = React.useState<SitemapTreeEntry[]>([]);
   const [meta, setMeta] = React.useState<PageMeta | null>(null);
   const [loading, setLoading] = React.useState(false);
@@ -668,6 +749,7 @@ function usePagedFlatFeed(args: {
         project_id: projectId,
         offset,
         limit,
+        category_tag: categoryTag === "all" ? undefined : categoryTag,
       },
       controller.signal,
     )
@@ -695,6 +777,7 @@ function usePagedFlatFeed(args: {
     source,
     includeAssets,
     projectId,
+    categoryTag,
     refreshKey,
     offset,
     limit,
@@ -717,6 +800,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
     includeAssets,
     hideThirdParty = true,
     projectId = null,
+    categoryTag = "all",
     refreshKey = 0,
     selectedIds,
     onOpenDetail,
@@ -833,6 +917,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
             project_id: projectId,
             offset,
             limit: TREE_PAGE_SIZE,
+            category_tag: categoryTag === "all" ? undefined : categoryTag,
           },
           controller.signal,
         );
@@ -860,7 +945,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
         }
       }
     },
-    [browserInstance, siteOrigin, source, includeAssets, projectId, updatePages, reportNodes],
+    [browserInstance, siteOrigin, source, includeAssets, projectId, categoryTag, updatePages, reportNodes],
   );
 
   const loadScripts = React.useCallback(
@@ -953,6 +1038,7 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
     source,
     includeAssets,
     projectId,
+    categoryTag,
     refreshKey,
     limit: TREE_PAGE_SIZE,
   });
@@ -1296,6 +1382,14 @@ export function SitemapTreeView(props: SitemapTreeViewProps) {
             </button>
           </div>
         )}
+        {categoryTag !== "all" ? (
+          <span
+            data-testid="sitemap-tree-category-chip"
+            className={cn("rounded border px-1.5 py-0.5 text-[10px]", categoryTagBadgeClass(categoryTag))}
+          >
+            语义 {categoryTagLabel(categoryTag)}
+          </span>
+        ) : null}
         <span className="ml-auto flex items-center gap-1.5 text-[10px] text-muted-foreground">
           {queryActive && searchFeed.meta ? (
             <>
@@ -1589,6 +1683,7 @@ function PathListRow(props: {
 }) {
   const { entry } = props;
   const ep = entry.node?.endpoint ?? null;
+  const categoryTag = ep?.category_tag ?? "other";
   const lastStatus = ep?.last_status ?? null;
   const hiddenOnly = (entry.hidden_count > 0 || Boolean(ep?.hidden)) && entry.requested_count <= 0;
   const requested = entry.requested_count > 0 || Boolean(ep && !ep.hidden);
@@ -1615,6 +1710,7 @@ function PathListRow(props: {
       data-path={entry.path}
       data-kind={entry.kind}
       data-depth={0}
+      data-category={categoryTag}
       aria-selected={props.selected}
       onClick={(event) => {
         if ((event.target as HTMLElement).closest("button,input")) return;
@@ -1659,6 +1755,7 @@ function PathListRow(props: {
             <p className="truncate text-[10px] text-muted-foreground">{entry.name}</p>
           ) : null}
         </div>
+        <EndpointTagBadges endpoint={ep} />
         {trace && trace.count > 0 ? (
           <span
             title={`AI 触达 ${trace.count} 次`}
@@ -1716,6 +1813,7 @@ export function SitemapPathList(props: SitemapPathListProps) {
     onlyHidden,
     includeAssets,
     projectId = null,
+    categoryTag = "all",
     refreshKey = 0,
     selectedIds,
     onOpenDetail,
@@ -1739,6 +1837,7 @@ export function SitemapPathList(props: SitemapPathListProps) {
     trimmedQuery,
     source,
     includeAssets ? "1" : "0",
+    categoryTag,
     String(refreshKey),
   ].join("|");
   const [paging, setPaging] = React.useState<{ sig: string; offset: number }>({ sig: "", offset: 0 });
@@ -1752,6 +1851,7 @@ export function SitemapPathList(props: SitemapPathListProps) {
     source,
     includeAssets,
     projectId,
+    categoryTag,
     refreshKey,
     offset,
     limit: LIST_PAGE_SIZE,
@@ -1809,6 +1909,14 @@ export function SitemapPathList(props: SitemapPathListProps) {
         {trimmedQuery ? (
           <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
             筛选 {trimmedQuery}
+          </span>
+        ) : null}
+        {categoryTag !== "all" ? (
+          <span
+            data-testid="sitemap-list-category-chip"
+            className={cn("rounded border px-1.5 py-0.5 text-[10px]", categoryTagBadgeClass(categoryTag))}
+          >
+            语义 {categoryTagLabel(categoryTag)}
           </span>
         ) : null}
         <span className="ml-auto flex items-center gap-1.5 text-[10px] text-muted-foreground">

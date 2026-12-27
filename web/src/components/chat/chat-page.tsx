@@ -12,6 +12,7 @@ import {
   Network,
   Paperclip,
   RefreshCw,
+  ShieldCheck,
   Waypoints,
 } from "lucide-react";
 import { useSearchParams } from "next/navigation";
@@ -49,9 +50,11 @@ import {
   forkSession,
   getSession,
   getSessionTasks,
+  isPermissionGoneError,
   type MessageAttachment,
   normalizeTaskList,
   postMessage,
+  postPermissionDecision,
   stopTask,
   uploadAttachment,
 } from "@/lib/api";
@@ -71,6 +74,7 @@ import { normalizeEngagementMode } from "@/lib/engagement";
 import { formatElapsed, formatTokens } from "@/lib/format";
 import { historyToTimeline, isContinuePromptText, resolveMessageIndex } from "@/lib/history";
 import { normalizePlan } from "@/lib/plan";
+import { scopeBadgeSummary } from "@/lib/projects";
 import {
   buildSitemapDropMarkdown,
   parseSitemapDragPayload,
@@ -90,6 +94,7 @@ import {
 import type {
   AgentTask,
   EngagementMode,
+  PermissionDecision,
   SessionPlan,
   SessionSummary,
   SseEvent,
@@ -103,6 +108,7 @@ import { ChatEmpty } from "./chat-empty";
 import { ChatTrafficPanel } from "./chat-traffic-panel";
 import { ChatTranscript } from "./chat-transcript";
 import { ChatModelBadges } from "./model-selector";
+import { type PendingPermission, PermissionApprovalQueue } from "./permission-approval-card";
 import { SessionFilesSheet } from "./session-files-sheet";
 import { SubagentBar } from "./subagent-bar";
 import { SubagentSheet } from "./subagent-sheet";
@@ -252,6 +258,106 @@ function reconcileTaskMap(prev: Record<string, AgentTask>, list: AgentTask[]): R
   return next;
 }
 
+// ---------------------------------------------------------------------------
+// Interactive permission approvals (session-level SSE `permission_request` /
+// `permission_resolved` → pending cards → POST /api/sessions/{id}/permission)
+// ---------------------------------------------------------------------------
+
+/** Delay before a card rejected as expired/resolved (409/404) is removed from the UI. */
+const PERMISSION_DISMISS_DELAY_MS = 1200;
+
+/** Build a pending-approval record from a `permission_request` event (null when malformed). */
+function pendingPermissionFromEvent(event: SseEvent, fallbackSessionId: string): PendingPermission | null {
+  if (event.type !== "permission_request") return null;
+  const requestId = typeof event.request_id === "string" ? event.request_id.trim() : "";
+  if (!requestId) return null;
+  const eventSessionId = typeof event.session_id === "string" ? event.session_id.trim() : "";
+  const sessionId = eventSessionId || fallbackSessionId;
+  if (!sessionId) return null;
+  const toolName = typeof event.tool_name === "string" && event.tool_name.trim() ? event.tool_name.trim() : "tool";
+  const expiresRaw = event.expires_at_ms;
+  const expiresAtMs =
+    typeof expiresRaw === "number" && Number.isFinite(expiresRaw) && expiresRaw > 0 ? expiresRaw : null;
+  return {
+    sessionId,
+    requestId,
+    toolName,
+    reason: typeof event.reason === "string" ? event.reason : "",
+    summary: typeof event.summary === "string" ? event.summary : "",
+    expiresAtMs,
+    receivedAt: Date.now(),
+  };
+}
+
+/** Add a pending request, deduped by `request_id`; events from another session are ignored. */
+function addPendingPermission(
+  prev: Record<string, PendingPermission[]>,
+  request: PendingPermission,
+  streamSessionId: string,
+): Record<string, PendingPermission[]> {
+  if (!streamSessionId || request.sessionId !== streamSessionId) return prev;
+  const current = prev[request.sessionId] ?? [];
+  const existing = current.find((item) => item.requestId === request.requestId);
+  if (existing) {
+    // Replay / reconnect duplicate: refresh metadata without touching local submit/error state.
+    if (
+      existing.toolName === request.toolName &&
+      existing.reason === request.reason &&
+      existing.summary === request.summary &&
+      existing.expiresAtMs === request.expiresAtMs
+    ) {
+      return prev;
+    }
+    const updated: PendingPermission = {
+      ...existing,
+      toolName: request.toolName,
+      reason: request.reason,
+      summary: request.summary,
+      expiresAtMs: request.expiresAtMs,
+    };
+    return {
+      ...prev,
+      [request.sessionId]: current.map((item) => (item.requestId === request.requestId ? updated : item)),
+    };
+  }
+  return { ...prev, [request.sessionId]: [...current, request] };
+}
+
+/** Remove one pending request for a session (drops the session entry when it becomes empty). */
+function removePendingPermission(
+  prev: Record<string, PendingPermission[]>,
+  sessionId: string,
+  requestId: string,
+): Record<string, PendingPermission[]> {
+  const current = prev[sessionId];
+  if (!current || current.length === 0) return prev;
+  const next = current.filter((item) => item.requestId !== requestId);
+  if (next.length === current.length) return prev;
+  const copy = { ...prev };
+  if (next.length === 0) delete copy[sessionId];
+  else copy[sessionId] = next;
+  return copy;
+}
+
+/** Patch fields of one pending request (keeps identity when the request is already gone). */
+function patchPendingPermission(
+  prev: Record<string, PendingPermission[]>,
+  sessionId: string,
+  requestId: string,
+  patch: Partial<PendingPermission>,
+): Record<string, PendingPermission[]> {
+  const current = prev[sessionId];
+  if (!current || current.length === 0) return prev;
+  let changed = false;
+  const next = current.map((item) => {
+    if (item.requestId !== requestId) return item;
+    changed = true;
+    return { ...item, ...patch };
+  });
+  if (!changed) return prev;
+  return { ...prev, [sessionId]: next };
+}
+
 function dragHasFiles(event: React.DragEvent): boolean {
   return Array.from(event.dataTransfer?.types ?? []).includes("Files");
 }
@@ -345,6 +451,8 @@ export function ChatPage() {
   const [stoppingTaskId, setStoppingTaskId] = React.useState<string | null>(null);
   const [browserStatus, setBrowserStatus] = React.useState<BrowserStatus | null>(null);
   const [retryNotice, setRetryNotice] = React.useState<RetryNotice | null>(null);
+  // Pending interactive tool-permission approvals keyed by session id; only the active session renders.
+  const [pendingPermissions, setPendingPermissions] = React.useState<Record<string, PendingPermission[]>>({});
   /** Server queue still holds messages persisted nowhere (from `SessionDetail.has_pending`). */
   const [pendingQueued, setPendingQueued] = React.useState(false);
   const pendingQueuedRef = React.useRef(false);
@@ -430,6 +538,13 @@ export function ChatPage() {
   const tasksReqSeqRef = React.useRef(0);
   /** Incremented for every live event applied to the active session (guards open-resync races). */
   const eventRevisionRef = React.useRef(0);
+  /** Request ids with an in-flight `POST /permission` (double-submit guard). */
+  const permissionSubmittingRef = React.useRef<Set<string>>(new Set());
+  /** Timeout ids scheduled to remove locally-expired permission cards after a 409/404. */
+  const permissionDismissTimersRef = React.useRef<Set<number>>(new Set());
+  /** Latest pending-permission map mirrored for async decision handlers. */
+  const pendingPermissionsRef = React.useRef<Record<string, PendingPermission[]>>(pendingPermissions);
+  pendingPermissionsRef.current = pendingPermissions;
   /** Sequence of the latest reconnect `getSession` check so an older response never wins. */
   const openCheckSeqRef = React.useRef(0);
   /** Latest active project id (mirrored for async flows). */
@@ -689,6 +804,89 @@ export function ChatPage() {
     [setPendingQueuedState],
   );
 
+  /** Drop pending permission cards (all sessions, or one session) and cancel their removal timers. */
+  const clearPendingPermissions = React.useCallback((sessionId?: string) => {
+    if (sessionId) {
+      setPendingPermissions((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[sessionId];
+        return copy;
+      });
+      return;
+    }
+    for (const timer of permissionDismissTimersRef.current) window.clearTimeout(timer);
+    permissionDismissTimersRef.current.clear();
+    setPendingPermissions((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+  }, []);
+
+  const activePendingPermissions = React.useMemo(
+    () => (activeId ? (pendingPermissions[activeId] ?? []).filter((item) => item.sessionId === activeId) : []),
+    [pendingPermissions, activeId],
+  );
+
+  const handlePermissionDecide = React.useCallback(async (request: PendingPermission, decision: PermissionDecision) => {
+    const { sessionId, requestId } = request;
+    if (!sessionId || !requestId) return;
+    if (permissionSubmittingRef.current.has(requestId)) return;
+    permissionSubmittingRef.current.add(requestId);
+    setPendingPermissions((prev) =>
+      patchPendingPermission(prev, sessionId, requestId, {
+        submitting: true,
+        submittingDecision: decision,
+        error: undefined,
+      }),
+    );
+    try {
+      await postPermissionDecision(sessionId, requestId, decision);
+      permissionSubmittingRef.current.delete(requestId);
+      // The matching `permission_resolved` event may already have removed the card.
+      setPendingPermissions((prev) => removePendingPermission(prev, sessionId, requestId));
+    } catch (error) {
+      permissionSubmittingRef.current.delete(requestId);
+      // The card was already removed (abort, timeout or another tab resolved it): skip stale errors.
+      const stillPresent = (pendingPermissionsRef.current[sessionId] ?? []).some(
+        (item) => item.requestId === requestId,
+      );
+      if (!stillPresent) return;
+      if (isPermissionGoneError(error)) {
+        // 409 (expired / already resolved) or 404 (unknown request): show 已过期, then close.
+        toast.error("权限请求已过期", {
+          id: `permission-gone-${requestId}`,
+          description: "该请求已超时、被取消或已处理，卡片将自动关闭",
+        });
+        setPendingPermissions((prev) =>
+          patchPendingPermission(prev, sessionId, requestId, {
+            submitting: false,
+            submittingDecision: undefined,
+            error: undefined,
+            expired: true,
+          }),
+        );
+        const timer = window.setTimeout(() => {
+          permissionDismissTimersRef.current.delete(timer);
+          setPendingPermissions((prev) => removePendingPermission(prev, sessionId, requestId));
+        }, PERMISSION_DISMISS_DELAY_MS);
+        permissionDismissTimersRef.current.add(timer);
+      } else {
+        const message = errorMessage(error);
+        setPendingPermissions((prev) =>
+          patchPendingPermission(prev, sessionId, requestId, {
+            submitting: false,
+            submittingDecision: undefined,
+            error: `提交失败：${message}`,
+          }),
+        );
+        toast.error("提交权限决定失败", { description: message });
+      }
+    }
+  }, []);
+
+  const handlePermissionDismiss = React.useCallback((request: PendingPermission) => {
+    permissionSubmittingRef.current.delete(request.requestId);
+    setPendingPermissions((prev) => removePendingPermission(prev, request.sessionId, request.requestId));
+  }, []);
+
   // Apply one session-stream event: timeline reducer + page-level run/task side effects.
   const processEvent = React.useCallback(
     (event: SseEvent, sourceSessionId: string | null = activeIdRef.current) => {
@@ -726,6 +924,24 @@ export function ChatPage() {
       if (event.type === "llm_retry") {
         // Transient banner above composer — never an error bubble or run-state change.
         setRetryNotice(retryNoticeFromEvent(event));
+        return;
+      }
+
+      if (event.type === "permission_request") {
+        // Session-level interactive approval request (main or subagent tool call): queue a card.
+        const request = pendingPermissionFromEvent(event, sessionId);
+        if (request) setPendingPermissions((prev) => addPendingPermission(prev, request, sessionId));
+        return;
+      }
+
+      if (event.type === "permission_resolved") {
+        // Resolved elsewhere / timed out / cancelled: drop the matching card.
+        const requestId = typeof event.request_id === "string" ? event.request_id.trim() : "";
+        const resolvedSession = typeof event.session_id === "string" ? event.session_id.trim() : "";
+        if (requestId && (!resolvedSession || resolvedSession === sessionId)) {
+          permissionSubmittingRef.current.delete(requestId);
+          setPendingPermissions((prev) => removePendingPermission(prev, sessionId, requestId));
+        }
         return;
       }
 
@@ -1088,13 +1304,14 @@ export function ChatPage() {
       setTasksById({});
       setTasksSupported(true);
       setNotifications([]);
+      clearPendingPermissions();
       resetRunState(opts);
       dispatch({ type: "reset", items: [] });
       replaceUrl(null, activeProjectIdRef.current ?? undefined);
       setActiveChatSessionId(null);
       resetScroll();
     },
-    [replaceUrl, resetScroll, resetRunState, setActiveChatSessionId],
+    [clearPendingPermissions, replaceUrl, resetScroll, resetRunState, setActiveChatSessionId],
   );
 
   const openSession = React.useCallback(
@@ -1315,6 +1532,9 @@ export function ChatPage() {
         deltaBatchTimerRef.current = null;
       }
       pendingDeltasRef.current = [];
+      for (const timer of permissionDismissTimersRef.current) window.clearTimeout(timer);
+      permissionDismissTimersRef.current.clear();
+      permissionSubmittingRef.current.clear();
       for (const item of pendingRef.current) revokePendingAttachmentPreview(item);
       pendingRef.current = [];
       setRunningSessionId(null);
@@ -2133,6 +2353,8 @@ export function ChatPage() {
     setStopping(true);
     try {
       const res = await abortSession(id);
+      // Abort cancels every pending approval waiter for this session on the backend.
+      clearPendingPermissions(id);
       if (activeIdRef.current !== id) return;
       if (!res.was_running) {
         // Nothing to cancel on the server: don't leave the stop button stuck.
@@ -2146,7 +2368,7 @@ export function ChatPage() {
       setStopping(false);
       toast.error("停止失败", { description: errorMessage(error) });
     }
-  }, []);
+  }, [clearPendingPermissions]);
 
   const handleStopTask = React.useCallback(
     async (entry: SubagentEntry) => {
@@ -2212,6 +2434,8 @@ export function ChatPage() {
     : engagementMode;
   /** Effective working directory: session meta cwd > project cwd > backend default cwd. */
   const effectiveCwd = (detailCwd || activeProject?.cwd || meta?.cwd || "").trim();
+  /** Current project authorization scope badge (null when unconfigured / older backend). */
+  const scopeBadge = scopeBadgeSummary(activeProject?.scope);
 
   React.useEffect(() => {
     document.title = activeId ? `${title} · 0xSY Agent` : "对话 · 0xSY Agent";
@@ -2474,6 +2698,17 @@ export function ChatPage() {
               className="max-w-28 shrink-0 bg-background/70 sm:max-w-40"
               title={effectiveCwd ? `当前对话工作目录：${effectiveCwd}` : undefined}
             />
+            {scopeBadge ? (
+              <Badge
+                variant="outline"
+                className="h-5 max-w-28 min-w-0 shrink gap-1 rounded-md border-border/80 bg-background/60 px-2 text-[10px] font-normal text-muted-foreground sm:max-w-48"
+                title={scopeBadge.tooltip}
+                data-testid="chat-scope-badge"
+              >
+                <ShieldCheck className="size-3 shrink-0" aria-hidden="true" />
+                <span className="min-w-0 truncate">{scopeBadge.label}</span>
+              </Badge>
+            ) : null}
             <EngagementModeBadge mode={sessionEngagementMode} className="shrink-0" />
             {effectiveCwd ? (
               <button
@@ -2749,6 +2984,11 @@ export function ChatPage() {
                   </Button>
                 </div>
               ) : null}
+              <PermissionApprovalQueue
+                requests={activePendingPermissions}
+                onDecide={(request, decision) => void handlePermissionDecide(request, decision)}
+                onDismiss={handlePermissionDismiss}
+              />
               <div onDragOverCapture={handleSitemapDragOverCapture} onDropCapture={handleSitemapDropCapture}>
                 <ChatComposer
                   value={input}

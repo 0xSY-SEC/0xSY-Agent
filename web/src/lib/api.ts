@@ -8,6 +8,7 @@ import {
   normalizeReasoningLevels,
 } from "./models";
 import { normalizePlan } from "./plan";
+import { emptyScopePolicy, normalizeScopePolicy } from "./projects";
 import type {
   AgentTask,
   AgentTaskStatus,
@@ -16,6 +17,7 @@ import type {
   EngagementMode,
   Meta,
   ModelInfo,
+  PermissionDecision,
   ProjectInput,
   ProjectSummary,
   SessionDetail,
@@ -79,6 +81,7 @@ function normalizeSession(raw: unknown): SessionSummary {
   const projectId = typeof data.project_id === "string" ? data.project_id.trim() : "";
   const projectName = typeof data.project_name === "string" ? data.project_name.trim() : "";
   const engagementMode = typeof data.engagement_mode === "string" ? data.engagement_mode.trim() : "";
+  const scope = normalizeScopePolicy(data.scope);
   return {
     id: String(data.id ?? ""),
     title: title || "新对话",
@@ -88,6 +91,7 @@ function normalizeSession(raw: unknown): SessionSummary {
     ...(projectId ? { project_id: projectId } : {}),
     ...(projectName ? { project_name: projectName } : {}),
     ...(engagementMode ? { engagement_mode: engagementMode } : {}),
+    ...(scope ? { scope } : {}),
   };
 }
 
@@ -103,6 +107,7 @@ function normalizeProject(raw: unknown): ProjectSummary | null {
     description: typeof raw.description === "string" ? raw.description : "",
     color: colorRaw ? colorRaw : null,
     cwd: typeof raw.cwd === "string" ? raw.cwd : "",
+    scope: normalizeScopePolicy(raw.scope),
     is_default: Boolean(raw.is_default),
     created_at_ms: Number(raw.created_at_ms) || 0,
     updated_at_ms: Number(raw.updated_at_ms) || 0,
@@ -208,6 +213,10 @@ function projectCreateBody(input: ProjectInput): Record<string, unknown> {
   if (color) body.color = color;
   const cwd = input.cwd?.trim();
   if (cwd) body.cwd = cwd;
+  // Older backends ignore unknown fields; newer ones persist the policy (`null` = unrestricted).
+  if (input.scope !== undefined) {
+    body.scope = input.scope === null ? null : normalizeScopePolicy(input.scope);
+  }
   return body;
 }
 
@@ -222,6 +231,11 @@ function projectUpdateBody(input: UpdateProjectInput): Record<string, unknown> {
   }
   const cwd = input.cwd?.trim();
   if (cwd) body.cwd = cwd;
+  // Omitting the key keeps the existing scope. `null` clears it via an explicit all-empty
+  // policy (matches backend `ProjectPatch.scope: Option<ScopePolicy>` clear semantics).
+  if (input.scope !== undefined) {
+    body.scope = input.scope === null ? emptyScopePolicy() : (normalizeScopePolicy(input.scope) ?? emptyScopePolicy());
+  }
   return body;
 }
 
@@ -279,17 +293,20 @@ export async function createProjectSession(projectId: string, mode?: EngagementM
     project_id?: unknown;
     cwd?: unknown;
     engagement_mode?: unknown;
+    scope?: unknown;
   }>(res);
   const id = typeof data.id === "string" ? data.id.trim() : "";
   if (!id) throw new ApiError(500, "后端未返回会话 ID");
   const engagementMode =
     typeof data.engagement_mode === "string" && data.engagement_mode.trim() ? data.engagement_mode.trim() : undefined;
+  const scope = normalizeScopePolicy(data.scope);
   return {
     id,
     title: typeof data.title === "string" && data.title.trim() ? data.title.trim() : "新对话",
     project_id: typeof data.project_id === "string" && data.project_id ? data.project_id : projectId,
     cwd: typeof data.cwd === "string" ? data.cwd : "",
     ...(engagementMode ? { engagement_mode: engagementMode } : {}),
+    ...(scope ? { scope } : {}),
   };
 }
 
@@ -328,6 +345,7 @@ export async function getSession(id: string): Promise<SessionDetail> {
   const projectName = typeof data.project_name === "string" ? data.project_name.trim() : "";
   const engagementMode = typeof data.engagement_mode === "string" ? data.engagement_mode.trim() : "";
   const cwd = typeof data.cwd === "string" ? data.cwd.trim() : "";
+  const scope = normalizeScopePolicy(data.scope);
   const plan = normalizePlan(data.plan);
   return {
     id: String(data.id ?? id),
@@ -344,6 +362,7 @@ export async function getSession(id: string): Promise<SessionDetail> {
     ...(projectId ? { project_id: projectId } : {}),
     ...(projectName ? { project_name: projectName } : {}),
     ...(engagementMode ? { engagement_mode: engagementMode } : {}),
+    ...(scope ? { scope } : {}),
     ...(cwd ? { cwd } : {}),
     ...(typeof data.running === "boolean" ? { running: data.running } : {}),
     ...(typeof data.has_pending === "boolean" ? { has_pending: data.has_pending } : {}),
@@ -526,6 +545,56 @@ export async function deleteSession(id: string): Promise<{ ok: boolean }> {
   });
   const data = await readJson<{ ok?: boolean }>(res);
   return { ok: Boolean(data.ok) };
+}
+
+// ---------------------------------------------------------------------------
+// Interactive tool permission approvals (POST /api/sessions/{id}/permission)
+// ---------------------------------------------------------------------------
+
+export interface PermissionDecisionResult {
+  ok: boolean;
+  session_id?: string;
+  request_id?: string;
+  decision?: string;
+  tool_name?: string;
+}
+
+/**
+ * Resolve a pending interactive permission request (`POST /api/sessions/{id}/permission`).
+ * 200 → `{ ok: true, session_id, request_id, decision, tool_name }`; otherwise throws ApiError:
+ * 400 invalid body/decision, 404 unknown request/session, 409 expired/already resolved.
+ */
+export async function postPermissionDecision(
+  sessionId: string,
+  requestId: string,
+  decision: PermissionDecision,
+  signal?: AbortSignal,
+): Promise<PermissionDecisionResult> {
+  const res = await request(`/sessions/${encodeURIComponent(sessionId)}/permission`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ request_id: requestId, decision }),
+    ...(signal ? { signal } : {}),
+  });
+  const data = await readJson<{
+    ok?: unknown;
+    session_id?: unknown;
+    request_id?: unknown;
+    decision?: unknown;
+    tool_name?: unknown;
+  }>(res);
+  return {
+    ok: data.ok !== false,
+    ...(typeof data.session_id === "string" ? { session_id: data.session_id } : {}),
+    ...(typeof data.request_id === "string" ? { request_id: data.request_id } : {}),
+    ...(typeof data.decision === "string" ? { decision: data.decision } : {}),
+    ...(typeof data.tool_name === "string" ? { tool_name: data.tool_name } : {}),
+  };
+}
+
+/** True when `POST /permission` failed because the request is gone (404) or expired/resolved (409). */
+export function isPermissionGoneError(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 404 || error.status === 409);
 }
 
 // ---------------------------------------------------------------------------

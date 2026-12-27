@@ -265,12 +265,59 @@ fn curl_base64_stdin_prelude(base64: &str) -> String {
     )
 }
 
+/// Comment lines prepended to curl/python exports describing incomplete captures or an
+/// undecodable base64 request body. `#` starts a comment in both POSIX shell and Python, so the
+/// resulting export stays directly runnable.
+fn export_warning_lines(detail: &TrafficDetail, base64_failed: bool) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    match &detail.request {
+        Some(req) => {
+            if req.body_partial || req.body_unavailable {
+                lines.push(
+                    "# WARNING: 抓包请求体不完整或未捕获，执行前请补全请求体".to_string(),
+                );
+            }
+            if req.body_truncated {
+                lines.push("# WARNING: 抓包请求体已被截断，执行前请补全请求体".to_string());
+            }
+            if base64_failed {
+                lines.push(
+                    "# WARNING: 请求体 base64 解码失败（可能被截断），导出已省略请求体".to_string(),
+                );
+                lines.push(
+                    "# NOTE: 原始 base64 文本仍保存在抓包详情中，未作为请求体发送".to_string(),
+                );
+            }
+        }
+        None => {
+            if detail.frames.is_empty() {
+                lines.push(
+                    "# WARNING: 该流量条目没有捕获到请求详情（headers/body），执行前请补全"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    if let Some(resp) = &detail.response {
+        if resp.body_partial || resp.body_unavailable {
+            lines.push("# WARNING: 抓包响应体不完整或未捕获".to_string());
+        }
+        if resp.body_truncated {
+            lines.push("# WARNING: 抓包响应体已被截断".to_string());
+        }
+    }
+    lines
+}
+
 /// `curl -X 'METHOD' -H 'k: v' ... --data-raw/--data-binary '...' 'URL'` (skips redundant Host /
 /// Content-Length). Text bodies use `--data-raw`; base64 bodies are decoded (`--data-binary`,
-/// piped through `base64 -d` when the decoded bytes are not embeddable text).
+/// piped through `base64 -d` when the decoded bytes are not embeddable text). Incomplete
+/// captures get leading `# WARNING:`/`# NOTE:` comment lines; an undecodable base64 body is
+/// omitted (with a warning) instead of being sent verbatim as binary data.
 pub fn curl_command(detail: &TrafficDetail) -> String {
     let mut out = format!("curl -X {}", shell_single_quote(&detail.summary.method));
     let mut prelude = String::new();
+    let mut base64_failed = false;
     if let Some(req) = &detail.request {
         for (k, v) in &req.headers {
             if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length") {
@@ -301,9 +348,10 @@ pub fn curl_command(detail: &TrafficDetail) -> String {
                         }
                     }
                     Err(_) => {
-                        // Truncated/invalid base64 (e.g. captured body cut on a quantum boundary):
-                        // keep the stored body verbatim as binary data instead of dropping it.
-                        out.push_str(&format!(" --data-binary {}", shell_single_quote(body)));
+                        // Truncated/invalid base64: never send the base64 text itself as the
+                        // binary body (it would silently post the wrong bytes). Omit the body
+                        // and prepend a warning telling the user to recover it from the capture.
+                        base64_failed = true;
                     }
                 },
             }
@@ -311,7 +359,9 @@ pub fn curl_command(detail: &TrafficDetail) -> String {
     }
     out.push(' ');
     out.push_str(&shell_single_quote(&detail.summary.url));
-    format!("{prelude}{out}")
+    let mut lines = export_warning_lines(detail, base64_failed);
+    lines.push(format!("{prelude}{out}"));
+    lines.join("\n")
 }
 
 fn json_str_literal(s: &str) -> String {
@@ -320,6 +370,8 @@ fn json_str_literal(s: &str) -> String {
 
 /// Runnable Python `requests` snippet (`import requests\n\nresp = requests.request(...)`).
 /// Base64 request bodies are decoded to raw bytes and passed through `base64.b64decode`.
+/// Incomplete captures get leading `# WARNING:`/`# NOTE:` comment lines; an undecodable base64
+/// body is omitted (with a warning) instead of being sent as literal base64 text.
 pub fn python_command(detail: &TrafficDetail) -> String {
     let method = json_str_literal(&detail.summary.method);
     let url = json_str_literal(&detail.summary.url);
@@ -329,6 +381,7 @@ pub fn python_command(detail: &TrafficDetail) -> String {
         .map(|r| serde_json::to_string(&r.headers).unwrap_or_else(|_| "{}".into()))
         .unwrap_or_else(|| "{}".into());
     let mut import_extra = String::new();
+    let mut base64_failed = false;
     let body_part = match detail.request.as_ref().and_then(|r| {
         r.body.as_ref().map(|b| (r, b))
     }) {
@@ -343,13 +396,19 @@ pub fn python_command(detail: &TrafficDetail) -> String {
                         json_str_literal(&strip_base64_noise(body))
                     )
                 }
-                Err(_) => format!(", data={}", json_str_literal(body)),
+                Err(_) => {
+                    // Omit the body rather than posting the base64 text as the payload.
+                    base64_failed = true;
+                    String::new()
+                }
             },
         },
     };
-    format!(
+    let mut lines = export_warning_lines(detail, base64_failed);
+    lines.push(format!(
         "import requests\n{import_extra}\nresp = requests.request({method}, {url}, headers={headers_json}{body_part}, timeout=30)\nprint(resp.status_code)\nprint(resp.text)\n"
-    )
+    ));
+    lines.join("\n")
 }
 
 /// `content` string for `GET /api/traffic/{id}/export?format=...` (all three formats return
@@ -575,20 +634,89 @@ mod tests {
         let py = python_command(&bin);
         assert!(py.contains(&format!("data=b64decode(\"{b64}\")")), "{py}");
 
-        // Invalid/truncated base64 keeps the stored text verbatim (never silently dropped).
+        // Invalid/truncated base64 is omitted with a warning comment instead of posting the
+        // base64 text itself as binary data.
         let mut bad = sample();
         bad.request.as_mut().unwrap().body = Some("QUJDRA".into()); // missing padding
         bad.request.as_mut().unwrap().body_encoding = BodyEncoding::Base64;
         let curl = curl_command(&bad);
-        assert!(curl.contains("--data-binary 'QUJDRA'"), "{curl}");
+        assert!(curl.starts_with("# WARNING: 请求体 base64 解码失败"), "{curl}");
+        assert!(curl.contains("# NOTE:"), "{curl}");
+        assert!(!curl.contains("--data-binary"), "{curl}");
+        assert!(!curl.contains("--data-raw"), "{curl}");
+        assert!(!curl.contains("QUJDRA"), "raw base64 must not be sent as a body: {curl}");
+        assert!(curl.contains("curl -X 'POST'"), "{curl}");
+        assert!(curl.ends_with("'http://example.com/a'"), "{curl}");
         let py = python_command(&bad);
-        assert!(py.contains("data=\"QUJDRA\""), "{py}");
+        assert!(py.starts_with("# WARNING: 请求体 base64 解码失败"), "{py}");
+        assert!(py.contains("# NOTE:"), "{py}");
+        assert!(!py.contains("data="), "undecodable base64 body must be omitted: {py}");
         assert!(!py.contains("b64decode"), "{py}");
+        assert!(!py.contains("QUJDRA"), "{py}");
+        assert!(py.contains("import requests\n\nresp = requests.request("), "{py}");
 
         // Text body containing NUL falls back to the base64 stdin pipeline.
         let mut nul = sample();
         nul.request.as_mut().unwrap().body = Some("a\0b".into());
         let curl = curl_command(&nul);
         assert!(curl.starts_with("printf '%s' 'YQBi' | base64 -d | curl -X 'POST'"), "{curl}");
+    }
+
+    #[test]
+    fn curl_and_python_exports_warn_for_incomplete_truncated_and_missing_captures() {
+        // Clean capture: no warning comments.
+        let clean = sample();
+        assert!(!curl_command(&clean).contains("# WARNING:"), "{}", curl_command(&clean));
+        assert!(!curl_command(&clean).contains("# NOTE:"));
+        assert!(!python_command(&clean).contains("# WARNING:"));
+        assert!(!python_command(&clean).contains("# NOTE:"));
+
+        // Truncated/partial/unavailable request + response bodies -> prefix warnings.
+        let mut incomplete = sample();
+        {
+            let req = incomplete.request.as_mut().unwrap();
+            req.body_partial = true;
+            req.body_truncated = true;
+            req.body_unavailable = true;
+        }
+        {
+            let resp = incomplete.response.as_mut().unwrap();
+            resp.body_partial = true;
+            resp.body_truncated = true;
+            resp.body_unavailable = true;
+        }
+        let curl = curl_command(&incomplete);
+        let py = python_command(&incomplete);
+        for out in [&curl, &py] {
+            assert!(out.starts_with("# WARNING: 抓包请求体不完整或未捕获，执行前请补全请求体"), "{out}");
+            assert!(out.contains("# WARNING: 抓包请求体已被截断，执行前请补全请求体"), "{out}");
+            assert!(out.contains("# WARNING: 抓包响应体不完整或未捕获"), "{out}");
+            assert!(out.contains("# WARNING: 抓包响应体已被截断"), "{out}");
+        }
+        assert!(curl.contains("curl -X 'POST'"));
+        assert!(py.contains("import requests"));
+        // Warnings are comments only: the actual command/script still starts on its own line.
+        assert!(curl.lines().any(|l| l.starts_with("curl -X 'POST'")), "{curl}");
+        assert!(py.lines().any(|l| l.starts_with("import requests")), "{py}");
+
+        // Missing request details warn only when there are no WebSocket/replay frames.
+        let mut missing = sample();
+        missing.request = None;
+        missing.frames = Vec::new();
+        for out in [curl_command(&missing), python_command(&missing)] {
+            assert!(
+                out.starts_with("# WARNING: 该流量条目没有捕获到请求详情（headers/body），执行前请补全"),
+                "{out}"
+            );
+        }
+        missing.frames.push(crate::traffic::WsFrame {
+            time: 1,
+            direction: "out".into(),
+            opcode: 1,
+            data: "hi".into(),
+            truncated: false,
+        });
+        assert!(!curl_command(&missing).contains("# WARNING:"));
+        assert!(!python_command(&missing).contains("# WARNING:"));
     }
 }

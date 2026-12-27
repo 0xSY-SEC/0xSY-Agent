@@ -23,11 +23,15 @@ import { Button } from "@/components/ui/button";
 import { postBrowserViewAction } from "@/lib/browser-view";
 import {
   buildCurlCommand,
+  categoryTagBadgeClass,
+  categoryTagLabel,
   exportSitemapCurl,
   fetchSitemapDetail,
   replaySitemapTraffic,
+  SITEMAP_CATEGORY_TAGS,
   SITEMAP_DRAG_MIME,
   type SitemapBrowserMeta,
+  type SitemapCategoryTag,
   type SitemapNode,
   type SitemapNodeDetail,
   serializeSitemapDrag,
@@ -143,6 +147,17 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
   const isHttpUrl = /^https?:\/\//i.test(resolvedUrl);
   const ep = node.endpoint ?? detail?.node.endpoint ?? null;
   const sm = node.script ?? detail?.node.script ?? null;
+
+  const siteCategoryTags = React.useMemo(() => {
+    const raw = node.category_tags ?? detail?.node.category_tags;
+    if (!raw) return [];
+    const out: Array<{ tag: SitemapCategoryTag; count: number }> = [];
+    for (const tag of SITEMAP_CATEGORY_TAGS) {
+      const count = raw[tag] ?? 0;
+      if (count > 0) out.push({ tag, count });
+    }
+    return out;
+  }, [node.category_tags, detail?.node.category_tags]);
 
   const trafficIds = React.useMemo(() => {
     const out: number[] = [];
@@ -377,6 +392,34 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
           {ep ? (
             <>
               <FieldRow label="方法">{ep.methods.length > 0 ? ep.methods.join(", ") : "未知（静态路径）"}</FieldRow>
+              {ep.category_tag !== "other" || ep.base_inferred ? (
+                <FieldRow label="语义标签">
+                  <div className="flex flex-wrap items-center gap-1">
+                    {ep.category_tag !== "other" ? (
+                      <span
+                        data-testid="sitemap-detail-category-badge"
+                        data-category={ep.category_tag}
+                        title={`语义标签：${categoryTagLabel(ep.category_tag)} (${ep.category_tag})`}
+                        className={cn(
+                          "rounded border px-1.5 py-0.5 font-mono text-[10px]",
+                          categoryTagBadgeClass(ep.category_tag),
+                        )}
+                      >
+                        {categoryTagLabel(ep.category_tag)}
+                      </span>
+                    ) : null}
+                    {ep.base_inferred ? (
+                      <span
+                        data-testid="sitemap-detail-base-inferred"
+                        title="路径由 JS 中推断的 baseURL 拼接得到"
+                        className="rounded border border-dashed border-border px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+                      >
+                        base 推断
+                      </span>
+                    ) : null}
+                  </div>
+                </FieldRow>
+              ) : null}
               <FieldRow label="请求状态">
                 <span
                   className={
@@ -462,6 +505,20 @@ export function SitemapNodeDetailPanel(props: SitemapNodeDetailProps) {
               </FieldRow>
               <FieldRow label="隐藏路径">{node.stats.hidden}</FieldRow>
               {node.stats.unauthorized > 0 ? <FieldRow label="401/403 数">{node.stats.unauthorized}</FieldRow> : null}
+              {siteCategoryTags.length > 0 ? (
+                <FieldRow label="语义标签分布">
+                  <div className="flex flex-wrap gap-1">
+                    {siteCategoryTags.map(({ tag, count }) => (
+                      <span
+                        key={tag}
+                        className={cn("rounded border px-1 py-0.5 font-mono text-[10px]", categoryTagBadgeClass(tag))}
+                      >
+                        {categoryTagLabel(tag)} {count}
+                      </span>
+                    ))}
+                  </div>
+                </FieldRow>
+              ) : null}
               {node.browser ? (
                 <>
                   <FieldRow label="控制模式">

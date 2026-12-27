@@ -1455,13 +1455,14 @@ fn site_map_tool_schema_and_strict_input_validation() {
 
     // Registered in builtin_tools as 19th; research allowlist includes it.
     let builtins = crate::tools::builtin_tools();
-    assert_eq!(builtins.len(), 24);
+    assert_eq!(builtins.len(), 25);
     assert_eq!(builtins[18].name(), "site_map");
     assert_eq!(builtins[19].name(), "traffic_annotate");
     assert_eq!(builtins[20].name(), "update_plan");
     assert_eq!(builtins[21].name(), "update_topology");
     assert_eq!(builtins[22].name(), "blackboard");
     assert_eq!(builtins[23].name(), "coverage");
+    assert_eq!(builtins[24].name(), "js_analyze");
     let agents = crate::agents::registry::AgentRegistry::with_user_dir(Path::new("/tmp/sitemap-no-agents-dir"), None);
     let research = agents.get("research").expect("research builtin agent");
     assert!(research.tools.allows("site_map"));
@@ -2679,6 +2680,7 @@ async fn http_clear_validation_project_scope_and_filter_validation() {
             description: None,
             color: None,
             cwd: Some(cwd_str.clone()),
+            scope: None,
         })
         .unwrap();
     let proj_b = state
@@ -2688,6 +2690,7 @@ async fn http_clear_validation_project_scope_and_filter_validation() {
             description: None,
             color: None,
             cwd: Some(cwd_str),
+            scope: None,
         })
         .unwrap();
     let tag_a = Tag { sid: Some("sa"), inst: Some("inst-a"), tab: Some("t"), owner: Some("main") };

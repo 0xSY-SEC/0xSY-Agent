@@ -17,6 +17,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use cache::{CachedPage, PageCache};
 use crate::browser::policy::{BrowserPolicyConfig, check_url_policy_async};
+use crate::scope::ScopePolicy;
 use sha2::{Digest, Sha256};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -47,6 +48,9 @@ pub struct FetchOptions {
     pub raw: bool,
     pub include_images: bool,
     pub use_browser: UseBrowserMode,
+    /// Project scope hard gate applied to the initial URL, every redirect hop and any image
+    /// URLs. `None` (and no scope on `tool_ctx`) disables the extra check.
+    pub scope: Option<Arc<ScopePolicy>>,
 }
 
 impl Default for FetchOptions {
@@ -59,6 +63,7 @@ impl Default for FetchOptions {
             raw: false,
             include_images: false,
             use_browser: UseBrowserMode::Auto,
+            scope: None,
         }
     }
 }
@@ -302,6 +307,14 @@ impl FetchEngine {
         // backslashes in the authority never reach a downstream component unnormalized.
         let normalized_url = url.to_string();
         opts.url = normalized_url.clone();
+        let project_scope = opts.scope.clone().or_else(|| tool_ctx.and_then(|ctx| ctx.scope()));
+        // Project scope hard gate runs before cache lookup, policy DNS resolution and any
+        // network activity; an empty/unconfigured scope is a no-op.
+        if let Some(scope) = &project_scope {
+            if let Err(e) = scope.check_url(&opts.url) {
+                return Err(format!("blocked by project scope: {e}"));
+            }
+        }
         // URL/SSRF policy applies before cache lookup, site parsers, local HTTP, remote reader
         // and browser rendering. Private/loopback/metadata targets are blocked by default.
         let policy = BrowserPolicyConfig::from(cfg);
@@ -339,7 +352,7 @@ impl FetchEngine {
                 .get(&local_cache_key)
                 .or_else(|| (!opts.raw).then(|| self.cache.get(&jina_cache_key)).flatten())
             {
-                let images = self.fetch_images(&cached.image_urls, opts.include_images, recorder.as_ref(), &policy).await;
+                let images = self.fetch_images_with_scope(&cached.image_urls, opts.include_images, recorder.as_ref(), &policy, project_scope.as_deref()).await;
                 return Ok(build_output(&cached, &opts, max_chars, true, images, warnings, None));
             }
 
@@ -376,7 +389,7 @@ impl FetchEngine {
                                 content_type: String::new(),
                             };
                             self.cache.put(&local_cache_key, &page);
-                            let images = self.fetch_images(&page.image_urls, opts.include_images, recorder.as_ref(), &policy).await;
+                            let images = self.fetch_images_with_scope(&page.image_urls, opts.include_images, recorder.as_ref(), &policy, project_scope.as_deref()).await;
                             return Ok(build_output(
                                 &page, &opts, max_chars, from_cache, images, warnings, None,
                             ));
@@ -389,7 +402,7 @@ impl FetchEngine {
 
             // Local static HTTP fetch.
             match self
-                .fetch_local(&opts, &url, &local_cache_key, max_chars, warnings.clone(), tool_ctx, recorder.as_ref(), &policy)
+                .fetch_local(&opts, &url, &local_cache_key, max_chars, warnings.clone(), tool_ctx, recorder.as_ref(), &policy, project_scope.as_deref())
                 .await
             {
                 LocalStep::Done(out) => return Ok(out),
@@ -403,13 +416,24 @@ impl FetchEngine {
             }
 
             // Remote reader fallback: skipped for raw and for local/private hosts. Full DNS
-            // + private/reserved check runs before any internal URL is sent to the third party.
+            // + private/reserved check runs before any internal URL is sent to the third party,
+            // and the target must still be inside the project scope.
             if local_err.is_some() && cfg.fetch_remote_fallback && !opts.raw {
                 let host = url.host_str().unwrap_or("");
+                let scope_ok = project_scope
+                    .as_deref()
+                    .map(|policy| policy.check_url(&opts.url).is_ok())
+                    .unwrap_or(true);
                 let non_public = !self.site_ctx.allow_remote_for_local_test
-                    && (is_local_or_private_host(host)
+                    && (url.host().is_some_and(|h| match h {
+                        url::Host::Ipv4(ip) => is_non_public_ip(IpAddr::V4(ip)),
+                        url::Host::Ipv6(ip) => is_non_public_ip(IpAddr::V6(ip)),
+                        url::Host::Domain(domain) => is_private_hostname(&domain),
+                    }) || is_local_or_private_host(host)
                         || url_targets_non_public_network(&url).await);
-                if non_public {
+                if !scope_ok {
+                    warnings.push("skipped remote reader fallback: target is out of project scope".to_string());
+                } else if non_public {
                     warnings.push("skipped remote reader fallback for local/private URL".to_string());
                 } else {
                     match self
@@ -418,7 +442,7 @@ impl FetchEngine {
                     {
                         Ok(page) => {
                             warnings.push("local fetch fell back to jina".to_string());
-                            let images = self.fetch_images(&page.image_urls, opts.include_images, recorder.as_ref(), &policy).await;
+                            let images = self.fetch_images_with_scope(&page.image_urls, opts.include_images, recorder.as_ref(), &policy, project_scope.as_deref()).await;
                             return Ok(build_output(
                                 &page, &opts, max_chars, false, images, warnings, None,
                             ));
@@ -538,7 +562,7 @@ impl FetchEngine {
                 ));
             }
             if let Some(best) = self
-                .local_best_effort(&opts, &url, &local_cache_key, max_chars, warnings.clone(), tool_ctx, recorder.as_ref(), &policy)
+                .local_best_effort(&opts, &url, &local_cache_key, max_chars, warnings.clone(), tool_ctx, recorder.as_ref(), &policy, project_scope.as_deref())
                 .await
             {
                 return Ok(build_output(
@@ -619,8 +643,9 @@ Notes:
         tool_ctx: Option<&ToolContext>,
         traffic: Option<&http::FetchTrafficRecorder>,
         policy: &BrowserPolicyConfig,
+        scope: Option<&ScopePolicy>,
     ) -> Option<CachedPage> {
-        match self.fetch_local(opts, url, cache_key, max_chars, warnings, tool_ctx, traffic, policy).await {
+        match self.fetch_local(opts, url, cache_key, max_chars, warnings, tool_ctx, traffic, policy, scope).await {
             LocalStep::Thin(page, _) => Some(page),
             _ => self.cache.get_stale(cache_key).filter(|p| !p.content.trim().is_empty()),
         }
@@ -637,6 +662,7 @@ Notes:
         tool_ctx: Option<&ToolContext>,
         traffic: Option<&http::FetchTrafficRecorder>,
         policy: &BrowserPolicyConfig,
+        scope: Option<&ScopePolicy>,
     ) -> LocalStep {
         let stale = self.cache.get_stale(cache_key);
         let mut extra_headers: Vec<(String, String)> = Vec::new();
@@ -649,13 +675,14 @@ Notes:
             }
         }
 
-        let dl = match http::download_recorded_with_policy(
+        let dl = match http::download_recorded_with_policy_and_scope(
             &self.client,
             &opts.url,
             &extra_headers,
             traffic,
             None,
             policy,
+            scope,
         )
         .await
         {
@@ -715,7 +742,7 @@ Notes:
             if dl.truncated {
                 w.push("response body exceeded 5 MiB cap and was truncated".to_string());
             }
-            let images = self.fetch_images(&page.image_urls, opts.include_images, traffic, policy).await;
+            let images = self.fetch_images_with_scope(&page.image_urls, opts.include_images, traffic, policy, scope).await;
             return LocalStep::Done(build_output(&page, opts, max_chars, false, images, w, None));
         }
 
@@ -742,7 +769,7 @@ Notes:
             if dl.truncated {
                 w.push("response body exceeded 5 MiB cap and was truncated".to_string());
             }
-            let images = self.fetch_images(&page.image_urls, opts.include_images, traffic, policy).await;
+            let images = self.fetch_images_with_scope(&page.image_urls, opts.include_images, traffic, policy, scope).await;
             return LocalStep::Done(build_output(&page, opts, max_chars, false, images, w, None));
         }
 
@@ -898,6 +925,7 @@ Notes:
         Ok(page)
     }
 
+    #[allow(dead_code)]
     async fn fetch_images(
         &self,
         urls: &[String],
@@ -905,16 +933,41 @@ Notes:
         traffic: Option<&http::FetchTrafficRecorder>,
         policy: &BrowserPolicyConfig,
     ) -> Vec<ToolImage> {
+        self.fetch_images_with_scope(urls, enabled, traffic, policy, None).await
+    }
+
+    async fn fetch_images_with_scope(
+        &self,
+        urls: &[String],
+        enabled: bool,
+        traffic: Option<&http::FetchTrafficRecorder>,
+        policy: &BrowserPolicyConfig,
+        scope: Option<&ScopePolicy>,
+    ) -> Vec<ToolImage> {
         if !enabled || urls.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::new();
         for u in urls.iter().take(2) {
-            // Each image URL is validated by the same URL/SSRF policy before any request.
+            // Each image URL is validated by the same URL/SSRF policy and project scope before
+            // any request.
             if check_url_policy_async(u, policy).await.is_err() {
                 continue;
             }
-            let fut = http::download_recorded_with_policy(&self.client, u, &[], traffic, Some("Image"), policy);
+            if let Some(scope) = scope {
+                if scope.check_url(u).is_err() {
+                    continue;
+                }
+            }
+            let fut = http::download_recorded_with_policy_and_scope(
+                &self.client,
+                u,
+                &[],
+                traffic,
+                Some("Image"),
+                policy,
+                scope,
+            );
             match tokio::time::timeout(Duration::from_secs(10), fut).await {
                 Ok(Ok(dl)) if dl.body.len() <= MAX_IMAGE_BYTES => {
                     let mime = dl.mime_type.as_str();

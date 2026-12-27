@@ -35,10 +35,15 @@
 use crate::tools::contract::{Tool, ToolContext};
 use globset::{GlobBuilder, GlobMatcher};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::str::FromStr;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 /// How permission checks resolve calls that no rule or tool-level check decides.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -428,12 +433,89 @@ impl PermissionRule {
     }
 }
 
+/// Extra context for an `Ask` decision: which tool asked, why, and a short summary of the
+/// tool input shown to the user (or approval UI) deciding it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionRequest {
+    /// Name of the tool requesting permission.
+    pub tool_name: String,
+    /// Human-readable reason the call needs confirmation (rule, tool-level ask, or mode).
+    pub reason: String,
+    /// Bounded single-line summary of the tool input (compact JSON, truncated).
+    pub summary: String,
+    /// Key used for session-level ("allow for this session") approvals: the tool name plus
+    /// the normalized permission subject when the call has one (for example
+    /// `bash:git status` or `write:/repo/src/lib.rs`), otherwise just the tool name.
+    pub session_key: String,
+}
+
+/// Maximum characters kept in [`PermissionRequest::summary`].
+const MAX_PERMISSION_SUMMARY_CHARS: usize = 240;
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut truncated: String = text.chars().take(max_chars).collect();
+    truncated.push('…');
+    truncated
+}
+
+/// Compact, single-line, bounded summary of a tool's input for approval prompts and events.
+pub fn summarize_tool_input(input: &Value) -> String {
+    let compact = serde_json::to_string(input).unwrap_or_else(|_| "null".to_string());
+    truncate_chars(&compact, MAX_PERMISSION_SUMMARY_CHARS)
+}
+
+/// Result of evaluating rules and mode without consulting a prompter.
+///
+/// Every `Ask` path in [`PermissionChecker::evaluate_request`] returns immediately, so the
+/// async execution pipeline can await [`PermissionPrompter::decide_async`] without blocking a
+/// Tokio worker thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionEvaluation {
+    /// The call may run.
+    Allow,
+    /// The call is rejected; the reason is sent back to the model.
+    Deny(String),
+    /// The call needs confirmation; ask the prompter (or deny in `dontAsk` mode, which is
+    /// already folded into `Deny` by the checker).
+    Ask(PermissionRequest),
+}
+
 /// Decides `Ask` permission decisions. The default [`DenyPrompter`] rejects them
-/// (non-interactive / fail-closed); a future REPL prompter can ask the user.
-pub trait PermissionPrompter: Send + Sync {
+/// (non-interactive / fail-closed); interactive Web / CLI prompters wait for the user.
+pub trait PermissionPrompter: Send + Sync + 'static {
     /// Resolve `decision`. `Ask` decisions are normally turned into `Allow` or `Deny`;
     /// non-`Ask` decisions should be returned unchanged.
     fn decide(&self, tool_name: &str, decision: PermissionDecision) -> PermissionDecision;
+
+    /// Request-aware synchronous variant (carries the reason, input summary and session key).
+    /// Defaults to [`PermissionPrompter::decide`].
+    fn decide_request(&self, request: PermissionRequest) -> PermissionDecision {
+        self.decide(&request.tool_name, PermissionDecision::Ask(request.reason))
+    }
+
+    /// Request-aware asynchronous variant used by the async tool execution pipeline.
+    ///
+    /// The default implementation runs [`PermissionPrompter::decide_request`] on Tokio's
+    /// blocking thread pool, so a synchronous prompter (for example one reading stdin) never
+    /// blocks an async worker and works on both `current_thread` and multi-thread runtimes.
+    /// Prompters that wait asynchronously (the Web approval broker) override this method.
+    fn decide_async(
+        self: Arc<Self>,
+        request: PermissionRequest,
+    ) -> Pin<Box<dyn Future<Output = PermissionDecision> + Send>> {
+        let tool_name = request.tool_name.clone();
+        Box::pin(async move {
+            match tokio::task::spawn_blocking(move || self.decide_request(request)).await {
+                Ok(decision) => decision,
+                Err(_) => PermissionDecision::Deny(format!(
+                    "permission required for {tool_name}; denied (permission prompter failed)"
+                )),
+            }
+        })
+    }
 }
 
 /// Default prompter for non-interactive runs: every `Ask` becomes a `Deny`.
@@ -448,6 +530,400 @@ impl PermissionPrompter for DenyPrompter {
             )),
             other => other,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// User approval broker (P1-1)
+// ---------------------------------------------------------------------------
+
+/// Default number of seconds a pending approval request waits before being denied.
+pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 120;
+/// Environment variable overriding the approval timeout (seconds, must be > 0).
+pub const APPROVAL_TIMEOUT_ENV: &str = "OXSY_APPROVAL_TIMEOUT_SECS";
+/// Maximum number of resolved/expired request ids remembered so a late resolution attempt
+/// answers `409` (already resolved/expired) instead of `404` (unknown).
+const MAX_FINISHED_APPROVALS: usize = 1024;
+
+/// Timeout used for new approval requests: `OXSY_APPROVAL_TIMEOUT_SECS` when set to a
+/// positive integer, otherwise [`DEFAULT_APPROVAL_TIMEOUT_SECS`] (120 seconds).
+pub fn approval_timeout_from_env() -> Duration {
+    std::env::var(APPROVAL_TIMEOUT_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS))
+}
+
+/// User decision for one pending permission request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    /// Allow this one call.
+    Allow,
+    /// Allow this call and remember its session key for the rest of the session.
+    AllowSession,
+    /// Reject the call.
+    Deny,
+}
+
+impl ApprovalDecision {
+    /// Canonical API/event string (`allow` / `allow_session` / `deny`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::AllowSession => "allow_session",
+            Self::Deny => "deny",
+        }
+    }
+
+    /// Parse the canonical API decision string (`allow` / `allow_session` / `deny`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "allow" => Some(Self::Allow),
+            "allow_session" => Some(Self::AllowSession),
+            "deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+}
+
+/// Error returned by [`ApprovalBroker::resolve`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalResolveError {
+    /// No pending or remembered request matches this session + request id (`404`).
+    NotFound,
+    /// The request existed but already timed out, was cancelled, or was resolved (`409`).
+    ExpiredOrResolved,
+}
+
+/// A resolved approval returned to the HTTP layer (for logging / response bodies).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedApproval {
+    pub request: PermissionRequest,
+    pub decision: ApprovalDecision,
+}
+
+struct PendingApprovalEntry {
+    session_id: String,
+    request: PermissionRequest,
+    async_tx: Option<tokio::sync::oneshot::Sender<ApprovalDecision>>,
+    blocking_tx: Option<std::sync::mpsc::SyncSender<ApprovalDecision>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinishedOutcome {
+    Resolved,
+    Expired,
+    Cancelled,
+}
+
+#[derive(Default)]
+struct BrokerInner {
+    pending: HashMap<String, PendingApprovalEntry>,
+    /// request_id -> (session_id, outcome) for recently finished requests.
+    finished: HashMap<String, (String, FinishedOutcome)>,
+    finished_order: VecDeque<String>,
+    /// session_id -> allowed `PermissionRequest::session_key`s.
+    session_allows: HashMap<String, HashSet<String>>,
+}
+
+impl BrokerInner {
+    fn record_finished(&mut self, request_id: &str, session_id: &str, outcome: FinishedOutcome) {
+        if self
+            .finished
+            .insert(request_id.to_string(), (session_id.to_string(), outcome))
+            .is_none()
+        {
+            self.finished_order.push_back(request_id.to_string());
+        }
+        while self.finished_order.len() > MAX_FINISHED_APPROVALS {
+            if let Some(oldest) = self.finished_order.pop_front() {
+                self.finished.remove(&oldest);
+            }
+        }
+    }
+}
+
+/// Async waiter returned by [`ApprovalBroker::register`].
+pub struct ApprovalHandle {
+    request_id: String,
+    session_id: String,
+    receiver: tokio::sync::oneshot::Receiver<ApprovalDecision>,
+}
+
+impl ApprovalHandle {
+    /// Broker-assigned identifier echoed in SSE events and the HTTP resolution request.
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    /// Session this request belongs to.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Wait for the decision. Returns `None` when the sender was dropped (for example the
+    /// request expired or its session was deleted before a decision was delivered).
+    pub async fn recv(&mut self) -> Option<ApprovalDecision> {
+        (&mut self.receiver).await.ok()
+    }
+
+    /// Non-blocking receive of an already delivered decision.
+    pub fn try_recv(&mut self) -> Option<ApprovalDecision> {
+        self.receiver.try_recv().ok()
+    }
+}
+
+/// Blocking waiter returned by [`ApprovalBroker::register_blocking`] for non-async callers.
+pub struct BlockingApprovalHandle {
+    request_id: String,
+    session_id: String,
+    receiver: std::sync::mpsc::Receiver<ApprovalDecision>,
+}
+
+impl BlockingApprovalHandle {
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Block until a decision is delivered or `timeout` elapses.
+    pub fn recv_timeout(
+        self,
+        timeout: Duration,
+    ) -> Result<ApprovalDecision, std::sync::mpsc::RecvTimeoutError> {
+        self.receiver.recv_timeout(timeout)
+    }
+
+    /// Block until a decision is delivered.
+    pub fn recv(self) -> Result<ApprovalDecision, std::sync::mpsc::RecvError> {
+        self.receiver.recv()
+    }
+}
+
+/// Tracks pending user approval requests per session, delivers decisions to waiters, and
+/// remembers session-level allow keys ("allow for this session").
+///
+/// The broker is transport-agnostic: the Web layer publishes `permission_request` SSE events
+/// and resolves via `POST /api/sessions/{id}/permission`; other frontends can use the same
+/// async or blocking handles. Requests that are never resolved expire after the configured
+/// timeout (default 120s) and are denied by the waiter.
+pub struct ApprovalBroker {
+    timeout: Duration,
+    inner: Mutex<BrokerInner>,
+}
+
+impl Default for ApprovalBroker {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS))
+    }
+}
+
+impl ApprovalBroker {
+    /// Create a broker whose waiters expire unapproved requests after `timeout` (zero falls
+    /// back to the 120s default).
+    pub fn new(timeout: Duration) -> Self {
+        let timeout = if timeout.is_zero() {
+            Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS)
+        } else {
+            timeout
+        };
+        Self { timeout, inner: Mutex::new(BrokerInner::default()) }
+    }
+
+    /// Default approval timeout for this broker.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BrokerInner> {
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Register a pending request and return an async handle bound to `session_id`.
+    pub fn register(&self, session_id: &str, request: PermissionRequest) -> ApprovalHandle {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut inner = self.lock();
+        inner.pending.insert(
+            request_id.clone(),
+            PendingApprovalEntry {
+                session_id: session_id.to_string(),
+                request,
+                async_tx: Some(tx),
+                blocking_tx: None,
+            },
+        );
+        ApprovalHandle {
+            request_id,
+            session_id: session_id.to_string(),
+            receiver: rx,
+        }
+    }
+
+    /// Register a pending request and return a blocking handle bound to `session_id`.
+    pub fn register_blocking(
+        &self,
+        session_id: &str,
+        request: PermissionRequest,
+    ) -> BlockingApprovalHandle {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut inner = self.lock();
+        inner.pending.insert(
+            request_id.clone(),
+            PendingApprovalEntry {
+                session_id: session_id.to_string(),
+                request,
+                async_tx: None,
+                blocking_tx: Some(tx),
+            },
+        );
+        BlockingApprovalHandle {
+            request_id,
+            session_id: session_id.to_string(),
+            receiver: rx,
+        }
+    }
+
+    /// Resolve a pending request for `session_id`. `allow_session` also records the request's
+    /// `session_key` in the session allow set. Unknown ids (or ids belonging to another
+    /// session) return [`ApprovalResolveError::NotFound`]; already resolved/expired/cancelled
+    /// ids return [`ApprovalResolveError::ExpiredOrResolved`].
+    pub fn resolve(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<ResolvedApproval, ApprovalResolveError> {
+        let mut inner = self.lock();
+        let Some(entry) = inner.pending.get(request_id) else {
+            return Err(match inner.finished.get(request_id) {
+                Some((finished_session, _)) if finished_session == session_id => {
+                    ApprovalResolveError::ExpiredOrResolved
+                }
+                _ => ApprovalResolveError::NotFound,
+            });
+        };
+        if entry.session_id != session_id {
+            return Err(ApprovalResolveError::NotFound);
+        }
+        let entry = inner
+            .pending
+            .remove(request_id)
+            .expect("pending entry checked above");
+        if decision == ApprovalDecision::AllowSession {
+            inner
+                .session_allows
+                .entry(session_id.to_string())
+                .or_default()
+                .insert(entry.request.session_key.clone());
+        }
+        if let Some(tx) = entry.async_tx {
+            let _ = tx.send(decision);
+        }
+        if let Some(tx) = entry.blocking_tx {
+            let _ = tx.send(decision);
+        }
+        let request = entry.request;
+        inner.record_finished(request_id, session_id, FinishedOutcome::Resolved);
+        Ok(ResolvedApproval { request, decision })
+    }
+
+    /// Retire a still-pending request as expired (used by a waiter after its timeout or
+    /// cancellation). Returns `true` when this call expired the request; `false` when it was
+    /// already resolved/cancelled (the decision is already in the waiter's channel).
+    pub fn expire(&self, session_id: &str, request_id: &str) -> bool {
+        let mut inner = self.lock();
+        let Some(entry) = inner.pending.get(request_id) else {
+            return false;
+        };
+        if entry.session_id != session_id {
+            return false;
+        }
+        let entry = inner
+            .pending
+            .remove(request_id)
+            .expect("pending entry checked above");
+        // Dropping the senders wakes waiters with a closed-channel result.
+        drop(entry.async_tx);
+        drop(entry.blocking_tx);
+        inner.record_finished(request_id, session_id, FinishedOutcome::Expired);
+        true
+    }
+
+    /// Deny every pending request belonging to `session_id` (session abort / deletion).
+    /// Returns the request ids that were cancelled.
+    pub fn cancel_session(&self, session_id: &str) -> Vec<String> {
+        let mut inner = self.lock();
+        let ids: Vec<String> = inner
+            .pending
+            .iter()
+            .filter(|(_, entry)| entry.session_id == session_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            if let Some(entry) = inner.pending.remove(id) {
+                if let Some(tx) = entry.async_tx {
+                    let _ = tx.send(ApprovalDecision::Deny);
+                }
+                if let Some(tx) = entry.blocking_tx {
+                    let _ = tx.send(ApprovalDecision::Deny);
+                }
+                inner.record_finished(id, session_id, FinishedOutcome::Cancelled);
+            }
+        }
+        ids
+    }
+
+    /// Whether `key` was allowed for the rest of the session via `allow_session`.
+    pub fn session_allowed(&self, session_id: &str, key: &str) -> bool {
+        self.lock()
+            .session_allows
+            .get(session_id)
+            .is_some_and(|keys| keys.contains(key))
+    }
+
+    /// Remember a session-level allow key (used by `allow_session` resolution and tests).
+    pub fn allow_session_key(&self, session_id: &str, key: &str) {
+        self.lock()
+            .session_allows
+            .entry(session_id.to_string())
+            .or_default()
+            .insert(key.to_string());
+    }
+
+    /// Forget all session-level allow keys of `session_id` (session deletion).
+    pub fn clear_session(&self, session_id: &str) {
+        self.lock().session_allows.remove(session_id);
+    }
+
+    /// Number of currently pending requests (optionally restricted to `session_id`).
+    pub fn pending_count(&self, session_id: Option<&str>) -> usize {
+        let inner = self.lock();
+        match session_id {
+            Some(session_id) => {
+                inner.pending.values().filter(|entry| entry.session_id == session_id).count()
+            }
+            None => inner.pending.len(),
+        }
+    }
+
+    /// Pending request ids for `session_id`, sorted for deterministic callers/tests.
+    pub fn pending_ids(&self, session_id: &str) -> Vec<String> {
+        let inner = self.lock();
+        let mut ids: Vec<String> = inner
+            .pending
+            .iter()
+            .filter(|(_, entry)| entry.session_id == session_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
     }
 }
 
@@ -509,6 +985,9 @@ impl PermissionChecker {
 
     /// Evaluate the permission for one tool call: deny rules -> tool-level Deny -> bypass ->
     /// ask rules -> allow rules -> tool-level Ask -> mode logic.
+    ///
+    /// Synchronous convenience wrapper around [`PermissionChecker::evaluate_request`] that
+    /// consults `prompter` directly (legacy / non-async callers such as skill expansion).
     pub fn evaluate(
         &self,
         tool: &dyn Tool,
@@ -516,13 +995,43 @@ impl PermissionChecker {
         ctx: &ToolContext,
         prompter: &dyn PermissionPrompter,
     ) -> PermissionDecision {
+        match self.evaluate_request(tool, input, ctx) {
+            PermissionEvaluation::Allow => PermissionDecision::Allow,
+            PermissionEvaluation::Deny(reason) => PermissionDecision::Deny(reason),
+            PermissionEvaluation::Ask(request) => prompter.decide_request(request),
+        }
+    }
+
+    /// Evaluate rules and mode without invoking a prompter. Returns
+    /// [`PermissionEvaluation::Ask`] with the tool name, reason, input summary and session key
+    /// when confirmation is required (the async execution pipeline awaits the prompter).
+    /// `dontAsk` mode denies every ask path directly.
+    pub fn evaluate_request(
+        &self,
+        tool: &dyn Tool,
+        input: &Value,
+        ctx: &ToolContext,
+    ) -> PermissionEvaluation {
         let tool_name = tool.name();
         let raw_subject = tool.permission_subject(input);
         let candidates = subject_candidates(tool_name, input, raw_subject.as_deref(), &ctx.cwd);
+        let ask = |reason: String| -> PermissionEvaluation {
+            if self.mode == PermissionMode::DontAsk {
+                return PermissionEvaluation::Deny(format!(
+                    "permission required for {tool_name}; denied (dontAsk mode)"
+                ));
+            }
+            PermissionEvaluation::Ask(PermissionRequest {
+                tool_name: tool_name.to_string(),
+                reason,
+                summary: summarize_tool_input(input),
+                session_key: permission_session_key(tool_name, &candidates),
+            })
+        };
 
         // 1. Deny rules always win, in every mode.
         if let Some(rule) = find_match(&self.deny, tool_name, &candidates, &ctx.cwd) {
-            return PermissionDecision::Deny(format!(
+            return PermissionEvaluation::Deny(format!(
                 "permission denied by rule `{}` for tool `{}`",
                 rule.raw, tool_name
             ));
@@ -533,84 +1042,73 @@ impl PermissionChecker {
         //    done once; an `Ask` is kept for step 6.
         let tool_check = tool.check_permissions(input, ctx);
         if let PermissionDecision::Deny(reason) = &tool_check {
-            return PermissionDecision::Deny(reason.clone());
+            return PermissionEvaluation::Deny(reason.clone());
         }
 
         // 3. Bypass mode allows everything that is not denied, skipping ask/allow rules and
         //    the mode fallback.
         if self.mode == PermissionMode::BypassPermissions {
-            return PermissionDecision::Allow;
+            return PermissionEvaluation::Allow;
         }
 
         // 4. Ask rules go to the prompter (or become a denial in dontAsk mode).
         if let Some(rule) = find_match(&self.ask, tool_name, &candidates, &ctx.cwd) {
-            return self.resolve_ask(
-                tool_name,
-                format!("permission rule `{}` requires confirmation for `{}`", rule.raw, tool_name),
-                prompter,
-            );
+            return ask(format!(
+                "permission rule `{}` requires confirmation for `{}`",
+                rule.raw, tool_name
+            ));
         }
 
         // 5. Allow rules allow the call outright (even over a tool-level `Ask`). Runtime
         //    rules added by inline skills (`allowed-tools`) are consulted here too.
         if find_match(&self.allow, tool_name, &candidates, &ctx.cwd).is_some() {
-            return PermissionDecision::Allow;
+            return PermissionEvaluation::Allow;
         }
         let dynamic_allow = self.dynamic_allow_rules();
         if !dynamic_allow.is_empty()
             && find_match(&dynamic_allow, tool_name, &candidates, &ctx.cwd).is_some()
         {
-            return PermissionDecision::Allow;
+            return PermissionEvaluation::Allow;
         }
 
         // 6. Tool-level `Ask` (a tool-level `Allow` falls through to the mode fallback).
         if let PermissionDecision::Ask(reason) = tool_check {
-            return self.resolve_ask(tool_name, reason, prompter);
+            return ask(reason);
         }
 
         // 6b. Safe skills (no `allowed-tools` / hooks) are auto-allowed by the `skill` tool's
         //     `check_permissions`; deny/ask rules above still win.
         if tool_check == PermissionDecision::Allow && tool_name == "skill" {
-            return PermissionDecision::Allow;
+            return PermissionEvaluation::Allow;
         }
 
         // 7. Mode fallback.
         match self.mode {
             // Handled in step 3.
-            PermissionMode::BypassPermissions => PermissionDecision::Allow,
+            PermissionMode::BypassPermissions => PermissionEvaluation::Allow,
             PermissionMode::AcceptEdits => {
                 if trusted_read_only(tool_name, tool, input) || matches!(tool_name, "write" | "edit") {
-                    PermissionDecision::Allow
+                    PermissionEvaluation::Allow
                 } else {
-                    self.resolve_ask(
-                        tool_name,
-                        format!("`{}` requires confirmation (acceptEdits mode)", tool_name),
-                        prompter,
-                    )
+                    ask(format!("`{}` requires confirmation (acceptEdits mode)", tool_name))
                 }
             }
             PermissionMode::Plan => {
                 if trusted_read_only(tool_name, tool, input) {
-                    PermissionDecision::Allow
+                    PermissionEvaluation::Allow
                 } else {
-                    PermissionDecision::Deny(format!(
+                    PermissionEvaluation::Deny(format!(
                         "plan mode: `{}` is not allowed (only read-only tools may run in plan mode)",
                         tool_name
                     ))
                 }
             }
-            PermissionMode::DontAsk => {
-                self.resolve_ask(tool_name, format!("`{}` requires permission", tool_name), prompter)
-            }
+            PermissionMode::DontAsk => ask(format!("`{}` requires permission", tool_name)),
             PermissionMode::Default => {
                 if trusted_read_only(tool_name, tool, input) {
-                    PermissionDecision::Allow
+                    PermissionEvaluation::Allow
                 } else {
-                    self.resolve_ask(
-                        tool_name,
-                        format!("`{}` requires permission", tool_name),
-                        prompter,
-                    )
+                    ask(format!("`{}` requires permission", tool_name))
                 }
             }
         }
@@ -621,21 +1119,6 @@ impl PermissionChecker {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
-    }
-
-    /// Resolve an `Ask`: `dontAsk` denies it outright; otherwise the prompter decides.
-    fn resolve_ask(
-        &self,
-        tool_name: &str,
-        reason: String,
-        prompter: &dyn PermissionPrompter,
-    ) -> PermissionDecision {
-        if self.mode == PermissionMode::DontAsk {
-            return PermissionDecision::Deny(format!(
-                "permission required for {tool_name}; denied (dontAsk mode)"
-            ));
-        }
-        prompter.decide(tool_name, PermissionDecision::Ask(reason))
     }
 }
 
@@ -704,6 +1187,17 @@ fn subject_candidates(
         }
     }
     candidates
+}
+
+/// Session-level allow key for a call: `tool_name` when there is no permission subject,
+/// otherwise `tool_name:<normalized subject>` (for example `bash:git status` or
+/// `write:/repo/src/lib.rs`). Scoping to the subject keeps "allow for this session" from
+/// silently widening to every future invocation of a broad tool such as `bash`.
+fn permission_session_key(tool_name: &str, candidates: &[SubjectCandidate]) -> String {
+    match candidates.first().map(|candidate| candidate.text.trim()).filter(|text| !text.is_empty()) {
+        Some(subject) => format!("{tool_name}:{subject}"),
+        None => tool_name.to_string(),
+    }
 }
 
 fn rule_matches_call(
@@ -1716,5 +2210,249 @@ mod tests {
             prompter.decide("bash", PermissionDecision::Deny("nope".into())),
             PermissionDecision::Deny("nope".into())
         );
+    }
+
+    // ---------- approval broker / request details (P1-1) ----------
+
+    fn sample_request(tool_name: &str, session_key: &str) -> PermissionRequest {
+        PermissionRequest {
+            tool_name: tool_name.to_string(),
+            reason: format!("`{tool_name}` requires permission"),
+            summary: format!("{{\"key\":\"{session_key}\"}}"),
+            session_key: session_key.to_string(),
+        }
+    }
+
+    #[test]
+    fn approval_decision_parse_matches_canonical_api_strings() {
+        assert_eq!(ApprovalDecision::parse("allow"), Some(ApprovalDecision::Allow));
+        assert_eq!(ApprovalDecision::parse(" allow_session "), Some(ApprovalDecision::AllowSession));
+        assert_eq!(ApprovalDecision::parse("deny"), Some(ApprovalDecision::Deny));
+        assert_eq!(ApprovalDecision::parse("ALLOW"), None);
+        assert_eq!(ApprovalDecision::parse("always"), None);
+        assert_eq!(ApprovalDecision::parse(""), None);
+        assert_eq!(ApprovalDecision::Allow.as_str(), "allow");
+        assert_eq!(ApprovalDecision::AllowSession.as_str(), "allow_session");
+        assert_eq!(ApprovalDecision::Deny.as_str(), "deny");
+    }
+
+    #[test]
+    fn approval_broker_timeout_defaults_to_120_seconds_and_accepts_overrides() {
+        assert_eq!(
+            ApprovalBroker::default().timeout(),
+            Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS)
+        );
+        assert_eq!(DEFAULT_APPROVAL_TIMEOUT_SECS, 120);
+        assert_eq!(
+            ApprovalBroker::new(Duration::ZERO).timeout(),
+            Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS),
+            "zero timeout falls back to the 120s default"
+        );
+        assert_eq!(ApprovalBroker::new(Duration::from_secs(5)).timeout(), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn evaluate_request_reports_tool_reason_summary_and_session_key() {
+        let checker = PermissionChecker::new(PermissionMode::Default, &PermissionSettings::default());
+        let bash = FakeTool::new("bash").subject("x");
+        let input = json!({"subject": "git status", "note": "hello"});
+        match checker.evaluate_request(&bash, &input, &ctx()) {
+            PermissionEvaluation::Ask(request) => {
+                assert_eq!(request.tool_name, "bash");
+                assert!(request.reason.contains("requires permission"), "{}", request.reason);
+                assert!(request.summary.contains("git status"), "{}", request.summary);
+                assert_eq!(request.session_key, "bash:git status");
+            }
+            other => panic!("expected ask, got {other:?}"),
+        }
+
+        // A tool without a permission subject is keyed by its tool name alone.
+        let plain = FakeTool::new("bash");
+        match checker.evaluate_request(&plain, &json!({}), &ctx()) {
+            PermissionEvaluation::Ask(request) => assert_eq!(request.session_key, "bash"),
+            other => panic!("expected ask, got {other:?}"),
+        }
+
+        // The input summary is bounded (240 chars + ellipsis).
+        let long_input = json!({"subject": "x".repeat(500)});
+        match checker.evaluate_request(&bash, &long_input, &ctx()) {
+            PermissionEvaluation::Ask(request) => {
+                assert_eq!(request.summary.chars().count(), 241);
+                assert!(request.summary.ends_with('…'), "{}", request.summary);
+            }
+            other => panic!("expected ask, got {other:?}"),
+        }
+
+        // `dontAsk` folds ask paths into Deny without creating a PermissionRequest.
+        let dont = PermissionChecker::new(PermissionMode::DontAsk, &PermissionSettings::default());
+        assert!(matches!(
+            dont.evaluate_request(&bash, &input, &ctx()),
+            PermissionEvaluation::Deny(reason) if reason.contains("dontAsk")
+        ));
+
+        // Allow rules / bypass still resolve without asking.
+        let allow = PermissionChecker::new(
+            PermissionMode::Default,
+            &settings(&["bash(git status)"], &[], &[]),
+        );
+        assert_eq!(allow.evaluate_request(&bash, &input, &ctx()), PermissionEvaluation::Allow);
+        let bypass = PermissionChecker::new(
+            PermissionMode::BypassPermissions,
+            &PermissionSettings::default(),
+        );
+        assert_eq!(bypass.evaluate_request(&bash, &input, &ctx()), PermissionEvaluation::Allow);
+    }
+
+    #[tokio::test]
+    async fn approval_broker_resolves_async_allow_session_and_rejects_repeats() {
+        let broker = ApprovalBroker::new(Duration::from_secs(5));
+        let request = sample_request("bash", "bash:git status");
+        let mut handle = broker.register("s1", request.clone());
+        let id = handle.request_id().to_string();
+        assert_eq!(handle.session_id(), "s1");
+        assert_eq!(broker.pending_count(Some("s1")), 1);
+        assert_eq!(broker.pending_ids("s1"), vec![id.clone()]);
+        assert_eq!(broker.pending_count(Some("s2")), 0);
+
+        // Unknown ids and requests belonging to another session are NotFound.
+        assert_eq!(
+            broker.resolve("s1", "missing", ApprovalDecision::Allow),
+            Err(ApprovalResolveError::NotFound)
+        );
+        assert_eq!(
+            broker.resolve("s2", &id, ApprovalDecision::Allow),
+            Err(ApprovalResolveError::NotFound)
+        );
+
+        let resolved = broker.resolve("s1", &id, ApprovalDecision::AllowSession).unwrap();
+        assert_eq!(resolved.decision, ApprovalDecision::AllowSession);
+        assert_eq!(resolved.request, request);
+        assert_eq!(handle.recv().await, Some(ApprovalDecision::AllowSession));
+        assert!(broker.session_allowed("s1", "bash:git status"));
+        assert!(!broker.session_allowed("s1", "bash:rm -rf /"));
+        assert!(!broker.session_allowed("s2", "bash:git status"));
+        assert_eq!(broker.pending_count(None), 0);
+
+        // Re-resolving or expiring a finished request reports 409 (ExpiredOrResolved).
+        assert_eq!(
+            broker.resolve("s1", &id, ApprovalDecision::Allow),
+            Err(ApprovalResolveError::ExpiredOrResolved)
+        );
+        assert!(!broker.expire("s1", &id));
+
+        // Expiring a pending request closes the waiter and a late resolve is a conflict.
+        let mut expired = broker.register("s1", sample_request("bash", "bash:ls"));
+        let expired_id = expired.request_id().to_string();
+        assert!(broker.expire("s1", &expired_id));
+        assert_eq!(expired.recv().await, None);
+        assert_eq!(
+            broker.resolve("s1", &expired_id, ApprovalDecision::Allow),
+            Err(ApprovalResolveError::ExpiredOrResolved)
+        );
+        assert!(!broker.expire("s1", &expired_id));
+
+        broker.allow_session_key("s1", "bash:extra");
+        assert!(broker.session_allowed("s1", "bash:extra"));
+        broker.clear_session("s1");
+        assert!(!broker.session_allowed("s1", "bash:git status"));
+    }
+
+    #[test]
+    fn approval_broker_blocking_handle_receives_decision_or_times_out() {
+        let broker = Arc::new(ApprovalBroker::new(Duration::from_secs(5)));
+        let handle = broker.register_blocking("s1", sample_request("write", "write:/tmp/x"));
+        let id = handle.request_id().to_string();
+        assert_eq!(handle.session_id(), "s1");
+        let resolver = {
+            let broker = Arc::clone(&broker);
+            let id = id.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                broker.resolve("s1", &id, ApprovalDecision::Allow).unwrap();
+            })
+        };
+        assert_eq!(
+            handle.recv_timeout(Duration::from_secs(2)),
+            Ok(ApprovalDecision::Allow)
+        );
+        resolver.join().unwrap();
+
+        // Timeout leaves the request pending until the waiter expires it.
+        let handle = broker.register_blocking("s1", sample_request("write", "write:/tmp/y"));
+        let id = handle.request_id().to_string();
+        let err = handle.recv_timeout(Duration::from_millis(20)).unwrap_err();
+        assert!(matches!(err, std::sync::mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(broker.pending_count(Some("s1")), 1);
+        assert!(broker.expire("s1", &id));
+        assert_eq!(broker.pending_count(Some("s1")), 0);
+        assert_eq!(
+            broker.resolve("s1", &id, ApprovalDecision::Deny),
+            Err(ApprovalResolveError::ExpiredOrResolved)
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_broker_cancel_session_denies_only_that_sessions_pending_requests() {
+        let broker = ApprovalBroker::new(Duration::from_secs(5));
+        let mut h1 = broker.register("s1", sample_request("bash", "bash:a"));
+        let mut h2 = broker.register("s1", sample_request("bash", "bash:b"));
+        let mut h3 = broker.register("s2", sample_request("bash", "bash:c"));
+        let id1 = h1.request_id().to_string();
+        let id3 = h3.request_id().to_string();
+
+        let mut cancelled = broker.cancel_session("s1");
+        cancelled.sort();
+        let mut expected = vec![id1.clone(), h2.request_id().to_string()];
+        expected.sort();
+        assert_eq!(cancelled, expected);
+        assert_eq!(h1.recv().await, Some(ApprovalDecision::Deny));
+        assert_eq!(h2.recv().await, Some(ApprovalDecision::Deny));
+        assert_eq!(broker.pending_count(Some("s1")), 0);
+        assert_eq!(broker.pending_count(Some("s2")), 1);
+        // Cancelled request ids answer 409 on late resolution; the other session still works.
+        assert_eq!(
+            broker.resolve("s1", &id1, ApprovalDecision::Allow),
+            Err(ApprovalResolveError::ExpiredOrResolved)
+        );
+        broker.resolve("s2", &id3, ApprovalDecision::Allow).unwrap();
+        assert_eq!(h3.recv().await, Some(ApprovalDecision::Allow));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn default_async_prompter_runs_sync_decide_on_the_blocking_pool() {
+        struct BlockingPrompter {
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl PermissionPrompter for BlockingPrompter {
+            fn decide(&self, _tool_name: &str, decision: PermissionDecision) -> PermissionDecision {
+                match decision {
+                    PermissionDecision::Ask(_) => {
+                        let _ = self.release.lock().unwrap().recv();
+                        PermissionDecision::Allow
+                    }
+                    other => other,
+                }
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let prompter: Arc<dyn PermissionPrompter> =
+            Arc::new(BlockingPrompter { release: std::sync::Mutex::new(rx) });
+        let handle = tokio::spawn({
+            let prompter = Arc::clone(&prompter);
+            async move { prompter.decide_async(sample_request("bash", "bash:ls")).await }
+        });
+        // If `decide_async` called the blocking `decide` inline, the current_thread runtime
+        // would be blocked here and the send below could never run.
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tx.send(()).unwrap();
+        let decision = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("decide_async must not block the current_thread worker")
+            .unwrap();
+        assert_eq!(decision, PermissionDecision::Allow);
     }
 }

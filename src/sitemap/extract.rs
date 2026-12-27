@@ -11,12 +11,13 @@
 
 use crate::sitemap::normalize::{normalize_path, origin_of, path_from_full_url, query_keys_of};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 use url::Url;
 
 /// One URL path candidate extracted from a JS string/template literal.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtractedEndpoint {
     pub path: String,
     pub resolved_origin: String,
@@ -31,6 +32,12 @@ pub struct ExtractedEndpoint {
     pub column: usize,
     pub offset: usize,
     pub snippet: String,
+    /// Semantic endpoint tag (`list|get|add|update|delete|export|upload|auth|other`).
+    #[serde(default)]
+    pub category_tag: String,
+    /// True when the endpoint was derived by prepending a baseURL to a relative path.
+    #[serde(default)]
+    pub base_inferred: bool,
 }
 
 const ASSET_SUFFIXES: &[&str] = &[
@@ -87,7 +94,7 @@ pub fn is_known_cdn(script_url: &str) -> bool {
         .is_some_and(|h| is_public_cdn_host(&h))
 }
 
-fn is_simple_ident(s: &str) -> bool {
+pub(crate) fn is_simple_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else { return false };
     if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
@@ -107,7 +114,7 @@ fn floor_boundary(s: &str, mut idx: usize) -> usize {
 /// Advance past a backslash escape at byte `i` (which points at `\\`): skip the backslash
 /// plus the next whole UTF-8 character, so `\` followed by a multi-byte character (e.g. a
 /// full-width space U+3000 in a real bundle) never leaves the cursor inside a character.
-fn skip_escape(src: &str, i: usize) -> usize {
+pub(crate) fn skip_escape(src: &str, i: usize) -> usize {
     let len = src.len();
     let next = i + 1;
     if next >= len {
@@ -171,7 +178,7 @@ fn push_unescape(src: &str, i: &mut usize, out: &mut String) {
 }
 
 /// Decode escapes in a plain quoted string body (between quotes).
-fn decode_plain_inner(raw: &str) -> String {
+pub(crate) fn decode_plain_inner(raw: &str) -> String {
     if !raw.contains('\\') {
         return raw.to_string();
     }
@@ -190,7 +197,7 @@ fn decode_plain_inner(raw: &str) -> String {
 }
 
 /// Find closing brace for `${` at `open_brace` (byte index of `{`); depth limit 5.
-fn find_matching_brace(src: &str, open_brace: usize, depth_guard: usize) -> Option<usize> {
+pub(crate) fn find_matching_brace(src: &str, open_brace: usize, depth_guard: usize) -> Option<usize> {
     if depth_guard > 5 {
         return None;
     }
@@ -391,16 +398,19 @@ fn skip_regex_literal(src: &str, slash_pos: usize) -> Option<usize> {
     None
 }
 
-struct Literal {
-    inner_raw: String,
-    text: String,
-    hints: Vec<String>,
-    had_interp: bool,
-    start: usize,
-    end: usize,
+#[derive(Debug, Clone)]
+pub(crate) struct ScannedLiteral {
+    pub inner_raw: String,
+    pub text: String,
+    pub hints: Vec<String>,
+    pub had_interp: bool,
+    pub start: usize,
+    pub end: usize,
+    /// Opening quote byte: `'`, `"` or `` ` ``.
+    pub quote: u8,
 }
 
-fn scan_literals(src: &str) -> Vec<Literal> {
+pub(crate) fn scan_literals(src: &str) -> Vec<ScannedLiteral> {
     let b = src.as_bytes();
     let len = b.len();
     let mut out = Vec::new();
@@ -450,13 +460,14 @@ fn scan_literals(src: &str) -> Vec<Literal> {
                     let end = i + 1;
                     let inner_raw = &src[start + 1..i];
                     let text = decode_plain_inner(inner_raw);
-                    out.push(Literal {
+                    out.push(ScannedLiteral {
                         inner_raw: inner_raw.to_string(),
                         text,
                         hints: Vec::new(),
                         had_interp: false,
                         start,
                         end,
+                        quote,
                     });
                     i = end;
                 } else {
@@ -472,13 +483,14 @@ fn scan_literals(src: &str) -> Vec<Literal> {
                     &src[start + 1..end]
                 };
                 let had_interp = inner_raw.contains("${");
-                out.push(Literal {
+                out.push(ScannedLiteral {
                     inner_raw: inner_raw.to_string(),
                     text,
                     hints,
                     had_interp,
                     start,
                     end,
+                    quote: b'`',
                 });
                 i = end.max(start + 1);
             }
@@ -556,7 +568,7 @@ fn before_method(before: &str) -> Option<&'static str> {
     None
 }
 
-fn infer_callsite(src: &str, lit_start: usize, lit_end: usize) -> (Option<String>, bool) {
+pub(crate) fn infer_callsite(src: &str, lit_start: usize, lit_end: usize) -> (Option<String>, bool) {
     static METHOD_OBJ_RE: OnceLock<Regex> = OnceLock::new();
     let method_re = METHOD_OBJ_RE.get_or_init(|| {
         Regex::new(r#"method\s*:\s*["']([A-Za-z]+)["']"#).expect("method object regex")
@@ -664,7 +676,7 @@ pub fn redact_text(input: &str) -> String {
     out
 }
 
-fn make_snippet(src: &str, start: usize, end: usize) -> String {
+pub(crate) fn make_snippet(src: &str, start: usize, end: usize) -> String {
     let s = floor_boundary(src, start.min(src.len()));
     let e = floor_boundary(src, end.min(src.len())).max(s);
     let left_start = {
@@ -692,10 +704,10 @@ fn make_snippet(src: &str, start: usize, end: usize) -> String {
     src[left_start..right_end].chars().take(240).collect()
 }
 
-struct Classified {
-    resolved_origin: String,
-    path: String,
-    query_keys: Vec<String>,
+pub(crate) struct Classified {
+    pub resolved_origin: String,
+    pub path: String,
+    pub query_keys: Vec<String>,
 }
 
 /// XML namespace / spec / schema hosts that appear in vendor bundles as URL strings but are
@@ -717,7 +729,7 @@ fn is_noise_host(host: &str) -> bool {
     )
 }
 
-fn classify_candidate(t: &str, default_origin: &str, had_interp: bool) -> Option<Classified> {
+pub(crate) fn classify_candidate(t: &str, default_origin: &str, had_interp: bool) -> Option<Classified> {
     if t.is_empty() {
         return None;
     }
@@ -897,6 +909,8 @@ pub fn extract(source: &str, default_origin: &str) -> (Vec<ExtractedEndpoint>, O
                 .chars()
                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
         let asset = asset_for_path(&c.path) || (single_pascal && !is_callsite);
+        let category_tag =
+            crate::jsintel::eval::category_tag(&c.path, inferred_method.as_deref()).to_string();
         out.push(ExtractedEndpoint {
             path: c.path,
             resolved_origin: c.resolved_origin,
@@ -911,6 +925,8 @@ pub fn extract(source: &str, default_origin: &str) -> (Vec<ExtractedEndpoint>, O
             column,
             offset: lit.start,
             snippet,
+            category_tag,
+            base_inferred: false,
         });
     }
     (out, sourcemap)

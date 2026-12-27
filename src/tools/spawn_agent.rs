@@ -5,8 +5,9 @@
 //! and derives an isolated child context (see [`crate::agents::runtime`]).
 //!
 //! * **Synchronous** (`run_in_background: false`): runs the normal agent loop to completion.
-//!   The `tool_result` sent back to the parent contains the child's final assistant text plus
-//!   an `agentId` / `<usage>` trailer.
+//!   The `tool_result` sent back to the parent contains the child's final report wrapped in
+//!   the anti-forgery frame (`[Subagent report]` + every report line indented) plus an
+//!   unindented `agentId` / `<usage>` trailer.
 //! * **Asynchronous** (the default when `run_in_background` is omitted, or
 //!   `run_in_background: true`, or `background: true` on the definition): registers a task in
 //!   the shared [`crate::tasks::TaskRegistry`], spawns the runner on Tokio and returns
@@ -19,7 +20,7 @@
 
 use crate::agents::definition::{SubagentContextMode, WORKTREE_ISOLATION};
 use crate::agents::registry::GENERAL_PURPOSE_AGENT;
-use crate::agents::runtime::{SubagentOptions, launch_async_subagent, run_subagent};
+use crate::agents::runtime::{SubagentOptions, launch_async_subagent, run_subagent, wrap_subagent_report};
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
 use crate::tools::util::input_schema_for;
 use async_trait::async_trait;
@@ -28,30 +29,30 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::path::PathBuf;
 
-pub const AGENT_DESCRIPTION: &str = "Launch a subagent to work on a self-contained task and return its final report. \
-Subagents run in the background by default: the call returns immediately with an `agentId` and `output_file`, you \
-continue working, and the user can keep chatting with you while the subagent runs. When it finishes, a \
-`<task-notification>` with the result is delivered to your conversation. After launching background agents, end your \
-turn with a short status update and let `<task-notification>` auto-continue; do NOT hold the session run open with a \
-long blocking `task_output` wait (`block=true`). Use `task_output` with `block=false` for a quick status check, \
-`task_stop` to stop a background agent, and `send_message` to continue an existing agent. Pass `run_in_background: false` only for short tasks where you need the result \
-immediately in this same turn: the call then blocks until the subagent finishes and returns its report directly (auto-continue web sessions ignore `run_in_background: false` and always launch in the background). \
-The subagent starts with a fresh conversation by default: it cannot see your history, so the `prompt` must contain \
-everything it needs (goal, relevant file paths, what you already ruled out, and what to report back). Use subagents \
-to parallelize independent work, to search broadly, or to keep large intermediate tool output out of your context. \
-Available built-in agent types: `general-purpose` (full tool access), `explore` (read-only codebase search: read, glob, grep), \
-and `research` (web/online research with web_search, web_fetch, browser and traffic tools, no shell or file-writing, returns a cited report), \
-plus any custom agents defined in `.0xsy/agents/*.md` or `~/.0xsy/agents/*.md`. Prefer `explore` for codebase searches and `research` \
-for web research (omit `run_in_background` or pass true so it runs in background while you keep talking; avoid `run_in_background: false` \
-for long web investigations). Set `context: \"fork\"` to have the subagent inherit your conversation history, system prompt and exact tool set \
-(it then shares your prompt-cache prefix). Set `isolation: \"worktree\"` to run the subagent in its own git worktree \
-of this repository: if it leaves uncommitted changes the worktree and branch are kept and their path/branch are \
-returned in the result; otherwise they are cleaned up automatically. Pass the optional `max_turns` parameter (integer \
-1–500) to cap how many model turns this subagent may take; when omitted, the agent definition's `max_turns` frontmatter \
-(for example `research` uses 40) or the global `subagent_max_turns` setting (default 50) applies. Subagent results are not shown to the user \
-directly — relay what matters in your own text. Call the `agent` tool multiple times in one message to run \
-independent subagents in parallel. Subagents cannot launch further subagents. For security-testing tasks, the `prompt` MUST instruct the subagent to record every confirmed or suspected vulnerability with `traffic_annotate` before it finishes (`traffic_id` for captured/replayed requests, `url` + optional `method` for bash/curl/web_fetch requests); otherwise findings only exist in the report text and are NOT saved to the vulnerability library. The synchronous result ends with an \
-`agentId` and a `<usage>` line (turns, tokens, duration).";
+pub const AGENT_DESCRIPTION: &str = "\
+Launch a subagent to handle a self-contained task and return its final report.\n\
+\n\
+## When to use\n\
+- Delegate independent work you can run in parallel, broad searches, or tasks with large intermediate output (scan results, JS bundles, HTTP bodies) that would flood your context.\n\
+- For security testing, prefer delegating concrete execution to workers; keep planning, synthesis and user communication to yourself.\n\
+- Do NOT delegate a trivial single-fact lookup you can answer directly from context, and once you delegate a search do not also run the same search yourself — wait for the worker.\n\
+\n\
+## Background and results\n\
+- Subagents run in the background by default: the call returns an `agentId` immediately and a `<task-notification>` arrives when finished. After launching background workers, end your turn with a brief status update — do NOT hold the session open with a long `task_output` (`block: true`) wait. Use `task_output` with `block: false` for a quick status peek.\n\
+- Never fabricate or predict a pending worker's results — the notification is never something you write yourself. If the user asks before it arrives, say it is still running.\n\
+- Pass `run_in_background: false` only for short tasks whose result you need immediately in this turn.\n\
+- A subagent's report is NOT shown to the user — relay what matters in your own words.\n\
+\n\
+## Context and continuation\n\
+- Fresh subagents cannot see your conversation history: the `prompt` must contain the goal, exact scope/constraints, relevant paths or blackboard keys, prior findings already ruled out, and what to report back.\n\
+- Use `send_message` with a worker's `agentId` to continue it with its context intact; a new `agent` call starts fresh. Use `task_stop` to cancel work you no longer need.\n\
+- Call `agent` multiple times in one response to run independent workers in parallel. Subagents cannot spawn further subagents.\n\
+\n\
+## Agent types and options\n\
+- Built-in types: `general-purpose` (full execution tools), `explore` (read-only codebase search: read/glob/grep), `research` (web research: web_search/web_fetch/browser/traffic tools, no shell, cited report). Custom types come from `.0xsy/agents/*.md` and `~/.0xsy/agents/*.md`.\n\
+- `context: \"fork\"` inherits your history, system prompt and tools (shares prompt cache); `isolation: \"worktree\"` runs in a separate git worktree.\n\
+- `max_turns` (1–500) overrides the turn budget (defaults to agent definition `max_turns` or `subagent_max_turns`).\n\
+- For security-testing tasks, the `prompt` MUST instruct the worker to record confirmed/suspected vulnerabilities with `traffic_annotate` (with reproducible PoC) before finishing.";
 
 /// Input schema for the `agent` tool.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -368,9 +369,11 @@ impl Tool for SpawnAgentTool {
             .await
             .map_err(|err| ToolError::new(err.message))?;
 
+        // Only the report body is wrapped in the anti-forgery frame; the `agentId` / `<usage>` /
+        // worktree trailer stays at column zero so the frontend can still parse it.
         let mut content = format!(
             "{}\n\nagentId: {}\n<usage>turns: {}, input_tokens: {}, output_tokens: {}, duration_ms: {}</usage>",
-            outcome.text.trim_end(),
+            wrap_subagent_report(&outcome.text),
             outcome.agent_id,
             outcome.turns,
             outcome.usage.input_tokens,
@@ -462,10 +465,24 @@ mod tests {
         let input = json!({"description": "x", "prompt": "y"});
         assert_eq!(tool.name(), "agent");
         let description = tool.description();
-        assert!(description.contains("MUST instruct the subagent to record"), "{description}");
+        assert!(description.contains("MUST instruct the worker to record"), "{description}");
         assert!(description.contains("`traffic_annotate`"), "{description}");
-        assert!(description.contains("`traffic_id`") && description.contains("`url`"), "{description}");
-        assert!(description.contains("NOT saved to the vulnerability library"), "{description}");
+        assert!(description.contains("with reproducible PoC"), "{description}");
+        for section in [
+            "## When to use",
+            "## Background and results",
+            "## Context and continuation",
+            "## Agent types and options",
+        ] {
+            assert!(description.contains(section), "missing structured section `{section}`: {description}");
+        }
+        assert!(description.contains("do NOT hold the session open with a long `task_output` (`block: true`) wait"), "{description}");
+        assert!(description.contains("A subagent's report is NOT shown to the user"), "{description}");
+        assert!(description.contains("Never fabricate or predict a pending worker's results"), "{description}");
+        assert!(description.contains("`context: \"fork\"`"), "{description}");
+        assert!(description.contains("`isolation: \"worktree\"`"), "{description}");
+        assert!(description.contains("`max_turns` (1–500) overrides the turn budget"), "{description}");
+        assert!(description.contains("`subagent_max_turns`"), "{description}");
         assert!(tool.is_read_only(&input));
         assert!(tool.is_concurrency_safe(&input));
         let schema = tool.input_schema();
@@ -644,9 +661,10 @@ mod tests {
         let (tool_use_id, is_error, content) = &results[0];
         assert_eq!(tool_use_id, "toolu_a1");
         assert!(!is_error);
-        assert!(content.starts_with("Found: alpha.txt, beta.txt"), "{content}");
-        assert!(content.contains("agentId: a"), "{content}");
-        assert!(content.contains("<usage>turns: 1, input_tokens: 12, output_tokens: 7, duration_ms: "), "{content}");
+        assert!(content.starts_with("[Subagent report] "), "{content}");
+        assert!(content.contains("\n  Found: alpha.txt, beta.txt\n"), "{content}");
+        assert!(content.contains("\n\nagentId: a"), "agentId trailer must stay unindented: {content}");
+        assert!(content.contains("\n<usage>turns: 1, input_tokens: 12, output_tokens: 7, duration_ms: "), "{content}");
         assert!(content.trim_end().ends_with("</usage>"), "{content}");
 
         // The child's streamed text deltas are not forwarded to the parent's event stream.
@@ -733,7 +751,7 @@ mod tests {
         let child_t1 = &seen[1];
         assert_eq!(
             child_t1.tool_names,
-            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "blackboard", "respond_to_parent"],
+            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "blackboard", "js_analyze", "respond_to_parent"],
             "general-purpose keeps all tools except agent"
         );
         assert!(child_t1.system.contains("general-purpose subagent"), "{}", child_t1.system);
@@ -754,8 +772,9 @@ mod tests {
         let results = tool_results_in_messages(&seen[3].messages);
         assert_eq!(results.len(), 1);
         let content = &results[0].2;
-        assert!(content.starts_with("First line: hello from file"), "{content}");
-        assert!(content.contains("<usage>turns: 2, input_tokens: 24, output_tokens: 14, duration_ms: "), "{content}");
+        assert!(content.starts_with("[Subagent report] "), "{content}");
+        assert!(content.contains("\n  First line: hello from file\n"), "{content}");
+        assert!(content.contains("\n<usage>turns: 2, input_tokens: 24, output_tokens: 14, duration_ms: "), "{content}");
         let agent_id = agent_id_from_result(content);
         let metadata: Value = serde_json::from_str(
             &std::fs::read_to_string(transcripts.join(format!("{agent_id}.json"))).unwrap(),
@@ -1429,7 +1448,7 @@ mod tests {
         assert!(xml.contains(&format!("<task-id>{agent_id}</task-id>")), "{xml}");
         assert!(xml.contains("<status>completed</status>"), "{xml}");
         assert!(xml.contains("<summary>Agent \"run in background\" completed</summary>"), "{xml}");
-        assert!(xml.contains("<result>bg-ok</result>"), "{xml}");
+        assert!(xml.contains(&format!("<result>{}</result>", wrap_subagent_report("bg-ok"))), "{xml}");
         assert!(xml.contains("<usage>turns: 1, input_tokens: 12, output_tokens: 7, duration_ms: "), "{xml}");
         assert!(xml.contains("</usage>"), "{xml}");
         assert!(xml.trim_end().ends_with("</task-notification>"), "{xml}");
@@ -1736,7 +1755,14 @@ mod tests {
 
         let notifications = ctx.tasks.drain_notifications();
         assert_eq!(notifications.len(), 1);
-        assert!(notifications[0].contains("<result>read the note and handled the message</result>"), "{}", notifications[0]);
+        assert!(
+            notifications[0].contains(&format!(
+                "<result>{}</result>",
+                wrap_subagent_report("read the note and handled the message")
+            )),
+            "{}",
+            notifications[0]
+        );
     }
 
     #[tokio::test]
@@ -1797,7 +1823,11 @@ mod tests {
         assert!(state.notified, "the resumed run notifies again after completion");
         let notifications = ctx.tasks.drain_notifications();
         assert_eq!(notifications.len(), 1, "resumed run emits its own completion notification");
-        assert!(notifications[0].contains("<result>second answer</result>"), "{}", notifications[0]);
+        assert!(
+            notifications[0].contains(&format!("<result>{}</result>", wrap_subagent_report("second answer"))),
+            "{}",
+            notifications[0]
+        );
         assert!(notifications[0].contains("<summary>Agent \"resumable task\" completed</summary>"), "{}", notifications[0]);
 
         // The resumed child received the replayed transcript plus the new user message.
@@ -1942,7 +1972,8 @@ mod tests {
         assert_eq!(parent_results.len(), 1);
         assert_eq!(parent_results[0].0, "toolu_parent_fork");
         assert!(!parent_results[0].1);
-        assert!(parent_results[0].2.starts_with("4"), "{}", parent_results[0].2);
+        assert!(parent_results[0].2.starts_with("[Subagent report] "), "{}", parent_results[0].2);
+        assert!(parent_results[0].2.contains("\n  4\n"), "{}", parent_results[0].2);
         assert!(parent_results[0].2.contains("agentId: a"), "{}", parent_results[0].2);
         assert!(
             parent_results[0].2.contains("<usage>turns: 2, input_tokens: 24, output_tokens: 14, duration_ms: "),
@@ -2127,7 +2158,8 @@ mod tests {
         let parent_results = tool_results_in_messages(&seen[2].messages);
         let content = &parent_results[0].2;
         assert!(!parent_results[0].1, "{content}");
-        assert!(content.starts_with("done, no changes"), "{content}");
+        assert!(content.starts_with("[Subagent report] "), "{content}");
+        assert!(content.contains("\n  done, no changes\n"), "{content}");
         assert!(!content.contains("worktreePath"), "removed worktree must not be reported: {content}");
         assert!(!content.contains("worktreeBranch"), "{content}");
 
@@ -2254,7 +2286,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(result.content.starts_with("sync work"), "{}", result.content);
+        assert!(result.content.starts_with("[Subagent report] "), "{}", result.content);
+        assert!(result.content.contains("\n  sync work\n"), "{}", result.content);
         assert!(result.content.contains("<usage>turns: 1"), "{}", result.content);
         assert_eq!(result.summary.as_deref().map(|s| s.starts_with("agent worker → 1 turns")), Some(true));
         assert_eq!(ctx.tasks.list().len(), 1, "sync launch registers no background task");
@@ -2272,7 +2305,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(result.content.starts_with("cfg sync work"), "{}", result.content);
+        assert!(result.content.starts_with("[Subagent report] "), "{}", result.content);
+        assert!(result.content.contains("\n  cfg sync work\n"), "{}", result.content);
         assert!(result.content.contains("<usage>turns: 1"), "{}", result.content);
         assert_eq!(ctx.tasks.list().len(), 1, "sync launch registers no background task");
         assert_eq!(cfg_provider.seen().len(), 1);
@@ -2324,7 +2358,7 @@ mod tests {
         assert!(seen[0].system.contains("general-purpose subagent"), "{}", seen[0].system);
         assert_eq!(
             seen[0].tool_names,
-            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "blackboard", "respond_to_parent"]
+            vec!["bash", "read", "write", "edit", "glob", "grep", "skill", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "blackboard", "js_analyze", "respond_to_parent"]
         );
         assert!(!seen[0].tool_names.contains(&"agent".to_string()));
     }
@@ -2397,7 +2431,16 @@ mod tests {
 
         let notifications = ctx.tasks.drain_notifications();
         assert_eq!(notifications.len(), 1);
-        assert!(notifications[0].contains(&trailer), "{}", notifications[0]);
+        assert!(
+            notifications[0].contains("  worktreePath: ") && notifications[0].contains("  worktreeBranch: "),
+            "report body (including the worktree lines) is indented inside the wrapped result: {}",
+            notifications[0]
+        );
+        assert!(
+            notifications[0].contains(&wrap_subagent_report(&format!("async wrote a file\n\n{trailer}"))),
+            "{}",
+            notifications[0]
+        );
 
         let info = crate::agents::worktree::WorktreeIsolation {
             repo_root: crate::agents::worktree::git_toplevel(repo.path()).unwrap(),

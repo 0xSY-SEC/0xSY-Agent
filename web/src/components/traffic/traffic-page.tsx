@@ -140,7 +140,11 @@ export function TrafficPage() {
   const [query, setQuery] = React.useState("");
   const [methodFilter, setMethodFilter] = React.useState("all");
   const [statusFilter, setStatusFilter] = React.useState<TrafficStatusFilter>("all");
-  const [sessionFilter, setSessionFilter] = React.useState(() => initialUrlSession || "all");
+  // An explicit `?entry=` deep link wins over `?session_id=`: do not apply a conflicting session
+  // filter that could hide the target entry (the detail pane + list head still show it).
+  const [sessionFilter, setSessionFilter] = React.useState(() =>
+    urlEntryId !== null ? "all" : initialUrlSession || "all",
+  );
   const [projectFilter, setProjectFilter] = React.useState(PROJECT_FILTER_ACTIVE);
   const [ownerFilter, setOwnerFilter] = React.useState("all");
   const [sourceFilter, setSourceFilter] = React.useState<TrafficSourceFilter>("all");
@@ -165,14 +169,14 @@ export function TrafficPage() {
   const vulnsByTraffic = React.useMemo(() => groupVulnsByTraffic(vulnItems), [vulnItems]);
 
   const pausedRef = React.useRef(false);
-  const sessionFilterRef = React.useRef(initialUrlSession || "all");
+  const sessionFilterRef = React.useRef(urlEntryId !== null ? "all" : initialUrlSession || "all");
   const projectFilterRef = React.useRef(projectFilter);
   const activeProjectIdRef = React.useRef(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
   projectFilterRef.current = projectFilter;
   const ownerFilterRef = React.useRef("all");
   const sourceFilterRef = React.useRef<TrafficSourceFilter>("all");
-  const lastUrlSessionRef = React.useRef(initialUrlSession);
+  const lastUrlSessionRef = React.useRef(urlEntryId !== null ? "" : initialUrlSession);
   /** `?entry=` id already selected via the deep link (history.replaceState does not update it). */
   const entryHandledRef = React.useRef<number | null>(null);
   const pendingEventsRef = React.useRef<TrafficStreamEvent[]>([]);
@@ -707,14 +711,16 @@ export function TrafficPage() {
 
   // Apply URL `?session_id=` changes (initial value handled by state initializer above).
   React.useEffect(() => {
+    // While an explicit `?entry=` deep link is active, a `?session_id=` filter must not hide it.
+    if (urlEntryId !== null) return;
     const next = urlSessionParam?.trim() || "";
     if (next && next !== lastUrlSessionRef.current) {
       lastUrlSessionRef.current = next;
       handleSessionFilterChange(next);
     }
-  }, [urlSessionParam, handleSessionFilterChange]);
+  }, [urlSessionParam, urlEntryId, handleSessionFilterChange]);
 
-  // Deep link `?entry=<id>` (from the vulns page): fetch and select that entry directly, even
+  // Deep link `?entry=<id>` (from the vulns page / JS intel): fetch and select that entry directly, even
   // when it is not part of the loaded page or current session filter.
   React.useEffect(() => {
     if (urlEntryId === null) {
@@ -725,6 +731,14 @@ export function TrafficPage() {
     entryHandledRef.current = urlEntryId;
     handleSelect(urlEntryId);
   }, [urlEntryId, handleSelect]);
+
+  // Keep the deep-linked entry at the head of the list even when the server snapshot / active
+  // filters would otherwise drop it (e.g. related traffic from another session or an older page).
+  React.useEffect(() => {
+    if (urlEntryId === null || !detail || detail.id !== urlEntryId) return;
+    if (entries.some((entry) => entry.id === detail.id)) return;
+    setEntries((prev) => (prev.some((entry) => entry.id === detail.id) ? prev : [detail, ...prev]));
+  }, [urlEntryId, detail, entries]);
 
   const resetFilters = React.useCallback(() => {
     setQuery("");

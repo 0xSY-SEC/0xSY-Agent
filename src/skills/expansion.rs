@@ -112,8 +112,10 @@ const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Permission + hook policy applied to embedded shell commands (`` !`<command>` ``) when a
 /// skill is invoked through the `skill` tool inside an agent loop. Each embedded command is
-/// authorized as a `bash` tool call (PreToolUse hooks + `bash(...)` permission rules + mode)
-/// before it runs, so `deny bash(rm:*)` also blocks `rm` inside a skill.
+/// authorized as a `bash` tool call (`PreToolUse` hooks + `bash(...)` permission rules + mode)
+/// before it runs, and its result is reported to the matching `PostToolUse` (success) or
+/// `PostToolUseFailure` (non-zero exit / timeout / spawn failure) hooks afterwards, so
+/// `deny bash(rm:*)` also blocks `rm` inside a skill and hooks observe embedded commands.
 #[derive(Clone)]
 pub struct EmbeddedShellPolicy {
     permissions: Arc<PermissionChecker>,
@@ -161,6 +163,24 @@ impl EmbeddedShellPolicy {
             PermissionDecision::Ask(reason) => Err(format!("permission required: {reason}")),
         }
     }
+
+    async fn run_post_tool_use(&self, command: &str, output: &str) -> crate::hooks::HookOutcome {
+        let input = serde_json::json!({ "command": command });
+        self.hooks
+            .run_post_tool_use("bash", &input, &self.tool_ctx.cwd, output, false)
+            .await
+    }
+
+    async fn run_post_tool_use_failure(
+        &self,
+        command: &str,
+        error: &str,
+    ) -> crate::hooks::HookOutcome {
+        let input = serde_json::json!({ "command": command });
+        self.hooks
+            .run_post_tool_use_failure("bash", &input, &self.tool_ctx.cwd, error)
+            .await
+    }
 }
 
 /// Expand `skill.body` with `args` (arguments only; embedded shell commands are left as-is).
@@ -190,7 +210,8 @@ pub async fn expand_skill_with_shell_with_traffic(
 }
 
 /// Like [`expand_skill_with_shell_with_traffic`] but authorizes every embedded shell
-/// command through `policy` (bash permission rules + PreToolUse hooks) before running it.
+/// command through `policy` (bash permission rules + PreToolUse hooks) before running it and
+/// reports its result to the matching PostToolUse / PostToolUseFailure hooks afterwards.
 /// Blocked commands are replaced with a `[shell command blocked: ...]` marker.
 pub async fn expand_skill_with_shell_guarded(
     skill: &SkillDefinition,
@@ -771,8 +792,54 @@ async fn run_shell_embedding(
         return format!("[shell command blocked: {reason}]");
     }
     match run_embedded_shell_with_args(command, cwd, timeout, args, traffic).await {
-        Ok(stdout) => stdout,
-        Err(marker) => marker,
+        Ok(stdout) => {
+            let mut output = stdout;
+            if let Some(policy) = policy {
+                let post = policy.run_post_tool_use(command, &output).await;
+                append_embedded_hook_outcome(&mut output, "PostToolUse", post);
+            }
+            output
+        }
+        Err(marker) => {
+            let mut output = marker;
+            if let Some(policy) = policy {
+                let post = policy.run_post_tool_use_failure(command, &output).await;
+                append_embedded_hook_outcome(&mut output, "PostToolUseFailure", post);
+            }
+            output
+        }
+    }
+}
+
+/// Append PostToolUse/PostToolUseFailure hook output to an embedded shell command result using
+/// the same contract as the normal tool pipeline: a blocking hook adds
+/// `{event} hook blocked: <reason>` and non-empty hook stdout/error context is wrapped in
+/// `<hook>...</hook>` blocks.
+fn append_embedded_hook_outcome(
+    output: &mut String,
+    event_name: &str,
+    outcome: crate::hooks::HookOutcome,
+) {
+    if let Some(reason) = outcome.blocking {
+        let reason = reason.trim();
+        if !reason.is_empty() {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(&format!("{event_name} hook blocked: {reason}"));
+        }
+    }
+    for context in outcome.additional_context {
+        let text = context.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str("<hook>");
+        output.push_str(text);
+        output.push_str("</hook>\n");
     }
 }
 

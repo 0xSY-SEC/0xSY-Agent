@@ -13,7 +13,7 @@ pub mod http;
 #[cfg(test)]
 mod tests;
 
-pub use index::SiteMapStore;
+pub use index::{ScriptSourceInput, SiteMapStore};
 pub use tool::SiteMapTool;
 
 use crate::config::{Config, DEFAULT_TRAFFIC_SCRIPT_MAX_BODY_BYTES, oxsy_home_dir};

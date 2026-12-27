@@ -37,8 +37,10 @@ interface BuiltinAgentMeta {
   backgroundDefault: boolean;
 }
 
-/** Static metadata mirroring `src/agents/registry.rs` built-ins (the API only returns name + description). */
-const BUILTIN_AGENTS: Record<string, BuiltinAgentMeta> = {
+type AgentWithBuiltin = ToolInfo & { builtin?: boolean };
+
+/** Metadata mirroring `src/agents/registry.rs` built-ins (display only; the API drives builtin status). */
+const BUILTIN_AGENT_META: Record<string, BuiltinAgentMeta> = {
   "general-purpose": {
     label: "通用子 Agent",
     toolMode: "全部工具",
@@ -75,12 +77,42 @@ const BUILTIN_AGENTS: Record<string, BuiltinAgentMeta> = {
     summary: "多来源在线调研：深度检索、对比产品/框架、收集社区观点并输出带引用的调研报告；默认后台运行。",
     backgroundDefault: true,
   },
+  recon: {
+    label: "攻击面测绘 Agent",
+    toolMode: "测绘工具白名单（无 shell）",
+    tools: [
+      "browser",
+      "web_fetch",
+      "traffic_query",
+      "traffic_get",
+      "traffic_replay",
+      "traffic_annotate",
+      "site_map",
+      "js_analyze",
+      "blackboard",
+      "read",
+      "glob",
+      "grep",
+    ],
+    maxTurns: "60 轮",
+    summary:
+      "攻击面测绘：从 JS/抓包提取接口与隐藏路径、识别前后端与 WAF 指纹、提取凭据候选与配置，并在授权 scope 内做限速探测与子域横向；默认后台运行，无 bash 权限。",
+    backgroundDefault: true,
+  },
 };
+
+/** Fallback for older backends that do not return the `builtin` flag. */
+const FALLBACK_BUILTIN_AGENTS = new Set(["general-purpose", "explore", "research", "recon"]);
 
 type SourceFilter = "all" | "builtin" | "custom";
 
 function isBuiltinAgent(agent: ToolInfo): boolean {
-  return agent.name in BUILTIN_AGENTS;
+  const flag = (agent as AgentWithBuiltin).builtin;
+  return typeof flag === "boolean" ? flag : FALLBACK_BUILTIN_AGENTS.has(agent.name);
+}
+
+function builtinAgentMeta(agent: ToolInfo): BuiltinAgentMeta | undefined {
+  return isBuiltinAgent(agent) ? BUILTIN_AGENT_META[agent.name] : undefined;
 }
 
 function AgentDetailSheet({
@@ -102,7 +134,8 @@ function AgentDetailSheet({
   );
 
   if (!agent) return null;
-  const builtin = BUILTIN_AGENTS[agent.name];
+  const builtin = isBuiltinAgent(agent);
+  const meta = builtinAgentMeta(agent);
   const invocation = JSON.stringify({ subagent_type: agent.name, prompt: "…", run_in_background: true }, null, 2);
 
   const handleCopy = async () => {
@@ -137,7 +170,11 @@ function AgentDetailSheet({
               </Badge>
             </div>
             <SheetDescription className="text-xs text-muted-foreground">
-              {builtin ? `${builtin.label} · 子 Agent` : "子 Agent（后端 AgentRegistry）"}
+              {meta
+                ? `${meta.label} · 子 Agent`
+                : builtin
+                  ? "内置子 Agent（后端 AgentRegistry）"
+                  : "子 Agent（后端 AgentRegistry）"}
             </SheetDescription>
           </div>
           <SheetClose asChild>
@@ -161,7 +198,7 @@ function AgentDetailSheet({
               描述
             </h3>
             <p className="text-sm leading-relaxed text-foreground">{agent.description || "后端未提供描述"}</p>
-            {builtin ? <p className="text-xs leading-relaxed text-muted-foreground">{builtin.summary}</p> : null}
+            {meta ? <p className="text-xs leading-relaxed text-muted-foreground">{meta.summary}</p> : null}
           </section>
 
           <section className="space-y-2">
@@ -169,15 +206,15 @@ function AgentDetailSheet({
               <Wrench className="size-3.5" aria-hidden="true" />
               工具权限与限制
             </h3>
-            {builtin ? (
+            {meta ? (
               <div className="space-y-2 rounded-lg border bg-muted/25 p-3 text-xs">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <ShieldCheck className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                  <span className="font-medium text-foreground">{builtin.toolMode}</span>
+                  <span className="font-medium text-foreground">{meta.toolMode}</span>
                 </div>
-                {builtin.tools.length > 0 ? (
+                {meta.tools.length > 0 ? (
                   <div className="flex flex-wrap gap-1">
-                    {builtin.tools.map((tool) => (
+                    {meta.tools.map((tool) => (
                       <code key={tool} className="rounded border bg-muted/40 px-1 py-0.5 font-mono text-[10px]">
                         {tool}
                       </code>
@@ -186,13 +223,18 @@ function AgentDetailSheet({
                 ) : null}
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t pt-2 text-muted-foreground">
                   <span>
-                    最大轮次：<span className="text-foreground">{builtin.maxTurns}</span>
+                    最大轮次：<span className="text-foreground">{meta.maxTurns}</span>
                   </span>
                   <span>
-                    默认运行方式：<span className="text-foreground">{builtin.backgroundDefault ? "后台" : "同步"}</span>
+                    默认运行方式：<span className="text-foreground">{meta.backgroundDefault ? "后台" : "同步"}</span>
                   </span>
                 </div>
               </div>
+            ) : builtin ? (
+              <p className="rounded-lg border border-dashed bg-muted/20 p-3 text-xs leading-relaxed text-muted-foreground">
+                内置子 Agent 由后端注册；当前 <code className="font-mono">/api/meta</code>{" "}
+                仅返回名称、描述与内置标记，未暴露工具白名单与 max_turns。
+              </p>
             ) : (
               <p className="rounded-lg border border-dashed bg-muted/20 p-3 text-xs leading-relaxed text-muted-foreground">
                 自定义 Agent 由后端从用户/项目配置加载；当前 <code className="font-mono">/api/meta</code>{" "}
@@ -279,7 +321,7 @@ export function AgentsPage() {
       return (
         agent.name.toLowerCase().includes(trimmedQuery) ||
         (agent.description ?? "").toLowerCase().includes(trimmedQuery) ||
-        (BUILTIN_AGENTS[agent.name]?.label ?? "").toLowerCase().includes(trimmedQuery)
+        (builtinAgentMeta(agent)?.label ?? "").toLowerCase().includes(trimmedQuery)
       );
     });
   }, [agents, sourceFilter, trimmedQuery]);
@@ -444,7 +486,8 @@ export function AgentsPage() {
           ) : (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3" data-testid="agents-grid">
               {filtered.map((agent) => {
-                const builtin = BUILTIN_AGENTS[agent.name];
+                const builtin = isBuiltinAgent(agent);
+                const meta = builtinAgentMeta(agent);
                 return (
                   <Card
                     key={agent.name}
@@ -461,7 +504,7 @@ export function AgentsPage() {
                             {agent.name}
                           </CardTitle>
                           <CardDescription className="mt-1 text-xs">
-                            {builtin ? `${builtin.label} · 子 Agent` : "子 Agent"}
+                            {meta ? `${meta.label} · 子 Agent` : builtin ? "内置子 Agent" : "子 Agent"}
                           </CardDescription>
                         </div>
                         <Badge
@@ -477,11 +520,13 @@ export function AgentsPage() {
                         {agent.description || "暂无描述"}
                       </p>
                       <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                        {builtin ? (
+                        {meta ? (
                           <>
-                            <span className="rounded border bg-muted/40 px-1.5 py-0.5">{builtin.toolMode}</span>
-                            <span className="rounded border bg-muted/40 px-1.5 py-0.5">{builtin.maxTurns}</span>
+                            <span className="rounded border bg-muted/40 px-1.5 py-0.5">{meta.toolMode}</span>
+                            <span className="rounded border bg-muted/40 px-1.5 py-0.5">{meta.maxTurns}</span>
                           </>
+                        ) : builtin ? (
+                          <span className="rounded border bg-muted/40 px-1.5 py-0.5">内置子 Agent</span>
                         ) : (
                           <span className="rounded border bg-muted/40 px-1.5 py-0.5">由后端配置定义</span>
                         )}

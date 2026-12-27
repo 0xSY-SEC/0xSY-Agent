@@ -74,6 +74,32 @@ impl ToolContext {
     pub fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
         self.parent_agent.as_ref().and_then(|parent| parent.cancel_flag.clone())
     }
+
+    /// Project/session scope hard gate attached to the calling agent run. Read from the
+    /// parent-agent snapshot (set per call by `AgentContext::execution_env`) so `ToolContext`
+    /// needs no extra field and every derived subagent inherits the same policy.
+    pub fn scope(&self) -> Option<Arc<crate::scope::ScopePolicy>> {
+        self.parent_agent.as_ref().and_then(|parent| parent.scope.clone())
+    }
+}
+
+/// Test helper: attach a scope policy to a standalone `ToolContext` by building a parent-agent
+/// snapshot that carries it (production contexts get this from `AgentContext::execution_env`).
+#[cfg(test)]
+pub(crate) fn tool_ctx_with_test_scope(
+    mut ctx: ToolContext,
+    scope: crate::scope::ScopePolicy,
+) -> ToolContext {
+    use crate::agents::registry::AgentRegistry;
+    use crate::agents::testing::{ScriptedProvider, parent_context};
+    use crate::tools::registry::ToolRegistry;
+
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let agents = AgentRegistry::with_user_dir(&ctx.cwd, None);
+    let mut parent = parent_context(provider, ToolRegistry::new(), &ctx.cwd, agents);
+    parent.scope = Some(Arc::new(scope));
+    ctx.parent_agent = Some(Arc::new(ParentAgentState::from_context(&parent)));
+    ctx
 }
 
 /// One inline base64 image attached to a [`ToolResult`] (design doc §13.1).

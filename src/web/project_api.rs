@@ -24,6 +24,7 @@ use super::api::{delete_session_core, json_error, DEFAULT_TITLE};
 use super::WebState;
 use crate::engagement::EngagementMode;
 use crate::projects::{Project, ProjectError, ProjectInput, ProjectPatch};
+use crate::scope::ScopePolicy;
 use crate::session;
 use crate::session_meta::{self, SessionMeta};
 use axum::body::Bytes;
@@ -81,6 +82,8 @@ struct CreateProjectRequest {
     color: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
+    #[serde(default)]
+    scope: Option<ScopePolicy>,
 }
 
 fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
@@ -123,6 +126,24 @@ struct UpdateProjectRequest {
     /// a string → validated against the allowed cwd roots.
     #[serde(default, deserialize_with = "deserialize_double_option_cwd")]
     cwd: Option<Option<String>>,
+    /// Absent → unchanged; `null` or an empty policy object → clear the scope; an object →
+    /// validated and stored.
+    #[serde(default, deserialize_with = "deserialize_scope_patch")]
+    scope: Option<Option<ScopePolicy>>,
+}
+
+/// Accept either `null` (clear → `Some(None)`) or a scope policy object (`Some(Some(policy))`).
+fn deserialize_scope_patch<'de, D>(deserializer: D) -> Result<Option<Option<ScopePolicy>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Null => Ok(Some(None)),
+        other => serde_json::from_value::<ScopePolicy>(other)
+            .map(|scope| Some(Some(scope)))
+            .map_err(serde::de::Error::custom),
+    }
 }
 
 /// JSON summary of a project with dynamic statistics.
@@ -147,6 +168,7 @@ fn project_summary_with_session_count(
         "is_default": project.is_default,
         "created_at_ms": project.created_at_ms,
         "updated_at_ms": project.updated_at_ms,
+        "scope": project.scope,
         "session_count": session_count,
         "vuln_count": vuln_count,
         "traffic_count": traffic_count,
@@ -270,6 +292,7 @@ async fn create_project(
         description: body.description,
         color: body.color,
         cwd: Some(cwd),
+        scope: body.scope,
     };
     let projects = Arc::clone(&state.projects);
     let created = tokio::task::spawn_blocking(move || projects.create(&input)).await;
@@ -330,6 +353,12 @@ async fn update_project(
         description: body.description,
         color: body.color,
         cwd,
+        // `scope: null` or an empty policy object clears the scope; absent leaves it untouched.
+        scope: match body.scope {
+            None => None,
+            Some(None) => Some(ScopePolicy::default()),
+            Some(Some(scope)) => Some(scope),
+        },
     };
     let projects = Arc::clone(&state.projects);
     let updated = tokio::task::spawn_blocking(move || projects.update(&id, &patch)).await;
@@ -1694,5 +1723,116 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "{body}");
         assert!(state.projects.get(&project_a_id).is_none());
         assert!(session_meta::load(&state.session_dir, &session_a_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn project_api_scope_create_patch_clear_and_validate() {
+        let dir = TempDir::new("project-api-scope");
+        let state = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])), ToolRegistry::new());
+        let app = crate::web::router(Arc::clone(&state));
+
+        // Default project exposes scope: null.
+        let (st, list) = send(&app, get("/api/projects")).await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        assert!(list["projects"][0]["scope"].is_null(), "{list}");
+
+        // Create with a full scope policy.
+        let scope_json = json!({
+            "domains": ["example.com", "*.example.com"],
+            "exclude_domains": ["cdn.example.com"],
+            "cidrs": ["192.168.111.0/24"],
+            "ports": [80, 443],
+            "allow_ip_direct": false
+        });
+        let (st, created) = send(
+            &app,
+            post_json("/api/projects", json!({"name": "Scoped", "scope": scope_json})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{created}");
+        let project_id = created["project"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["project"]["scope"], scope_json, "{created}");
+        let stored = state.projects.get(&project_id).unwrap();
+        let stored_scope = stored.scope.expect("scope persisted");
+        assert_eq!(stored_scope.domains, vec!["example.com", "*.example.com"]);
+        assert_eq!(stored_scope.ports, vec![80, 443]);
+
+        // Detail and list return the scope.
+        let (st, detail) = send(&app, get(&format!("/api/projects/{project_id}"))).await;
+        assert_eq!(st, StatusCode::OK, "{detail}");
+        assert_eq!(detail["scope"]["cidrs"][0], "192.168.111.0/24");
+
+        // PATCH replaces scope; absent scope leaves it unchanged.
+        let (st, patched) = send(
+            &app,
+            patch_json(&format!("/api/projects/{project_id}"), json!({"description": "d"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+        assert_eq!(patched["project"]["scope"], scope_json, "absent scope unchanged");
+
+        let new_scope = json!({"domains": ["only.example.org"], "cidrs": [], "ports": [], "exclude_domains": [], "allow_ip_direct": true});
+        let (st, patched) = send(
+            &app,
+            patch_json(&format!("/api/projects/{project_id}"), json!({"scope": new_scope})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+        assert_eq!(patched["project"]["scope"], new_scope);
+
+        // Invalid CIDR → 400 and scope unchanged.
+        let (st, bad) = send(
+            &app,
+            patch_json(&format!("/api/projects/{project_id}"), json!({"scope": {"cidrs": ["10.0.0.0/33"]}})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}");
+        assert!(bad["error"].as_str().unwrap().contains("invalid CIDR"), "{bad}");
+        assert_eq!(
+            state.projects.get(&project_id).unwrap().scope.unwrap().domains,
+            vec!["only.example.org"]
+        );
+        let (st, bad_create) = send(
+            &app,
+            post_json("/api/projects", json!({"name": "BadScope", "scope": {"cidrs": ["nope"]}})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_create}");
+
+        // Clearing with an empty policy object and with null.
+        let (st, cleared) = send(
+            &app,
+            patch_json(
+                &format!("/api/projects/{project_id}"),
+                json!({"scope": {"domains": [], "cidrs": []}}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cleared}");
+        assert!(cleared["project"]["scope"].is_null(), "{cleared}");
+        assert_eq!(state.projects.get(&project_id).unwrap().scope, None);
+
+        let (st, _) = send(
+            &app,
+            patch_json(&format!("/api/projects/{project_id}"), json!({"scope": scope_json})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, cleared_null) = send(
+            &app,
+            patch_json(&format!("/api/projects/{project_id}"), json!({"scope": null})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cleared_null}");
+        assert!(cleared_null["project"]["scope"].is_null(), "{cleared_null}");
+        assert_eq!(state.projects.get(&project_id).unwrap().scope, None);
+
+        // Wrong JSON type → 400.
+        let (st, bad_type) = send(
+            &app,
+            patch_json(&format!("/api/projects/{project_id}"), json!({"scope": "example.com"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_type}");
     }
 }

@@ -530,6 +530,7 @@ async fn fork_session(
         project_id,
         last_context_tokens: None,
         engagement_mode: orig_meta.engagement_mode,
+        scope: orig_meta.scope.clone(),
     };
     if let Err(err) = session_meta::save(&state.session_dir, &meta) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
@@ -1106,6 +1107,7 @@ mod tests {
             project_id: state.projects.default_project_id(),
             last_context_tokens: None,
             engagement_mode: crate::engagement::EngagementMode::RedTeam,
+            scope: None,
         };
         session_meta::save(&state.session_dir, &meta).unwrap();
 
@@ -2085,6 +2087,7 @@ mod tests {
                 description: None,
                 color: None,
                 cwd: Some(dir.path().to_string_lossy().into_owned()),
+                scope: None,
             })
             .unwrap();
         let old_id = "zz-old-project-session";

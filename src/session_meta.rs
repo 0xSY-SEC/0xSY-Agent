@@ -81,6 +81,9 @@ pub struct SessionMeta {
     /// whole meta file (which would lose the title/project/fork metadata).
     #[serde(default, deserialize_with = "deserialize_engagement_mode_lenient")]
     pub engagement_mode: EngagementMode,
+    /// Optional session-level scope override (takes precedence over `Project.scope` when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<crate::scope::ScopePolicy>,
 }
 
 fn deserialize_engagement_mode_lenient<'de, D>(deserializer: D) -> Result<EngagementMode, D::Error>
@@ -110,6 +113,7 @@ impl Default for SessionMeta {
             project_id: None,
             last_context_tokens: None,
             engagement_mode: EngagementMode::RedTeam,
+            scope: None,
         }
     }
 }
@@ -133,6 +137,7 @@ impl SessionMeta {
             project_id: None,
             last_context_tokens: None,
             engagement_mode: EngagementMode::RedTeam,
+            scope: None,
         }
     }
 
@@ -263,6 +268,7 @@ pub fn load_or_derive(
         project_id: None,
         last_context_tokens: None,
         engagement_mode: EngagementMode::RedTeam,
+        scope: None,
     }
 }
 
@@ -1630,6 +1636,48 @@ mod tests {
             .filter(|name| name.contains(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scope_round_trips_and_legacy_meta_without_scope_loads() {
+        let dir = temp_dir("session-meta-scope");
+        let sid = "s-scope-meta";
+        let scope = crate::scope::ScopePolicy {
+            domains: vec!["example.com".into()],
+            cidrs: vec!["10.0.0.0/8".into()],
+            ports: vec![443],
+            ..crate::scope::ScopePolicy::default()
+        };
+        let mut meta = SessionMeta::fresh(sid, "scoped", "/tmp/project");
+        assert_eq!(meta.scope, None, "fresh meta has no scope override");
+        meta.scope = Some(scope.clone());
+        save(&dir, &meta).unwrap();
+
+        let loaded = load(&dir, sid).expect("meta loads");
+        assert_eq!(loaded.scope.as_ref(), Some(&scope));
+
+        // Old meta JSON without a `scope` key loads with scope = None.
+        let legacy = json!({
+            "id": "legacy-scope",
+            "title": "old",
+            "custom_title": false,
+            "title_auto": true,
+            "title_user_messages": 0,
+            "cwd": "/tmp/project",
+            "created_at_ms": 1,
+            "updated_at_ms": 2
+        });
+        std::fs::write(meta_path(&dir, "legacy-scope"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let legacy_loaded = load(&dir, "legacy-scope").expect("legacy meta loads");
+        assert_eq!(legacy_loaded.scope, None);
+
+        // A None scope is omitted from the serialized JSON.
+        let plain = SessionMeta::fresh("plain-scope", "plain", "/tmp/project");
+        save(&dir, &plain).unwrap();
+        let raw = std::fs::read_to_string(meta_path(&dir, "plain-scope")).unwrap();
+        assert!(!raw.contains("\"scope\""), "None scope should be skipped: {raw}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

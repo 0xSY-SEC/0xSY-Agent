@@ -4,25 +4,18 @@
 //! and are placed after [`crate::prompts::SYSTEM_PROMPT_DYNAMIC_BOUNDARY`], so they never
 //! invalidate the cached static prefix.
 
-use crate::prompts::static_sections::{
-    TOOL_AGENT, TOOL_BASH, TOOL_SKILL, has_tool,
-};
+use crate::prompts::static_sections::{TOOL_BASH, TOOL_SKILL, has_tool};
 use crate::skills::registry::{SkillRegistry, render_skill_listing};
 use std::path::Path;
 
-/// 8. Session guidance: only mentions tools that are actually enabled.
+/// 8. Session guidance: only mentions tools that are actually enabled. `agent` usage guidance
+/// lives in the `agent` tool description (`AGENT_DESCRIPTION`) so there is a single source.
 pub fn session_guidance(tool_names: &[String]) -> Option<String> {
     let mut items: Vec<String> = Vec::new();
 
     if has_tool(tool_names, TOOL_BASH) {
         items.push(
-            "`bash` runs each command in a fresh shell (`bash -lc <command>` on Unix, `cmd /C <command>` on Windows): commands must be self-contained — don't rely on `cd` or variables from earlier calls. Pass `timeout_ms` for commands that may run long and `description` for a short human-readable summary."
-                .to_string(),
-        );
-    }
-    if has_tool(tool_names, TOOL_AGENT) {
-        items.push(
-            "When you use the `agent` tool, the subagent's results are not shown to the user directly — relay what matters in your own text. Subagents run in the background by default and report back via `<task-notification>`; the user can keep chatting while they run. After launching background workers, end your turn with a brief status update and let `<task-notification>` auto-continue — do NOT hold the session open with a long blocking `task_output` wait (`block: true`). Use `task_output` with `block: false` for a quick status check, `task_stop` to stop a background agent, `send_message` to continue one, and pass `run_in_background: false` only for short tasks whose result you need immediately in the same turn. If you delegate research to a subagent, do not also perform the same searches yourself."
+            "`bash` runs each command in a fresh shell (`bash -lc <command>` on Unix, `cmd /C <command>` on Windows): commands must be self-contained — don't rely on `cd` or variables from earlier calls. Pass `timeout_ms` for commands that may run long and `description` for a short human-readable summary. Prefer dedicated file/search tools over `cat`/`head`/`grep` when they are available. Background commands (`run_in_background`) do not need a trailing `&`, and they notify you automatically when they finish — do not poll their output file."
                 .to_string(),
         );
     }
@@ -136,10 +129,17 @@ mod tests {
     #[test]
     fn session_guidance_is_conditional_on_tools() {
         assert!(session_guidance(&[]).is_none());
+        assert!(
+            session_guidance(&["agent".to_string()]).is_none(),
+            "agent guidance lives in AGENT_DESCRIPTION, not session_guidance"
+        );
         let bash_only = session_guidance(&["bash".to_string()]).unwrap();
         assert!(bash_only.starts_with("# Session-specific guidance"));
         assert!(bash_only.contains("`bash`"));
+        assert!(bash_only.contains("do not poll their output file"), "{bash_only}");
+        assert!(bash_only.contains("Prefer dedicated file/search tools"), "{bash_only}");
         assert!(!bash_only.contains("`skill`"));
+        assert!(!bash_only.contains("`agent`"));
 
         let all = vec![
             "bash".to_string(),
@@ -147,10 +147,13 @@ mod tests {
             "skill".to_string(),
         ];
         let guidance = session_guidance(&all).unwrap();
-        assert!(guidance.contains("`agent`"));
+        assert!(!guidance.contains("`agent`"), "agent guidance must not be duplicated: {guidance}");
+        assert!(!guidance.contains("Subagents run in the background"), "{guidance}");
         assert!(guidance.contains("`skill`"));
-        assert!(guidance.contains("do NOT hold the session open"), "{guidance}");
-        assert!(guidance.contains("block: false"), "{guidance}");
+        assert!(!guidance.contains("do NOT hold the session open"), "{guidance}");
+        assert!(!guidance.contains("block: false"), "{guidance}");
+        assert!(!guidance.contains("block: true"), "{guidance}");
+        assert!(!guidance.contains("task_output"), "{guidance}");
     }
 
     #[test]

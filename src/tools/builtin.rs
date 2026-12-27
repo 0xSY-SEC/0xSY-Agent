@@ -8,8 +8,9 @@
 //! `web_search` and `web_fetch` (appended at the end in that order), then `site_map` (19th),
 //! `traffic_annotate` (20th), `update_plan` (21st, the main agent's visible task plan),
 //! `update_topology` (22nd, the main agent's network/attack topology graph), `blackboard`
-//! (23rd, the session-wide shared findings board for the main agent and all subagents), and
-//! `coverage` (24th, the SRC-mode path coverage ledger).
+//! (23rd, the session-wide shared findings board for the main agent and all subagents),
+//! `coverage` (24th, the SRC-mode path coverage ledger), and `js_analyze` (25th, JS
+//! attack-surface intelligence extraction: endpoints -> sitemap, intel -> blackboard).
 
 use crate::fetch::WebFetchTool;
 use crate::search::WebSearchTool;
@@ -24,6 +25,7 @@ use crate::tools::file_read::ReadTool;
 use crate::tools::file_write::WriteTool;
 use crate::tools::glob::GlobTool;
 use crate::tools::grep::GrepTool;
+use crate::tools::js_analyze::JsAnalyzeTool;
 use crate::tools::memory::MemoryTool;
 use crate::tools::send_message::SendMessageTool;
 use crate::tools::skill::SkillTool;
@@ -64,6 +66,7 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(UpdateTopologyTool::new()),
         Arc::new(BlackboardTool::new()),
         Arc::new(CoverageTool::new()),
+        Arc::new(JsAnalyzeTool::new()),
     ]
 }
 
@@ -82,9 +85,10 @@ mod tests {
             "task_stop", "send_message", "browser", "traffic_query", "traffic_get",
             "traffic_replay", "memory", "web_search", "web_fetch", "site_map",
             "traffic_annotate", "update_plan", "update_topology", "blackboard", "coverage",
+            "js_analyze",
         ];
         assert_eq!(names, all_names);
-        assert_eq!(tools.len(), 24);
+        assert_eq!(tools.len(), 25);
 
         let mut registry = ToolRegistry::new();
         for tool in tools {
@@ -92,11 +96,11 @@ mod tests {
         }
         assert_eq!(registry.names(), all_names);
         assert!(!registry.is_empty());
-        assert_eq!(registry.len(), 24);
+        assert_eq!(registry.len(), 25);
 
         // Every tool converts to a valid SDK tool definition with an object schema.
         let sdk_tools = registry.to_sdk_tools();
-        assert_eq!(sdk_tools.len(), 24);
+        assert_eq!(sdk_tools.len(), 25);
         for tool in sdk_tools {
             let json = serde_json::to_value(&tool).unwrap();
             assert_eq!(json["input_schema"]["type"], "object", "{json}");
@@ -234,6 +238,17 @@ mod tests {
             cov.input_schema()["properties"]["action"]["enum"],
             json!(["overview", "next", "mark", "release", "reset"])
         );
+
+        let js = find("js_analyze");
+        assert!(!js.is_read_only(&input), "js_analyze writes sitemap/blackboard/topology");
+        assert!(js.is_concurrency_safe(&input));
+        assert!(!js.should_defer());
+        assert_eq!(required("js_analyze"), json!(null));
+        assert_eq!(
+            js.input_schema()["properties"]["action"]["enum"],
+            json!(["analyze", "extract_endpoints", "secrets", "fingerprints", "chunks", "favicon_hash"])
+        );
+        assert_eq!(js.input_schema()["properties"]["max_scripts"]["maximum"], 100);
 
         let tq = find("traffic_query");
         let tg = find("traffic_get");

@@ -656,7 +656,7 @@ Run the check for $ARGUMENTS and report the exact token FORK-TOKEN-42.\n",
         assert!(!child.system.contains("PARENT-SECRET-HISTORY"));
         assert_eq!(
             child.tool_names,
-            vec!["bash", "read", "write", "edit", "glob", "grep", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "blackboard", "skill", "respond_to_parent"],
+            vec!["bash", "read", "write", "edit", "glob", "grep", "browser", "traffic_query", "traffic_get", "traffic_replay", "memory", "web_search", "web_fetch", "site_map", "traffic_annotate", "blackboard", "js_analyze", "skill", "respond_to_parent"],
             "subagent tool pool drops agent and task tools"
         );
         let child_messages = child.messages.as_array().unwrap();
@@ -1068,5 +1068,155 @@ Run the check for $ARGUMENTS and report the exact token FORK-TOKEN-42.\n",
         let tool_ctx2 = ctx2.execution_env().tool_ctx;
         let result2 = SkillTool::new().call(json!({"name": "shell-ok"}), &tool_ctx2).await.unwrap();
         assert_eq!(result2.content, "# Skill: shell-ok\n\nValue: embedded-allowed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inline_skill_embedded_shell_runs_posttooluse_and_failure_hooks() {
+        use crate::hooks::{HookMatcherConfig, HookRunner, HookSettings};
+        use crate::permissions::{PermissionChecker, PermissionMode, PermissionSettings};
+        let dir = TempDir::new("skill-shell-post-hook");
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let mut ctx = crate::agents::testing::parent_context(
+            provider as Arc<dyn crate::providers::LlmProvider>,
+            crate::agents::testing::fake_tool_registry(),
+            dir.path(),
+            crate::agents::registry::AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        ctx.permissions = Arc::new(PermissionChecker::new(
+            PermissionMode::BypassPermissions,
+            &PermissionSettings::default(),
+        ));
+        ctx.hooks = Arc::new(HookRunner::new(&HookSettings {
+            post_tool_use: vec![HookMatcherConfig {
+                matcher: "bash".into(),
+                command: "cat >> post-ok.jsonl; echo ok-hook-context".into(),
+                timeout_s: None,
+            }],
+            post_tool_use_failure: vec![HookMatcherConfig {
+                matcher: "bash".into(),
+                command: "cat >> post-fail.jsonl; echo fail-hook-context".into(),
+                timeout_s: None,
+            }],
+            ..Default::default()
+        }));
+        ctx.skills = Arc::new(registry_with(vec![
+            skill("shell-ok-post", "Value: !`echo post-hook-ok`"),
+            skill("shell-fail-post", "Value: !`echo boom >&2; exit 7`"),
+        ]));
+
+        let tool_ctx = ctx.execution_env().tool_ctx;
+        let tool = SkillTool::new();
+
+        // Successful embedded command: PostToolUse receives the command and stdout, and hook
+        // stdout is surfaced as `<hook>...</hook>` context in the expanded skill.
+        let ok = tool.call(json!({"name": "shell-ok-post"}), &tool_ctx).await.unwrap();
+        assert!(!ok.is_error, "{}", ok.content);
+        assert!(ok.content.contains("Value: post-hook-ok"), "{}", ok.content);
+        assert!(ok.content.contains("<hook>ok-hook-context</hook>"), "{}", ok.content);
+
+        // Failing embedded command: PostToolUseFailure (not PostToolUse) receives the marker.
+        let failed = tool.call(json!({"name": "shell-fail-post"}), &tool_ctx).await.unwrap();
+        assert!(!failed.is_error, "{}", failed.content);
+        assert!(
+            failed.content.contains("Value: [shell command failed: exit 7]"),
+            "{}",
+            failed.content
+        );
+        assert!(failed.content.contains("<hook>fail-hook-context</hook>"), "{}", failed.content);
+        assert!(!failed.content.contains("ok-hook-context"), "{}", failed.content);
+
+        let ok_log = std::fs::read_to_string(dir.path().join("post-ok.jsonl"))
+            .expect("PostToolUse payload log");
+        let ok_lines: Vec<&str> = ok_log.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(
+            ok_lines.len(),
+            1,
+            "PostToolUse must run once for the successful embedded command only: {ok_log}"
+        );
+        let payload: serde_json::Value = serde_json::from_str(ok_lines[0]).unwrap();
+        assert_eq!(payload["hook_event_name"], "PostToolUse");
+        assert_eq!(payload["tool_name"], "bash");
+        assert_eq!(payload["tool_input"]["command"], "echo post-hook-ok");
+        assert_eq!(payload["tool_response"]["content"], "post-hook-ok");
+        assert_eq!(payload["tool_response"]["is_error"], false);
+
+        let fail_log = std::fs::read_to_string(dir.path().join("post-fail.jsonl"))
+            .expect("PostToolUseFailure payload log");
+        let fail_lines: Vec<&str> = fail_log.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(
+            fail_lines.len(),
+            1,
+            "PostToolUseFailure must run once for the failed embedded command: {fail_log}"
+        );
+        let payload: serde_json::Value = serde_json::from_str(fail_lines[0]).unwrap();
+        assert_eq!(payload["hook_event_name"], "PostToolUseFailure");
+        assert_eq!(payload["tool_name"], "bash");
+        assert_eq!(payload["tool_input"]["command"], "echo boom >&2; exit 7");
+        assert!(
+            payload["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("[shell command failed: exit 7]")),
+            "{payload}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inline_skill_embedded_shell_posttooluse_blocking_appends_reason() {
+        use crate::hooks::{HookMatcherConfig, HookRunner, HookSettings};
+        use crate::permissions::{PermissionChecker, PermissionMode, PermissionSettings};
+        let dir = TempDir::new("skill-shell-post-block");
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let mut ctx = crate::agents::testing::parent_context(
+            provider as Arc<dyn crate::providers::LlmProvider>,
+            crate::agents::testing::fake_tool_registry(),
+            dir.path(),
+            crate::agents::registry::AgentRegistry::with_user_dir(dir.path(), None),
+        );
+        ctx.permissions = Arc::new(PermissionChecker::new(
+            PermissionMode::BypassPermissions,
+            &PermissionSettings::default(),
+        ));
+        ctx.hooks = Arc::new(HookRunner::new(&HookSettings {
+            post_tool_use: vec![HookMatcherConfig {
+                matcher: "bash".into(),
+                command: "echo rejected-by-post-hook >&2; exit 2".into(),
+                timeout_s: None,
+            }],
+            post_tool_use_failure: vec![HookMatcherConfig {
+                matcher: "bash".into(),
+                command: "echo failure-hook-rejected >&2; exit 2".into(),
+                timeout_s: None,
+            }],
+            ..Default::default()
+        }));
+        ctx.skills = Arc::new(registry_with(vec![
+            skill("shell-post-block", "Value: !`echo still-ran`"),
+            skill("shell-fail-post-block", "Value: !`exit 3`"),
+        ]));
+
+        let tool_ctx = ctx.execution_env().tool_ctx;
+        let tool = SkillTool::new();
+
+        let result = tool.call(json!({"name": "shell-post-block"}), &tool_ctx).await.unwrap();
+        assert!(!result.is_error);
+        assert!(result.content.contains("Value: still-ran"), "{}", result.content);
+        assert!(
+            result.content.contains("PostToolUse hook blocked: rejected-by-post-hook"),
+            "{}",
+            result.content
+        );
+
+        let failed = tool.call(json!({"name": "shell-fail-post-block"}), &tool_ctx).await.unwrap();
+        assert!(!failed.is_error);
+        assert!(failed.content.contains("[shell command failed: exit 3]"), "{}", failed.content);
+        assert!(
+            failed
+                .content
+                .contains("PostToolUseFailure hook blocked: failure-hook-rejected"),
+            "{}",
+            failed.content
+        );
     }
 }

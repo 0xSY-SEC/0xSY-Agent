@@ -9,7 +9,10 @@
 //! findings into the pool's persistent [`crate::vulns::VulnStore`].
 
 use crate::browser::{BrowserPool, resolve_pool_for_tool};
-use crate::traffic::replay::{ReplayCaller, ReplayInput, execute_replay, parse_replay_input};
+use crate::traffic::replay::{
+    BatchProbeItem, BatchProbeOutcome, BatchProbeSpec, ReplayCaller, ReplayError, ReplayInput,
+    execute_batch_probes, execute_replay_with_scope, parse_replay_input,
+};
 use crate::traffic::{
     BodyEncoding, TrafficBody, TrafficDetail, TrafficFilter, TrafficStore, base64_decode,
     base64_encode, is_textual_mime, redact_json_secrets, redact_secret_bytes, redact_secret_text,
@@ -856,6 +859,387 @@ fn parse_replay_annotate(input: &Value) -> Result<Option<(AnnotateFields, String
     }
 }
 
+/// Parsed `traffic_replay.batch` object.
+#[derive(Debug, Clone)]
+struct BatchInput {
+    base_url: String,
+    paths: Vec<String>,
+    wordlist: Option<String>,
+    method: String,
+    concurrency: usize,
+    rate_per_sec: f64,
+    timeout_ms: u64,
+    max_paths: usize,
+    allow_bypass: bool,
+}
+
+fn parse_batch_int(
+    obj: &Map<String, Value>,
+    key: &str,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> Result<u64, String> {
+    match obj.get(key).filter(|v| !v.is_null()) {
+        None => Ok(default),
+        Some(v) => {
+            let n = match v.as_i64() {
+                Some(n) if n >= 0 => n as u64,
+                _ => return Err(format!("`batch.{key}` must be an integer")),
+            };
+            if n < min {
+                return Err(format!("`batch.{key}` must be >= {min}"));
+            }
+            Ok(n.min(max))
+        }
+    }
+}
+
+fn parse_batch_number(
+    obj: &Map<String, Value>,
+    key: &str,
+    default: f64,
+    min: f64,
+    max: f64,
+) -> Result<f64, String> {
+    match obj.get(key).filter(|v| !v.is_null()) {
+        None => Ok(default),
+        Some(v) => {
+            let n = v
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| format!("`batch.{key}` must be a number"))?;
+            if n < min {
+                return Err(format!("`batch.{key}` must be >= {min}"));
+            }
+            Ok(n.min(max))
+        }
+    }
+}
+
+fn parse_batch_input(input: &Value) -> Result<BatchInput, String> {
+    let batch = input
+        .get("batch")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| "`batch` is required for batch mode".to_string())?
+        .as_object()
+        .ok_or_else(|| "`batch` must be an object".to_string())?;
+    let base_url = match batch.get("base_url").filter(|v| !v.is_null()) {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        Some(Value::String(_)) => {
+            return Err("`batch.base_url` must be a non-empty string".to_string());
+        }
+        Some(_) => return Err("`batch.base_url` must be a string".to_string()),
+        None => return Err("`batch.base_url` is required".to_string()),
+    };
+    let paths = match batch.get("paths").filter(|v| !v.is_null()) {
+        None => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| "`batch.paths` must be an array of strings".to_string())?;
+                out.push(s.to_string());
+            }
+            out
+        }
+        Some(_) => return Err("`batch.paths` must be an array of strings".to_string()),
+    };
+    let wordlist = match batch.get("wordlist").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()),
+        Some(_) => return Err("`batch.wordlist` must be a string".to_string()),
+    };
+    let method = match batch.get("method").filter(|v| !v.is_null()) {
+        None => "GET".to_string(),
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_ascii_uppercase(),
+        Some(Value::String(_)) => {
+            return Err("`batch.method` must be a non-empty string".to_string());
+        }
+        Some(_) => return Err("`batch.method` must be a string".to_string()),
+    };
+    let concurrency = parse_batch_int(batch, "concurrency", 4, 1, 8)? as usize;
+    let rate_per_sec = parse_batch_number(batch, "rate_per_sec", 5.0, 0.5, 20.0)?;
+    let timeout_ms = parse_batch_int(batch, "timeout_ms", 8_000, 1_000, 30_000)?;
+    let max_paths = parse_batch_int(batch, "max_paths", 60, 1, 100)? as usize;
+    let allow_bypass = match batch.get("allow_bypass").filter(|v| !v.is_null()) {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("`batch.allow_bypass` must be a boolean".to_string()),
+    };
+    Ok(BatchInput {
+        base_url,
+        paths,
+        wordlist,
+        method,
+        concurrency,
+        rate_per_sec,
+        timeout_ms,
+        max_paths,
+        allow_bypass,
+    })
+}
+
+/// Read a wordlist from `<cwd>/.0xsy/wordlists/<name>`, enforcing a safe filename and that the
+/// canonicalized file stays inside the wordlists directory. Each non-empty, non-comment line is
+/// treated as one path (`/` is prepended when missing).
+fn load_wordlist_paths(cwd: &std::path::Path, name: &str) -> Result<Vec<String>, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("wordlist file name is empty".to_string());
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        || name.contains("..")
+    {
+        return Err(format!(
+            "invalid wordlist file name `{name}` (allowed characters: [A-Za-z0-9_.-], no `..`)"
+        ));
+    }
+    let dir = cwd.join(".0xsy").join("wordlists");
+    let dir_canon = std::fs::canonicalize(&dir)
+        .map_err(|e| format!("wordlists directory `{}/.0xsy/wordlists` unavailable: {e}", cwd.display()))?;
+    let path = dir.join(name);
+    let path_canon = std::fs::canonicalize(&path)
+        .map_err(|e| format!("wordlist `{name}` not found: {e}"))?;
+    if !path_canon.starts_with(&dir_canon) {
+        return Err(format!("wordlist `{name}` resolves outside the wordlists directory"));
+    }
+    if !path_canon.is_file() {
+        return Err(format!("wordlist `{name}` is not a regular file"));
+    }
+    let text = std::fs::read_to_string(&path_canon)
+        .map_err(|e| format!("failed to read wordlist `{name}`: {e}"))?;
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('/') {
+            paths.push(line.to_string());
+        } else {
+            paths.push(format!("/{line}"));
+        }
+    }
+    Ok(paths)
+}
+
+fn batch_interesting(item: &BatchProbeItem) -> bool {
+    !item.likely_soft_404
+        && item.status.is_some()
+        && item.status != Some(404)
+        && item.error.is_none()
+}
+
+fn batch_outcome_json(outcome: &BatchProbeOutcome) -> Value {
+    let baseline = match &outcome.baseline {
+        Some(b) => {
+            let mut obj = Map::new();
+            obj.insert(
+                "status".to_string(),
+                b.status.map(Value::from).unwrap_or(Value::Null),
+            );
+            obj.insert("size".to_string(), json!(b.size));
+            if let Some(err) = &b.error {
+                obj.insert("error".to_string(), json!(err));
+            }
+            Value::Object(obj)
+        }
+        None => Value::Null,
+    };
+    let results = serde_json::to_value(&outcome.results).unwrap_or_else(|_| json!([]));
+    let interesting: Vec<&BatchProbeItem> =
+        outcome.results.iter().filter(|it| batch_interesting(it)).collect();
+    let mut root = json!({
+        "ok": true,
+        "tested": outcome.results.len(),
+        "rejected_paths": outcome.rejected_paths,
+        "blocked_bypass": outcome.blocked_bypass,
+        "baseline": baseline,
+        "results": results,
+        "interesting": interesting,
+    });
+    if outcome.cancelled {
+        root["cancelled"] = json!(true);
+    }
+    root
+}
+
+/// Serialize compactly and keep the result under the 12KB budget by dropping trailing result
+/// rows (marking `truncated`/`results_omitted`) only when needed.
+fn compact_batch_json(mut value: Value) -> String {
+    const LIMIT: usize = 12 * 1024;
+    let mut text = serde_json::to_string(&value).unwrap_or_default();
+    if text.len() <= LIMIT {
+        return text;
+    }
+    let total = value
+        .get("results")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let all_results = value["results"].as_array().cloned().unwrap_or_default();
+    let mut keep = total;
+    while keep > 0 {
+        keep -= 1;
+        let results: Vec<Value> = all_results.iter().take(keep).cloned().collect();
+        let interesting: Vec<Value> = results
+            .iter()
+            .filter(|it| {
+                !it.get("likely_soft_404").and_then(Value::as_bool).unwrap_or(false)
+                    && it.get("status").and_then(Value::as_u64).is_some_and(|s| s != 404)
+                    && it.get("error").is_none()
+            })
+            .cloned()
+            .collect();
+        value["results"] = Value::Array(results);
+        value["interesting"] = Value::Array(interesting);
+        value["truncated"] = json!(true);
+        value["results_omitted"] = json!(total - keep);
+        text = serde_json::to_string(&value).unwrap_or_default();
+        if text.len() <= LIMIT {
+            break;
+        }
+    }
+    text
+}
+
+fn batch_error_tool_result(e: ReplayError) -> ToolResult {
+    let summary = if e.status == 403 && e.message.contains("out of scope") {
+        "traffic_replay: out of scope".to_string()
+    } else if e.message.contains("bypass") || e.message.contains("allow_bypass") {
+        "traffic_replay: bypass paths blocked".to_string()
+    } else if e.message.contains("SRC mode") {
+        "traffic_replay: SRC method rejected".to_string()
+    } else {
+        format!("traffic_replay failed ({})", e.status)
+    };
+    ToolResult::error(format!("traffic_replay failed ({}): {}", e.status, e.message))
+        .with_summary(summary)
+}
+
+async fn run_batch_replay(
+    tool_pool: &Option<Arc<BrowserPool>>,
+    input: &Value,
+    ctx: &ToolContext,
+) -> Result<ToolResult, ToolError> {
+    if input.get("id").filter(|v| !v.is_null()).is_some() {
+        return Ok(ToolResult::error(
+            "traffic_replay: `batch` cannot be combined with `id`",
+        )
+        .with_summary("traffic_replay: invalid batch input"));
+    }
+    if input.get("url").filter(|v| !v.is_null()).is_some() {
+        return Ok(ToolResult::error(
+            "traffic_replay: `batch` cannot be combined with `url`",
+        )
+        .with_summary("traffic_replay: invalid batch input"));
+    }
+    let spec = match parse_batch_input(input) {
+        Ok(s) => s,
+        Err(e) => {
+            return Ok(ToolResult::error(format!("traffic_replay: {e}"))
+                .with_summary("traffic_replay: invalid batch input"));
+        }
+    };
+    let scope = match ctx.scope() {
+        Some(s) if s.is_enforced() => s,
+        _ => {
+            return Ok(ToolResult::error(
+                "batch probing requires project scope to be configured first (set project scope domains/cidrs)",
+            )
+            .with_summary("traffic_replay: scope required"));
+        }
+    };
+    if let Err(e) = scope.check_url(&spec.base_url) {
+        return Ok(ToolResult::error(format!(
+            "traffic_replay failed (403): out of scope: base_url `{}` rejected: {e}",
+            spec.base_url
+        ))
+        .with_summary("traffic_replay: out of scope"));
+    }
+    let src_mode = ctx
+        .parent_agent
+        .as_ref()
+        .map(|p| p.engagement_mode.is_src())
+        .unwrap_or(false);
+    if reqwest::Method::from_bytes(spec.method.as_bytes()).is_err() {
+        return Ok(ToolResult::error(format!(
+            "traffic_replay: invalid HTTP `method` `{}`",
+            spec.method
+        ))
+        .with_summary("traffic_replay: invalid batch input"));
+    }
+    if src_mode && !matches!(spec.method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+        return Ok(ToolResult::error(format!(
+            "traffic_replay batch: method `{}` is not allowed in SRC mode (only GET, HEAD, OPTIONS)",
+            spec.method
+        ))
+        .with_summary("traffic_replay: SRC method rejected"));
+    }
+    let mut raw_paths = spec.paths.clone();
+    if let Some(wordlist) = &spec.wordlist {
+        match load_wordlist_paths(&ctx.cwd, wordlist) {
+            Ok(paths) => raw_paths.extend(paths),
+            Err(e) => {
+                return Ok(ToolResult::error(format!("traffic_replay batch: {e}"))
+                    .with_summary("traffic_replay: wordlist error"));
+            }
+        }
+    }
+    if raw_paths.is_empty() {
+        return Ok(ToolResult::error(
+            "traffic_replay batch: provide `batch.paths` or `batch.wordlist`",
+        )
+        .with_summary("traffic_replay: invalid batch input"));
+    }
+    let pool = pool_for(tool_pool, ctx);
+    let caller = ReplayCaller {
+        project_id: ctx_project(ctx),
+        session_id: ctx_session(ctx),
+        owner: ctx_owner(ctx),
+    };
+    let probe_spec = BatchProbeSpec {
+        base_url: spec.base_url,
+        paths: raw_paths,
+        method: spec.method,
+        concurrency: spec.concurrency,
+        rate_per_sec: spec.rate_per_sec,
+        timeout_ms: spec.timeout_ms,
+        max_paths: spec.max_paths,
+        allow_bypass: spec.allow_bypass,
+        src_mode,
+    };
+    let outcome = match execute_batch_probes(
+        &pool,
+        &probe_spec,
+        &caller,
+        &scope,
+        ctx.cancel_flag(),
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(e) => return Ok(batch_error_tool_result(e)),
+    };
+    let interesting_count = outcome.results.iter().filter(|it| batch_interesting(it)).count();
+    let value = batch_outcome_json(&outcome);
+    let text = compact_batch_json(value);
+    let mut summary = format!(
+        "traffic_replay batch → tested {} ({} interesting)",
+        outcome.results.len(),
+        interesting_count
+    );
+    if outcome.cancelled {
+        summary.push_str(" · cancelled");
+    }
+    Ok(ToolResult::ok(text).with_summary(summary))
+}
+
 #[async_trait]
 impl Tool for TrafficReplayTool {
     fn name(&self) -> &str {
@@ -879,7 +1263,16 @@ vulnerability annotation after a successful replay; `poc` is a directly reproduc
 request packet (request line + headers + blank line + body, pasteable directly into Burp Repeater / Yakit), and \
 only use a curl command or script when no HTTP packet can be produced; it is auto-generated (HTTP packet from the \
 captured request, falling back to curl when the body is binary/partial) when omitted; `annotate_target` chooses original, \
-replay or both (default both links the original and replay entries)."
+replay or both (default both links the original and replay entries). \
+BATCH MODE: pass `batch` (mutually exclusive with `id`/`url`) for rate-limited path probing inside the \
+project scope (requires an enforced project scope; returns compact JSON with per-path status/size/mime/\
+traffic_id/location/duration_ms/likely_soft_404, baseline, rejected_paths, blocked_bypass and interesting). \
+`batch.base_url` + `batch.paths` (single leading `/`, no full URLs/backslashes/control chars) and/or \
+`batch.wordlist` (filename under cwd `.0xsy/wordlists/`); optional `method` (default GET; SRC mode only \
+GET/HEAD/OPTIONS), `concurrency` 1-8 (default 4), `rate_per_sec` 0.5-20 (default 5), `timeout_ms` 1000-30000 \
+(default 8000), `max_paths` 1-100 (default 60), `allow_bypass` (default false; red-team only, max 5 bypass-\
+character variants; SRC mode always blocks them). Batch probes do not follow redirects and never write to \
+the vulnerability library."
     }
 
     fn input_schema(&self) -> Value {
@@ -917,6 +1310,22 @@ replay or both (default both links the original and replay entries)."
                     "enum": ["original", "replay", "both"],
                     "default": "both",
                     "description": "Which traffic entry the annotation attaches to (default both links original and replay)."
+                },
+                "batch": {
+                    "type": "object",
+                    "description": "Rate-limited path probing mode (mutually exclusive with `id` and `url`). Requires an enforced project scope; probes are scope-checked, recorded with source `path_probe`, and analyzed for soft-404 responses. Does not follow redirects or write to the vulnerability library.",
+                    "properties": {
+                        "base_url": { "type": "string", "description": "Target base URL, e.g. https://target.com or https://target.com/prod-api." },
+                        "paths": { "type": "array", "items": { "type": "string" }, "description": "Path list; each item must start with a single `/` (no `//host`, full URLs, backslashes or control characters)." },
+                        "wordlist": { "type": "string", "description": "Optional wordlist filename under cwd .0xsy/wordlists/ (allowed characters [A-Za-z0-9_.-], no `..`)." },
+                        "method": { "type": "string", "description": "Request method (default GET; SRC mode only allows GET/HEAD/OPTIONS)." },
+                        "concurrency": { "type": "integer", "minimum": 1, "maximum": 8, "default": 4, "description": "Maximum concurrent probe requests (default 4)." },
+                        "rate_per_sec": { "type": "number", "minimum": 0.5, "maximum": 20, "default": 5, "description": "Maximum requests per second (default 5)." },
+                        "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 30000, "default": 8000, "description": "Per-request timeout in milliseconds (default 8000)." },
+                        "max_paths": { "type": "integer", "minimum": 1, "maximum": 100, "default": 60, "description": "Maximum paths probed (default 60, hard cap 100)." },
+                        "allow_bypass": { "type": "boolean", "default": false, "description": "Red-team mode only: explicitly allow up to 5 bypass-character variant paths (ghost chars, `;.`, etc.). Default false; SRC mode always blocks them." }
+                    },
+                    "required": ["base_url"]
                 }
             }
         })
@@ -935,6 +1344,16 @@ replay or both (default both links the original and replay entries)."
     }
 
     fn validate_input(&self, input: &Value, _ctx: &ToolContext) -> Result<(), String> {
+        if input.get("batch").filter(|v| !v.is_null()).is_some() {
+            if input.get("id").filter(|v| !v.is_null()).is_some() {
+                return Err("traffic_replay: `batch` cannot be combined with `id`".into());
+            }
+            if input.get("url").filter(|v| !v.is_null()).is_some() {
+                return Err("traffic_replay: `batch` cannot be combined with `url`".into());
+            }
+            parse_batch_input(input).map(|_| ()).map_err(|e| format!("traffic_replay: {e}"))?;
+            return Ok(());
+        }
         let has_id = input.get("id").and_then(Value::as_u64).is_some();
         let has_url = input
             .get("url")
@@ -955,10 +1374,22 @@ replay or both (default both links the original and replay entries)."
             .map(str::trim)
             .filter(|u| !u.is_empty())
             .map(str::to_string)
+            .or_else(|| {
+                input
+                    .get("batch")
+                    .and_then(|b| b.get("base_url"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(str::to_string)
+            })
             .or_else(|| input.get("id").and_then(Value::as_u64).map(|id| format!("id:{id}")))
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+        if input.get("batch").filter(|v| !v.is_null()).is_some() {
+            return run_batch_replay(&self.pool, &input, ctx).await;
+        }
         let mut parsed = match parse_replay_input(&input) {
             Ok(p) => p,
             Err(e) => return Ok(ToolResult::error(format!("traffic_replay: {}", e.message))),
@@ -987,7 +1418,8 @@ replay or both (default both links the original and replay entries)."
         };
         let pool = pool_for(&self.pool, ctx);
         let secrets = pool_secrets(&pool);
-        match execute_replay(&pool, &parsed, &caller).await {
+        let scope = ctx.scope();
+        match execute_replay_with_scope(&pool, &parsed, &caller, scope.as_deref()).await {
             Ok(res) => {
                 let mut response_json = res.response_json;
                 redact_json_secrets(&mut response_json, &secrets);
@@ -1152,8 +1584,13 @@ replay or both (default both links the original and replay entries)."
                 Ok(ToolResult::ok(text).with_summary(summary))
             }
             Err(e) => {
+                let summary = if e.status == 403 && e.message.contains("out of scope") {
+                    "traffic_replay: out of scope".to_string()
+                } else {
+                    format!("traffic_replay failed ({})", e.status)
+                };
                 Ok(ToolResult::error(format!("traffic_replay failed ({}): {}", e.status, e.message))
-                    .with_summary(format!("traffic_replay failed ({})", e.status)))
+                    .with_summary(summary))
             }
         }
     }
@@ -3457,5 +3894,579 @@ mod tests {
             assert!(res.content.contains("403") && res.content.contains("cross-project"), "{}", res.content);
             assert!(!res.content.contains("127.0.0.1"), "{}", res.content);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // traffic_replay scope gate + batch probing tests
+    // -----------------------------------------------------------------------
+
+    use crate::scope::ScopePolicy;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SOFT404_BODY: &str = "<html><body>soft 404 placeholder page for unknown paths</body></html>";
+    const REAL_BODY: &str = "<html><body>REAL_APPLICATION_CONTENT_REAL_APPLICATION_CONTENT_REAL_APPLICATION_CONTENT_REAL_APPLICATION_CONTENT_REAL_APPLICATION_CONTENT</body></html>";
+
+    fn ctx_scoped_for_tests(dir: &TempDir, scope: ScopePolicy, src: bool) -> ToolContext {
+        use crate::agents::registry::AgentRegistry;
+        use crate::agents::runtime::ParentAgentState;
+        use crate::agents::testing::{ScriptedProvider, parent_context};
+        use crate::tools::registry::ToolRegistry;
+        let mut ctx = dir.ctx();
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let agents = AgentRegistry::with_user_dir(&ctx.cwd, None);
+        let mut parent = parent_context(provider, ToolRegistry::new(), &ctx.cwd, agents);
+        parent.scope = Some(Arc::new(scope));
+        if src {
+            parent.engagement_mode = crate::engagement::EngagementMode::Src;
+        }
+        ctx.parent_agent = Some(Arc::new(ParentAgentState::from_context(&parent)));
+        ctx
+    }
+
+    fn scope_localhost() -> ScopePolicy {
+        ScopePolicy { domains: vec!["127.0.0.1".into()], ..ScopePolicy::default() }
+    }
+
+    async fn spawn_probe_mock() -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_srv = Arc::clone(&count);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                count_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) => break None,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if let Some(pos) =
+                                    buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    break Some(pos + 4);
+                                }
+                            }
+                            Err(_) => break None,
+                        }
+                    };
+                    let Some(he) = header_end else { return };
+                    let head = String::from_utf8_lossy(&buf[..he]).into_owned();
+                    let mut lines = head.lines();
+                    let request_line = lines.next().unwrap_or("");
+                    let mut parts = request_line.split_whitespace();
+                    let _method = parts.next().unwrap_or("GET");
+                    let target = parts.next().unwrap_or("/");
+                    let path = target.split('?').next().unwrap_or(target);
+                    let content_length = lines
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < he + content_length {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let (status_line, body): (&str, &str) = if path == "/real" {
+                        ("HTTP/1.1 200 OK", REAL_BODY)
+                    } else {
+                        ("HTTP/1.1 200 OK", SOFT404_BODY)
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (port, count, handle)
+    }
+
+    #[test]
+    fn replay_batch_schema_and_validation_flags() {
+        let r = TrafficReplayTool::new();
+        let schema = r.input_schema();
+        let batch = &schema["properties"]["batch"];
+        assert_eq!(batch["type"], "object");
+        assert_eq!(batch["required"], json!(["base_url"]));
+        assert_eq!(batch["properties"]["concurrency"]["maximum"], 8);
+        assert_eq!(batch["properties"]["rate_per_sec"]["maximum"], 20);
+        assert_eq!(batch["properties"]["timeout_ms"]["maximum"], 30000);
+        assert_eq!(batch["properties"]["max_paths"]["maximum"], 100);
+        assert_eq!(batch["properties"]["allow_bypass"]["default"], false);
+        assert!(schema.get("required").is_none(), "top-level replay stays non-required");
+
+        let dir = TempDir::new("traffic-batch-schema");
+        let ctx = dir.ctx();
+        assert!(
+            r.validate_input(
+                &json!({"batch": {"base_url": "http://127.0.0.1:1", "paths": ["/a"]}}),
+                &ctx
+            )
+            .is_ok()
+        );
+        assert!(
+            r.validate_input(
+                &json!({"batch": {"base_url": "http://127.0.0.1:1"}, "id": 1}),
+                &ctx
+            )
+            .is_err()
+        );
+        assert!(
+            r.validate_input(
+                &json!({"batch": {"base_url": "http://127.0.0.1:1"}, "url": "http://127.0.0.1:1/"}),
+                &ctx
+            )
+            .is_err()
+        );
+        assert!(r.validate_input(&json!({"batch": {}}), &ctx).is_err());
+        assert!(r.validate_input(&json!({"batch": {"base_url": 5}}), &ctx).is_err());
+        assert_eq!(
+            r.permission_subject(&json!({"batch": {"base_url": "http://example.test"}})),
+            Some("http://example.test".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_when_scope_missing_or_not_enforced() {
+        let (store, pool) = make_pool(BrowserPolicyConfig { block_private: false, ..Default::default() });
+        let (port, count, server) = spawn_probe_mock().await;
+        let dir = TempDir::new("traffic-batch-noscope");
+        let tool = TrafficReplayTool::with_pool(pool);
+        let input = json!({
+            "batch": {"base_url": format!("http://127.0.0.1:{port}"), "paths": ["/real"]}
+        });
+
+        let no_scope_ctx = dir.ctx();
+        let res = tool.call(input.clone(), &no_scope_ctx).await.unwrap();
+        assert!(res.is_error, "{}", res.content);
+        assert!(res.content.contains(
+            "batch probing requires project scope to be configured first (set project scope domains/cidrs)"
+        ), "{}", res.content);
+        assert_eq!(res.summary.as_deref(), Some("traffic_replay: scope required"));
+
+        let empty_scope_ctx =
+            ctx_scoped_for_tests(&dir, ScopePolicy::default(), false);
+        let res2 = tool.call(input, &empty_scope_ctx).await.unwrap();
+        assert!(res2.is_error, "{}", res2.content);
+        assert!(res2.content.contains("requires project scope"), "{}", res2.content);
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(count.load(Ordering::SeqCst), 0, "no request may be sent without scope");
+        assert!(store.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_scope_escape_control_and_full_url_paths_without_requests() {
+        let (store, pool) = make_pool(BrowserPolicyConfig { block_private: false, ..Default::default() });
+        let (port, count, server) = spawn_probe_mock().await;
+        let dir = TempDir::new("traffic-batch-reject");
+        let ctx = ctx_scoped_for_tests(&dir, scope_localhost(), false);
+        let tool = TrafficReplayTool::with_pool(pool);
+        let base = format!("http://127.0.0.1:{port}");
+
+        let res = tool
+            .call(
+                json!({
+                    "batch": {
+                        "base_url": base,
+                        "paths": [
+                            "//evil.com/x",
+                            "http://evil.com/admin",
+                            "https://evil.com/",
+                            "/ok\r\nX-Injected: 1",
+                            "/back\\slash"
+                        ]
+                    }
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "all-rejected batch returns ok JSON: {}", res.content);
+        let v: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["tested"], 0);
+        assert_eq!(v["results"].as_array().unwrap().len(), 0);
+        assert_eq!(v["baseline"], Value::Null);
+        let rejected: Vec<&str> = v["rejected_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(rejected.len(), 5, "{rejected:?}");
+        assert!(rejected.contains(&"//evil.com/x"), "{rejected:?}");
+        assert!(rejected.contains(&"http://evil.com/admin"), "{rejected:?}");
+        assert!(rejected.contains(&"https://evil.com/"), "{rejected:?}");
+        assert!(rejected.contains(&"/back\\slash"), "{rejected:?}");
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(count.load(Ordering::SeqCst), 0, "rejected paths must not emit any request");
+        assert!(store.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn src_mode_rejects_write_methods_without_requests() {
+        let (store, pool) = make_pool(BrowserPolicyConfig { block_private: false, ..Default::default() });
+        let (port, count, server) = spawn_probe_mock().await;
+        let dir = TempDir::new("traffic-batch-src");
+        let ctx = ctx_scoped_for_tests(&dir, scope_localhost(), true);
+        let tool = TrafficReplayTool::with_pool(pool);
+
+        let res = tool
+            .call(
+                json!({
+                    "batch": {
+                        "base_url": format!("http://127.0.0.1:{port}"),
+                        "paths": ["/real"],
+                        "method": "POST"
+                    }
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(res.is_error, "{}", res.content);
+        assert!(res.content.contains("SRC mode") && res.content.contains("POST"), "{}", res.content);
+        assert_eq!(res.summary.as_deref(), Some("traffic_replay: SRC method rejected"));
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(store.is_empty());
+
+        // GET remains allowed in SRC mode.
+        let ok = tool
+            .call(
+                json!({
+                    "batch": {
+                        "base_url": format!("http://127.0.0.1:{port}"),
+                        "paths": ["/real"],
+                        "method": "GET",
+                        "rate_per_sec": 20
+                    }
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!ok.is_error, "{}", ok.content);
+        let v: Value = serde_json::from_str(&ok.content).unwrap();
+        assert_eq!(v["tested"], 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn red_team_bypass_paths_require_allow_bypass_and_cap_variants() {
+        let (store, pool) = make_pool(BrowserPolicyConfig { block_private: false, ..Default::default() });
+        let (port, count, server) = spawn_probe_mock().await;
+        let dir = TempDir::new("traffic-batch-bypass");
+        let ctx = ctx_scoped_for_tests(&dir, scope_localhost(), false);
+        let tool = TrafficReplayTool::with_pool(pool);
+        let base = format!("http://127.0.0.1:{port}");
+
+        let res = tool
+            .call(
+                json!({
+                    "batch": {
+                        "base_url": base,
+                        "paths": ["/real", "/admin;.js"],
+                        "allow_bypass": false
+                    }
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(res.is_error, "{}", res.content);
+        assert!(res.content.contains("allow_bypass"), "{}", res.content);
+        assert!(res.content.contains("bypass"), "{}", res.content);
+        assert_eq!(res.summary.as_deref(), Some("traffic_replay: bypass paths blocked"));
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(count.load(Ordering::SeqCst), 0, "bypass rejection happens before baseline");
+        assert!(store.is_empty());
+
+        // Explicit opt-in allows up to 5 bypass variants.
+        let ok = tool
+            .call(
+                json!({
+                    "batch": {
+                        "base_url": base,
+                        "paths": ["/admin;.js"],
+                        "allow_bypass": true,
+                        "rate_per_sec": 20
+                    }
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!ok.is_error, "{}", ok.content);
+        let v: Value = serde_json::from_str(&ok.content).unwrap();
+        assert_eq!(v["tested"], 1);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let after_ok = count.load(Ordering::SeqCst);
+        assert_eq!(after_ok, 2, "baseline + one bypass probe");
+
+        // More than 5 bypass variants is rejected as a batch.
+        let too_many = tool
+            .call(
+                json!({
+                    "batch": {
+                        "base_url": base,
+                        "paths": ["/a;.js", "/b;.js", "/c;.js", "/d;.js", "/e;.js", "/f;.js"],
+                        "allow_bypass": true
+                    }
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(too_many.is_error, "{}", too_many.content);
+        assert!(too_many.content.contains("too many bypass"), "{}", too_many.content);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(count.load(Ordering::SeqCst), after_ok, "rejected batch sends no requests");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn batch_soft404_marks_baseline_like_responses_and_records_path_probe() {
+        let (store, pool) = make_pool(BrowserPolicyConfig { block_private: false, ..Default::default() });
+        let (port, _count, server) = spawn_probe_mock().await;
+        let dir = TempDir::new("traffic-batch-soft404");
+        let mut ctx = ctx_scoped_for_tests(&dir, scope_localhost(), false);
+        ctx.session_id = Some("sess-batch".into());
+        ctx.project_id = Some("proj-batch".into());
+        ctx.caller_id = Some("agent-recon".into());
+        let tool = TrafficReplayTool::with_pool(pool);
+
+        let res = tool
+            .call(
+                json!({
+                    "batch": {
+                        "base_url": format!("http://127.0.0.1:{port}"),
+                        "paths": ["/real", "/fake1", "/fake2"],
+                        "rate_per_sec": 20,
+                        "concurrency": 4
+                    }
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        let v: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["tested"], 3);
+        assert_eq!(v["baseline"]["status"], 200);
+        assert_eq!(v["baseline"]["size"], SOFT404_BODY.len() as u64);
+
+        let results = v["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        let by_path = |p: &str| results.iter().find(|it| it["path"] == p).unwrap();
+        let real = by_path("/real");
+        assert_eq!(real["likely_soft_404"], false, "{real}");
+        assert_eq!(real["status"], 200);
+        assert_eq!(real["size"], REAL_BODY.len() as u64);
+        assert_eq!(real["mime"], "text/html");
+        assert_eq!(real["method"], "GET");
+        assert_eq!(real["location"], Value::Null);
+        assert!(real["duration_ms"].as_f64().is_some());
+        assert!(real["url"].as_str().unwrap().ends_with("/real"));
+        let real_id = real["traffic_id"].as_u64().unwrap();
+        assert!(real_id > 0);
+
+        for fake in ["/fake1", "/fake2"] {
+            let it = by_path(fake);
+            assert_eq!(it["likely_soft_404"], true, "{fake}: {it}");
+            assert_eq!(it["status"], 200);
+            assert_eq!(it["size"], SOFT404_BODY.len() as u64);
+        }
+        let interesting = v["interesting"].as_array().unwrap();
+        assert_eq!(interesting.len(), 1, "{interesting:?}");
+        assert_eq!(interesting[0]["path"], "/real");
+
+        // Every batch request (baseline + 3 paths) is recorded with source `path_probe` and the
+        // caller's session/project/owner attribution.
+        let entries = store.query(&TrafficFilter::default());
+        assert_eq!(entries.len(), 4, "{entries:?}");
+        assert!(entries.iter().all(|e| e.source == "path_probe"), "{entries:?}");
+        let real_entry = entries.iter().find(|e| e.id == real_id).expect("real entry");
+        assert_eq!(real_entry.session_id.as_deref(), Some("sess-batch"));
+        assert_eq!(real_entry.project_id.as_deref(), Some("proj-batch"));
+        assert_eq!(real_entry.owner.as_deref(), Some("agent-recon"));
+        assert!(real_entry.url.ends_with("/real"));
+        assert_eq!(real_entry.method, "GET");
+        assert_eq!(real_entry.status, Some(200));
+        let baseline_entries: Vec<_> = entries
+            .iter()
+            .filter(|e| e.path.starts_with("/__oxsy_nf_"))
+            .collect();
+        assert_eq!(baseline_entries.len(), 1, "{entries:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn batch_rate_limit_rate_per_sec_ten_spaces_five_requests() {
+        let (_store, pool) = make_pool(BrowserPolicyConfig { block_private: false, ..Default::default() });
+        let (port, count, server) = spawn_probe_mock().await;
+        let dir = TempDir::new("traffic-batch-rate");
+        let ctx = ctx_scoped_for_tests(&dir, scope_localhost(), false);
+        let tool = TrafficReplayTool::with_pool(pool);
+
+        let started = std::time::Instant::now();
+        let res = tool
+            .call(
+                json!({
+                    "batch": {
+                        "base_url": format!("http://127.0.0.1:{port}"),
+                        "paths": ["/p1", "/p2", "/p3", "/p4", "/p5"],
+                        "rate_per_sec": 10,
+                        "concurrency": 4
+                    }
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(!res.is_error, "{}", res.content);
+        let v: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(v["tested"], 5);
+        assert!(
+            elapsed >= std::time::Duration::from_millis(400),
+            "5 requests at 10/s must take >= 400ms, took {:?}",
+            elapsed
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(count.load(Ordering::SeqCst), 6, "baseline + 5 probes");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn single_replay_enforces_scope_on_url_and_entry_url() {
+        let (store, pool) = make_pool(BrowserPolicyConfig { block_private: false, ..Default::default() });
+        let (port, count, server) = spawn_probe_mock().await;
+        let dir = TempDir::new("traffic-replay-scope");
+        let tool = TrafficReplayTool::with_pool(pool);
+        let base = format!("http://127.0.0.1:{port}");
+
+        // Out-of-scope direct URL: rejected with 403 semantics before any request.
+        let out_ctx = ctx_scoped_for_tests(
+            &dir,
+            ScopePolicy { domains: vec!["allowed.example".into()], ..ScopePolicy::default() },
+            false,
+        );
+        let denied = tool
+            .call(json!({"url": format!("{base}/real")}), &out_ctx)
+            .await
+            .unwrap();
+        assert!(denied.is_error, "{}", denied.content);
+        assert!(denied.content.contains("out of scope"), "{}", denied.content);
+        assert!(denied.content.contains("403"), "{}", denied.content);
+        assert_eq!(denied.summary.as_deref(), Some("traffic_replay: out of scope"));
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(store.is_empty());
+
+        // In-scope replay still works unchanged.
+        let in_ctx = ctx_scoped_for_tests(&dir, scope_localhost(), false);
+        let ok = tool
+            .call(json!({"url": format!("{base}/real")}), &in_ctx)
+            .await
+            .unwrap();
+        assert!(!ok.is_error, "{}", ok.content);
+        assert!(ok.content.contains("Replay recorded as traffic entry #"), "{}", ok.content);
+        let entries = store.query(&TrafficFilter::default());
+        assert_eq!(entries.len(), 1);
+        let entry_id = entries[0].id;
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let after_ok = count.load(Ordering::SeqCst);
+        assert_eq!(after_ok, 1);
+
+        // Replaying by `id` resolves the entry URL and still rejects it when out of scope.
+        let denied_by_id = tool
+            .call(json!({"id": entry_id}), &out_ctx)
+            .await
+            .unwrap();
+        assert!(denied_by_id.is_error, "{}", denied_by_id.content);
+        assert!(denied_by_id.content.contains("out of scope"), "{}", denied_by_id.content);
+        assert_eq!(denied_by_id.summary.as_deref(), Some("traffic_replay: out of scope"));
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(count.load(Ordering::SeqCst), after_ok, "out-of-scope id replay sends nothing");
+        assert_eq!(store.len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn batch_wordlist_loads_safe_file_and_rejects_traversal_names() {
+        let (store, pool) = make_pool(BrowserPolicyConfig { block_private: false, ..Default::default() });
+        let (port, count, server) = spawn_probe_mock().await;
+        let dir = TempDir::new("traffic-batch-wordlist");
+        let wl_dir = dir.path().join(".0xsy").join("wordlists");
+        std::fs::create_dir_all(&wl_dir).unwrap();
+        std::fs::write(wl_dir.join("probe.txt"), "# comment\nreal\n/extra\n\n").unwrap();
+        let ctx = ctx_scoped_for_tests(&dir, scope_localhost(), false);
+        let tool = TrafficReplayTool::with_pool(pool);
+        let base = format!("http://127.0.0.1:{port}");
+
+        let ok = tool
+            .call(
+                json!({
+                    "batch": {
+                        "base_url": base,
+                        "wordlist": "probe.txt",
+                        "rate_per_sec": 20
+                    }
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!ok.is_error, "{}", ok.content);
+        let v: Value = serde_json::from_str(&ok.content).unwrap();
+        assert_eq!(v["tested"], 2, "{}", ok.content);
+        let mut paths: Vec<&str> = v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|it| it["path"].as_str())
+            .collect();
+        paths.sort();
+        assert_eq!(paths, vec!["/extra", "/real"]);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let after_ok = count.load(Ordering::SeqCst);
+        assert_eq!(after_ok, 3, "baseline + 2 wordlist paths");
+        assert_eq!(store.len(), 3);
+
+        for bad in ["../secret.txt", "sub/dir.txt", "a b.txt"] {
+            let denied = tool
+                .call(
+                    json!({
+                        "batch": {"base_url": base, "wordlist": bad}
+                    }),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(denied.is_error, "{bad}: {}", denied.content);
+            assert!(denied.content.contains("invalid wordlist file name"), "{bad}: {}", denied.content);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(count.load(Ordering::SeqCst), after_ok, "invalid wordlists send no requests");
+        server.abort();
     }
 }

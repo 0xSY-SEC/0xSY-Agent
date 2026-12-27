@@ -992,6 +992,11 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
       // Handled by ChatPage as a transient banner — never appended to the timeline.
       return state;
 
+    case "permission_request":
+    case "permission_resolved":
+      // Interactive approval frames drive ChatPage's pending-permission cards, never the timeline.
+      return state;
+
     default: {
       // Explicit `cancelled` event type from newer/alternate backends: show the stop notice,
       // never an error bubble.

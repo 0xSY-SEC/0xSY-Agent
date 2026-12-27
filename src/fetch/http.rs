@@ -1,6 +1,7 @@
 //! HTTP download helpers with browser-like headers, 5 MiB body cap and charset decoding (§4.3.1).
 
 use crate::browser::policy::{BrowserPolicyConfig, resolve_url_for_connect_async};
+use crate::scope::ScopePolicy;
 use crate::traffic::{
     AGENT_TRAFFIC_SOURCE, BodyEncoding, NewTrafficExchange, TrafficBody, TrafficState,
     TrafficStore, build_body_from_bytes, infer_resource_type, is_script_resource,
@@ -319,7 +320,19 @@ pub async fn download_with_policy(
     extra_headers: &[(String, String)],
     policy: &BrowserPolicyConfig,
 ) -> Result<DownloadedPage, String> {
-    download_inner(client, url, extra_headers, None, None, policy).await
+    download_inner(client, url, extra_headers, None, None, policy, None).await
+}
+
+/// [`download_with_policy`] with an additional project scope hard gate applied to the initial
+/// URL and every redirect target.
+pub async fn download_with_policy_and_scope(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &[(String, String)],
+    policy: &BrowserPolicyConfig,
+    scope: Option<&ScopePolicy>,
+) -> Result<DownloadedPage, String> {
+    download_inner(client, url, extra_headers, None, None, policy, scope).await
 }
 
 /// [`download`] that also records the real network exchange into `traffic` (when present)
@@ -353,9 +366,24 @@ pub async fn download_recorded_with_policy(
     resource_type_hint: Option<&str>,
     policy: &BrowserPolicyConfig,
 ) -> Result<DownloadedPage, String> {
-    download_inner(client, url, extra_headers, traffic, resource_type_hint, policy).await
+    download_inner(client, url, extra_headers, traffic, resource_type_hint, policy, None).await
 }
 
+/// [`download_recorded_with_policy`] with an additional project scope hard gate applied to the
+/// initial URL and every redirect target (out-of-scope redirects are not followed).
+pub async fn download_recorded_with_policy_and_scope(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &[(String, String)],
+    traffic: Option<&FetchTrafficRecorder>,
+    resource_type_hint: Option<&str>,
+    policy: &BrowserPolicyConfig,
+    scope: Option<&ScopePolicy>,
+) -> Result<DownloadedPage, String> {
+    download_inner(client, url, extra_headers, traffic, resource_type_hint, policy, scope).await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn download_inner(
     _client: &reqwest::Client,
     url: &str,
@@ -363,6 +391,7 @@ async fn download_inner(
     traffic: Option<&FetchTrafficRecorder>,
     resource_type_hint: Option<&str>,
     policy: &BrowserPolicyConfig,
+    scope: Option<&ScopePolicy>,
 ) -> Result<DownloadedPage, String> {
     let started = Instant::now();
     let mut headers = HeaderMap::new();
@@ -395,6 +424,38 @@ async fn download_inner(
     let mut resp;
     let final_url;
     loop {
+        // Project scope hard gate checks every hop (initial URL and every redirect target)
+        // before any DNS resolution or connection; out-of-scope redirects are never followed.
+        if let Some(scope) = scope {
+            if let Err(err) = scope.check_url(current_url.as_str()) {
+                let message = if redirects == 0 {
+                    format!("blocked by project scope: {err}")
+                } else {
+                    format!("redirect target out of project scope: {err}")
+                };
+                if let Some(rec) = traffic {
+                    record_fetch_exchange(
+                        rec,
+                        "GET",
+                        url,
+                        None,
+                        request_headers.clone(),
+                        BTreeMap::new(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        0,
+                        false,
+                        started.elapsed().as_secs_f64() * 1000.0,
+                        None,
+                        resource_type_hint,
+                        Some(message.clone()),
+                    );
+                }
+                return Err(message);
+            }
+        }
         // Validate this hop (initial URL and every redirect target) before sending. DNS
         // resolution errors/timeouts fail closed, and the returned validated addresses are
         // pinned into a per-hop client (+ `.no_proxy()`) so the actual TCP connection goes
@@ -787,6 +848,82 @@ mod tests {
         assert!(err.contains("HTTP 403"), "{err}");
         assert!(err.contains("/fail"), "{err}");
         assert!(!err.contains("supersecret123"), "query token leaked: {err}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn scope_rejects_out_of_scope_initial_url_and_redirect_without_following() {
+        use crate::scope::ScopePolicy;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_server = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits = Arc::clone(&hits_server);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let resp = if path.starts_with("/start") {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://localhost:{}/out\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            addr.port()
+                        )
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let client = build_http_client();
+        let policy = BrowserPolicyConfig { block_private: false, ..Default::default() };
+        let scope = ScopePolicy { domains: vec!["127.0.0.1".into()], ..ScopePolicy::default() };
+
+        // Out-of-scope initial URL → rejected before any request is sent.
+        let err = download_with_policy_and_scope(
+            &client,
+            "http://localhost/",
+            &[],
+            &policy,
+            Some(&scope),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("blocked by project scope"), "{err}");
+        assert!(err.contains("out of scope"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "no request for out-of-scope initial URL");
+
+        // In-scope initial URL redirecting to an out-of-scope host is not followed.
+        let err = download_with_policy_and_scope(
+            &client,
+            &format!("http://{addr}/start"),
+            &[],
+            &policy,
+            Some(&scope),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("redirect target out of project scope"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "only the in-scope first hop was requested");
+
+        // The same redirect is followed when no scope is configured.
+        let ok = download_with_policy(&client, &format!("http://{addr}/start"), &[], &policy)
+            .await
+            .unwrap();
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.text, "ok");
         server.abort();
     }
 }

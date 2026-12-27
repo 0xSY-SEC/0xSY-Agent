@@ -4,10 +4,11 @@
 //! stderr: one-line tool activity (`[bash] <command> → exit N, Xs`) and errors.
 //! Exit code: 0 if the loop finished normally, 1 on any error.
 
-use crate::cli::EventPrinter;
+use crate::cli::{CtrlCWatcher, EventPrinter, ensure_cancel_flag};
 use crate::core::{AgentContext, AgentEvent, spawn_agent_loop};
 use crate::skills::expand_slash_command;
 use std::process::ExitCode;
+use std::sync::atomic::Ordering;
 
 /// Run one prompt to completion and return the process exit code.
 ///
@@ -15,29 +16,58 @@ use std::process::ExitCode;
 /// matching user-invocable skill is expanded (arguments + embedded `!` commands) into
 /// `# Skill: <name>\n\n<expanded>` before it becomes the user message. Unknown slash
 /// commands and non user-invocable skills are sent through unchanged.
+///
+/// Ctrl-C sets the context's cooperative cancel flag instead of terminating the process, so
+/// the model stream stops, running bash process groups are killed, and the session history is
+/// left in a recoverable state before exiting.
 pub async fn run_print(mut ctx: AgentContext, prompt: String) -> ExitCode {
     let prompt = expand_slash_command(&ctx.skills, &ctx.cwd, &prompt)
         .await
         .unwrap_or(prompt);
     ctx.begin_user_turn(prompt);
+    let cancel = ensure_cancel_flag(&mut ctx);
 
     let mut rx = spawn_agent_loop(ctx);
     let mut printer = EventPrinter::new();
+    let mut ctrl_c = CtrlCWatcher::new();
+    let mut ctrl_open = true;
+    let mut interrupted = false;
     let mut failed = false;
     let mut finished = false;
 
-    while let Some(event) = rx.recv().await {
-        match &event {
-            AgentEvent::Error { .. } => failed = true,
-            AgentEvent::TurnDone(_) => finished = true,
-            _ => {}
+    loop {
+        tokio::select! {
+            biased;
+            maybe_event = rx.recv() => {
+                let Some(event) = maybe_event else { break };
+                match &event {
+                    AgentEvent::Error { .. } => failed = true,
+                    AgentEvent::TurnDone(_) => finished = true,
+                    _ => {}
+                }
+                printer.handle(event);
+            }
+            signal = ctrl_c.recv(), if ctrl_open => {
+                if signal {
+                    if !interrupted {
+                        interrupted = true;
+                        cancel.store(true, Ordering::SeqCst);
+                        printer.end_line();
+                        eprintln!("^C cancelling current run...");
+                    }
+                } else {
+                    ctrl_open = false;
+                }
+            }
         }
-        printer.handle(event);
     }
     printer.finish();
+    if interrupted {
+        eprintln!("interrupted");
+    }
 
     if failed || !finished {
-        if !failed {
+        if !failed && !interrupted {
             eprintln!("error: agent loop ended without finishing");
         }
         ExitCode::FAILURE
@@ -208,5 +238,24 @@ mod tests {
         assert_eq!(record.agent_id.as_deref(), Some("main"));
         assert_eq!(record.agent_type.as_deref(), Some("main"));
         assert!(record.input_tokens > 0 && record.output_tokens > 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_run_returns_promptly_with_failure_and_no_model_request() {
+        let dir = TempDir::new("cancel-print");
+        let provider = Arc::new(ScriptedProvider::new(vec![end_turn_reply("unused")]));
+        let mut ctx = test_ctx(&dir, provider.clone());
+        ctx.cancel_flag = Some(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_print(ctx, "hi".into()),
+        )
+        .await
+        .expect("a cancelled print run must unwind promptly instead of hanging");
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(
+            provider.seen().is_empty(),
+            "cancelled before any model request is sent"
+        );
     }
 }

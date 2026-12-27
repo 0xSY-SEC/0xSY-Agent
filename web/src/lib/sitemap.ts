@@ -11,6 +11,88 @@ export const SITEMAP_DROP_PROMPT = "请分析这些来自路线图的路径入�
 
 export type SitemapNodeKind = "browser" | "site" | "script" | "endpoint";
 
+/** Semantic endpoint tags assigned by the backend (`category_tag`). */
+export const SITEMAP_CATEGORY_TAGS = [
+  "list",
+  "get",
+  "add",
+  "update",
+  "delete",
+  "export",
+  "upload",
+  "auth",
+  "other",
+] as const;
+
+export type SitemapCategoryTag = (typeof SITEMAP_CATEGORY_TAGS)[number];
+export type SitemapCategoryFilter = "all" | SitemapCategoryTag;
+
+export const SITEMAP_CATEGORY_TAG_LABELS: Record<SitemapCategoryTag, string> = {
+  list: "查询",
+  get: "详情",
+  add: "新增",
+  update: "修改",
+  delete: "删除",
+  export: "导出",
+  upload: "上传",
+  auth: "认证",
+  other: "其他",
+};
+
+export function normalizeSitemapCategoryTag(raw: unknown): SitemapCategoryTag {
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return (SITEMAP_CATEGORY_TAGS as readonly string[]).includes(value) ? (value as SitemapCategoryTag) : "other";
+}
+
+export function isSitemapCategoryFilter(raw: unknown): raw is SitemapCategoryFilter {
+  if (raw === "all") return true;
+  return typeof raw === "string" && (SITEMAP_CATEGORY_TAGS as readonly string[]).includes(raw);
+}
+
+export function categoryTagLabel(tag: SitemapCategoryTag): string {
+  return SITEMAP_CATEGORY_TAG_LABELS[tag];
+}
+
+/** Subtle per-tag palette shared by tree rows, path list, node detail and filter chips. */
+export function categoryTagBadgeClass(tag: SitemapCategoryTag): string {
+  switch (tag) {
+    case "list":
+      return "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300";
+    case "get":
+      return "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+    case "add":
+      return "border-teal-500/25 bg-teal-500/10 text-teal-700 dark:text-teal-300";
+    case "update":
+      return "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300";
+    case "delete":
+      return "border-red-500/25 bg-red-500/10 text-red-700 dark:text-red-300";
+    case "export":
+      return "border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-300";
+    case "upload":
+      return "border-orange-500/25 bg-orange-500/10 text-orange-700 dark:text-orange-300";
+    case "auth":
+      return "border-blue-500/25 bg-blue-500/10 text-blue-700 dark:text-blue-300";
+    default:
+      return "border-border bg-muted/60 text-muted-foreground";
+  }
+}
+
+export type SitemapCategoryTagCounts = Partial<Record<SitemapCategoryTag, number>>;
+
+function normalizeCategoryTagCounts(raw: unknown): SitemapCategoryTagCounts | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: SitemapCategoryTagCounts = {};
+  let any = false;
+  for (const tag of SITEMAP_CATEGORY_TAGS) {
+    const n = Number(raw[tag] ?? 0);
+    if (Number.isFinite(n) && n > 0) {
+      out[tag] = Math.floor(n);
+      any = true;
+    }
+  }
+  return any ? out : undefined;
+}
+
 export interface SitemapNodeStats {
   scripts: number;
   endpoints: number;
@@ -56,6 +138,8 @@ export interface SitemapEndpointMeta {
   traffic_ids: number[];
   js_count: number;
   owners: string[];
+  category_tag: SitemapCategoryTag;
+  base_inferred: boolean;
 }
 
 export interface SitemapNode {
@@ -68,6 +152,8 @@ export interface SitemapNode {
   path: string | null;
   /** Owning projects a site was visited in (`kind === "site"`); empty when unknown. */
   project_ids?: string[];
+  /** Endpoint counts per semantic tag (sites from `/overview`). */
+  category_tags?: SitemapCategoryTagCounts;
   stats: SitemapNodeStats;
   browser: SitemapBrowserMeta | null;
   script: SitemapScriptMeta | null;
@@ -86,6 +172,7 @@ export interface SitemapOverviewSite {
   endpoint_count: number;
   hidden_count: number;
   unauthorized_count: number;
+  category_tags?: SitemapCategoryTagCounts;
   last_seen: number;
 }
 
@@ -136,6 +223,8 @@ export interface SitemapChildrenParams {
   source?: "all" | "js_only" | "requested_only";
   include_assets?: boolean;
   hide_third_party?: boolean;
+  /** Semantic tag filter (`all` / empty = no filter). */
+  category_tag?: SitemapCategoryFilter | null;
 }
 
 export type SitemapTreeSource = "all" | "js_only" | "requested_only";
@@ -184,6 +273,8 @@ export interface SitemapTreeParams {
   sort?: "count" | "path";
   offset?: number;
   limit?: number;
+  /** Semantic tag filter (`all` / empty = no filter). */
+  category_tag?: SitemapCategoryFilter | null;
 }
 
 export interface SitemapTreeResponse {
@@ -382,6 +473,8 @@ function normalizeEndpointMeta(raw: unknown): SitemapEndpointMeta | null {
     traffic_ids: numList(raw.traffic_ids),
     js_count: num(raw.js_count),
     owners: strList(raw.owners),
+    category_tag: normalizeSitemapCategoryTag(raw.category_tag),
+    base_inferred: raw.base_inferred === true,
   };
 }
 
@@ -397,6 +490,7 @@ export function normalizeSitemapNode(raw: unknown): SitemapNode | null {
   const kindRaw = str(raw.kind, "endpoint") as SitemapNodeKind;
   const kind = NODE_KINDS.has(kindRaw) ? kindRaw : "endpoint";
   const projectIds = strList(raw.project_ids);
+  const categoryTags = normalizeCategoryTagCounts(raw.category_tags);
   return {
     id,
     kind,
@@ -406,6 +500,7 @@ export function normalizeSitemapNode(raw: unknown): SitemapNode | null {
     url: nullableStr(raw.url),
     path: nullableStr(raw.path),
     ...(projectIds.length > 0 ? { project_ids: projectIds } : {}),
+    ...(categoryTags ? { category_tags: categoryTags } : {}),
     stats: normalizeStats(raw.stats),
     browser: normalizeBrowserMeta(raw.browser),
     script: normalizeScriptMeta(raw.script),
@@ -467,6 +562,7 @@ export function overviewToTreeNodes(data: unknown): SitemapOverviewTree {
       const pageCount = num(s.page_count);
       const unauthorizedCount = num(s.unauthorized_count);
       const siteProjectIds = strList(s.project_ids);
+      const siteCategoryTags = normalizeCategoryTagCounts(s.category_tags);
 
       const siteRecord: SitemapOverviewSite = {
         id,
@@ -479,6 +575,7 @@ export function overviewToTreeNodes(data: unknown): SitemapOverviewTree {
         endpoint_count: endpointCount,
         hidden_count: hiddenCount,
         unauthorized_count: unauthorizedCount,
+        ...(siteCategoryTags ? { category_tags: siteCategoryTags } : {}),
         last_seen: num(s.last_seen),
       };
       rawSites.push(siteRecord);
@@ -497,6 +594,7 @@ export function overviewToTreeNodes(data: unknown): SitemapOverviewTree {
         url: origin || null,
         path: null,
         ...(siteProjectIds.length > 0 ? { project_ids: siteProjectIds } : {}),
+        ...(siteCategoryTags ? { category_tags: siteCategoryTags } : {}),
         stats: {
           scripts: scriptCount,
           endpoints: endpointCount,
@@ -589,6 +687,7 @@ export async function fetchSitemapChildren(
     source: params.source ?? "all",
     include_assets: params.include_assets ? "1" : "0",
     hide_third_party: params.hide_third_party === false ? "0" : "1",
+    category_tag: params.category_tag && params.category_tag !== "all" ? params.category_tag : null,
   });
   const raw = await requestJson<Record<string, unknown>>(`/api/sitemap/children${query}`, {
     headers: { Accept: "application/json" },
@@ -717,6 +816,7 @@ export async function fetchSitemapTree(params: SitemapTreeParams, signal?: Abort
     sort: params.sort,
     offset: params.offset ?? 0,
     limit: params.limit ?? 100,
+    category_tag: params.category_tag && params.category_tag !== "all" ? params.category_tag : null,
   });
   const raw = await requestJson<unknown>(`/api/sitemap/tree${query}`, {
     headers: { Accept: "application/json" },

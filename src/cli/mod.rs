@@ -1,10 +1,61 @@
 //! CLI event rendering and the two entry modes (headless `-p` and interactive REPL).
 
+pub mod approval;
 pub mod print;
 pub mod repl;
 
-use crate::core::AgentEvent;
+pub use approval::CliPrompter;
+
+use crate::core::{AgentContext, AgentEvent};
+use std::future::Future;
 use std::io::Write;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+/// Ensure `ctx` has a cooperative cancel flag (shared with the Ctrl-C handler) and return it.
+pub(crate) fn ensure_cancel_flag(ctx: &mut AgentContext) -> Arc<AtomicBool> {
+    if let Some(flag) = &ctx.cancel_flag {
+        return Arc::clone(flag);
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    ctx.cancel_flag = Some(Arc::clone(&flag));
+    flag
+}
+
+/// Cancel-safe async watcher for SIGINT (Ctrl-C).
+///
+/// The underlying `tokio::signal::ctrl_c()` future is kept pinned across `select!` polls so a
+/// signal arriving between events is never missed, and re-armed after each delivery. The
+/// default OS behaviour (terminating the process immediately) is replaced once the watcher
+/// is polled, so callers decide how to cancel gracefully instead of losing session state.
+pub(crate) struct CtrlCWatcher {
+    future: Option<Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>>,
+}
+
+impl CtrlCWatcher {
+    pub(crate) fn new() -> Self {
+        Self { future: Some(Box::pin(tokio::signal::ctrl_c())) }
+    }
+
+    /// Resolve on the next Ctrl-C. Returns `false` (and disables the watcher) if signal
+    /// registration fails; callers should stop polling after that.
+    pub(crate) async fn recv(&mut self) -> bool {
+        let Some(future) = self.future.as_mut() else {
+            return false;
+        };
+        match future.await {
+            Ok(()) => {
+                self.future = Some(Box::pin(tokio::signal::ctrl_c()));
+                true
+            }
+            Err(_) => {
+                self.future = None;
+                false
+            }
+        }
+    }
+}
 
 /// Renders agent events: assistant text goes to stdout (streamed), tool activity and errors
 /// go to stderr so that `oxsy -p` keeps stdout clean.

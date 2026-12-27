@@ -17,7 +17,9 @@
 //!    `\n…[N chars truncated; full output: <path>]…\n` marker.
 
 use crate::hooks::{HookOutcome, HookRunner};
-use crate::permissions::{PermissionChecker, PermissionDecision, PermissionPrompter};
+use crate::permissions::{
+    PermissionChecker, PermissionDecision, PermissionEvaluation, PermissionPrompter,
+};
 use crate::tools::bash::truncate_middle;
 use crate::tools::contract::{Tool, ToolContext, ToolImage};
 use crate::tools::registry::ToolRegistry;
@@ -121,8 +123,27 @@ async fn execute_tool_inner(
         );
     }
 
-    // 4. Permissions (deny rules -> ask rules -> allow rules -> tool check -> mode).
-    match env.permissions.evaluate(tool.as_ref(), &block.input, tool_ctx, env.prompter.as_ref()) {
+    // 4. Permissions (deny rules -> ask rules -> allow rules -> tool check -> mode). `Ask`
+    //    decisions are resolved through the prompter's async method so waiting for a user
+    //    never blocks a Tokio worker thread (sync prompters run on the blocking pool).
+    let permission = match env.permissions.evaluate_request(tool.as_ref(), &block.input, tool_ctx) {
+        PermissionEvaluation::Allow => PermissionDecision::Allow,
+        PermissionEvaluation::Deny(reason) => PermissionDecision::Deny(reason),
+        PermissionEvaluation::Ask(request) => {
+            let request_tool = request.tool_name.clone();
+            let request_reason = request.reason.clone();
+            let prompter = Arc::clone(&env.prompter);
+            match prompter.decide_async(request).await {
+                PermissionDecision::Allow => PermissionDecision::Allow,
+                PermissionDecision::Deny(reason) => PermissionDecision::Deny(reason),
+                PermissionDecision::Ask(_) => PermissionDecision::Deny(format!(
+                    "permission required for {request_tool}; denied: {}",
+                    one_line(&request_reason)
+                )),
+            }
+        }
+    };
+    match permission {
         PermissionDecision::Allow => {}
         PermissionDecision::Deny(reason) => {
             let reason = reason.trim().to_string();
@@ -640,6 +661,83 @@ mod tests {
         let outcome = execute_tool(&tool_use("t1", "bash", json!({})), &tools, &env).await;
         assert!(outcome.is_error);
         assert_eq!(outcome.content, "permission required for bash; denied (non-interactive)");
+        assert_eq!(fake.calls(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn approval_wait_is_async_and_does_not_block_single_thread_runtime() {
+        struct ChannelPrompter {
+            receiver: std::sync::Mutex<std::sync::mpsc::Receiver<PermissionDecision>>,
+        }
+        impl PermissionPrompter for ChannelPrompter {
+            fn decide(&self, _tool_name: &str, _decision: PermissionDecision) -> PermissionDecision {
+                self.receiver.lock().unwrap().recv().expect("prompter channel closed")
+            }
+        }
+
+        let dir = TempDir::new("exec-approval-wait");
+        let fake = Arc::new(FakeTool::new("bash", "ran after approval"));
+        let tools = registry_with(&fake);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut env = env_for(
+            &dir,
+            PermissionMode::Default,
+            PermissionSettings::default(),
+            HookRunner::disabled(),
+        );
+        env.prompter = Arc::new(ChannelPrompter { receiver: std::sync::Mutex::new(rx) });
+        let handle = tokio::spawn(async move {
+            execute_tool(&tool_use("t1", "bash", json!({"text": "hi"})), &tools, &env).await
+        });
+
+        // Give the spawned task time to reach the approval wait; a blocking inline `decide`
+        // would freeze this current_thread runtime and the send below could never run.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(fake.calls(), 0, "tool must wait for the approval decision");
+        tx.send(PermissionDecision::Allow).unwrap();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("approval wait must not block the current_thread runtime")
+            .unwrap();
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert_eq!(outcome.content, "ran after approval");
+        assert_eq!(fake.calls(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approval_wait_works_on_multi_thread_runtime() {
+        struct ChannelPrompter {
+            receiver: std::sync::Mutex<std::sync::mpsc::Receiver<PermissionDecision>>,
+        }
+        impl PermissionPrompter for ChannelPrompter {
+            fn decide(&self, _tool_name: &str, _decision: PermissionDecision) -> PermissionDecision {
+                self.receiver.lock().unwrap().recv().expect("prompter channel closed")
+            }
+        }
+
+        let dir = TempDir::new("exec-approval-multi");
+        let fake = Arc::new(FakeTool::new("bash", "multi-thread ok"));
+        let tools = registry_with(&fake);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut env = env_for(
+            &dir,
+            PermissionMode::Default,
+            PermissionSettings::default(),
+            HookRunner::disabled(),
+        );
+        env.prompter = Arc::new(ChannelPrompter { receiver: std::sync::Mutex::new(rx) });
+        let handle = tokio::spawn(async move {
+            execute_tool(&tool_use("t1", "bash", json!({})), &tools, &env).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        tx.send(PermissionDecision::Deny("denied by test".into())).unwrap();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("approval wait must complete on a multi_thread runtime")
+            .unwrap();
+        assert!(outcome.is_error);
+        assert_eq!(outcome.content, "denied by test");
+        assert_eq!(outcome.summary, "denied: denied by test");
         assert_eq!(fake.calls(), 0);
     }
 

@@ -20,18 +20,24 @@
 //! connection failure / in-page fetch rejection / unparseable result -> 502.
 
 use super::{
-    BodyEncoding, TrafficBody, TrafficStore, base64_decode, base64_encode, build_body_for_limit,
-    is_textual_mime,
+    BodyEncoding, NewTrafficExchange, TrafficBody, TrafficState, TrafficStore, base64_decode,
+    base64_encode, build_body_for_limit, is_textual_mime,
 };
 use crate::browser::policy::{
     BrowserPolicyConfig, check_url_policy_async, parse_url_parts, resolve_url_policy_async,
 };
 use crate::browser::pool::BrowserPool;
+use crate::scope::ScopePolicy;
+use regex::Regex;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
 
 /// Caller identity enforced by the replay engine, injected from the tool/HTTP layer and never
 /// derived from model-controlled input fields (which could name another project/session).
@@ -265,6 +271,18 @@ pub struct ReplaySuccess {
     pub entry_id: u64,
     pub replayed_from: Option<u64>,
     pub response_json: Value,
+    /// Upstream HTTP status code (any status, including 4xx/5xx).
+    pub status: u16,
+    /// Full decoded response body length (before capture truncation).
+    pub body_bytes: u64,
+    /// Lowercase hex SHA-256 of the decoded response body (used by batch soft-404 detection).
+    pub body_sha256: String,
+    /// Content-Type without parameters (`text/html`, `application/json`, ...).
+    pub mime: Option<String>,
+    /// `Location` response header (3xx redirects are not followed by batch probing).
+    pub location: Option<String>,
+    /// Upstream request duration in milliseconds.
+    pub duration_ms: f64,
 }
 
 impl ReplaySuccess {
@@ -596,6 +614,27 @@ fn make_response_json(
     })
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// How an executed replay is recorded in the traffic store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordMode {
+    /// Normal single replay: `source: "repeater"` via `record_replay_with_owner`.
+    Repeater,
+    /// Batch path probe: `source: "path_probe"` via `record_exchange`.
+    PathProbe,
+}
+
 /// Execute a replay via `pool` (uses `pool.traffic_store()`, `pool.policy_config()` and browser
 /// instances for `via:"browser"`).
 ///
@@ -606,6 +645,29 @@ pub async fn execute_replay(
     input: &ReplayInput,
     caller: &ReplayCaller,
 ) -> Result<ReplaySuccess, ReplayError> {
+    execute_replay_impl(pool, input, caller, None, RecordMode::Repeater).await
+}
+
+/// Like [`execute_replay`], but additionally enforces the project/session [`ScopePolicy`] hard
+/// gate on the resolved URL (and on every redirect hop when `follow_redirects` is true). A scope
+/// violation returns a 403 `ReplayError` with an `out of scope` message before any request is
+/// sent.
+pub async fn execute_replay_with_scope(
+    pool: &Arc<BrowserPool>,
+    input: &ReplayInput,
+    caller: &ReplayCaller,
+    scope: Option<&ScopePolicy>,
+) -> Result<ReplaySuccess, ReplayError> {
+    execute_replay_impl(pool, input, caller, scope, RecordMode::Repeater).await
+}
+
+async fn execute_replay_impl(
+    pool: &Arc<BrowserPool>,
+    input: &ReplayInput,
+    caller: &ReplayCaller,
+    scope: Option<&ScopePolicy>,
+    record_mode: RecordMode,
+) -> Result<ReplaySuccess, ReplayError> {
     let store = pool.traffic_store();
     let resolved = resolve_input(input, &store, caller)?;
 
@@ -614,13 +676,20 @@ pub async fn execute_replay(
     // matches what reqwest/the browser will actually connect to.
     let normalized_url = reqwest::Url::parse(resolved.url.trim())
         .map_err(|e| ReplayError::bad_request(format!("invalid `url`: {e}")))?;
+    if let Some(scope) = scope {
+        // Check the raw resolved URL (ScopePolicy rejects backslashes outright) after the
+        // cross-project/entry authorization checks in `resolve_input`.
+        scope
+            .check_url(resolved.url.trim())
+            .map_err(|e| ReplayError::forbidden(e.to_string()))?;
+    }
     let policy = pool.policy_config();
     check_url_policy_async(normalized_url.as_str(), &policy)
         .await
         .map_err(|reason| ReplayError::forbidden(format!("blocked by policy: {reason}")))?;
 
     match resolved.via.as_str() {
-        "reqwest" => execute_reqwest(pool, resolved).await,
+        "reqwest" => execute_reqwest(pool, resolved, scope, record_mode).await,
         "browser" => execute_in_browser(pool, resolved).await,
         other => Err(ReplayError::bad_request(format!("unsupported `via` `{other}`"))),
     }
@@ -696,6 +765,8 @@ fn build_replay_client(
 async fn execute_reqwest(
     pool: &Arc<BrowserPool>,
     resolved: ResolvedReplay,
+    scope: Option<&ScopePolicy>,
+    record_mode: RecordMode,
 ) -> Result<ReplaySuccess, ReplayError> {
     let policy = pool.policy_config();
     let deadline = Instant::now() + Duration::from_millis(resolved.timeout_ms);
@@ -766,6 +837,13 @@ async fn execute_reqwest(
                     )));
                 }
                 let next_url = validate_redirect_target(&current_url, &location, &policy).await?;
+                if let Some(scope) = scope
+                    && let Err(e) = scope.check_url(next_url.as_str())
+                {
+                    return Err(ReplayError::forbidden(format!(
+                        "out of scope on redirect: {e}"
+                    )));
+                }
                 // Resolve + pin the redirect target too (fail-closed DNS from the same strict
                 // policy pass that cleared the hop).
                 let next_addrs = resolve_url_policy_async(next_url.as_str(), &policy, true)
@@ -879,6 +957,7 @@ async fn execute_reqwest(
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
 
     let full_body_bytes = bytes.len() as u64;
+    let body_sha256 = sha256_hex(&bytes);
     let (body_text, enc) = bytes_to_text_or_base64(&bytes, content_type.as_deref());
     let max_body = pool.traffic_store().config().max_body_bytes;
     let resp_body = build_body_for_limit(
@@ -890,29 +969,66 @@ async fn execute_reqwest(
         false,
         max_body,
     );
+    let location = resp_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+        .map(|(_, v)| v.clone());
     let req_body = build_replay_request_body(&resolved.headers, resolved.body.as_ref(), max_body);
     let store: &TrafficStore = &pool.traffic_store();
-    let summary = store.record_replay_with_owner(
-        &resolved.method,
-        &resolved.url,
-        req_body,
-        resp_body.clone(),
-        full_body_bytes,
-        status,
-        status_text.clone(),
-        mime_summary,
-        duration_ms,
-        resolved.replayed_from,
-        resolved.session_id.clone(),
-        None,
-        resolved.project_id.clone(),
-        resolved.owner.clone(),
-    );
+    let entry_id = match record_mode {
+        RecordMode::Repeater => store
+            .record_replay_with_owner(
+                &resolved.method,
+                &resolved.url,
+                req_body,
+                resp_body.clone(),
+                full_body_bytes,
+                status,
+                status_text.clone(),
+                mime_summary.clone(),
+                duration_ms,
+                resolved.replayed_from,
+                resolved.session_id.clone(),
+                None,
+                resolved.project_id.clone(),
+                resolved.owner.clone(),
+            )
+            .id,
+        RecordMode::PathProbe => {
+            let exchange = NewTrafficExchange {
+                source: "path_probe".to_string(),
+                owner: resolved.owner.clone(),
+                session_id: resolved.session_id.clone(),
+                project_id: resolved.project_id.clone(),
+                method: resolved.method.clone(),
+                url: resolved.url.clone(),
+                status: Some(status),
+                status_text: Some(status_text.clone()),
+                mime: mime_summary.clone(),
+                resource_type: Some("Other".to_string()),
+                state: TrafficState::Complete,
+                duration_ms: Some(duration_ms),
+                request: Some(req_body),
+                response: Some(resp_body.clone()),
+                response_body_bytes: Some(full_body_bytes),
+                wire_bytes: Some(full_body_bytes),
+                replayed_from: resolved.replayed_from,
+                ..NewTrafficExchange::default()
+            };
+            store.record_exchange(exchange).map(|s| s.id).unwrap_or(0)
+        }
+    };
 
     Ok(ReplaySuccess {
-        entry_id: summary.id,
+        entry_id,
         replayed_from: resolved.replayed_from,
         response_json: make_response_json(status, &status_text, &resp_headers, &resp_body, duration_ms),
+        status,
+        body_bytes: full_body_bytes,
+        body_sha256,
+        mime: mime_summary,
+        location,
+        duration_ms,
     })
 }
 
@@ -1101,6 +1217,7 @@ async fn execute_in_browser(
         .get("body_bytes")
         .and_then(Value::as_u64)
         .unwrap_or(bytes.len() as u64);
+    let body_sha256 = sha256_hex(&bytes);
     let (body_text, enc) = bytes_to_text_or_base64(&bytes, content_type.as_deref());
     let max_body = pool.traffic_store().config().max_body_bytes;
     let resp_body = build_body_for_limit(
@@ -1112,6 +1229,10 @@ async fn execute_in_browser(
         false,
         max_body,
     );
+    let location = resp_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+        .map(|(_, v)| v.clone());
     let req_body = build_replay_request_body(&resolved.headers, resolved.body.as_ref(), max_body);
 
     let store: &TrafficStore = &pool.traffic_store();
@@ -1123,7 +1244,7 @@ async fn execute_in_browser(
         full_body_bytes,
         status,
         status_text.clone(),
-        mime_summary,
+        mime_summary.clone(),
         duration_ms,
         resolved.replayed_from,
         resolved
@@ -1140,6 +1261,496 @@ async fn execute_in_browser(
         entry_id: summary.id,
         replayed_from: resolved.replayed_from,
         response_json: make_response_json(status, &status_text, &resp_headers, &resp_body, duration_ms),
+        status,
+        body_bytes: full_body_bytes,
+        body_sha256,
+        mime: mime_summary,
+        location,
+        duration_ms,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Batch path probing (`traffic_replay.batch`)
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_BATCH_CONCURRENCY: usize = 4;
+pub const DEFAULT_BATCH_RATE_PER_SEC: f64 = 5.0;
+pub const DEFAULT_BATCH_TIMEOUT_MS: u64 = 8_000;
+pub const DEFAULT_BATCH_MAX_PATHS: usize = 60;
+/// Hard cap on paths probed in one batch.
+pub const MAX_BATCH_PATHS: usize = 100;
+/// Maximum bypass-character variants allowed in red-team mode when `allow_bypass: true`.
+pub const MAX_BATCH_BYPASS_VARIANTS: usize = 5;
+
+/// Parsed and validated configuration for one `traffic_replay.batch` run.
+#[derive(Debug, Clone)]
+pub struct BatchProbeSpec {
+    pub base_url: String,
+    /// Raw inline + wordlist path candidates (validated/deduped inside [`execute_batch_probes`]).
+    pub paths: Vec<String>,
+    pub method: String,
+    pub concurrency: usize,
+    pub rate_per_sec: f64,
+    pub timeout_ms: u64,
+    pub max_paths: usize,
+    pub allow_bypass: bool,
+    /// True when the calling agent runs in SRC engagement mode.
+    pub src_mode: bool,
+}
+
+/// Soft-404 baseline metadata returned to callers.
+#[derive(Debug, Clone)]
+pub struct BatchBaseline {
+    pub status: Option<u16>,
+    pub size: u64,
+    pub error: Option<String>,
+}
+
+/// One probed path result row.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BatchProbeItem {
+    pub path: String,
+    pub url: String,
+    pub method: String,
+    pub status: Option<u16>,
+    pub size: u64,
+    pub mime: Option<String>,
+    pub traffic_id: u64,
+    pub location: Option<String>,
+    pub duration_ms: f64,
+    pub likely_soft_404: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Aggregate result of a batch probe run.
+#[derive(Debug, Clone, Default)]
+pub struct BatchProbeOutcome {
+    pub rejected_paths: Vec<String>,
+    pub blocked_bypass: Vec<String>,
+    pub baseline: Option<BatchBaseline>,
+    pub results: Vec<BatchProbeItem>,
+    pub cancelled: bool,
+}
+
+fn bypass_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(%u200b|%e2%80%8b|%e2%80%8c|%ef%bb%bf|;\.|%3b\.|\.\.%2f|\.\.;/)")
+            .expect("bypass signature regex must compile")
+    })
+}
+
+/// Whether a probe path contains a known WAF/auth bypass signature.
+pub fn path_has_bypass_signature(path: &str) -> bool {
+    bypass_regex().is_match(path)
+}
+
+/// Validate one probe path candidate: must start with a single `/`, must not be a full URL,
+/// must not contain backslashes or control characters. Returns the trimmed path.
+pub fn validate_probe_path(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("path contains control characters".to_string());
+    }
+    let p = raw.trim();
+    if p.is_empty() {
+        return Err("empty path".to_string());
+    }
+    if !p.starts_with('/') || p.starts_with("//") {
+        return Err("path must start with a single `/`".to_string());
+    }
+    if p.contains("://") {
+        return Err("full URLs are not allowed in probe paths".to_string());
+    }
+    if p.contains('\\') {
+        return Err("backslash is not allowed in probe paths".to_string());
+    }
+    Ok(p.to_string())
+}
+
+/// Join a validated path onto the base URL (preserving the base path prefix, e.g.
+/// `https://host/prod-api` + `/user` -> `https://host/prod-api/user`) and verify the resulting
+/// target stays on the same origin as the base URL.
+pub fn join_probe_url(base_url_trimmed: &str, path: &str) -> Result<String, String> {
+    let base = reqwest::Url::parse(base_url_trimmed)
+        .map_err(|e| format!("invalid base_url: {e}"))?;
+    let joined = format!("{}{}", base_url_trimmed.trim_end_matches('/'), path);
+    let target =
+        reqwest::Url::parse(&joined).map_err(|e| format!("invalid probe URL: {e}"))?;
+    if origin_key(&target) != origin_key(&base) {
+        return Err("path escapes target origin".to_string());
+    }
+    Ok(target.to_string())
+}
+
+#[derive(Debug, Clone, Default)]
+struct Soft404Baseline {
+    status: Option<u16>,
+    size: u64,
+    sha256: Option<String>,
+}
+
+impl Soft404Baseline {
+    fn is_likely_soft_404(&self, status: u16, size: u64, sha256: &str) -> bool {
+        let Some(base_status) = self.status else {
+            return false;
+        };
+        if base_status != 404 && base_status != 200 {
+            return false;
+        }
+        if status != base_status {
+            return false;
+        }
+        size.abs_diff(self.size) <= 32 || self.sha256.as_deref() == Some(sha256)
+    }
+}
+
+fn is_cancelled(flag: &Option<Arc<AtomicBool>>) -> bool {
+    flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
+}
+
+async fn cancel_wait(flag: Option<Arc<AtomicBool>>) {
+    match flag {
+        Some(f) => loop {
+            if f.load(Ordering::Relaxed) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        },
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn run_cancellable<F, T>(fut: F, flag: &Option<Arc<AtomicBool>>) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    if is_cancelled(flag) {
+        return None;
+    }
+    tokio::select! {
+        out = fut => Some(out),
+        _ = cancel_wait(flag.clone()) => None,
+    }
+}
+
+fn round_ms(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+fn probe_input(url: String, method: String, timeout_ms: u64, caller: &ReplayCaller) -> ReplayInput {
+    ReplayInput {
+        url: Some(url),
+        method: Some(method),
+        follow_redirects: false,
+        timeout_ms,
+        via: "reqwest".to_string(),
+        session_id: caller.session_id.clone(),
+        project_id: caller.project_id.clone(),
+        owner: caller.owner.clone(),
+        ..ReplayInput::default()
+    }
+}
+
+/// Run rate-limited, scope-checked batch probing per the `traffic_replay.batch` contract.
+///
+/// The caller is expected to have verified that `scope.is_enforced()` and that the engagement
+/// mode allows the chosen method; this function re-validates paths, scope, SRC method and
+/// bypass-path rules defensively, sends one soft-404 baseline request, then probes each path
+/// through [`execute_replay_impl`] (reusing SSRF policy, DNS pinning, timeouts and per-request
+/// error isolation).
+pub async fn execute_batch_probes(
+    pool: &Arc<BrowserPool>,
+    spec: &BatchProbeSpec,
+    caller: &ReplayCaller,
+    scope: &ScopePolicy,
+    cancel_flag: Option<Arc<AtomicBool>>,
+) -> Result<BatchProbeOutcome, ReplayError> {
+    if !scope.is_enforced() {
+        return Err(ReplayError::forbidden(
+            "batch probing requires project scope to be configured first (set project scope domains/cidrs)",
+        ));
+    }
+    let base_raw = spec.base_url.trim();
+    let base_url = reqwest::Url::parse(base_raw)
+        .map_err(|e| ReplayError::bad_request(format!("invalid `base_url`: {e}")))?;
+    if !matches!(base_url.scheme(), "http" | "https") {
+        return Err(ReplayError::bad_request(format!(
+            "invalid `base_url` scheme `{}` (only http/https allowed)",
+            base_url.scheme()
+        )));
+    }
+    if base_url.query().is_some() || base_url.fragment().is_some() {
+        return Err(ReplayError::bad_request(
+            "`base_url` must not contain a query string or fragment",
+        ));
+    }
+    scope
+        .check_url(base_raw)
+        .map_err(|e| ReplayError::forbidden(e.to_string()))?;
+
+    let raw_method = spec.method.trim();
+    let method = if raw_method.is_empty() {
+        "GET".to_string()
+    } else {
+        raw_method.to_ascii_uppercase()
+    };
+    reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| {
+        ReplayError::bad_request(format!("invalid HTTP `method` `{method}`"))
+    })?;
+    if spec.src_mode && !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+        return Err(ReplayError::forbidden(format!(
+            "method `{method}` is not allowed in SRC mode (only GET, HEAD, OPTIONS)"
+        )));
+    }
+
+    let base_trimmed = base_raw.trim_end_matches('/');
+    let mut rejected_paths: Vec<String> = Vec::new();
+    let mut valid_paths: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in &spec.paths {
+        match validate_probe_path(raw) {
+            Ok(path) => match join_probe_url(base_trimmed, &path) {
+                Ok(target) if scope.check_url(&target).is_ok() => {
+                    if seen.insert(path.clone()) {
+                        valid_paths.push(path);
+                    }
+                }
+                _ => rejected_paths.push(raw.trim().to_string()),
+            },
+            Err(_) => rejected_paths.push(raw.trim().to_string()),
+        }
+    }
+
+    let bypass_matches: Vec<String> = valid_paths
+        .iter()
+        .filter(|p| path_has_bypass_signature(p))
+        .cloned()
+        .collect();
+    let (mut allowed, blocked_bypass) = if bypass_matches.is_empty() {
+        (valid_paths, Vec::new())
+    } else if spec.src_mode {
+        let allowed = valid_paths
+            .into_iter()
+            .filter(|p| !path_has_bypass_signature(p))
+            .collect();
+        (allowed, bypass_matches)
+    } else if !spec.allow_bypass {
+        return Err(ReplayError::forbidden(format!(
+            "bypass-character paths require `allow_bypass: true` in red-team mode (blocked {} path(s): {})",
+            bypass_matches.len(),
+            bypass_matches.join(", ")
+        )));
+    } else if bypass_matches.len() > MAX_BATCH_BYPASS_VARIANTS {
+        return Err(ReplayError::forbidden(format!(
+            "too many bypass variant paths ({} > {}); split into smaller batches",
+            bypass_matches.len(),
+            MAX_BATCH_BYPASS_VARIANTS
+        )));
+    } else {
+        (valid_paths, Vec::new())
+    };
+
+    let limit = spec.max_paths.clamp(1, MAX_BATCH_PATHS);
+    allowed.truncate(limit);
+
+    if allowed.is_empty() {
+        return Ok(BatchProbeOutcome {
+            rejected_paths,
+            blocked_bypass,
+            baseline: None,
+            results: Vec::new(),
+            cancelled: false,
+        });
+    }
+
+    // Soft-404 baseline request: GET `<base>/__oxsy_nf_<8 hex>` through the same scoped replay
+    // path. It is not sent if there are no valid probe paths (see early return above).
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let baseline_path = format!("/__oxsy_nf_{}", &nonce[..8.min(nonce.len())]);
+    let baseline_url = join_probe_url(base_trimmed, &baseline_path)
+        .map_err(|e| ReplayError::bad_request(format!("invalid baseline path: {e}")))?;
+    scope
+        .check_url(&baseline_url)
+        .map_err(|e| ReplayError::forbidden(e.to_string()))?;
+    let baseline_input = probe_input(baseline_url, "GET".to_string(), spec.timeout_ms, caller);
+    let baseline_fut = execute_replay_impl(
+        pool,
+        &baseline_input,
+        caller,
+        Some(scope),
+        RecordMode::PathProbe,
+    );
+    let baseline_out = run_cancellable(baseline_fut, &cancel_flag).await;
+    let (baseline_info, soft404) = match baseline_out {
+        None => {
+            return Ok(BatchProbeOutcome {
+                rejected_paths,
+                blocked_bypass,
+                baseline: None,
+                results: Vec::new(),
+                cancelled: true,
+            });
+        }
+        Some(Ok(res)) => (
+            Some(BatchBaseline {
+                status: Some(res.status),
+                size: res.body_bytes,
+                error: None,
+            }),
+            Soft404Baseline {
+                status: Some(res.status),
+                size: res.body_bytes,
+                sha256: Some(res.body_sha256),
+            },
+        ),
+        Some(Err(e)) if e.status == 403 || e.status == 400 => return Err(e),
+        Some(Err(e)) => (
+            Some(BatchBaseline {
+                status: None,
+                size: 0,
+                error: Some(format!("{}: {}", e.status, e.message)),
+            }),
+            Soft404Baseline::default(),
+        ),
+    };
+
+    let rate_per_sec = if spec.rate_per_sec.is_finite() && spec.rate_per_sec > 0.0 {
+        spec.rate_per_sec
+    } else {
+        DEFAULT_BATCH_RATE_PER_SEC
+    };
+    let interval = Duration::from_secs_f64(1.0 / rate_per_sec);
+    let limiter = Arc::new(Mutex::new(Instant::now()));
+    let semaphore = Arc::new(Semaphore::new(spec.concurrency.clamp(1, 8)));
+    let mut join_set: JoinSet<(usize, Option<BatchProbeItem>)> = JoinSet::new();
+    let mut slots: Vec<Option<BatchProbeItem>> = (0..allowed.len()).map(|_| None).collect();
+    let mut cancelled = false;
+
+    for (idx, path) in allowed.into_iter().enumerate() {
+        if is_cancelled(&cancel_flag) {
+            cancelled = true;
+            break;
+        }
+        let target_url = match join_probe_url(base_trimmed, &path) {
+            Ok(u) => u,
+            Err(_) => {
+                rejected_paths.push(path);
+                continue;
+            }
+        };
+        if scope.check_url(&target_url).is_err() {
+            rejected_paths.push(path);
+            continue;
+        }
+        let pool_c = Arc::clone(pool);
+        let caller_c = caller.clone();
+        let scope_c = scope.clone();
+        let flag_c = cancel_flag.clone();
+        let method_c = method.clone();
+        let basel_c = soft404.clone();
+        let limiter_c = Arc::clone(&limiter);
+        let sem_c = Arc::clone(&semaphore);
+        let timeout_ms = spec.timeout_ms;
+        join_set.spawn(async move {
+            if is_cancelled(&flag_c) {
+                return (idx, None);
+            }
+            let permit = tokio::select! {
+                p = sem_c.acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => return (idx, None),
+                },
+                _ = cancel_wait(flag_c.clone()) => return (idx, None),
+            };
+            let scheduled = {
+                let mut next = limiter_c.lock().await;
+                let now = Instant::now();
+                let at = if *next > now { *next } else { now };
+                *next = at + interval;
+                at
+            };
+            let now = Instant::now();
+            if scheduled > now {
+                let wait = scheduled.duration_since(now);
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = cancel_wait(flag_c.clone()) => return (idx, None),
+                }
+            }
+            if is_cancelled(&flag_c) {
+                return (idx, None);
+            }
+            let input = probe_input(target_url.clone(), method_c.clone(), timeout_ms, &caller_c);
+            let started = Instant::now();
+            let outcome = tokio::select! {
+                r = execute_replay_impl(&pool_c, &input, &caller_c, Some(&scope_c), RecordMode::PathProbe) => Some(r),
+                _ = cancel_wait(flag_c.clone()) => None,
+            };
+            drop(permit);
+            let item = match outcome {
+                None => return (idx, None),
+                Some(Ok(res)) => {
+                    let likely_soft_404 =
+                        basel_c.is_likely_soft_404(res.status, res.body_bytes, &res.body_sha256);
+                    BatchProbeItem {
+                        path: path.clone(),
+                        url: target_url,
+                        method: method_c,
+                        status: Some(res.status),
+                        size: res.body_bytes,
+                        mime: res.mime,
+                        traffic_id: res.entry_id,
+                        location: res.location,
+                        duration_ms: round_ms(res.duration_ms),
+                        likely_soft_404,
+                        error: None,
+                    }
+                }
+                Some(Err(e)) => {
+                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    BatchProbeItem {
+                        path: path.clone(),
+                        url: target_url,
+                        method: method_c,
+                        status: None,
+                        size: 0,
+                        mime: None,
+                        traffic_id: 0,
+                        location: None,
+                        duration_ms: round_ms(elapsed_ms),
+                        likely_soft_404: false,
+                        error: Some(format!("{}: {}", e.status, e.message)),
+                    }
+                }
+            };
+            (idx, Some(item))
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((idx, Some(item))) => {
+                if let Some(slot) = slots.get_mut(idx) {
+                    *slot = Some(item);
+                }
+            }
+            Ok((_, None)) => cancelled = true,
+            Err(_) => cancelled = true,
+        }
+    }
+    if is_cancelled(&cancel_flag) {
+        cancelled = true;
+    }
+
+    let results: Vec<BatchProbeItem> = slots.into_iter().flatten().collect();
+    Ok(BatchProbeOutcome {
+        rejected_paths,
+        blocked_bypass,
+        baseline: baseline_info,
+        results,
+        cancelled,
     })
 }
 

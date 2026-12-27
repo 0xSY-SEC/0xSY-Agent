@@ -159,6 +159,10 @@ pub struct AgentContext {
     /// Display title of the session, snapshotted by the Web layer for usage attribution.
     /// Inherited by derived subagent contexts.
     pub session_title: Option<String>,
+    /// Project/session scope hard gate (injected by the Web layer from `Project.scope` or the
+    /// session-level `SessionMeta.scope` override). Exposed to tools through the parent-agent
+    /// snapshot and inherited by derived subagent contexts.
+    pub scope: Option<Arc<crate::scope::ScopePolicy>>,
     /// Model that actually served the current run after a `llm_fallback_models` switch. Reset at
     /// the start of every agent-loop run; once set, later turns of the same run start from this
     /// model (`live_tool_images`-style sticky fallback) instead of paying the primary model's
@@ -319,6 +323,7 @@ impl AgentContext {
             run_id: None,
             project_name: None,
             session_title: None,
+            scope: None,
             run_effective_model: None,
             run_effective_llm: None,
             live_tool_images: None,
@@ -949,6 +954,47 @@ mod tests {
     }
 
     #[test]
+    fn scope_flows_from_agent_context_into_tool_context_and_derived_children() {
+        let dir = TempDir::new("scope-flow");
+        let mut ctx = AgentContext::from_config(
+            &cfg_for(dir.path()),
+            Arc::new(NoopProvider),
+            Arc::new(ToolRegistry::new()),
+        );
+        assert!(ctx.scope.is_none(), "from_config leaves scope None for the Web layer to inject");
+        assert!(ctx.execution_env().tool_ctx.scope().is_none());
+
+        let scope = Arc::new(crate::scope::ScopePolicy {
+            domains: vec!["example.com".into()],
+            cidrs: vec!["10.0.0.0/8".into()],
+            ..crate::scope::ScopePolicy::default()
+        });
+        ctx.scope = Some(Arc::clone(&scope));
+        let env = ctx.execution_env();
+        let got = env.tool_ctx.scope().expect("scope exposed to tools via parent snapshot");
+        assert!(Arc::ptr_eq(&got, &scope));
+
+        let parent = ParentAgentState::from_context(&ctx);
+        assert!(parent.scope.as_ref().is_some_and(|s| Arc::ptr_eq(s, &scope)));
+        let def = ctx.agents.get("general-purpose").expect("builtin general-purpose agent");
+        let fresh = crate::agents::runtime::derive_child_context(
+            &parent,
+            def,
+            "do scoped work",
+            "agent-scope-fresh",
+        );
+        assert!(
+            fresh.scope.as_ref().is_some_and(|s| Arc::ptr_eq(s, &scope)),
+            "fresh child inherits parent scope"
+        );
+        let fresh_env = fresh.execution_env();
+        assert!(
+            fresh_env.tool_ctx.scope().as_ref().is_some_and(|s| Arc::ptr_eq(s, &scope)),
+            "derived child tools see the inherited scope"
+        );
+    }
+
+    #[test]
     fn skills_section_is_absent_without_any_skills() {
         let empty = Arc::new(SkillRegistry::from_skills(Vec::new()));
         assert!(prompts::available_skills(&empty, 8_000).is_none());
@@ -1045,7 +1091,12 @@ mod tests {
             Arc::new(ToolRegistry::new()),
         );
         assert!(!normal.coordinator_mode);
-        assert!(normal.system_prompt.render().contains("You are 0xSY-Agent, an interactive CLI agent"));
+        assert!(
+            normal
+                .system_prompt
+                .render()
+                .contains("You are 0xSY-Agent, an autonomous security assessment and penetration-testing agent")
+        );
     }
 
     #[test]

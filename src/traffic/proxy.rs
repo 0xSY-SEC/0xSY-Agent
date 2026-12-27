@@ -47,6 +47,9 @@ pub struct TrafficProxyConfig {
     pub project_id: Option<String>,
     /// URL/SSRF policy applied to every forward target (HTTP and CONNECT).
     pub policy: BrowserPolicyConfig,
+    /// Project scope hard gate applied to every forward target (HTTP and CONNECT) before the
+    /// URL/SSRF policy; violations are rejected with 403 and recorded as failed traffic.
+    pub scope: Option<Arc<crate::scope::ScopePolicy>>,
     /// TCP connect timeout to the upstream target.
     pub connect_timeout: Duration,
     /// Per-read/write timeout while copying bodies / tunnels.
@@ -64,6 +67,7 @@ impl Default for TrafficProxyConfig {
             session_id: None,
             project_id: None,
             policy: shell_proxy_policy(),
+            scope: None,
             connect_timeout: Duration::from_secs(10),
             io_timeout: Duration::from_secs(30),
             max_header_bytes: 64 * 1024,
@@ -103,6 +107,18 @@ impl ShellTraffic {
         session_id: Option<&str>,
         project_id: Option<&str>,
     ) -> Option<Self> {
+        Self::from_store_with_scope(store, caller_id, session_id, project_id, None)
+    }
+
+    /// Scope-aware variant of [`ShellTraffic::from_store`]: attaches the project scope policy
+    /// so the per-command capture proxy enforces the same hard gate as the tools.
+    pub fn from_store_with_scope(
+        store: Arc<TrafficStore>,
+        caller_id: Option<&str>,
+        session_id: Option<&str>,
+        project_id: Option<&str>,
+        scope: Option<Arc<crate::scope::ScopePolicy>>,
+    ) -> Option<Self> {
         let cfg = store.config();
         if !cfg.enabled || cfg.max_entries == 0 {
             return None;
@@ -113,6 +129,7 @@ impl ShellTraffic {
                 owner: bash_proxy_owner(caller_id),
                 session_id: session_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
                 project_id: project_id.map(str::trim).filter(|p| !p.is_empty()).map(str::to_string),
+                scope,
                 ..TrafficProxyConfig::default()
             },
         })
@@ -765,6 +782,32 @@ async fn handle_http(
         return Ok(());
     }
 
+    // Project scope hard gate (before DNS resolution / connection): out-of-scope targets get
+    // a 403 and a failed traffic record, matching the URL/SSRF policy rejection shape below.
+    if let Some(scope) = &ctx.config.scope {
+        if let Err(err) = scope.check_url(url_str.as_str()) {
+            let message = format!("blocked by project scope: {err}");
+            let _ = respond_simple(&mut client, 403, "Forbidden", &message).await;
+            let exchange = NewTrafficExchange {
+                owner: Some(ctx.config.owner.clone()),
+                session_id: ctx.config.session_id.clone(),
+                project_id: ctx.config.project_id.clone(),
+                method: request.method.clone(),
+                url: url_str,
+                status: Some(403),
+                status_text: Some("Forbidden".to_string()),
+                resource_type: Some("Other".to_string()),
+                state: TrafficState::Failed,
+                duration_ms: Some(started.elapsed().as_secs_f64() * 1000.0),
+                request: Some(empty_body(requested_headers)),
+                error: Some(message),
+                ..NewTrafficExchange::default()
+            };
+            store_record(Arc::clone(&ctx.store), exchange).await;
+            return Ok(());
+        }
+    }
+
     // Policy check + DNS resolution (fail closed): the validated addresses are pinned for the
     // actual TCP connection below, preventing DNS rebinding between check and connect.
     let resolved_addrs = match resolve_url_for_connect_async(url.as_str(), &ctx.config.policy).await {
@@ -1180,6 +1223,16 @@ async fn handle_connect(
         let exchange = connect_failure(400, "Bad Request", PROXY_SELF_LOOP_MESSAGE.to_string());
         store_record(Arc::clone(&ctx.store), exchange).await;
         return Ok(());
+    }
+    // Project scope hard gate before DNS resolution / tunnel establishment.
+    if let Some(scope) = &ctx.config.scope {
+        if let Err(err) = scope.check_url(&policy_url) {
+            let message = format!("blocked by project scope: {err}");
+            let _ = respond_simple(&mut client, 403, "Forbidden", &message).await;
+            let exchange = connect_failure(403, "Forbidden", message);
+            store_record(Arc::clone(&ctx.store), exchange).await;
+            return Ok(());
+        }
     }
     let resolved_addrs = match resolve_url_for_connect_async(&policy_url, &ctx.config.policy).await {
         Ok(addrs) => addrs,
@@ -1605,5 +1658,114 @@ mod tests {
         assert!(policy_blocks_metadata(&policy, "https://169.254.169.254:443/"));
         assert!(policy_blocks_metadata(&policy, "http://metadata.google.internal/computeMetadata/v1/"));
         assert!(!policy_blocks_metadata(&policy, "http://127.0.0.1:8080/"));
+
+        // Scope-aware constructor attaches the policy to the proxy config.
+        let scoped = ShellTraffic::from_store_with_scope(
+            Arc::new(TrafficStore::new(TrafficConfig::default())),
+            Some("agent-7"),
+            None,
+            None,
+            Some(Arc::new(crate::scope::ScopePolicy {
+                domains: vec!["example.com".into()],
+                ..crate::scope::ScopePolicy::default()
+            })),
+        )
+        .expect("enabled store yields a scoped handle");
+        assert_eq!(
+            scoped.config.scope.as_ref().map(|s| s.domains.clone()),
+            Some(vec!["example.com".to_string()])
+        );
+        assert!(ShellTraffic::from_store(
+            Arc::new(TrafficStore::new(TrafficConfig::default())),
+            Some("main"),
+            None,
+            None
+        )
+        .expect("unscoped handle")
+        .config
+        .scope
+        .is_none());
+    }
+
+    #[tokio::test]
+    async fn scope_blocks_out_of_scope_http_and_connect_with_403_and_records_traffic() {
+        let upstream = start_http_upstream().await;
+        let store = Arc::new(TrafficStore::new(TrafficConfig::default()));
+        let scope = Arc::new(crate::scope::ScopePolicy {
+            domains: vec!["allowed.example".into()],
+            ..crate::scope::ScopePolicy::default()
+        });
+        let proxy = TrafficProxy::start(
+            Arc::clone(&store),
+            TrafficProxyConfig {
+                scope: Some(Arc::clone(&scope)),
+                ..TrafficProxyConfig::default()
+            },
+        )
+        .await
+        .expect("proxy starts");
+
+        // Out-of-scope HTTP target → 403, never reaches upstream.
+        let resp = send_raw(
+            proxy.addr(),
+            &format!("GET http://{upstream}/page HTTP/1.1\r\nHost: {upstream}\r\n\r\n"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        assert!(resp.contains("blocked by project scope"), "{resp}");
+        assert!(resp.contains("out of scope"), "{resp}");
+
+        // Out-of-scope CONNECT target → 403.
+        let resp = send_raw(
+            proxy.addr(),
+            &format!("CONNECT {upstream} HTTP/1.1\r\nHost: {upstream}\r\n\r\n"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        assert!(resp.contains("blocked by project scope"), "{resp}");
+        proxy.shutdown().await;
+
+        let rows = store.query(&TrafficFilter::default());
+        assert_eq!(rows.len(), 2, "HTTP + CONNECT rejections recorded: {rows:?}");
+        for row in &rows {
+            assert_eq!(row.status, Some(403));
+            assert_eq!(row.state, TrafficState::Failed);
+            let detail = store.get(row.id).expect("detail recorded");
+            let err = detail.error.as_deref().unwrap_or("");
+            assert!(err.contains("out of scope"), "{detail:?}");
+            assert!(err.contains("blocked by project scope"), "{detail:?}");
+        }
+        assert!(rows.iter().any(|r| r.method == "GET"));
+        assert!(rows.iter().any(|r| r.method == "CONNECT"));
+
+        // In-scope (CIDR + port) proxy forwards HTTP and tunnels CONNECT.
+        let store2 = Arc::new(TrafficStore::new(TrafficConfig::default()));
+        let port = upstream.port();
+        let scope2 = Arc::new(crate::scope::ScopePolicy {
+            cidrs: vec!["127.0.0.0/8".into()],
+            ports: vec![port],
+            ..crate::scope::ScopePolicy::default()
+        });
+        let proxy2 = TrafficProxy::start(
+            Arc::clone(&store2),
+            TrafficProxyConfig { scope: Some(scope2), ..TrafficProxyConfig::default() },
+        )
+        .await
+        .expect("proxy starts");
+        let resp = send_raw(
+            proxy2.addr(),
+            &format!("GET http://{upstream}/page HTTP/1.1\r\nHost: {upstream}\r\n\r\n"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        // A different port is rejected by the allowed-ports list.
+        let resp = send_raw(
+            proxy2.addr(),
+            &format!("GET http://127.0.0.1:{}/page HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", port.wrapping_add(1)),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        assert!(resp.contains("not in allowed ports"), "{resp}");
+        proxy2.shutdown().await;
     }
 }

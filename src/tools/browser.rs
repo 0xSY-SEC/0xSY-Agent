@@ -262,7 +262,17 @@ impl Tool for BrowserTool {
         let mut normalized_policy_url: Option<String> = None;
         if let Some(u) = policy_url {
             match validate_and_normalize_url_async(u, &policy).await {
-                Ok(canonical) => normalized_policy_url = Some(canonical),
+                Ok(canonical) => {
+                    // Project scope hard gate applies to the same navigate/new_tab/download
+                    // targets; checked on the raw model URL too so backslash tricks are rejected.
+                    if let Some(scope) = ctx.scope() {
+                        if let Err(e) = scope.check_url(u) {
+                            return Ok(ToolResult::error(e.to_string())
+                                .with_summary("browser: out of scope"));
+                        }
+                    }
+                    normalized_policy_url = Some(canonical);
+                }
                 Err(reason) => {
                     return Ok(ToolResult::error(format!("blocked by policy: {reason}"))
                         .with_summary(format!("browser {action}: blocked by policy")));
@@ -1648,5 +1658,59 @@ mod tests {
         assert!(!formatted.contains("class=noisy"), "{}", formatted);
         assert!(formatted.contains("showing 2 of 5 matches"), "{}", formatted);
         assert!(formatted.contains("raise `limit` up to 50"), "{}", formatted);
+    }
+
+    #[tokio::test]
+    async fn scope_gate_blocks_out_of_scope_navigate_new_tab_and_download() {
+        use crate::scope::ScopePolicy;
+        use crate::tools::contract::tool_ctx_with_test_scope;
+
+        let fake = FakeSidecar::new("tool-scope");
+        let manager = fake.manager();
+        let tool = BrowserTool::with_manager(manager.clone());
+        let (_dir, ctx) = test_ctx();
+        let ctx = tool_ctx_with_test_scope(
+            ctx,
+            ScopePolicy {
+                domains: vec!["127.0.0.1".into()],
+                ports: vec![9999],
+                ..ScopePolicy::default()
+            },
+        );
+
+        let denied = tool
+            .call(json!({"action": "navigate", "url": "https://evil.example/"}), &ctx)
+            .await
+            .unwrap();
+        assert!(denied.is_error, "{}", denied.content);
+        assert!(denied.content.contains("out of scope: host `evil.example`"), "{}", denied.content);
+        assert_eq!(denied.summary.as_deref(), Some("browser: out of scope"));
+
+        let denied_port = tool
+            .call(json!({"action": "navigate", "url": "http://127.0.0.1:8888/"}), &ctx)
+            .await
+            .unwrap();
+        assert!(denied_port.is_error, "{}", denied_port.content);
+        assert!(denied_port.content.contains("port 8888"), "{}", denied_port.content);
+
+        let denied_tab = tool
+            .call(json!({"action": "new_tab", "url": "https://evil.example/x"}), &ctx)
+            .await
+            .unwrap();
+        assert!(denied_tab.is_error && denied_tab.content.contains("out of scope"), "{}", denied_tab.content);
+
+        let denied_dl = tool
+            .call(json!({"action": "download", "url": "https://evil.example/f.zip"}), &ctx)
+            .await
+            .unwrap();
+        assert!(denied_dl.is_error && denied_dl.content.contains("out of scope"), "{}", denied_dl.content);
+
+        // In-scope navigate still reaches the sidecar.
+        let ok = tool
+            .call(json!({"action": "navigate", "url": "http://127.0.0.1:9999/index.html"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!ok.is_error, "{}", ok.content);
+        manager.shutdown().await;
     }
 }

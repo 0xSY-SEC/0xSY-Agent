@@ -1181,6 +1181,7 @@ mod tests {
                 description: None,
                 color: None,
                 cwd: Some(cwd.clone()),
+                scope: None,
             })
             .unwrap();
         let project_id = project.id.clone();
@@ -1402,6 +1403,7 @@ mod tests {
                     description: None,
                     color: None,
                     cwd: Some(cwd.clone()),
+                    scope: None,
                 })
                 .unwrap()
                 .id

@@ -257,6 +257,10 @@ async fn main() -> ExitCode {
     ctx.agent_type = Some("main".to_string());
     ctx.run_id = None;
 
+    // Interactive permission approvals (P1-1): ask y/n/a on a TTY (stderr) and fail closed
+    // (deny) when stdin is not interactive.
+    ctx.prompter = Arc::new(oxsy_agent::cli::CliPrompter::from_stdin());
+
     match cli.prompt {
         Some(prompt) => print::run_print(ctx, prompt).await,
         None => repl::run_repl(ctx).await,
@@ -397,5 +401,41 @@ mod tests {
         // Plain print / repl invocations still parse with no subcommand.
         let cli = Cli::try_parse_from(["oxsy", "-p", "hi"]).unwrap();
         assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn cli_parses_web_require_token_flag() {
+        let cli = Cli::try_parse_from(["oxsy", "web", "--require-token"]).unwrap();
+        match cli.command {
+            Some(Commands::Web(args)) => {
+                assert!(args.require_token);
+                assert_eq!(args.host, "127.0.0.1");
+                assert_eq!(args.port, 8080);
+            }
+            other => panic!("expected web subcommand, got {other:?}"),
+        }
+        // Global flags before the subcommand still work alongside --require-token.
+        let cli = Cli::try_parse_from([
+            "oxsy",
+            "--cwd",
+            "/tmp/x",
+            "web",
+            "--port",
+            "9001",
+            "--require-token",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Web(args)) => {
+                assert!(args.require_token);
+                assert_eq!(args.port, 9001);
+            }
+            other => panic!("expected web subcommand, got {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["oxsy", "web"]).unwrap();
+        match cli.command {
+            Some(Commands::Web(args)) => assert!(!args.require_token),
+            other => panic!("expected web subcommand, got {other:?}"),
+        }
     }
 }

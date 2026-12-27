@@ -2,8 +2,12 @@
 //!
 //! [`build_system_prompt`] assembles the prompt for one session as a [`SystemPrompt`]:
 //!
-//! * static prefix (cacheable): `intro`, `system`, `doing_tasks`, `actions`,
-//!   `using_your_tools`, `tone_and_style`, `output_efficiency`
+//! * static prefix (cacheable), role-split by whether the session has the `agent` tool:
+//!   * main dispatcher: `intro`, role (`main_agent_role` / `src_main_agent_role`), `system`,
+//!     `actions`, `tone_and_style`, `output_efficiency`
+//!   * execution body (no `agent` tool, e.g. a single-agent CLI session): `intro`, role
+//!     (`src_worker_guidance` in SRC mode), `system`, `doing_tasks`, `actions`,
+//!     `using_your_tools`, `tone_and_style`, `output_efficiency`
 //! * [`SYSTEM_PROMPT_DYNAMIC_BOUNDARY`] (sentinel between the cached and uncached blocks)
 //! * dynamic suffix (per-session): `session_guidance`, `memory` (when CLAUDE.md exists),
 //!   `env_info`, `git_status` (when inside a git repository), `available_skills` (when skills
@@ -77,10 +81,16 @@ impl SystemPromptInput {
 }
 
 /// Build the segmented system prompt for one session.
+///
+/// Sessions that have the `agent` tool are main dispatchers: they only plan, delegate and
+/// synthesize, so the execution-only sections (`doing_tasks`, `using_your_tools`) are not
+/// injected. Sessions without the `agent` tool are execution bodies (single-agent CLI runs)
+/// and keep those sections.
 pub fn build_system_prompt(input: &SystemPromptInput) -> SystemPrompt {
     let mut prompt = SystemPrompt::new();
+    let is_main_dispatcher = static_sections::has_tool(&input.tool_names, TOOL_AGENT);
 
-    // Static, cacheable prefix — order is fixed (design doc §3.2 table, rows 1–7).
+    // Static, cacheable prefix — order is fixed by role (design doc §3.2 table, rows 1–7).
     prompt.push_static(static_sections::intro());
     // Root agents that can delegate get the main-agent "dispatch and advise only" role.
     // SRC sessions get the SRC role (or worker rules for single-agent sessions) instead.
@@ -94,9 +104,13 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> SystemPrompt {
         prompt.push_static(role);
     }
     prompt.push_static(static_sections::system());
-    prompt.push_static(static_sections::doing_tasks());
+    if !is_main_dispatcher {
+        prompt.push_static(static_sections::doing_tasks());
+    }
     prompt.push_static(static_sections::actions());
-    prompt.push_static(static_sections::using_your_tools(&input.tool_names));
+    if !is_main_dispatcher {
+        prompt.push_static(static_sections::using_your_tools(&input.tool_names));
+    }
     prompt.push_static(static_sections::tone_and_style());
     prompt.push_static(static_sections::output_efficiency());
 
@@ -208,11 +222,11 @@ mod tests {
         assert!(boundary > 0, "static sections must precede the boundary");
         assert!(boundary < sections.len() - 1, "dynamic sections must follow the boundary");
 
-        // Static section order (design doc §3.2).
+        // Static section order for an execution body (no `agent` tool).
         assert!(sections[0].contains("0xSY-Agent"));
         assert!(sections[1].starts_with("# System"));
         assert!(sections[2].starts_with("# Doing tasks"));
-        assert!(sections[3].starts_with("# Executing actions with care"));
+        assert!(sections[3].starts_with("# Risk and honest reporting"));
         assert!(sections[4].starts_with("# Using your tools"));
         assert!(sections[5].starts_with("# Tone and style"));
         assert!(sections[6].starts_with("# Output efficiency"));
@@ -221,6 +235,124 @@ mod tests {
         assert!(sections[boundary + 1].starts_with("# Session-specific guidance"));
         assert!(sections[boundary + 2].starts_with("# Environment"));
         assert!(prompt.render().contains(SYSTEM_PROMPT_DYNAMIC_BOUNDARY));
+    }
+
+    fn dispatcher_input() -> SystemPromptInput {
+        let mut input = test_input();
+        input.tool_names = vec![
+            "bash".into(),
+            "read".into(),
+            "browser".into(),
+            "agent".into(),
+            "task_output".into(),
+            "task_stop".into(),
+            "send_message".into(),
+            "update_plan".into(),
+            "update_topology".into(),
+            "blackboard".into(),
+        ];
+        input
+    }
+
+    #[test]
+    fn main_dispatcher_skips_execution_sections_and_keeps_role_and_identity() {
+        let prompt = build_system_prompt(&dispatcher_input());
+        let rendered = prompt.render();
+        assert!(rendered.contains("# Main agent role: dispatch and advise only"), "{rendered}");
+        assert!(
+            rendered.contains("autonomous security assessment and penetration-testing agent"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("# Doing tasks"), "{rendered}");
+        assert!(!rendered.contains("# Using your tools"), "{rendered}");
+        assert_eq!(prompt.static_sections().len(), 6, "main dispatcher has six static sections");
+        assert!(prompt.static_sections()[0].contains("0xSY-Agent"));
+        assert!(prompt.static_sections()[1].starts_with("# Main agent role"));
+        assert!(prompt.static_sections()[2].starts_with("# System"));
+        assert!(prompt.static_sections()[3].starts_with("# Risk and honest reporting"));
+        assert!(prompt.static_sections()[4].starts_with("# Tone and style"));
+        assert!(prompt.static_sections()[5].starts_with("# Output efficiency"));
+        // The identity section no longer carries the conflicting legacy rules.
+        for legacy in [
+            "software engineering tasks",
+            "defensive security tasks only",
+            "NEVER generate or guess URLs",
+        ] {
+            assert!(!rendered.contains(legacy), "legacy identity rule `{legacy}` must be gone");
+        }
+    }
+
+    #[test]
+    fn executor_without_agent_tool_keeps_doing_tasks_and_using_your_tools() {
+        let prompt = build_system_prompt(&test_input());
+        let rendered = prompt.render();
+        assert!(!rendered.contains("# Main agent role"), "{rendered}");
+        assert!(rendered.contains("# Doing tasks"), "{rendered}");
+        assert!(rendered.contains("# Using your tools"), "{rendered}");
+        assert_eq!(prompt.static_sections().len(), 7, "execution body has seven static sections");
+    }
+
+    #[test]
+    fn background_wait_and_relay_guidance_have_a_single_source_in_agent_description() {
+        let tools = dispatcher_input().tool_names;
+        let role = static_sections::main_agent_role(&tools).expect("main agent role");
+        let guidance = dynamic_sections::session_guidance(&tools).unwrap_or_default();
+        let description = crate::tools::spawn_agent::AGENT_DESCRIPTION;
+        let sources = [
+            ("AGENT_DESCRIPTION", description),
+            ("main_agent_role", role.as_str()),
+            ("session_guidance", guidance.as_str()),
+        ];
+        let wait_sources: Vec<&str> = sources
+            .iter()
+            .filter(|(_, text)| {
+                text.contains("block: true")
+                    || text.contains("blocking `task_output`")
+                    || text.contains("long blocking")
+            })
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(
+            wait_sources,
+            vec!["AGENT_DESCRIPTION"],
+            "background-wait guidance must live only in AGENT_DESCRIPTION"
+        );
+        let relay_sources: Vec<&str> = sources
+            .iter()
+            .filter(|(_, text)| {
+                text.contains("report is NOT shown to the user")
+                    || text.contains("results are not shown to the user")
+            })
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(
+            relay_sources,
+            vec!["AGENT_DESCRIPTION"],
+            "report-relay guidance must live only in AGENT_DESCRIPTION"
+        );
+    }
+
+    #[test]
+    fn main_prompt_has_only_one_pointer_to_vulnerability_recording() {
+        let rendered = build_system_prompt(&dispatcher_input()).render();
+        assert_eq!(
+            rendered.matches("traffic_annotate").count(),
+            1,
+            "the main agent gets one sentence pointing workers at traffic_annotate: {rendered}"
+        );
+        assert!(!rendered.contains("NOT saved to the vulnerability library"), "{rendered}");
+        assert!(!rendered.contains("MUST call `traffic_annotate`"), "{rendered}");
+
+        // Detailed recording rules live in vulnerability_recording_guidance (worker side).
+        let tools = vec!["bash".into(), "traffic_annotate".into()];
+        let guidance = static_sections::vulnerability_recording_guidance(&tools).unwrap();
+        assert!(guidance.contains("MUST call `traffic_annotate`"), "{guidance}");
+        assert!(guidance.contains("NOT saved to the vulnerability library"), "{guidance}");
+        assert!(guidance.contains("`traffic_id`") && guidance.contains("`url`"), "{guidance}");
+
+        // The agent tool description carries one instruction pointing at traffic_annotate.
+        let description = crate::tools::spawn_agent::AGENT_DESCRIPTION;
+        assert_eq!(description.matches("traffic_annotate").count(), 1, "{description}");
     }
 
     #[test]
@@ -240,6 +372,7 @@ mod tests {
 
     #[test]
     fn tool_names_appear_in_the_prompt() {
+        // Execution body: tool conventions are generated from the enabled tool names.
         let mut input = test_input();
         input.tool_names = vec![
             "bash".into(),
@@ -248,20 +381,34 @@ mod tests {
             "edit".into(),
             "glob".into(),
             "grep".into(),
-            "agent".into(),
             "skill".into(),
         ];
         let rendered = build_system_prompt(&input).render();
-        for tool in ["bash", "read", "write", "edit", "glob", "grep", "agent", "skill"] {
+        for tool in ["bash", "read", "write", "edit", "glob", "grep", "skill"] {
             assert!(rendered.contains(&format!("`{tool}`")), "missing tool `{tool}`");
         }
         // Tools that are not registered must not be advertised.
         let mut narrow = test_input();
-        narrow.tool_names = vec!["bash".into()];
+        narrow.tool_names = vec!["read".into()];
         let rendered = build_system_prompt(&narrow).render();
-        assert!(rendered.contains("`bash`"));
+        assert!(rendered.contains("`read`"));
         assert!(!rendered.contains("`glob`"));
         assert!(!rendered.contains("`skill`"));
+        assert!(!rendered.contains("`agent`"));
+
+        // Main dispatcher: the dispatch tools are named by the role section.
+        let dispatcher = build_system_prompt(&dispatcher_input()).render();
+        for tool in [
+            "agent",
+            "task_output",
+            "task_stop",
+            "send_message",
+            "update_plan",
+            "update_topology",
+            "blackboard",
+        ] {
+            assert!(dispatcher.contains(&format!("`{tool}`")), "missing dispatch tool `{tool}`");
+        }
     }
 
     #[test]
@@ -269,18 +416,7 @@ mod tests {
         let without = build_system_prompt(&test_input()).render();
         assert!(!without.contains("# Main agent role"), "{without}");
 
-        let mut input = test_input();
-        input.tool_names = vec![
-            "bash".into(),
-            "read".into(),
-            "grep".into(),
-            "browser".into(),
-            "traffic_query".into(),
-            "agent".into(),
-            "send_message".into(),
-            "task_output".into(),
-            "task_stop".into(),
-        ];
+        let input = dispatcher_input();
         let prompt = build_system_prompt(&input);
         let rendered = prompt.render();
         assert!(rendered.contains("# Main agent role: dispatch and advise only"), "{rendered}");
@@ -290,7 +426,7 @@ mod tests {
             assert!(rendered.contains(&format!("`{tool}`")), "missing `{tool}`");
         }
         // The role section is the first static section after intro and is cache-stable.
-        assert_eq!(prompt.static_sections().len(), 8, "eight static sections for a main agent with `agent`");
+        assert_eq!(prompt.static_sections().len(), 6, "six static sections for a main dispatcher with `agent`");
         assert!(prompt.static_sections()[0].contains("0xSY-Agent"));
         assert!(prompt.static_sections()[1].starts_with("# Main agent role"));
         assert!(prompt.static_sections()[2].starts_with("# System"));
@@ -347,6 +483,8 @@ mod tests {
         let red = build_system_prompt(&input).render();
         assert!(red.contains("# Main agent role: dispatch and advise only"), "{red}");
         assert!(!red.contains("# SRC mode rules"), "{red}");
+        assert!(!red.contains("# Doing tasks"), "{red}");
+        assert!(!red.contains("# Using your tools"), "{red}");
 
         input.engagement_mode = EngagementMode::Src;
         let prompt = build_system_prompt(&input);
@@ -356,7 +494,9 @@ mod tests {
         assert!(src.contains("coverage(action=\"mark\""), "{src}");
         assert!(src.contains("webshell"), "{src}");
         assert!(src.contains("traffic_annotate"), "{src}");
-        assert_eq!(prompt.static_sections().len(), 8, "SRC main role replaces main-agent role");
+        assert!(!src.contains("# Doing tasks"), "{src}");
+        assert!(!src.contains("# Using your tools"), "{src}");
+        assert_eq!(prompt.static_sections().len(), 6, "SRC main role replaces main-agent role");
 
         // Single-agent SRC session (no `agent` tool) gets the worker rules.
         let mut solo = test_input();

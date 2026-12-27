@@ -7,7 +7,12 @@
 //! * `GET /api/sessions/{id}`, `DELETE /api/sessions/{id}` — inspect / delete a session;
 //! * `POST /api/sessions/{id}/messages` — deliver a user message (`queue` / `interrupt`,
 //!   idle sessions start immediately); returns `{"accepted": "started" | "queued"}` JSON;
-//! * `POST /api/sessions/{id}/abort` — cooperatively cancel the current run;
+//! * `POST /api/sessions/{id}/abort` — cooperatively cancel the current run (also cancels
+//!   any pending permission approval);
+//! * `POST /api/sessions/{id}/permission` — resolve a pending interactive permission request
+//!   (`{"request_id": "...", "decision": "allow" | "allow_session" | "deny"}`; 404 for
+//!   unknown/other-session ids, 409 when expired/already resolved/cancelled) whose
+//!   `permission_request` event was published on the session SSE stream;
 //! * `GET /api/sessions/{id}/events` — session-level SSE across runs (`?since=<seq>` replay);
 //!   deleting a session cancels its background tasks and drops queued work/attachments so
 //!   nothing auto-continues or emits events for a removed session;
@@ -28,6 +33,15 @@
 //! no `Origin` header are allowed; comma-separated allow-listed origins come from
 //! `OXSY_CORS_ORIGINS` (and receive CORS headers, including OPTIONS preflight); every other
 //! cross-origin request is rejected with `403 {"error":"cross-origin request rejected"}`.
+//!
+//! Web access token authentication is optional by default (`OXSY_WEB_TOKEN` or
+//! `<OXSY_HOME>/web-token` enables it) and forced by `--require-token` /
+//! `OXSY_WEB_REQUIRE_TOKEN=1` (a missing token is generated, written to
+//! `<OXSY_HOME>/web-token` with mode 0600 and printed once). Tokens are accepted via
+//! `Authorization: Bearer`, `X-OXSY-Token`, `?token=` or the `oxsy_token` cookie; a valid
+//! `?token=` on any page (e.g. `/?token=...`) sets `oxsy_token=<token>; HttpOnly;
+//! SameSite=Strict; Path=/` so subsequent same-origin fetches authenticate unchanged.
+//! `/api/health*` and OPTIONS preflight are exempt from the token check.
 //!
 //! Static files come from `--static-dir`, then `OXSY_WEB_DIR`, then `./web/out`. Unknown
 //! paths fall back to `index.html` (client-side routing). When the directory does not exist
@@ -93,10 +107,18 @@ pub const WEB_DIR_ENV: &str = "OXSY_WEB_DIR";
 pub const CORS_ORIGINS_ENV: &str = "OXSY_CORS_ORIGINS";
 /// Environment variable holding an optional web access token. When non-empty (or when
 /// `<OXSY_HOME>/web-token` exists), every `/api/*` request must present it via
-/// `Authorization: Bearer <token>`, `X-OXSY-Token: <token>` or the `token` query parameter.
+/// `Authorization: Bearer <token>`, `X-OXSY-Token: <token>`, the `token` query parameter, or
+/// the `oxsy_token` cookie set after a browser `?token=` login.
 pub const WEB_TOKEN_ENV: &str = "OXSY_WEB_TOKEN";
+/// Environment variable forcing token authentication (`1` / `true` / `yes` / `on`). When set
+/// (or `--require-token` is passed) a missing token is generated, persisted to
+/// `<OXSY_HOME>/web-token` with mode 0600 and printed once at startup.
+pub const WEB_REQUIRE_TOKEN_ENV: &str = "OXSY_WEB_REQUIRE_TOKEN";
 /// File name inside `OXSY_HOME` holding the optional web access token.
 pub const WEB_TOKEN_FILE_NAME: &str = "web-token";
+/// Cookie set after a browser authenticates with `?token=<token>` (HttpOnly, SameSite=Strict,
+/// Path=/), so subsequent same-origin fetches authenticate without frontend changes.
+pub const WEB_TOKEN_COOKIE_NAME: &str = "oxsy_token";
 /// Default static directory (relative to the process working directory).
 pub const DEFAULT_STATIC_DIR: &str = "./web/out";
 
@@ -114,6 +136,13 @@ pub struct WebArgs {
     /// Directory with the built frontend static files (overrides OXSY_WEB_DIR and ./web/out).
     #[arg(long = "static-dir", value_name = "DIR")]
     pub static_dir: Option<PathBuf>,
+
+    /// Require web access token authentication. When no token is configured via
+    /// `OXSY_WEB_TOKEN` or `<OXSY_HOME>/web-token`, a random token is generated, written to
+    /// `<OXSY_HOME>/web-token` with mode 0600 and printed at startup. Also enabled by
+    /// `OXSY_WEB_REQUIRE_TOKEN=1`.
+    #[arg(long = "require-token")]
+    pub require_token: bool,
 }
 
 /// Marker file in the session directory recording that the one-time legacy project-data
@@ -229,6 +258,10 @@ pub struct WebState {
     /// rebinding (`Host: evil.example` resolving to 127.0.0.1). `None` disables the check
     /// (unit tests that send relative-URI requests without a `Host` header).
     pub bind_host: Option<String>,
+    /// Pending interactive permission approvals (`Ask` decisions in non-bypass modes). The
+    /// per-session [`runner::WebApprovalPrompter`] publishes `permission_request` SSE events
+    /// and waits here; `POST /api/sessions/{id}/permission` resolves them.
+    pub approvals: Arc<crate::permissions::ApprovalBroker>,
 }
 
 impl WebState {
@@ -297,6 +330,9 @@ impl WebState {
             projects,
             usage,
             bind_host: None,
+            approvals: Arc::new(crate::permissions::ApprovalBroker::new(
+                crate::permissions::approval_timeout_from_env(),
+            )),
         };
         // Backfill project attribution for legacy vulnerabilities / traffic / sitemap sites
         // (idempotent; failures never block startup).
@@ -412,6 +448,12 @@ impl WebState {
     /// Override the directory served by `GET /api/tool-files/browser/{filename}` (tests).
     pub fn with_browser_files_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.browser_files_dir = dir.into();
+        self
+    }
+
+    /// Override the interactive permission approval timeout (tests / custom deployments).
+    pub fn with_approval_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.approvals = Arc::new(crate::permissions::ApprovalBroker::new(timeout));
         self
     }
 
@@ -871,6 +913,99 @@ fn load_web_token(env_value: Option<&str>, file_path: Option<&Path>) -> Option<S
     }
 }
 
+fn parse_env_flag(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|value| value.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn web_require_token_from_env() -> bool {
+    parse_env_flag(std::env::var(WEB_REQUIRE_TOKEN_ENV).ok().as_deref())
+}
+
+/// Resolution result of the web access token, including whether it was auto-generated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedWebToken {
+    token: String,
+    generated: bool,
+    persisted_path: Option<PathBuf>,
+}
+
+/// Generate a high-entropy (256-bit) hex access token from two v4 UUIDs (OS CSPRNG).
+fn generate_web_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// Persist an auto-generated token to `path`, owner-only (0600 on Unix).
+fn write_web_token_file(path: &Path, token: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            format!("cannot create token directory {}: {err}", parent.display())
+        })?;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|err| format!("cannot write web token file {}: {err}", path.display()))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("cannot set permissions on web token file {}: {err}", path.display()))?;
+        writeln!(file, "{token}")
+            .map_err(|err| format!("cannot write web token file {}: {err}", path.display()))?;
+        file.sync_all()
+            .map_err(|err| format!("cannot sync web token file {}: {err}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, format!("{token}\n"))
+            .map_err(|err| format!("cannot write web token file {}: {err}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Resolve the effective web access token.
+///
+/// * An already configured token (`OXSY_WEB_TOKEN` or the token file) always wins.
+/// * Without a configured token, `require = false` keeps authentication disabled (backward
+///   compatible), while `require = true` generates a fresh token and persists it to
+///   `file_path` (mode 0600) so subsequent startups reuse it.
+fn resolve_web_access_token(
+    require: bool,
+    env_value: Option<&str>,
+    file_path: Option<&Path>,
+) -> Result<Option<ResolvedWebToken>, String> {
+    if let Some(token) = load_web_token(env_value, file_path) {
+        return Ok(Some(ResolvedWebToken {
+            token,
+            generated: false,
+            persisted_path: None,
+        }));
+    }
+    if !require {
+        return Ok(None);
+    }
+    let token = generate_web_token();
+    let persisted_path = match file_path {
+        Some(path) => {
+            write_web_token_file(path, &token)?;
+            Some(path.to_path_buf())
+        }
+        None => None,
+    };
+    Ok(Some(ResolvedWebToken { token, generated: true, persisted_path }))
+}
+
 /// Host-header allow check applied to every request (independent of the bind address):
 /// loopback names, any IPv4/IPv6 literal (LAN IP access), the configured bind host and the
 /// host of any explicitly whitelisted CORS origin are accepted; forged domain Hosts
@@ -923,15 +1058,12 @@ fn is_obviously_cross_site_write(method: &Method, headers: &HeaderMap) -> bool {
 }
 
 /// Whether `path` is an `/api/*` endpoint protected by the optional web access token.
-/// Health-check probes and non-API/static paths are exempt.
+/// Health-check probes (`/api/health*`) and non-API/static paths are exempt.
 fn path_requires_web_token(path: &str) -> bool {
     if !(path == "/api" || path.starts_with("/api/")) {
         return false;
     }
-    !matches!(
-        path,
-        "/api/health" | "/api/healthz" | "/api/health/live" | "/api/health/ready"
-    )
+    !path.starts_with("/api/health")
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -980,7 +1112,51 @@ fn request_has_valid_token(req: &Request, expected: &str) -> bool {
             }
         }
     }
+    if request_cookie_matches(req, WEB_TOKEN_COOKIE_NAME, expected) {
+        return true;
+    }
     false
+}
+
+/// Whether any `Cookie` header carries `name=<value>` matching `expected` (constant time).
+fn request_cookie_matches(req: &Request, name: &str, expected: &str) -> bool {
+    for header in req.headers().get_all(header::COOKIE) {
+        let Ok(raw) = header.to_str() else { continue };
+        for pair in raw.split(';') {
+            let Some((key, value)) = pair.trim().split_once('=') else { continue };
+            if key.trim() == name && token_matches(expected, value.trim()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The raw `token` / `access_token` query parameter, if present.
+fn query_token_candidate(req: &Request) -> Option<String> {
+    let query = req.uri().query()?;
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| matches!(key.as_ref(), "token" | "access_token"))
+        .map(|(_, value)| value.into_owned())
+}
+
+/// Attach the auth cookie to a successful response when the request authenticated via a
+/// valid `?token=` query parameter (browser first login). The token stays out of the URL for
+/// subsequent same-origin fetches, which send the cookie automatically.
+fn attach_token_cookie(response: &mut Response, expected: Option<&str>, query_token_valid: bool) {
+    if !query_token_valid {
+        return;
+    }
+    let Some(token) = expected else { return };
+    if response.headers().contains_key(header::SET_COOKIE) {
+        return;
+    }
+    let cookie = format!(
+        "{WEB_TOKEN_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/"
+    );
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
 }
 
 fn unauthorized_response() -> Response {
@@ -1112,11 +1288,24 @@ async fn cors_guard(
     }
 
     let auth_required = token.as_deref().filter(|expected| !expected.is_empty());
-    let token_ok = |req: &Request| match auth_required {
-        Some(expected) if path_requires_web_token(req.uri().path()) => {
-            request_has_valid_token(req, expected)
+    let query_token = query_token_candidate(&req);
+    let query_token_valid = auth_required.is_some_and(|expected| {
+        query_token
+            .as_deref()
+            .is_some_and(|candidate| token_matches(expected, candidate))
+    });
+    let token_ok = |req: &Request| -> bool {
+        let Some(expected) = auth_required else {
+            return true;
+        };
+        // CORS preflight (OPTIONS) is exempt so browsers can negotiate headers.
+        if method == Method::OPTIONS {
+            return true;
         }
-        _ => true,
+        if !path_requires_web_token(req.uri().path()) {
+            return true;
+        }
+        request_has_valid_token(req, expected)
     };
 
     let Some(raw_origin) = origin_header else {
@@ -1126,7 +1315,9 @@ async fn cors_guard(
         if !token_ok(&req) {
             return unauthorized_response();
         }
-        return next.run(req).await;
+        let mut response = next.run(req).await;
+        attach_token_cookie(&mut response, auth_required, query_token_valid);
+        return response;
     };
 
     let parsed = parse_origin(&raw_origin);
@@ -1145,6 +1336,7 @@ async fn cors_guard(
                 .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
         }
         append_vary(&mut response, "Origin");
+        attach_token_cookie(&mut response, auth_required, query_token_valid);
         return response;
     }
 
@@ -1155,7 +1347,9 @@ async fn cors_guard(
         if !token_ok(&req) {
             return unauthorized_response();
         }
-        return next.run(req).await;
+        let mut response = next.run(req).await;
+        attach_token_cookie(&mut response, auth_required, query_token_valid);
+        return response;
     }
 
     // Unknown cross-origin request: reject both reads and writes; no CORS headers are emitted.
@@ -1301,10 +1495,43 @@ pub async fn run_web(
     state.bind_host = Some(host.clone());
     let state = Arc::new(state);
     state.browser_pool.spawn_idle_sweeper(idle_timeout_ms);
-    // Optional access token: when configured, every `/api/*` request (except health probes)
-    // must present it. When absent we stay backward compatible, but loudly warn for
-    // non-loopback binds because the API is then reachable by anyone on the network.
-    let web_token = web_token_from_env_or_file();
+    // Access token: when configured (or required via `--require-token` /
+    // `OXSY_WEB_REQUIRE_TOKEN=1`), every `/api/*` request (except `/api/health*` and OPTIONS
+    // preflight) must present it. Required mode auto-generates and persists a token when none
+    // exists; when absent we stay backward compatible, but loudly warn for non-loopback binds
+    // because the API is then reachable by anyone on the network.
+    let require_token = args.require_token || web_require_token_from_env();
+    let env_token = std::env::var(WEB_TOKEN_ENV).ok();
+    let token_file_path = crate::config::oxsy_home_dir().map(|home| home.join(WEB_TOKEN_FILE_NAME));
+    let resolved_token = resolve_web_access_token(
+        require_token,
+        env_token.as_deref(),
+        token_file_path.as_deref(),
+    )?;
+    let web_token = resolved_token.as_ref().map(|resolved| resolved.token.clone());
+    if let Some(resolved) = &resolved_token {
+        if resolved.generated {
+            match &resolved.persisted_path {
+                Some(path) => {
+                    eprintln!(
+                        "oxsy web: required web access token generated and saved to {} (mode 0600)",
+                        path.display()
+                    );
+                }
+                None => {
+                    eprintln!(
+                        "oxsy web: WARNING: required web access token generated but could not be persisted (OXSY_HOME unavailable)"
+                    );
+                }
+            }
+            eprintln!("oxsy web: access token: {}", resolved.token);
+            eprintln!(
+                "oxsy web: open http://{host}:{port}/?token=<token> in a browser to authenticate"
+            );
+        } else if require_token {
+            tracing::info!(%host, "web access token authentication is required and enabled");
+        }
+    }
     if !is_loopback_bind_host(&host) {
         if web_token.is_some() {
             tracing::info!(%host, "web access token authentication is enabled");
@@ -1388,6 +1615,7 @@ mod loopback_host_guard_tests {
                 axum::routing::get(|| async { "meta" }).post(|| async { "posted" }),
             )
             .route("/api/health", axum::routing::get(|| async { "healthy" }))
+            .route("/api/health/live", axum::routing::get(|| async { "live" }))
             .route("/", axum::routing::get(|| async { "static" }))
             .layer(middleware::from_fn(move |req, next| {
                 let allowed = Arc::clone(&allowed);
@@ -1721,5 +1949,174 @@ mod loopback_host_guard_tests {
         assert_eq!(load_web_token(Some(""), None), None);
         std::fs::write(&file, "  \n").unwrap();
         assert_eq!(load_web_token(None, Some(file.as_path())), None);
+    }
+
+    #[test]
+    fn require_token_env_flag_parses_truthy_values() {
+        for raw in [Some("1"), Some("true"), Some("TRUE"), Some(" yes "), Some("On")] {
+            assert!(parse_env_flag(raw), "{raw:?}");
+        }
+        for raw in [None, Some(""), Some("0"), Some("false"), Some("no"), Some("off"), Some("2")] {
+            assert!(!parse_env_flag(raw), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn generated_web_tokens_are_high_entropy_hex() {
+        let a = generate_web_token();
+        let b = generate_web_token();
+        assert_eq!(a.len(), 64, "{a}");
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()), "{a}");
+        assert!(b.chars().all(|c| c.is_ascii_hexdigit()), "{b}");
+        assert_ne!(a, b, "two generated tokens must differ");
+    }
+
+    #[tokio::test]
+    async fn token_cookie_and_query_login_and_health_asterisk_exemptions() {
+        let app = token_app("s3cret-token");
+        // Browser first login: GET /?token=<token> sets the HttpOnly SameSite=Strict cookie.
+        let login = Request::builder()
+            .uri("/?token=s3cret-token")
+            .header("host", "127.0.0.1:18080")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(login).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let set_cookie = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        assert_eq!(
+            set_cookie.as_deref(),
+            Some("oxsy_token=s3cret-token; HttpOnly; SameSite=Strict; Path=/")
+        );
+
+        // Wrong query token on a static page does not set a cookie and the page still loads.
+        let bad_login = Request::builder()
+            .uri("/?token=wrong")
+            .header("host", "127.0.0.1:18080")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(bad_login).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!resp.headers().contains_key(header::SET_COOKIE));
+
+        // The cookie authenticates subsequent same-origin API requests (GET and POST).
+        let req = Request::builder()
+            .uri("/api/meta")
+            .header("host", "127.0.0.1:18080")
+            .header("cookie", "theme=dark; oxsy_token=s3cret-token")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/meta")
+            .header("host", "127.0.0.1:18080")
+            .header("content-type", "application/json")
+            .header("cookie", "oxsy_token=s3cret-token")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+        // A wrong cookie still fails.
+        let req = Request::builder()
+            .uri("/api/meta")
+            .header("host", "127.0.0.1:18080")
+            .header("cookie", "oxsy_token=wrong")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+        // API request with ?token= also sets the cookie on the API response.
+        let req = Request::builder()
+            .uri("/api/meta?token=s3cret-token")
+            .header("host", "127.0.0.1:18080")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::SET_COOKIE)
+                .and_then(|value| value.to_str().ok()),
+            Some("oxsy_token=s3cret-token; HttpOnly; SameSite=Strict; Path=/")
+        );
+
+        // /api/health* endpoints stay exempt from the token.
+        for path in ["/api/health", "/api/health/live"] {
+            let req = Request::builder()
+                .uri(path)
+                .header("host", "127.0.0.1:18080")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK, "{path}");
+        }
+        assert!(path_requires_web_token("/api/meta"));
+        assert!(path_requires_web_token("/api/sessions/x/permission"));
+        assert!(!path_requires_web_token("/api/health"));
+        assert!(!path_requires_web_token("/api/healthz"));
+        assert!(!path_requires_web_token("/api/health/live"));
+        assert!(!path_requires_web_token("/api/health/ready"));
+
+        // OPTIONS preflight is exempt even without a token (whitelisted origin).
+        let preflight = Request::builder()
+            .method("OPTIONS")
+            .uri("/api/meta")
+            .header("host", "127.0.0.1:18080")
+            .header("origin", "http://localhost:3000")
+            .header("access-control-request-method", "POST")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(preflight).await.unwrap().status(), StatusCode::NO_CONTENT);
+    }
+
+    #[test]
+    fn required_token_mode_generates_persists_and_reuses_a_0600_token_file() {
+        let dir = crate::agents::testing::TempDir::new("web-token-required");
+        let file = dir.path().join("home").join("web-token");
+
+        // Optional mode without any configured token stays disabled.
+        assert_eq!(resolve_web_access_token(false, None, Some(&file)).unwrap(), None);
+        assert!(!file.exists());
+
+        // Required mode generates, persists with 0600 and returns the token.
+        let resolved = resolve_web_access_token(true, None, Some(&file))
+            .unwrap()
+            .expect("required mode must produce a token");
+        assert!(resolved.generated);
+        assert_eq!(resolved.persisted_path.as_deref(), Some(file.as_path()));
+        assert_eq!(resolved.token.len(), 64);
+        let on_disk = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(on_disk.trim(), resolved.token);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "auto-generated token file must be mode 0600");
+        }
+        // The generated token loads back through the normal loader.
+        assert_eq!(load_web_token(None, Some(file.as_path())).as_deref(), Some(resolved.token.as_str()));
+
+        // Subsequent required startup reuses the persisted token instead of regenerating.
+        let reused = resolve_web_access_token(true, None, Some(&file)).unwrap().unwrap();
+        assert!(!reused.generated);
+        assert_eq!(reused.token, resolved.token);
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), resolved.token);
+
+        // An env token wins and is not overwritten into the file.
+        let other = dir.path().join("other-web-token");
+        let from_env = resolve_web_access_token(true, Some("env-secret"), Some(&other))
+            .unwrap()
+            .unwrap();
+        assert!(!from_env.generated);
+        assert_eq!(from_env.token, "env-secret");
+        assert!(!other.exists());
+
+        // Required mode without a persist path still returns a usable in-memory token.
+        let memory_only = resolve_web_access_token(true, None, None).unwrap().unwrap();
+        assert!(memory_only.generated);
+        assert_eq!(memory_only.persisted_path, None);
+        assert_eq!(memory_only.token.len(), 64);
     }
 }

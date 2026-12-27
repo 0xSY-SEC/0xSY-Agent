@@ -10,6 +10,7 @@ pub mod file_read;
 pub mod file_write;
 pub mod glob;
 pub mod grep;
+pub mod js_analyze;
 pub mod mcp_resources;
 pub mod memory;
 pub mod orchestrator;
@@ -40,6 +41,7 @@ pub use file_read::ReadTool;
 pub use file_write::WriteTool;
 pub use glob::GlobTool;
 pub use grep::GrepTool;
+pub use js_analyze::{JS_ANALYZE_TOOL_NAME, JsAnalyzeTool};
 pub use mcp_resources::{
     LIST_MCP_RESOURCES_TOOL, ListMcpResourcesTool, READ_MCP_RESOURCE_TOOL, ReadMcpResourceTool,
 };

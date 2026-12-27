@@ -166,6 +166,7 @@ impl Tool for WebFetchTool {
             raw: input.get("raw").and_then(Value::as_bool).unwrap_or(false),
             include_images: input.get("include_images").and_then(Value::as_bool).unwrap_or(false),
             use_browser,
+            scope: ctx.scope(),
         };
 
         let client = Self::shared_http_client();
@@ -272,5 +273,28 @@ mod tests {
         assert!(r.is_error);
         assert!(r.content.contains("only http and https URLs are supported"));
         assert_eq!(r.summary.as_deref(), Some("web_fetch: invalid input"));
+    }
+
+    #[tokio::test]
+    async fn call_rejects_out_of_scope_url_before_any_fetch() {
+        use crate::scope::ScopePolicy;
+        use crate::tools::contract::tool_ctx_with_test_scope;
+
+        let tool = WebFetchTool::new();
+        let ctx = tool_ctx_with_test_scope(
+            test_ctx(),
+            ScopePolicy {
+                domains: vec!["allowed.example".into()],
+                ..ScopePolicy::default()
+            },
+        );
+        let r = tool
+            .call(json!({"url": "https://evil.example/secret"}), &ctx)
+            .await
+            .unwrap();
+        assert!(r.is_error, "{}", r.content);
+        assert!(r.content.contains("out of scope: host `evil.example`"), "{}", r.content);
+        assert!(r.content.contains("blocked by project scope"), "{}", r.content);
+        assert_eq!(r.summary.as_deref(), Some("web_fetch failed"));
     }
 }

@@ -45,6 +45,26 @@ export interface Meta {
 // Projects (GET /api/projects)
 // ---------------------------------------------------------------------------
 
+/**
+ * Project authorization scope (mirrors the backend `ScopePolicy` JSON contract).
+ * Empty `domains` + `cidrs` means hard scope enforcement is disabled (unrestricted).
+ */
+export interface ScopePolicy {
+  /** Authorized domains or origins, e.g. `example.com`, `*.example.com`, `http://127.0.0.1:8787`. */
+  domains: string[];
+  /** Excluded domains (higher priority than `domains`), e.g. third-party CDNs. */
+  exclude_domains: string[];
+  /** Authorized IPs / CIDRs, e.g. `192.168.111.0/24`, `10.0.0.5`, `::1/128`. */
+  cidrs: string[];
+  /** Allowed ports (empty = unrestricted). */
+  ports: number[];
+  /** Whether requests to bare IP literals not explicitly listed are allowed (default false). */
+  allow_ip_direct: boolean;
+}
+
+/** Alias matching the design doc's name for {@link ScopePolicy}. */
+export type ProjectScope = ScopePolicy;
+
 export interface ProjectSummary {
   id: string;
   name: string;
@@ -53,6 +73,8 @@ export interface ProjectSummary {
   color: string | null;
   /** Default working directory for new sessions created in this project. */
   cwd: string;
+  /** Authorization scope policy; null when unconfigured (older backends omit it). */
+  scope?: ScopePolicy | null;
   is_default: boolean;
   created_at_ms: number;
   updated_at_ms: number;
@@ -66,6 +88,8 @@ export interface ProjectInput {
   description?: string;
   color?: string;
   cwd?: string;
+  /** Authorization scope policy; null / empty means unrestricted. */
+  scope?: ScopePolicy | null;
 }
 
 export interface UpdateProjectInput {
@@ -74,6 +98,11 @@ export interface UpdateProjectInput {
   /** String sets the color; `null` explicitly clears it (leave undefined to keep unchanged). */
   color?: string | null;
   cwd?: string;
+  /**
+   * `null` explicitly clears the scope (unrestricted); leave undefined to keep unchanged;
+   * a policy object replaces it.
+   */
+  scope?: ScopePolicy | null;
 }
 
 /** Response of `POST /api/projects/{id}/sessions` (session meta created before the first message). */
@@ -83,6 +112,8 @@ export interface CreatedProjectSession {
   project_id: string;
   cwd: string;
   engagement_mode?: string;
+  /** Optional session-level scope override (backend `SessionMeta.scope`). */
+  scope?: ScopePolicy | null;
 }
 
 export interface SessionSummary {
@@ -95,6 +126,8 @@ export interface SessionSummary {
   project_id?: string | null;
   project_name?: string | null;
   engagement_mode?: string;
+  /** Optional session-level scope override. */
+  scope?: ScopePolicy | null;
 }
 
 /** A raw Anthropic MessageParam content block (we keep it open-ended on purpose). */
@@ -122,6 +155,8 @@ export interface SessionDetail {
   project_id?: string | null;
   project_name?: string | null;
   engagement_mode?: string;
+  /** Optional session-level scope override; falls back to the project scope when absent. */
+  scope?: ScopePolicy | null;
   cwd?: string | null;
   /** True while the session has an in-flight run (backend `GET /api/sessions/{id}`). */
   running?: boolean;
@@ -348,6 +383,39 @@ export interface LlmRetryEvent {
   phase?: "retry" | "fallback" | string;
 }
 
+/** Canonical resolution decisions accepted by `POST /api/sessions/{id}/permission`. */
+export type PermissionDecision = "allow" | "allow_session" | "deny";
+
+/** Decisions published in `permission_resolved` (user decisions plus timeout / cancellation). */
+export type PermissionResolvedDecision = PermissionDecision | "timeout" | "cancelled";
+
+/**
+ * A tool call waiting for interactive approval (session-level SSE event, no `run_id`).
+ * Published by the backend when a permission check returns `Ask` in a non-bypass mode.
+ */
+export interface PermissionRequestEvent {
+  type: "permission_request";
+  seq?: number;
+  session_id?: string;
+  request_id?: string;
+  tool_name?: string;
+  reason?: string;
+  /** Compact (possibly truncated) JSON summary of the tool input. */
+  summary?: string;
+  /** Epoch milliseconds after which the backend auto-denies the request. */
+  expires_at_ms?: number;
+}
+
+/** A pending `permission_request` was resolved (allowed / denied / timed out / cancelled). */
+export interface PermissionResolvedEvent {
+  type: "permission_resolved";
+  seq?: number;
+  session_id?: string;
+  request_id?: string;
+  tool_name?: string;
+  decision?: PermissionResolvedDecision | string;
+}
+
 /** Events forwarded from a synchronous subagent run; same shapes as top-level events, own `turn`. */
 export type SubagentInnerEvent =
   | TextDeltaEvent
@@ -384,7 +452,9 @@ export type SseEvent =
   | TasksEvent
   | PlanEvent
   | LlmRetryEvent
-  | SessionMetaEvent;
+  | SessionMetaEvent
+  | PermissionRequestEvent
+  | PermissionResolvedEvent;
 
 // ---------------------------------------------------------------------------
 // UI timeline

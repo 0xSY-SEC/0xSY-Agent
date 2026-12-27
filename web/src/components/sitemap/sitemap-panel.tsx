@@ -4,6 +4,7 @@ import {
   ArrowLeftRight,
   ChevronsDown,
   ChevronsUp,
+  FileSearch,
   GripVertical,
   List,
   ListTree,
@@ -33,8 +34,12 @@ import {
   clearSitemap,
   fetchSitemapChildren,
   fetchSitemapOverview,
+  isSitemapCategoryFilter,
   overviewToTreeNodes,
+  SITEMAP_CATEGORY_TAG_LABELS,
+  SITEMAP_CATEGORY_TAGS,
   type SitemapBrowserMeta,
+  type SitemapCategoryFilter,
   type SitemapNode,
   type SitemapOverviewTotals,
   subscribeSitemapStream,
@@ -57,6 +62,7 @@ import {
 } from "@/lib/sitemap-store";
 import { cn, errorMessage, isAbortError } from "@/lib/utils";
 import type { SitemapFlowNode, SitemapFlowNodeData, SitemapNodeChangeEvent } from "./sitemap-canvas";
+import { SitemapIntelView } from "./sitemap-intel-view";
 import { SitemapNodeDetailPanel } from "./sitemap-node-detail";
 import { SitemapPathList, SitemapTreeView } from "./sitemap-tree-view";
 import { TopologyPanel, useSessionTopology } from "./topology-panel";
@@ -99,6 +105,7 @@ interface FilterState {
   hideThirdParty: boolean;
   /** Resolved project scope (`null` = 全部项目). */
   projectId: string | null;
+  categoryTag: SitemapCategoryFilter;
   querySig: string;
 }
 
@@ -167,9 +174,9 @@ function PanelModeSwitch({
   topologyNodeCount,
   onChange,
 }: {
-  mode: "web" | "topology";
+  mode: "web" | "topology" | "intel";
   topologyNodeCount: number;
-  onChange: (mode: "web" | "topology") => void;
+  onChange: (mode: "web" | "topology" | "intel") => void;
 }) {
   return (
     // biome-ignore lint/a11y/useSemanticElements: compact segmented toolbar control wrapping buttons
@@ -180,7 +187,7 @@ function PanelModeSwitch({
         data-testid="sitemap-panel-mode-web"
         onClick={() => onChange("web")}
         className={cn(
-          "inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
+          "inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium transition-colors",
           mode === "web" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
         )}
       >
@@ -193,7 +200,7 @@ function PanelModeSwitch({
         data-testid="sitemap-panel-mode-topology"
         onClick={() => onChange("topology")}
         className={cn(
-          "inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
+          "inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium transition-colors",
           mode === "topology"
             ? "bg-background text-foreground shadow-xs"
             : "text-muted-foreground hover:text-foreground",
@@ -204,6 +211,19 @@ function PanelModeSwitch({
         {topologyNodeCount > 0 ? (
           <span className="rounded bg-muted px-1 text-[10px] tabular-nums opacity-80">{topologyNodeCount}</span>
         ) : null}
+      </button>
+      <button
+        type="button"
+        aria-pressed={mode === "intel"}
+        data-testid="sitemap-panel-mode-intel"
+        onClick={() => onChange("intel")}
+        className={cn(
+          "inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium transition-colors",
+          mode === "intel" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
+        )}
+      >
+        <FileSearch className="size-3" aria-hidden="true" />
+        JS 情报
       </button>
     </div>
   );
@@ -231,8 +251,12 @@ function SitemapPanelInner(props: SitemapPanelProps) {
   const [onlyHidden, setOnlyHidden] = React.useState(false);
   const [includeAssets, setIncludeAssets] = React.useState(false);
   const [hideThirdParty, setHideThirdParty] = React.useState(true);
+  const [categoryTag, setCategoryTag] = React.useState<SitemapCategoryFilter>("all");
   const [showAiTrace, setShowAiTrace] = React.useState(true);
-  const [panelModeState, setPanelModeState] = React.useState<{ sessionId: string | null; mode: "web" | "topology" }>({
+  const [panelModeState, setPanelModeState] = React.useState<{
+    sessionId: string | null;
+    mode: "web" | "topology" | "intel";
+  }>({
     sessionId,
     mode: "web",
   });
@@ -308,6 +332,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
       includeAssets,
       hideThirdParty,
       projectId: filterProjectId,
+      categoryTag,
       querySig: [
         activeSessionId ?? "all",
         filterProjectId ?? "all",
@@ -317,9 +342,20 @@ function SitemapPanelInner(props: SitemapPanelProps) {
         onlyHidden ? "1" : "0",
         includeAssets ? "1" : "0",
         hideThirdParty ? "1" : "0",
+        categoryTag,
       ].join("|"),
     };
-  }, [view, query, onlyHidden, includeAssets, hideThirdParty, activeSessionId, filterProjectId, browserFilter]);
+  }, [
+    view,
+    query,
+    onlyHidden,
+    includeAssets,
+    hideThirdParty,
+    activeSessionId,
+    filterProjectId,
+    browserFilter,
+    categoryTag,
+  ]);
   const filterRef = React.useRef<FilterState>(filterState);
   React.useEffect(() => {
     filterRef.current = filterState;
@@ -412,6 +448,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
             source: filters.onlyHidden ? "js_only" : "all",
             include_assets: filters.includeAssets,
             hide_third_party: filters.hideThirdParty,
+            category_tag: filters.categoryTag === "all" ? undefined : filters.categoryTag,
           },
           signal,
         );
@@ -594,7 +631,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
   }, [loadOverview, applyExpanded]);
 
   const handleSelectPanelMode = React.useCallback(
-    (mode: "web" | "topology") => {
+    (mode: "web" | "topology" | "intel") => {
       manualModeRef.current = true;
       setPanelModeState({ sessionId, mode });
     },
@@ -1236,7 +1273,52 @@ function SitemapPanelInner(props: SitemapPanelProps) {
       data-testid="sitemap-panel"
       data-embedded={embedded ? "true" : "false"}
     >
-      {panelMode === "topology" ? (
+      {panelMode === "intel" ? (
+        <>
+          <div
+            className="flex shrink-0 flex-wrap items-center gap-1.5 border-b px-2.5 py-2"
+            data-testid="sitemap-intel-topbar"
+          >
+            <PanelModeSwitch mode={panelMode} topologyNodeCount={topologyNodeCount} onChange={handleSelectPanelMode} />
+            <div className="ml-auto flex items-center gap-1">
+              {embedded && onRequestFloat ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  className="h-7 gap-1 text-[11px] font-normal text-muted-foreground"
+                  data-testid="sitemap-float-btn"
+                  title="弹出为独立可拖动浮窗"
+                  onClick={onRequestFloat}
+                >
+                  <PanelRightOpen className="size-3.5" />
+                  弹出浮窗
+                </Button>
+              ) : null}
+              {onRequestDock ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  className="h-7 gap-1 text-[11px] font-normal text-muted-foreground"
+                  data-testid="sitemap-dock-btn"
+                  title="停靠到聊天右侧栏"
+                  onClick={onRequestDock}
+                >
+                  <PanelRightClose className="size-3.5" />
+                  停靠
+                </Button>
+              ) : null}
+              {!embedded && onClose ? (
+                <Button type="button" variant="ghost" size="icon-xs" aria-label="关闭路径图面板" onClick={onClose}>
+                  <X />
+                </Button>
+              ) : null}
+            </div>
+          </div>
+          <SitemapIntelView sessionId={sessionId} projectId={filterProjectId} />
+        </>
+      ) : panelMode === "topology" ? (
         <>
           <div
             className="flex shrink-0 flex-wrap items-center gap-1.5 border-b px-2.5 py-2"
@@ -1409,6 +1491,25 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                     </option>
                   );
                 })}
+              </select>
+
+              <select
+                value={categoryTag}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setCategoryTag(isSitemapCategoryFilter(next) ? next : "all");
+                }}
+                data-testid="sitemap-category-select"
+                aria-label="按语义标签筛选"
+                title="按端点语义标签筛选（透传 category_tag 到 /api/sitemap/tree 与 /api/sitemap/children）"
+                className="h-7 max-w-[136px] rounded-md border bg-background px-1.5 text-[11px] text-foreground outline-none focus-visible:border-ring"
+              >
+                <option value="all">全部语义</option>
+                {SITEMAP_CATEGORY_TAGS.map((tag) => (
+                  <option key={tag} value={tag}>
+                    {SITEMAP_CATEGORY_TAG_LABELS[tag]} {tag}
+                  </option>
+                ))}
               </select>
 
               {displayMode !== "graph" && treeSites.length > 1 ? (
@@ -1729,6 +1830,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                 onlyHidden={onlyHidden}
                 includeAssets={includeAssets}
                 hideThirdParty={hideThirdParty}
+                categoryTag={categoryTag}
                 refreshKey={treeRefreshKey}
                 selectedIds={selectedNodeIds}
                 onOpenDetail={handleTreeOpenDetail}
@@ -1751,6 +1853,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                 query={query}
                 onlyHidden={onlyHidden}
                 includeAssets={includeAssets}
+                categoryTag={categoryTag}
                 refreshKey={treeRefreshKey}
                 selectedIds={selectedNodeIds}
                 onOpenDetail={handleTreeOpenDetail}

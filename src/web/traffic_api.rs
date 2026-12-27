@@ -18,10 +18,12 @@
 //! * `POST /api/traffic/replay` — Repeater (`reqwest` or in-page `browser` fetch); writes a new
 //!   `source:"repeater"` entry and emits SSE `new` on success.
 //! * `DELETE /api/traffic` — clears store + JSONL, emits SSE `clear`, returns `{"ok":true}`.
-//! * `GET /api/traffic/stream` — SSE `KeepAlive::default()`, unnamed `data:` frames.
+//! * `GET /api/traffic/stream` — SSE `KeepAlive::default()`, unnamed `data:` frames. On a
+//!   broadcast lag (`RecvError::Lagged`) the stream re-syncs with `clear` + `update` frames for
+//!   the current snapshot; the forwarder exits when the client disconnects.
 
 use super::WebState;
-use crate::traffic::{TrafficFilter, export, replay};
+use crate::traffic::{TrafficFilter, TrafficStreamEvent, export, replay};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -213,61 +215,19 @@ async fn export_traffic_entry(
         return json_error(StatusCode::NOT_FOUND, "traffic entry not found");
     };
     match export::export_content(&detail, fmt) {
-        Some((format_name, mut content)) => {
-            // P2-24: curl/python exports must warn when the capture is incomplete/truncated or
-            // when a base64 body cannot be decoded (previously the command silently produced
-            // wrong data).
-            if matches!(format_name, "curl" | "python") {
-                let warnings = export_warnings(&detail);
-                if !warnings.is_empty() {
-                    let prefix = warnings
-                        .iter()
-                        .map(|w| format!("# WARNING: {w}\n"))
-                        .collect::<String>();
-                    content = format!("{prefix}{content}");
-                }
-            }
-            Json(json!({
-                "format": format_name,
-                "content": content,
-            }))
-            .into_response()
-        }
+        // `curl`/`python` content already carries `# WARNING:`/`# NOTE:` comments for incomplete
+        // captures or an undecodable base64 body (see `traffic::export`), so no extra wrapper is
+        // added here (it would duplicate the warnings).
+        Some((format_name, content)) => Json(json!({
+            "format": format_name,
+            "content": content,
+        }))
+        .into_response(),
         None => json_error(
             StatusCode::BAD_REQUEST,
             format!("invalid `format` `{fmt}` (expected `curl`, `python` or `har`)"),
         ),
     }
-}
-
-/// Human-readable warnings prepended to curl/python exports for incomplete captures.
-fn export_warnings(detail: &crate::traffic::TrafficDetail) -> Vec<&'static str> {
-    let mut out: Vec<&'static str> = Vec::new();
-    if let Some(req) = &detail.request {
-        if req.body_partial || req.body_unavailable {
-            out.push("抓包请求体不完整或未捕获，执行前请补全请求体");
-        }
-        if req.body_truncated {
-            out.push("抓包请求体已被截断，执行前请补全请求体");
-        }
-        if req.body_encoding == crate::traffic::BodyEncoding::Base64
-            && req.body.as_deref().is_some_and(|b| !b.is_empty())
-            && crate::traffic::base64_decode(req.body.as_deref().unwrap_or("")).is_err()
-        {
-            out.push("请求体 base64 解码失败（可能被截断），导出内容可能无法直接使用");
-        }
-    } else if detail.frames.is_empty() {
-        out.push("该流量条目没有捕获到请求详情（headers/body），执行前请补全");
-    }
-    if let Some(resp) = &detail.response {
-        if resp.body_partial || resp.body_unavailable {
-            out.push("抓包响应体不完整或未捕获");
-        }
-        if resp.body_truncated {
-            out.push("抓包响应体已被截断");
-        }
-    }
-    out
 }
 
 async fn replay_traffic(State(state): State<Arc<WebState>>, body: Bytes) -> Response {
@@ -362,34 +322,89 @@ async fn clear_traffic(State(state): State<Arc<WebState>>) -> Response {
 }
 
 async fn traffic_stream(State(state): State<Arc<WebState>>) -> Response {
-    let mut rx = state.traffic.subscribe();
+    let rx = state.traffic.subscribe();
+    let store = Arc::clone(&state.traffic);
     let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(256);
-    tokio::spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    let Ok(text) = serde_json::to_string(&ev) else { continue };
-                    if out_tx.send(Ok(Event::default().data(text))).await.is_err() {
-                        break;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::debug!(skipped, "traffic stream lagged; continuing from next event");
-                    continue;
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
+    tokio::spawn(forward_traffic_events(store, rx, out_tx));
     Sse::new(ReceiverStream::new(out_rx))
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+/// Forward traffic broadcast events to the SSE client.
+///
+/// * exits promptly when the client disconnects (`out_tx.closed()`), even while idle;
+/// * on `RecvError::Lagged`, discards the stale buffered suffix and emits a full reset using
+///   only actions the frontend already handles: `clear` followed by an `update` for every
+///   current entry (same convention as `vuln_stream` / `TrafficStore::emit_reset_events`).
+async fn forward_traffic_events(
+    store: Arc<crate::traffic::TrafficStore>,
+    mut rx: broadcast::Receiver<TrafficStreamEvent>,
+    out_tx: tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+) {
+    loop {
+        let received = tokio::select! {
+            biased;
+            // Client disconnected: stop even when no new traffic events arrive.
+            _ = out_tx.closed() => return,
+            result = rx.recv() => result,
+        };
+        match received {
+            Ok(ev) => {
+                let Ok(text) = serde_json::to_string(&ev) else { continue };
+                if out_tx.send(Ok(Event::default().data(text))).await.is_err() {
+                    return;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::warn!(skipped, "traffic stream lagged; sending full snapshot reset");
+                // Drop events still buffered from before the gap: the snapshot below already
+                // reflects them, and replaying old events after the reset could resurrect
+                // entries evicted from the store ring buffer or regress their state.
+                loop {
+                    match rx.try_recv() {
+                        Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                        Err(
+                            broadcast::error::TryRecvError::Empty
+                            | broadcast::error::TryRecvError::Closed,
+                        ) => break,
+                    }
+                }
+                let clear = TrafficStreamEvent {
+                    event_type: "traffic".to_string(),
+                    action: "clear".to_string(),
+                    entry: None,
+                };
+                let Ok(text) = serde_json::to_string(&clear) else { continue };
+                if out_tx.send(Ok(Event::default().data(text))).await.is_err() {
+                    return;
+                }
+                let entries = store.query(&TrafficFilter {
+                    limit: usize::MAX,
+                    ..TrafficFilter::default()
+                });
+                for entry in entries {
+                    let ev = TrafficStreamEvent {
+                        event_type: "traffic".to_string(),
+                        action: "update".to_string(),
+                        entry: Some(entry),
+                    };
+                    let Ok(text) = serde_json::to_string(&ev) else { continue };
+                    if out_tx.send(Ok(Event::default().data(text))).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::traffic::{TrafficConfig, TrafficFilter, TrafficStore};
+    use serde_json::Value;
 
     #[test]
     fn list_payload_reports_total_has_more_and_skipped() {
@@ -467,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn export_warnings_flag_truncated_incomplete_and_invalid_base64_bodies() {
+    fn export_content_warnings_are_emitted_once_for_incomplete_captures() {
         use crate::traffic::{BodyEncoding, TrafficBody, TrafficDetail, TrafficState, TrafficSummary};
         let mut detail = TrafficDetail {
             summary: TrafficSummary {
@@ -515,11 +530,33 @@ mod tests {
             frames: Vec::new(),
             replayed_from: None,
         };
-        let warnings = export_warnings(&detail);
-        assert!(warnings.iter().any(|w| w.contains("不完整或未捕获")), "{warnings:?}");
-        assert!(warnings.iter().any(|w| w.contains("已被截断")), "{warnings:?}");
-        assert!(warnings.iter().any(|w| w.contains("base64 解码失败")), "{warnings:?}");
-        assert!(warnings.iter().any(|w| w.contains("响应体")), "{warnings:?}");
+        for fmt in ["curl", "python"] {
+            let (_, content) = export::export_content(&detail, fmt).unwrap();
+            assert_eq!(
+                content.matches("# WARNING: 抓包请求体不完整或未捕获").count(),
+                1,
+                "{fmt}: {content}"
+            );
+            assert_eq!(
+                content.matches("# WARNING: 抓包请求体已被截断").count(),
+                1,
+                "{fmt}: {content}"
+            );
+            assert_eq!(
+                content.matches("# WARNING: 请求体 base64 解码失败").count(),
+                1,
+                "{fmt}: {content}"
+            );
+            assert_eq!(
+                content.matches("# WARNING: 抓包响应体不完整或未捕获").count(),
+                1,
+                "{fmt}: {content}"
+            );
+            assert!(!content.contains("--data-binary '!!not-base64'"), "{fmt}: {content}");
+            assert!(!content.contains("data=\"!!not-base64\""), "{fmt}: {content}");
+        }
+        let (_, har) = export::export_content(&detail, "har").unwrap();
+        assert!(!har.contains("# WARNING:"), "HAR carries structured fields, not shell comments");
 
         // Complete capture -> no warnings.
         if let Some(req) = detail.request.as_mut() {
@@ -528,7 +565,206 @@ mod tests {
             req.body_partial = false;
         }
         detail.response = None;
-        assert!(export_warnings(&detail).is_empty());
+        for fmt in ["curl", "python"] {
+            let (_, content) = export::export_content(&detail, fmt).unwrap();
+            assert!(!content.contains("# WARNING:"), "{fmt}: {content}");
+            assert!(!content.contains("# NOTE:"), "{fmt}: {content}");
+        }
+    }
+
+    #[tokio::test]
+    async fn export_endpoint_warns_once_without_duplicate_prefix() {
+        use crate::agents::testing::{ScriptedProvider, TempDir};
+        use crate::config::Config;
+        use crate::mcp::McpManager;
+        use crate::tools::ToolRegistry;
+        use crate::web::{WebState, router};
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let dir = TempDir::new("traffic-export-warn");
+        let cfg = Config {
+            model: "test-model".into(),
+            cwd: dir.path().to_path_buf(),
+            session_dir: Some(dir.path().join("sessions")),
+            wait_background_on_end: false,
+            traffic_persist: false,
+            browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
+            ..Config::default()
+        };
+        let state = Arc::new(WebState::new(
+            cfg,
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        ));
+        state.traffic.handle_notification(&json!({
+            "key": "warn-1", "phase": "request",
+            "request": {
+                "method": "POST", "url": "https://w.test/upload", "headers": {},
+                "body": "aGVsbG8=", "body_encoding": "base64",
+                "body_truncated": true, "body_partial": true, "body_unavailable": false,
+                "timestamp_ms": 1
+            }
+        }));
+        let id = state.traffic.query(&TrafficFilter::default())[0].id;
+        let app = router(state.clone());
+        for fmt in ["curl", "python"] {
+            let req = Request::builder()
+                .uri(format!("/api/traffic/{id}/export?format={fmt}"))
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            let content = v["content"].as_str().unwrap();
+            assert_eq!(
+                content.matches("# WARNING: 抓包请求体不完整或未捕获").count(),
+                1,
+                "{fmt}: {content}"
+            );
+            assert_eq!(
+                content.matches("# WARNING: 抓包请求体已被截断").count(),
+                1,
+                "{fmt}: {content}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn traffic_stream_lagged_resyncs_with_clear_and_snapshot_and_keeps_streaming() {
+        use crate::agents::testing::{ScriptedProvider, TempDir};
+        use crate::config::Config;
+        use crate::mcp::McpManager;
+        use crate::tools::ToolRegistry;
+        use crate::web::{WebState, router};
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let dir = TempDir::new("traffic-stream-lag");
+        let cfg = Config {
+            model: "test-model".into(),
+            cwd: dir.path().to_path_buf(),
+            session_dir: Some(dir.path().join("sessions")),
+            wait_background_on_end: false,
+            traffic_persist: false,
+            traffic_max_entries: 8,
+            browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
+            ..Config::default()
+        };
+        let state = Arc::new(WebState::new(
+            cfg,
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        ));
+        let app = router(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/traffic/stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+
+        async fn next_data_frame(body: &mut axum::body::Body) -> Value {
+            let mut raw = String::new();
+            loop {
+                let frame = tokio::time::timeout(std::time::Duration::from_secs(5), body.frame())
+                    .await
+                    .expect("timed out waiting for SSE frame")
+                    .expect("stream ended unexpectedly")
+                    .expect("body error");
+                let data = frame.into_data().map(|d| d.to_vec()).unwrap_or_default();
+                raw.push_str(&String::from_utf8_lossy(&data));
+                if let Some(pos) = raw.find("\n\n") {
+                    let chunk = raw[..pos].to_string();
+                    let data_lines: Vec<&str> = chunk
+                        .lines()
+                        .filter_map(|l| l.strip_prefix("data:").map(str::trim_start))
+                        .collect();
+                    if !data_lines.is_empty() {
+                        return serde_json::from_str(&data_lines.join("\n")).unwrap();
+                    }
+                    raw.clear();
+                }
+            }
+        }
+
+        // Flood more events than the broadcast channel capacity (at least 256) in one
+        // synchronous burst: the spawned forwarder cannot poll before the ring overflows, so its
+        // next recv returns `Lagged`.
+        for i in 0..320u64 {
+            state.traffic.handle_notification(&json!({
+                "key": format!("lag-{i}"), "phase": "request",
+                "request": {
+                    "method": "GET",
+                    "url": format!("http://lag.test/{i}"),
+                    "headers": {},
+                    "timestamp_ms": 1_000 + i
+                }
+            }));
+        }
+
+        // Existing stream actions only: `clear` resets the list, then one `update` per entry in
+        // the current snapshot (newest 8 retained by `max_entries = 8`).
+        let clear = next_data_frame(&mut body).await;
+        assert_eq!(clear["type"], "traffic");
+        assert_eq!(clear["action"], "clear", "{clear}");
+        assert!(clear.get("entry").is_none() || clear["entry"].is_null(), "{clear}");
+        let mut ids = Vec::new();
+        for _ in 0..8 {
+            let update = next_data_frame(&mut body).await;
+            assert_eq!(update["type"], "traffic");
+            assert_eq!(update["action"], "update", "{update}");
+            ids.push(update["entry"]["id"].as_u64().unwrap());
+        }
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            vec![313, 314, 315, 316, 317, 318, 319, 320],
+            "reset snapshot must contain exactly the entries still in the store"
+        );
+
+        // Stale buffered events were discarded: the next frame is the fresh live event (not an
+        // old `new`/`update` from before the snapshot).
+        state.traffic.handle_notification(&json!({
+            "key": "after-lag", "phase": "request",
+            "request": {
+                "method": "GET", "url": "http://lag.test/after",
+                "headers": {}, "timestamp_ms": 9_999
+            }
+        }));
+        let live = next_data_frame(&mut body).await;
+        assert_eq!(live["type"], "traffic");
+        assert_eq!(live["action"], "new", "{live}");
+        assert_eq!(live["entry"]["url"], "http://lag.test/after", "{live}");
+    }
+
+    #[tokio::test]
+    async fn traffic_stream_forwarder_exits_when_client_disconnects() {
+        let store = Arc::new(TrafficStore::new(TrafficConfig::default()));
+        let rx = store.subscribe();
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel(4);
+        let handle = tokio::spawn(forward_traffic_events(store, rx, out_tx));
+        tokio::task::yield_now().await;
+        // Drop the SSE receiver with no traffic events pending; the forwarder must still notice
+        // `out_tx.closed()` and exit instead of leaking on `rx.recv()`.
+        drop(out_rx);
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+        assert!(joined.is_ok(), "forwarder must exit after the SSE receiver is dropped");
+        joined.unwrap().unwrap();
     }
 
     #[tokio::test]

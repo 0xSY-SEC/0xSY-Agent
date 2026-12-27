@@ -1253,6 +1253,7 @@ mod tests {
                 description: None,
                 color: None,
                 cwd: Some(custom_cwd.to_string_lossy().into_owned()),
+                scope: None,
             })
             .unwrap();
         let app = router(state.clone());
@@ -1734,6 +1735,7 @@ mod tests {
                 description: None,
                 color: None,
                 cwd: Some(custom_cwd.to_string_lossy().into_owned()),
+                scope: None,
             })
             .unwrap();
         let t_b2 = {

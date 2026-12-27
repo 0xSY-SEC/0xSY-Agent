@@ -305,7 +305,7 @@ flowchart TD
 
 ## Web 控制台与页面
 
-基于 shadcn 官方 Dashboard 风格搭建的多模块控制台，深浅色主题跟随 `next-themes`，`Ctrl+K` 打开命令面板快速跳转。界面采用**磨砂玻璃（Glassmorphism）**视觉：主面板与侧栏为半透明磨砂背景（`backdrop-filter` 模糊 + 饱和度增强 + 渐变高光/描边），卡片、弹窗、抽屉、下拉/选择/命令面板、输入框等 UI 模块统一为玻璃质感（`globals.css` 中 `--glass-*` 令牌与 `.glass` / `.glass-strong` / `.glass-bar` / `.glass-input` / `.glass-overlay` 工具类，深色/浅色两套配色，并在不支持 `backdrop-filter` 的浏览器自动回退为不透明背景）；同时适配手机与平板（`width=device-width` viewport、<768px 侧栏切换为抽屉、响应式网格/全宽详情抽屉/表格横向滚动）。默认深色主题采用深蓝底 + 珊瑚红/粉/青/暖橙光斑的炫彩底板，主面板低不透明度玻璃（`glass-panel`）叠加 18% 半透明白卡片（`rgba(255,255,255,0.18)`、`blur(16px) saturate(150%)`、`1px` 高光边、`18px` 圆角、`0 12px 32px` 阴影），与参考毛玻璃卡片一致。
+基于 shadcn 官方 Dashboard 风格搭建的多模块控制台，深浅色主题跟随 `next-themes`，`Ctrl+K` 打开命令面板快速跳转。界面采用**磨砂玻璃（Glassmorphism）**视觉：主面板与侧栏为半透明磨砂背景（`backdrop-filter` 模糊 + 饱和度增强 + 渐变高光/描边），卡片、弹窗、抽屉、下拉/选择/命令面板、输入框等 UI 模块统一为玻璃质感（`globals.css` 中 `--glass-*` 令牌与 `.glass` / `.glass-strong` / `.glass-bar` / `.glass-input` / `.glass-overlay` 工具类，深色/浅色两套配色，并在不支持 `backdrop-filter` 的浏览器自动回退为不透明背景）；同时适配手机与平板（`width=device-width` viewport、<768px 侧栏切换为抽屉、响应式网格/全宽详情抽屉/表格横向滚动）。背景采用**单色简约**风格（按用户要求去除五彩光斑）：深色主题为近黑中性底 + 极淡的白色点阵与顶部柔光，浅色主题为中性灰白底；主面板为低不透明度玻璃（`glass-panel`，3% 白 + `blur(40px)`），卡片/弹窗为 8% 半透明白玻璃（`blur(16px) saturate(150%)`、1px 白边、18px 圆角、柔和黑色阴影），只保留状态徽章的语义色。
 
 | 路由 | 模块 | 主要功能 |
 |---|---|---|

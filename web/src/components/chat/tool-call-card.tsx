@@ -2,22 +2,21 @@
 
 import {
   Bot,
-  Check,
   ChevronDown,
-  CircleCheck,
+  CircleAlert,
   CircleX,
-  Copy,
-  GitFork,
-  Loader2,
+  FilePenLine,
+  Globe,
   MessageSquare,
-  Workflow,
+  Search,
+  SquareTerminal,
+  Wrench,
 } from "lucide-react";
 import * as React from "react";
-import { toast } from "sonner";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { formatDuration, summarizeInput } from "@/lib/format";
+import { useElapsedSeconds } from "@/hooks/use-ticker";
+import { formatDuration, formatElapsed } from "@/lib/format";
 import {
   getSubagentAgentType,
   getSubagentChildToolCount,
@@ -25,47 +24,14 @@ import {
   hasChildTimeline,
   type SubagentStatus,
 } from "@/lib/subagent";
-import { toolVisual } from "@/lib/tool-meta";
+import { describeTool, summarizeToolGroup, type ToolPhase } from "@/lib/tool-summary";
 import type { SubagentChildren, ToolItem } from "@/lib/types";
-import { cn, copyText, countChars, prettyJson } from "@/lib/utils";
+import { cn, countChars } from "@/lib/utils";
+import { DotWave, RollText, ShimmerLabel } from "./motion";
+import { CopyIconButton, ToolDetailBody } from "./tool-detail";
 import { ToolScreenshotStrip } from "./tool-screenshots";
 
-export function CopyIconButton({ text, label }: { text: string; label: string }) {
-  const [copied, setCopied] = React.useState(false);
-  const timerRef = React.useRef<number | null>(null);
-
-  React.useEffect(
-    () => () => {
-      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-    },
-    [],
-  );
-
-  const handleCopy = async () => {
-    const ok = await copyText(text);
-    if (!ok) {
-      toast.error("复制失败", { description: "无法访问剪贴板" });
-      return;
-    }
-    setCopied(true);
-    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => setCopied(false), 1600);
-  };
-
-  return (
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon-sm"
-      onClick={() => void handleCopy()}
-      aria-label={label}
-      title={label}
-      className="relative size-7 text-muted-foreground after:absolute after:-inset-1 after:content-[''] hover:text-foreground"
-    >
-      {copied ? <Check className="text-emerald-600 dark:text-emerald-500" /> : <Copy />}
-    </Button>
-  );
-}
+export { CopyIconButton };
 
 interface ParallelBatch {
   key: string;
@@ -86,6 +52,30 @@ function getParallelBatches(tools: ToolItem[]): ParallelBatch[] {
     i = j;
   }
   return batches;
+}
+
+function lastRunningTool(tools: ToolItem[]): ToolItem | undefined {
+  for (let i = tools.length - 1; i >= 0; i -= 1) {
+    if (tools[i].status === "running") return tools[i];
+  }
+  return undefined;
+}
+
+function phaseIcon(phase: ToolPhase) {
+  switch (phase) {
+    case "exploring":
+      return Search;
+    case "making":
+      return FilePenLine;
+    case "running":
+      return SquareTerminal;
+    case "browser":
+      return Globe;
+    case "agent":
+      return Bot;
+    default:
+      return Wrench;
+  }
 }
 
 interface AgentRowSummary {
@@ -119,9 +109,9 @@ function summarizeAgentRow(item: ToolItem, children: SubagentChildren | undefine
 
 export interface ToolCallCardProps {
   item: ToolItem;
-  /** Step index inside a chain (1-based); omitted for standalone rendering. */
+  /** Step index (kept for interface compatibility; Alma-style rows do not draw numbered badges). */
   step?: number;
-  /** Draw the chain connector from this step's badge down to the next step. */
+  /** Kept for interface compatibility. */
   connectBelow?: boolean;
   /** Compact variant for nested subagent tool steps inside the subagent sheet. */
   nested?: boolean;
@@ -131,25 +121,14 @@ export interface ToolCallCardProps {
   subagentStatus?: SubagentStatus;
 }
 
-function ToolCallCardInner({
-  item,
-  step,
-  connectBelow = false,
-  nested = false,
-  onOpenSubagent,
-  subagentStatus,
-}: ToolCallCardProps) {
+function ToolCallCardInner({ item, onOpenSubagent, subagentStatus }: ToolCallCardProps) {
   const isError = item.status === "error" || Boolean(item.isError);
-  // An async `agent` tool call returns its launch receipt immediately, so the tool item itself is
-  // already `done` while the background subagent is still running. Reflect the live task status.
   const subagentRunning = subagentStatus === "running" && item.status !== "running" && !isError;
   const running = item.status === "running" || subagentRunning;
-  const isBrowser = item.name.toLowerCase() === "browser";
-  const { icon: ToolIcon, category: toolCategory } = toolVisual(item.name);
-  const children = item.children;
-  const agentSummary = summarizeAgentRow(item, children);
+  const info = describeTool(item, { running });
+  const agentSummary = summarizeAgentRow(item, item.children);
 
-  // Live errors auto-expand. Any manual toggle wins until the user changes it again.
+  // Live errors auto-expand once. Any manual toggle wins afterwards.
   const [manualOpen, setManualOpen] = React.useState<boolean | null>(null);
   const prevStatusRef = React.useRef(item.status);
   React.useEffect(() => {
@@ -161,219 +140,134 @@ function ToolCallCardInner({
   const autoOpen = Boolean(item.live && item.status === "error");
   const open = manualOpen ?? autoOpen;
 
-  const summary = item.summary || summarizeInput(item.name, item.input) || "调用工具";
-  const inputText = React.useMemo(
-    () => (item.input && Object.keys(item.input).length > 0 ? prettyJson(item.input) : "{}"),
-    [item.input],
-  );
-  const hasResult = item.content !== undefined && item.content !== null;
   const openSheet = onOpenSubagent ? () => onOpenSubagent(item.id) : undefined;
   const typeLabel = agentSummary?.agentType && agentSummary.agentType !== "agent" ? ` · ${agentSummary.agentType}` : "";
   const agentRowTitle = agentSummary
     ? `子 Agent${typeLabel}${agentSummary.detail ? ` · ${agentSummary.detail}` : ""}`
     : "";
+  const fullTitle = `${info.verb} ${info.object}`;
 
   return (
-    <div className="relative flex min-w-0 gap-2.5">
-      {step !== undefined ? (
-        <div className="relative flex w-5 shrink-0 justify-center">
-          <span
-            className={cn(
-              "relative z-10 mt-2.5 flex size-5 shrink-0 items-center justify-center rounded-full border bg-background/80 font-mono text-[10px] font-medium tabular-nums shadow-xs backdrop-blur-sm",
-              isError
-                ? "border-destructive/40 text-destructive"
-                : running
-                  ? "border-foreground/25 text-foreground"
-                  : "border-border text-muted-foreground",
-            )}
-          >
-            {step}
-          </span>
-          {connectBelow ? (
-            <span
-              aria-hidden="true"
-              className={cn(
-                "absolute top-[34px] left-1/2 w-px -translate-x-1/2 bg-border",
-                nested ? "-bottom-4" : "-bottom-5",
-              )}
-            />
-          ) : null}
-        </div>
-      ) : null}
-
-      <Collapsible
-        open={open}
-        onOpenChange={setManualOpen}
-        data-testid={`tool-card-${item.id}`}
-        className={cn(
-          "glass group/tool min-w-0 flex-1 overflow-hidden transition-colors",
-          nested ? "rounded-lg" : "rounded-xl",
-          isError ? "border-destructive/35" : running ? "border-foreground/20" : null,
-        )}
-      >
-        <CollapsibleTrigger asChild>
-          <button
-            type="button"
-            className={cn(
-              "flex w-full items-center gap-2.5 text-left outline-none transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50",
-              nested ? "px-2.5 py-2" : "px-3 py-2.5",
-            )}
-          >
-            <span
-              className={cn(
-                "flex shrink-0 items-center justify-center rounded-lg border bg-muted/40",
-                nested ? "size-6" : "size-7",
-                isError
-                  ? "border-destructive/30 text-destructive"
-                  : isBrowser
-                    ? "border-sky-500/25 bg-sky-500/10 text-sky-600 dark:text-sky-400"
-                    : "text-foreground",
-              )}
-            >
-              <ToolIcon className={nested ? "size-3" : "size-3.5"} />
-            </span>
-            <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-              <span className="flex min-w-0 items-center gap-2">
-                <span className="shrink-0 font-mono text-xs font-semibold">{item.name}</span>
-                <span
-                  className={cn(
-                    "min-w-0 flex-1 truncate font-mono text-xs",
-                    isError ? "text-destructive/90" : "text-muted-foreground",
-                  )}
-                  title={summary}
-                >
-                  {summary}
-                </span>
-              </span>
-            </span>
-            {typeof item.durationMs === "number" ? (
-              <span className="hidden shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground sm:inline">
-                {formatDuration(item.durationMs)}
-              </span>
-            ) : null}
+    <Collapsible
+      open={open}
+      onOpenChange={setManualOpen}
+      data-testid={`tool-card-${item.id}`}
+      className="group/arow min-w-0"
+    >
+      <CollapsibleTrigger asChild>
+        <button
+          type="button"
+          title={fullTitle}
+          className="group/rowbtn -mx-1.5 flex w-[calc(100%+0.75rem)] items-center gap-1.5 rounded-md px-1.5 py-1 text-left outline-none transition-colors duration-150 hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring/40"
+        >
+          <span className="inline-flex size-3 shrink-0 items-center justify-center">
             {running ? (
-              <Loader2
-                className="size-3.5 shrink-0 animate-spin text-muted-foreground"
+              <span
+                className="size-[5px] rounded-full bg-oxsy-amber animate-pulse"
+                style={{ animationDuration: "2s" }}
+                role="status"
                 aria-label={subagentRunning ? "子 Agent 运行中" : "执行中"}
               />
             ) : isError ? (
-              <CircleX className="size-3.5 shrink-0 text-destructive" aria-label="执行失败" />
-            ) : (
-              <CircleCheck className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-500" aria-label="已完成" />
+              <CircleX className="size-3 text-soft-red" aria-label="执行失败" />
+            ) : null}
+          </span>
+          <span
+            key={info.verb}
+            className={cn(
+              "oxsy-label-swap shrink-0 text-[12.5px] font-medium whitespace-nowrap",
+              isError ? "text-soft-red" : "text-foreground/85",
             )}
-            <ChevronDown
-              className={cn(
-                "size-3.5 shrink-0 text-muted-foreground transition-transform duration-200",
-                open && "rotate-180",
-              )}
-            />
-          </button>
-        </CollapsibleTrigger>
+          >
+            {info.verb}
+          </span>
+          <span
+            className={cn(
+              "min-w-0 flex-1 truncate text-[11.5px] sm:text-[12px]",
+              info.mono && "font-mono",
+              isError ? "text-soft-red/85" : "text-muted-foreground",
+            )}
+          >
+            {info.object || "…"}
+          </span>
+          {info.hasDiff ? (
+            <span className="shrink-0 font-mono text-[11px] tabular-nums">
+              {info.plus > 0 ? <span className="mr-1.5 text-soft-green">+{info.plus}</span> : null}
+              {info.minus > 0 ? <span className="text-soft-red">-{info.minus}</span> : null}
+            </span>
+          ) : null}
+          {typeof item.durationMs === "number" && !running ? (
+            <span className="hidden shrink-0 font-mono text-[10.5px] tabular-nums text-muted-foreground/50 sm:inline">
+              {formatDuration(item.durationMs)}
+            </span>
+          ) : null}
+          <ChevronDown
+            className={cn(
+              "size-3 shrink-0 text-muted-foreground/50 transition-all duration-200 ease-out",
+              open ? "rotate-180 opacity-100" : "opacity-0 group-hover/rowbtn:opacity-100",
+            )}
+            aria-hidden="true"
+          />
+        </button>
+      </CollapsibleTrigger>
 
-        <ToolScreenshotStrip content={item.content} nested={nested} />
+      <ToolScreenshotStrip content={item.content} nested />
 
-        {agentSummary && openSheet ? (
-          <div className="flex items-center gap-1.5 border-t border-border/70 bg-muted/20 py-1.5 pr-1.5 pl-2.5 text-[11px] text-muted-foreground">
+      {agentSummary ? (
+        <div className="ml-5 flex items-center gap-1 py-0.5 pr-1 text-[11px] text-muted-foreground">
+          {openSheet ? (
             <button
               type="button"
               onClick={openSheet}
               data-testid={`agent-open-${item.id}`}
               title={`${agentRowTitle} · 点击查看子 Agent 对话`}
               aria-label={`查看子 Agent 对话：${agentRowTitle}`}
-              className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-1 text-left outline-none transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
+              className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-1 text-left outline-none transition-colors duration-150 hover:bg-muted/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40"
             >
               {running ? (
-                <Loader2
-                  className="size-3 shrink-0 animate-spin text-muted-foreground"
-                  aria-label={subagentRunning ? "子 Agent 运行中" : "子 Agent 执行中"}
-                />
+                <DotWave className="text-foreground/80" />
               ) : (
-                <Bot className="size-3 shrink-0" aria-hidden="true" />
+                <Bot className="size-3 shrink-0 text-muted-foreground/70" aria-hidden="true" />
               )}
               <span className="min-w-0 truncate">
-                <span className="font-medium text-foreground/90">子 Agent</span>
+                <span className="font-medium text-foreground/85">子 Agent</span>
                 {agentSummary.agentType && agentSummary.agentType !== "agent" ? (
-                  <span> · {agentSummary.agentType}</span>
+                  <span className="text-muted-foreground"> · {agentSummary.agentType}</span>
                 ) : null}
                 {agentSummary.detail ? (
-                  <span className="text-muted-foreground/80"> · {agentSummary.detail}</span>
+                  <span className="text-muted-foreground/75"> · {agentSummary.detail}</span>
                 ) : null}
               </span>
-              {agentSummary.thinking ? (
-                <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-muted-foreground">
-                  <span className="oxsy-dot" />
-                  <span className="oxsy-dot" />
-                  <span className="oxsy-dot" />
-                </span>
-              ) : null}
+              {agentSummary.thinking ? <DotWave className="text-muted-foreground/60" /> : null}
             </button>
+          ) : (
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 px-1.5 py-1">
+              <Bot className="size-3 shrink-0 text-muted-foreground/70" aria-hidden="true" />
+              <span className="min-w-0 truncate">{agentRowTitle}</span>
+            </div>
+          )}
+          {openSheet ? (
             <Button
               type="button"
               variant="ghost"
               size="xs"
               onClick={openSheet}
-              className="h-8 shrink-0 gap-1 px-2 text-[11px] font-normal text-muted-foreground hover:text-foreground"
+              className="h-6 shrink-0 gap-1 rounded-md px-1.5 text-[11px] font-normal text-muted-foreground hover:text-foreground"
               aria-label={`查看对话：${agentRowTitle}`}
             >
-              <MessageSquare className="size-3" />
+              <MessageSquare className="size-3" aria-hidden="true" />
               查看对话
             </Button>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
+      ) : null}
 
-        <CollapsibleContent>
-          <div className={cn("space-y-3 border-t", nested ? "px-2.5 py-2.5" : "px-3 py-3")}>
-            <section className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-                  输入
-                  <span className="font-mono font-normal text-muted-foreground/70">{toolCategory}</span>
-                </span>
-                <CopyIconButton text={inputText} label="复制输入" />
-              </div>
-              <pre className="scrollbar-thin max-h-64 overflow-auto rounded-lg border bg-muted/35 p-3 font-mono text-[11.5px] leading-relaxed">
-                {inputText}
-              </pre>
-            </section>
-
-            <section className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-                  结果
-                  {isError ? (
-                    <Badge variant="destructive" className="h-4 rounded-sm px-1.5 text-[10px]">
-                      错误
-                    </Badge>
-                  ) : null}
-                </span>
-                {hasResult ? <CopyIconButton text={item.content ?? ""} label="复制结果" /> : null}
-              </div>
-              {hasResult ? (
-                <pre
-                  className={cn(
-                    "scrollbar-thin max-h-80 overflow-auto rounded-lg border p-3 font-mono text-[11.5px] leading-relaxed break-words whitespace-pre-wrap",
-                    isError ? "border-destructive/30 bg-destructive/5 text-destructive" : "bg-muted/35 text-foreground",
-                  )}
-                >
-                  {item.content || "（无输出）"}
-                </pre>
-              ) : (
-                <div className="flex items-center gap-2 rounded-lg border border-dashed bg-muted/20 px-3 py-2.5 text-xs text-muted-foreground">
-                  {running ? (
-                    <>
-                      <Loader2 className="size-3.5 animate-spin" />
-                      {subagentRunning ? "子 Agent 运行中，等待返回结果…" : "工具执行中，等待返回结果…"}
-                    </>
-                  ) : (
-                    "（无输出）"
-                  )}
-                </div>
-              )}
-            </section>
-          </div>
-        </CollapsibleContent>
-      </Collapsible>
-    </div>
+      <CollapsibleContent className="oxsy-collapse">
+        <div className="pt-1.5 pb-2.5 pl-5 pr-1">
+          <ToolDetailBody item={item} />
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
   );
 }
 
@@ -394,61 +288,147 @@ export interface ToolChainProps {
   onOpenSubagent?: (id: string) => void;
   /** Live status of background subagent tasks keyed by launching `agent` tool call id. */
   subagentStatusByToolId?: Readonly<Record<string, SubagentStatus>>;
+  /** True when this chain is the trailing active chain of a running turn (Alma holdOpen). */
+  live?: boolean;
 }
 
-/** Vertical stepped tool-call chain: numbered steps, connector rail, parallel-batch tags. */
-function ToolChainInner({ tools, nested = false, onOpenSubagent, subagentStatusByToolId }: ToolChainProps) {
-  const parallelBatches = React.useMemo(() => getParallelBatches(tools), [tools]);
-  const steps = React.useMemo(
-    () =>
-      tools.map((tool, index) => ({
-        key: `${tool.id}-${index}`,
-        tool,
-        step: index + 1,
-        connectBelow: index < tools.length - 1,
-      })),
-    [tools],
-  );
-
+function LiveSegmentLabel({ tools, liveSince }: { tools: ToolItem[]; liveSince: number | null }) {
+  const elapsedSeconds = useElapsedSeconds(liveSince, liveSince !== null);
+  const activeTool = lastRunningTool(tools) ?? tools[tools.length - 1];
+  const info = describeTool(activeTool, { running: true });
   return (
-    <div className="min-w-0">
-      {!nested ? (
-        <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-          <Workflow className="size-3.5 shrink-0" aria-hidden="true" />
-          <span className="font-medium">调用链</span>
-          <span className="tabular-nums text-muted-foreground/70">· {tools.length} 步</span>
-          {parallelBatches.map((batch) => (
-            <Badge
-              key={batch.key}
-              variant="outline"
-              className="h-4 gap-1 rounded-sm border-dashed px-1.5 text-[10px] font-normal text-muted-foreground"
-            >
-              <GitFork className="size-2.5" aria-hidden="true" />
-              并行 ×{batch.size}
-            </Badge>
-          ))}
-        </div>
+    <span className="flex min-w-0 flex-1 items-center gap-2">
+      <ShimmerLabel active={true} className="shrink-0 text-xs font-medium">
+        {info.verb}
+      </ShimmerLabel>
+      <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{info.object}</span>
+      {liveSince !== null ? (
+        <RollText
+          text={formatElapsed(elapsedSeconds)}
+          className="shrink-0 font-mono text-[11px] text-muted-foreground/65"
+        />
       ) : null}
-      <div className={cn("relative flex min-w-0 flex-col", nested ? "gap-2" : "gap-2.5")}>
+    </span>
+  );
+}
+
+/** Alma ActivitySegment: one summary header line + a hairline rail of compact tool rows. */
+function ToolChainInner({
+  tools,
+  nested = false,
+  onOpenSubagent,
+  subagentStatusByToolId,
+  live = false,
+}: ToolChainProps) {
+  const parallelBatches = React.useMemo(() => getParallelBatches(tools), [tools]);
+  const anyRunning = tools.some((t) => t.status === "running" || subagentStatusByToolId?.[t.id] === "running");
+  const autoOpen = live || anyRunning;
+  const [manualOpen, setManualOpen] = React.useState<boolean | null>(null);
+  const open = manualOpen ?? autoOpen;
+
+  const [liveSince, setLiveSince] = React.useState<number | null>(live ? Date.now() : null);
+  React.useEffect(() => {
+    if (live || anyRunning) {
+      setLiveSince((prev) => prev ?? Date.now());
+    } else {
+      setLiveSince(null);
+    }
+  }, [live, anyRunning]);
+
+  const steps = tools.map((tool, index) => ({
+    key: `${tool.id}-${index}`,
+    tool,
+  }));
+
+  // Single tool calls render as one row directly (no redundant wrapper header).
+  if (tools.length === 1 && !nested) {
+    const tool = tools[0];
+    return (
+      <div className="min-w-0">
+        <ToolCallCard item={tool} onOpenSubagent={onOpenSubagent} subagentStatus={subagentStatusByToolId?.[tool.id]} />
+      </div>
+    );
+  }
+
+  // Inside the subagent sheet the user explicitly opened the conversation: show the rail directly.
+  if (nested) {
+    return (
+      <div className="ml-1.5 flex min-w-0 flex-col gap-0.5 border-l border-border/60 py-0.5 pl-3">
         {steps.map((entry) => (
           <ToolCallCard
             key={entry.key}
             item={entry.tool}
-            step={entry.step}
-            connectBelow={entry.connectBelow}
-            nested={nested}
-            onOpenSubagent={nested ? undefined : onOpenSubagent}
+            nested
             subagentStatus={subagentStatusByToolId?.[entry.tool.id]}
           />
         ))}
       </div>
-    </div>
+    );
+  }
+
+  const activeTool = lastRunningTool(tools) ?? tools[tools.length - 1];
+  const activeInfo = describeTool(activeTool, { running: live || activeTool.status === "running" });
+  const HeaderIcon = live || anyRunning ? phaseIcon(activeInfo.phase) : Wrench;
+  const { label: groupLabel, errorCount } = summarizeToolGroup(tools);
+
+  return (
+    <Collapsible open={open} onOpenChange={setManualOpen} className="group/seg min-w-0">
+      <CollapsibleTrigger asChild>
+        <button
+          type="button"
+          aria-label={open ? "收起活动" : "展开活动"}
+          className="-mx-1.5 flex h-7 w-[calc(100%+0.75rem)] items-center gap-2 rounded-md px-1.5 text-left outline-none transition-colors duration-150 hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring/40"
+        >
+          <HeaderIcon className="size-3.5 shrink-0 text-muted-foreground/75" aria-hidden="true" />
+          {live ? (
+            <LiveSegmentLabel tools={tools} liveSince={liveSince} />
+          ) : (
+            <span className="flex min-w-0 flex-1 items-center gap-2">
+              <span className="min-w-0 flex-1 truncate text-xs font-medium text-muted-foreground transition-colors duration-150 group-hover/seg:text-foreground group-data-[state=open]/seg:text-foreground">
+                {groupLabel}
+              </span>
+              {errorCount > 0 ? (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-soft-red/10 px-1.5 py-0.5 text-[10px] font-medium text-soft-red">
+                  <CircleAlert className="size-2.5" aria-hidden="true" />
+                  {errorCount} 失败
+                </span>
+              ) : null}
+              {parallelBatches.length > 0 ? (
+                <span className="hidden shrink-0 text-[10.5px] text-muted-foreground/60 sm:inline">
+                  并行 ×{Math.max(...parallelBatches.map((b) => b.size))}
+                </span>
+              ) : null}
+            </span>
+          )}
+          <ChevronDown
+            className={cn(
+              "size-3 shrink-0 text-muted-foreground/55 transition-all duration-200 ease-out",
+              open ? "rotate-180 opacity-100" : "opacity-0 group-hover/seg:opacity-100",
+            )}
+            aria-hidden="true"
+          />
+        </button>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="oxsy-collapse">
+        <div className="mt-1 mb-1.5 ml-[7px] flex flex-col gap-0.5 border-l border-border/70 py-1 pl-3">
+          {steps.map((entry) => (
+            <ToolCallCard
+              key={entry.key}
+              item={entry.tool}
+              onOpenSubagent={onOpenSubagent}
+              subagentStatus={subagentStatusByToolId?.[entry.tool.id]}
+            />
+          ))}
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
   );
 }
 
 export const ToolChain = React.memo(ToolChainInner, (prev, next) => {
   if (
     prev.nested !== next.nested ||
+    prev.live !== next.live ||
     prev.onOpenSubagent !== next.onOpenSubagent ||
     prev.subagentStatusByToolId !== next.subagentStatusByToolId
   ) {

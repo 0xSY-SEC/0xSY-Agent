@@ -56,6 +56,19 @@
   --backdrop-c: oklch(0.2 0 0 / 3%);
   --backdrop-d: oklch(0.2 0 0 / 3%);
   --backdrop-grid: oklch(0 0 0 / 4%);
+  /* Alma-style AI output tokens (light): soft user bubble, calm washes & syntax palette */
+  --chat-user-bg: oklch(0.945 0 0);
+  --chat-user-fg: var(--foreground);
+  --prose-ink: color-mix(in oklab, var(--foreground) 86%, transparent);
+  --code-wash: color-mix(in oklab, var(--foreground) 7%, transparent);
+  --code-surface: color-mix(in oklab, var(--foreground) 3.5%, transparent);
+  --code-kw: #4f5394;
+  --code-str: #3f6f45;
+  --code-num: #83612a;
+  --code-com: #64646d;
+  --soft-red: #9b6e6a;
+  --soft-green: #668e79;
+  --oxsy-amber: #cba887;
 }
 
 .dark {
@@ -109,6 +122,19 @@
   --backdrop-c: oklch(1 0 0 / 2%);
   --backdrop-d: oklch(1 0 0 / 2%);
   --backdrop-grid: oklch(1 0 0 / 3.5%);
+  /* Alma-style AI output tokens (dark): soft dark card bubble instead of bright white */
+  --chat-user-bg: oklch(0.235 0 0);
+  --chat-user-fg: var(--foreground);
+  --prose-ink: color-mix(in oklab, var(--foreground) 86%, transparent);
+  --code-wash: color-mix(in oklab, var(--foreground) 10%, transparent);
+  --code-surface: color-mix(in oklab, var(--foreground) 5%, transparent);
+  --code-kw: #a7aade;
+  --code-str: #9dbf98;
+  --code-num: #cfae74;
+  --code-com: #96969f;
+  --soft-red: #be9392;
+  --soft-green: #8dbba3;
+  --oxsy-amber: #cba887;
 }
 
 @theme inline {
@@ -145,6 +171,17 @@
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
+  --color-chat-user-bg: var(--chat-user-bg);
+  --color-chat-user-fg: var(--chat-user-fg);
+  --color-code-wash: var(--code-wash);
+  --color-code-surface: var(--code-surface);
+  --color-code-kw: var(--code-kw);
+  --color-code-str: var(--code-str);
+  --color-code-num: var(--code-num);
+  --color-code-com: var(--code-com);
+  --color-soft-red: var(--soft-red);
+  --color-soft-green: var(--soft-green);
+  --color-oxsy-amber: var(--oxsy-amber);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
@@ -303,33 +340,16 @@
   }
 }
 
+/* Blinking caret element (legacy standalone helper) */
 .oxsy-caret {
   display: inline-block;
-  width: 0.45em;
-  height: 1.05em;
-  margin-left: 0.12em;
-  vertical-align: text-bottom;
-  border-radius: 1px;
-  background-color: currentColor;
-  animation: oxsy-caret 1s step-end infinite;
-}
-
-/* Blinking caret appended to the last rendered block of a streaming assistant message. */
-.oxsy-streaming > :last-child::after {
-  content: "";
-  display: inline-block;
-  width: 0.45em;
-  height: 1.05em;
+  width: 0.15em;
+  height: 1.15em;
   margin-left: 0.15em;
   vertical-align: text-bottom;
-  border-radius: 1px;
-  background-color: currentColor;
-  animation: oxsy-caret 1s step-end infinite;
-}
-
-.oxsy-streaming > :last-child:has(> code, > table, > img)::after {
-  display: block;
-  margin-top: 0.25em;
+  border-radius: 999px;
+  background-color: var(--primary);
+  animation: oxsy-stream-pulse 1.2s cubic-bezier(0.42, 0, 0.58, 1) infinite;
 }
 
 .oxsy-dot {
@@ -367,9 +387,412 @@
 }
 
 /* Chat inner column measure: keeps the 48rem reading floor on narrow panes and expands
-   up to 86% of the center column (capped at 92rem) as side panels are dragged narrower. */
+   up to 86% of the center column (capped at 68rem for comfortable prose lines). */
 .chat-measure {
   width: 100%;
-  max-width: clamp(48rem, 86%, 92rem);
+  max-width: clamp(48rem, 86%, 68rem);
   margin-inline: auto;
+}
+
+/* ---------------------------------------------------------------------------
+ * Alma-inspired AI output motion & typography (pure CSS, zero JS animation loops
+ * on static content, compositor-friendly properties only: opacity + transform).
+ * ------------------------------------------------------------------------- */
+
+@keyframes oxsy-stream-pulse {
+  0%,
+  100% {
+    opacity: 0.4;
+    transform: scaleY(1);
+  }
+  50% {
+    opacity: 0.9;
+    transform: scaleY(1.05);
+  }
+}
+
+.oxsy-stream-bar {
+  display: block;
+  width: 3px;
+  height: 18px;
+  margin-top: 2px;
+  border-radius: 999px;
+  background-color: var(--primary);
+  transform-origin: center;
+  animation: oxsy-stream-pulse 1.2s cubic-bezier(0.42, 0, 0.58, 1) infinite;
+}
+
+/* Shimmer text sweep: foreground 45% base under a 50%-wide fg-90% band,
+   background-position -100% -> 250% over 2s linear, clipped to glyphs. */
+@keyframes oxsy-shimmer-sweep {
+  from {
+    background-position: -100% 0;
+  }
+  to {
+    background-position: 250% 0;
+  }
+}
+
+.oxsy-shimmer-text {
+  background-color: color-mix(in oklab, var(--foreground) 45%, transparent);
+  background-image: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in oklab, var(--foreground) 90%, transparent) 40%,
+    color-mix(in oklab, var(--foreground) 90%, transparent) 60%,
+    transparent 100%
+  );
+  background-size: 50% 100%;
+  background-repeat: no-repeat;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: oxsy-shimmer-sweep 2s linear infinite;
+}
+
+/* Word-level fade (320ms ease-out, opacity only, stays display:inline so CJK wrap and
+   list markers never detach). Applied only while streaming with offset-stable keys. */
+@keyframes oxsy-word-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.oxsy-word {
+  animation: oxsy-word-fade 320ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+/* Block-level reveal for non-paragraph streaming blocks (4px rise + fade). */
+@keyframes oxsy-block-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes oxsy-fade-only {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.chat-prose.oxsy-streaming > :not(p):not(blockquote):not(ul):not(ol) {
+  animation: oxsy-block-reveal 500ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.chat-prose.oxsy-streaming > ul,
+.chat-prose.oxsy-streaming > ol {
+  animation: oxsy-fade-only 400ms ease-out backwards;
+}
+
+/* Prose typography (Alma "reading" style): soft ink body, full-ink strong/headings,
+   borderless code wash inline code, non-italic CJK-friendly blockquotes, hairline tables. */
+.chat-prose {
+  color: var(--prose-ink);
+  font-size: 14px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+@media (min-width: 768px) {
+  .chat-prose {
+    font-size: 15px;
+  }
+}
+
+.chat-prose p {
+  margin-block: 0.85em;
+  overflow-wrap: break-word;
+}
+
+.chat-prose > :first-child,
+.chat-prose p:first-child {
+  margin-top: 0;
+}
+
+.chat-prose > :last-child,
+.chat-prose p:last-child {
+  margin-bottom: 0;
+}
+
+.chat-prose code:not(pre code) {
+  border-radius: 4px;
+  padding: 1px 3.5px;
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  background-color: var(--code-wash);
+  color: color-mix(in oklab, var(--foreground) 90%, transparent);
+}
+
+.chat-prose li::marker {
+  color: color-mix(in oklab, var(--muted-foreground) 85%, transparent);
+}
+
+/* User bubble: rounded-[24px_4px_24px_24px] floatIn (450ms) + sheen (900ms, 0.1s delay). */
+@keyframes oxsy-user-float-in {
+  0% {
+    opacity: 0;
+    transform: translateY(18px) scale(0.95);
+  }
+  70% {
+    opacity: 1;
+    transform: translateY(-4px) scale(1.02);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes oxsy-user-sheen {
+  0% {
+    transform: translateX(-120%) skewX(-12deg);
+    opacity: 0;
+  }
+  30% {
+    opacity: 0.55;
+  }
+  100% {
+    transform: translateX(140%) skewX(-12deg);
+    opacity: 0;
+  }
+}
+
+.oxsy-user-enter {
+  animation: oxsy-user-float-in 450ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.oxsy-user-bubble {
+  position: relative;
+  overflow: clip;
+}
+
+.oxsy-user-bubble.oxsy-user-sheen::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(120deg, transparent 25%, oklch(1 0 0 / 32%) 50%, transparent 75%);
+  transform: translateX(-120%) skewX(-12deg);
+  opacity: 0;
+  animation: oxsy-user-sheen 900ms cubic-bezier(0, 0, 0.58, 1) 100ms backwards;
+}
+
+/* Label swap settle (mcBlurSettle minus blur: opacity 0.2 -> 1 + 2px upward drift over 160ms) */
+@keyframes oxsy-label-settle {
+  from {
+    opacity: 0.2;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.oxsy-label-swap {
+  animation: oxsy-label-settle 160ms ease-out;
+}
+
+/* Digit/place roll (mgRoll): per-character vertical slide over 260ms */
+@keyframes oxsy-roll-in {
+  from {
+    opacity: 0;
+    transform: translateY(60%);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.oxsy-roll {
+  font-variant-numeric: tabular-nums;
+}
+
+.oxsy-roll-cell {
+  position: relative;
+  display: inline-block;
+  overflow: hidden;
+  vertical-align: baseline;
+  white-space: pre;
+}
+
+.oxsy-roll-in {
+  display: inline-block;
+  animation: oxsy-roll-in 260ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+/* Icon swap cross-morph (scale 0.65 <-> 1 + opacity, no blur on hot paths) */
+@keyframes oxsy-icon-in {
+  from {
+    opacity: 0;
+    transform: scale(0.65);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.oxsy-icon-host {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.oxsy-icon-in {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  animation: oxsy-icon-in 260ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+/* Radix Collapsible height + fade (Presence keeps closing content mounted until end;
+   no forwards fill so open panels return to auto height for streaming growth). */
+@keyframes oxsy-collapse-open {
+  from {
+    height: 0;
+    opacity: 0;
+  }
+  to {
+    height: var(--radix-collapsible-content-height);
+    opacity: 1;
+  }
+}
+
+@keyframes oxsy-collapse-close {
+  from {
+    height: var(--radix-collapsible-content-height);
+    opacity: 1;
+  }
+  to {
+    height: 0;
+    opacity: 0;
+  }
+}
+
+.oxsy-collapse {
+  overflow: hidden;
+}
+
+.oxsy-collapse[data-state="open"] {
+  animation: oxsy-collapse-open 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.oxsy-collapse[data-state="closed"] {
+  animation: oxsy-collapse-close 160ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+/* Gentle transcript entry for newly created live blocks */
+.oxsy-live-enter {
+  animation: oxsy-block-reveal 280ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+/* Composer flowing border arc while the model is generating (3s linear turn) */
+@property --oxsy-composer-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+@keyframes oxsy-composer-spin {
+  to {
+    --oxsy-composer-angle: 360deg;
+  }
+}
+
+.oxsy-composer-glow {
+  padding: 1px;
+  background-color: var(--border);
+  transition: background-color 150ms ease;
+}
+
+.oxsy-composer-glow:focus-within {
+  background-color: color-mix(in oklab, var(--ring) 45%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 10%, transparent);
+}
+
+.oxsy-composer-glow.is-streaming {
+  background-color: var(--border);
+  background-image: conic-gradient(
+    from var(--oxsy-composer-angle),
+    var(--border) 0%,
+    var(--border) 60%,
+    color-mix(in oklab, var(--primary) 45%, transparent) 72%,
+    var(--primary) 80%,
+    color-mix(in oklab, var(--primary) 45%, transparent) 88%,
+    var(--border) 100%
+  );
+  animation: oxsy-composer-spin 3s linear infinite;
+}
+
+/* Hero & suggestion pill stagger entrance */
+.oxsy-hero-fade {
+  animation: oxsy-fade-only 250ms ease-out backwards;
+}
+
+.oxsy-stagger-pop {
+  animation: oxsy-block-reveal 320ms cubic-bezier(0.23, 1, 0.32, 1) backwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .oxsy-shimmer-text {
+    animation: none;
+    background: none;
+    color: color-mix(in oklab, var(--foreground) 55%, transparent);
+  }
+
+  .oxsy-word,
+  .oxsy-roll-in,
+  .oxsy-icon-in,
+  .oxsy-label-swap,
+  .oxsy-live-enter,
+  .oxsy-stagger-pop {
+    animation: none;
+  }
+
+  .chat-prose.oxsy-streaming > :not(p):not(blockquote):not(ul):not(ol),
+  .chat-prose.oxsy-streaming > ul,
+  .chat-prose.oxsy-streaming > ol {
+    animation: none;
+  }
+
+  .oxsy-user-enter {
+    animation: none;
+  }
+
+  .oxsy-user-bubble.oxsy-user-sheen::after {
+    animation: none;
+    display: none;
+  }
+
+  .oxsy-collapse[data-state="open"],
+  .oxsy-collapse[data-state="closed"] {
+    animation: none;
+  }
+
+  .oxsy-stream-bar,
+  .oxsy-caret {
+    animation: none;
+    opacity: 0.6;
+  }
+
+  .oxsy-composer-glow.is-streaming {
+    animation: none;
+    background-image: none;
+    background-color: color-mix(in oklab, var(--primary) 45%, transparent);
+  }
 }

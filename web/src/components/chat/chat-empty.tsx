@@ -60,16 +60,12 @@ export function ChatEmpty({
   }
 
   return (
-    <div className="flex min-h-full w-full flex-col items-center justify-center px-4 py-10 text-center sm:px-6">
-      <div className="flex w-full max-w-xl flex-col items-center gap-2">
-        <div
-          className="flex size-12 items-center justify-center rounded-2xl text-lg font-semibold text-white shadow-sm"
-          style={{ backgroundColor: projectColorHex(project.color) }}
-          aria-hidden="true"
-        >
-          {projectInitial(project.name)}
+    <div className="oxsy-hero-fade flex min-h-full w-full flex-col items-center justify-center px-4 py-10 text-center sm:px-6">
+      <div className="flex w-full max-w-xl flex-col items-center gap-2.5">
+        <div className="relative flex size-12 items-center justify-center rounded-2xl border border-border/60 bg-muted/40 text-xl font-semibold text-foreground">
+          <span style={{ color: projectColorHex(project.color) }}>{projectInitial(project.name)}</span>
         </div>
-        <span className="mt-1 inline-flex max-w-full items-center gap-1.5 rounded-full border bg-card px-2.5 py-0.5 text-xs font-medium">
+        <span className="mt-1 inline-flex max-w-full items-center gap-1.5 rounded-full border border-border/50 bg-muted/30 px-2.5 py-0.5 text-xs font-medium">
           <span className="text-[10px] font-normal tracking-wide text-muted-foreground uppercase">当前项目</span>
           <span
             className="size-2 shrink-0 rounded-full"
@@ -84,12 +80,12 @@ export function ChatEmpty({
             "读写文件、执行 Shell 命令、检索代码，也可以调度子 Agent 与技能，帮你把任务一步步做完。"}
         </p>
         {project.cwd ? (
-          <p className="max-w-md truncate font-mono text-[11px] text-muted-foreground/80" title={project.cwd}>
+          <p className="max-w-md truncate font-mono text-[11px] text-muted-foreground/75" title={project.cwd}>
             工作目录：{project.cwd}
           </p>
         ) : null}
         <div className="mt-2 flex w-full max-w-md flex-col items-center gap-1.5">
-          <fieldset className="inline-flex items-center rounded-lg border bg-card p-0.5 shadow-xs">
+          <fieldset className="inline-flex items-center rounded-full border border-border/60 bg-muted/30 p-0.5">
             <legend className="sr-only">新建会话模式</legend>
             {availableModes.map((mode) => {
               const selected = engagementMode === mode;
@@ -103,7 +99,7 @@ export function ChatEmpty({
                   data-testid={`engagement-mode-option-${mode}`}
                   onClick={() => onEngagementModeChange?.(mode)}
                   className={cn(
-                    "inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50",
+                    "inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-medium transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50",
                     selected
                       ? engagementModeBadgeClass(mode)
                       : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
@@ -118,20 +114,19 @@ export function ChatEmpty({
             {engagementModeDescription(engagementMode)}
           </p>
         </div>
-        <div className="mt-3 grid w-full grid-cols-1 gap-2.5 sm:grid-cols-2">
-          {SUGGESTIONS.map(({ icon: Icon, text }) => (
+        <div className="mt-4 flex max-w-lg flex-wrap items-center justify-center gap-2">
+          {SUGGESTIONS.map(({ icon: Icon, text }, i) => (
             <button
               key={text}
               type="button"
               disabled={disabled}
               onClick={() => onPick(text)}
-              className="group flex items-center gap-3 rounded-xl border bg-card px-3.5 py-3 text-left text-sm text-foreground shadow-xs transition-colors outline-none hover:bg-accent/60 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50"
+              style={{ animationDelay: `${140 + i * 70}ms` }}
+              className="oxsy-stagger-pop group inline-flex items-center gap-2 rounded-full border border-border/50 bg-muted/40 px-3.5 py-2 text-xs text-foreground/85 transition-all duration-200 ease-out outline-none hover:-translate-y-0.5 hover:border-border hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40 disabled:pointer-events-none disabled:opacity-50"
             >
-              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground transition-colors group-hover:text-foreground">
-                <Icon className="size-4" />
-              </span>
-              <span className="min-w-0 flex-1 leading-snug font-medium">{text}</span>
-              <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground/40 transition-all group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-muted-foreground" />
+              <Icon className="size-3.5 shrink-0 text-muted-foreground transition-colors group-hover:text-foreground" />
+              <span className="leading-snug font-medium">{text}</span>
+              <ArrowUpRight className="size-3 shrink-0 text-muted-foreground/40 transition-colors group-hover:text-muted-foreground" />
             </button>
           ))}
         </div>

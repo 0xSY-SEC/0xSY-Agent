@@ -3017,18 +3017,30 @@ export function ChatPage() {
                 />
               )}
             </div>
-            {showScrollDown && showTranscript ? (
-              <Button
-                type="button"
-                variant="outline"
-                size="icon-sm"
-                onClick={() => scrollToBottom("smooth")}
-                aria-label="回到底部"
-                title="回到底部"
-                className="absolute right-4 bottom-4 z-10 rounded-full shadow-sm sm:right-6"
-              >
-                <ArrowDown />
-              </Button>
+            {showTranscript ? (
+              <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => scrollToBottom("smooth")}
+                  aria-label="回到底部"
+                  title="回到底部"
+                  aria-hidden={!showScrollDown}
+                  tabIndex={showScrollDown ? 0 : -1}
+                  data-testid="scroll-to-bottom-btn"
+                  className={cn(
+                    "flex size-9 items-center justify-center rounded-full border border-border/70 bg-popover/95 text-foreground/80 shadow-lg transition-all duration-200 ease-out hover:scale-105 hover:text-foreground",
+                    showScrollDown
+                      ? "pointer-events-auto translate-y-0 scale-100 opacity-100"
+                      : "pointer-events-none translate-y-2 scale-95 opacity-0",
+                  )}
+                >
+                  {running ? (
+                    <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <ArrowDown className="size-4" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
             ) : null}
           </div>
 

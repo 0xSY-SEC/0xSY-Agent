@@ -25,10 +25,7 @@ export function ToolScreenshotStrip({ content, nested = false }: { content?: str
 
   return (
     <div
-      className={cn(
-        "flex flex-wrap items-start gap-2 border-t border-border/60 bg-muted/10",
-        nested ? "px-2.5 py-2" : "px-3 py-2.5",
-      )}
+      className={cn("flex flex-wrap items-start gap-2 py-1", nested ? "ml-2 pl-1" : "ml-4 pl-1.5")}
       data-testid="tool-screenshots"
     >
       {visible.map((url) => (

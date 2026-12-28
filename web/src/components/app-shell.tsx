@@ -33,7 +33,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       className="h-svh overflow-hidden"
       style={
         {
-          "--sidebar-width": "16rem",
           "--header-height": "3.5rem",
         } as React.CSSProperties
       }

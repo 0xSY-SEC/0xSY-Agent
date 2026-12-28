@@ -25,6 +25,8 @@ interface NumberInputFieldProps {
   hint?: string;
   error?: string;
   monoFieldName?: string;
+  /** Optional `data-testid` applied to the underlying `<input>`. */
+  testId?: string;
   /** Marks fields that only take effect after restarting `oxsy web`. */
   restartRequired?: boolean;
   onChange: (value: string) => void;
@@ -39,6 +41,7 @@ export function NumberInputField({
   hint,
   error,
   monoFieldName,
+  testId,
   restartRequired = false,
   onChange,
 }: NumberInputFieldProps) {
@@ -56,6 +59,7 @@ export function NumberInputField({
       </div>
       <Input
         id={id}
+        data-testid={testId}
         type="number"
         inputMode="numeric"
         min={min}

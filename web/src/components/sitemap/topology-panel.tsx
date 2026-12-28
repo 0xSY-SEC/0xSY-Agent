@@ -28,12 +28,14 @@ import {
   TOPOLOGY_EDGE_KINDS,
   TOPOLOGY_NODE_KINDS,
   type TopologyEdge,
+  type TopologyEdgeKind,
+  type TopologyEdgeStatus,
   type TopologyNode,
   type TopologyNodeKind,
   topologyStats,
 } from "@/lib/topology";
 import { cn, errorMessage, isAbortError, isRecord } from "@/lib/utils";
-import type { TopologyFlowEdge, TopologyFlowNode, TopologyFlowNodeData } from "./topology-canvas";
+import type { TopologyFlowEdge, TopologyFlowEdgeData, TopologyFlowNode, TopologyFlowNodeData } from "./topology-canvas";
 
 const TopologyCanvas = dynamic(() => import("./topology-canvas"), {
   ssr: false,
@@ -231,6 +233,36 @@ function nodeMatchesSearch(node: TopologyNode, query: string): boolean {
     ...node.tags,
   ];
   return fields.some((field) => typeof field === "string" && field.toLowerCase().includes(query));
+}
+
+const EDGE_KIND_PRIORITY: Record<TopologyEdgeKind, number> = {
+  attack: 0,
+  membership: 1,
+  trust: 2,
+  network: 3,
+  other: 4,
+};
+
+const EDGE_STATUS_PRIORITY: Record<TopologyEdgeStatus, number> = {
+  confirmed: 0,
+  potential: 1,
+  attempted: 2,
+  failed: 3,
+};
+
+const MAX_CANVAS_EDGE_LABEL_CHARS = 18;
+
+/** Lower is more representative: confirmed before tentative, attack before network/other. */
+function edgeStylePriority(edge: TopologyEdge): number {
+  return (EDGE_STATUS_PRIORITY[edge.status] ?? 9) * 10 + (EDGE_KIND_PRIORITY[edge.kind] ?? 9);
+}
+
+function compactEdgeLabel(label: string): string {
+  const trimmed = label.trim().replace(/\s+/g, " ");
+  if (!trimmed) return "";
+  const chars = Array.from(trimmed);
+  if (chars.length <= MAX_CANVAS_EDGE_LABEL_CHARS) return trimmed;
+  return `${chars.slice(0, MAX_CANVAS_EDGE_LABEL_CHARS - 1).join("")}…`;
 }
 
 function DetailField({ label, children }: { label: string; children: React.ReactNode }) {
@@ -569,17 +601,56 @@ export function TopologyPanel({
   }, [visibleNodes, autoPositions, manualPositions, direction, query, matchedIds, selectedNodeId]);
 
   const canvasEdges = React.useMemo<TopologyFlowEdge[]>(() => {
-    return visibleEdges.map((edge) => {
-      const dimmed = query.length > 0 && (!matchedIds.has(edge.from) || !matchedIds.has(edge.to));
-      return {
-        id: `e:${edge.from}->${edge.to}:${edge.label.toLowerCase()}`,
-        source: edge.from,
-        target: edge.to,
-        type: "smoothstep",
-        data: { edge, dimmed },
+    // Merge parallel edges sharing the same directed (from, to) pair into one visual edge.
+    const groups = new Map<string, TopologyEdge[]>();
+    for (const edge of visibleEdges) {
+      const key = `${edge.from}\u0000${edge.to}`;
+      const group = groups.get(key);
+      if (group) group.push(edge);
+      else groups.set(key, [edge]);
+    }
+    const labelById = new Map(visibleNodes.map((node) => [node.id, node.label]));
+    const selectionActive = selectedNodeId !== null && visibleNodeIds.has(selectedNodeId);
+    const out: TopologyFlowEdge[] = [];
+    for (const group of groups.values()) {
+      // Primary edge drives the visual style; Array.prototype.sort is stable so ties keep original order.
+      const merged = [...group].sort((a, b) => edgeStylePriority(a) - edgeStylePriority(b));
+      const primary = merged[0];
+      if (!primary) continue;
+      const { from, to } = primary;
+      const kindMeta = EDGE_KIND_META[primary.kind] ?? EDGE_KIND_META.other;
+      const label =
+        merged.length > 1 ? `${kindMeta.label} ×${merged.length}` : compactEdgeLabel(primary.label) || kindMeta.label;
+      const detailLines = merged.map((edge) => {
+        const statusMeta = EDGE_STATUS_META[edge.status] ?? EDGE_STATUS_META.confirmed;
+        const edgeKindMeta = EDGE_KIND_META[edge.kind] ?? EDGE_KIND_META.other;
+        const text = edge.label.trim();
+        const head = `${edgeKindMeta.label} · ${statusMeta.label}${text ? ` · ${text}` : ""}`;
+        const notes = edge.notes?.trim();
+        return notes ? `• ${head}\n  ${notes}` : `• ${head}`;
+      });
+      const tooltip = `${labelById.get(from) ?? from} → ${labelById.get(to) ?? to}\n${detailLines.join("\n")}`;
+      const searchDimmed = query.length > 0 && (!matchedIds.has(from) || !matchedIds.has(to));
+      const highlighted = selectionActive && (from === selectedNodeId || to === selectedNodeId);
+      const dimmed = searchDimmed || (selectionActive && !highlighted);
+      const data: TopologyFlowEdgeData = {
+        edge: primary,
+        edges: merged,
+        label,
+        tooltip,
+        dimmed,
+        highlighted,
       };
-    });
-  }, [visibleEdges, query, matchedIds]);
+      out.push({
+        id: `e:${from}->${to}`,
+        source: from,
+        target: to,
+        type: "topology",
+        data,
+      });
+    }
+    return out;
+  }, [visibleEdges, visibleNodes, query, matchedIds, selectedNodeId, visibleNodeIds]);
 
   const selectedNode = React.useMemo(() => {
     if (!selectedNodeId || !topology) return null;

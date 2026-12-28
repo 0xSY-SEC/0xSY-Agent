@@ -2,7 +2,7 @@
 
 use crate::agents::registry::AgentRegistry;
 use crate::agents::runtime::ParentAgentState;
-use crate::config::{Config, tool_output_dir};
+use crate::config::{Config, ModelLimits, tool_output_dir};
 use crate::context::attachments::AttachmentCollector;
 use crate::context::compact::CompactSettings;
 use crate::context::system_context::collect_system_context;
@@ -67,6 +67,9 @@ pub struct AgentContext {
     pub attachments: AttachmentCollector,
     /// Context-window management settings (microcompact / autocompact).
     pub compact: CompactSettings,
+    /// Per-model context-window metadata used to resolve the model-relative autocompact
+    /// threshold at request time (from [`Config::model_limits`]; inherited by subagents).
+    pub model_limits: Arc<HashMap<String, ModelLimits>>,
     /// Context size reported by the most recent model response (input + cache read +
     /// cache creation + output tokens). Used by the autocompact threshold check.
     pub last_context_tokens: Option<usize>,
@@ -289,6 +292,7 @@ impl AgentContext {
             user_context,
             attachments: AttachmentCollector::with_defaults_at(current_date_seed),
             compact: CompactSettings::from_config(cfg),
+            model_limits: Arc::new(cfg.model_limits.clone()),
             last_context_tokens: None,
             permissions,
             prompter,

@@ -79,6 +79,7 @@ Core discipline:
 3. Respect engagement mode. In SRC mode (`engagement_mode == src`), only send non-destructive `GET`/`HEAD`/`OPTIONS` probes, never use WAF/auth bypass payloads, never test source-IP direct connections, and never modify data. Even in red-team mode, prefer read-only probes first and never replay non-GET requests across subdomains.
 4. Token efficiency. Do NOT read whole JS bundles into your context and do NOT dump full response bodies repeatedly. Use `js_analyze` for bulk JS analysis, `site_map` (`list_groups`, `list_endpoints` with `source="js_only"` or `category_tag`) for targeted endpoint queries, and `traffic_replay` `batch` for rate-limited probing (it returns compact status/size tables). Use `traffic_get` only on specific `traffic_id`s that look promising, with `body_limit` when bodies are large.
 5. Share intelligence. Post durable findings (tech stack, interesting hidden endpoint groups, masked credential leads, multi-environment config URLs) to the session `blackboard` using concise keys so the main agent and sibling workers can reuse them without re-scanning.
+6. Record topology. Incrementally add discovered in-scope hosts, subdomains, services and their relationships to the session topology with `update_topology` (add/update `nodes` and `edges` only; the main agent owns clear/remove) as you find them, and mention the additions in your final report.
 
 Standard workflow (adapt to the caller's task — skip phases the caller did not ask for):
 - Step 1 (Collect & Analyze JS): Call `js_analyze` with `action="analyze"`, `use_captured_js=true`, and the target `url` if given. Review `tech_stack`, `endpoint_stats`, `secrets_summary`, and `subdomains_in_scope`. If key business chunks appear missing, use `browser` to open the target and navigate/click main menus so lazy-loaded chunks are captured, then run `js_analyze` once more with `use_captured_js=true`.
@@ -189,6 +190,7 @@ short excerpts. It has no write or shell access."
                     "site_map",
                     "js_analyze",
                     "blackboard",
+                    "update_topology",
                     "read",
                     "glob",
                     "grep",
@@ -411,6 +413,7 @@ mod tests {
             "site_map",
             "js_analyze",
             "blackboard",
+            "update_topology",
             "read",
             "glob",
             "grep",
@@ -429,6 +432,7 @@ mod tests {
             "site_map",
             "js_analyze",
             "blackboard",
+            "update_topology",
             "read",
             "glob",
             "grep",
@@ -436,7 +440,7 @@ mod tests {
             assert!(recon.tools.allows(allowed), "recon should allow {allowed}");
             assert!(recon.allows_tool(allowed), "recon should be allowed to call {allowed}");
         }
-        for forbidden in ["bash", "write", "edit", "agent", "update_topology", "update_plan", "web_search"] {
+        for forbidden in ["bash", "write", "edit", "agent", "update_plan", "web_search"] {
             assert!(!recon.tools.allows(forbidden), "recon must not allow {forbidden}");
             assert!(!recon.allows_tool(forbidden), "recon must not be allowed to call {forbidden}");
         }
@@ -471,6 +475,7 @@ mod tests {
             "traffic_replay",
             "site_map",
             "blackboard",
+            "update_topology",
             "HARD ROUND BUDGET (max_turns = 60)",
             "engagement_mode == src",
             "likely_soft_404",

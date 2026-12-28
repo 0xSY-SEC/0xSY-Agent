@@ -1,7 +1,9 @@
-//! `update_topology` — the main agent's incremental network/attack topology graph (rendered in
+//! `update_topology` — the session's incremental network/attack topology graph (rendered in
 //! the Web console's "网络拓扑" view inside the Path Map panel).
 //!
-//! The tool merges the model-supplied nodes/edges into the persisted session topology, emits
+//! Any agent (including subagents) may add/update the title, nodes and edges; only the main
+//! agent may clear the graph or remove entries. The tool merges the model-supplied nodes/edges
+//! into the persisted session topology under a per-session lock, emits
 //! [`AgentEvent::TopologyUpdate`] on the current run's event channel (the Web runner persists it
 //! and publishes a `topology` session SSE event), and echoes a compact node/edge summary back to
 //! the model.
@@ -18,7 +20,8 @@ pub const UPDATE_TOPOLOGY_TOOL_NAME: &str = "update_topology";
 
 const MAX_OUTPUT_CHARS: usize = 12_000;
 
-/// Built-in `update_topology` tool. Main agent only.
+/// Built-in `update_topology` tool. Shared by the main agent and subagents (subagents may only
+/// add/update the title, nodes and edges; clear/remove is main-agent only).
 pub struct UpdateTopologyTool;
 
 impl UpdateTopologyTool {
@@ -138,6 +141,46 @@ fn format_topology_result(topology: &SessionTopology) -> String {
     format!("{prefix}{truncated}{marker}{hint}")
 }
 
+/// Load → merge → persist one `update_topology` input. The caller holds the per-session
+/// topology lock around this function when the session topology is persisted, so parallel
+/// subagents cannot lose each other's updates. Emits [`AgentEvent::TopologyUpdate`] only after
+/// the persisted state changed successfully.
+fn apply_topology_update(
+    input: &Value,
+    ctx: &ToolContext,
+    target: Option<&(PathBuf, String)>,
+) -> Result<(SessionTopology, bool), ToolResult> {
+    let existing = target
+        .and_then(|(dir, session_id)| topology::load_topology(dir, session_id));
+    let parsed = match topology::parse_topology_input(input, existing.as_ref()) {
+        Ok(topology) => topology,
+        Err(err) => return Err(ToolResult::error(format!("invalid topology: {err}"))),
+    };
+    let empty = parsed.nodes.is_empty() && parsed.edges.is_empty();
+
+    if let Some((dir, session_id)) = target {
+        let result = if empty {
+            topology::delete_topology(dir, session_id)
+        } else {
+            topology::save_topology(dir, session_id, &parsed)
+        };
+        if let Err(err) = result {
+            tracing::warn!(
+                session_id = %session_id,
+                %err,
+                "failed to persist session topology"
+            );
+            return Err(ToolResult::error(format!(
+                "failed to persist session topology: {err}"
+            )));
+        }
+    }
+    if let Some(tx) = &ctx.subagent_event_tx {
+        let _ = tx.send(AgentEvent::TopologyUpdate { topology: parsed.clone() });
+    }
+    Ok((parsed, empty))
+}
+
 #[async_trait]
 impl Tool for UpdateTopologyTool {
     fn name(&self) -> &str {
@@ -145,7 +188,7 @@ impl Tool for UpdateTopologyTool {
     }
 
     fn description(&self) -> &str {
-        "Maintain the network/attack topology graph shown to the user in the Path Map's 网络拓扑 view. Use it throughout reconnaissance and exploitation in internal/Active Directory engagements: record domains, domain controllers (DC), hosts, networks/subnets, users, groups, credentials (hashes/tickets/ccache), vulnerabilities, flags and the relationships or attack edges between them (e.g. WriteOwner, WriteDACL, GenericWrite, AS-REP roasting, Kerberoasting, RBCD, S4U2Proxy, SMB/WinRM/LDAP access, group membership, trusts). Calls are incremental: send only new or changed nodes and edges. Nodes are upserted by stable `id` (only explicitly provided fields change); edges are upserted by (`from`, `to`, `label`) and accept node ids, labels, hostnames or IPs as endpoints. Update promptly when you discover a new host, account, credential, privilege or attack path. Use `remove_nodes` / `remove_edges` to correct mistakes and `clear: true` to reset the graph for a new target. Main agent only — subagents should report hosts/edges to the parent instead."
+        "Maintain the network/attack topology graph shown to the user in the Path Map's 网络拓扑 view. Use it throughout reconnaissance and exploitation in internal/Active Directory engagements: record domains, domain controllers (DC), hosts, networks/subnets, users, groups, credentials (hashes/tickets/ccache), vulnerabilities, flags and the relationships or attack edges between them (e.g. WriteOwner, WriteDACL, GenericWrite, AS-REP roasting, Kerberoasting, RBCD, S4U2Proxy, SMB/WinRM/LDAP access, group membership, trusts). Calls are incremental: send only new or changed nodes and edges. Nodes are upserted by stable `id` (only explicitly provided fields change); edges are upserted by (`from`, `to`, `label`) and accept node ids, labels, hostnames or IPs as endpoints. Update promptly when you discover a new host, subnet, domain, account, credential, vulnerability, privilege or attack path. Any agent (including subagents) should call it incrementally when discovering hosts, subnets, credentials, vulnerabilities or attack edges; only the main agent may use `remove_nodes` / `remove_edges` to correct mistakes or `clear: true` to reset the graph for a new target (subagents may only add/update `title`, `nodes` and `edges`)."
     }
 
     fn input_schema(&self) -> Value {
@@ -296,54 +339,45 @@ impl Tool for UpdateTopologyTool {
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        // The topology belongs to the main agent. Subagents (including forked ones that inherit
-        // the parent's tool registry) report hosts/edges to their parent instead.
+        // Any agent may add/update the topology; only the main agent may clear or remove
+        // entries. Subagents (including forked ones) are detected by their agent depth or
+        // caller id.
         let depth = ctx
             .parent_agent
             .as_ref()
             .map(|parent| parent.agent_depth)
             .unwrap_or(0);
-        let caller_is_main = ctx
-            .caller_id
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(|id| id.is_empty() || id == "main");
-        if depth > 0 || !caller_is_main {
-            return Ok(ToolResult::error(
-                "`update_topology` is only available to the main agent; subagents should report hosts/edges to the parent instead.",
-            ));
+        let caller_is_main = depth == 0
+            && ctx
+                .caller_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|id| id.is_empty() || id == "main");
+        if !caller_is_main {
+            let destructive = input
+                .get("clear")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || input.get("remove_nodes").is_some_and(|value| !value.is_null())
+                || input.get("remove_edges").is_some_and(|value| !value.is_null());
+            if destructive {
+                return Ok(ToolResult::error(
+                    "subagents may only add or update nodes and edges (`title`, `nodes`, `edges`); `clear`, `remove_nodes` and `remove_edges` are reserved for the main agent.",
+                ));
+            }
         }
 
         let target = persistence_target(ctx);
-        let existing = target
-            .as_ref()
-            .and_then(|(dir, session_id)| topology::load_topology(dir, session_id));
-        let parsed = match topology::parse_topology_input(&input, existing.as_ref()) {
-            Ok(topology) => topology,
-            Err(err) => return Ok(ToolResult::error(format!("invalid topology: {err}"))),
+        let result = match &target {
+            Some((dir, session_id)) => topology::with_session_topology_lock(dir, session_id, || {
+                apply_topology_update(&input, ctx, target.as_ref())
+            }),
+            None => apply_topology_update(&input, ctx, None),
         };
-        let empty = parsed.nodes.is_empty() && parsed.edges.is_empty();
-
-        if let Some((dir, session_id)) = &target {
-            let result = if empty {
-                topology::delete_topology(dir, session_id)
-            } else {
-                topology::save_topology(dir, session_id, &parsed)
-            };
-            if let Err(err) = result {
-                tracing::warn!(
-                    session_id = %session_id,
-                    %err,
-                    "failed to persist session topology"
-                );
-                return Ok(ToolResult::error(format!(
-                    "failed to persist session topology: {err}"
-                )));
-            }
-        }
-        if let Some(tx) = &ctx.subagent_event_tx {
-            let _ = tx.send(AgentEvent::TopologyUpdate { topology: parsed.clone() });
-        }
+        let (parsed, empty) = match result {
+            Ok(value) => value,
+            Err(error) => return Ok(error),
+        };
 
         if empty {
             return Ok(ToolResult::ok("网络拓扑已清空。").with_summary("网络拓扑已清空"));
@@ -421,7 +455,9 @@ mod tests {
         assert!(!tool.should_defer());
         assert!(tool.description().contains("WriteOwner"));
         assert!(tool.description().contains("S4U2Proxy"));
-        assert!(tool.description().contains("Main agent only"));
+        assert!(tool.description().contains("including subagents"));
+        assert!(tool.description().contains("only the main agent may"));
+        assert!(!tool.description().contains("Main agent only"));
         assert!(!tool.description().contains("update_plan"));
 
         let schema = tool.input_schema();
@@ -517,7 +553,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_topology_rejects_invalid_input_and_subagents() {
+    async fn update_topology_rejects_invalid_input_and_subagent_clear_or_remove() {
         let tool = UpdateTopologyTool::new();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let result = tool
@@ -532,32 +568,205 @@ mod tests {
         assert!(result.content.contains("unknown node `ghost`"));
         assert!(rx.try_recv().is_err());
 
-        // Subagent caller id -> rejected, no event.
-        let result = tool
-            .call(
-                json!({"nodes": [{"id": "a"}]}),
-                &base_ctx(Some("a123456"), Some(tx.clone()), None),
-            )
-            .await
-            .unwrap();
-        assert!(result.is_error);
-        assert!(result.content.contains("only available to the main agent"));
-        assert!(result.content.contains("report hosts/edges to the parent"));
-        assert!(rx.try_recv().is_err());
+        // Subagents may add/update nodes and edges, but clear/remove is main-agent only.
+        for input in [
+            json!({"clear": true}),
+            json!({"remove_nodes": ["a"]}),
+            json!({"remove_edges": [{"from": "a", "to": "a"}]}),
+        ] {
+            let result = tool
+                .call(input, &base_ctx(Some("a123456"), Some(tx.clone()), None))
+                .await
+                .unwrap();
+            assert!(result.is_error, "{}", result.content);
+            assert!(
+                result.content.contains("subagents may only add or update nodes and edges"),
+                "{}",
+                result.content
+            );
+            assert!(result.content.contains("reserved for the main agent"), "{}", result.content);
+            assert!(rx.try_recv().is_err(), "rejected subagent calls must not emit events");
+        }
 
-        // Depth > 0 -> rejected even with caller id "main".
+        // Depth > 0 is a subagent even when the caller id says "main": adding works, clearing is
+        // rejected and leaves the persisted graph untouched.
         let dir = TempDir::new("topology-subagent");
         let depth_parent = parent_state(dir.path(), "sess-1", 1);
         let result = tool
             .call(
-                json!({"nodes": [{"id": "a"}]}),
+                json!({"nodes": [{"id": "a", "label": "A", "kind": "host"}]}),
+                &base_ctx(Some("main"), Some(tx.clone()), Some(Arc::clone(&depth_parent))),
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("- [host/unknown] A (a)"));
+        match rx.try_recv().expect("subagent topology event") {
+            AgentEvent::TopologyUpdate { topology } => {
+                assert_eq!(topology.nodes.len(), 1);
+                assert_eq!(topology.nodes[0].id, "a");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let stored = topology::load_topology(&dir.path().join("sessions"), "sess-1")
+            .expect("subagent topology persisted");
+        assert_eq!(stored.nodes.len(), 1);
+
+        let result = tool
+            .call(
+                json!({"clear": true}),
                 &base_ctx(Some("main"), Some(tx), Some(depth_parent)),
             )
             .await
             .unwrap();
         assert!(result.is_error);
-        assert!(result.content.contains("only available to the main agent"));
+        assert!(result.content.contains("reserved for the main agent"), "{}", result.content);
         assert!(rx.try_recv().is_err());
+        assert!(
+            topology::load_topology(&dir.path().join("sessions"), "sess-1").is_some(),
+            "rejected clear must not delete the persisted topology"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_topology_subagent_can_add_nodes_and_edges() {
+        let dir = TempDir::new("topology-subagent-add");
+        let parent = parent_state(dir.path(), "sess-sub", 1);
+        let tool = UpdateTopologyTool::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let result = tool
+            .call(
+                json!({
+                    "title": "sec.lab",
+                    "nodes": [
+                        {"id": "host:web01", "label": "WEB01", "kind": "host", "ip": "10.0.0.5", "status": "discovered"},
+                        {"id": "cred:web01", "label": "WEB01 admin hash", "kind": "credential"}
+                    ],
+                    "edges": [
+                        {"from": "host:web01", "to": "cred:web01", "label": "dump-lsass", "kind": "attack"}
+                    ]
+                }),
+                &base_ctx(Some("a123456"), Some(tx), Some(Arc::clone(&parent))),
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("网络拓扑已更新（共 2 个节点，1 条关系）："));
+        match rx.try_recv().expect("subagent topology event") {
+            AgentEvent::TopologyUpdate { topology } => {
+                assert_eq!(topology.title.as_deref(), Some("sec.lab"));
+                assert_eq!(topology.nodes.len(), 2);
+                assert_eq!(topology.edges.len(), 1);
+                assert_eq!(topology.edges[0].from, "host:web01");
+                assert_eq!(topology.edges[0].to, "cred:web01");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let stored = topology::load_topology(&dir.path().join("sessions"), "sess-sub")
+            .expect("subagent topology persisted");
+        assert_eq!(stored.title.as_deref(), Some("sec.lab"));
+        assert_eq!(stored.nodes.len(), 2);
+        assert_eq!(stored.edges.len(), 1);
+
+        // Incremental subagent upsert loads the persisted graph and keeps omitted fields.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let result = tool
+            .call(
+                json!({"nodes": [{"id": "host:web01", "status": "compromised"}]}),
+                &base_ctx(Some("a123456"), Some(tx), Some(parent)),
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        let stored = topology::load_topology(&dir.path().join("sessions"), "sess-sub").unwrap();
+        assert_eq!(stored.nodes.len(), 2);
+        let web01 = stored.nodes.iter().find(|node| node.id == "host:web01").unwrap();
+        assert_eq!(web01.status, topology::TopologyNodeStatus::Compromised);
+        assert_eq!(web01.ip.as_deref(), Some("10.0.0.5"));
+        match rx.try_recv().expect("subagent update event") {
+            AgentEvent::TopologyUpdate { topology } => assert_eq!(topology.nodes.len(), 2),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Caller-id-only subagents (no parent snapshot) can also add nodes and emit events.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let result = tool
+            .call(
+                json!({"nodes": [{"id": "b", "label": "B", "kind": "host"}]}),
+                &base_ctx(Some("a123456"), Some(tx), None),
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        match rx.try_recv().expect("caller-id subagent event") {
+            AgentEvent::TopologyUpdate { topology } => {
+                assert_eq!(topology.nodes.len(), 1);
+                assert_eq!(topology.nodes[0].id, "b");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn update_topology_concurrent_subagent_updates_do_not_lose_nodes() {
+        let dir = TempDir::new("topology-concurrent");
+        let parent = parent_state(dir.path(), "sess-concurrent", 1);
+        let tool = Arc::new(UpdateTopologyTool::new());
+        let workers = 16usize;
+        let mut handles = Vec::new();
+        for index in 0..workers {
+            let tool = Arc::clone(&tool);
+            let parent = Arc::clone(&parent);
+            handles.push(tokio::spawn(async move {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let caller = format!("a-worker-{index}");
+                let ctx = base_ctx(Some(&caller), Some(tx), Some(parent));
+                let result = tool
+                    .call(
+                        json!({
+                            "nodes": [
+                                {"id": format!("host:{index}"), "label": format!("HOST{index}"), "kind": "host"},
+                                {"id": format!("cred:{index}"), "label": format!("CRED{index}"), "kind": "credential"}
+                            ],
+                            "edges": [
+                                {"from": format!("host:{index}"), "to": format!("cred:{index}"), "label": "owns"}
+                            ]
+                        }),
+                        &ctx,
+                    )
+                    .await
+                    .unwrap();
+                assert!(!result.is_error, "{}", result.content);
+                match rx.try_recv().expect("subagent event") {
+                    AgentEvent::TopologyUpdate { topology } => {
+                        assert!(topology.nodes.len() >= 2);
+                        assert!(topology.edges.len() >= 1);
+                        assert!(topology.nodes.iter().any(|node| node.id == format!("host:{index}")));
+                        assert!(topology.nodes.iter().any(|node| node.id == format!("cred:{index}")));
+                    }
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("concurrent worker task");
+        }
+        let stored = topology::load_topology(&dir.path().join("sessions"), "sess-concurrent")
+            .expect("concurrent topology persisted");
+        assert_eq!(
+            stored.nodes.len(),
+            workers * 2,
+            "concurrent subagent updates must not lose nodes"
+        );
+        assert_eq!(
+            stored.edges.len(),
+            workers,
+            "concurrent subagent updates must not lose edges"
+        );
+        for index in 0..workers {
+            assert!(stored.nodes.iter().any(|node| node.id == format!("host:{index}")));
+            assert!(stored.nodes.iter().any(|node| node.id == format!("cred:{index}")));
+        }
     }
 
     #[tokio::test]

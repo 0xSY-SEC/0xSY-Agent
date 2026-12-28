@@ -31,6 +31,26 @@ const SIDEBAR_WIDTH = "16rem"
 const SIDEBAR_WIDTH_MOBILE = "18rem"
 const SIDEBAR_WIDTH_ICON = "3rem"
 const SIDEBAR_KEYBOARD_SHORTCUT = "b"
+const SIDEBAR_WIDTH_DEFAULT_PX = 256
+const SIDEBAR_WIDTH_MIN_PX = 200
+const SIDEBAR_WIDTH_MAX_PX = 480
+const SIDEBAR_WIDTH_STORAGE_KEY = "oxsy.sidebar.width"
+const SIDEBAR_RESIZE_THRESHOLD_PX = 4
+
+function clampSidebarWidthPx(width: number): number {
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1440
+  const maxAllowed = Math.max(
+    SIDEBAR_WIDTH_MIN_PX,
+    Math.min(SIDEBAR_WIDTH_MAX_PX, Math.floor(vw * 0.4)),
+  )
+  return Math.min(maxAllowed, Math.max(SIDEBAR_WIDTH_MIN_PX, Math.round(width)))
+}
+
+function readSidebarCssWidth(wrapper: HTMLElement): number {
+  const raw = window.getComputedStyle(wrapper).getPropertyValue("--sidebar-width")
+  const parsed = Number.parseFloat(raw)
+  return Number.isFinite(parsed) ? parsed : SIDEBAR_WIDTH_DEFAULT_PX
+}
 
 type SidebarContextProps = {
   state: "expanded" | "collapsed"
@@ -109,6 +129,40 @@ function SidebarProvider({
     return () => window.removeEventListener("keydown", handleKeyDown)
   }, [toggleSidebar])
 
+  const wrapperRef = React.useRef<HTMLDivElement>(null)
+
+  // Restore persisted desktop width after mount (keeps SSR / first client render on 16rem).
+  // Width changes are applied directly to the wrapper CSS variable so dragging never re-renders
+  // the chat tree on every pointer frame.
+  React.useEffect(() => {
+    const applyStoredWidth = () => {
+      const wrapper = wrapperRef.current
+      if (!wrapper) return
+      let width = SIDEBAR_WIDTH_DEFAULT_PX
+      try {
+        const saved = window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY)
+        if (saved !== null) {
+          const parsed = Number(saved)
+          if (Number.isFinite(parsed) && parsed > 0) width = parsed
+        }
+      } catch {
+        // localStorage unavailable — fall back to default width.
+      }
+      width = clampSidebarWidthPx(width)
+      wrapper.style.setProperty("--sidebar-width", `${width}px`)
+    }
+    applyStoredWidth()
+
+    const handleResize = () => {
+      const wrapper = wrapperRef.current
+      if (!wrapper) return
+      const next = clampSidebarWidthPx(readSidebarCssWidth(wrapper))
+      wrapper.style.setProperty("--sidebar-width", `${next}px`)
+    }
+    window.addEventListener("resize", handleResize)
+    return () => window.removeEventListener("resize", handleResize)
+  }, [])
+
   // We add a state so that we can do data-state="expanded" or "collapsed".
   // This makes it easier to style the sidebar with Tailwind classes.
   const state = open ? "expanded" : "collapsed"
@@ -130,6 +184,7 @@ function SidebarProvider({
     <SidebarContext.Provider value={contextValue}>
       <TooltipProvider delayDuration={0}>
         <div
+          ref={wrapperRef}
           data-slot="sidebar-wrapper"
           style={
             {
@@ -279,20 +334,126 @@ function SidebarTrigger({
   )
 }
 
-function SidebarRail({ className, ...props }: React.ComponentProps<"button">) {
-  const { toggleSidebar } = useSidebar()
+function SidebarRail({ className, onClick, ...props }: React.ComponentProps<"button">) {
+  const { isMobile, state, toggleSidebar } = useSidebar()
+  const railRef = React.useRef<HTMLButtonElement>(null)
+  const suppressClickRef = React.useRef(false)
+  const cleanupDragRef = React.useRef<(() => void) | null>(null)
+
+  React.useEffect(() => {
+    return () => cleanupDragRef.current?.()
+  }, [])
+
+  const startResize = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (event.button !== 0 || isMobile || state !== "expanded") return
+    const rail = railRef.current
+    const wrapper = rail?.closest<HTMLElement>('[data-slot="sidebar-wrapper"]')
+    if (!rail || !wrapper) return
+    // Prevent native HTML5 link drag (would otherwise fire pointercancel mid-resize).
+    event.preventDefault()
+
+    try {
+      rail.setPointerCapture(event.pointerId)
+    } catch {
+      // Pointer capture unsupported for this pointer — window listeners still track it.
+    }
+
+    const container = rail.closest<HTMLElement>('[data-slot="sidebar"]')
+    const isRight = container?.getAttribute("data-side") === "right"
+    const direction = isRight ? -1 : 1
+    const pointerId = event.pointerId
+    const startX = event.clientX
+    const startWidth = readSidebarCssWidth(wrapper)
+    let moved = false
+    const prevBodyCursor = document.body.style.cursor
+    const prevBodyUserSelect = document.body.style.userSelect
+    document.body.style.userSelect = "none"
+
+    const armSuppressClick = () => {
+      suppressClickRef.current = true
+      window.setTimeout(() => {
+        suppressClickRef.current = false
+      }, 100)
+    }
+
+    const onMove = (ev: PointerEvent) => {
+      ev.preventDefault()
+      const dx = ev.clientX - startX
+      if (!moved && Math.abs(dx) < SIDEBAR_RESIZE_THRESHOLD_PX) return
+      if (!moved) {
+        moved = true
+        wrapper.dataset.sidebarResizing = "true"
+        document.body.style.cursor = "col-resize"
+      }
+      const next = clampSidebarWidthPx(startWidth + dx * direction)
+      wrapper.style.setProperty("--sidebar-width", `${next}px`)
+    }
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove)
+      window.removeEventListener("pointerup", onEnd)
+      window.removeEventListener("pointercancel", onEnd)
+      // Flush any last width before re-enabling transitions so the panel never slides after release.
+      if (moved) void wrapper.offsetWidth
+      delete wrapper.dataset.sidebarResizing
+      document.body.style.cursor = prevBodyCursor
+      document.body.style.userSelect = prevBodyUserSelect
+      try {
+        if (rail.hasPointerCapture(pointerId)) rail.releasePointerCapture(pointerId)
+      } catch {
+        // Ignore capture release errors when pointer already left.
+      }
+      cleanupDragRef.current = null
+    }
+
+    const onEnd = (ev: PointerEvent) => {
+      cleanup()
+      // Swallow the synthetic click (if any) so click handling never double-fires.
+      armSuppressClick()
+      if (ev.type === "pointercancel") return
+      if (moved) {
+        try {
+          window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(readSidebarCssWidth(wrapper)))
+        } catch {
+          // Ignore storage write failures (private mode / quota).
+        }
+      } else {
+        // Plain click without drag: toggle sidebar directly (pointerdown was defaultPrevented).
+        toggleSidebar()
+      }
+    }
+
+    window.addEventListener("pointermove", onMove)
+    window.addEventListener("pointerup", onEnd)
+    window.addEventListener("pointercancel", onEnd)
+    cleanupDragRef.current = cleanup
+  }
+
+  const handleClick = (event: React.MouseEvent<HTMLButtonElement>) => {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false
+      event.preventDefault()
+      return
+    }
+    onClick?.(event)
+    if (!event.defaultPrevented) toggleSidebar()
+  }
 
   return (
     <button
+      ref={railRef}
+      type="button"
       data-sidebar="rail"
       data-slot="sidebar-rail"
       aria-label="Toggle Sidebar"
       tabIndex={-1}
-      onClick={toggleSidebar}
-      title="Toggle Sidebar"
+      onPointerDown={startResize}
+      onDragStart={(event) => event.preventDefault()}
+      onClick={handleClick}
+      title="拖动调整侧栏宽度 · 点击收起 / 展开侧栏"
       className={cn(
-        "absolute inset-y-0 z-20 hidden w-4 -translate-x-1/2 transition-all ease-linear group-data-[side=left]:-right-4 group-data-[side=right]:left-0 after:absolute after:inset-y-0 after:left-1/2 after:w-[2px] hover:after:bg-sidebar-border sm:flex",
-        "in-data-[side=left]:cursor-w-resize in-data-[side=right]:cursor-e-resize",
+        "absolute inset-y-0 z-20 hidden w-4 -translate-x-1/2 touch-none transition-all ease-linear group-data-[side=left]:-right-4 group-data-[side=right]:left-0 after:absolute after:inset-y-0 after:left-1/2 after:w-[2px] hover:after:bg-sidebar-border sm:flex",
+        "in-data-[side=left]:cursor-col-resize in-data-[side=right]:cursor-col-resize",
         "[[data-side=left][data-state=collapsed]_&]:cursor-e-resize [[data-side=right][data-state=collapsed]_&]:cursor-w-resize",
         "group-data-[collapsible=offcanvas]:translate-x-0 group-data-[collapsible=offcanvas]:after:left-full hover:group-data-[collapsible=offcanvas]:bg-sidebar",
         "[[data-side=left][data-collapsible=offcanvas]_&]:-right-2",

@@ -12,7 +12,10 @@ use oxsy_agent::config::{Config, tool_output_dir};
 use oxsy_agent::core::AgentContext;
 use oxsy_agent::engagement::EngagementMode;
 use oxsy_agent::mcp::{McpManager, apply_instructions, register_mcp_tools};
-use oxsy_agent::providers::{LlmProvider, build_llm_client_for_config};
+use oxsy_agent::providers::{
+    LlmProvider, ProviderKind, build_llm_client_for_config, fetch_model_catalog,
+    merge_catalog_model_limits, provider_kind_for_config,
+};
 use oxsy_agent::session;
 use oxsy_agent::tools::{builtin_tools, prune_tool_outputs, ToolRegistry};
 use oxsy_agent::web::{self, WebArgs};
@@ -168,6 +171,19 @@ async fn main() -> ExitCode {
         && let Some(meta) = oxsy_agent::session_meta::load(&session_dir, session_id)
     {
         config.engagement_mode = meta.engagement_mode;
+    }
+
+    // CLI (non-web) startup: best-effort merge of the gateway model catalog's context-window
+    // metadata into `config.model_limits` (settings overrides win) so autocompact resolves a
+    // model-relative threshold for catalog models. `oxsy web` performs the same merge inside
+    // `run_web`; the OpenAI-compatible provider has no gateway catalog here.
+    if !is_web && provider_kind_for_config(&config) != ProviderKind::OpenAI {
+        match fetch_model_catalog(&config).await {
+            Ok(models) => merge_catalog_model_limits(&mut config.model_limits, &models),
+            Err(err) => {
+                tracing::warn!(%err, "failed to fetch the gateway model catalog; continuing with configured model limits");
+            }
+        }
     }
 
     let llm: Arc<dyn LlmProvider> = match build_llm_client_for_config(&config) {

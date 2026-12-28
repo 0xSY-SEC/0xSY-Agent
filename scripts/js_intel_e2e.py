@@ -7,7 +7,7 @@ ports + local mock target / mock LLM gateway) so the live 18080 service and `~/.
 data are never touched. Python standard library only for the 5 core scenarios; the optional
 "JS 情报" front-end rendering check can use Playwright from `browser/.venv`.
 
-Scenarios (see 攻击面测绘施工方案.md §13 C2 / §14 Definition of Done):
+Scenarios (see docs/plans/攻击面测绘施工方案.md §13 C2 / §14 Definition of Done):
   A. Project scope hard gate: out-of-scope domain (`localhost`) and out-of-scope port are
      rejected with `out of scope` by `browser` / `web_fetch` / `traffic_replay`; in-scope
      `web_fetch` succeeds; the out-of-scope server receives zero requests.

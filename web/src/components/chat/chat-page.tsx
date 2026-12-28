@@ -152,6 +152,13 @@ const AUTO_CONTINUE_COUNTDOWN_SECONDS = 8;
 /** Max auto-continue attempts allowed for the same interruption before staying manual. */
 const AUTO_CONTINUE_MAX_ATTEMPTS = 2;
 
+/** Persisted custom width of the docked right panel (px); absent = responsive CSS default. */
+const CHAT_SIDE_PANEL_WIDTH_KEY = "oxsy.chat.sidePanelWidth";
+const CHAT_SIDE_PANEL_MIN_PX = 300;
+const CHAT_SIDE_PANEL_MAX_PX = 960;
+/** Minimum width kept for the center conversation column while resizing the right panel. */
+const CHAT_MAIN_MIN_PX = 360;
+
 /** Time window for coalescing high-frequency streaming deltas into one reducer dispatch. */
 const DELTA_BATCH_WINDOW_MS = 50;
 
@@ -464,6 +471,11 @@ export function ChatPage() {
   const [trafficOpen, setTrafficOpen] = React.useState(false);
   const [filesOpen, setFilesOpen] = React.useState(false);
   const [sideTab, setSideTab] = React.useState<"traffic" | "sitemap" | "blackboard">("traffic");
+  const chatSplitRowRef = React.useRef<HTMLDivElement>(null);
+  const chatSideAsideRef = React.useRef<HTMLElement>(null);
+  const sidePanelDragCleanupRef = React.useRef<(() => void) | null>(null);
+  const [sidePanelWidth, setSidePanelWidth] = React.useState<number | null>(null);
+  const [sidePanelResizing, setSidePanelResizing] = React.useState(false);
   const sitemapUi = useSitemapUi();
   const prevSitemapDockNonceRef = React.useRef<number | null>(null);
   const { entries: trafficEntries, connState: trafficConnState } = useChatTraffic();
@@ -2604,6 +2616,156 @@ export function ChatPage() {
     }
   }, [browserViewOpen]);
 
+  const clampSidePanelWidth = React.useCallback((width: number): number => {
+    const rowWidth = chatSplitRowRef.current?.clientWidth ?? (typeof window !== "undefined" ? window.innerWidth : 1440);
+    const maxWidth = Math.max(CHAT_SIDE_PANEL_MIN_PX, Math.min(CHAT_SIDE_PANEL_MAX_PX, rowWidth - CHAT_MAIN_MIN_PX));
+    return Math.round(Math.min(maxWidth, Math.max(CHAT_SIDE_PANEL_MIN_PX, width)));
+  }, []);
+
+  // Restore saved right-panel width after mount (keeps SSR markup on the default classes).
+  React.useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(CHAT_SIDE_PANEL_WIDTH_KEY);
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed > 0) setSidePanelWidth(clampSidePanelWidth(parsed));
+      }
+    } catch {
+      // localStorage unavailable — keep default width.
+    }
+  }, [clampSidePanelWidth]);
+
+  // Re-clamp custom right-panel width whenever the split row shrinks (viewport resize, left
+  // sidebar widened, or sidebar collapsed/expanded) so the center chat never gets crushed.
+  React.useEffect(() => {
+    const row = chatSplitRowRef.current;
+    const onResize = () => {
+      setSidePanelWidth((prev) => (prev === null ? prev : clampSidePanelWidth(prev)));
+    };
+    window.addEventListener("resize", onResize);
+    const observer = typeof ResizeObserver !== "undefined" && row ? new ResizeObserver(onResize) : null;
+    if (row && observer) observer.observe(row);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      observer?.disconnect();
+    };
+  }, [clampSidePanelWidth]);
+
+  React.useEffect(() => {
+    return () => {
+      sidePanelDragCleanupRef.current?.();
+      sidePanelDragCleanupRef.current = null;
+    };
+  }, []);
+
+  const resetSidePanelWidth = React.useCallback(() => {
+    if (chatSideAsideRef.current) chatSideAsideRef.current.style.width = "";
+    setSidePanelWidth(null);
+    try {
+      window.localStorage.removeItem(CHAT_SIDE_PANEL_WIDTH_KEY);
+    } catch {
+      // Ignore storage failures.
+    }
+  }, []);
+
+  const startSidePanelResize = React.useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      sidePanelDragCleanupRef.current?.();
+
+      const aside = chatSideAsideRef.current;
+      const row = chatSplitRowRef.current;
+      const handle = e.currentTarget;
+      const pointerId = e.pointerId;
+      try {
+        handle.setPointerCapture(pointerId);
+      } catch {
+        // Window listeners still track the gesture if pointer capture is unavailable.
+      }
+      const startX = e.clientX;
+      const startWidth = aside ? aside.getBoundingClientRect().width : (sidePanelWidth ?? 420);
+      const prevBodyCursor = document.body.style.cursor;
+      const prevBodyUserSelect = document.body.style.userSelect;
+      let currentWidth = startWidth;
+      let moved = false;
+
+      const cleanup = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onEnd);
+        window.removeEventListener("pointercancel", onEnd);
+        if (row) delete row.dataset.chatPanelResizing;
+        document.body.style.cursor = prevBodyCursor;
+        document.body.style.userSelect = prevBodyUserSelect;
+        try {
+          if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
+        } catch {
+          // Ignore capture release errors.
+        }
+        sidePanelDragCleanupRef.current = null;
+      };
+
+      const onMove = (ev: PointerEvent) => {
+        ev.preventDefault();
+        const next = clampSidePanelWidth(startWidth + (startX - ev.clientX));
+        currentWidth = next;
+        if (!moved) {
+          moved = true;
+          setSidePanelResizing(true);
+          if (row) row.dataset.chatPanelResizing = "true";
+          document.body.style.cursor = "col-resize";
+          document.body.style.userSelect = "none";
+        }
+        // Write width directly to the DOM during the gesture so ChatPage doesn't re-render per frame.
+        if (aside) aside.style.width = `${next}px`;
+      };
+
+      const onEnd = () => {
+        const wasMoved = moved;
+        cleanup();
+        setSidePanelResizing(false);
+        if (!wasMoved) return;
+        setSidePanelWidth(currentWidth);
+        try {
+          window.localStorage.setItem(CHAT_SIDE_PANEL_WIDTH_KEY, String(currentWidth));
+        } catch {
+          // Ignore storage failures.
+        }
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onEnd);
+      window.addEventListener("pointercancel", onEnd);
+      sidePanelDragCleanupRef.current = cleanup;
+    },
+    [clampSidePanelWidth, sidePanelWidth],
+  );
+
+  const handleSidePanelResizeKeyDown = React.useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      const step = e.shiftKey ? 48 : 16;
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        e.preventDefault();
+        const base =
+          sidePanelWidth ?? (chatSideAsideRef.current ? chatSideAsideRef.current.getBoundingClientRect().width : 420);
+        // The dock sits on the right: ArrowLeft widens it, ArrowRight narrows it.
+        const delta = e.key === "ArrowLeft" ? step : -step;
+        const next = clampSidePanelWidth(base + delta);
+        setSidePanelWidth(next);
+        try {
+          window.localStorage.setItem(CHAT_SIDE_PANEL_WIDTH_KEY, String(next));
+        } catch {
+          // Ignore storage failures.
+        }
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        resetSidePanelWidth();
+      }
+    },
+    [clampSidePanelWidth, resetSidePanelWidth, sidePanelWidth],
+  );
+
   const chatSideTabsBar = (
     <div className="flex shrink-0 items-center gap-1 border-b px-2 py-1.5" data-testid="chat-side-tabs">
       <Button
@@ -2691,7 +2853,7 @@ export function ChatPage() {
       ) : null}
       {meta ? (
         <div className="glass-bar flex shrink-0 items-center border-b px-4 py-1.5 md:px-6">
-          <div className="mx-auto flex w-full max-w-3xl items-center gap-2">
+          <div className="chat-measure flex items-center gap-2">
             <ChatModelBadges />
             <ProjectBadge
               project={activeProject}
@@ -2799,7 +2961,7 @@ export function ChatPage() {
         </div>
       ) : null}
 
-      <div className="flex min-h-0 flex-1 flex-row">
+      <div ref={chatSplitRowRef} className="flex min-h-0 flex-1 flex-row">
         <div className="flex min-w-0 flex-1 flex-col">
           <div className="relative min-h-0 flex-1">
             <div ref={scrollRef} onScroll={handleScroll} className="scrollbar-thin h-full overflow-y-auto">
@@ -2871,7 +3033,7 @@ export function ChatPage() {
           </div>
 
           <div className="shrink-0 bg-transparent px-4 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6 md:pb-4">
-            <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
+            <div className="chat-measure flex flex-col gap-2">
               {retryNotice ? (
                 <div
                   className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300"
@@ -3015,13 +3177,47 @@ export function ChatPage() {
         </div>
 
         {trafficOpen && isDesktopSplit ? (
-          <aside
-            className="glass-bar flex min-h-0 w-[400px] shrink-0 flex-col border-l xl:w-[440px] 2xl:w-[460px]"
-            data-testid="chat-traffic-aside"
-          >
-            {chatSideTabsBar}
-            <div className="flex min-h-0 flex-1 flex-col">{chatSidePanelContent}</div>
-          </aside>
+          <>
+            {/* biome-ignore lint/a11y/useSemanticElements: interactive window splitter carries aria-valuemin/max/now, not a thematic <hr> */}
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="调整右侧面板宽度"
+              aria-valuemin={CHAT_SIDE_PANEL_MIN_PX}
+              aria-valuemax={CHAT_SIDE_PANEL_MAX_PX}
+              aria-valuenow={Math.round(sidePanelWidth ?? 420)}
+              title="拖动调整右侧面板宽度（双击恢复默认，方向键微调）"
+              tabIndex={0}
+              data-testid="chat-side-panel-resizer"
+              data-resizing={sidePanelResizing ? "true" : "false"}
+              onPointerDown={startSidePanelResize}
+              onDragStart={(e) => e.preventDefault()}
+              onKeyDown={handleSidePanelResizeKeyDown}
+              onDoubleClick={resetSidePanelWidth}
+              className="group/side-resizer relative z-20 -mx-1 flex w-2 shrink-0 cursor-col-resize touch-none items-stretch justify-center outline-none focus-visible:bg-primary/10"
+            >
+              <div
+                className={cn(
+                  "h-full w-0.5 transition-colors",
+                  sidePanelResizing
+                    ? "bg-primary/70"
+                    : "bg-transparent group-hover/side-resizer:bg-primary/40 group-focus-visible/side-resizer:bg-primary/50",
+                )}
+              />
+            </div>
+            <aside
+              ref={chatSideAsideRef}
+              style={sidePanelWidth !== null ? { width: sidePanelWidth } : undefined}
+              className={cn(
+                "glass-bar flex min-h-0 shrink-0 flex-col border-l",
+                sidePanelWidth === null && "w-[400px] xl:w-[440px] 2xl:w-[460px]",
+              )}
+              data-testid="chat-traffic-aside"
+            >
+              {chatSideTabsBar}
+              <div className="flex min-h-0 flex-1 flex-col">{chatSidePanelContent}</div>
+            </aside>
+          </>
         ) : null}
       </div>
 

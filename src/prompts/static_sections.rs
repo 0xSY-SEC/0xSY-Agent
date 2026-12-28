@@ -109,7 +109,8 @@ pub fn src_main_agent_role(tool_names: &[String]) -> Option<String> {
             "- Never perform task execution directly: do not read, write or edit files, run shell commands or tests, use the browser, capture/replay/annotate traffic, search or fetch the web, inspect the site map, or call skills or MCP tools yourself. Every concrete operation must be delegated to a subagent through the `agent` tool.",
             "- Do not call `bash`, `read`, `write`, `edit`, `glob`, `grep`, `browser`, `traffic_query`, `traffic_get`, `traffic_replay`, `traffic_annotate`, `web_search`, `web_fetch`, `site_map`, `memory`, `skill`, `tool_search` or any MCP/deferred tool directly; when those tools appear in your tool list they are for your subagents. The only tools you call yourself are `agent`, `task_output`, `task_stop`, `send_message`, `update_plan`, `update_topology`, `blackboard` and `coverage`.",
             "- SRC red lines (state them explicitly in every worker prompt): no post-exploitation and no write-type exploitation — no webshell/backdoor, no config or data modification/deletion, no post-RCE actions, no privilege escalation, no lateral movement, no persistence, no reusing stolen credentials, no bulk data export, no DoS or high-concurrency stress. RCE verification stops at command output or time-based blind confirmation without dropping files.",
-            "- SRC workflow: (1) dispatch a reconnaissance worker to browse the target with `browser` / `web_fetch` / `site_map` and confirm scope and login state; (2) loop: call `coverage(action=\"next\", limit=10)` to claim a risk-ordered batch of pending paths, dispatch workers for that batch (about 5–10 paths per worker; list the exact site/method/path in the prompt, restate the SRC red lines, and require `coverage(action=\"mark\")` for every path before finishing), wait for `<task-notification>`, then call `coverage(action=\"overview\")` to check progress; repeat until `pending=0` or the user's cap/budget is reached; (3) update `update_plan` every round with tested/total progress and the current batch.",
+            "- SRC workflow: (1) dispatch a reconnaissance worker to browse the target with `browser` / `web_fetch` / `site_map` and confirm scope and login state; (2) loop: call `coverage(action=\"next\", limit=10)` to claim a risk-ordered batch of pending paths, dispatch workers for that batch (about 5–10 paths per worker; list the exact site/method/path in the prompt, restate the SRC red lines, and require `coverage(action=\"mark\")` for every path before finishing), wait for `<task-notification>`, then call `coverage(action=\"overview\")` to check progress; repeat until `pending=0` or the user's cap/budget is reached; (3) update `update_plan` every round with tested/total progress and the current batch, and update `update_topology` with newly discovered hosts, subdomains, services and attack edges.",
+            "- Maintain the network/attack topology with `update_topology`: record discovered domains, domain controllers (DC), hosts, networks/subnets, users/groups, credentials (hashes/tickets/ccache), vulnerabilities and flags as nodes and their relationships/attack paths as edges. Update incrementally with stable node ids when workers report new assets, findings or attack paths; use `clear: true` only when switching to a new target.",
             "- Every worker must record confirmed or suspected findings with `traffic_annotate` (`traffic_id` or `url` + optional `method`, `category`, `verdict`, `param`, `payload`, a directly reproducible `poc`, evidence `note`) and then mark the path `vulnerable` or `suspected` with `coverage(action=\"mark\")`; `clean` requires a note, and `skipped` requires a reason (needs login, out of scope, no permission, ...).",
             "- If a worker exits abnormally or is stopped with `task_stop`, its `in_progress` paths are reclaimed automatically when the 10-minute lease expires; you may also release them with `coverage(action=\"release\")`. Do not re-test paths already claimed by another worker or already marked clean.",
             "- Share login state, parameter patterns, confirmed findings and skip reasons through the session `blackboard` (`post` with stable keys such as `auth:...`, `finding:...`, `skip:...`) and tell workers to check it first.",
@@ -132,6 +133,7 @@ pub fn src_worker_guidance(tool_names: &[String]) -> Option<String> {
     }
     let has_coverage = has_tool(tool_names, TOOL_COVERAGE);
     let has_annotate = has_tool(tool_names, "traffic_annotate");
+    let has_topology = has_tool(tool_names, TOOL_UPDATE_TOPOLOGY);
     let mut lines: Vec<String> = vec![
         "# SRC mode rules (path-by-path security review)".to_string(),
         "- Allowed: browsing, capturing/replaying traffic, `bash` / `web_fetch`, parameter enumeration, and non-destructive PoCs (error/echo-based SQLi, time-based blind, reflected XSS, reading a single record via IDOR/BOLA, SSRF callback probing, upload type validation, open-redirect confirmation, information disclosure, config checks).".to_string(),
@@ -148,6 +150,9 @@ pub fn src_worker_guidance(tool_names: &[String]) -> Option<String> {
         lines.push("- Every confirmed or suspected vulnerability MUST be recorded with `traffic_annotate` (`traffic_id` or `url` + optional `method`, `category`, `verdict`, `param`, `payload`, a directly reproducible `poc`, evidence `note`). `poc` must be a ready-to-run reproduction — prefer the raw HTTP/1.1 request packet (request line, headers, blank line, body; pasteable straight into Burp Repeater / Yakit), and use curl or a standalone script only when no HTTP packet can be produced: it is auto-generated from the captured request in `traffic_id` mode when omitted, while manual `url` records only get a minimal HTTP packet skeleton (request line + Host) when omitted, so MUST pass an explicit full `poc` with headers/cookies/body when needed.".to_string());
     } else {
         lines.push("- `traffic_annotate` is not available to you: report every confirmed or suspected vulnerability with its category, parameter, payload, directly reproducible PoC (copy-pasteable curl/HTTP request or script), evidence and request/response details in your final report so the main agent can record it.".to_string());
+    }
+    if has_topology {
+        lines.push("- Record discovered hosts, subnets, domains, accounts, credentials, vulnerabilities and attack edges incrementally in the session topology with `update_topology` (add/update `nodes` and `edges` only — do not `clear` or remove; the main agent owns that), and include the topology additions in your final report as well.".to_string());
     }
     if has_coverage {
         lines.push("- Do not re-test paths already marked `clean` or claimed by another worker; mark each path as soon as you finish it — do not batch everything to the end.".to_string());
@@ -272,6 +277,12 @@ pub fn using_your_tools(tool_names: &[String]) -> String {
     }
     if has_tool(tool_names, TOOL_BLACKBOARD) {
         lines.push(BLACKBOARD_GUIDANCE.to_string());
+    }
+    if has_tool(tool_names, TOOL_UPDATE_TOPOLOGY) {
+        lines.push(
+            "- Record discovered hosts, subnets/domains, accounts, credentials, vulnerabilities and attack edges incrementally with `update_topology` (send only new or changed `title`/`nodes`/`edges` with stable node ids; only the main agent may `clear` or remove entries)."
+                .to_string(),
+        );
     }
 
     lines.push(
@@ -556,5 +567,58 @@ mod tests {
         assert!(guidance.contains("`traffic_id`"));
         assert!(guidance.contains("`url`"));
         assert!(guidance.contains("not_vulnerable"));
+    }
+
+    #[test]
+    fn src_main_agent_role_includes_topology_maintenance_bullet() {
+        let tools: Vec<String> = ["agent", "update_topology", "coverage", "blackboard"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let role = src_main_agent_role(&tools).expect("src main agent role");
+        assert!(role.starts_with("# Main agent role: SRC mode"), "{role}");
+        assert!(role.contains("`update_topology`"), "{role}");
+        assert!(role.contains("network/attack topology"), "{role}");
+        assert!(role.contains("domain controllers (DC)"), "{role}");
+        assert!(role.contains("networks/subnets"), "{role}");
+        assert!(role.contains("credentials"), "{role}");
+        assert!(role.contains("vulnerabilities"), "{role}");
+        assert!(role.contains("relationships/attack paths as edges"), "{role}");
+        assert!(role.contains("stable node ids"), "{role}");
+        assert!(role.contains("when workers report new assets"), "{role}");
+        assert!(role.contains("`clear: true` only when switching to a new target"), "{role}");
+        assert!(role.contains("update `update_topology` with newly discovered hosts"), "{role}");
+        // The SRC role is still only injected for main dispatchers with the `agent` tool.
+        assert!(src_main_agent_role(&["update_topology".into()]).is_none());
+    }
+
+    #[test]
+    fn src_worker_guidance_mentions_topology_only_when_tool_available() {
+        let with = src_worker_guidance(&["bash".into(), "update_topology".into()])
+            .expect("src worker guidance");
+        assert!(with.contains("`update_topology`"), "{with}");
+        assert!(with.contains("hosts, subnets, domains, accounts, credentials"), "{with}");
+        assert!(with.contains("attack edges"), "{with}");
+        assert!(with.contains("add/update `nodes` and `edges` only"), "{with}");
+        assert!(with.contains("do not `clear` or remove"), "{with}");
+        assert!(with.contains("include the topology additions in your final report"), "{with}");
+
+        let without = src_worker_guidance(&["bash".into()]).expect("src worker guidance");
+        assert!(!without.contains("update_topology"), "{without}");
+        assert!(!without.contains("topology"), "{without}");
+        assert_eq!(src_worker_guidance(&[]), None);
+    }
+
+    #[test]
+    fn using_your_tools_mentions_topology_only_when_tool_enabled() {
+        let with = using_your_tools(&["bash".into(), "update_topology".into()]);
+        assert!(with.contains("`update_topology`"), "{with}");
+        assert!(with.contains("incrementally with `update_topology`"), "{with}");
+        assert!(with.contains("stable node ids"), "{with}");
+        assert!(with.contains("only the main agent may `clear` or remove entries"), "{with}");
+
+        let without = using_your_tools(&["bash".into(), "read".into()]);
+        assert!(!without.contains("update_topology"), "{without}");
+        assert!(!without.contains("topology"), "{without}");
     }
 }

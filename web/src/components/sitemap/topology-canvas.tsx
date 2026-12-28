@@ -2,13 +2,17 @@
 
 import "@xyflow/react/dist/style.css";
 
-import type { Edge, Node, NodeChangeset, NodeProps, OnNodesChange } from "@xyflow/react";
+import type { Edge, EdgeProps, Node, NodeChangeset, NodeProps, OnNodesChange } from "@xyflow/react";
 import {
   Background,
   BackgroundVariant,
+  BaseEdge,
   Controls,
+  EdgeLabelRenderer,
+  getSmoothStepPath,
   Handle,
   MarkerType,
+  MiniMap,
   Position,
   ReactFlow,
   ReactFlowProvider,
@@ -23,6 +27,7 @@ import {
   nodeSubtitle,
   type TopologyEdge,
   type TopologyNode,
+  type TopologyNodeKind,
 } from "@/lib/topology";
 import { cn } from "@/lib/utils";
 
@@ -35,11 +40,22 @@ export type TopologyFlowNodeData = {
 export type TopologyFlowNode = Node<TopologyFlowNodeData, "topology">;
 
 export type TopologyFlowEdgeData = {
+  /** Primary edge (chosen by status/kind priority) — drives color/dash/width. */
   edge: TopologyEdge;
+  /** Every edge merged into this visual edge (parallel edges between the same endpoints). */
+  edges: TopologyEdge[];
+  /** Compact label shown when the edge is selected/hovered. */
+  label: string;
+  /** Full details for all merged edges (native tooltip title). */
+  tooltip: string;
   dimmed: boolean;
+  /** Incident to the currently selected node. */
+  highlighted: boolean;
+  /** Toggled by the canvas: labels only appear for selected-node incident or hovered edges. */
+  showLabel?: boolean;
 };
 
-export type TopologyFlowEdge = Edge<TopologyFlowEdgeData, "smoothstep">;
+export type TopologyFlowEdge = Edge<TopologyFlowEdgeData, "topology">;
 
 export interface TopologyCanvasProps {
   nodes: TopologyFlowNode[];
@@ -51,16 +67,29 @@ export interface TopologyCanvasProps {
   onNodeDragStop: (positions: Array<{ id: string; position: { x: number; y: number } }>) => void;
 }
 
-const FIT_VIEW_OPTIONS = { padding: 0.18, maxZoom: 1.1 };
+const FIT_VIEW_OPTIONS = { padding: 0.16, minZoom: 0.25, maxZoom: 1.1 };
+const MIN_ZOOM = 0.25;
+const MAX_ZOOM = 1.6;
 const PRO_OPTIONS = { hideAttribution: true };
 const HANDLE_CLASS = "!size-1.5 !border-0 !bg-slate-400/60";
 const DIM_OPACITY = 0.15;
-const MAX_EDGE_LABEL_CHARS = 28;
+const EDGE_INTERACTION_WIDTH = 22;
 
-function truncateEdgeLabel(label: string): string {
-  const chars = Array.from(label);
-  if (chars.length <= MAX_EDGE_LABEL_CHARS) return label;
-  return `${chars.slice(0, MAX_EDGE_LABEL_CHARS - 1).join("")}…`;
+const KIND_MINIMAP_COLORS: Record<TopologyNodeKind, string> = {
+  domain: "#a855f7",
+  dc: "#f43f5e",
+  host: "#3b82f6",
+  network: "#06b6d4",
+  user: "#10b981",
+  group: "#f59e0b",
+  credential: "#f97316",
+  vuln: "#ef4444",
+  flag: "#eab308",
+  other: "#94a3b8",
+};
+
+function minimapNodeColor(node: TopologyFlowNode): string {
+  return KIND_MINIMAP_COLORS[node.data.node.kind] ?? KIND_MINIMAP_COLORS.other;
 }
 
 function TopologyHandles({ direction }: { direction: "LR" | "TB" }) {
@@ -143,6 +172,66 @@ const nodeTypes = {
   topology: TopologyCardNode,
 };
 
+function TopologyEdgeView({
+  id,
+  sourceX,
+  sourceY,
+  targetX,
+  targetY,
+  sourcePosition,
+  targetPosition,
+  style,
+  markerEnd,
+  data,
+}: EdgeProps<TopologyFlowEdge>) {
+  const [edgePath, labelX, labelY] = getSmoothStepPath({
+    sourceX,
+    sourceY,
+    sourcePosition,
+    targetX,
+    targetY,
+    targetPosition,
+  });
+  if (!data) return null;
+  const kindMeta = EDGE_KIND_META[data.edge.kind] ?? EDGE_KIND_META.other;
+  const statusMeta = EDGE_STATUS_META[data.edge.status] ?? EDGE_STATUS_META.confirmed;
+  const accent = statusMeta.color ?? kindMeta.stroke;
+  return (
+    <>
+      <g>
+        <title>{data.tooltip}</title>
+        <BaseEdge
+          id={id}
+          path={edgePath}
+          style={style}
+          markerEnd={markerEnd}
+          interactionWidth={EDGE_INTERACTION_WIDTH}
+        />
+      </g>
+      {data.showLabel ? (
+        <EdgeLabelRenderer>
+          <div
+            className={cn(
+              "nodrag nopan pointer-events-none absolute rounded-md border bg-background/95 px-1.5 py-0.5 text-[11px] leading-none font-medium whitespace-nowrap text-foreground shadow-sm",
+              data.dimmed && "opacity-50",
+            )}
+            style={{
+              transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
+              borderColor: accent,
+            }}
+          >
+            {data.label}
+          </div>
+        </EdgeLabelRenderer>
+      ) : null}
+    </>
+  );
+}
+
+const edgeTypes = {
+  topology: TopologyEdgeView,
+};
+
 function nextNodesChanged(prev: TopologyFlowNode[], next: TopologyFlowNode[]): boolean {
   if (prev.length !== next.length) return true;
   for (let index = 0; index < next.length; index += 1) {
@@ -151,18 +240,22 @@ function nextNodesChanged(prev: TopologyFlowNode[], next: TopologyFlowNode[]): b
   return false;
 }
 
-function edgeStyleInfo(edge: TopologyEdge, dimmed: boolean) {
+function edgeStyleInfo(data: TopologyFlowEdgeData, hovered: boolean) {
+  const edge = data.edge;
   const kindMeta = EDGE_KIND_META[edge.kind] ?? EDGE_KIND_META.other;
   const statusMeta = EDGE_STATUS_META[edge.status] ?? EDGE_STATUS_META.confirmed;
   const color = statusMeta.color ?? kindMeta.stroke;
   const dash = statusMeta.dash ?? (kindMeta.dashed ? (kindMeta.dash ?? "5 4") : undefined);
-  const baseWidth = edge.kind === "attack" ? 2.2 : 1.7;
-  const strokeWidth = edge.status === "confirmed" ? baseWidth : Math.max(1.4, baseWidth - 0.4);
+  const baseWidth = edge.kind === "attack" ? 2.4 : 1.8;
+  let strokeWidth = edge.status === "confirmed" ? baseWidth : Math.max(1.4, baseWidth - 0.4);
+  if (data.highlighted) strokeWidth += 0.7;
+  else if (hovered) strokeWidth += 0.4;
+  const opacity = data.dimmed ? (hovered ? 0.6 : DIM_OPACITY) : statusMeta.opacity;
   return {
     color,
     strokeWidth,
     dash,
-    opacity: dimmed ? DIM_OPACITY : statusMeta.opacity,
+    opacity,
   };
 }
 
@@ -202,8 +295,9 @@ class TopologyCanvasBoundary extends React.Component<{ children: React.ReactNode
 
 function TopologyCanvasInner(props: TopologyCanvasProps) {
   const { nodes, edges, direction, fitSignal } = props;
-  const { fitView } = useReactFlow<TopologyFlowNode>();
+  const { fitView } = useReactFlow<TopologyFlowNode, TopologyFlowEdge>();
   const lastFitRef = React.useRef<number>(-1);
+  const [hoveredEdgeId, setHoveredEdgeId] = React.useState<string | null>(null);
 
   // Local React Flow node state keeps dragging smooth (position changes stay inside the canvas
   // and are only lifted to the panel when the drag stops).
@@ -242,19 +336,17 @@ function TopologyCanvasInner(props: TopologyCanvasProps) {
     });
   }, [nodes]);
 
-  const styledEdges = React.useMemo<Edge[]>(() => {
-    const out: Edge[] = [];
-    for (const incoming of edges) {
+  const styledEdges = React.useMemo<TopologyFlowEdge[]>(() => {
+    return edges.map((incoming) => {
       const data = incoming.data;
-      if (!data) continue;
-      const { edge, dimmed } = data;
-      const style = edgeStyleInfo(edge, dimmed);
-      const label = edge.label.trim();
-      const labelText = label ? truncateEdgeLabel(label) : undefined;
-      out.push({
+      if (!data) return incoming;
+      const hovered = hoveredEdgeId === incoming.id;
+      const style = edgeStyleInfo(data, hovered);
+      return {
         ...incoming,
-        type: "smoothstep",
+        type: "topology",
         animated: false,
+        data: { ...data, showLabel: Boolean(data.highlighted) || hovered },
         style: {
           stroke: style.color,
           strokeWidth: style.strokeWidth,
@@ -263,31 +355,19 @@ function TopologyCanvasInner(props: TopologyCanvasProps) {
         },
         markerEnd: {
           type: MarkerType.ArrowClosed,
-          width: 14,
-          height: 14,
+          width: 15,
+          height: 15,
           color: style.color,
         },
-        label: labelText,
-        labelStyle: {
-          fontSize: 10,
-          fontWeight: 500,
-          fill: "var(--muted-foreground)",
-          opacity: dimmed ? 0.3 : 1,
-        },
-        labelBgStyle: { fill: "var(--background)", fillOpacity: 0.9 },
-        labelBgPadding: [4, 2],
-        labelBgBorderRadius: 4,
-        interactionWidth: 18,
-      });
-    }
-    return out;
-  }, [edges]);
+      };
+    });
+  }, [edges, hoveredEdgeId]);
 
   React.useEffect(() => {
     if (lastFitRef.current === fitSignal) return;
     lastFitRef.current = fitSignal;
     const timer = window.setTimeout(() => {
-      void fitView({ padding: 0.18, maxZoom: 1.1, minZoom: 0.2, duration: 260 });
+      void fitView({ ...FIT_VIEW_OPTIONS, duration: 260 });
     }, 60);
     return () => window.clearTimeout(timer);
   }, [fitSignal, fitView]);
@@ -301,10 +381,11 @@ function TopologyCanvasInner(props: TopologyCanvasProps) {
 
   return (
     <div className="relative h-full w-full" data-testid="topology-canvas" data-direction={direction}>
-      <ReactFlow<TopologyFlowNode>
+      <ReactFlow<TopologyFlowNode, TopologyFlowEdge>
         nodes={flowNodes}
         edges={styledEdges}
         nodeTypes={nodeTypes}
+        edgeTypes={edgeTypes}
         onNodesChange={handleNodesChange}
         onNodeClick={(_event, node) => props.onNodeClick(node.id)}
         onNodeDragStart={(_event, node, draggedNodes) => {
@@ -321,6 +402,8 @@ function TopologyCanvasInner(props: TopologyCanvasProps) {
             })),
           );
         }}
+        onEdgeMouseEnter={(_event, edge) => setHoveredEdgeId(edge.id)}
+        onEdgeMouseLeave={() => setHoveredEdgeId(null)}
         onPaneClick={() => props.onPaneClick()}
         nodesConnectable={false}
         nodesDraggable={true}
@@ -331,11 +414,28 @@ function TopologyCanvasInner(props: TopologyCanvasProps) {
         fitView
         fitViewOptions={FIT_VIEW_OPTIONS}
         proOptions={PRO_OPTIONS}
-        minZoom={0.2}
-        maxZoom={2.2}
+        minZoom={MIN_ZOOM}
+        maxZoom={MAX_ZOOM}
       >
         <Background variant={BackgroundVariant.Dots} gap={18} size={1} />
         <Controls position="bottom-left" showInteractive={false} />
+        <MiniMap<TopologyFlowNode>
+          position="bottom-right"
+          pannable
+          zoomable
+          ariaLabel="拓扑缩略图"
+          nodeColor={minimapNodeColor}
+          nodeStrokeColor="transparent"
+          nodeStrokeWidth={0}
+          nodeBorderRadius={3}
+          bgColor="var(--card)"
+          maskColor="color-mix(in oklab, var(--background) 72%, transparent)"
+          maskStrokeColor="var(--muted-foreground)"
+          maskStrokeWidth={1}
+          width={168}
+          height={112}
+          className="rounded-lg border shadow-sm"
+        />
       </ReactFlow>
     </div>
   );

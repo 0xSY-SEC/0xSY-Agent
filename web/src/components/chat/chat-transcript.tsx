@@ -343,7 +343,7 @@ export const ChatTranscript = React.memo(function ChatTranscript({
   return (
     <>
       <div
-        className="mx-auto flex w-full max-w-3xl flex-col gap-5 px-4 py-6 md:px-6 md:py-8"
+        className="chat-measure flex flex-col gap-5 px-4 py-6 md:px-6 md:py-8"
         data-testid="chat-transcript"
         data-virtualized={virtualizeBlocks ? "true" : undefined}
       >

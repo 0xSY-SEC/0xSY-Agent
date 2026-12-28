@@ -2,18 +2,24 @@
 //!
 //! The main agent maintains an incremental graph of domains, domain controllers, hosts, networks,
 //! identities, credentials, vulnerabilities, flags and the attack/relationship edges between
-//! them via the `update_topology` tool. Inputs are merged into the previously persisted graph so
-//! the model can send only new or changed nodes/edges on each call.
+//! them via the `update_topology` tool. Subagents may also add/update nodes, edges and the title
+//! (only the main agent may clear or remove entries). Inputs are merged into the previously
+//! persisted graph so the model can send only new or changed nodes/edges on each call.
 //!
 //! Persistence is one JSON file per session: `<session_dir>/<session_id>.topology.json`.
 //! Missing or corrupt files are ignored (they must never break session loading). An empty graph
 //! (no nodes and no edges) is treated as "no topology" and deletes the file.
+//!
+//! Multiple agents may read-modify-write the file concurrently; every `update_topology` call
+//! holds the per-session [`with_session_topology_lock`] guard around load → merge → save so no
+//! update is lost or torn.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Maximum number of nodes accepted in one topology.
 pub const MAX_TOPOLOGY_NODES: usize = 200;
@@ -41,6 +47,36 @@ pub const MAX_EDGE_LABEL_CHARS: usize = 140;
 pub const MAX_EDGE_NOTE_CHARS: usize = 300;
 
 const MAX_NODE_ATTR_CHARS: usize = 120;
+
+/// Run `f` while holding a per-session topology lock. Mutations of different sessions do not
+/// block each other; locks are kept in a weak map so idle sessions are reclaimed automatically.
+/// Poisoning is tolerated (a panic in one tool call must not wedge every other agent's topology
+/// access).
+pub fn with_session_topology_lock<T>(
+    session_dir: &Path,
+    session_id: &str,
+    f: impl FnOnce() -> T,
+) -> T {
+    static SESSION_LOCKS: OnceLock<Mutex<HashMap<(PathBuf, String), Weak<Mutex<()>>>>> =
+        OnceLock::new();
+    let key = (session_dir.to_path_buf(), session_id.to_string());
+    let lock = {
+        let mut map = SESSION_LOCKS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            existing
+        } else {
+            let new_lock = Arc::new(Mutex::new(()));
+            map.insert(key, Arc::downgrade(&new_lock));
+            new_lock
+        }
+    };
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    f()
+}
 
 const NODE_KIND_LIST: &str = "domain, dc, host, network, user, group, credential, vuln, flag, other";
 const NODE_STATUS_LIST: &str = "unknown, discovered, compromised, controlled, blocked";

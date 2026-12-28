@@ -10,12 +10,12 @@
 //!   message, keeping the most recent complete round verbatim and pointing at the full
 //!   transcript for read-back.
 //!
-//! The agent loop runs microcompact (only once the context exceeds 3/4 of the autocompact
-//! threshold) and then autocompact at the start of every turn. The summarization call is a
-//! direct provider call, so it never re-enters the loop and cannot trigger compaction
-//! recursively.
+//! The agent loop runs microcompact (only once the context exceeds 9/10 of the autocompact
+//! threshold, and only when explicitly enabled) and then autocompact at the start of every
+//! turn. The summarization call is a direct provider call, so it never re-enters the loop and
+//! cannot trigger compaction recursively.
 
-use crate::config::Config;
+use crate::config::{Config, ModelLimits};
 use crate::prompts::SystemPrompt;
 use crate::providers::{LlmProvider, LlmTurnRequest, RetryCallback};
 use crate::usage::UsageMeta;
@@ -23,6 +23,7 @@ use anthropic::types::messages::{
     ContentBlockParam, MessageParam, MessageContentParam, ToolResultBlockParam,
     ToolResultBlockParamContent, ToolResultBlockParamContentItem,
 };
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -321,6 +322,107 @@ pub enum AutoCompactOutcome {
     Failed { message: String },
 }
 
+/// Derive the model-relative autocompact threshold from a model's context window
+/// (mirrors Claude Code):
+///
+/// * `window` — `context_window`, optionally capped by a positive `window_cap`;
+/// * `reserve` — `max_output_tokens` capped at
+///   [`crate::config::SUMMARY_OUTPUT_RESERVE_TOKENS`] (that reserve is the default when
+///   unknown);
+/// * `effective = window - reserve`;
+/// * `base = effective - crate::config::AUTOCOMPACT_BUFFER_TOKENS`;
+/// * with a valid `pct_override` (`0 < p <= 100`), use `min(base, floor(effective * p / 100))`;
+/// * clamp to at least [`crate::config::MIN_AUTO_COMPACT_THRESHOLD_TOKENS`].
+///
+/// Example: 1M context window with 384k max output → 1_000_000 - 20_000 - 13_000 = 967_000.
+pub fn compute_model_auto_compact_threshold(
+    context_window: usize,
+    max_output_tokens: Option<usize>,
+    pct_override: Option<f64>,
+    window_cap: Option<usize>,
+) -> usize {
+    let window = window_cap
+        .filter(|cap| *cap > 0)
+        .map_or(context_window, |cap| context_window.min(cap));
+    let reserve = max_output_tokens
+        .unwrap_or(crate::config::SUMMARY_OUTPUT_RESERVE_TOKENS)
+        .min(crate::config::SUMMARY_OUTPUT_RESERVE_TOKENS);
+    let effective = window.saturating_sub(reserve);
+    let base = effective.saturating_sub(crate::config::AUTOCOMPACT_BUFFER_TOKENS);
+    let threshold = match pct_override {
+        Some(pct) if valid_autocompact_pct(pct) => {
+            let pct_tokens = ((effective as f64) * pct / 100.0).floor() as usize;
+            base.min(pct_tokens)
+        }
+        _ => base,
+    };
+    threshold.max(crate::config::MIN_AUTO_COMPACT_THRESHOLD_TOKENS)
+}
+
+/// Whether a percentage override is usable (`0 < pct <= 100`).
+fn valid_autocompact_pct(pct: f64) -> bool {
+    pct.is_finite() && (0.0..=100.0).contains(&pct) && pct > 0.0
+}
+
+/// Parse `OXSY_AUTOCOMPACT_PCT_OVERRIDE` (mirror of Claude Code's
+/// `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`): only `0 < p <= 100` is accepted.
+fn parse_autocompact_pct_override(raw: &str) -> Option<f64> {
+    raw.trim().parse::<f64>().ok().filter(|pct| valid_autocompact_pct(*pct))
+}
+
+/// Parse `OXSY_AUTO_COMPACT_WINDOW` (mirror of Claude Code's
+/// `CLAUDE_CODE_AUTO_COMPACT_WINDOW`): a positive `usize` window cap.
+fn parse_auto_compact_window_cap(raw: &str) -> Option<usize> {
+    raw.trim().parse::<usize>().ok().filter(|cap| *cap > 0)
+}
+
+/// Resolve the autocompact threshold for `model` at request time.
+///
+/// When `limits` has a positive `context_window` for `model`, derive a model-relative
+/// threshold from the window metadata, honoring the environment overrides
+/// `OXSY_AUTOCOMPACT_PCT_OVERRIDE` (`0 < p <= 100`) and `OXSY_AUTO_COMPACT_WINDOW` (positive
+/// window cap). Otherwise fall back to the flat `settings.auto_compact_threshold_tokens`
+/// fallback (from settings / `OXSY_AUTO_COMPACT_THRESHOLD`).
+pub fn resolved_auto_compact_threshold(
+    model: &str,
+    settings: &CompactSettings,
+    limits: &HashMap<String, ModelLimits>,
+) -> usize {
+    let pct_env = std::env::var("OXSY_AUTOCOMPACT_PCT_OVERRIDE").ok();
+    let window_env = std::env::var("OXSY_AUTO_COMPACT_WINDOW").ok();
+    resolved_auto_compact_threshold_with_env(
+        model,
+        settings,
+        limits,
+        pct_env.as_deref(),
+        window_env.as_deref(),
+    )
+}
+
+/// Pure/testable core of [`resolved_auto_compact_threshold`] with explicit env raw values.
+fn resolved_auto_compact_threshold_with_env(
+    model: &str,
+    settings: &CompactSettings,
+    limits: &HashMap<String, ModelLimits>,
+    pct_env: Option<&str>,
+    window_env: Option<&str>,
+) -> usize {
+    let Some(limits) = limits
+        .get(model.trim())
+        .filter(|limits| limits.context_window > 0)
+    else {
+        return settings.auto_compact_threshold_tokens;
+    };
+    let pct_override = pct_env.and_then(parse_autocompact_pct_override);
+    let window_cap = window_env.and_then(parse_auto_compact_window_cap);
+    compute_model_auto_compact_threshold(
+        limits.context_window,
+        limits.max_output_tokens,
+        pct_override,
+        window_cap,
+    )
+}
+
 /// Effective context size: the larger of the heuristic estimate and the last API-reported
 /// usage (input + cache read + cache creation + output tokens).
 pub fn effective_context_tokens(
@@ -342,8 +444,9 @@ pub fn should_autocompact(
 }
 
 /// Whether microcompact should run for the next request: enabled and the effective context
-/// has grown past 3/4 of the autocompact threshold. Below that, clearing old tool results
-/// every turn would destroy useful context for no benefit.
+/// has grown past 9/10 of the (resolved) autocompact threshold. It is only a safety valve
+/// near the threshold: clearing old tool results earlier would mutate the history prefix on
+/// every turn and destroy the prompt cache.
 pub fn should_microcompact(
     messages: &[MessageParam],
     last_context_tokens: Option<usize>,
@@ -351,7 +454,7 @@ pub fn should_microcompact(
 ) -> bool {
     settings.microcompact
         && effective_context_tokens(messages, last_context_tokens)
-            > settings.auto_compact_threshold_tokens.saturating_mul(3) / 4
+            > settings.auto_compact_threshold_tokens.saturating_mul(9) / 10
 }
 
 /// Adjust the last API-reported context size after [`microcompact`] cleared old tool results.
@@ -1340,28 +1443,160 @@ mod tests {
     }
 
     #[test]
-    fn should_microcompact_threshold_is_three_quarters_of_autocompact_threshold() {
+    fn should_microcompact_threshold_is_nine_tenths_of_autocompact_threshold() {
         let settings = CompactSettings {
+            microcompact: true,
             auto_compact_threshold_tokens: 1_000,
             ..CompactSettings::default()
         };
         let messages = vec![user_text("hi")];
-        // Threshold 1000 -> microcompact only above 750 effective tokens.
-        assert!(!should_microcompact(&messages, Some(750), &settings));
-        assert!(should_microcompact(&messages, Some(751), &settings));
+        // Threshold 1000 -> microcompact only above 900 effective tokens.
+        assert!(!should_microcompact(&messages, Some(900), &settings));
+        assert!(should_microcompact(&messages, Some(901), &settings));
         // The message heuristic estimate participates too: 400 chars ~= 100 tokens.
-        let big = vec![user_text(&"a".repeat(3_040))]; // 760 tokens
+        let big = vec![user_text(&"a".repeat(3_604))]; // 901 tokens
         assert!(should_microcompact(&big, None, &settings));
-        assert!(!should_microcompact(&[user_text(&"a".repeat(3_000))], None, &settings)); // 750
+        assert!(!should_microcompact(&[user_text(&"a".repeat(3_600))], None, &settings)); // 900
         // Disabled microcompact never runs, whatever the context size.
         let disabled = CompactSettings { microcompact: false, ..settings.clone() };
         assert!(!should_microcompact(&big, Some(999_999), &disabled));
-        // Normal/default threshold: tiny history stays untouched until near the limit.
+        // Defaults disable microcompact (autocompact owns context pressure): never runs.
         let defaults = CompactSettings::default();
-        assert!(!should_microcompact(&messages, Some(1_000), &defaults));
-        assert!(!should_microcompact(&big, None, &defaults));
-        assert!(should_microcompact(&big, Some(112_501), &defaults));
-        assert!(!should_microcompact(&big, Some(112_500), &defaults));
+        assert!(!defaults.microcompact);
+        assert!(!should_microcompact(&big, Some(135_001), &defaults));
+        // With microcompact explicitly enabled at the default 150k threshold, the gate is 135k.
+        let enabled = CompactSettings { microcompact: true, ..CompactSettings::default() };
+        assert_eq!(enabled.auto_compact_threshold_tokens, 150_000);
+        assert!(!should_microcompact(&messages, Some(1_000), &enabled));
+        assert!(!should_microcompact(&big, None, &enabled));
+        assert!(should_microcompact(&big, Some(135_001), &enabled));
+        assert!(!should_microcompact(&big, Some(135_000), &enabled));
+    }
+
+    #[test]
+    fn compute_model_auto_compact_threshold_follows_claude_code_formula() {
+        // 1M context window, 384k max output -> reserve is capped at 20k: 1M - 20k - 13k.
+        assert_eq!(
+            compute_model_auto_compact_threshold(1_000_000, Some(384_000), None, None),
+            967_000
+        );
+        // Unknown output tokens reserves the 20k default.
+        assert_eq!(compute_model_auto_compact_threshold(200_000, None, None, None), 167_000);
+        // A smaller output reserve is used as-is.
+        assert_eq!(
+            compute_model_auto_compact_threshold(200_000, Some(8_192), None, None),
+            178_808
+        );
+        // Percentage override uses `min(base, floor(effective * pct / 100))`.
+        assert_eq!(
+            compute_model_auto_compact_threshold(200_000, Some(384_000), Some(60.0), None),
+            108_000
+        );
+        // Window cap shrinks the effective window before subtracting reserve/buffer.
+        assert_eq!(
+            compute_model_auto_compact_threshold(1_000_000, Some(384_000), None, Some(200_000)),
+            167_000
+        );
+        // Invalid percentage overrides (> 100, <= 0, NaN) are ignored.
+        assert_eq!(
+            compute_model_auto_compact_threshold(1_000_000, Some(384_000), Some(101.0), None),
+            967_000
+        );
+        assert_eq!(
+            compute_model_auto_compact_threshold(1_000_000, Some(384_000), Some(0.0), None),
+            967_000
+        );
+        assert_eq!(
+            compute_model_auto_compact_threshold(1_000_000, Some(384_000), Some(f64::NAN), None),
+            967_000
+        );
+        // Tiny windows clamp to the minimum accepted threshold.
+        assert_eq!(
+            compute_model_auto_compact_threshold(20_000, None, None, None),
+            crate::config::MIN_AUTO_COMPACT_THRESHOLD_TOKENS
+        );
+        assert_eq!(
+            compute_model_auto_compact_threshold(0, None, None, None),
+            crate::config::MIN_AUTO_COMPACT_THRESHOLD_TOKENS
+        );
+    }
+
+    #[test]
+    fn resolved_auto_compact_threshold_uses_limits_then_falls_back_to_settings() {
+        let settings = CompactSettings {
+            auto_compact_threshold_tokens: 123_456,
+            ..CompactSettings::default()
+        };
+        let empty: HashMap<String, ModelLimits> = HashMap::new();
+        assert_eq!(
+            resolved_auto_compact_threshold_with_env("vendor/model", &settings, &empty, None, None),
+            123_456
+        );
+        // A model without metadata (or with a zero window) falls back to the flat threshold.
+        let limits = HashMap::from([
+            (
+                "vendor/large".to_string(),
+                ModelLimits { context_window: 1_000_000, max_output_tokens: Some(384_000) },
+            ),
+            (
+                "vendor/zero".to_string(),
+                ModelLimits { context_window: 0, max_output_tokens: None },
+            ),
+        ]);
+        assert_eq!(
+            resolved_auto_compact_threshold_with_env(
+                " vendor/large ",
+                &settings,
+                &limits,
+                None,
+                None
+            ),
+            967_000
+        );
+        assert_eq!(
+            resolved_auto_compact_threshold_with_env("vendor/zero", &settings, &limits, None, None),
+            123_456
+        );
+        assert_eq!(
+            resolved_auto_compact_threshold_with_env("other/model", &settings, &limits, None, None),
+            123_456
+        );
+        // Env overrides parsed from strings: valid values apply, invalid ones are ignored.
+        assert_eq!(
+            resolved_auto_compact_threshold_with_env(
+                "vendor/large",
+                &settings,
+                &limits,
+                Some("60"),
+                None
+            ),
+            588_000
+        );
+        assert_eq!(
+            resolved_auto_compact_threshold_with_env(
+                "vendor/large",
+                &settings,
+                &limits,
+                None,
+                Some("200000")
+            ),
+            167_000
+        );
+        assert_eq!(
+            resolved_auto_compact_threshold_with_env(
+                "vendor/large",
+                &settings,
+                &limits,
+                Some("150"),
+                Some("0")
+            ),
+            967_000
+        );
+        // The public wrapper falls back to settings for models absent from the map.
+        assert_eq!(
+            resolved_auto_compact_threshold("vendor/unknown", &settings, &limits),
+            123_456
+        );
     }
 
     // ---------- autocompact ----------
@@ -1578,9 +1813,9 @@ mod tests {
         // Defaults match the documented values.
         let defaults = CompactSettings::default();
         assert!(defaults.auto_compact);
-        assert!(defaults.microcompact);
+        assert!(!defaults.microcompact);
         assert_eq!(defaults.auto_compact_threshold_tokens, 150_000);
-        assert_eq!(defaults.microcompact_keep_tool_results, 3);
+        assert_eq!(defaults.microcompact_keep_tool_results, 5);
     }
 
     #[test]

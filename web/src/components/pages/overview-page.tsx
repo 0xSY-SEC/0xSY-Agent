@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  ArrowUpRight,
   Bot,
   ChevronRight,
   Cpu,
@@ -47,30 +48,50 @@ function StatCard({
   hint,
   icon: Icon,
   loading,
+  href,
+  linkLabel,
+  testId,
 }: {
   label: string;
   value: React.ReactNode;
   hint: string;
   icon: React.ComponentType<{ className?: string }>;
   loading: boolean;
+  /** Target module route opened when clicking anywhere on the card. */
+  href: string;
+  /** Tooltip / aria description for the click-through. */
+  linkLabel: string;
+  testId: string;
 }) {
   return (
-    <Card className="gap-3 py-5">
+    <Card className="group relative gap-3 py-5 transition-colors hover:border-primary/30 hover:bg-accent/15">
       <CardHeader className="px-5">
         <CardDescription className="flex items-center justify-between gap-2 text-xs font-medium">
           <span>{label}</span>
-          <span className="flex size-7 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+          <span className="flex size-7 items-center justify-center rounded-lg bg-muted text-muted-foreground transition-colors group-hover:bg-primary/10 group-hover:text-primary">
             <Icon className="size-3.5" />
           </span>
         </CardDescription>
         <CardTitle className="text-3xl font-semibold tracking-tight tabular-nums">
-          {loading ? <Skeleton className="h-8 w-14" /> : value}
+          <AppLink
+            href={href}
+            title={linkLabel}
+            aria-label={`${label}：${linkLabel}`}
+            data-testid={testId}
+            className="rounded-sm outline-none after:absolute after:inset-0 after:rounded-[18px] focus-visible:after:ring-2 focus-visible:after:ring-ring/60"
+          >
+            {loading ? <Skeleton className="h-8 w-14" /> : value}
+          </AppLink>
         </CardTitle>
       </CardHeader>
       <CardFooter className="px-5 text-xs text-muted-foreground">
-        <span className="truncate" title={hint}>
+        <span className="min-w-0 truncate" title={hint}>
           {loading ? <Skeleton className="h-3.5 w-32" /> : hint}
         </span>
+        <ArrowUpRight
+          className="ml-auto size-3.5 shrink-0 text-muted-foreground/45 transition-all group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-primary"
+          aria-hidden="true"
+        />
       </CardFooter>
     </Card>
   );
@@ -80,10 +101,16 @@ function EnvRow({
   label,
   icon: Icon,
   children,
+  href,
+  hrefTitle,
+  testId,
 }: {
   label: string;
   icon: React.ComponentType<{ className?: string }>;
   children: React.ReactNode;
+  href?: string;
+  hrefTitle?: string;
+  testId?: string;
 }) {
   return (
     <div className="flex flex-col gap-1 py-3 first:pt-0 last:pb-0 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
@@ -91,7 +118,20 @@ function EnvRow({
         <Icon className="size-3.5" />
         {label}
       </dt>
-      <dd className="min-w-0 text-sm sm:text-right">{children}</dd>
+      <dd className="min-w-0 text-sm sm:text-right">
+        {href ? (
+          <AppLink
+            href={href}
+            title={hrefTitle}
+            data-testid={testId}
+            className="inline-block max-w-full rounded-sm outline-none transition-colors hover:text-primary hover:underline hover:underline-offset-4 focus-visible:ring-2 focus-visible:ring-ring/50"
+          >
+            {children}
+          </AppLink>
+        ) : (
+          children
+        )}
+      </dd>
     </div>
   );
 }
@@ -135,15 +175,21 @@ export function OverviewPage() {
         description="当前项目范围内的环境状态与最近会话一览"
         badge={
           <div className="flex flex-wrap items-center gap-2">
-            <Badge
-              variant="outline"
-              className="gap-1.5 font-normal text-muted-foreground"
-              title="侧栏当前选中的项目；切换项目后概览会话会随之更新"
-              data-testid="overview-project-scope"
+            <AppLink
+              href="/projects"
+              title="切换或管理项目"
+              className="rounded-md outline-none transition-opacity hover:opacity-85 focus-visible:ring-2 focus-visible:ring-ring/50"
             >
-              <span className="size-1.5 rounded-full bg-primary/70" aria-hidden="true" />
-              当前项目：{scopeLabel}
-            </Badge>
+              <Badge
+                variant="outline"
+                className="gap-1.5 font-normal text-muted-foreground"
+                title="侧栏当前选中的项目；切换项目后概览会话会随之更新（点击管理项目）"
+                data-testid="overview-project-scope"
+              >
+                <span className="size-1.5 rounded-full bg-primary/70" aria-hidden="true" />
+                当前项目：{scopeLabel}
+              </Badge>
+            </AppLink>
             {serviceBadge}
           </div>
         }
@@ -165,6 +211,9 @@ export function OverviewPage() {
           icon={MessageSquare}
           loading={sessionListLoading}
           value={sessions.length}
+          href="/chat"
+          linkLabel="进入对话页查看当前项目会话"
+          testId="overview-stat-sessions-link"
           hint={
             sessionListLoading
               ? "正在加载当前项目会话…"
@@ -180,6 +229,9 @@ export function OverviewPage() {
           icon={Wrench}
           loading={loading}
           value={metaUnavailable ? "—" : tools.length}
+          href="/tools"
+          linkLabel="进入工具页查看全部可用工具"
+          testId="overview-stat-tools-link"
           hint={metaUnavailable ? "后端未连接，暂无数据" : categories.length ? categories.join(" · ") : "暂无可用工具"}
         />
         <StatCard
@@ -187,6 +239,9 @@ export function OverviewPage() {
           icon={Sparkles}
           loading={loading}
           value={metaUnavailable ? "—" : skills.length}
+          href="/skills"
+          linkLabel="进入技能页查看全部技能"
+          testId="overview-stat-skills-link"
           hint={
             metaUnavailable
               ? "后端未连接，暂无数据"
@@ -203,6 +258,9 @@ export function OverviewPage() {
           icon={Bot}
           loading={loading}
           value={metaUnavailable ? "—" : agents.length}
+          href="/agents"
+          linkLabel="进入 Agents 页查看全部子 Agent"
+          testId="overview-stat-agents-link"
           hint={
             metaUnavailable
               ? "后端未连接，暂无数据"
@@ -333,8 +391,17 @@ export function OverviewPage() {
             )}
           </CardContent>
           {sessions.length > RECENT_LIMIT ? (
-            <CardFooter className="border-t px-5 py-3 text-xs text-muted-foreground [.border-t]:pt-3">
-              仅显示最近 {RECENT_LIMIT} 条会话，共 {sessions.length} 条
+            <CardFooter className="justify-between gap-2 border-t px-5 py-3 text-xs text-muted-foreground [.border-t]:pt-3">
+              <span>
+                仅显示最近 {RECENT_LIMIT} 条会话，共 {sessions.length} 条
+              </span>
+              <AppLink
+                href="/chat"
+                data-testid="overview-more-sessions-link"
+                className="shrink-0 font-medium text-foreground hover:underline"
+              >
+                查看全部会话 →
+              </AppLink>
             </CardFooter>
           ) : null}
         </Card>
@@ -363,17 +430,35 @@ export function OverviewPage() {
               </div>
             ) : meta ? (
               <dl className="divide-y">
-                <EnvRow label="模型" icon={Cpu}>
+                <EnvRow
+                  label="模型"
+                  icon={Cpu}
+                  href="/settings"
+                  hrefTitle="前往设置查看 / 修改模型"
+                  testId="overview-model-link"
+                >
                   <span className="font-mono text-xs break-all" title={meta.model}>
                     {shortModelName(meta.model) || "—"}
                   </span>
                 </EnvRow>
-                <EnvRow label="工作目录" icon={FolderGit2}>
+                <EnvRow
+                  label="工作目录"
+                  icon={FolderGit2}
+                  href="/files"
+                  hrefTitle="打开文件页浏览此工作目录"
+                  testId="overview-cwd-link"
+                >
                   <span className="font-mono text-xs break-all" title={meta.cwd}>
                     {meta.cwd || "—"}
                   </span>
                 </EnvRow>
-                <EnvRow label="权限模式" icon={Shield}>
+                <EnvRow
+                  label="权限模式"
+                  icon={Shield}
+                  href="/settings"
+                  hrefTitle="前往设置查看权限配置"
+                  testId="overview-permission-link"
+                >
                   {meta.permission_mode ? (
                     <Badge variant="outline" className="font-mono text-[11px] font-normal">
                       {meta.permission_mode}
@@ -392,7 +477,13 @@ export function OverviewPage() {
                 </EnvRow>
                 <EnvRow label="默认模式" icon={Crosshair}>
                   <div className="flex flex-col gap-1 sm:items-end">
-                    <EngagementModeBadge mode={defaultEngagementMode} />
+                    <AppLink
+                      href="/chat"
+                      title="前往新建对话选择运行模式"
+                      className="rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                    >
+                      <EngagementModeBadge mode={defaultEngagementMode} />
+                    </AppLink>
                     <span className="max-w-56 text-[11px] leading-relaxed text-muted-foreground">
                       {engagementModeDescription(defaultEngagementMode)}
                       （后端默认模式；新建会话时可选择，未手动选择时使用）

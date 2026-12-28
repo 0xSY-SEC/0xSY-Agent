@@ -567,89 +567,111 @@ export interface TopologyLayoutPoint {
   y: number;
 }
 
+/** Spacing constants are based on the real node card size (w-[220px], ~52px tall). */
 const LAYOUT_NODE_W = 220;
-const LAYOUT_NODE_H = 96;
-const LAYOUT_LR_COL_GAP = 110;
-const LAYOUT_LR_ROW_GAP = 36;
-const LAYOUT_TB_COL_GAP = 36;
-const LAYOUT_TB_ROW_GAP = 110;
+const LAYOUT_NODE_H = 54;
+/** LR: horizontal room between columns leaves space for edge labels; vertical gap keeps cards tight. */
+const LAYOUT_LR_COL_GAP = 96;
+const LAYOUT_LR_ROW_GAP = 24;
+/** TB: vertical room between rows leaves space for edge labels; horizontal gap keeps cards tight. */
+const LAYOUT_TB_COL_GAP = 32;
+const LAYOUT_TB_ROW_GAP = 84;
+const LAYOUT_COMPONENT_GAP = 56;
+const LAYOUT_ISOLATED_GAP_X = 24;
+const LAYOUT_ISOLATED_GAP_Y = 16;
 const LAYOUT_MARGIN = 24;
+const LAYOUT_ORDER_SWEEPS = 3;
 
-function assignLayer(id: string, layer: Map<string, number>, predecessors: Map<string, string[]>): void {
-  let value = 0;
-  for (const pred of predecessors.get(id) ?? []) {
-    const predLayer = layer.get(pred);
-    if (predLayer !== undefined) value = Math.max(value, predLayer + 1);
-  }
-  layer.set(id, value);
+interface LayoutBlock {
+  positions: Record<string, TopologyLayoutPoint>;
+  width: number;
+  height: number;
+}
+
+const NODE_KIND_RANK = new Map<TopologyNodeKind, number>(TOPOLOGY_NODE_KINDS.map((kind, index) => [kind, index]));
+
+/** Best-effort /24 (IPv4) or /64 (IPv6) prefix used to keep related hosts adjacent. */
+function nodeSubnet(node: TopologyNode | undefined): string {
+  const ip = node?.ip?.trim() ?? "";
+  if (!ip) return "";
+  const ipv4 = /^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}$/.exec(ip);
+  if (ipv4?.[1]) return ipv4[1];
+  const parts = ip.split(":");
+  if (parts.length >= 4) return parts.slice(0, 4).join(":").toLowerCase();
+  return "";
+}
+
+function compareNodeGroup(a: TopologyNode | undefined, b: TopologyNode | undefined): number {
+  const rankA = a ? (NODE_KIND_RANK.get(a.kind) ?? TOPOLOGY_NODE_KINDS.length) : TOPOLOGY_NODE_KINDS.length;
+  const rankB = b ? (NODE_KIND_RANK.get(b.kind) ?? TOPOLOGY_NODE_KINDS.length) : TOPOLOGY_NODE_KINDS.length;
+  if (rankA !== rankB) return rankA - rankB;
+  const subnetA = nodeSubnet(a);
+  const subnetB = nodeSubnet(b);
+  if (subnetA === subnetB) return 0;
+  return subnetA < subnetB ? -1 : 1;
 }
 
 /**
- * Deterministic layered layout (Kahn topological order; cycle members are broken
- * deterministically by lowest remaining in-degree then original order). Nodes in the same
- * layer are stacked in original order and centered across the cross-axis.
+ * Lay out one connected component: Kahn longest-path layer assignment (cycles broken
+ * deterministically by lowest remaining in-degree, then original order), initial ordering grouped
+ * by kind/subnet, then several barycenter sweeps to reduce edge crossings.
  */
-export function layoutTopology(
-  nodes: TopologyNode[],
-  edges: TopologyEdge[],
+function layoutComponent(
+  memberIds: string[],
+  order: Map<string, number>,
+  nodeById: Map<string, TopologyNode>,
+  adjacency: Map<string, string[]>,
+  predecessors: Map<string, string[]>,
+  neighbors: Map<string, string[]>,
   direction: "LR" | "TB",
-): Record<string, TopologyLayoutPoint> {
-  const order = new Map<string, number>();
-  for (const node of nodes) {
-    if (!order.has(node.id)) order.set(node.id, order.size);
-  }
-  const adjacency = new Map<string, string[]>();
-  const predecessors = new Map<string, string[]>();
-  for (const id of order.keys()) {
-    adjacency.set(id, []);
-    predecessors.set(id, []);
-  }
-  const seenPairs = new Set<string>();
-  for (const edge of edges) {
-    if (edge.from === edge.to || !order.has(edge.from) || !order.has(edge.to)) continue;
-    const pairKey = `${edge.from}\u0000${edge.to}`;
-    if (seenPairs.has(pairKey)) continue;
-    seenPairs.add(pairKey);
-    adjacency.get(edge.from)?.push(edge.to);
-    predecessors.get(edge.to)?.push(edge.from);
-  }
-
-  const layer = new Map<string, number>();
+): LayoutBlock {
+  const layerOf = new Map<string, number>();
   const remainingInDegree = new Map<string, number>();
-  for (const id of order.keys()) {
+  for (const id of memberIds) {
     remainingInDegree.set(id, (predecessors.get(id) ?? []).length);
   }
   const processed = new Set<string>();
   const queue: string[] = [];
-  for (const id of order.keys()) {
+  for (const id of memberIds) {
     if ((remainingInDegree.get(id) ?? 0) === 0) queue.push(id);
   }
   let head = 0;
+  const assignLayer = (id: string) => {
+    let value = 0;
+    for (const pred of predecessors.get(id) ?? []) {
+      const predLayer = layerOf.get(pred);
+      if (predLayer !== undefined) value = Math.max(value, predLayer + 1);
+    }
+    layerOf.set(id, value);
+  };
   const processNode = (id: string) => {
     if (processed.has(id)) return;
     processed.add(id);
-    assignLayer(id, layer, predecessors);
+    assignLayer(id);
     for (const next of adjacency.get(id) ?? []) {
       const remaining = (remainingInDegree.get(next) ?? 0) - 1;
       remainingInDegree.set(next, remaining);
       if (remaining === 0) queue.push(next);
     }
   };
-  while (head < queue.length) {
-    const id = queue[head];
-    head += 1;
-    if (id !== undefined) processNode(id);
-  }
+  const drainQueue = () => {
+    while (head < queue.length) {
+      const id = queue[head];
+      head += 1;
+      if (id !== undefined) processNode(id);
+    }
+  };
+  drainQueue();
 
-  // Cycle members (and anything downstream of them) were never released by Kahn's algorithm.
+  // Cycle members (and anything downstream of them) are never released by Kahn's algorithm.
   // Break cycles deterministically: pick the unprocessed node with the fewest unprocessed
   // predecessors (ties by original order), assign its layer from processed predecessors, then
   // release newly-unblocked successors through the normal queue.
-  while (processed.size < order.size) {
+  while (processed.size < memberIds.length) {
     let candidate: string | null = null;
     let bestRemaining = Number.POSITIVE_INFINITY;
     let bestOrder = Number.POSITIVE_INFINITY;
-    for (const id of order.keys()) {
+    for (const id of memberIds) {
       if (processed.has(id)) continue;
       const remaining = remainingInDegree.get(id) ?? 0;
       const index = order.get(id) ?? 0;
@@ -661,57 +683,234 @@ export function layoutTopology(
     }
     if (!candidate) break;
     processNode(candidate);
-    // Drain any newly unblocked successors before picking the next cycle breaker.
-    while (head < queue.length) {
-      const id = queue[head];
-      head += 1;
-      if (id !== undefined) processNode(id);
-    }
+    drainQueue();
   }
 
   let maxLayer = 0;
-  for (const value of layer.values()) maxLayer = Math.max(maxLayer, value);
+  for (const value of layerOf.values()) maxLayer = Math.max(maxLayer, value);
   const layers: string[][] = Array.from({ length: maxLayer + 1 }, () => []);
-  for (const id of order.keys()) {
-    const layerIndex = layer.get(id) ?? 0;
+  for (const id of memberIds) {
+    const layerIndex = layerOf.get(id) ?? 0;
     layers[layerIndex]?.push(id);
   }
+  // Seed each layer with kind/subnet grouping (stable via original order).
   for (const list of layers) {
-    list.sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
+    list.sort((a, b) => {
+      const group = compareNodeGroup(nodeById.get(a), nodeById.get(b));
+      if (group !== 0) return group;
+      return (order.get(a) ?? 0) - (order.get(b) ?? 0);
+    });
   }
 
-  const positions: Record<string, TopologyLayoutPoint> = {};
+  // Deterministic barycenter sweeps (forward then backward) to reduce edge crossings.
+  const crossPos = new Map<string, number>();
+  const syncPositions = (layer: string[]) => {
+    layer.forEach((id, index) => {
+      crossPos.set(id, index);
+    });
+  };
+  for (const list of layers) syncPositions(list);
+  const orderLayer = (layer: string[], referenceLayer: string[]) => {
+    const reference = new Set(referenceLayer);
+    const entries = layer.map((id, index) => {
+      let sum = 0;
+      let count = 0;
+      for (const neighbor of neighbors.get(id) ?? []) {
+        if (!reference.has(neighbor)) continue;
+        const pos = crossPos.get(neighbor);
+        if (pos === undefined) continue;
+        sum += pos;
+        count += 1;
+      }
+      return { id, index, barycenter: count > 0 ? sum / count : index };
+    });
+    entries.sort((a, b) => a.barycenter - b.barycenter || a.index - b.index);
+    entries.forEach((entry, index) => {
+      layer[index] = entry.id;
+    });
+    syncPositions(layer);
+  };
+  for (let sweep = 0; sweep < LAYOUT_ORDER_SWEEPS; sweep += 1) {
+    for (let index = 1; index < layers.length; index += 1) {
+      const layer = layers[index];
+      const reference = layers[index - 1];
+      if (layer && reference) orderLayer(layer, reference);
+    }
+    for (let index = layers.length - 2; index >= 0; index -= 1) {
+      const layer = layers[index];
+      const reference = layers[index + 1];
+      if (layer && reference) orderLayer(layer, reference);
+    }
+  }
+
   const maxCount = Math.max(1, ...layers.map((list) => list.length));
-  if (direction === "LR") {
-    const rowStep = LAYOUT_NODE_H + LAYOUT_LR_ROW_GAP;
-    const colStep = LAYOUT_NODE_W + LAYOUT_LR_COL_GAP;
-    const totalHeight = maxCount * LAYOUT_NODE_H + Math.max(0, maxCount - 1) * LAYOUT_LR_ROW_GAP;
-    layers.forEach((list, layerIndex) => {
-      const layerHeight = list.length * LAYOUT_NODE_H + Math.max(0, list.length - 1) * LAYOUT_LR_ROW_GAP;
-      const startY = LAYOUT_MARGIN + (totalHeight - layerHeight) / 2;
-      list.forEach((id, rowIndex) => {
-        positions[id] = {
-          x: Math.round(LAYOUT_MARGIN + layerIndex * colStep),
-          y: Math.round(startY + rowIndex * rowStep),
-        };
-      });
+  const isLr = direction === "LR";
+  const mainNode = isLr ? LAYOUT_NODE_W : LAYOUT_NODE_H;
+  const crossNode = isLr ? LAYOUT_NODE_H : LAYOUT_NODE_W;
+  const mainGap = isLr ? LAYOUT_LR_COL_GAP : LAYOUT_TB_ROW_GAP;
+  const crossGap = isLr ? LAYOUT_LR_ROW_GAP : LAYOUT_TB_COL_GAP;
+  const mainStep = mainNode + mainGap;
+  const crossStep = crossNode + crossGap;
+  const crossTotal = maxCount * crossNode + (maxCount - 1) * crossGap;
+  const mainTotal = layers.length * mainNode + (layers.length - 1) * mainGap;
+  const positions: Record<string, TopologyLayoutPoint> = {};
+  layers.forEach((list, layerIndex) => {
+    const layerCross = list.length * crossNode + (list.length - 1) * crossGap;
+    const startCross = (crossTotal - layerCross) / 2;
+    const main = layerIndex * mainStep;
+    list.forEach((id, crossIndex) => {
+      const cross = startCross + crossIndex * crossStep;
+      positions[id] = isLr
+        ? { x: Math.round(main), y: Math.round(cross) }
+        : { x: Math.round(cross), y: Math.round(main) };
     });
-  } else {
-    const colStep = LAYOUT_NODE_W + LAYOUT_TB_COL_GAP;
-    const rowStep = LAYOUT_NODE_H + LAYOUT_TB_ROW_GAP;
-    const totalWidth = maxCount * LAYOUT_NODE_W + Math.max(0, maxCount - 1) * LAYOUT_TB_COL_GAP;
-    layers.forEach((list, layerIndex) => {
-      const layerWidth = list.length * LAYOUT_NODE_W + Math.max(0, list.length - 1) * LAYOUT_TB_COL_GAP;
-      const startX = LAYOUT_MARGIN + (totalWidth - layerWidth) / 2;
-      list.forEach((id, colIndex) => {
-        positions[id] = {
-          x: Math.round(startX + colIndex * colStep),
-          y: Math.round(LAYOUT_MARGIN + layerIndex * rowStep),
-        };
-      });
-    });
+  });
+  return {
+    positions,
+    width: isLr ? mainTotal : crossTotal,
+    height: isLr ? crossTotal : mainTotal,
+  };
+}
+
+/** Isolated nodes are packed into a compact grid block instead of one giant layer. */
+function layoutIsolatedBlock(ids: string[], direction: "LR" | "TB"): LayoutBlock {
+  const positions: Record<string, TopologyLayoutPoint> = {};
+  if (ids.length === 0) return { positions, width: 0, height: 0 };
+  const cellW = LAYOUT_NODE_W + LAYOUT_ISOLATED_GAP_X;
+  const cellH = LAYOUT_NODE_H + LAYOUT_ISOLATED_GAP_Y;
+  const targetAspect = direction === "LR" ? 1.8 : 1.4;
+  const cols = Math.min(ids.length, Math.max(1, Math.ceil(Math.sqrt((ids.length * cellH * targetAspect) / cellW))));
+  const rows = Math.ceil(ids.length / cols);
+  ids.forEach((id, index) => {
+    const col = index % cols;
+    const row = Math.floor(index / cols);
+    positions[id] = { x: Math.round(col * cellW), y: Math.round(row * cellH) };
+  });
+  return {
+    positions,
+    width: cols * LAYOUT_NODE_W + (cols - 1) * LAYOUT_ISOLATED_GAP_X,
+    height: rows * LAYOUT_NODE_H + (rows - 1) * LAYOUT_ISOLATED_GAP_Y,
+  };
+}
+
+/** Shelf-pack component blocks into rows, roughly matching the viewport aspect ratio. */
+function packLayoutBlocks(blocks: LayoutBlock[], direction: "LR" | "TB"): Record<string, TopologyLayoutPoint> {
+  const positions: Record<string, TopologyLayoutPoint> = {};
+  if (blocks.length === 0) return positions;
+  const gap = LAYOUT_COMPONENT_GAP;
+  const aspect = direction === "LR" ? 1.8 : 1.4;
+  let maxWidth = 0;
+  let totalArea = 0;
+  for (const block of blocks) {
+    maxWidth = Math.max(maxWidth, block.width);
+    totalArea += (block.width + gap) * (block.height + gap);
+  }
+  const rowLimit = Math.max(maxWidth, Math.sqrt(totalArea * aspect));
+  let cursorX = 0;
+  let cursorY = 0;
+  let rowHeight = 0;
+  for (const block of blocks) {
+    if (cursorX > 0 && cursorX + block.width > rowLimit) {
+      cursorX = 0;
+      cursorY += rowHeight + gap;
+      rowHeight = 0;
+    }
+    for (const [id, point] of Object.entries(block.positions)) {
+      positions[id] = {
+        x: Math.round(LAYOUT_MARGIN + cursorX + point.x),
+        y: Math.round(LAYOUT_MARGIN + cursorY + point.y),
+      };
+    }
+    cursorX += block.width + gap;
+    rowHeight = Math.max(rowHeight, block.height);
   }
   return positions;
+}
+
+/**
+ * Deterministic layered layout. Undirected connected components are laid out independently
+ * (Kahn longest-path layers within each component, cycle members broken deterministically by
+ * lowest remaining in-degree then original order, barycenter sweeps within each layer to reduce
+ * crossings), then packed compactly; isolated nodes are arranged in a compact grid. `direction`
+ * controls the main axis (LR: layers flow left→right, TB: top→bottom).
+ */
+export function layoutTopology(
+  nodes: TopologyNode[],
+  edges: TopologyEdge[],
+  direction: "LR" | "TB",
+): Record<string, TopologyLayoutPoint> {
+  const order = new Map<string, number>();
+  const nodeById = new Map<string, TopologyNode>();
+  for (const node of nodes) {
+    if (order.has(node.id)) continue;
+    order.set(node.id, order.size);
+    nodeById.set(node.id, node);
+  }
+  if (order.size === 0) return {};
+
+  const adjacency = new Map<string, string[]>();
+  const predecessors = new Map<string, string[]>();
+  const neighbors = new Map<string, string[]>();
+  for (const id of order.keys()) {
+    adjacency.set(id, []);
+    predecessors.set(id, []);
+    neighbors.set(id, []);
+  }
+  const seenDirected = new Set<string>();
+  const seenUndirected = new Set<string>();
+  for (const edge of edges) {
+    if (edge.from === edge.to || !order.has(edge.from) || !order.has(edge.to)) continue;
+    const directedKey = `${edge.from}\u0000${edge.to}`;
+    if (!seenDirected.has(directedKey)) {
+      seenDirected.add(directedKey);
+      adjacency.get(edge.from)?.push(edge.to);
+      predecessors.get(edge.to)?.push(edge.from);
+    }
+    const undirectedKey = edge.from < edge.to ? directedKey : `${edge.to}\u0000${edge.from}`;
+    if (!seenUndirected.has(undirectedKey)) {
+      seenUndirected.add(undirectedKey);
+      neighbors.get(edge.from)?.push(edge.to);
+      neighbors.get(edge.to)?.push(edge.from);
+    }
+  }
+
+  // Undirected connected components (deterministic: iterate in original node order).
+  const visited = new Set<string>();
+  const blocks: LayoutBlock[] = [];
+  const isolatedIds: string[] = [];
+  for (const start of order.keys()) {
+    if (visited.has(start)) continue;
+    const stack: string[] = [start];
+    visited.add(start);
+    const members: string[] = [];
+    while (stack.length > 0) {
+      const id = stack.pop();
+      if (id === undefined) continue;
+      members.push(id);
+      for (const next of neighbors.get(id) ?? []) {
+        if (visited.has(next)) continue;
+        visited.add(next);
+        stack.push(next);
+      }
+    }
+    members.sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
+    if (members.length === 1) {
+      isolatedIds.push(start);
+      continue;
+    }
+    blocks.push(layoutComponent(members, order, nodeById, adjacency, predecessors, neighbors, direction));
+  }
+
+  if (isolatedIds.length > 0) {
+    isolatedIds.sort((a, b) => {
+      const group = compareNodeGroup(nodeById.get(a), nodeById.get(b));
+      if (group !== 0) return group;
+      return (order.get(a) ?? 0) - (order.get(b) ?? 0);
+    });
+    blocks.push(layoutIsolatedBlock(isolatedIds, direction));
+  }
+
+  return packLayoutBlocks(blocks, direction);
 }
 
 export interface TopologyStats {

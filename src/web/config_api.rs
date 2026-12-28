@@ -19,7 +19,9 @@
 //! returned immediately but only fully apply to long-lived providers/pools after restart; the
 //! PUT response lists any such patched keys under `restart_required`.
 
-use crate::config::{Config, FileSettings, MIN_MAX_RESULT_SIZE_CHARS, normalize_reasoning_effort};
+use crate::config::{
+    Config, FileSettings, MIN_MAX_RESULT_SIZE_CHARS, ModelLimits, normalize_reasoning_effort,
+};
 use crate::hooks::HookSettings;
 use crate::permissions::{PermissionMode, PermissionSettings};
 use crate::providers::ModelCatalogEntry;
@@ -30,6 +32,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -46,7 +49,7 @@ static PUT_CONFIG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 
 /// Whitelist of settings keys accepted by `PUT /api/config` and written to `settings.json`
 /// (every key matches its `FileSettings` field name). `cwd` is read-only and intentionally absent.
-pub const WHITELIST_KEYS: [&str; 23] = [
+pub const WHITELIST_KEYS: [&str; 24] = [
     "model",
     "provider",
     "permission_mode",
@@ -70,6 +73,7 @@ pub const WHITELIST_KEYS: [&str; 23] = [
     EXTRA_MODELS_KEY,
     "hooks",
     "permissions",
+    "model_limits",
 ];
 
 /// Public configuration view (never includes `api_key` or `base_url`).
@@ -99,6 +103,8 @@ pub struct ConfigJson {
     pub llm_fallback_models: Vec<String>,
     pub hooks: HookSettings,
     pub permissions: PermissionSettings,
+    /// Per-model context-window overrides (`context_window` / optional `max_output_tokens`).
+    pub model_limits: HashMap<String, ModelLimits>,
 }
 
 impl ConfigJson {
@@ -138,6 +144,7 @@ impl ConfigJson {
             llm_fallback_models: cfg.llm_fallback_models.clone(),
             hooks: cfg.hooks.clone(),
             permissions: cfg.permissions.clone(),
+            model_limits: cfg.model_limits.clone(),
         }
     }
 }
@@ -163,6 +170,52 @@ pub fn router_with_path(settings_path: PathBuf) -> Router<Arc<WebState>> {
 
 fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+/// Validate and normalize a `model_limits` map: `{ "<model id>": { "context_window": N,
+/// "max_output_tokens"?: N | null } }`. Keys are trimmed (blank keys rejected),
+/// `context_window` must be an integer >= 1000, and `max_output_tokens` 0/null/absent is
+/// normalized to omitted (`None`).
+fn validate_model_limits(value: &Value) -> Result<Value, String> {
+    let entries = value
+        .as_object()
+        .ok_or_else(|| "model_limits must be an object mapping model ids to limits".to_string())?;
+    let mut out = Map::new();
+    for (raw_id, raw_limits) in entries {
+        let id = raw_id.trim();
+        if id.is_empty() {
+            return Err("model_limits keys must be non-empty model ids".to_string());
+        }
+        let limits = raw_limits.as_object().ok_or_else(|| {
+            format!("model_limits[{id:?}] must be an object with context_window")
+        })?;
+        let context_window = limits
+            .get("context_window")
+            .and_then(Value::as_u64)
+            .filter(|v| (1000..=usize::MAX as u64).contains(v))
+            .ok_or_else(|| {
+                format!("model_limits[{id:?}].context_window must be an integer >= 1000")
+            })?;
+        let max_output_tokens = match limits.get("max_output_tokens") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64() {
+                Some(0) => None,
+                Some(n) if n <= usize::MAX as u64 => Some(n),
+                _ => {
+                    return Err(format!(
+                        "model_limits[{id:?}].max_output_tokens must be an integer >= 1 or null"
+                    ));
+                }
+            },
+        };
+        let mut normalized = Map::new();
+        normalized.insert("context_window".to_string(), json!(context_window));
+        if let Some(max_output_tokens) = max_output_tokens {
+            normalized.insert("max_output_tokens".to_string(), json!(max_output_tokens));
+        }
+        out.insert(id.to_string(), Value::Object(normalized));
+    }
+    Ok(Value::Object(out))
 }
 
 fn validate_value(key: &str, value: &Value) -> Result<Value, String> {
@@ -240,6 +293,7 @@ fn validate_value(key: &str, value: &Value) -> Result<Value, String> {
                 .map_err(|e| format!("permissions must be a valid permissions object: {e}"))?;
             Ok(json!(parsed))
         }
+        "model_limits" => validate_model_limits(value),
         "auto_compact"
         | "microcompact"
         | "memory_auto_extract"
@@ -412,6 +466,18 @@ pub fn apply_settings_map_to_config(base: &mut Config, map: &Map<String, Value>)
             "auto_compact_threshold_tokens" => {
                 if let Some(n) = value.as_u64().and_then(|n| usize::try_from(n).ok()) {
                     base.auto_compact_threshold_tokens = n;
+                }
+            }
+            "model_limits" => {
+                // Replace rather than merge: an applied `model_limits` map is the complete
+                // override set (a PUT patch carries the full map from ConfigJson), so an id
+                // omitted from the map loses its override. `Config::resolve` still merges
+                // layers per model id across settings files.
+                if let Ok(layer) = serde_json::from_value::<HashMap<String, ModelLimits>>(value.clone())
+                {
+                    let mut replaced = HashMap::new();
+                    crate::config::merge_model_limits(&mut replaced, &layer);
+                    base.model_limits = replaced;
                 }
             }
             "memory_auto_extract" => {
@@ -719,14 +785,27 @@ where
     Config::resolve(&base.cwd, user_fs.as_ref(), project_fs.as_ref(), |name| env(name))
         .map_err(|err| format!("invalid effective configuration: {err}"))?;
     let mut cfg = base.clone();
-    if let Some(map) = user_map {
-        apply_settings_map_to_config(&mut cfg, map);
-    }
-    if let Some(map) = project_map {
-        apply_settings_map_to_config(&mut cfg, map);
+    // `model_limits` layers merge per model id across settings files (project over user),
+    // matching `Config::resolve`; the PUT handler replaces the settings-level override map
+    // explicitly so removed ids clear their overrides.
+    let mut model_limit_layers: Vec<&Value> = Vec::new();
+    for map in [user_map, project_map].into_iter().flatten() {
+        if let Some(limits) = map.get("model_limits") {
+            model_limit_layers.push(limits);
+            let mut without_limits = map.clone();
+            without_limits.remove("model_limits");
+            apply_settings_map_to_config(&mut cfg, &without_limits);
+        } else {
+            apply_settings_map_to_config(&mut cfg, map);
+        }
     }
     let env_map = env_settings_map(|name| env(name));
     apply_settings_map_to_config(&mut cfg, &env_map);
+    for limits_value in model_limit_layers {
+        if let Ok(layer) = serde_json::from_value::<HashMap<String, ModelLimits>>(limits_value.clone()) {
+            crate::config::merge_model_limits(&mut cfg.model_limits, &layer);
+        }
+    }
     cfg.cwd = base.cwd.clone();
     cfg.validate_effective()
         .map_err(|err| format!("invalid effective configuration: {err}"))?;
@@ -954,7 +1033,7 @@ async fn put_config(
     } else {
         None
     };
-    let candidate = match effective_config_from_maps(
+    let mut candidate = match effective_config_from_maps(
         &before,
         Some(&candidate_map),
         project_map.as_ref(),
@@ -964,6 +1043,10 @@ async fn put_config(
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
     let before_effective_cfg = before_effective.as_ref().ok().cloned();
+    // A PUT `model_limits` patch carries the full override map from ConfigJson, so it
+    // replaces the settings-level override set instead of merging into it (omitting an id
+    // removes its override). `candidate.model_limits` stays override-only; catalog metadata
+    // is layered underneath at runtime by `WebState::effective_model_limits_for`.
     if let Some(model) = clean.get("model").and_then(Value::as_str) {
         let allowed_cfg = before_effective_cfg.as_ref().unwrap_or(&before);
         if !model_allowed(&state.models, allowed_cfg, model) {
@@ -1122,6 +1205,7 @@ mod tests {
             "llm_fallback_models",
             "hooks",
             "permissions",
+            "model_limits",
         ];
         for key in expected {
             assert!(v.get(key).is_some(), "missing {key} in {v}");
@@ -1133,6 +1217,7 @@ mod tests {
         assert_eq!(v["reasoning_effort"], "none");
         assert_eq!(v["provider"], "anthropic");
         assert!(v["llm_fallback_models"].is_array());
+        assert_eq!(v["model_limits"], json!({}));
         assert_eq!(v["cwd"], dir.path().to_string_lossy().to_string());
     }
 
@@ -1171,6 +1256,11 @@ mod tests {
             "llm_retry_base_ms": 250,
             "llm_retry_max_ms": 5_000,
             "llm_fallback_models": [" backup-1 ", "backup-2"],
+            "model_limits": {
+                "vendor/model-a": {"context_window": 200000, "max_output_tokens": 8192},
+                "vendor/model-b": {"context_window": 100000, "max_output_tokens": 0},
+                "  vendor/model-c  ": {"context_window": 300000, "max_output_tokens": null, "ignored": true}
+            },
             "cwd": "/should/not/change",
             "api_key": "sk-must-not-write",
             "base_url": "https://evil.example",
@@ -1203,6 +1293,23 @@ mod tests {
             vec!["backup-1".to_string(), "backup-2".to_string()]
         );
         assert_eq!(fs.max_result_size_chars, Some(22_000));
+        let fs_limits = fs.model_limits.expect("model_limits persisted");
+        assert_eq!(
+            fs_limits.get("vendor/model-a"),
+            Some(&ModelLimits { context_window: 200_000, max_output_tokens: Some(8_192) })
+        );
+        // max_output_tokens 0/null is normalized to omitted (None); keys are trimmed.
+        assert_eq!(
+            fs_limits.get("vendor/model-b"),
+            Some(&ModelLimits { context_window: 100_000, max_output_tokens: None })
+        );
+        assert_eq!(
+            fs_limits.get("vendor/model-c"),
+            Some(&ModelLimits { context_window: 300_000, max_output_tokens: None })
+        );
+        assert!(raw["model_limits"]["vendor/model-b"].get("max_output_tokens").is_none());
+        assert!(raw["model_limits"]["vendor/model-c"].get("max_output_tokens").is_none());
+        assert!(raw["model_limits"]["vendor/model-c"].get("ignored").is_none());
 
         let base = base_config(&dir);
         let effective = effective_config(&base, &path).unwrap();
@@ -1220,6 +1327,18 @@ mod tests {
         assert_eq!(effective.llm_fallback_models, vec!["backup-1", "backup-2"]);
         assert_eq!(effective.cwd, base.cwd);
         assert_eq!(effective.base_url.as_deref(), Some("https://internal-gateway.example/v1"));
+        assert_eq!(
+            effective.model_limits.get("vendor/model-a"),
+            Some(&ModelLimits { context_window: 200_000, max_output_tokens: Some(8_192) })
+        );
+        assert_eq!(
+            effective.model_limits.get("vendor/model-b"),
+            Some(&ModelLimits { context_window: 100_000, max_output_tokens: None })
+        );
+        assert_eq!(
+            effective.model_limits.get("vendor/model-c"),
+            Some(&ModelLimits { context_window: 300_000, max_output_tokens: None })
+        );
 
         // Pure in-memory patch merge works without touching disk.
         let mut pure = base.clone();
@@ -1230,6 +1349,7 @@ mod tests {
         assert_eq!(pure.subagent_max_turns, 77);
         assert_eq!(pure.max_result_size_chars, 22_000);
         assert_eq!(pure.cwd, base.cwd);
+        assert_eq!(pure.model_limits, effective.model_limits);
     }
 
     #[test]
@@ -1305,6 +1425,19 @@ mod tests {
             json!({"permissions": {"allow": "not-a-list"}}),
             json!({"llm_fallback_models": "not-a-list"}),
             json!({"llm_fallback_models": [123]}),
+            json!({"model_limits": "not-an-object"}),
+            json!({"model_limits": [1, 2]}),
+            json!({"model_limits": {"": {"context_window": 1000}}}),
+            json!({"model_limits": {"   ": {"context_window": 1000}}}),
+            json!({"model_limits": {"vendor/model": 5}}),
+            json!({"model_limits": {"vendor/model": {}}}),
+            json!({"model_limits": {"vendor/model": {"context_window": 999}}}),
+            json!({"model_limits": {"vendor/model": {"context_window": -1}}}),
+            json!({"model_limits": {"vendor/model": {"context_window": 1000.5}}}),
+            json!({"model_limits": {"vendor/model": {"context_window": "1000"}}}),
+            json!({"model_limits": {"vendor/model": {"context_window": 1000, "max_output_tokens": -1}}}),
+            json!({"model_limits": {"vendor/model": {"context_window": 1000, "max_output_tokens": "8k"}}}),
+            json!({"model_limits": {"vendor/model": {"context_window": 1000, "max_output_tokens": 1.5}}}),
         ];
         for c in bad_cases {
             let obj = c.as_object().unwrap().clone();
@@ -1328,9 +1461,34 @@ mod tests {
             json!({"llm_max_retries": 0}),
             json!({"llm_max_retries": 20}),
             json!({"browser_idle_timeout_ms": 0}),
+            json!({"model_limits": {}}),
+            json!({"model_limits": {"vendor/model": {"context_window": 1000}}}),
+            json!({"model_limits": {" vendor/model ": {"context_window": 1000, "max_output_tokens": null}}}),
+            json!({"model_limits": {"vendor/model": {"context_window": 1000, "max_output_tokens": 0}}}),
+            json!({"model_limits": {"vendor/model": {"context_window": 1000, "max_output_tokens": 1}}}),
         ] {
             assert!(validate_patch(good.as_object().unwrap()).is_ok(), "should accept {good}");
         }
+
+        // Normalization: keys trimmed, max_output_tokens 0/null/absent omitted.
+        let normalized = validate_patch(
+            json!({"model_limits": {
+                " vendor/a ": {"context_window": 2000, "max_output_tokens": 0},
+                "vendor/b": {"context_window": 3000, "max_output_tokens": null},
+                "vendor/c": {"context_window": 4000, "max_output_tokens": 500}
+            }})
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            normalized["model_limits"],
+            json!({
+                "vendor/a": {"context_window": 2000},
+                "vendor/b": {"context_window": 3000},
+                "vendor/c": {"context_window": 4000, "max_output_tokens": 500}
+            })
+        );
     }
 
     #[tokio::test]
@@ -1554,6 +1712,8 @@ mod tests {
             provider: String::new(),
             display_name: id.to_string(),
             reasoning_levels: vec!["none".into()],
+            context_window: None,
+            max_output_tokens: None,
         }
     }
 
@@ -1918,6 +2078,253 @@ mod tests {
     }
 
     #[test]
+    fn effective_config_merges_model_limits_across_settings_layers() {
+        let dir = TempDir::new("cfg-limits-layers");
+        let user_path = dir.path().join("home").join("settings.json");
+        std::fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &user_path,
+            json!({"model_limits": {
+                "user/model": {"context_window": 100_000},
+                "shared/model": {"context_window": 110_000}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let project_root = dir.path().join("proj");
+        let project_settings = project_root.join(".0xsy").join("settings.json");
+        std::fs::create_dir_all(project_settings.parent().unwrap()).unwrap();
+        std::fs::write(
+            &project_settings,
+            json!({"model_limits": {
+                "project/model": {"context_window": 200_000},
+                "shared/model": {"context_window": 220_000}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let mut base = base_config(&dir);
+        base.cwd = project_root;
+        let effective = effective_config_with_env(&base, &user_path, |_| None).unwrap();
+        assert_eq!(
+            effective.model_limits.get("user/model").map(|limits| limits.context_window),
+            Some(100_000)
+        );
+        assert_eq!(
+            effective.model_limits.get("project/model").map(|limits| limits.context_window),
+            Some(200_000)
+        );
+        assert_eq!(
+            effective.model_limits.get("shared/model").map(|limits| limits.context_window),
+            Some(220_000),
+            "project layer overrides the same model id"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_config_model_limits_replace_clear_roundtrip_and_hot_reload_ctx() {
+        let dir = TempDir::new("cfg-model-limits-put");
+        let settings_path = dir.path().join("home").join("settings.json");
+        let (app, state) = make_app_state(&dir, settings_path.clone());
+        let slot = state.slot("cfg-model-limits-session");
+        let ctx =
+            super::super::runner::build_context(&state, "cfg-model-limits-session", &slot).unwrap();
+        slot.record_config_seen(state.config_snapshot());
+        *slot.ctx.lock().await = Some(ctx);
+
+        // Valid PUT with two overrides; max_output_tokens 0 is normalized to omitted.
+        let (st, v) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            br#"{"model_limits":{"runtime-model":{"context_window":200000,"max_output_tokens":8192},"gpt-5.4":{"context_window":150000,"max_output_tokens":0}}}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["saved"], true);
+        assert_eq!(v["runtime_updated"], true, "{v}");
+        assert_eq!(v["model_limits"]["runtime-model"]["context_window"], 200_000);
+        assert_eq!(v["model_limits"]["runtime-model"]["max_output_tokens"], 8_192);
+        assert_eq!(v["model_limits"]["gpt-5.4"]["context_window"], 150_000);
+        assert!(
+            v["model_limits"]["gpt-5.4"].get("max_output_tokens").is_none(),
+            "{v}"
+        );
+
+        // Runtime snapshot + existing slot context receive the override (hot reload).
+        let snapshot = state.config_snapshot();
+        assert_eq!(
+            snapshot.model_limits.get("runtime-model"),
+            Some(&ModelLimits { context_window: 200_000, max_output_tokens: Some(8_192) })
+        );
+        assert_eq!(
+            snapshot.model_limits.get("gpt-5.4"),
+            Some(&ModelLimits { context_window: 150_000, max_output_tokens: None })
+        );
+        {
+            let guard = slot.ctx.lock().await;
+            let ctx = guard.as_ref().unwrap();
+            assert_eq!(
+                ctx.model_limits.get("runtime-model").map(|limits| limits.context_window),
+                Some(200_000),
+                "model_limits changes are hot-applied to existing contexts"
+            );
+            assert_eq!(
+                ctx.model_limits.get("gpt-5.4").map(|limits| limits.context_window),
+                Some(150_000)
+            );
+        }
+
+        // Persisted normalized map survives GET and ConfigJson round-trip.
+        let raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(raw["model_limits"]["runtime-model"]["context_window"], 200_000);
+        assert_eq!(raw["model_limits"]["runtime-model"]["max_output_tokens"], 8_192);
+        assert!(raw["model_limits"]["gpt-5.4"].get("max_output_tokens").is_none());
+        let (st, gv) = req(&app, "GET", "/api/config", b"").await;
+        assert_eq!(st, StatusCode::OK, "{gv}");
+        assert_eq!(gv["model_limits"], v["model_limits"]);
+        let cfg_json = ConfigJson::from_config(&snapshot);
+        let roundtrip: ConfigJson =
+            serde_json::from_value(serde_json::to_value(&cfg_json).unwrap()).unwrap();
+        assert_eq!(roundtrip.model_limits, cfg_json.model_limits);
+        assert_eq!(roundtrip.model_limits.len(), 2);
+
+        // Invalid model_limits return 400 and leave settings/runtime untouched.
+        let after_valid = std::fs::read_to_string(&settings_path).unwrap();
+        for bad in [
+            br#"{"model_limits":"nope"}"#.as_slice(),
+            br#"{"model_limits":{"":{"context_window":1000}}}"#.as_slice(),
+            br#"{"model_limits":{"runtime-model":{"context_window":999}}}"#.as_slice(),
+            br#"{"model_limits":{"runtime-model":{}}}"#.as_slice(),
+            br#"{"model_limits":{"runtime-model":{"context_window":1000,"max_output_tokens":-1}}}"#
+                .as_slice(),
+        ] {
+            let (st, ev) = req(&app, "PUT", "/api/config", bad).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{ev}");
+            assert!(ev["error"].is_string(), "{ev}");
+        }
+        assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), after_valid);
+        assert_eq!(
+            state.config_snapshot().model_limits.len(),
+            2,
+            "rejected PUT must not change runtime limits"
+        );
+
+        // A later PUT replaces the whole override set: omitted ids are removed.
+        let (st, v) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            br#"{"model_limits":{"gpt-5.4":{"context_window":160000}}}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let snapshot = state.config_snapshot();
+        assert!(
+            !snapshot.model_limits.contains_key("runtime-model"),
+            "omitted id is removed: {:?}",
+            snapshot.model_limits
+        );
+        assert_eq!(
+            snapshot.model_limits.get("gpt-5.4"),
+            Some(&ModelLimits { context_window: 160_000, max_output_tokens: None })
+        );
+        {
+            let guard = slot.ctx.lock().await;
+            let ctx = guard.as_ref().unwrap();
+            // Settings override removed: the runtime map falls back to the synthesized catalog
+            // metadata for the configured model, while the explicit gpt-5.4 override remains.
+            assert_eq!(
+                ctx.model_limits.get("runtime-model"),
+                Some(&ModelLimits { context_window: 1_000_000, max_output_tokens: Some(128_000) })
+            );
+            assert_eq!(
+                ctx.model_limits.get("gpt-5.4").map(|limits| limits.context_window),
+                Some(160_000)
+            );
+        }
+
+        // Empty map clears all overrides.
+        let (st, v) = req(&app, "PUT", "/api/config", br#"{"model_limits":{}}"#).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["model_limits"], json!({}));
+        assert!(state.config_snapshot().model_limits.is_empty());
+        {
+            let guard = slot.ctx.lock().await;
+            let ctx = guard.as_ref().unwrap();
+            assert_eq!(
+                ctx.model_limits.get("runtime-model"),
+                Some(&ModelLimits { context_window: 1_000_000, max_output_tokens: Some(128_000) }),
+                "clearing settings overrides keeps synthesized catalog metadata at runtime"
+            );
+        }
+        let raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(raw["model_limits"], json!({}));
+        let (st, gv) = req(&app, "GET", "/api/config", b"").await;
+        assert_eq!(st, StatusCode::OK, "{gv}");
+        assert_eq!(gv["model_limits"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn put_config_model_limits_clear_keeps_catalog_metadata() {
+        let dir = TempDir::new("cfg-model-limits-catalog");
+        let settings_path = dir.path().join("home").join("settings.json");
+        let mut cfg = base_config(&dir);
+        cfg.model_limits.insert(
+            "catalog/model".into(),
+            ModelLimits { context_window: 1_000_000, max_output_tokens: Some(128_000) },
+        );
+        let state = Arc::new(
+            WebState::new(
+                cfg,
+                Arc::new(ScriptedProvider::new(vec![])),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(McpManager::empty()),
+                None,
+            )
+            .with_models(vec![ModelCatalogEntry {
+                id: "catalog/model".into(),
+                provider: "catalog".into(),
+                display_name: "model".into(),
+                reasoning_levels: vec!["none".into()],
+                context_window: Some(1_000_000),
+                max_output_tokens: Some(128_000),
+            }]),
+        );
+        let app = router_with_path(settings_path.clone()).with_state(Arc::clone(&state));
+
+        let (st, v) = req(
+            &app,
+            "PUT",
+            "/api/config",
+            br#"{"model_limits":{"catalog/model":{"context_window":200000,"max_output_tokens":8192}}}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(
+            state.config_snapshot().model_limits.get("catalog/model"),
+            Some(&ModelLimits { context_window: 200_000, max_output_tokens: Some(8_192) }),
+            "settings override wins over catalog metadata"
+        );
+
+        let (st, v) = req(&app, "PUT", "/api/config", br#"{"model_limits":{}}"#).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["model_limits"], json!({}));
+        assert!(
+            state.config_snapshot().model_limits.get("catalog/model").is_none(),
+            "settings overrides are cleared; Config.model_limits stays override-only"
+        );
+        let effective = state.effective_model_limits_for(&state.config_snapshot());
+        assert_eq!(
+            effective.get("catalog/model"),
+            Some(&ModelLimits { context_window: 1_000_000, max_output_tokens: Some(128_000) }),
+            "catalog metadata survives clearing settings overrides in the runtime effective map"
+        );
+    }
+
+    #[test]
     fn write_user_settings_serializes_concurrent_read_modify_writes() {
         let dir = TempDir::new("cfg-concurrent-write");
         let path = dir.path().join("home").join("settings.json");
@@ -1955,6 +2362,7 @@ mod tests {
                         "max_result_size_chars" => json!(15_000),
                         "hooks" => json!({"PreToolUse": []}),
                         "permissions" => json!({"allow": ["bash(echo *)"]}),
+                        "model_limits" => json!({"concurrent/model": {"context_window": 100_000}}),
                         other => panic!("unhandled whitelist key {other}"),
                     };
                     patch.insert(key, value);

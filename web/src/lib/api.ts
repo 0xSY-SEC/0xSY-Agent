@@ -17,6 +17,7 @@ import type {
   EngagementMode,
   Meta,
   ModelInfo,
+  ModelLimitsInfo,
   PermissionDecision,
   ProjectInput,
   ProjectSummary,
@@ -136,12 +137,17 @@ function normalizeModelInfo(raw: unknown): ModelInfo | null {
     (value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0,
   );
   const contextWindow = contextRaw !== undefined ? Math.floor(contextRaw) : undefined;
+  const outputRaw = [raw.max_output_tokens, raw.maxOutputTokens].find(
+    (value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0,
+  );
+  const maxOutputTokens = outputRaw !== undefined ? Math.floor(outputRaw) : undefined;
   return {
     id,
     display_name: displayName || shortModelName(id) || id,
     provider,
     reasoning_levels: normalizeReasoningLevels(raw.reasoning_levels),
     ...(contextWindow !== undefined ? { context_window: contextWindow } : {}),
+    ...(maxOutputTokens !== undefined ? { max_output_tokens: maxOutputTokens } : {}),
   };
 }
 
@@ -180,6 +186,42 @@ export async function getMeta(): Promise<Meta> {
     reasoning_effort,
     models,
   };
+}
+
+function positiveTokenCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : null;
+}
+
+/**
+ * Per-model context window / max output limits (`GET /api/model-limits?model=<id>`).
+ * Tolerates 4xx/5xx/network failures by returning null so the settings form stays usable.
+ */
+export async function getModelLimits(modelId: string): Promise<ModelLimitsInfo | null> {
+  const model = modelId.trim();
+  if (!model) return null;
+  try {
+    const res = await request(`/model-limits?model=${encodeURIComponent(model)}`, {
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    const raw: unknown = await res.json();
+    if (!isRecord(raw)) return null;
+    const thresholdRaw = raw.auto_compact_threshold;
+    const autoCompactThreshold =
+      typeof thresholdRaw === "number" && Number.isFinite(thresholdRaw) && thresholdRaw > 0
+        ? Math.floor(thresholdRaw)
+        : 0;
+    return {
+      model: typeof raw.model === "string" && raw.model.trim() ? raw.model.trim() : model,
+      context_window: positiveTokenCount(raw.context_window),
+      max_output_tokens: positiveTokenCount(raw.max_output_tokens),
+      auto_compact_threshold: autoCompactThreshold,
+      source: typeof raw.source === "string" && raw.source.trim() ? raw.source.trim() : "fallback",
+    };
+  } catch {
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------

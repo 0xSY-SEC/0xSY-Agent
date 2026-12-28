@@ -2,6 +2,7 @@
 // Secrets such as `api_key` are never part of the returned model and are stripped on write.
 
 import { ApiError } from "./api";
+import type { ModelLimitOverride } from "./types";
 import { isRecord } from "./utils";
 
 export interface AppConfig {
@@ -25,6 +26,8 @@ export interface AppConfig {
   llm_retry_base_ms: number;
   llm_retry_max_ms: number;
   llm_fallback_models: string[];
+  /** Per-model context window / max output overrides (persisted in `settings.json`). */
+  model_limits?: Record<string, ModelLimitOverride>;
 }
 
 export const CONFIG_PATCH_KEYS = [
@@ -47,6 +50,7 @@ export const CONFIG_PATCH_KEYS = [
   "llm_retry_base_ms",
   "llm_retry_max_ms",
   "llm_fallback_models",
+  "model_limits",
 ] as const;
 
 export type ConfigPatchKey = (typeof CONFIG_PATCH_KEYS)[number];
@@ -86,6 +90,31 @@ function modelsList(value: unknown): string[] {
   return out;
 }
 
+function positiveInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : null;
+}
+
+/** Normalize one `model_limits` entry; returns null when the context window is missing/invalid. */
+export function normalizeModelLimitOverride(raw: unknown): ModelLimitOverride | null {
+  if (!isRecord(raw)) return null;
+  const contextWindow = positiveInt(raw.context_window);
+  if (contextWindow === null) return null;
+  return { context_window: contextWindow, max_output_tokens: positiveInt(raw.max_output_tokens) };
+}
+
+/** Normalize the `model_limits` override map: trim keys, drop empty keys / invalid entries, integer values. */
+export function normalizeModelLimits(raw: unknown): Record<string, ModelLimitOverride> {
+  if (!isRecord(raw)) return {};
+  const out: Record<string, ModelLimitOverride> = {};
+  for (const [rawKey, rawEntry] of Object.entries(raw)) {
+    const key = rawKey.trim();
+    if (!key) continue;
+    const override = normalizeModelLimitOverride(rawEntry);
+    if (override) out[key] = override;
+  }
+  return out;
+}
+
 /** Pick only known whitelist fields from raw backend JSON (never copies `api_key` or unknown fields). */
 export function normalizeAppConfig(raw: unknown): AppConfig {
   const data = isRecord(raw) ? raw : {};
@@ -110,6 +139,7 @@ export function normalizeAppConfig(raw: unknown): AppConfig {
     llm_retry_base_ms: num(data.llm_retry_base_ms, 500),
     llm_retry_max_ms: num(data.llm_retry_max_ms, 15000),
     llm_fallback_models: modelsList(data.llm_fallback_models),
+    model_limits: normalizeModelLimits(data.model_limits),
   };
 }
 
@@ -119,7 +149,8 @@ export function sanitizeConfigPatch(patch: ConfigPatch): ConfigPatch {
   const body: Record<string, unknown> = {};
   for (const key of CONFIG_PATCH_KEYS) {
     if (Object.hasOwn(source, key) && source[key] !== undefined) {
-      body[key] = source[key];
+      // `model_limits` replaces the whole override map, so ship a pruned/integer-normalized copy.
+      body[key] = key === "model_limits" ? normalizeModelLimits(source[key]) : source[key];
     }
   }
   return body as ConfigPatch;

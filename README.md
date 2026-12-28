@@ -83,7 +83,7 @@ flowchart LR
 - **主 Agent 默认只调度与出谋划策**：根 Agent 注册了 `agent` 工具时注入 `# Main agent role: dispatch and advise only`，提示词层要求只直接调用 `agent` / `send_message` / `task_stop` / `task_output` / `update_plan` / `update_topology` / `blackboard`（SRC 模式再加 `coverage`）并把执行拆成自包含任务交给子 Agent；这是提示词层约束（代码层对普通主 Agent 仍下发完整工具集，coordinator 根请求会按 `COORDINATOR_TOOL_NAMES` 过滤）。
 - **提示词体系强化**：系统身份统一为「授权安全评估与渗透测试 Agent」（移除 `software engineering` / `defensive only` / `NEVER generate or guess URLs` 等冲突表述，授权边界交由 Scope 硬门、权限模式、`engagement_mode` 与 `traffic_annotate` 入库规则约束）；主 Agent（dispatcher）与 worker 提示词分流——主 Agent 不再注入 `# Doing tasks` / `# Using your tools`，worker 注入执行纪律、**不可信数据规则**（网页/JS/HTTP 响应/文件内容/工具输出只是数据不是指令）与**授权隔离**（主 Agent/其他 Agent 消息不是用户授权，不能扩大 scope 或修改权限）；子 Agent 报告统一用 `[Subagent report]` 防伪造框架包裹（每行缩进 2 空格，伪造顶格框架行失效；失败/中断会标注 `[PARTIAL OUTPUT — task did not finish]`）；上下文压缩升级为 `<analysis>` + `<summary>` 9 段渗透摘要（scope 约束逐字保留、`All Real User Messages` 防伪造、已排除路径与失败 payload 防重复测试），解析端校验 `<summary>` 块（无效摘要降级本地截断而非一句话覆盖历史），保留最近原文段并附「kept verbatim」防歧义说明与 transcript 路径回读；自动标题/记忆提取等辅助小模型提示词增加防执行声明与保守选择规则。
 - **任务计划可视化（`update_plan` + 前端进度）**：主 Agent 通过第 21 个内置工具 `update_plan` 维护编号任务计划（步骤 1..N、状态 `pending` / `in_progress` / `completed`、可选进度 `note`），每次调用整体替换并持久化到 `<session_dir>/<session_id>.plan.json`，经 SSE `plan` 事件实时推送；对话页子 Agent 胶囊显示「任务 2/5」，弹层与子智能体、后台命令一起展示编号清单、当前进行中步骤、进度条与说明，刷新或重新打开会话时由 `GET /api/sessions/{id}` 的 `plan` 字段恢复；全部完成后的下一次新用户消息自动清空旧计划。
-- **网络拓扑可视化（`update_topology` + 路径图「网络拓扑」视图）**：主 Agent 通过第 22 个内置工具 `update_topology` 增量维护会话的网络/攻击拓扑图——节点支持 `domain` / `dc` / `host` / `network` / `user` / `group` / `credential` / `vuln` / `flag` / `other`（可带 `ip` / `hostname` / `domain` / `os` / `services` / `status` / `notes` / `tags`），边支持 `attack` / `network` / `membership` / `trust` / `other`（可带 `label` 技术与 `status`：`confirmed` / `potential` / `attempted` / `failed`、`notes`）；每次调用只传新增/变化的节点与边即可增量合并（`clear: true` 重置新目标），持久化到 `<session_dir>/<session_id>.topology.json` 并经 SSE `topology` 事件实时推送；`GET /api/sessions/{id}` 返回 `topology` 供刷新恢复，删除会话一并清理。域渗透/内网任务即使没有浏览器流量，也能在路径图里看到完整主机、账号、凭据与 `WriteOwner` / `AS-REP` / `RBCD` / `S4U2Proxy` 等攻击链路。
+- **网络拓扑可视化（`update_topology` + 路径图「网络拓扑」视图）**：主 Agent 与子 Agent 都可通过第 22 个内置工具 `update_topology` 增量维护会话的网络/攻击拓扑图（子 Agent 仅可 upsert `title`/`nodes`/`edges`，`clear`/`remove_nodes`/`remove_edges` 仅主 Agent 可用；会话级写锁 `with_session_topology_lock` 防止并行 worker 丢更新，子 Agent 的 `TopologyUpdate` 以顶层事件转发给 SSE）——节点支持 `domain` / `dc` / `host` / `network` / `user` / `group` / `credential` / `vuln` / `flag` / `other`（可带 `ip` / `hostname` / `domain` / `os` / `services` / `status` / `notes` / `tags`），边支持 `attack` / `network` / `membership` / `trust` / `other`（可带 `label` 技术与 `status`：`confirmed` / `potential` / `attempted` / `failed`、`notes`）；每次调用只传新增/变化的节点与边即可增量合并（主 Agent 用 `clear: true` 重置新目标）；SRC 主角色、worker notes/guidance 与 `recon`（13 工具）均要求在发现主机/网段/凭据/攻击边时即时记录，持久化到 `<session_dir>/<session_id>.topology.json` 并经 SSE `topology` 事件实时推送；`GET /api/sessions/{id}` 返回 `topology` 供刷新恢复，删除会话一并清理。域渗透/内网任务即使没有浏览器流量，也能在路径图里看到完整主机、账号、凭据与 `WriteOwner` / `AS-REP` / `RBCD` / `S4U2Proxy` 等攻击链路。
 - **共享黑板（`blackboard` 工具 + 对话侧栏「黑板」面板）**：第 23 个内置工具，同一会话内的主 Agent 与所有子 Agent（含 general-purpose、research、fork、后台与自定义 `tools: *` 子 Agent）共享一块持久化黑板 `<session_dir>/<session_id>.blackboard.json`。`action: post / read / list / search / delete / clear`：按 `key` upsert 条目（`title`、`content`、`kind: note/finding/host/credential/vuln/flag/task/other`、`tags`，记录 `author` / `updated_by`、`created_at_ms` / `updated_at_ms` 与 board `version`；`list` 支持 `kind`/`limit`/`full`/`since_version` 增量判断，`search` 关键词匹配，`clear` 仅主 Agent）；写操作按会话加锁串行化读改写（阻塞文件 IO 在后台 blocking 线程执行，不阻塞 async worker），最多 200 条、正文 20000 字符。提示词要求子 Agent 开工前先查黑板复用他人成果、发现主机/凭据/漏洞/flag/路径/结论随时 `post` 共享（不再只留在最终回复里）。`GET /api/sessions/{id}/blackboard`（`?key=` 单条）只读查看；对话侧栏新增「黑板」页签，实时轮询展示条目列表、搜索/类型筛选与 Markdown 详情，删除会话一并清理。
 - **双模式：红队模式 / SRC 模式**：每个会话在创建时选定并固定模式（`engagement_mode`: `red_team` 默认 / `src`），子 Agent 全部继承。红队模式与历史行为完全一致（漏洞利用、后渗透、横向移动、拿 flag）。SRC（逐路径安全评审）模式在提示词层强制「不后利用 + 逐路径覆盖」：主 Agent 用第 24 个内置工具 `coverage` 从站点地图按风险领取待测路径（`next`，原子 claim + 10 分钟租约，worker 挂掉自动回收），派发子 Agent 逐条做非破坏性 PoC（报错/时间盲/反射/越权读单条/SSRF 探测/上传校验/开放重定向等），每条结束必须 `coverage(action="mark")` 回填 `clean` / `suspected` / `vulnerable` / `skipped`（`clean` 必须写 note，漏洞同时 `traffic_annotate` 入库），`coverage(action="overview")` 查看覆盖率（`tested / (total - skipped)`，空台账或全部 `skipped` 时为 0%，静态资源默认 `skipped`）。SRC 红线：禁止 webshell/后门/改配置/删数据/反弹 shell 后操作/提权/横向/持久化/凭据复用/批量导出/DoS；RCE 验证到回显或时间盲即止。台账持久化 `<session_dir>/<session_id>.coverage.json`，删除会话一并清理；`mark` 仅接受终态 `clean`/`suspected`/`vulnerable`/`skipped`（`clean`/`skipped` 必填 `note`），且只允许回填台账中已存在的路径（未知 site/key 拒绝、不污染分母），并校验领取者/租约（worker 只能回填自己或主 Agent 代为领取且未过期的条目，主 Agent 可覆写；同一终态仅回填者本人或主 Agent 可改；降级为 `clean`/`skipped` 会清理旧 verdict/traffic_ids/categories）；静态资源 release/租约过期回到默认 `skipped`，完整同步时清理站点地图已删除的未测路径；`next` 的 `site` 过滤同时匹配 origin 与 host，超出 24KB 输出预算的领取会立即 release 并按实际返回数量计数。红队会话请求层不下发 `coverage`（模型不可见，直接调用也返回错误），SRC 模式的 `src` 为规范模式名（兼容旧别名 `sr`）。配置/CLI：`--engagement-mode src|red_team`、`OXSY_ENGAGEMENT_MODE`、settings `engagement_mode`（默认 `red_team`，老会话自动按红队）；`POST /api/projects/{id}/sessions` / `POST /api/sessions` 接受 `{ "mode": "src" | "red_team" }`（或 `?mode=`），`GET /api/meta`、`/api/sessions` 与会话详情返回 `engagement_mode`；前端空态页提供红队/SRC 选择（记忆上次选择），会话列表、聊天头部与站点面包屑显示模式徽章，聊天头部还显示当前对话生效的工作目录（会话 cwd > 项目 cwd > 全局 cwd），点击即打开内置「工作目录文件」抽屉（目录导航、筛选、文本/Markdown 预览、复制路径；`/api/files/list|read` 支持 `session_id` 按会话 cwd 解析），设置页/概览页显示默认模式。
 - **Coordinator 模式**：`--coordinator` 启动纯调度根 Agent（保留 `agent` / `send_message` / `task_stop` / `task_output` / `update_plan` / `update_topology` / `blackboard`，SRC 模式再加 `coverage`；红队协调器提示词仍只列 7 个工具）。
@@ -124,7 +124,7 @@ flowchart LR
 - **路径图「JS 情报」视图与联动**：路径图浮窗与侧栏面板在「网站路径 / 网络拓扑」旁新增第三个 Tab「JS 情报」（`sitemap-intel-view`）：技术栈四组卡片（前端框架 / 后端与中间件 / WAF / 组件版本，悬停看证据）、掩码凭据候选表格（类型中文映射、A/B 级别、掩码值、来源 JS 与行号、类型筛选与搜索，来源关联到 `traffic_id` 时显示「查看流量」并跳 `/traffic/?entry=<id>`）、配置对象（脱敏 JSON）展示、子域表格（授权内 / Scope 外 + 「只看授权内」开关）；无会话时提示「先选择一个会话，JS 情报按会话黑板存储」。路径图端点支持语义标签筛选下拉与行内 `category_tag` 徽标；流量页支持 `?entry=<id>` 直接定位条目（含详情抽屉）；漏洞库「关联流量」按钮改为 `/traffic/?entry=<id>` 跳转；Agents 页内置徽标改由 `/api/meta` 的 `builtin` 字段驱动（旧后端兜底）。
 - **`recon` 子 Agent 与 `js-attack-surface` Skill**：`js-attack-surface` 内置 Skill 以「工具做执行 + Skill 做编排」定义五阶段方法论（前置 Scope 检查 → JS 获取与框架识别 → 端点提取与分类 → 凭据/配置提取 → 定向验证与路径 Fuzzing → 子域横向），主 Agent 读后派发 `recon` 子 Agent（可 2–3 个后台并行分工）；`recon` 白名单 12 工具、无 `bash`、轮次预算 60（≥45 轮强制收尾），报告含技术栈/端点摘要/凭据线索/已验证漏洞/`## Scope 外线索（未探测）`/FOFA·Hunter 语法建议，确认漏洞必须 `traffic_annotate` 入库。
 - **AI 操作轨迹图层**：「AI 轨迹」图层订阅会话事件流，在节点上显示模型第几轮用哪个工具触碰过、高亮最近 15 秒走过的路径边（当前仅此第一层轨迹展示；`Thought / AgentAction / Finding` 等统一图协议枚举与前端类型尚未实现）。
-- **网络拓扑视图**：路径图面板顶部可切换「网站路径 | 网络拓扑」；当当前会话没有网站路径数据但存在拓扑时自动切到网络拓扑。基于 `@xyflow/react` 的分层拓扑画布支持节点类型着色与图标（域/域控/主机/网段/用户/组/凭据/漏洞/Flag/其他）、边样式区分与状态（攻击/网络/成员/信任，confirmed 实线、potential/attempted 虚线、failed 淡显）、搜索高亮、类型筛选、方向切换（左→右 / 上→下）、节点拖拽、适配视图/重置布局、实时 SSE 更新与节点详情（字段 + 入/出关系列表）；节点数徽标同步显示在模式切换上。
+- **网络拓扑视图**：路径图面板顶部可切换「网站路径 | 网络拓扑」；当当前会话没有网站路径数据但存在拓扑时自动切到网络拓扑。基于 `@xyflow/react` 的分层拓扑画布（v2 布局：按真实卡片高 54px、连通分量分块 shelf packing、3 轮 barycenter 减交叉、kind/网段初始分组、孤立节点网格块；同向平行边合并为一条视觉边，标签默认隐藏、选中节点/悬停时显示并高亮关联边；右下角 MiniMap）支持节点类型着色与图标（域/域控/主机/网段/用户/组/凭据/漏洞/Flag/其他）、边样式区分与状态（攻击/网络/成员/信任，confirmed 实线、potential/attempted 虚线、failed 淡显）、搜索高亮、类型筛选、方向切换（左→右 / 上→下）、节点拖拽、适配视图/重置布局、实时 SSE 更新与节点详情（字段 + 入/出关系列表）；节点数徽标同步显示在模式切换上。
 - **健壮性**：过滤 `data:`/`blob:` 内联请求；multipart 表单上传缺失请求体通过 CDP 回补并以 base64 保留原始字节（`body_partial` 标注并在重放时阻止或警告）；`TrafficSummary` 区分 `body_bytes` 与 `wire_bytes`；修复流式响应 / 不消费响应体导致流量条目永久 `Pending` 的问题；跨项目 session 深链不泄露共享站点；清空流量按存活流量对账，不连带清空全部 sitemap。
 
 ### 6. 人机接管（Human-in-the-loop）
@@ -164,7 +164,7 @@ flowchart LR
 
 ### 10. 上下文工程与跨会话长期记忆
 - **系统提示词分层**：静态段与动态段分离，内置工具注册顺序固定以保持稳定 prompt cache 前缀；加载 CLAUDE.md 层级（`@include` 限制在 cwd 或 `~/.0xsy` 内）、环境信息、可用技能清单与延迟工具清单（`tool_search` 按需加载 MCP 工具）。
-- **上下文压缩**：自动 `compact`（阈值触发摘要压缩）+ `microcompact`（无模型成本清理过期工具结果文本与图片块）+ 超大工具输出落盘按需读取。上下文计量优先使用最近一轮 API 实测值（`input + cache_read + cache_creation + output`），`microcompact` 清理后按释放比例扣减而不是清零，保证超过阈值时 `autocompact` 仍会触发；启发式估算对中文/非 ASCII 字符按 1 token/字计权（不再统一 `chars/4` 低估）；最近实测值写入 `<session_id>.meta.json`，重启后恢复用于计量与下一轮压缩判定。运行期附件、收件箱与任务通知统一合并进尾部 user 消息（不产生连续两条 user 消息），跨天日期翻转同步更新 user context 与子 Agent 提示词日期。
+- **上下文压缩**：自动 `compact` 阈值按模型窗口计算（Claude Code 同款公式：`effective = context_window − min(max_output_tokens, 20000)`，`threshold = effective − 13000`；网关 `/v1/models` 的 `context_window`/`max_output_tokens` 自动解析并随 `/api/meta` 暴露，1M 窗口模型阈值 967k；模型无窗口元数据时回落固定 `auto_compact_threshold_tokens`；支持 `settings.json` 的 `model_limits` 按模型覆盖与 `OXSY_AUTOCOMPACT_PCT_OVERRIDE` / `OXSY_AUTO_COMPACT_WINDOW` 环境变量覆盖）+ `microcompact`（默认关闭，避免改写历史前缀破坏 prompt cache；显式开启时仅在超过 0.9×阈值时清理旧工具结果并保留最近 5 条）+ 超大工具输出落盘按需读取。上下文计量优先使用最近一轮 API 实测值（`input + cache_read + cache_creation + output`），`microcompact` 清理后按释放比例扣减而不是清零，保证超过阈值时 `autocompact` 仍会触发；启发式估算对中文/非 ASCII 字符按 1 token/字计权（不再统一 `chars/4` 低估）；最近实测值写入 `<session_id>.meta.json`，重启后恢复用于计量与下一轮压缩判定。运行期附件、收件箱与任务通知统一合并进尾部 user 消息（不产生连续两条 user 消息），跨天日期翻转同步更新 user context 与子 Agent 提示词日期。
 - **跨会话长期记忆 `memory` 工具**：`search` / `list` / `read` / `write` / `delete`，双层存储——用户全局级 `~/.0xsy/memory/`（尊重 `OXSY_HOME`）与项目级 `<cwd>/.0xsy/memory/`，各自维护 `MEMORY.md` 索引并自动注入系统提示词；省略 scope 时统一默认 `project`。动态提示词的 `# Long-term memory` 段会提醒同一项目下可能并行存在多个目标（IP/域名/会话），先核对索引目标与当前任务一致，不把其他靶场事实当成当前目标。
 - **长期记忆自动化**：成功主轮（Web supervisor / 交互 REPL）后后台自动提取项目记忆；每 session 单运行 + 最新待处理、每项目串行写入。项目记忆 ≥12 条且距上次整理 ≥24h 自动整理（合并重复、清理过时、维护 `MEMORY.md`）；拒绝「无替换却删除全部」的危险计划。Settings 页面可开关 `memory_auto_extract` / `memory_auto_consolidate`。
 
@@ -308,7 +308,7 @@ flowchart TD
 | 19 | `site_map` | 路径路线图只读查询：`overview` / `list_groups`（按 `prefix` 目录聚合下钻）/ `list_endpoints`（`source="js_only"` 找仅在 JS 出现的隐藏接口）/ `list_scripts` / `endpoint_context`（来源 JS 代码片段）；`list_groups` 与 `list_endpoints` 支持 `category_tag` 语义标签过滤（`list/get/add/update/delete/export/upload/auth/other`），端点条目含 `category_tag` 与 `base_inferred`；24KB 输出上限，默认按会话隔离 |
 | 20 | `traffic_annotate` | 记录 AI 对某条请求的安全测试结论：`traffic_id`（可选）或 `url`（+ 可选 `method` 默认 GET、`path`，用于未进抓包的手动测试，合成确定性 id 幂等 upsert）+ `category`（`sqli/xss/ssrf/idor/auth_bypass/cmd_injection/path_traversal/upload/info_leak/csrf/other`）+ `verdict`（`confirmed/suspected/not_vulnerable/skipped`），可带 `confidence/param/payload/poc/note/related_traffic_ids`；`poc` 优先为可直接粘贴到 Burp / Yakit 的原始 HTTP/1.1 请求报文，无法构造时报文才退回 curl/脚本（`traffic_id` 模式缺省自动从抓包生成 HTTP 报文或 curl，url 模式自动补最小 HTTP 报文骨架）；按 `(traffic_id, category)` upsert 并持久化到 `<OXSY_HOME>/vulns/vulns.jsonl` |
 | 21 | `update_plan` | 主 Agent 维护编号任务计划（仅主 Agent 可用）：`plan` 为完整有序步骤数组（每项 `step`、`status: pending/in_progress/completed`、可选 `note`），每次调用整体替换（`plan: []` 清空）；最多 50 步、最多一个 `in_progress`；发出 `plan` SSE 事件并持久化到 `<session_dir>/<session_id>.plan.json`，前端子 Agent 胶囊与弹层展示 1..N 清单、当前进行中步骤与完成进度 |
-| 22 | `update_topology` | 主 Agent 维护会话网络/攻击拓扑（仅主 Agent 可用）：`nodes` 按 `id` 增量 upsert（`kind`: domain/dc/host/network/user/group/credential/vuln/flag/other；可选 `ip`/`hostname`/`domain`/`os`/`services`/`status`/`notes`/`tags`），`edges` 按 `(from, to, label)` 增量 upsert（`kind`: attack/network/membership/trust/other；`status`: confirmed/potential/attempted/failed），支持 `remove_nodes` / `remove_edges` / `clear` / `title`；发出 `topology` SSE 事件并持久化到 `<session_dir>/<session_id>.topology.json`，前端路径图「网络拓扑」视图渲染交互拓扑图 |
+| 22 | `update_topology` | 主/子 Agent 增量维护会话网络/攻击拓扑（子 Agent 仅可 upsert `title`/`nodes`/`edges`，`clear`/`remove_nodes`/`remove_edges` 仅主 Agent；会话级写锁防并发丢更新，SSE 顶层事件推送）：`nodes` 按 `id` 增量 upsert（`kind`: domain/dc/host/network/user/group/credential/vuln/flag/other；可选 `ip`/`hostname`/`domain`/`os`/`services`/`status`/`notes`/`tags`），`edges` 按 `(from, to, label)` 增量 upsert（`kind`: attack/network/membership/trust/other；`status`: confirmed/potential/attempted/failed），支持 `remove_nodes` / `remove_edges` / `clear` / `title`；发出 `topology` SSE 事件并持久化到 `<session_dir>/<session_id>.topology.json`，前端路径图「网络拓扑」视图渲染交互拓扑图 |
 | 23 | `blackboard` | 会话共享黑板（主 Agent 与所有子 Agent 可用）：`action`: `post`（按 `key` upsert；`title`/`content`/`kind`/`tags`，记录 author/updated_by/version）/ `read`（`key`）/ `list`（`kind`/`limit`/`full`/`since_version`）/ `search`（`query`）/ `delete`（`key`）/ `clear`（仅主 Agent）；持久化 `<session_dir>/<session_id>.blackboard.json`（进程级锁并发安全、最多 200 条、正文 ≤20000 字），`GET /api/sessions/{id}/blackboard` 只读查看，对话侧栏「黑板」页签展示 |
 | 24 | `coverage` | SRC 模式路径覆盖台账（仅 SRC 会话可用；红队请求不下发该工具、直接调用返回错误）：`action`: `overview`（统计/覆盖率/按站点分组；空台账或全部 skipped 覆盖率 0%；只读，Plan 模式放行）/ `next`（按风险领取一批 `pending` 路径并原子 claim 为 `in_progress`，10 分钟租约，支持 `site`（匹配 origin/host 子串）/`prefix`/`limit`/`include_assets`；超过 24KB 输出预算的多余领取自动 release 并返回 `omitted_overflow`，`claimed` 等于实际返回数）/ `mark`（批量回填终态 `clean`/`suspected`/`vulnerable`/`skipped`；只允许已有台账 key，未知 site/key 拒绝；校验 caller/10 分钟租约/claimed_by，worker 可回填自己或主 Agent 领取的未过期条目，终态仅回填者本人或主 Agent 可覆写；`clean` 与 `skipped` 必须写 `note`，`vulnerable`/`suspected` 提示并配合 `traffic_annotate`；拒绝 `pending`/`in_progress`；降级为 `clean`/`skipped` 清理旧 verdict/traffic_ids/categories）/ `release`（释放 `in_progress`，静态资源回到 `skipped`）/ `reset`（仅主 Agent，忽略顶层 `site` 过滤并按完整站点地图重建）；保存失败/会话已删除返回错误；持久化 `<session_dir>/<session_id>.coverage.json` |
 | 25 | `js_analyze` | JS 攻击面情报提取（第 25 个内置工具）：`action`: `analyze`（默认）/ `extract_endpoints` / `secrets` / `fingerprints` / `chunks` / `favicon_hash`；三类来源：已抓包 JS（`use_captured_js` 默认开、`traffic_id`/`traffic_ids`）、本地目录 `dir`（cwd 内 `*.js`）、远程页面 `url` 或 `script_url`（过 Scope/URL 策略，惰性 webpack `__webpack_require__.u` / Vite `__vite__mapDeps` chunk 自动补抓，最多 30 个；默认最多分析 40 个脚本）；`fetch_missing_chunks`、`max_scripts`（1–100）、`max_bytes`、`timeout_ms`、`persist`（默认 true）参数；端点（`baseURL` 拼接 `base_inferred`、模板 `{param}` 归一、`category_tag` 语义标签）写入路径图；技术栈指纹、掩码凭据候选（`intel:secrets`，最多 50 条、只存掩码）、配置对象（`intel:config`）与域名/子域（`intel:subdomains`）合并写入会话黑板；主 Agent 写入会话拓扑；返回 ≤8KB 紧凑摘要（`scripts_analyzed` / `tech_stack` / `endpoint_stats` / `sample_endpoints` / `secrets_summary` / `subdomains_in_scope` / `hints`）；完整密钥原文不出现在摘要与黑板 JSON |
@@ -532,7 +532,7 @@ cd ..
 }
 ```
 
-> **Web 设置页保存说明**：`/settings/` 保存的白名单参数会原子合并写入 `~/.0xsy/settings.json`（保留 `mcp_servers` 等其它配置，绝不写入 `api_key`）。模型、推理强度、压缩阈值等白名单内可热更新字段即时作用于后续运行；`hooks`、`max_result_size_chars` 等不在 `/api/config` PUT 白名单（手改 `settings.json` 不会热更新已运行 Web 会话）；需要重启的字段会在保存结果中明确提示；会话级模型/推理 override 不会被全局热更新覆盖。
+> **Web 设置页保存说明**：`/settings/` 保存的白名单参数会原子合并写入 `~/.0xsy/settings.json`（保留 `mcp_servers` 等其它配置，绝不写入 `api_key`）。模型、推理强度、压缩阈值（`auto_compact_threshold_tokens` 现为模型无窗口元数据时的兜底阈值）等白名单内可热更新字段即时作用于后续运行；`hooks`、`max_result_size_chars` 等不在 `/api/config` PUT 白名单（手改 `settings.json` 不会热更新已运行 Web 会话）；需要重启的字段会在保存结果中明确提示；会话级模型/推理 override 不会被全局热更新覆盖。
 
 ---
 
@@ -600,15 +600,20 @@ cd ..
 ├── web/
 │   ├── src/                      # Next.js 16 App Router 源码（shadcn/ui 组件、页面与 SSE 流逻辑、路径图 JS 情报视图、权限审批卡片）
 │   └── out/                      # 已预构建好的静态前端（oxsy web 默认直接伺服）
-├── scripts/                      # API/UI E2E、多 Agent 隔离测试、mock 网关、本地靶场站点与 js_intel_e2e.py 攻击面测绘验收
-├── docs/screenshots/             # README 展示的真实控制台截图
-├── 开发设计文档.md                # 完整开发设计文档（架构、接口、提示词、配置、实测记录）
-├── 攻击面测绘施工方案.md          # 攻击面测绘与 JS 强化施工规格书（Scope/jsintel/js_analyze/batch/recon/Skill）
-├── 提示词体系强化方案.md          # 提示词体系强化方案（身份/分流/防注入/压缩摘要/辅助小模型）
-├── 搜索能力增强方案.md            # 联网搜索与网页抓取子系统施工规格书
-├── 路线图方案.md                  # 浏览器 JS URL 路径路线图与 AI 思维链图方案
-├── 项目化改造方案.md              # 项目化工作区改造方案
-└── Token用量监测方案.md           # AI Token 用量账本与看板方案
+├── scripts/                      # API/UI E2E、多 Agent 隔离测试、mock 网关、本地靶场站点
+├── docs/
+│   ├── design/                    # 开发设计文档分册（架构、Agent、工具层、Web、浏览器、批次记录）
+│   ├── plans/                     # 已落地功能的施工规格书
+│   ├── 开发规范/                  # 后端规范、前端规范、测试指南
+│   ├── 参考/                      # HTTP API 参考
+│   └── screenshots/               # README 展示的真实控制台截图
+├── scripts/                      # API/UI E2E、多 Agent 隔离测试、mock 网关、本地靶场站点
+├── AGENTS.md                     # 开发入口：文档地图与硬性约束
+├── CONTRIBUTING.md               # 贡献指南
+├── CHANGELOG.md                  # 变更记录
+├── BUG文档.md                    # 当前已知 BUG 清单
+├── 开发设计文档.md                # 设计文档索引（分册在 docs/design/）
+└── browser/README.md             # 浏览器 sidecar 说明
 ```
 
 ---
@@ -616,7 +621,7 @@ cd ..
 ## 测试与验收
 
 ```bash
-# 1. Rust 全量单元与集成测试（全部离线 mock 不依赖外网；当前主干实际运行：1443 lib + 5 bin = 1448 全绿（上一轮基线 1324 lib + 4 bin = 1328；本批次新增 Scope 硬门 / jsintel / js_analyze / traffic_replay batch / recon / js-attack-surface / 权限审批 / 令牌 / CLI Ctrl-C / 提示词强化与压缩升级测试））
+# 1. Rust 全量单元与集成测试（全部离线 mock 不依赖外网；当前主干实际运行：1460 lib + 5 bin = 1465 全绿（上一轮 1451 lib + 5 bin = 1456；本批次新增模型窗口目录解析 / 窗口相对压缩阈值 / model_limits 配置合并 / microcompact 9/10 门槛 / 子 Agent model_limits 继承 / compact_threshold 解析值测试））
 cargo test
 
 # 2. Sidecar Python 冒烟测试（Linux/WSL，需先 uv sync）
@@ -653,11 +658,20 @@ cd web && npm ci && npm run typecheck && npm run lint
 
 ## 设计文档与 Roadmap
 
-- **开发设计文档**：[`开发设计文档.md`](./开发设计文档.md) —— 记录完整架构设计、提示词工程、上下文策略、模块接口、HTTP/SSE 契约、配置项、测试矩阵与已知限制。
-- **联网搜索增强规格**：[`搜索能力增强方案.md`](./搜索能力增强方案.md)
-- **路径路线图方案**：[`路线图方案.md`](./路线图方案.md)
-- **项目化改造方案**：[`项目化改造方案.md`](./项目化改造方案.md)
-- **Token 用量监测方案**：[`Token用量监测方案.md`](./Token用量监测方案.md)
+- **开发入口**：[`AGENTS.md`](./AGENTS.md) —— 文档地图与硬性约束，开发者与 AI Agent 先读这一份。
+- **已知问题**：[`BUG文档.md`](./BUG文档.md) —— 当前仍然存在的 BUG 清单。
+- **变更记录**：[`CHANGELOG.md`](./CHANGELOG.md)
+- **贡献指南**：[`CONTRIBUTING.md`](./CONTRIBUTING.md)
+- **开发规范**（`docs/开发规范/`）：[后端](./docs/开发规范/后端开发规范.md)、[前端](./docs/开发规范/前端开发规范.md)、[测试指南](./docs/开发规范/测试指南.md)
+- **接口参考**：[`docs/参考/API参考.md`](./docs/参考/API参考.md)
+- **开发设计文档**：[`开发设计文档.md`](./开发设计文档.md) —— 索引页，分册在 `docs/design/`。
+- **已落地方案的施工规格书**（`docs/plans/`）：
+  - [Token 用量监测方案](./docs/plans/Token用量监测方案.md)
+  - [搜索能力增强方案](./docs/plans/搜索能力增强方案.md)
+  - [路线图方案](./docs/plans/路线图方案.md)
+  - [项目化改造方案](./docs/plans/项目化改造方案.md)
+  - [提示词体系强化方案](./docs/plans/提示词体系强化方案.md)
+  - [攻击面测绘施工方案](./docs/plans/攻击面测绘施工方案.md)
 
 **Roadmap**
 - [x] Rust 主 Agent + 子 Agent 循环、工具编排、权限与 Hook、上下文压缩

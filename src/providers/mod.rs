@@ -8,7 +8,8 @@ pub use llm::{
     build_message_params, system_prompt_to_blocks, thinking_budget_for,
 };
 pub use models::{
-    DEFAULT_REASONING_LEVELS, ModelCatalogEntry, ensure_configured_model, fetch_model_catalog,
+    DEFAULT_REASONING_LEVELS, ModelCatalogEntry, ModelRuleLimits, ensure_configured_model,
+    fetch_model_catalog, lookup_zcode_model_limits, merge_catalog_model_limits,
     parse_model_catalog, synthesize_model_entry,
 };
 pub use openai::OpenAiClient;

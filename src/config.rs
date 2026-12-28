@@ -47,12 +47,24 @@ pub const DEFAULT_MAX_RESULT_SIZE_CHARS: usize = 30_000;
 pub const DEFAULT_MAX_TOKENS: i64 = 16_000;
 /// Summarize the conversation automatically when it approaches the context limit.
 pub const DEFAULT_AUTO_COMPACT: bool = true;
-/// Clear the content of old tool results before each request (no API call).
-pub const DEFAULT_MICROCOMPACT: bool = true;
-/// Token threshold above which autocompact runs.
+/// Clear the content of old tool results before each request (no API call). Disabled by
+/// default: Claude Code external builds keep local tool results and let autocompact own
+/// context pressure, because clearing old tool results mid-session mutates the history prefix
+/// and destroys the prompt cache. When enabled it only runs near the autocompact threshold.
+pub const DEFAULT_MICROCOMPACT: bool = false;
+/// Token threshold above which autocompact runs (flat fallback for models with no
+/// `context_window` metadata; catalog models use a model-relative threshold derived from
+/// [`SUMMARY_OUTPUT_RESERVE_TOKENS`] and [`AUTOCOMPACT_BUFFER_TOKENS`]).
 pub const DEFAULT_AUTO_COMPACT_THRESHOLD_TOKENS: usize = 150_000;
-/// How many of the most recent tool results microcompact keeps intact.
-pub const DEFAULT_MICROCOMPACT_KEEP_TOOL_RESULTS: usize = 3;
+/// Output tokens reserved for the summarizer when deriving a model-relative autocompact
+/// threshold (mirrors Claude Code's `MAX_OUTPUT_TOKENS_FOR_SUMMARY`).
+pub const SUMMARY_OUTPUT_RESERVE_TOKENS: usize = 20_000;
+/// Safety buffer subtracted from the effective context window when deriving a model-relative
+/// autocompact threshold (mirrors Claude Code's `AUTOCOMPACT_BUFFER_TOKENS`).
+pub const AUTOCOMPACT_BUFFER_TOKENS: usize = 13_000;
+/// How many of the most recent tool results microcompact keeps intact (default 5, matching
+/// Claude Code / ZCode).
+pub const DEFAULT_MICROCOMPACT_KEEP_TOOL_RESULTS: usize = 5;
 /// Character budget for the available-skills listing injected into the system prompt
 /// (overridable through settings or `OXSY_SKILL_LISTING_BUDGET`).
 pub const DEFAULT_SKILL_LISTING_CHAR_BUDGET: usize = 8000;
@@ -164,6 +176,44 @@ pub struct FetchFileSettings {
 }
 
 
+/// Context-window metadata for one model id. Autocompact derives a model-relative threshold
+/// from it (`context_window - min(max_output_tokens, 20_000) - 13_000`). Configured under
+/// `model_limits` in `settings.json` for models whose gateway catalog entry lacks metadata;
+/// catalog-discovered models are merged in at startup and settings overrides win.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelLimits {
+    #[serde(default)]
+    pub context_window: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<usize>,
+}
+
+/// Merge one `model_limits` layer into `target` (for example a settings layer or the gateway
+/// catalog). Later layers override earlier layers per model id; entries with an empty model
+/// id or `context_window == 0` are ignored with a warning, and `max_output_tokens == Some(0)`
+/// is normalized to `None`.
+pub fn merge_model_limits(
+    target: &mut HashMap<String, ModelLimits>,
+    layer: &HashMap<String, ModelLimits>,
+) {
+    for (raw_id, limits) in layer {
+        let id = raw_id.trim();
+        if id.is_empty() {
+            tracing::warn!("ignoring model_limits entry with an empty model id");
+            continue;
+        }
+        if limits.context_window == 0 {
+            tracing::warn!(model = %id, "ignoring model_limits entry with context_window == 0");
+            continue;
+        }
+        let max_output_tokens = limits.max_output_tokens.filter(|tokens| *tokens > 0);
+        target.insert(
+            id.to_string(),
+            ModelLimits { context_window: limits.context_window, max_output_tokens },
+        );
+    }
+}
+
 /// Optional settings read from a `settings.json` file. Unknown keys are ignored so that
 /// later phases can add fields without breaking older binaries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
@@ -189,6 +239,9 @@ pub struct FileSettings {
     pub microcompact: Option<bool>,
     pub auto_compact_threshold_tokens: Option<usize>,
     pub microcompact_keep_tool_results: Option<usize>,
+    /// Per-model context-window overrides (`{ "vendor/model": { "context_window": 200000,
+    /// "max_output_tokens": 8192 } }`); later layers override earlier layers per model id.
+    pub model_limits: Option<HashMap<String, ModelLimits>>,
     /// Character budget for the available-skills listing (default 8000).
     pub skill_listing_char_budget: Option<usize>,
     /// Automatically extract durable project memories after successful main turns.
@@ -358,10 +411,14 @@ pub struct Config {
     pub auto_compact: bool,
     /// Whether old tool results are cleared before each request.
     pub microcompact: bool,
-    /// Token threshold above which autocompact runs.
+    /// Token threshold above which autocompact runs (flat fallback for models with no
+    /// `context_window` metadata).
     pub auto_compact_threshold_tokens: usize,
     /// How many of the most recent tool results microcompact keeps intact.
     pub microcompact_keep_tool_results: usize,
+    /// Per-model context-window metadata used to derive model-relative autocompact thresholds
+    /// (merged from settings `model_limits` and the gateway catalog; settings win).
+    pub model_limits: HashMap<String, ModelLimits>,
     /// Character budget for the available-skills listing in the system prompt.
     pub skill_listing_char_budget: usize,
     /// Automatically extract durable project memories after successful main turns.
@@ -517,6 +574,7 @@ impl Default for Config {
             microcompact: DEFAULT_MICROCOMPACT,
             auto_compact_threshold_tokens: DEFAULT_AUTO_COMPACT_THRESHOLD_TOKENS,
             microcompact_keep_tool_results: DEFAULT_MICROCOMPACT_KEEP_TOOL_RESULTS,
+            model_limits: HashMap::new(),
             skill_listing_char_budget: DEFAULT_SKILL_LISTING_CHAR_BUDGET,
             // Programmatic `Config::default()` keeps background model calls opt-in; the
             // settings loader (`Config::resolve`) enables them by default.
@@ -915,6 +973,9 @@ impl Config {
             if let Some(keep) = layer.microcompact_keep_tool_results {
                 // `usize` already enforces >= 0.
                 cfg.microcompact_keep_tool_results = keep;
+            }
+            if let Some(limits) = &layer.model_limits {
+                merge_model_limits(&mut cfg.model_limits, limits);
             }
             if let Some(budget) = layer.skill_listing_char_budget {
                 // `usize` already enforces >= 0.
@@ -1823,9 +1884,10 @@ mod tests {
         assert_eq!(cfg.max_result_size_chars, 30_000);
         assert_eq!(cfg.max_tokens, 16_000);
         assert_eq!(cfg.auto_compact, true);
-        assert_eq!(cfg.microcompact, true);
+        assert_eq!(cfg.microcompact, false);
         assert_eq!(cfg.auto_compact_threshold_tokens, 150_000);
-        assert_eq!(cfg.microcompact_keep_tool_results, 3);
+        assert_eq!(cfg.microcompact_keep_tool_results, 5);
+        assert!(cfg.model_limits.is_empty());
         assert_eq!(cfg.skill_listing_char_budget, 8_000);
         assert!(cfg.memory_auto_extract);
         assert!(cfg.memory_auto_consolidate);
@@ -1919,6 +1981,73 @@ mod tests {
         assert_eq!(cfg.async_task_wait_timeout_ms, 9_000);
         assert_eq!(cfg.base_url.as_deref(), Some("http://standard:1"));
         assert_eq!(cfg.api_key.as_deref(), Some("sk-test"));
+    }
+
+    #[test]
+    fn model_limits_parse_validate_and_merge_across_layers() {
+        let dir = std::env::temp_dir().join(format!("oxsy-config-limits-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"model_limits":{"vendor/model":{"context_window":200000,"max_output_tokens":8192},"vendor/no-output":{"context_window":100000}}}"#,
+        )
+        .unwrap();
+        let parsed = read_settings_file(&path).unwrap().unwrap();
+        let parsed_limits = parsed.model_limits.expect("model_limits parsed");
+        assert_eq!(
+            parsed_limits.get("vendor/model"),
+            Some(&ModelLimits { context_window: 200_000, max_output_tokens: Some(8_192) })
+        );
+        assert_eq!(
+            parsed_limits.get("vendor/no-output"),
+            Some(&ModelLimits { context_window: 100_000, max_output_tokens: None })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let user = FileSettings {
+            model_limits: Some(HashMap::from([
+                (
+                    "vendor/model".to_string(),
+                    ModelLimits { context_window: 100_000, max_output_tokens: Some(4_096) },
+                ),
+                (
+                    "user/only".to_string(),
+                    ModelLimits { context_window: 64_000, max_output_tokens: None },
+                ),
+                ("zero/window".to_string(), ModelLimits { context_window: 0, max_output_tokens: None }),
+                ("".to_string(), ModelLimits { context_window: 1_000, max_output_tokens: None }),
+                (
+                    "zero/output".to_string(),
+                    ModelLimits { context_window: 50_000, max_output_tokens: Some(0) },
+                ),
+            ])),
+            ..FileSettings::default()
+        };
+        let project = FileSettings {
+            model_limits: Some(HashMap::from([(
+                "vendor/model".to_string(),
+                ModelLimits { context_window: 200_000, max_output_tokens: Some(8_192) },
+            )])),
+            ..FileSettings::default()
+        };
+        let cfg = Config::resolve(Path::new("/tmp/proj"), Some(&user), Some(&project), no_env).unwrap();
+        // The project layer overrides the same model id without dropping other user entries.
+        assert_eq!(
+            cfg.model_limits.get("vendor/model"),
+            Some(&ModelLimits { context_window: 200_000, max_output_tokens: Some(8_192) })
+        );
+        assert_eq!(
+            cfg.model_limits.get("user/only"),
+            Some(&ModelLimits { context_window: 64_000, max_output_tokens: None })
+        );
+        // Invalid entries are ignored; Some(0) output normalizes to None.
+        assert!(!cfg.model_limits.contains_key("zero/window"));
+        assert!(!cfg.model_limits.contains_key(""));
+        assert_eq!(
+            cfg.model_limits.get("zero/output"),
+            Some(&ModelLimits { context_window: 50_000, max_output_tokens: None })
+        );
     }
 
     #[test]

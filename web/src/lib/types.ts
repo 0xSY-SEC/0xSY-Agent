@@ -17,6 +17,24 @@ export interface ModelInfo {
   provider?: string;
   /** Context window size in tokens, when advertised by the backend model catalog. */
   context_window?: number;
+  /** Max output tokens, when advertised by the backend model catalog / model limits table. */
+  max_output_tokens?: number;
+}
+
+/** Per-model context window / max output override persisted in `settings.json` (`model_limits`). */
+export interface ModelLimitOverride {
+  context_window: number;
+  max_output_tokens?: number | null;
+}
+
+/** Response of `GET /api/model-limits?model=<id>`. */
+export interface ModelLimitsInfo {
+  model: string;
+  context_window: number | null;
+  max_output_tokens: number | null;
+  auto_compact_threshold: number;
+  /** Where the values came from: `settings` | `catalog` | `zcode` | `fallback`. */
+  source: string;
 }
 
 /** Session engagement mode: full red-team workflow vs per-path SRC security review. */

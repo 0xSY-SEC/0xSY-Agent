@@ -6,9 +6,15 @@ import { toast } from "sonner";
 import {
   buildConfigPatch,
   type ConfigDraft,
+  clearModelLimitOverride,
+  computeAutoCompactThreshold,
   draftFromConfig,
   isDraftDirty,
+  MODEL_LIMIT_FIELD_LIMITS,
+  modelLimitsEqual,
   NUMERIC_FIELD_LIMITS,
+  parseModelLimitInputs,
+  setModelLimitOverride,
   validateDraft,
 } from "@/components/settings/draft";
 import { NumberInputField, SwitchField } from "@/components/settings/fields";
@@ -17,8 +23,10 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { getModelLimits } from "@/lib/api";
 import { type AppConfig, type ConfigPatch, updateConfig } from "@/lib/config-api";
 import { REASONING_LABELS, REASONING_LEVELS } from "@/lib/models";
+import type { ModelInfo } from "@/lib/types";
 import { cn, errorMessage } from "@/lib/utils";
 
 const PERMISSION_OPTIONS = [
@@ -41,22 +49,112 @@ const RESTART_REQUIRED_LABELS: Record<string, string> = {
   browser_block_private: "内网地址拦截",
 };
 
+const EMPTY_MODELS: ModelInfo[] = [];
+
+/** Friendly labels for `/api/model-limits` `source` values. */
+const MODEL_LIMIT_SOURCE_LABELS: Record<string, string> = {
+  settings: "当前覆盖",
+  catalog: "模型目录",
+  zcode: "ZCode 模型配置表",
+  fallback: "兜底阈值",
+};
+
+function modelLimitSourceLabel(source: string): string {
+  return MODEL_LIMIT_SOURCE_LABELS[source] ?? (source || "未知来源");
+}
+
+const TOKEN_COUNT_FORMATTER = new Intl.NumberFormat("en-US");
+
+function formatTokenCount(value: number): string {
+  return TOKEN_COUNT_FORMATTER.format(value);
+}
+
+interface AutoModelLimits {
+  model: string;
+  context_window: number | null;
+  max_output_tokens: number | null;
+  auto_compact_threshold: number | null;
+  source: string;
+}
+
+function positiveTokenCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : null;
+}
+
+/** Find a `/api/meta` model entry for `modelId`, preferring entries that carry `context_window`. */
+function findCatalogModel(models: ModelInfo[], modelId: string): ModelInfo | null {
+  let fallback: ModelInfo | null = null;
+  for (const entry of models) {
+    if (entry.id.trim() !== modelId) continue;
+    if (positiveTokenCount(entry.context_window) !== null) return entry;
+    if (!fallback) fallback = entry;
+  }
+  return fallback;
+}
+
+const LIMITS_LOOKUP_DEBOUNCE_MS = 280;
+
 export interface ConfigFormProps {
   initialConfig: AppConfig;
   modelOptions: string[];
+  /** Model catalog from `/api/meta`; supplies context_window / max_output_tokens for auto-fill. */
+  models?: ModelInfo[];
   onSaved?: (config: AppConfig) => void | Promise<void>;
   /** Reports whether the form has unsaved edits (used to confirm reloads). */
   onDirtyChange?: (dirty: boolean) => void;
 }
 
-export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange }: ConfigFormProps) {
+export function ConfigForm({
+  initialConfig,
+  modelOptions,
+  models = EMPTY_MODELS,
+  onSaved,
+  onDirtyChange,
+}: ConfigFormProps) {
   const [snapshot, setSnapshot] = React.useState<AppConfig>(initialConfig);
   const [draft, setDraft] = React.useState<ConfigDraft>(() => draftFromConfig(initialConfig));
   const [saving, setSaving] = React.useState(false);
   const [saveError, setSaveError] = React.useState<string | null>(null);
 
+  // Model-limit override editing + auto-fill lookup state (模型与推理 card).
+  const [limitEdit, setLimitEdit] = React.useState<{
+    model: string;
+    context_window: string;
+    max_output_tokens: string;
+  } | null>(null);
+  const [autoLimits, setAutoLimits] = React.useState<AutoModelLimits | null>(null);
+  const [autoLoading, setAutoLoading] = React.useState(() => Boolean(initialConfig.model.trim()));
+  const [limitsRefreshTick, setLimitsRefreshTick] = React.useState(0);
+  const limitsSeqRef = React.useRef(0);
+
   const dirty = isDraftDirty(draft, snapshot);
-  const errors = validateDraft(draft);
+  const trimmedModel = draft.model.trim();
+  const currentOverride =
+    trimmedModel && Object.hasOwn(draft.model_limits, trimmedModel) ? draft.model_limits[trimmedModel] : undefined;
+  const currentAuto = autoLimits && autoLimits.model === trimmedModel ? autoLimits : null;
+  const activeEdit = limitEdit && limitEdit.model === trimmedModel ? limitEdit : null;
+  const baseContextInput = currentOverride
+    ? String(currentOverride.context_window)
+    : currentAuto?.context_window != null
+      ? String(currentAuto.context_window)
+      : "";
+  const baseMaxOutputInput = currentOverride
+    ? currentOverride.max_output_tokens != null
+      ? String(currentOverride.max_output_tokens)
+      : ""
+    : currentAuto?.max_output_tokens != null
+      ? String(currentAuto.max_output_tokens)
+      : "";
+  const contextInput = activeEdit ? activeEdit.context_window : baseContextInput;
+  const maxOutputInput = activeEdit ? activeEdit.max_output_tokens : baseMaxOutputInput;
+  const parsedLimitInputs = activeEdit
+    ? parseModelLimitInputs(activeEdit.context_window, activeEdit.max_output_tokens)
+    : null;
+  const draftErrors = validateDraft(draft);
+  const errors: Partial<Record<string, string>> = {
+    ...draftErrors,
+    ...(parsedLimitInputs ? parsedLimitInputs.errors : {}),
+  };
   const errorMessages = Object.values(errors);
   const valid = errorMessages.length === 0;
 
@@ -67,6 +165,59 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
   React.useEffect(() => {
     return () => onDirtyChange?.(false);
   }, [onDirtyChange]);
+
+  // Auto-fill model limits: the `/api/meta` catalog first (instant, no network), otherwise
+  // `GET /api/model-limits?model=...` after a short debounce. Stale responses are dropped by seq.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: limitsRefreshTick intentionally re-runs the lookup after 「恢复自动」
+  React.useEffect(() => {
+    const modelId = trimmedModel;
+    const seq = ++limitsSeqRef.current;
+    if (!modelId) {
+      setAutoLimits(null);
+      setAutoLoading(false);
+      return;
+    }
+    const catalogEntry = findCatalogModel(models, modelId);
+    const catalogContext = catalogEntry ? positiveTokenCount(catalogEntry.context_window) : null;
+    if (catalogEntry && catalogContext !== null) {
+      const catalogMaxOutput = positiveTokenCount(catalogEntry.max_output_tokens);
+      setAutoLimits({
+        model: modelId,
+        context_window: catalogContext,
+        max_output_tokens: catalogMaxOutput,
+        auto_compact_threshold: computeAutoCompactThreshold(catalogContext, catalogMaxOutput),
+        source: "catalog",
+      });
+      setAutoLoading(false);
+      return;
+    }
+    setAutoLimits((prev) => (prev?.model === modelId ? prev : null));
+    setAutoLoading(true);
+    const timer = window.setTimeout(() => {
+      void getModelLimits(modelId).then((result) => {
+        if (limitsSeqRef.current !== seq) return;
+        setAutoLoading(false);
+        if (!result) {
+          setAutoLimits(null);
+          return;
+        }
+        const threshold =
+          result.auto_compact_threshold > 0
+            ? result.auto_compact_threshold
+            : result.context_window !== null
+              ? computeAutoCompactThreshold(result.context_window, result.max_output_tokens)
+              : null;
+        setAutoLimits({
+          model: modelId,
+          context_window: result.context_window,
+          max_output_tokens: result.max_output_tokens,
+          auto_compact_threshold: threshold,
+          source: result.source,
+        });
+      });
+    }, LIMITS_LOOKUP_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [trimmedModel, models, limitsRefreshTick]);
 
   const modelChoices = React.useMemo(() => {
     const set = new Set<string>();
@@ -81,8 +232,43 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
     setDraft((prev) => ({ ...prev, [key]: value }));
   };
 
+  const handleModelInputChange = (value: string) => {
+    // Drop any in-progress limit edit so the fields refresh for the newly typed/selected model.
+    setLimitEdit(null);
+    patchDraft("model", value);
+  };
+
+  const handleLimitInputChange = (field: "context_window" | "max_output_tokens", raw: string) => {
+    if (!trimmedModel) return;
+    const currentContext = activeEdit ? activeEdit.context_window : baseContextInput;
+    const currentMaxOutput = activeEdit ? activeEdit.max_output_tokens : baseMaxOutputInput;
+    const next =
+      field === "context_window"
+        ? { model: trimmedModel, context_window: raw, max_output_tokens: currentMaxOutput }
+        : { model: trimmedModel, context_window: currentContext, max_output_tokens: raw };
+    setLimitEdit(next);
+    const override = parseModelLimitInputs(next.context_window, next.max_output_tokens).override;
+    // Only a fully valid pair becomes an override; auto-filled values stay informational until edited.
+    if (!override) return;
+    setDraft((prev) => {
+      if (prev.model.trim() !== trimmedModel) return prev;
+      return { ...prev, model_limits: setModelLimitOverride(prev.model_limits, trimmedModel, override) };
+    });
+  };
+
+  const handleResetModelLimits = () => {
+    if (!trimmedModel) return;
+    setDraft((prev) => ({
+      ...prev,
+      model_limits: clearModelLimitOverride(prev.model_limits, trimmedModel),
+    }));
+    setLimitEdit(null);
+    setLimitsRefreshTick((tick) => tick + 1);
+  };
+
   const handleDiscard = () => {
     setDraft(draftFromConfig(snapshot));
+    setLimitEdit(null);
     setSaveError(null);
   };
 
@@ -91,6 +277,7 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
     const patch: ConfigPatch = buildConfigPatch(draft, snapshot);
     if (Object.keys(patch).length === 0) {
       setDraft(draftFromConfig(snapshot));
+      setLimitEdit(null);
       return;
     }
     setSaving(true);
@@ -100,6 +287,7 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
       const nextSnapshot: AppConfig = { ...snapshot, ...serverConfig };
       setSnapshot(nextSnapshot);
       setDraft(draftFromConfig(nextSnapshot));
+      setLimitEdit(null);
       const restart = serverConfig.restart_required ?? [];
       const restartLabels = restart.map((key) => RESTART_REQUIRED_LABELS[key] ?? key);
       // Fields are optional on older backends: missing runtime_updated keeps the legacy wording.
@@ -137,8 +325,41 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
     ...PERMISSION_OPTIONS.map((option) => option.value),
     ...(PERMISSION_OPTIONS.some((option) => option.value === draft.permission_mode) ? [] : [draft.permission_mode]),
   ];
-  const trimmedModel = draft.model.trim();
   const showLongModelValue = trimmedModel.length > 24;
+
+  const snapshotOverride =
+    trimmedModel && snapshot.model_limits && Object.hasOwn(snapshot.model_limits, trimmedModel)
+      ? snapshot.model_limits[trimmedModel]
+      : undefined;
+  let limitsHint: string;
+  if (currentOverride) {
+    const effectiveOverride = activeEdit ? (parsedLimitInputs?.override ?? null) : currentOverride;
+    if (!effectiveOverride) {
+      limitsHint = "当前覆盖 · 请修正输入以计算自动压缩阈值";
+    } else {
+      const threshold = computeAutoCompactThreshold(
+        effectiveOverride.context_window,
+        effectiveOverride.max_output_tokens,
+      );
+      const overrideDirty = !modelLimitsEqual(
+        { [trimmedModel]: effectiveOverride },
+        snapshotOverride ? { [trimmedModel]: snapshotOverride } : {},
+      );
+      limitsHint = `当前覆盖 · 自动压缩阈值 ${formatTokenCount(threshold)} tokens${overrideDirty ? "（保存后生效）" : ""}`;
+    }
+  } else if (activeEdit && !parsedLimitInputs?.override) {
+    limitsHint = "手动覆盖未完成 · 请修正输入后查看自动压缩阈值";
+  } else if (currentAuto) {
+    const sourceLabel = modelLimitSourceLabel(currentAuto.source);
+    limitsHint =
+      currentAuto.auto_compact_threshold !== null && currentAuto.auto_compact_threshold > 0
+        ? `自动填充自 ${sourceLabel} · 自动压缩阈值 ${formatTokenCount(currentAuto.auto_compact_threshold)} tokens`
+        : `自动填充自 ${sourceLabel}`;
+  } else if (autoLoading) {
+    limitsHint = "正在读取模型上下文元数据…";
+  } else {
+    limitsHint = "未找到该模型的上下文窗口元数据，可手动填写覆盖值。";
+  }
 
   return (
     <div className={cn("space-y-5", dirty && "pb-20 sm:pb-24")}>
@@ -176,7 +397,7 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
               aria-describedby={errors.model ? "cfg-model-error" : "cfg-model-hint"}
               autoComplete="off"
               className="font-mono text-xs md:text-sm"
-              onChange={(event) => patchDraft("model", event.target.value)}
+              onChange={(event) => handleModelInputChange(event.target.value)}
             />
             {showLongModelValue ? (
               <p
@@ -196,6 +417,61 @@ export function ConfigForm({ initialConfig, modelOptions, onSaved, onDirtyChange
               </p>
             )}
           </div>
+
+          {trimmedModel ? (
+            <div className="space-y-3 md:col-span-2" data-testid="cfg-model-limits">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-xs font-medium text-muted-foreground">模型上下文限制</span>
+                  <span className="text-[11px] text-muted-foreground/80">来自模型元数据，可手动覆盖</span>
+                </div>
+                {currentOverride || activeEdit ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="cfg-model-limits-reset"
+                    disabled={saving}
+                    onClick={handleResetModelLimits}
+                    className="h-7 px-2 text-[11px]"
+                    title="清除当前模型的覆盖值，恢复为自动填充"
+                  >
+                    <RotateCcw className="size-3" />
+                    恢复自动
+                  </Button>
+                ) : null}
+              </div>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <NumberInputField
+                  id="cfg-context-window"
+                  testId="cfg-context-window"
+                  label="上下文窗口 Tokens"
+                  monoFieldName="context_window"
+                  min={MODEL_LIMIT_FIELD_LIMITS.context_window.min}
+                  value={contextInput}
+                  error={errors.context_window}
+                  onChange={(value) => handleLimitInputChange("context_window", value)}
+                />
+                <NumberInputField
+                  id="cfg-max-output-tokens"
+                  testId="cfg-max-output-tokens"
+                  label="最大输出 Tokens"
+                  monoFieldName="max_output_tokens"
+                  min={MODEL_LIMIT_FIELD_LIMITS.max_output_tokens.min}
+                  value={maxOutputInput}
+                  error={errors.max_output_tokens}
+                  onChange={(value) => handleLimitInputChange("max_output_tokens", value)}
+                />
+              </div>
+              <p
+                id="cfg-model-limits-hint"
+                data-testid="cfg-model-limits-hint"
+                className="text-xs leading-relaxed text-muted-foreground"
+              >
+                {limitsHint}
+              </p>
+            </div>
+          ) : null}
 
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">

@@ -39,6 +39,7 @@ use super::{InterruptMessage, QueuedMeta, WebState};
 use crate::agents::AgentRegistry;
 use crate::core::{AgentContext, AgentEvent};
 use crate::permissions::{ApprovalDecision, ApprovalResolveError};
+use crate::providers::ModelCatalogEntry;
 use crate::session;
 use crate::session_meta::{self, AttachmentInput};
 use crate::skills::{SkillRegistry, expand_slash_command_with_traffic};
@@ -82,6 +83,7 @@ fn message_too_long_error() -> Response {
 pub fn router() -> Router<Arc<WebState>> {
     Router::new()
         .route("/api/meta", get(meta))
+        .route("/api/model-limits", get(model_limits))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/{id}", get(get_session).delete(delete_session))
         .route("/api/sessions/{id}/messages", post(post_message))
@@ -213,6 +215,93 @@ async fn meta(State(state): State<Arc<WebState>>) -> Response {
         "tools": tools,
         "skills": skills,
         "agents": agents,
+    }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/model-limits
+// ---------------------------------------------------------------------------
+
+/// Resolve effective limits for `id` with explicit catalog and ZCode lookup inputs.
+///
+/// Precedence: settings `model_limits` override > startup catalog entry (gateway catalog
+/// already enriched with ZCode defaults) > ZCode built-in table > none.
+fn resolve_model_limits_with<F>(
+    id: &str,
+    cfg: &crate::config::Config,
+    catalog: &[ModelCatalogEntry],
+    zcode_lookup: F,
+) -> (Option<usize>, Option<usize>, &'static str)
+where
+    F: FnOnce(&str) -> Option<crate::providers::ModelRuleLimits>,
+{
+    if let Some(limits) = cfg.model_limits.get(id) {
+        return (Some(limits.context_window), limits.max_output_tokens, "settings");
+    }
+    if let Some(entry) = catalog.iter().find(|entry| entry.id == id)
+        && let Some(context_window) = entry.context_window
+    {
+        return (Some(context_window), entry.max_output_tokens, "catalog");
+    }
+    if let Some(limits) = zcode_lookup(id) {
+        return (limits.context_window, limits.max_output_tokens, "zcode");
+    }
+    (None, None, "fallback")
+}
+
+/// Autocompact threshold for the resolved limits of `id`: model-relative when a context window
+/// is known, otherwise the flat configured `auto_compact_threshold_tokens`.
+fn model_auto_compact_threshold(
+    id: &str,
+    cfg: &crate::config::Config,
+    context_window: Option<usize>,
+    max_output_tokens: Option<usize>,
+) -> usize {
+    match context_window {
+        Some(window) => {
+            let limits = HashMap::from([(
+                id.to_string(),
+                crate::config::ModelLimits { context_window: window, max_output_tokens },
+            )]);
+            crate::context::resolved_auto_compact_threshold(
+                id,
+                &crate::context::CompactSettings::from_config(cfg),
+                &limits,
+            )
+        }
+        None => cfg.auto_compact_threshold_tokens,
+    }
+}
+
+async fn model_limits(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let id = query.get("model").map(|value| value.trim()).unwrap_or("");
+    if id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "model is required" })),
+        )
+            .into_response();
+    }
+    let cfg = state.config_snapshot();
+    let (context_window, max_output_tokens, source) = resolve_model_limits_with(
+        id,
+        &cfg,
+        &state.models,
+        crate::providers::lookup_zcode_model_limits,
+    );
+    let auto_compact_threshold =
+        model_auto_compact_threshold(id, &cfg, context_window, max_output_tokens);
+    Json(json!({
+        "ok": true,
+        "model": id,
+        "context_window": context_window,
+        "max_output_tokens": max_output_tokens,
+        "auto_compact_threshold": auto_compact_threshold,
+        "source": source,
     }))
     .into_response()
 }
@@ -706,7 +795,13 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
             .cloned()
     };
     let mut ctx_last_tokens: Option<usize> = None;
-    let mut compact_threshold = state.config_snapshot().auto_compact_threshold_tokens;
+    let snapshot = state.config_snapshot();
+    let effective_limits = state.effective_model_limits_for(&snapshot);
+    let mut compact_threshold = crate::context::resolved_auto_compact_threshold(
+        &snapshot.model,
+        &crate::context::CompactSettings::from_config(&snapshot),
+        &effective_limits,
+    );
     let mut ctx_output_schema: Option<Value> = None;
     let mut ctx_structured_output: Option<Value> = None;
     // Read the existing slot only (never create one from a GET); `running` lets clients
@@ -728,7 +823,11 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
         let guard = slot.ctx.lock().await;
         if let Some(ctx) = guard.as_ref() {
             ctx_last_tokens = ctx.last_context_tokens;
-            compact_threshold = ctx.compact.auto_compact_threshold_tokens;
+            compact_threshold = crate::context::resolved_auto_compact_threshold(
+                &ctx.model,
+                &ctx.compact,
+                &ctx.model_limits,
+            );
             ctx_output_schema = ctx.output_schema.clone();
             ctx_structured_output = ctx.structured_output.clone();
         }
@@ -2475,6 +2574,140 @@ mod tests {
                 .is_some_and(|skill| skill["description"].as_str().is_some_and(|d| d.contains("攻击面测绘"))),
             "js-attack-surface description exposed: {skills:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn model_limits_endpoint_rejects_missing_and_blank_model() {
+        let dir = TempDir::new("api-model-limits-blank");
+        let state = state_with(&dir, Arc::new(ScriptedProvider::new(vec![])));
+        let app = crate::web::router(state);
+        for uri in [
+            "/api/model-limits",
+            "/api/model-limits?model=",
+            "/api/model-limits?model=%20%20",
+        ] {
+            let (status, body) = send_json(&app, get_request(uri)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert_eq!(body["ok"], false, "{uri}: {body}");
+            assert_eq!(body["error"], "model is required", "{uri}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn model_limits_endpoint_resolves_zcode_catalog_and_settings_sources() {
+        let dir = TempDir::new("api-model-limits-sources");
+        let mut cfg = test_config(&dir);
+        const FLASH_MODEL: &str = "remote-magpie/x/deepseek/deepseek-v4.1-flash";
+        cfg.model_limits.insert(
+            FLASH_MODEL.into(),
+            crate::config::ModelLimits { context_window: 200_000, max_output_tokens: Some(8_192) },
+        );
+        // Gateway catalog entries without metadata: parse_model_catalog fills ZCode defaults
+        // (`group/deepseek1017` -> 1M/128k, `deepseek-v4.1-flash` -> 1M/384k).
+        let catalog = crate::providers::parse_model_catalog(&json!({
+            "data": [
+                {"id": "group/deepseek1017"},
+                {"id": FLASH_MODEL}
+            ]
+        }));
+        assert_eq!(
+            (catalog[0].context_window, catalog[0].max_output_tokens),
+            (Some(1_000_000), Some(128_000))
+        );
+        assert_eq!(
+            (catalog[1].context_window, catalog[1].max_output_tokens),
+            (Some(1_000_000), Some(384_000))
+        );
+        let state = Arc::new(
+            WebState::new(
+                cfg,
+                Arc::new(ScriptedProvider::new(vec![])),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(McpManager::empty()),
+                None,
+            )
+            .with_models(catalog),
+        );
+        let app = crate::web::router(state);
+
+        // ZCode table only (gpt-5.4 is not in the catalog nor in settings):
+        // 1,050,000 / 128,000; threshold = 1,030,000 - 13,000 = 1,017,000.
+        let (status, body) =
+            send_json(&app, get_request("/api/model-limits?model=gpt-5.4")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["model"], "gpt-5.4");
+        assert_eq!(body["context_window"], 1_050_000);
+        assert_eq!(body["max_output_tokens"], 128_000);
+        assert_eq!(body["auto_compact_threshold"], 1_017_000);
+        assert_eq!(body["source"], "zcode");
+
+        // Catalog entry: gateway omitted metadata; ZCode filled it at catalog parse time.
+        // Threshold = 1,000,000 - min(128,000, 20,000) - 13,000 = 967,000.
+        let (status, body) = send_json(
+            &app,
+            get_request("/api/model-limits?model=%20group/deepseek1017%20"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["model"], "group/deepseek1017");
+        assert_eq!(body["context_window"], 1_000_000);
+        assert_eq!(body["max_output_tokens"], 128_000);
+        assert_eq!(body["auto_compact_threshold"], 967_000);
+        assert_eq!(body["source"], "catalog");
+
+        // Settings override wins over both the catalog entry and the ZCode table.
+        // Threshold = 200,000 - min(8,192, 20,000) - 13,000 = 178,808.
+        let (status, body) = send_json(
+            &app,
+            get_request(&format!("/api/model-limits?model={FLASH_MODEL}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["context_window"], 200_000);
+        assert_eq!(body["max_output_tokens"], 8_192);
+        assert_eq!(body["auto_compact_threshold"], 178_808);
+        assert_eq!(body["source"], "settings");
+    }
+
+    #[test]
+    fn resolve_model_limits_with_falls_back_to_no_source_without_catalog_or_zcode_match() {
+        let dir = TempDir::new("api-model-limits-none");
+        let mut cfg = test_config(&dir);
+        cfg.auto_compact_threshold_tokens = 123_456;
+        let (cw, mo, source) = resolve_model_limits_with(
+            "unknown/model",
+            &cfg,
+            &[],
+            |_| -> Option<crate::providers::ModelRuleLimits> { None },
+        );
+        assert_eq!((cw, mo, source), (None, None, "fallback"));
+        assert_eq!(
+            model_auto_compact_threshold("unknown/model", &cfg, cw, mo),
+            123_456,
+            "no context window falls back to the flat configured threshold"
+        );
+    }
+
+    #[test]
+    fn resolve_model_limits_falls_through_catalog_entry_without_context_window() {
+        let dir = TempDir::new("api-model-limits-fallthrough");
+        let cfg = test_config(&dir);
+        let catalog = vec![ModelCatalogEntry {
+            id: "empty/meta".into(),
+            provider: "empty".into(),
+            display_name: "meta".into(),
+            reasoning_levels: vec!["none".into()],
+            context_window: None,
+            max_output_tokens: Some(5_000),
+        }];
+        let (cw, mo, source) = resolve_model_limits_with("empty/meta", &cfg, &catalog, |_| {
+            Some(crate::providers::ModelRuleLimits {
+                context_window: Some(123_456),
+                max_output_tokens: Some(6_543),
+            })
+        });
+        assert_eq!((cw, mo, source), (Some(123_456), Some(6_543), "zcode"));
     }
 
     async fn wait_until(mut condition: impl FnMut() -> bool, timeout: Duration) -> bool {

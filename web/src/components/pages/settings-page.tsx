@@ -130,6 +130,7 @@ export function SettingsPage() {
     const list = store.meta?.models.map((item) => item.id) ?? [];
     return Array.from(new Set(list));
   }, [store.meta]);
+  const modelInfos = React.useMemo(() => store.meta?.models ?? [], [store.meta]);
 
   return (
     <PageContainer>
@@ -174,6 +175,7 @@ export function SettingsPage() {
           key={configVersion}
           initialConfig={config}
           modelOptions={modelOptions}
+          models={modelInfos}
           onDirtyChange={setFormDirty}
           onSaved={async () => {
             await store.refreshMeta();

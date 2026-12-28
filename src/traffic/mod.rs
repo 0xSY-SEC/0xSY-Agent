@@ -59,9 +59,9 @@ pub const REDACTED_HEADER_VALUE: &str = "[REDACTED]";
 pub const SECRET_REDACTED_VALUE: &str = "***";
 /// Rewrite the JSONL snapshot after this many appended snapshot lines to keep the file bounded
 /// (the append log contains superseded full snapshots for every phase/update).
-pub const PERSIST_REWRITE_AFTER_APPENDS: u32 = 64;
+pub const PERSIST_REWRITE_AFTER_APPENDS: u32 = 256;
 /// Rewrite the JSONL snapshot once the append log exceeds this many bytes.
-pub const PERSIST_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub const PERSIST_MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Values explicitly provided as `sensitive_data` / `OXSY_SECRET_*` and registered for
 /// in-store redaction. Values shorter than 3 characters are included when explicitly supplied.
@@ -1068,8 +1068,20 @@ struct StoreInner {
     file: Option<std::fs::File>,
     /// Appended JSONL snapshot lines since the last full atomic rewrite.
     appends_since_rewrite: u32,
-    /// Approximate current JSONL file size in bytes (used for size-triggered compaction).
+    /// Approximate current JSONL file size in bytes (informational).
     persist_bytes: u64,
+    /// Bytes appended since the last full rewrite (size-triggered compaction). Using growth
+    /// since the rewrite — not the absolute file size — avoids re-rewriting a compacted
+    /// snapshot forever when the live working set itself is larger than the threshold.
+    appended_bytes: u64,
+}
+
+/// Whether the append-only JSONL should be compacted. Size triggering is based on bytes
+/// appended since the last rewrite, never on the absolute file size of the already-compacted
+/// snapshot (a working set larger than the threshold would otherwise rewrite on every append).
+fn should_rewrite_snapshot(appends_since_rewrite: u32, appended_bytes: u64) -> bool {
+    appends_since_rewrite >= PERSIST_REWRITE_AFTER_APPENDS
+        || appended_bytes >= PERSIST_MAX_FILE_BYTES
 }
 
 impl StoreInner {
@@ -1238,6 +1250,7 @@ impl TrafficStore {
         guard.file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
         guard.appends_since_rewrite = 0;
         guard.persist_bytes = content.len() as u64;
+        guard.appended_bytes = 0;
     }
 
     /// Append one snapshot line and periodically rewrite/compact the JSONL file so superseded
@@ -1270,11 +1283,10 @@ impl TrafficStore {
             } else {
                 guard.appends_since_rewrite = guard.appends_since_rewrite.saturating_add(1);
                 guard.persist_bytes = guard.persist_bytes.saturating_add(line_len);
+                guard.appended_bytes = guard.appended_bytes.saturating_add(line_len);
             }
         }
-        if guard.appends_since_rewrite >= PERSIST_REWRITE_AFTER_APPENDS
-            || guard.persist_bytes >= PERSIST_MAX_FILE_BYTES
-        {
+        if should_rewrite_snapshot(guard.appends_since_rewrite, guard.appended_bytes) {
             Self::rewrite_snapshot(guard, path);
         }
     }
@@ -1978,6 +1990,7 @@ impl TrafficStore {
                     .ok();
                 guard.appends_since_rewrite = 0;
                 guard.persist_bytes = content.len() as u64;
+                guard.appended_bytes = 0;
             }
         }
         let _ = self.events.send(TrafficStreamEvent {
@@ -2214,6 +2227,7 @@ impl TrafficStore {
             .ok();
         guard.appends_since_rewrite = 0;
         guard.persist_bytes = content.len() as u64;
+        guard.appended_bytes = 0;
     }
 }
 
@@ -4206,6 +4220,14 @@ mod tests {
         let bin = build_body_from_bytes(BTreeMap::new(), &[0, 255, 1, 2], 4, Some("application/octet-stream"), 16, false);
         assert_eq!(bin.body_encoding, BodyEncoding::Base64);
         assert_eq!(base64_decode(bin.body.as_deref().unwrap()).unwrap(), vec![0, 255, 1, 2]);
+    }
+
+    #[test]
+    fn snapshot_rewrite_trigger_uses_growth_not_absolute_large_snapshot() {
+        assert!(!should_rewrite_snapshot(0, 0));
+        assert!(should_rewrite_snapshot(0, PERSIST_MAX_FILE_BYTES));
+        assert!(should_rewrite_snapshot(PERSIST_REWRITE_AFTER_APPENDS, 0));
+        assert!(!should_rewrite_snapshot(1, 1024));
     }
 
     #[test]

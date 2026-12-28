@@ -481,12 +481,53 @@ impl WebState {
     }
 
     /// Catalog exposed by `GET /api/meta`: the fetched entries plus the configured model when
-    /// the gateway catalog does not list it.
+    /// the gateway catalog does not list it, with settings `model_limits` overrides applied so
+    /// the response carries the effective metadata (settings > gateway > ZCode table).
     pub fn model_catalog(&self) -> Vec<ModelCatalogEntry> {
         let mut entries = self.models.clone();
         let cfg = self.config_snapshot();
         ensure_configured_model(&mut entries, &cfg.model);
+        for entry in &mut entries {
+            if let Some(limits) = cfg.model_limits.get(entry.id.trim()) {
+                entry.context_window = Some(limits.context_window);
+                entry.max_output_tokens = limits.max_output_tokens;
+            }
+        }
         entries
+    }
+
+    /// Effective per-model limits used for runtime compaction decisions: the startup catalog
+    /// metadata (gateway + ZCode table), synthesized entries for the configured model and the
+    /// retry chain, overlaid with `cfg.model_limits` settings overrides. `Config::model_limits`
+    /// itself stays override-only (never polluted with catalog metadata).
+    pub fn effective_model_limits_for(
+        &self,
+        cfg: &crate::config::Config,
+    ) -> std::collections::HashMap<String, crate::config::ModelLimits> {
+        let mut limits = std::collections::HashMap::new();
+        let mut entries = self.models.clone();
+        ensure_configured_model(&mut entries, &cfg.model);
+        for id in &cfg.llm_fallback_models {
+            let entry = crate::providers::synthesize_model_entry(id);
+            if !entries.iter().any(|existing| existing.id == entry.id) {
+                entries.push(entry);
+            }
+        }
+        for entry in &entries {
+            if let Some(context_window) = entry.context_window.filter(|window| *window > 0) {
+                limits.insert(
+                    entry.id.trim().to_string(),
+                    crate::config::ModelLimits {
+                        context_window,
+                        max_output_tokens: entry.max_output_tokens,
+                    },
+                );
+            }
+        }
+        for (id, override_limits) in &cfg.model_limits {
+            limits.insert(id.trim().to_string(), override_limits.clone());
+        }
+        limits
     }
 
     /// Effective project id for a session's metadata: the meta's `project_id` when it points

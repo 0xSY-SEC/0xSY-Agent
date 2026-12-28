@@ -19,8 +19,9 @@ pub use attachments::{
 };
 pub use compact::{
     AutoCompactOutcome, CLEARED_TOOL_RESULT_PLACEHOLDER, CompactSettings, MicrocompactStats,
-    autocompact, deduct_microcompact_tokens, effective_context_tokens, estimate_tokens,
-    microcompact, should_autocompact, should_microcompact,
+    autocompact, compute_model_auto_compact_threshold, deduct_microcompact_tokens,
+    effective_context_tokens, estimate_tokens, microcompact, resolved_auto_compact_threshold,
+    should_autocompact, should_microcompact,
 };
 pub use system_context::{SystemContext, collect_system_context};
 pub use user_context::{ClaudeMdFile, ClaudeMdLoader, ClaudeMdScope, UserContext};

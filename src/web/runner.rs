@@ -329,6 +329,7 @@ pub(crate) fn build_context(
     cfg.cwd = effective_cwd;
     let llm = main_llm_for_config(state, &cfg)?;
     let mut ctx = AgentContext::from_config(&cfg, llm, Arc::clone(&state.tools));
+    ctx.model_limits = Arc::new(state.effective_model_limits_for(&cfg));
     ctx.cwd = cfg.cwd.clone();
     ctx.tool_ctx.cwd = cfg.cwd.clone();
     ctx.tool_ctx.project_id = project_id;
@@ -369,6 +370,7 @@ pub(crate) fn configure_ctx(
     ctx: &mut AgentContext,
 ) {
     let cfg = state.config_snapshot();
+    ctx.model_limits = Arc::new(state.effective_model_limits_for(&cfg));
     ctx.session_id = session_id.to_string();
     ctx.tool_ctx.session_id = Some(session_id.to_string());
     ctx.tool_ctx.traffic = Some(Arc::clone(&state.traffic));
@@ -474,6 +476,9 @@ pub(crate) fn apply_config_diff_to_ctx(
         || old.microcompact_keep_tool_results != new.microcompact_keep_tool_results
     {
         ctx.compact = crate::context::CompactSettings::from_config(new);
+    }
+    if old.model_limits != new.model_limits {
+        ctx.model_limits = Arc::new(state.effective_model_limits_for(new));
     }
     if old.memory_auto_extract != new.memory_auto_extract {
         ctx.memory_auto_extract = new.memory_auto_extract;
@@ -1188,6 +1193,13 @@ async fn run_supervisor(
                     ),
                     Err(err) => {
                         tracing::warn!(session_id = %session_id, %err, "failed to rebuild context after loop failure");
+                        let snapshot = state.config_snapshot();
+                        let effective_limits = state.effective_model_limits_for(&snapshot);
+                        let compact_threshold = crate::context::resolved_auto_compact_threshold(
+                            &snapshot.model,
+                            &crate::context::CompactSettings::from_config(&snapshot),
+                            &effective_limits,
+                        );
                         slot.running.store(false, Ordering::SeqCst);
                         slot.events.publish(json!({
                             "type": "done",
@@ -1196,7 +1208,7 @@ async fn run_supervisor(
                             "ok": false,
                             "cancelled": false,
                             "context_tokens": Value::Null,
-                            "compact_threshold": state.config_snapshot().auto_compact_threshold_tokens,
+                            "compact_threshold": compact_threshold,
                         }));
                         slot.active.store(false, Ordering::SeqCst);
                         return;
@@ -1215,6 +1227,11 @@ async fn run_supervisor(
             ctx.last_context_tokens,
         );
         slot.running.store(false, Ordering::SeqCst);
+        let compact_threshold = crate::context::resolved_auto_compact_threshold(
+            &ctx.model,
+            &ctx.compact,
+            &ctx.model_limits,
+        );
         slot.events.publish(json!({
             "type": "done",
             "session_id": session_id,
@@ -1222,7 +1239,7 @@ async fn run_supervisor(
             "ok": ok,
             "cancelled": cancelled,
             "context_tokens": ctx.last_context_tokens,
-            "compact_threshold": ctx.compact.auto_compact_threshold_tokens,
+            "compact_threshold": compact_threshold,
         }));
         // Background memory automation is best-effort and must never affect the run result;
         // auto-continue turns without real user prose are skipped inside the scheduler.
@@ -1658,6 +1675,10 @@ mod tests {
         new.memory_auto_extract = true;
         new.memory_auto_consolidate = true;
         new.bash_timeout_ms = 777;
+        new.model_limits.insert(
+            "old-model".into(),
+            crate::config::ModelLimits { context_window: 200_000, max_output_tokens: None },
+        );
 
         let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(vec![]));
         let state = make_state(&dir, old.clone(), Arc::clone(&provider), None);
@@ -1680,6 +1701,11 @@ mod tests {
         assert!(ctx.memory_auto_extract);
         assert!(ctx.memory_auto_consolidate);
         assert_eq!(ctx.tool_ctx.bash_timeout_ms, 777);
+        assert_eq!(
+            ctx.model_limits.get("old-model").map(|limits| limits.context_window),
+            Some(200_000),
+            "model_limits changes are hot-applied to existing contexts"
+        );
         assert!(
             !ctx.system_prompt.render().contains("stale listing"),
             "stale skills listing must be replaced: {}",
@@ -1895,18 +1921,24 @@ mod tests {
                     provider: String::new(),
                     display_name: "only-max".into(),
                     reasoning_levels: vec!["max".into()],
+                    context_window: None,
+                    max_output_tokens: None,
                 },
                 crate::providers::ModelCatalogEntry {
                     id: "with-none".into(),
                     provider: String::new(),
                     display_name: "with-none".into(),
                     reasoning_levels: vec!["none".into(), "low".into()],
+                    context_window: None,
+                    max_output_tokens: None,
                 },
                 crate::providers::ModelCatalogEntry {
                     id: "no-none".into(),
                     provider: String::new(),
                     display_name: "no-none".into(),
                     reasoning_levels: vec!["high".into(), "low".into()],
+                    context_window: None,
+                    max_output_tokens: None,
                 },
             ]),
         );

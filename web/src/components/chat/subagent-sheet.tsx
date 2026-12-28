@@ -708,7 +708,21 @@ function SubagentSheetInner({
                         <OverviewMeta label="运行耗时" mono>
                           {elapsedText || "—"}
                         </OverviewMeta>
-                        <OverviewMeta label="工具调用">{toolCount} 次</OverviewMeta>
+                        <OverviewMeta label="工具调用">
+                          {toolCount > 0 ? (
+                            <button
+                              type="button"
+                              onClick={() => setTab("tools")}
+                              title="点击查看工具调用明细"
+                              data-testid="subagent-overview-tools-jump"
+                              className="rounded-sm text-left outline-none transition-colors hover:text-primary hover:underline focus-visible:ring-2 focus-visible:ring-ring/50"
+                            >
+                              {toolCount} 次
+                            </button>
+                          ) : (
+                            `${toolCount} 次`
+                          )}
+                        </OverviewMeta>
                         <OverviewMeta label="轮次">
                           {activeEntry.turns !== undefined
                             ? String(activeEntry.turns)

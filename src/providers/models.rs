@@ -5,10 +5,12 @@
 //! fields, so only the fields the UI needs are extracted. Any failure simply yields an empty
 //! catalog; startup never fails because of it.
 
-use crate::config::Config;
+use crate::config::{Config, ModelLimits};
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Timeout for the model catalog request.
@@ -28,6 +30,15 @@ pub struct ModelCatalogEntry {
     pub provider: String,
     pub display_name: String,
     pub reasoning_levels: Vec<String>,
+    /// Context window in tokens (first positive gateway value among `context_window`,
+    /// `context_length` and `max_input_tokens`), falling back to the ZCode built-in table when
+    /// the gateway omits it; `None` when neither source provides one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<usize>,
+    /// Maximum output tokens advertised by the gateway (`max_output_tokens`), falling back to
+    /// the ZCode built-in table when absent or invalid; `None` when neither source provides one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<usize>,
 }
 
 /// Last `/`-separated segment of a model id (used as the fallback display name).
@@ -61,21 +72,131 @@ pub fn derive_provider(id: &str, owned_by: Option<&str>) -> String {
         .to_string()
 }
 
-/// Synthesize a catalog entry for a model id: display name from the last path segment and
-/// the default reasoning levels.
+/// Limits contributed by one or more matching ZCode model rules.
+///
+/// A field is `Some` only when at least one matching rule provided it; rules that omit a field
+/// leave the running value intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModelRuleLimits {
+    pub context_window: Option<usize>,
+    pub max_output_tokens: Option<usize>,
+}
+
+/// One compiled entry of the embedded ZCode model capability table.
+struct CompiledRule {
+    regex: Regex,
+    limits: ModelRuleLimits,
+}
+
+/// Embedded copy of ZCode's built-in model capability rules (ordered; later matches win).
+const ZCODE_MODEL_RULES_JSON: &str = include_str!("zcode_model_rules.json");
+
+/// Parse and compile the embedded ZCode rules once, keeping the original rule order.
+///
+/// Malformed JSON or an invalid regex logs a warning and skips the affected rule/table rather
+/// than panicking: the capability table is a best-effort metadata source.
+fn compiled_zcode_rules() -> &'static [CompiledRule] {
+    static RULES: OnceLock<Vec<CompiledRule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let raw: Value = match serde_json::from_str(ZCODE_MODEL_RULES_JSON) {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!(%err, "failed to parse embedded ZCode model rules; model limits table is empty");
+                return Vec::new();
+            }
+        };
+        let Some(rules) = raw.get("rules").and_then(Value::as_array) else {
+            tracing::warn!("embedded ZCode model rules JSON has no `rules` array; model limits table is empty");
+            return Vec::new();
+        };
+        let mut compiled = Vec::with_capacity(rules.len());
+        for (index, rule) in rules.iter().enumerate() {
+            let Some(pattern) = rule.get("model_match").and_then(Value::as_str) else {
+                tracing::warn!(index, "skipping ZCode model rule without a `model_match` string");
+                continue;
+            };
+            let regex = match RegexBuilder::new(&format!("^(?:{pattern})$"))
+                .case_insensitive(true)
+                .build()
+            {
+                Ok(regex) => regex,
+                Err(err) => {
+                    tracing::warn!(index, pattern, %err, "skipping ZCode model rule with an invalid pattern");
+                    continue;
+                }
+            };
+            compiled.push(CompiledRule {
+                regex,
+                limits: ModelRuleLimits {
+                    context_window: positive_token_count(rule.get("context_window")),
+                    max_output_tokens: positive_token_count(rule.get("max_output_tokens")),
+                },
+            });
+        }
+        compiled
+    })
+}
+
+/// Look up ZCode's built-in capability table for a model id.
+///
+/// Rules are tested in order with a full match `^(?:pattern)$` (case-insensitive, mirroring
+/// ZCode's JS `i` flag); each matching rule overlays the fields it provides onto the running
+/// result, so later matching rules win and omitted fields keep earlier values. Blank ids yield
+/// `None`; a non-blank id resolves to `None` only when no rule matches (or the table is empty).
+pub fn lookup_zcode_model_limits(model_id: &str) -> Option<ModelRuleLimits> {
+    let id = model_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let mut limits = ModelRuleLimits::default();
+    for rule in compiled_zcode_rules() {
+        if !rule.regex.is_match(id) {
+            continue;
+        }
+        if let Some(context_window) = rule.limits.context_window {
+            limits.context_window = Some(context_window);
+        }
+        if let Some(max_output_tokens) = rule.limits.max_output_tokens {
+            limits.max_output_tokens = Some(max_output_tokens);
+        }
+    }
+    (limits.context_window.is_some() || limits.max_output_tokens.is_some()).then_some(limits)
+}
+
+/// Synthesize a catalog entry for a model id: display name from the last path segment, the
+/// default reasoning levels, and limits from ZCode's built-in capability table when available.
 pub fn synthesize_model_entry(model_id: &str) -> ModelCatalogEntry {
+    let limits = lookup_zcode_model_limits(model_id);
     ModelCatalogEntry {
         id: model_id.to_string(),
         provider: derive_provider(model_id, None),
         display_name: last_path_segment(model_id),
         reasoning_levels: DEFAULT_REASONING_LEVELS.iter().map(|level| level.to_string()).collect(),
+        context_window: limits.and_then(|limits| limits.context_window),
+        max_output_tokens: limits.and_then(|limits| limits.max_output_tokens),
     }
+}
+
+/// Extract a positive integer token count from a JSON number (`u64` or integral `f64`).
+/// Missing, zero, negative, fractional or non-numeric values yield `None`.
+fn positive_token_count(value: Option<&Value>) -> Option<usize> {
+    let value = value?;
+    let count = if let Some(n) = value.as_u64() {
+        usize::try_from(n).ok()
+    } else if let Some(f) = value.as_f64() {
+        (f.is_finite() && f.fract() == 0.0 && (0.0..=usize::MAX as f64).contains(&f))
+            .then_some(f as usize)
+    } else {
+        None
+    }?;
+    (count > 0).then_some(count)
 }
 
 /// Parse a `/v1/models` response body into catalog entries.
 ///
 /// Reasoning levels come from `reasoning_levels` when non-empty, then from
-/// `supported_reasoning_levels[].effort`, and fall back to `["none"]`.
+/// `supported_reasoning_levels[].effort`, and fall back to `["none"]`. Missing context-window
+/// or max-output metadata is filled from the ZCode built-in table (gateway values win).
 pub fn parse_model_catalog(body: &Value) -> Vec<ModelCatalogEntry> {
     let Some(data) = body.get("data").and_then(Value::as_array) else {
         return Vec::new();
@@ -136,14 +257,54 @@ pub fn parse_model_catalog(body: &Value) -> Vec<ModelCatalogEntry> {
         let mut seen_levels = HashSet::new();
         levels.retain(|level| seen_levels.insert(level.clone()));
 
+        let mut context_window = ["context_window", "context_length", "max_input_tokens"]
+            .iter()
+            .find_map(|key| positive_token_count(item.get(*key)));
+        let mut max_output_tokens = positive_token_count(item.get("max_output_tokens"));
+        // The gateway may omit metadata for some models (9/115 in the reference catalog);
+        // ZCode's built-in catalog supplies defaults for missing fields only, so gateway
+        // values always win.
+        if (context_window.is_none() || max_output_tokens.is_none())
+            && let Some(limits) = lookup_zcode_model_limits(id)
+        {
+            if context_window.is_none() {
+                context_window = limits.context_window;
+            }
+            if max_output_tokens.is_none() {
+                max_output_tokens = limits.max_output_tokens;
+            }
+        }
+
         entries.push(ModelCatalogEntry {
             id: id.to_string(),
             provider,
             display_name,
             reasoning_levels: levels,
+            context_window,
+            max_output_tokens,
         });
     }
     entries
+}
+
+/// Merge context-window metadata from catalog entries into `target`, inserting only model ids
+/// that are not already present so user settings overrides win. Entries without a positive
+/// `context_window` carry no metadata and are skipped.
+pub fn merge_catalog_model_limits(
+    target: &mut HashMap<String, ModelLimits>,
+    entries: &[ModelCatalogEntry],
+) {
+    for entry in entries {
+        let Some(context_window) = entry.context_window.filter(|window| *window > 0) else {
+            continue;
+        };
+        let id = entry.id.trim();
+        if id.is_empty() || target.contains_key(id) {
+            continue;
+        }
+        let max_output_tokens = entry.max_output_tokens.filter(|tokens| *tokens > 0);
+        target.insert(id.to_string(), ModelLimits { context_window, max_output_tokens });
+    }
 }
 
 /// Ensure `configured` is present in the catalog, synthesizing an entry when it is absent.
@@ -261,6 +422,8 @@ mod tests {
             provider: "vendor".into(),
             display_name: "Vendor Model A".into(),
             reasoning_levels: vec!["none".into(), "low".into()],
+            context_window: Some(200_000),
+            max_output_tokens: Some(8_192),
         }];
         ensure_configured_model(&mut entries, "team/gw/model-x");
         assert_eq!(entries.len(), 2);
@@ -268,6 +431,8 @@ mod tests {
         assert_eq!(entries[1].display_name, "model-x");
         assert_eq!(entries[1].provider, "team");
         assert_eq!(entries[1].reasoning_levels, vec!["none", "low", "high", "max"]);
+        assert_eq!(entries[1].context_window, Some(1_000_000));
+        assert_eq!(entries[1].max_output_tokens, Some(128_000));
 
         // Existing entry is not duplicated.
         ensure_configured_model(&mut entries, "vendor/model-a");
@@ -299,6 +464,193 @@ mod tests {
         assert_eq!(derive_provider("plainmodel", Some("acme")), "acme");
         assert_eq!(derive_provider("noslash", None), "");
         assert_eq!(derive_provider("  ", Some("  ")), "");
+    }
+
+    #[test]
+    fn parses_context_window_and_max_output_tokens_with_fallbacks() {
+        let body = json!({
+            "data": [
+                {
+                    "id": "vendor/m1",
+                    "context_window": 1000000,
+                    "max_input_tokens": 900000,
+                    "max_output_tokens": 384000
+                },
+                {"id": "vendor/m2", "context_length": 200000.0, "max_output_tokens": 8192},
+                {"id": "vendor/m3", "context_window": 0, "context_length": 128000, "max_output_tokens": 0},
+                {"id": "vendor/m4", "context_window": -5, "max_input_tokens": 64000, "max_output_tokens": "nope"},
+                {"id": "vendor/m5", "context_window": "bad", "context_length": 0, "max_input_tokens": 0},
+                {"id": "vendor/m6", "context_window": 1000.5, "max_output_tokens": -1},
+                {"id": "vendor/m7"}
+            ]
+        });
+        let entries = parse_model_catalog(&body);
+        assert_eq!(entries.len(), 7);
+
+        assert_eq!(entries[0].context_window, Some(1_000_000));
+        assert_eq!(entries[0].max_output_tokens, Some(384_000));
+
+        // `context_length` fallback, including integral float numbers.
+        assert_eq!(entries[1].context_window, Some(200_000));
+        assert_eq!(entries[1].max_output_tokens, Some(8_192));
+
+        // Zero `context_window` falls through to the next key; invalid/zero output is
+        // treated as missing and filled from the ZCode table (`.*` gives 128k output).
+        assert_eq!(entries[2].context_window, Some(128_000));
+        assert_eq!(entries[2].max_output_tokens, Some(128_000));
+
+        // Negative `context_window` falls through to `max_input_tokens`.
+        assert_eq!(entries[3].context_window, Some(64_000));
+        assert_eq!(entries[3].max_output_tokens, Some(128_000));
+
+        // Invalid/zero gateway metadata counts as missing: ZCode defaults fill both fields.
+        assert_eq!(entries[4].context_window, Some(1_000_000));
+        assert_eq!(entries[4].max_output_tokens, Some(128_000));
+        assert_eq!(entries[5].context_window, Some(1_000_000));
+        assert_eq!(entries[5].max_output_tokens, Some(128_000));
+        assert_eq!(entries[6].context_window, Some(1_000_000));
+        assert_eq!(entries[6].max_output_tokens, Some(128_000));
+
+        // Synthesized entries also pick up ZCode table defaults.
+        let synthesized = synthesize_model_entry("vendor/m1");
+        assert_eq!(synthesized.context_window, Some(1_000_000));
+        assert_eq!(synthesized.max_output_tokens, Some(128_000));
+    }
+
+    #[test]
+    fn catalog_metadata_fills_zcode_defaults_and_serializes_only_when_present() {
+        let body = json!({
+            "data": [
+                {"id": "vendor/with-meta", "context_window": 1000000, "max_output_tokens": 384000},
+                {"id": "vendor/no-meta"}
+            ]
+        });
+        let entries = parse_model_catalog(&body);
+        let serialized = serde_json::to_value(&entries).unwrap();
+        assert_eq!(serialized[0]["context_window"], 1_000_000);
+        assert_eq!(serialized[0]["max_output_tokens"], 384_000);
+        // Missing gateway metadata is filled from the ZCode table (`.*` defaults).
+        assert_eq!(serialized[1]["context_window"], 1_000_000);
+        assert_eq!(serialized[1]["max_output_tokens"], 128_000);
+
+        // Fields stay omitted when an entry truly has no metadata.
+        let bare = ModelCatalogEntry {
+            id: "vendor/bare".into(),
+            provider: String::new(),
+            display_name: "bare".into(),
+            reasoning_levels: vec!["none".into()],
+            context_window: None,
+            max_output_tokens: None,
+        };
+        let bare_json = serde_json::to_value(&bare).unwrap();
+        assert!(bare_json.get("context_window").is_none());
+        assert!(bare_json.get("max_output_tokens").is_none());
+    }
+
+    #[test]
+    fn merge_catalog_model_limits_keeps_existing_settings_overrides() {
+        let body = json!({
+            "data": [
+                {"id": "vendor/m1", "context_window": 1000000, "max_output_tokens": 384000},
+                {"id": "vendor/m2", "context_window": 200000, "max_output_tokens": 0},
+                {"id": "vendor/no-meta"}
+            ]
+        });
+        let entries = parse_model_catalog(&body);
+        let mut limits = HashMap::from([(
+            "vendor/m1".to_string(),
+            ModelLimits { context_window: 200_000, max_output_tokens: Some(8_192) },
+        )]);
+        merge_catalog_model_limits(&mut limits, &entries);
+        assert_eq!(
+            limits.get("vendor/m1"),
+            Some(&ModelLimits { context_window: 200_000, max_output_tokens: Some(8_192) }),
+            "an existing settings override must not be overwritten by catalog metadata"
+        );
+        assert_eq!(
+            limits.get("vendor/m2"),
+            Some(&ModelLimits { context_window: 200_000, max_output_tokens: Some(128_000) }),
+            "zero gateway max_output_tokens is treated as missing and filled by ZCode"
+        );
+        assert_eq!(
+            limits.get("vendor/no-meta"),
+            Some(&ModelLimits { context_window: 1_000_000, max_output_tokens: Some(128_000) }),
+            "gateway entries without metadata get ZCode defaults"
+        );
+    }
+
+    #[test]
+    fn zcode_model_limits_lookup_follows_rule_order_and_overlays_fields() {
+        assert_eq!(
+            lookup_zcode_model_limits("group/deepseek1017"),
+            Some(ModelRuleLimits {
+                context_window: Some(1_000_000),
+                max_output_tokens: Some(128_000),
+            })
+        );
+        assert_eq!(
+            lookup_zcode_model_limits("remote-magpie/x/deepseek/deepseek-v4.1-flash"),
+            Some(ModelRuleLimits {
+                context_window: Some(1_000_000),
+                max_output_tokens: Some(384_000),
+            })
+        );
+        // `.*gpt-5\.4.*` supplies only context_window; max_output_tokens stays inherited
+        // from the leading `.*` default rule.
+        assert_eq!(
+            lookup_zcode_model_limits("gpt-5.4"),
+            Some(ModelRuleLimits {
+                context_window: Some(1_050_000),
+                max_output_tokens: Some(128_000),
+            })
+        );
+        assert_eq!(
+            lookup_zcode_model_limits("glm-5.1"),
+            Some(ModelRuleLimits {
+                context_window: Some(200_000),
+                max_output_tokens: Some(64_000),
+            })
+        );
+        // Matching is case-insensitive (mirrors ZCode's JS `i` flag).
+        assert_eq!(
+            lookup_zcode_model_limits("DeepSeek-V4.1-Flash"),
+            Some(ModelRuleLimits {
+                context_window: Some(1_000_000),
+                max_output_tokens: Some(384_000),
+            })
+        );
+        // Surrounding whitespace is trimmed; blank ids have no limits.
+        assert_eq!(
+            lookup_zcode_model_limits("  gpt-5.4  "),
+            lookup_zcode_model_limits("gpt-5.4")
+        );
+        assert_eq!(lookup_zcode_model_limits(""), None);
+        assert_eq!(lookup_zcode_model_limits("   "), None);
+    }
+
+    #[test]
+    fn gateway_metadata_wins_over_zcode_table_in_parse_model_catalog() {
+        let body = json!({
+            "data": [
+                {"id": "gpt-5.4", "context_window": 555000, "max_output_tokens": 7777},
+                {"id": "gpt-5.4-pro", "context_window": 555000}
+            ]
+        });
+        let entries = parse_model_catalog(&body);
+        assert_eq!(entries[0].id, "gpt-5.4");
+        assert_eq!(entries[0].context_window, Some(555_000));
+        assert_eq!(entries[0].max_output_tokens, Some(7_777));
+        // Missing gateway fields are filled from the ZCode table per field.
+        assert_eq!(entries[1].id, "gpt-5.4-pro");
+        assert_eq!(entries[1].context_window, Some(555_000));
+        assert_eq!(entries[1].max_output_tokens, Some(128_000));
+    }
+
+    #[test]
+    fn synthesize_model_entry_fills_limits_from_zcode_table() {
+        let entry = synthesize_model_entry("vendor/unknown-model-xyz");
+        assert_eq!(entry.context_window, Some(1_000_000));
+        assert_eq!(entry.max_output_tokens, Some(128_000));
     }
 
     #[test]

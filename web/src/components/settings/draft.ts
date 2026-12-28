@@ -1,9 +1,11 @@
 // Pure draft <-> config conversions, dirty checks, validation and patch building for /settings.
 
-import type { AppConfig, ConfigPatch } from "@/lib/config-api";
+import { type AppConfig, type ConfigPatch, normalizeModelLimits } from "@/lib/config-api";
+import type { ModelLimitOverride } from "@/lib/types";
 
 export interface ConfigDraft {
   model: string;
+  model_limits: Record<string, ModelLimitOverride>;
   reasoning_effort: string;
   permission_mode: string;
   max_turns: string;
@@ -71,9 +73,21 @@ export const NUMERIC_FIELD_LABELS: Record<NumericFieldKey, string> = {
   llm_retry_max_ms: "重试最大间隔",
 };
 
+/** Per-model override input limits (mirrors the UI/backend validation for `model_limits`). */
+export const MODEL_LIMIT_FIELD_LIMITS = {
+  context_window: { min: 1000 },
+  max_output_tokens: { min: 1 },
+} as const;
+
+export const MODEL_LIMIT_ERRORS = {
+  context_window: "上下文窗口 Tokens 需为整数，且不小于 1000",
+  max_output_tokens: "最大输出 Tokens 需为整数，且不小于 1（留空则不单独覆盖）",
+} as const;
+
 export function draftFromConfig(config: AppConfig): ConfigDraft {
   return {
     model: config.model,
+    model_limits: normalizeModelLimits(config.model_limits),
     reasoning_effort: config.reasoning_effort,
     permission_mode: config.permission_mode,
     max_turns: String(config.max_turns),
@@ -117,6 +131,82 @@ export function parseNumericField(key: NumericFieldKey, raw: string): number | n
   return parseStrictInt(raw, limits.min, limits.max);
 }
 
+export interface ModelLimitInputs {
+  /** Non-null only when both inputs are valid. */
+  override: ModelLimitOverride | null;
+  errors: Partial<Record<"context_window" | "max_output_tokens", string>>;
+}
+
+/**
+ * Parse the model-limit override inputs: `context_window` is required (integer ≥ 1000);
+ * `max_output_tokens` may be blank (persisted as `null`, meaning "no max-output override").
+ */
+export function parseModelLimitInputs(contextWindowRaw: string, maxOutputRaw: string): ModelLimitInputs {
+  const errors: Partial<Record<"context_window" | "max_output_tokens", string>> = {};
+  const contextWindow = parseStrictInt(contextWindowRaw, MODEL_LIMIT_FIELD_LIMITS.context_window.min);
+  if (contextWindow === null) errors.context_window = MODEL_LIMIT_ERRORS.context_window;
+  let maxOutputTokens: number | null = null;
+  if (maxOutputRaw.trim() !== "") {
+    maxOutputTokens = parseStrictInt(maxOutputRaw, MODEL_LIMIT_FIELD_LIMITS.max_output_tokens.min);
+    if (maxOutputTokens === null) errors.max_output_tokens = MODEL_LIMIT_ERRORS.max_output_tokens;
+  }
+  if (contextWindow === null || errors.max_output_tokens !== undefined) {
+    return { override: null, errors };
+  }
+  return { override: { context_window: contextWindow, max_output_tokens: maxOutputTokens }, errors };
+}
+
+/** Mirrors the backend auto-compact threshold: window − min(max_output ?? 20000, 20000) − 13000 (min 1000). */
+export function computeAutoCompactThreshold(contextWindow: number, maxOutputTokens?: number | null): number {
+  const maxOutput = typeof maxOutputTokens === "number" && maxOutputTokens > 0 ? maxOutputTokens : 20000;
+  return Math.max(1000, Math.floor(contextWindow) - Math.min(maxOutput, 20000) - 13000);
+}
+
+/** Return a copy of `limits` with `modelId`'s override set (empty model ids are ignored). */
+export function setModelLimitOverride(
+  limits: Record<string, ModelLimitOverride>,
+  modelId: string,
+  override: ModelLimitOverride,
+): Record<string, ModelLimitOverride> {
+  const key = modelId.trim();
+  if (!key) return limits;
+  return {
+    ...limits,
+    [key]: { context_window: override.context_window, max_output_tokens: override.max_output_tokens ?? null },
+  };
+}
+
+/** Return a copy of `limits` with `modelId`'s override removed (no-op when absent). */
+export function clearModelLimitOverride(
+  limits: Record<string, ModelLimitOverride>,
+  modelId: string,
+): Record<string, ModelLimitOverride> {
+  const key = modelId.trim();
+  if (!key || !Object.hasOwn(limits, key)) return limits;
+  const next = { ...limits };
+  delete next[key];
+  return next;
+}
+
+/** Order-independent equality for two `model_limits` override maps (after normalizing entries). */
+export function modelLimitsEqual(
+  a: Record<string, ModelLimitOverride> | undefined,
+  b: Record<string, ModelLimitOverride> | undefined,
+): boolean {
+  const left = normalizeModelLimits(a);
+  const right = normalizeModelLimits(b);
+  const leftKeys = Object.keys(left);
+  if (leftKeys.length !== Object.keys(right).length) return false;
+  for (const key of leftKeys) {
+    if (!Object.hasOwn(right, key)) return false;
+    const l = left[key];
+    const r = right[key];
+    if (l.context_window !== r.context_window) return false;
+    if ((l.max_output_tokens ?? null) !== (r.max_output_tokens ?? null)) return false;
+  }
+  return true;
+}
+
 const NUMERIC_FIELDS: readonly NumericFieldKey[] = [...POSITIVE_INT_FIELDS, ...NONNEG_INT_FIELDS];
 
 function isNumericFieldDirty(key: NumericFieldKey, raw: string, base: number): boolean {
@@ -126,6 +216,7 @@ function isNumericFieldDirty(key: NumericFieldKey, raw: string, base: number): b
 
 export function isDraftDirty(draft: ConfigDraft, snapshot: AppConfig): boolean {
   if (draft.model.trim() !== snapshot.model) return true;
+  if (!modelLimitsEqual(draft.model_limits, snapshot.model_limits)) return true;
   if (draft.reasoning_effort !== snapshot.reasoning_effort) return true;
   if (draft.permission_mode !== snapshot.permission_mode) return true;
   for (const key of NUMERIC_FIELDS) {
@@ -158,12 +249,29 @@ function numericError(key: NumericFieldKey): string {
 /** Client-side validation: non-empty model and integer ranges for every numeric input. */
 export function validateDraft(draft: ConfigDraft): Partial<Record<string, string>> {
   const errors: Partial<Record<string, string>> = {};
-  if (!draft.model.trim()) errors.model = "模型 ID 不能为空";
+  const model = draft.model.trim();
+  if (!model) errors.model = "模型 ID 不能为空";
   for (const key of POSITIVE_INT_FIELDS) {
     if (parseNumericField(key, draft[key]) === null) errors[key] = numericError(key);
   }
   for (const key of NONNEG_INT_FIELDS) {
     if (parseNumericField(key, draft[key]) === null) errors[key] = numericError(key);
+  }
+  if (model && Object.hasOwn(draft.model_limits, model)) {
+    const override = draft.model_limits[model];
+    if (
+      !Number.isSafeInteger(override.context_window) ||
+      override.context_window < MODEL_LIMIT_FIELD_LIMITS.context_window.min
+    ) {
+      errors.context_window = MODEL_LIMIT_ERRORS.context_window;
+    }
+    const maxOutput = override.max_output_tokens ?? null;
+    if (
+      maxOutput !== null &&
+      (!Number.isSafeInteger(maxOutput) || maxOutput < MODEL_LIMIT_FIELD_LIMITS.max_output_tokens.min)
+    ) {
+      errors.max_output_tokens = MODEL_LIMIT_ERRORS.max_output_tokens;
+    }
   }
   return errors;
 }
@@ -173,6 +281,10 @@ export function buildConfigPatch(draft: ConfigDraft, snapshot: AppConfig): Confi
   const patch: ConfigPatch = {};
   const model = draft.model.trim();
   if (model && model !== snapshot.model) patch.model = model;
+  if (!modelLimitsEqual(draft.model_limits, snapshot.model_limits)) {
+    // Replace semantics: send the whole pruned map so removed keys clear those overrides.
+    patch.model_limits = normalizeModelLimits(draft.model_limits);
+  }
   if (draft.reasoning_effort !== snapshot.reasoning_effort) patch.reasoning_effort = draft.reasoning_effort;
   if (draft.permission_mode !== snapshot.permission_mode) patch.permission_mode = draft.permission_mode;
 

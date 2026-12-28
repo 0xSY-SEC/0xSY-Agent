@@ -1471,8 +1471,8 @@ fn build_usage_meta(ctx: &AgentContext, source: UsageSource, turn: u32) -> Optio
 
 /// Run the per-request context pipeline (design doc §3.1 step 3, simplified):
 ///
-/// 1. **microcompact** — when the context exceeds 3/4 of the autocompact threshold, clear
-///    the content of old tool results (cheap, no API call);
+/// 1. **microcompact** — when enabled and the context exceeds 9/10 of the (resolved)
+///    autocompact threshold, clear the content of old tool results (cheap, no API call);
 /// 2. **autocompact** — when the context approaches the threshold, summarize the
 ///    conversation with the same provider (no tools) and replace the history with the
 ///    summary; a failure is logged and never interrupts the main loop;
@@ -1483,9 +1483,18 @@ async fn prepare_request_context(
     turn: u32,
     tx: &mpsc::UnboundedSender<AgentEvent>,
 ) {
-    if should_microcompact(&ctx.messages, ctx.last_context_tokens, &ctx.compact) {
+    // Resolve the threshold for the current model: model-relative when `model_limits` has a
+    // context window for it, otherwise the flat `auto_compact_threshold_tokens` fallback.
+    let resolved = crate::context::resolved_auto_compact_threshold(
+        &ctx.model,
+        &ctx.compact,
+        &ctx.model_limits,
+    );
+    let mut compact = ctx.compact.clone();
+    compact.auto_compact_threshold_tokens = resolved;
+    if should_microcompact(&ctx.messages, ctx.last_context_tokens, &compact) {
         let estimate_before = crate::context::estimate_tokens(&ctx.messages);
-        let stats = microcompact(&mut ctx.messages, ctx.compact.microcompact_keep_tool_results);
+        let stats = microcompact(&mut ctx.messages, compact.microcompact_keep_tool_results);
         if stats.cleared > 0 {
             // The last API-reported context size still counts the tool results that were just
             // cleared. Subtract the freed share proportionally instead of discarding the
@@ -1514,7 +1523,7 @@ async fn prepare_request_context(
         }
     }
 
-    if ctx.compact.auto_compact {
+    if compact.auto_compact {
         // The summarizer call is attributed to `context.compact` with the same session/project/
         // agent attribution as this round's chat call.
         let compact_usage = build_usage_meta(ctx, UsageSource::ContextCompact, turn);
@@ -1537,7 +1546,7 @@ async fn prepare_request_context(
                 let compact_future = autocompact_with_retry(
                     &mut ctx.messages,
                     ctx.llm.as_ref(),
-                    &ctx.compact,
+                    &compact,
                     ctx.last_context_tokens,
                     compact_usage.as_ref(),
                     Some(&mut on_compact_retry),
@@ -1556,7 +1565,7 @@ async fn prepare_request_context(
                 autocompact_with_retry(
                     &mut ctx.messages,
                     ctx.llm.as_ref(),
-                    &ctx.compact,
+                    &compact,
                     ctx.last_context_tokens,
                     compact_usage.as_ref(),
                     Some(&mut on_compact_retry),
@@ -3006,8 +3015,12 @@ mod tests {
             },
         ]);
         let mut ctx = test_ctx(provider.clone(), 20);
+        // Default config disables microcompact; enable it to exercise the 9/10 threshold gate.
+        ctx.compact.microcompact = true;
+        // Keep fewer tool results than the 4 turns so the threshold gate (not keep_recent)
+        // decides whether anything is cleared.
         ctx.compact.microcompact_keep_tool_results = 2;
-        // Force the 3/4 threshold gate open (tiny threshold) so microcompact has to run;
+        // Force the 9/10 threshold gate open (tiny threshold) so microcompact has to run;
         // disable autocompact so the summarizer does not consume scripted replies.
         ctx.compact.auto_compact_threshold_tokens = 1;
         ctx.compact.auto_compact = false;
@@ -3064,8 +3077,11 @@ mod tests {
             },
         ]);
         let mut ctx = test_ctx(provider.clone(), 20);
+        // Default config disables microcompact; enable it to exercise the threshold gate.
+        ctx.compact.microcompact = true;
+        // Keep fewer tool results than the 4 turns so only the threshold gate prevents clearing.
+        ctx.compact.microcompact_keep_tool_results = 2;
         assert_eq!(ctx.compact.auto_compact_threshold_tokens, 150_000);
-        assert_eq!(ctx.compact.microcompact_keep_tool_results, 3);
 
         let (tx, _rx) = mpsc::unbounded_channel();
         let done = run_agent_loop(&mut ctx, tx).await.unwrap();
@@ -3089,6 +3105,67 @@ mod tests {
             .filter_map(|block| block["content"].as_str())
             .collect();
         assert_eq!(results, vec!["echo:toolu_a", "echo:toolu_b", "echo:toolu_c", "echo:toolu_d"]);
+    }
+
+    #[tokio::test]
+    async fn model_limits_resolve_autocompact_threshold_in_the_request_pipeline() {
+        use crate::config::ModelLimits;
+        use crate::context::compact::CompactSettings;
+
+        // 1M context window (384k max output) resolves to 967k: a 200k context is far below
+        // the resolved threshold, so the flat 150k default must not trigger autocompact.
+        let provider = ScriptedProvider::new(vec![ScriptedReply::Message {
+            deltas: vec!["ok".into()],
+            message: message_json(json!([text_block("ok")]), "end_turn"),
+        }]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        ctx.compact = CompactSettings {
+            auto_compact: true,
+            microcompact: false,
+            auto_compact_threshold_tokens: 150_000,
+            microcompact_keep_tool_results: 5,
+        };
+        ctx.model_limits = Arc::new(std::collections::HashMap::from([(
+            "test-model".to_string(),
+            ModelLimits { context_window: 1_000_000, max_output_tokens: Some(384_000) },
+        )]));
+        ctx.last_context_tokens = Some(200_000);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        prepare_request_context(&mut ctx, 1, &tx).await;
+        assert!(
+            provider.seen().is_empty(),
+            "200k context is below the 967k threshold of a 1M-window model"
+        );
+        assert_eq!(ctx.last_context_tokens, Some(200_000));
+        assert!(ctx.messages.iter().any(|message| message_text(message).contains("hello")));
+
+        // A 200k context window resolves to 167k, so the same 200k context triggers
+        // summarization (the first scripted request is the summarizer call).
+        let summary_reply = valid_summary("SUMMARY TEXT");
+        let provider = ScriptedProvider::new(vec![ScriptedReply::Message {
+            deltas: vec![],
+            message: message_json(json!([text_block(&summary_reply)]), "end_turn"),
+        }]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        ctx.compact = CompactSettings {
+            auto_compact: true,
+            microcompact: false,
+            auto_compact_threshold_tokens: 150_000,
+            microcompact_keep_tool_results: 5,
+        };
+        ctx.model_limits = Arc::new(std::collections::HashMap::from([(
+            "other-model".to_string(),
+            ModelLimits { context_window: 1_000_000, max_output_tokens: Some(384_000) },
+        ), (
+            "test-model".to_string(),
+            ModelLimits { context_window: 200_000, max_output_tokens: None },
+        )]));
+        ctx.last_context_tokens = Some(200_000);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        prepare_request_context(&mut ctx, 1, &tx).await;
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 1, "200k context exceeds the resolved 167k threshold");
+        assert!(seen[0].system.contains("conversation summarizer"), "{}", seen[0].system);
     }
 
     // ---------- unified execution pipeline in the loop (hooks / permissions) ----------

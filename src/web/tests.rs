@@ -327,7 +327,8 @@ async fn meta_exposes_model_tools_and_never_secrets() {
     assert_eq!(meta["engagement_mode"], "red_team");
     assert_eq!(meta["engagement_modes"], json!(["red_team", "src"]));
     assert_eq!(meta["reasoning_effort"], "none");
-    // The gateway catalog is empty in this test; the configured model is synthesized.
+    // The gateway catalog is empty in this test; the configured model is synthesized and
+    // picks up ZCode's built-in defaults (`.*` rule).
     assert_eq!(
         meta["models"],
         json!([{
@@ -335,6 +336,8 @@ async fn meta_exposes_model_tools_and_never_secrets() {
             "provider": "",
             "display_name": "test-model",
             "reasoning_levels": ["none", "low", "high", "max"],
+            "context_window": 1_000_000,
+            "max_output_tokens": 128_000,
         }])
     );
 
@@ -1679,12 +1682,16 @@ async fn meta_lists_gateway_models_and_the_configured_reasoning_effort() {
                 provider: "vendor".into(),
                 display_name: "Vendor Model A".into(),
                 reasoning_levels: vec!["none".into(), "low".into(), "high".into(), "max".into()],
+                context_window: Some(1_000_000),
+                max_output_tokens: Some(384_000),
             },
             ModelCatalogEntry {
                 id: "minimax/MiniMax-M3".into(),
                 provider: "minimax".into(),
                 display_name: "MiniMax-M3".into(),
                 reasoning_levels: vec!["none".into()],
+                context_window: Some(200_000),
+                max_output_tokens: None,
             },
         ]),
     );
@@ -1699,13 +1706,114 @@ async fn meta_lists_gateway_models_and_the_configured_reasoning_effort() {
     assert_eq!(models[0]["provider"], "vendor");
     assert_eq!(models[0]["display_name"], "Vendor Model A");
     assert_eq!(models[0]["reasoning_levels"], json!(["none", "low", "high", "max"]));
+    assert_eq!(models[0]["context_window"], 1_000_000);
+    assert_eq!(models[0]["max_output_tokens"], 384_000);
     assert_eq!(models[1]["id"], "minimax/MiniMax-M3");
     assert_eq!(models[1]["provider"], "minimax");
     assert_eq!(models[1]["reasoning_levels"], json!(["none"]));
+    assert_eq!(models[1]["context_window"], 200_000);
+    assert!(models[1].get("max_output_tokens").is_none());
     assert_eq!(models[2]["id"], "test-model");
     assert_eq!(models[2]["provider"], "");
     assert_eq!(models[2]["display_name"], "test-model");
     assert_eq!(models[2]["reasoning_levels"], json!(["none", "low", "high", "max"]));
+    assert_eq!(models[2]["context_window"], 1_000_000);
+    assert_eq!(models[2]["max_output_tokens"], 128_000);
+}
+
+#[tokio::test]
+async fn meta_model_catalog_applies_settings_model_limits_overrides() {
+    let dir = TempDir::new("web-meta-model-limits");
+    let mut config = test_config(&dir);
+    config.model_limits.insert(
+        "vendor/model-a".into(),
+        crate::config::ModelLimits { context_window: 555_000, max_output_tokens: Some(7_777) },
+    );
+    config.model_limits.insert(
+        "test-model".into(),
+        crate::config::ModelLimits { context_window: 300_000, max_output_tokens: None },
+    );
+    let state = Arc::new(
+        WebState::new(
+            config,
+            Arc::new(ScriptedProvider::new(vec![])),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        )
+        .with_models(vec![
+            ModelCatalogEntry {
+                id: "vendor/model-a".into(),
+                provider: "vendor".into(),
+                display_name: "Vendor Model A".into(),
+                reasoning_levels: vec!["none".into()],
+                context_window: Some(1_000_000),
+                max_output_tokens: Some(384_000),
+            },
+            ModelCatalogEntry {
+                id: "vendor/other".into(),
+                provider: "vendor".into(),
+                display_name: "Other".into(),
+                reasoning_levels: vec!["none".into()],
+                context_window: Some(100_000),
+                max_output_tokens: Some(1_000),
+            },
+        ]),
+    );
+    let (status, _, body) = send(router(state), get_request("/api/meta")).await;
+    assert_eq!(status, StatusCode::OK);
+    let meta: Value = serde_json::from_str(&body).unwrap();
+    let models = meta["models"].as_array().unwrap();
+    assert_eq!(models.len(), 3);
+    // Settings `model_limits` override wins over gateway metadata.
+    assert_eq!(models[0]["context_window"], 555_000);
+    assert_eq!(models[0]["max_output_tokens"], 7_777);
+    // Untouched gateway entry keeps its metadata.
+    assert_eq!(models[1]["context_window"], 100_000);
+    assert_eq!(models[1]["max_output_tokens"], 1_000);
+    // Configured model synthesized (ZCode defaults) then overlaid with its settings override.
+    assert_eq!(models[2]["id"], "test-model");
+    assert_eq!(models[2]["context_window"], 300_000);
+    assert!(models[2].get("max_output_tokens").is_none());
+}
+
+#[tokio::test]
+async fn compact_threshold_uses_model_limits_when_model_has_context_window() {
+    let dir = TempDir::new("web-compact-threshold-models");
+    let mut config = test_config(&dir);
+    config.model_limits.insert(
+        "test-model".into(),
+        crate::config::ModelLimits { context_window: 1_000_000, max_output_tokens: Some(384_000) },
+    );
+    let provider = Arc::new(ScriptedProvider::new(vec![end_turn_reply("ok")]));
+    let state = state_with(&dir, config, provider, ToolRegistry::new());
+    let app = router(state.clone());
+    let id = create_session(&app).await;
+
+    // A session without a live context resolves the threshold from the configured model.
+    let (status, _, body) = send(app.clone(), get_request(&format!("/api/sessions/{id}"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let detail: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(detail["compact_threshold"], 967_000, "{body}");
+
+    // After a run, the done event and the live context report the same resolved threshold.
+    let events = post_message(&app, &state, &id, "hi").await;
+    let done = last_done(&events);
+    assert_eq!(done["ok"], true);
+    assert_eq!(done["compact_threshold"], 967_000, "{events:?}");
+    {
+        let slot = state.slot(&id);
+        let guard = slot.ctx.lock().await;
+        let ctx = guard.as_ref().expect("context stored after run");
+        assert_eq!(
+            ctx.model_limits.get("test-model").map(|limits| limits.context_window),
+            Some(1_000_000)
+        );
+    }
+    let (status, _, body) = send(app.clone(), get_request(&format!("/api/sessions/{id}"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let detail: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(detail["compact_threshold"], 967_000, "{body}");
 }
 
 #[tokio::test]
@@ -1793,6 +1901,8 @@ async fn model_and_reasoning_overrides_validate_and_persist_across_turns() {
             provider: "".into(),
             display_name: "Model B".into(),
             reasoning_levels: vec!["none".into(), "high".into()],
+            context_window: None,
+            max_output_tokens: None,
         }])
         .with_llm_factory(factory),
     );
@@ -1886,6 +1996,8 @@ async fn configured_model_is_accepted_although_absent_from_catalog() {
             provider: "".into(),
             display_name: "Other".into(),
             reasoning_levels: vec!["none".into()],
+            context_window: None,
+            max_output_tokens: None,
         }])
         .with_llm_factory(factory),
     );

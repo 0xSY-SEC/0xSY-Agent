@@ -163,7 +163,7 @@ function ToolCallCardInner({ item, onOpenSubagent, subagentStatus }: ToolCallCar
           <span className="inline-flex size-3 shrink-0 items-center justify-center">
             {running ? (
               <span
-                className="size-[5px] rounded-full bg-oxsy-amber animate-pulse"
+                className="size-[5px] rounded-full bg-oxsy-amber animate-pulse motion-reduce:animate-none"
                 style={{ animationDuration: "2s" }}
                 role="status"
                 aria-label={subagentRunning ? "子 Agent 运行中" : "执行中"}
@@ -376,7 +376,7 @@ function ToolChainInner({
       <CollapsibleTrigger asChild>
         <button
           type="button"
-          aria-label={open ? "收起活动" : "展开活动"}
+          title={open ? "收起活动" : "展开活动"}
           className="-mx-1.5 flex h-7 w-[calc(100%+0.75rem)] items-center gap-2 rounded-md px-1.5 text-left outline-none transition-colors duration-150 hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring/40"
         >
           <HeaderIcon className="size-3.5 shrink-0 text-muted-foreground/75" aria-hidden="true" />

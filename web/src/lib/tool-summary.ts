@@ -71,29 +71,54 @@ function browserVerb(
 ): { verb: string; object: string; mono: boolean } {
   const action = str(input, "action").toLowerCase();
   const url = str(input, "url");
+  const rawIndex = input.index;
+  const index =
+    typeof rawIndex === "number" && Number.isFinite(rawIndex)
+      ? String(Math.trunc(rawIndex))
+      : typeof rawIndex === "string" && rawIndex.trim() !== "" && Number.isFinite(Number(rawIndex))
+        ? String(Math.trunc(Number(rawIndex)))
+        : null;
+  const switchIndex = index !== null ? `元素 #${index}` : "页面元素";
   switch (action) {
     case "navigate":
       return { verb: running ? "正在打开" : "打开", object: url || "页面", mono: true };
     case "click":
+      return { verb: running ? "正在点击" : "点击", object: switchIndex, mono: false };
+    case "type": {
+      const secret = str(input, "secret");
+      const text = clipOneLine(str(input, "text"), 36);
+      const valuePart = secret ? `密钥 ${secret}` : text ? `"${text}"` : "";
+      const obj = [switchIndex, valuePart].filter(Boolean).join(" · ") + (input.submit === true ? " ↵" : "");
+      return { verb: running ? "正在输入" : "输入", object: obj || switchIndex, mono: false };
+    }
+    case "screenshot":
       return {
-        verb: running ? "正在点击" : "点击",
-        object: summarizeInput("browser", input) || "页面元素",
+        verb: running ? "正在截图" : "截图",
+        object: input.full_page === true ? "全页截图" : "页面截图",
         mono: false,
       };
-    case "type":
-      return { verb: running ? "正在输入" : "输入", object: summarizeInput("browser", input) || "文本", mono: false };
-    case "screenshot":
-      return { verb: running ? "正在截图" : "截图", object: "页面截图", mono: false };
     case "get_state":
     case "tabs":
       return { verb: running ? "正在读取" : "读取", object: "页面状态", mono: false };
     case "evaluate_js":
       return { verb: running ? "正在执行" : "执行", object: "页面脚本", mono: false };
-    case "scroll":
-      return { verb: running ? "正在滚动" : "滚动", object: "页面", mono: false };
+    case "scroll": {
+      const dir = input.direction === "up" ? "向上" : "向下";
+      const amt =
+        typeof input.amount === "number" && Number.isFinite(input.amount) ? ` ${Math.round(input.amount)}px` : "";
+      return { verb: running ? "正在滚动" : "滚动", object: `${dir}${amt}`.trim() || "页面", mono: false };
+    }
+    case "back":
+    case "forward":
+      return {
+        verb: action === "forward" ? (running ? "正在前进" : "前进") : running ? "正在后退" : "后退",
+        object: action === "forward" ? "下一页" : "上一页",
+        mono: false,
+      };
     default: {
-      const fallback = summarizeInput("browser", input);
-      return { verb: running ? "正在操作" : "浏览器操作", object: fallback || action || "浏览器", mono: Boolean(url) };
+      const raw = summarizeInput("browser", input);
+      const stripped = action && raw.startsWith(action) ? raw.slice(action.length).trim() : raw;
+      return { verb: running ? "正在操作" : "浏览器操作", object: stripped || action || "浏览器", mono: Boolean(url) };
     }
   }
 }

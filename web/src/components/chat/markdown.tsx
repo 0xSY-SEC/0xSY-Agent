@@ -305,32 +305,78 @@ const markdownComponents: Components = {
 const REMARK_PLUGINS = [remarkGfm];
 
 /**
- * Display-only completion for half-arrived inline backticks while streaming (Streamdown-style):
- * if the last line outside fenced code has an odd number of single backticks, close it for render.
- * Never mutates stored text; runs only when `streaming` is true.
+ * Display-only completion for a single unclosed single-backtick code span while streaming.
+ *
+ * - Fences follow CommonMark: up to 3 leading spaces; a closing fence must use the same marker
+ *   character, length >= opening fence length, and contain only spaces/tabs after it.
+ *   When inside an open fence at the end of input, returns text untouched (never touches code).
+ * - Inline backtick runs are paired by exact delimiter length (CommonMark code span rule).
+ *   Only when exactly ONE unpaired backtick run remains on the last line, and it is a single
+ *   unescaped backtick with at least one character after it, do we append a closing backtick.
+ *   Balanced text (including double-backtick spans with inner single backticks) is unchanged.
  */
 export function closeOpenInlineCodeForStream(text: string): string {
-  if (!text.includes("`")) return text;
+  const bt = "`";
+  if (!text.includes(bt)) return text;
+
   let inFence = false;
-  let fenceMarker = "";
+  let fenceChar = "";
+  let fenceLen = 0;
   const lines = text.split("\n");
   for (const line of lines) {
-    const m = /^(\s*)(`{3,}|~{3,})/.exec(line);
-    if (m) {
-      const marker = m[2][0] === "`" ? "```" : "~~~";
-      if (!inFence) {
-        inFence = true;
-        fenceMarker = marker;
-      } else if (m[2].startsWith(fenceMarker)) {
-        inFence = false;
-        fenceMarker = "";
-      }
+    const m = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!m) continue;
+    const run = m[2];
+    const rest = m[3];
+    if (!inFence) {
+      // Backtick fence info strings must not contain backticks (CommonMark).
+      if (run[0] === "`" && rest.includes("`")) continue;
+      inFence = true;
+      fenceChar = run[0];
+      fenceLen = run.length;
+    } else if (run[0] === fenceChar && run.length >= fenceLen && rest.trim() === "") {
+      inFence = false;
+      fenceChar = "";
+      fenceLen = 0;
     }
   }
   if (inFence) return text;
+
   const lastLine = lines[lines.length - 1];
-  const singleTicks = lastLine.replace(/``/g, "").split("`").length - 1;
-  return singleTicks % 2 === 1 ? `${text}\`` : text;
+  const runs: Array<{ len: number; start: number }> = [];
+  const runRe = /`+/g;
+  let rm: RegExpExecArray | null = runRe.exec(lastLine);
+  while (rm !== null) {
+    if (runs.length > 120) return text; // bound O(k^2) pairing work on adversarial lines
+    const start = rm.index;
+    // Skip runs immediately preceded by an odd number of backslashes (escaped backticks).
+    let slashes = 0;
+    for (let k = start - 1; k >= 0 && lastLine[k] === "\\"; k -= 1) slashes += 1;
+    if (slashes % 2 === 0) runs.push({ len: rm[0].length, start });
+    rm = runRe.exec(lastLine);
+  }
+
+  // CommonMark code-span scan: a matched [i, j] span consumes everything between i and j
+  // (runs inside are literal content, never openers). Unclosed openers become literal and we
+  // continue trying later runs; only report runs still unpaired at the end of that scan.
+  const unpaired: Array<{ len: number; start: number }> = [];
+  let i = 0;
+  while (i < runs.length) {
+    let j = i + 1;
+    while (j < runs.length && runs[j].len !== runs[i].len) j += 1;
+    if (j < runs.length) {
+      i = j + 1;
+    } else {
+      unpaired.push(runs[i]);
+      i += 1;
+    }
+  }
+
+  if (unpaired.length === 1 && unpaired[0].len === 1) {
+    const u = unpaired[0];
+    if (u.start + u.len < lastLine.length) return `${text}${bt}`;
+  }
+  return text;
 }
 
 const MarkdownBody = React.memo(function MarkdownBody({ text }: { text: string }) {

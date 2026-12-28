@@ -68,7 +68,7 @@ export function DotWave({ className }: { className?: string }) {
         [0, 1, 2].map((c) => (
           <span
             key={`${r}-${c}`}
-            className="size-[2px] rounded-full bg-current animate-pulse"
+            className="size-[2px] rounded-full bg-current animate-pulse motion-reduce:animate-none"
             style={{ animationDelay: `${(r + c) * 0.16}s`, animationDuration: "2s" }}
           />
         )),

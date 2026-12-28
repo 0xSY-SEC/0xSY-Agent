@@ -1,7 +1,11 @@
 /**
- * Zero-dependency lightweight syntax tokenizer.
+ * Zero-dependency, strictly linear-time syntax tokenizer.
  * Palette roles mirror Alma's calm 4-color highlight scheme:
  * kw (keywords/functions/tags), str (strings), num (numbers/constants), com (comments), text.
+ *
+ * Uses only `startsWith` / `indexOf` and single-pass char scans (no regex backtracking), so
+ * pathological input like thousands of unclosed `/*` markers stays O(n). Inputs larger than
+ * MAX_HIGHLIGHT_CHARS fall back to plain text so huge tool outputs never freeze the main thread.
  */
 
 export type CodeTokenKind = "text" | "kw" | "str" | "num" | "com";
@@ -10,6 +14,8 @@ export interface CodeToken {
   text: string;
   kind: CodeTokenKind;
 }
+
+const MAX_HIGHLIGHT_CHARS = 20_000;
 
 type Family =
   | "python"
@@ -461,124 +467,257 @@ function familyFor(language: string): Family {
   return FAMILY_BY_LANG[key] ?? (key ? "generic" : "plain");
 }
 
-const regexCache = new Map<string, { pattern: RegExp; kinds: CodeTokenKind[] }>();
-
-function buildLexer(language: string): { pattern: RegExp; kinds: CodeTokenKind[] } | null {
-  const fam = familyFor(language);
-  if (fam === "plain") return null;
-  const cacheKey = fam;
-  const cached = regexCache.get(cacheKey);
-  if (cached) return cached;
-
-  const parts: string[] = [];
-  const kinds: CodeTokenKind[] = [];
-  const add = (pattern: string, kind: CodeTokenKind) => {
-    parts.push(`(${pattern})`);
-    kinds.push(kind);
-  };
-
-  // 1. Block comments first (longest delimiters so `/**/` never steals `//`).
-  if (fam === "html") {
-    add("<!--[\\s\\S]*?-->", "com");
-  } else if (fam === "css") {
-    add("\\/\\*[\\s\\S]*?\\*\\/", "com");
-  } else if (fam === "python" || fam === "bash" || fam === "yaml") {
-    if (fam === "python") {
-      add("\"\"\"[\\s\\S]*?\"\"\"|'''[\\s\\S]*?'''", "str");
-    }
-  } else if (fam === "sql") {
-    add("\\/\\*[\\s\\S]*?\\*\\/", "com");
-  } else if (fam !== "http" && fam !== "json") {
-    add("\\/\\*[\\s\\S]*?\\*\\/", "com");
-  }
-
-  // 2. Line comments.
-  if (fam === "python" || fam === "bash" || fam === "yaml" || fam === "http") {
-    if (fam === "http") add("^#[^\\n]*", "com");
-    else add("#[^\\n]*", "com");
-  } else if (fam === "sql") {
-    add("--[^\\n]*", "com");
-  } else if (fam !== "json" && fam !== "css" && fam !== "html") {
-    add("\\/\\/[^\\n]*", "com");
-  }
-
-  // 3. Strings (single, double, template).
-  if (fam === "bash" || fam === "js" || fam === "python") {
-    add('"(?:\\\\.|[^"\\\\\\n])*"?', "str");
-    add("'(?:\\\\.|[^'\\\\\\n])*'?", "str");
-    add("`(?:\\\\.|[^`\\\\])*`?", "str");
-  } else if (fam !== "html" && fam !== "css") {
-    add('"(?:\\\\.|[^"\\\\\\n])*"?', "str");
-    if (fam !== "yaml" && fam !== "http") {
-      add("'(?:\\\\.|[^'\\\\\\n])*'?", "str");
-    }
-  }
-
-  // 4. HTML tags / YAML keys light coloring as `kw` (matches Alma grouping TokenTag/Meta with kw).
-  if (fam === "html") {
-    add("<\\/?[A-Za-z][\\w:-]*|\\/?>", "kw");
-    add("=\"[^\"]*\"|='[^']*'", "str");
-  }
-  if (fam === "yaml") {
-    add("^[ \\t]*[A-Za-z0-9_.-]+(?=:)", "kw");
-  }
-
-  // 5. Numbers (hex, floats, ints).
-  add("\\b0[xX][0-9a-fA-F_]+\\b|\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b", "num");
-
-  // 6. Keywords.
-  const kws = KEYWORDS[fam];
-  if (kws.length > 0) {
-    const escaped = [...kws]
-      .sort((a, b) => b.length - a.length)
-      .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-      .join("|");
-    add(`\\b(?:${escaped})\\b`, "kw");
-  }
-
-  const source = parts.join("|");
-  const flags = fam === "sql" ? "gmi" : "gm";
-  const regex = new RegExp(source, flags);
-  const entry = { pattern: regex, kinds };
-  if (regexCache.size > 64) regexCache.clear();
-  regexCache.set(cacheKey, entry);
-  return entry;
+interface LexerCfg {
+  caseInsensitive: boolean;
+  kw: Set<string>;
+  lineComments: string[];
+  blockComments: Array<[string, string]>;
+  quotes: string[];
+  tripleStrings: boolean;
+  hashNeedsBoundary: boolean;
+  htmlTags: boolean;
+  yamlKeys: boolean;
 }
 
-/** Tokenize a code string. Pure function (regex lastIndex always reset before exec loop). */
+const cfgCache = new Map<Family, LexerCfg>();
+
+function cfgFor(fam: Family): LexerCfg {
+  const cached = cfgCache.get(fam);
+  if (cached) return cached;
+
+  const caseInsensitive = fam === "sql" || fam === "http";
+  const words = KEYWORDS[fam];
+  const kw = new Set(caseInsensitive ? words.map((w) => w.toUpperCase()) : words);
+
+  let lineComments: string[] = [];
+  let blockComments: Array<[string, string]> = [];
+  switch (fam) {
+    case "python":
+      lineComments = ["#"];
+      break;
+    case "bash":
+      lineComments = ["#"];
+      break;
+    case "yaml":
+      lineComments = ["#"];
+      break;
+    case "sql":
+      lineComments = ["--"];
+      blockComments = [["/*", "*/"]];
+      break;
+    case "http":
+      lineComments = ["#"];
+      break;
+    case "html":
+      blockComments = [["<!--", "-->"]];
+      break;
+    case "css":
+      blockComments = [["/*", "*/"]];
+      break;
+    case "json":
+      break;
+    case "c":
+    case "js":
+    case "rust":
+    case "go":
+      lineComments = ["//"];
+      blockComments = [["/*", "*/"]];
+      break;
+    default:
+      lineComments = ["//", "#"];
+      blockComments = [["/*", "*/"]];
+  }
+
+  const quotes: string[] = ['"', "'"];
+  if (fam === "js" || fam === "bash" || fam === "generic") quotes.push("`");
+  if (fam === "yaml" || fam === "http") quotes.length = 0;
+
+  const cfg: LexerCfg = {
+    caseInsensitive,
+    kw,
+    lineComments,
+    blockComments,
+    quotes,
+    tripleStrings: fam === "python",
+    hashNeedsBoundary: fam === "yaml",
+    htmlTags: fam === "html",
+    yamlKeys: fam === "yaml",
+  };
+  cfgCache.set(fam, cfg);
+  return cfg;
+}
+
+function isDigit(c: number): boolean {
+  return c >= 48 && c <= 57;
+}
+function isLetter(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+function isIdentStart(c: number): boolean {
+  return isLetter(c) || c === 95 || c === 36;
+}
+function isIdentPart(c: number, hyphen: boolean): boolean {
+  return isIdentStart(c) || isDigit(c) || (hyphen && c === 45);
+}
+function isNumChar(c: number): boolean {
+  return (
+    isDigit(c) ||
+    (c >= 97 && c <= 102) ||
+    (c >= 65 && c <= 70) ||
+    c === 46 || // .
+    c === 95 || // _
+    c === 120 || // x
+    c === 88 || // X
+    c === 111 || // o
+    c === 98 // b
+  );
+}
+
+/** Tokenize a code string in O(n) time. Pure and deterministic (no shared mutable cursor state). */
 export function tokenizeCode(code: string, language: string): CodeToken[] {
-  const lexer = buildLexer(language);
-  if (!lexer || !code) return [{ text: code, kind: "text" }];
-  const { pattern, kinds } = lexer;
-  pattern.lastIndex = 0;
-  const tokens: CodeToken[] = [];
-  let lastIndex = 0;
-  let match: RegExpExecArray | null = pattern.exec(code);
-  while (match !== null) {
-    const index = match.index;
-    if (index > lastIndex) {
-      tokens.push({ text: code.slice(lastIndex, index), kind: "text" });
-    }
-    // Group 0 is the full match; capture group k + 1 belongs to lexer part k.
-    let kind: CodeTokenKind = "text";
-    for (let g = 1; g < match.length; g += 1) {
-      if (match[g] !== undefined) {
-        kind = kinds[g - 1] ?? "text";
-        break;
+  if (!code) return [];
+  const fam = familyFor(language);
+  if (fam === "plain" || code.length > MAX_HIGHLIGHT_CHARS) {
+    return [{ text: code, kind: "text" }];
+  }
+
+  const cfg = cfgFor(fam);
+  const n = code.length;
+  const out: CodeToken[] = [];
+  let cursor = 0;
+
+  const emit = (start: number, end: number, kind: CodeTokenKind) => {
+    if (end <= start) return;
+    out.push({ text: code.slice(start, end), kind });
+  };
+
+  let i = 0;
+  while (i < n) {
+    // 1. Line comments.
+    let matched = false;
+    for (const lc of cfg.lineComments) {
+      if (!code.startsWith(lc, i)) continue;
+      if (cfg.hashNeedsBoundary && i > 0) {
+        const prev = code.charCodeAt(i - 1);
+        if (prev !== 32 && prev !== 9 && prev !== 10 && prev !== 13) continue;
       }
+      const nl = code.indexOf("\n", i + lc.length);
+      const end = nl === -1 ? n : nl;
+      emit(cursor, i, "text");
+      emit(i, end, "com");
+      i = end;
+      cursor = end;
+      matched = true;
+      break;
     }
-    if (match[0].length === 0) {
-      pattern.lastIndex += 1;
-      lastIndex = pattern.lastIndex;
-      match = pattern.exec(code);
+    if (matched) continue;
+
+    // 2. Block comments (indexOf jumps past the whole comment: strictly O(n)).
+    for (const [open, close] of cfg.blockComments) {
+      if (!code.startsWith(open, i)) continue;
+      const closeAt = code.indexOf(close, i + open.length);
+      const end = closeAt === -1 ? n : closeAt + close.length;
+      emit(cursor, i, "text");
+      emit(i, end, "com");
+      i = end;
+      cursor = end;
+      matched = true;
+      break;
+    }
+    if (matched) continue;
+
+    // 3. Triple-quoted strings (Python).
+    if (cfg.tripleStrings && (code.startsWith('"""', i) || code.startsWith("'''", i))) {
+      const marker = code.slice(i, i + 3);
+      const closeAt = code.indexOf(marker, i + 3);
+      const end = closeAt === -1 ? n : closeAt + 3;
+      emit(cursor, i, "text");
+      emit(i, end, "str");
+      i = end;
+      cursor = end;
       continue;
     }
-    tokens.push({ text: match[0], kind });
-    lastIndex = pattern.lastIndex;
-    match = pattern.exec(code);
+
+    // 4. Quoted strings.
+    const ch = code[i];
+    if (cfg.quotes.includes(ch)) {
+      const isTemplate = ch === "`";
+      let j = i + 1;
+      while (j < n) {
+        const c = code.charCodeAt(j);
+        if (c === 92) {
+          j += 2;
+          continue;
+        }
+        if (!isTemplate && (c === 10 || c === 13)) break;
+        if (code[j] === ch) {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      const end = Math.min(j, n);
+      emit(cursor, i, "text");
+      emit(i, end, "str");
+      i = end;
+      cursor = end;
+      continue;
+    }
+
+    // 5. HTML tag openers (`<div`, `</span`).
+    if (cfg.htmlTags && ch === "<" && i + 1 < n) {
+      let j = i + 1;
+      if (code[j] === "/") j += 1;
+      if (j < n && isLetter(code.charCodeAt(j))) {
+        j += 1;
+        while (
+          j < n &&
+          (isLetter(code.charCodeAt(j)) || isDigit(code.charCodeAt(j)) || code[j] === "-" || code[j] === ":")
+        ) {
+          j += 1;
+        }
+        emit(cursor, i, "text");
+        emit(i, j, "kw");
+        i = j;
+        cursor = j;
+        continue;
+      }
+    }
+
+    // 6. Identifiers & keywords.
+    if (isIdentStart(code.charCodeAt(i))) {
+      const hyphen = fam === "http";
+      let j = i + 1;
+      while (j < n && isIdentPart(code.charCodeAt(j), hyphen)) j += 1;
+      const word = code.slice(i, j);
+      const key = cfg.caseInsensitive ? word.toUpperCase() : word;
+      const isKey =
+        cfg.yamlKeys &&
+        code[j] === ":" &&
+        (j + 1 === n || code[j + 1] === " " || code[j + 1] === "\n" || code[j + 1] === "\t");
+      if (cfg.kw.has(key) || isKey) {
+        emit(cursor, i, "text");
+        emit(i, j, "kw");
+        cursor = j;
+      }
+      i = j;
+      continue;
+    }
+
+    // 7. Numbers.
+    if (isDigit(code.charCodeAt(i))) {
+      let j = i + 1;
+      while (j < n && isNumChar(code.charCodeAt(j))) j += 1;
+      emit(cursor, i, "text");
+      emit(i, j, "num");
+      i = j;
+      cursor = j;
+      continue;
+    }
+
+    i += 1;
   }
-  if (lastIndex < code.length) {
-    tokens.push({ text: code.slice(lastIndex), kind: "text" });
-  }
-  return tokens;
+
+  emit(cursor, n, "text");
+  return out;
 }

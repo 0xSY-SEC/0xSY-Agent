@@ -93,7 +93,7 @@ function BashDetail({ item, inputText }: { item: ToolItem; inputText: string }) 
             <div className="flex items-center gap-2 py-0.5 text-xs text-muted-foreground/80" role="status">
               {item.status === "running" ? (
                 <>
-                  <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                  <Loader2 className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                   <span>命令执行中，等待输出…</span>
                 </>
               ) : (
@@ -215,7 +215,7 @@ function GenericDetail({ item, inputText }: { item: ToolItem; inputText: string 
           <div className="flex items-center gap-2 rounded-md bg-muted/20 px-3 py-2 text-xs text-muted-foreground/80">
             {item.status === "running" ? (
               <>
-                <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                <Loader2 className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                 <span>工具执行中，等待返回结果…</span>
               </>
             ) : (

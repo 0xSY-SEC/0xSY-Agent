@@ -84,11 +84,9 @@ function ChildConversation({ subagentChildren, running }: { subagentChildren: Su
         if (item.kind === "text") {
           const streaming = running && block.index === items.length - 1;
           return (
-            <div key={item.id} className="flex gap-2.5" data-testid="subagent-child-text">
-              <div className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md border bg-background/70 text-foreground shadow-xs">
-                <Bot className="size-3" />
-              </div>
-              <div className="min-w-0 flex-1 pt-0.5">
+            <div key={item.id} className="flex gap-2" data-testid="subagent-child-text">
+              <Bot className="mt-1 size-3.5 shrink-0 text-muted-foreground/60" aria-hidden="true" />
+              <div className="min-w-0 flex-1">
                 <Markdown text={item.text} streaming={streaming} />
               </div>
             </div>
@@ -148,7 +146,7 @@ const TranscriptConversation = React.memo(function TranscriptConversation({ time
             return (
               <div key={item.id} className="flex justify-end">
                 <div
-                  className="max-w-[88%] rounded-2xl rounded-br-md bg-primary px-3.5 py-2 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-primary-foreground shadow-xs"
+                  className="max-w-[88%] rounded-[24px_4px_24px_24px] bg-chat-user-bg px-3.5 py-2 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-chat-user-fg"
                   data-testid="subagent-transcript-user"
                 >
                   {item.text}
@@ -159,11 +157,9 @@ const TranscriptConversation = React.memo(function TranscriptConversation({ time
             return <ThinkingPanel key={item.id} text={item.text} streaming={false} compact className="rounded-md" />;
           case "assistant_text":
             return (
-              <div key={item.id} className="flex gap-2.5" data-testid="subagent-transcript-text">
-                <div className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md border bg-background/70 text-foreground shadow-xs">
-                  <Bot className="size-3" />
-                </div>
-                <div className="min-w-0 flex-1 pt-0.5">
+              <div key={item.id} className="flex gap-2" data-testid="subagent-transcript-text">
+                <Bot className="mt-1 size-3.5 shrink-0 text-muted-foreground/60" aria-hidden="true" />
+                <div className="min-w-0 flex-1">
                   <Markdown text={item.text} />
                 </div>
               </div>

@@ -50,13 +50,15 @@ export function SiteHeader({ onOpenCommand }: { onOpenCommand: () => void }) {
           <BreadcrumbSeparator className="hidden md:block" />
           {activeSession ? (
             <>
-              <BreadcrumbItem className="min-w-0">
+              <BreadcrumbItem className="shrink-0">
                 <BreadcrumbLink asChild>
-                  <AppLink href="/chat">对话</AppLink>
+                  <AppLink href="/chat" className="whitespace-nowrap">
+                    对话
+                  </AppLink>
                 </BreadcrumbLink>
               </BreadcrumbItem>
-              <BreadcrumbSeparator />
-              <BreadcrumbItem className="min-w-0">
+              <BreadcrumbSeparator className="shrink-0" />
+              <BreadcrumbItem className="min-w-0 overflow-hidden">
                 <BreadcrumbPage className="max-w-[48vw] truncate sm:max-w-xs" title={activeSession.title}>
                   {activeSession.title}
                 </BreadcrumbPage>

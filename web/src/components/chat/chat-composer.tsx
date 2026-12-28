@@ -157,223 +157,224 @@ export const ChatComposer = React.memo(function ChatComposer({
   };
 
   return (
-    <form
-      onSubmit={(event) => {
-        event.preventDefault();
-        submit();
-      }}
-      className="glass rounded-[18px] transition-[border-color,box-shadow] focus-within:border-ring/70 focus-within:ring-[3px] focus-within:ring-ring/20"
-    >
-      <input
-        ref={fileInputRef}
-        type="file"
-        multiple
-        className="hidden"
-        data-testid="attachment-file-input"
-        aria-hidden="true"
-        tabIndex={-1}
-        onChange={(event) => {
-          const files = Array.from(event.target.files ?? []);
-          if (files.length > 0 && onAddFiles) onAddFiles(files);
-          event.target.value = "";
+    <div className={cn("oxsy-composer-glow rounded-[20px]", running && "is-streaming")}>
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          submit();
         }}
-      />
-      <div className="flex min-w-0 items-center gap-1.5 px-2 pt-2">
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              disabled={isDisabled || !onAddFiles}
-              onClick={() => fileInputRef.current?.click()}
-              title="添加图片或文件（支持粘贴/拖拽）"
-              aria-label="添加图片或文件（支持粘贴/拖拽）"
-              data-testid="attach-file-button"
-              className="size-8 shrink-0 text-muted-foreground hover:text-foreground"
-            >
-              <Paperclip />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent side="top">添加图片或文件（支持粘贴/拖拽，单个 ≤ 20MB）</TooltipContent>
-        </Tooltip>
-        <div className="min-w-0 flex-1">
-          <ModelControls disabled={isDisabled} />
-        </div>
-        {contextTokens != null ? (
-          <div className="ml-auto hidden min-w-0 shrink-0 pr-1 sm:block" data-testid="context-meter-slot">
-            <ContextMeter
-              contextTokens={contextTokens}
-              compactThreshold={compactThreshold}
-              contextWindow={contextWindow}
-            />
+        className="rounded-[19px] bg-card transition-colors duration-150"
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          className="hidden"
+          data-testid="attachment-file-input"
+          aria-hidden="true"
+          tabIndex={-1}
+          onChange={(event) => {
+            const files = Array.from(event.target.files ?? []);
+            if (files.length > 0 && onAddFiles) onAddFiles(files);
+            event.target.value = "";
+          }}
+        />
+
+        {hasAttachments ? (
+          <div className="flex flex-wrap gap-2 px-3 pt-3" data-testid="pending-attachments">
+            {attachments.map((att) => {
+              const isError = att.status === "error";
+              const isUploading = att.status === "uploading";
+              return (
+                <div
+                  key={att.localId}
+                  data-testid="pending-attachment"
+                  data-local-id={att.localId}
+                  data-status={att.status}
+                  data-filename={att.file.name}
+                  title={isError ? att.error || "上传失败" : att.file.name}
+                  className={cn(
+                    "group/att relative flex max-w-[210px] items-center gap-2 rounded-lg border bg-muted/30 p-1.5 pr-8 text-xs transition-colors",
+                    isError && "border-destructive/60 bg-destructive/5",
+                  )}
+                >
+                  {att.previewUrl ? (
+                    /* biome-ignore lint/performance/noImgElement: local object URL preview */
+                    <img
+                      src={att.previewUrl}
+                      alt={att.file.name}
+                      className="size-12 shrink-0 rounded-md border bg-background object-cover"
+                    />
+                  ) : (
+                    <div className="flex size-12 shrink-0 items-center justify-center rounded-md border bg-background text-muted-foreground">
+                      <FileText className="size-5" aria-hidden="true" />
+                    </div>
+                  )}
+                  <div className="flex min-w-0 flex-col gap-0.5">
+                    <span className="max-w-[112px] truncate text-[11px] font-medium leading-tight">
+                      {att.file.name}
+                    </span>
+                    <span className="flex items-center gap-1 text-[10px] leading-tight text-muted-foreground">
+                      {isUploading ? (
+                        <>
+                          <Loader2 className="size-2.5 animate-spin" aria-hidden="true" />
+                          <span>上传中…</span>
+                        </>
+                      ) : isError ? (
+                        <>
+                          <CircleAlert className="size-2.5 text-destructive" aria-hidden="true" />
+                          <span className="text-destructive">上传失败</span>
+                        </>
+                      ) : (
+                        formatFileSize(att.file.size)
+                      )}
+                    </span>
+                  </div>
+                  {isUploading ? (
+                    <Loader2 className="absolute top-1 right-6 size-3 animate-spin text-primary" aria-label="上传中" />
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => onRemoveAttachment?.(att.localId)}
+                    aria-label={`移除附件 ${att.file.name}`}
+                    title="移除附件"
+                    data-testid="remove-attachment"
+                    className="absolute top-0.5 right-0.5 flex size-6 items-center justify-center rounded-full bg-background/80 text-muted-foreground transition-colors after:absolute after:-inset-1.5 after:content-[''] hover:bg-accent hover:text-foreground"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                </div>
+              );
+            })}
           </div>
         ) : null}
-      </div>
 
-      {hasAttachments ? (
-        <div className="flex flex-wrap gap-2 px-3 pt-2" data-testid="pending-attachments">
-          {attachments.map((att) => {
-            const isError = att.status === "error";
-            const isUploading = att.status === "uploading";
-            return (
-              <div
-                key={att.localId}
-                data-testid="pending-attachment"
-                data-local-id={att.localId}
-                data-status={att.status}
-                data-filename={att.file.name}
-                title={isError ? att.error || "上传失败" : att.file.name}
-                className={cn(
-                  "group/att relative flex max-w-[210px] items-center gap-2 rounded-lg border bg-muted/30 p-1.5 pr-8 text-xs transition-colors",
-                  isError && "border-destructive/60 bg-destructive/5",
-                )}
-              >
-                {att.previewUrl ? (
-                  /* biome-ignore lint/performance/noImgElement: local object URL preview */
-                  <img
-                    src={att.previewUrl}
-                    alt={att.file.name}
-                    className="size-12 shrink-0 rounded-md border bg-background object-cover"
-                  />
-                ) : (
-                  <div className="flex size-12 shrink-0 items-center justify-center rounded-md border bg-background text-muted-foreground">
-                    <FileText className="size-5" aria-hidden="true" />
-                  </div>
-                )}
-                <div className="flex min-w-0 flex-col gap-0.5">
-                  <span className="max-w-[112px] truncate text-[11px] font-medium leading-tight">{att.file.name}</span>
-                  <span className="flex items-center gap-1 text-[10px] leading-tight text-muted-foreground">
-                    {isUploading ? (
-                      <>
-                        <Loader2 className="size-2.5 animate-spin" aria-hidden="true" />
-                        <span>上传中…</span>
-                      </>
-                    ) : isError ? (
-                      <>
-                        <CircleAlert className="size-2.5 text-destructive" aria-hidden="true" />
-                        <span className="text-destructive">上传失败</span>
-                      </>
-                    ) : (
-                      formatFileSize(att.file.size)
-                    )}
-                  </span>
-                </div>
-                {isUploading ? (
-                  <Loader2 className="absolute top-1 right-6 size-3 animate-spin text-primary" aria-label="上传中" />
-                ) : null}
-                <button
+        <div className="px-4 pt-3 pb-1">
+          <Textarea
+            ref={textareaRef}
+            rows={1}
+            value={value}
+            onChange={(event) => onChange(event.target.value)}
+            onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
+            disabled={isDisabled}
+            placeholder={running ? "运行中：输入消息将排队发送，可立即打断…" : "给 0xSY Agent 发送消息…"}
+            aria-label="消息输入框"
+            className="max-h-[200px] min-h-6 resize-none [field-sizing:fixed] border-0 bg-transparent px-0 py-0 text-[13.5px] leading-6 shadow-none focus-visible:border-transparent focus-visible:ring-0 disabled:opacity-60 dark:bg-transparent"
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 pt-1 pb-2.5">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
                   type="button"
-                  onClick={() => onRemoveAttachment?.(att.localId)}
-                  aria-label={`移除附件 ${att.file.name}`}
-                  title="移除附件"
-                  data-testid="remove-attachment"
-                  className="absolute top-0.5 right-0.5 flex size-6 items-center justify-center rounded-full bg-background/80 text-muted-foreground transition-colors after:absolute after:-inset-1.5 after:content-[''] hover:bg-accent hover:text-foreground"
+                  variant="ghost"
+                  size="icon-sm"
+                  disabled={isDisabled || !onAddFiles}
+                  onClick={() => fileInputRef.current?.click()}
+                  title="添加图片或文件（支持粘贴/拖拽）"
+                  aria-label="添加图片或文件（支持粘贴/拖拽）"
+                  data-testid="attach-file-button"
+                  className="size-8 shrink-0 rounded-full text-muted-foreground hover:text-foreground"
                 >
-                  <X className="size-3.5" />
-                </button>
-              </div>
-            );
-          })}
-        </div>
-      ) : null}
-
-      <div className="px-3.5 pt-1.5 pb-1">
-        <Textarea
-          ref={textareaRef}
-          rows={1}
-          value={value}
-          onChange={(event) => onChange(event.target.value)}
-          onKeyDown={handleKeyDown}
-          onPaste={handlePaste}
-          disabled={isDisabled}
-          placeholder={running ? "运行中：输入消息将排队发送，可立即打断…" : "给 0xSY Agent 发送消息…"}
-          aria-label="消息输入框"
-          className="max-h-[200px] min-h-6 resize-none [field-sizing:fixed] border-0 bg-transparent px-0 py-0 text-sm leading-6 shadow-none focus-visible:border-transparent focus-visible:ring-0 disabled:opacity-60 md:text-sm dark:bg-transparent"
-        />
-      </div>
-      <div className="flex items-center justify-between gap-2 px-2.5 pb-2.5 pl-3.5">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <span className="hidden truncate text-[11px] text-muted-foreground sm:inline">
-            {running ? "Enter 排队发送 · 可打断当前运行" : "Enter 发送 · Shift+Enter 换行"}
-          </span>
-          {contextTokens != null ? (
-            <div className="min-w-0 sm:hidden" data-testid="context-meter-slot-mobile">
-              <ContextMeter
-                contextTokens={contextTokens}
-                compactThreshold={compactThreshold}
-                contextWindow={contextWindow}
-                compact
-              />
+                  <Paperclip />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="top">添加图片或文件（支持粘贴/拖拽，单个 ≤ 20MB）</TooltipContent>
+            </Tooltip>
+            <div className="min-w-0 flex-1">
+              <ModelControls disabled={isDisabled} />
             </div>
-          ) : null}
-        </div>
-        <div className="ml-auto flex shrink-0 items-center gap-2.5">
-          {usageText ? (
-            <span className="text-[11px] whitespace-nowrap text-muted-foreground tabular-nums">{usageText}</span>
-          ) : null}
-          {running ? (
-            <>
-              {hasText || hasAttachments ? (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="icon"
-                      onClick={interrupt}
-                      disabled={!canSend}
-                      aria-label="立即打断并发送"
-                      title="立即打断并发送"
-                      data-testid="interrupt-send"
-                      className="size-8 rounded-lg border-amber-500/40 text-amber-600 hover:bg-amber-500/10 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300"
-                    >
-                      <Zap className="size-4" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="top">立即打断并发送：停止当前回复，用这条消息开始新一轮</TooltipContent>
-                </Tooltip>
-              ) : null}
+            {contextTokens != null ? (
+              <div className="min-w-0 sm:hidden" data-testid="context-meter-slot-mobile">
+                <ContextMeter
+                  contextTokens={contextTokens}
+                  compactThreshold={compactThreshold}
+                  contextWindow={contextWindow}
+                  compact
+                />
+              </div>
+            ) : null}
+          </div>
+
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            {contextTokens != null ? (
+              <div className="hidden min-w-0 shrink-0 items-center pr-1 sm:block" data-testid="context-meter-slot">
+                <ContextMeter
+                  contextTokens={contextTokens}
+                  compactThreshold={compactThreshold}
+                  contextWindow={contextWindow}
+                />
+              </div>
+            ) : null}
+            {usageText ? (
+              <span className="text-[11px] whitespace-nowrap text-muted-foreground/80 tabular-nums">{usageText}</span>
+            ) : null}
+            {running ? (
+              <>
+                {hasText || hasAttachments ? (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        onClick={interrupt}
+                        disabled={!canSend}
+                        aria-label="立即打断并发送"
+                        title="立即打断并发送"
+                        data-testid="interrupt-send"
+                        className="size-8 rounded-full text-amber-600 transition-transform duration-150 hover:bg-amber-500/10 hover:text-amber-700 active:scale-90 dark:text-amber-400 dark:hover:text-amber-300"
+                      >
+                        <Zap className="size-4" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent side="top">立即打断并发送：停止当前回复，用这条消息开始新一轮</TooltipContent>
+                  </Tooltip>
+                ) : null}
+                <Button
+                  type="submit"
+                  size="icon"
+                  disabled={!canSend}
+                  aria-label="排队发送"
+                  title="排队发送（Enter）"
+                  data-testid="queue-send"
+                  className="size-8 rounded-full transition-transform duration-150 active:scale-90 disabled:bg-muted disabled:text-muted-foreground/50 disabled:opacity-100"
+                >
+                  <ArrowUp />
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  onClick={onStop}
+                  disabled={stopping}
+                  aria-label={stopping ? "正在停止生成" : "停止生成"}
+                  title="停止生成"
+                  data-testid="stop-generating"
+                  className="size-8 rounded-full bg-destructive/10 text-destructive transition-transform duration-150 hover:bg-destructive/20 hover:text-destructive active:scale-90"
+                >
+                  <Square className={cn("size-3.5 fill-current", stopping && "animate-pulse")} />
+                </Button>
+              </>
+            ) : (
               <Button
                 type="submit"
                 size="icon"
                 disabled={!canSend}
-                aria-label="排队发送"
-                title="排队发送（Enter）"
-                data-testid="queue-send"
-                className="size-8 rounded-lg"
+                aria-label="发送消息"
+                title="发送"
+                data-testid="send-button"
+                className="size-8 rounded-full transition-transform duration-150 active:scale-90 disabled:bg-muted disabled:text-muted-foreground/50 disabled:opacity-100"
               >
                 <ArrowUp />
               </Button>
-              <Button
-                type="button"
-                variant="destructive"
-                size="icon"
-                onClick={onStop}
-                disabled={stopping}
-                aria-label={stopping ? "正在停止生成" : "停止生成"}
-                title="停止生成"
-                data-testid="stop-generating"
-                className="size-8 rounded-lg"
-              >
-                <Square className={cn("size-3.5 fill-current", stopping && "animate-pulse")} />
-              </Button>
-            </>
-          ) : (
-            <Button
-              type="submit"
-              size="icon"
-              disabled={!canSend}
-              aria-label="发送消息"
-              title="发送"
-              data-testid="send-button"
-              className="size-8 rounded-lg"
-            >
-              <ArrowUp />
-            </Button>
-          )}
+            )}
+          </div>
         </div>
-      </div>
-    </form>
+      </form>
+    </div>
   );
 });

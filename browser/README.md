@@ -160,6 +160,17 @@ No browser is launched: the sidecar validates the endpoint (`http://host:port` â
 `ws://` URL), attaches browser-use, the control channel and traffic capture, returns `pid: null`. `stop` disconnects and
 closes the websockets but **never closes the external Chrome** (verified by `smoke_test.py`).
 
+Discovery hardening for `http(s)://` endpoints (`server.py: _resolve_external_cdp`):
+
+- `cdp_url` and `webSocketDebuggerUrl` must be `http(s)` / `ws(s)` URLs without userinfo (`user:pass@` or `@`), fragments,
+  whitespace/control characters or backslashes, with a non-zero valid port.
+- `/json/version` is fetched **without following HTTP redirects** (3xx fails closed), with proxy env vars bypassed and the
+  response body capped at **64 KiB** (must be a JSON object).
+- When `webSocketDebuggerUrl` is present, it must be a `ws://`/`wss://` URL whose `(hostname, effective port)` matches the
+  discovery URL's authority, and `https://` discovery requires `wss://`. If a reverse proxy intentionally exposes WebSocket
+  on a different public host, pass the final `ws://`/`wss://` URL directly as `cdp_url`.
+- When `webSocketDebuggerUrl` is omitted/empty the legacy `browser_ws_url = None` fallback is preserved.
+
 ### Process cleanup guarantees (E6)
 
 On `stop`, stdin EOF, `SIGTERM`/`SIGINT`, unhandled exit and `atexit`, the sidecar tears down capture/control/browser-use

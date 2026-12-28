@@ -30,6 +30,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
@@ -38,7 +41,6 @@ from .chrome import (
     ChromiumNotFoundError,
     ChromeInstance,
     find_chromium,
-    http_get_json,
     launch_chromium,
     prepare_user_data_dir,
     terminate_process,
@@ -58,6 +60,98 @@ DEFAULT_DOWNLOAD_DIR = os.path.join(tempfile.gettempdir(), "oxsy-browser-downloa
 
 class RpcError(Exception):
     """Error returned to the caller as ``{"error": {"message": ...}}``."""
+
+
+_MAX_CDP_DISCOVERY_BYTES = 65_536
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects during external CDP discovery."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+# Proxy env vars bypassed (same as chrome._LOCAL_OPENER), but redirects disabled so a
+# discovery endpoint cannot bounce us onto another host before we check webSocketDebuggerUrl.
+_CDP_DISCOVERY_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _NoRedirectHandler()
+)
+
+
+def _parse_cdp_url(value: Any) -> urllib.parse.SplitResult:
+    """Parse a CDP HTTP(S)/WS(S) URL, rejecting userinfo, fragments, whitespace and bad ports."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("URL must be a non-empty string")
+    if any(ord(ch) <= 32 or ord(ch) == 127 or ch == "\\" for ch in value):
+        raise ValueError("URL must not contain whitespace, control characters or backslashes")
+    parts = urllib.parse.urlsplit(value)
+    if parts.scheme not in ("http", "https", "ws", "wss"):
+        raise ValueError(f"unsupported URL scheme {parts.scheme!r}")
+    if not parts.hostname:
+        raise ValueError("URL must include a hostname")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"invalid port in URL {value!r}") from exc
+    if port == 0:
+        raise ValueError("port 0 is not allowed")
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise ValueError("URL must not contain user information (@)")
+    if parts.fragment:
+        raise ValueError("URL must not contain a fragment")
+    return parts
+
+
+def _cdp_authority(parts: urllib.parse.SplitResult) -> tuple[str, int]:
+    default_port = 443 if parts.scheme in ("https", "wss") else 80
+    return (parts.hostname or "").lower(), parts.port if parts.port is not None else default_port
+
+
+def _fetch_cdp_version(base: str, timeout: float = 5.0) -> dict[str, Any]:
+    """GET ``<base>/json/version`` without following redirects, capped at 64 KiB."""
+    with _CDP_DISCOVERY_OPENER.open(base + "/json/version", timeout=timeout) as resp:
+        status = getattr(resp, "status", 200)
+        if status != 200:
+            raise ValueError(f"CDP discovery returned HTTP {status}")
+        raw = resp.read(_MAX_CDP_DISCOVERY_BYTES + 1)
+    if len(raw) > _MAX_CDP_DISCOVERY_BYTES:
+        raise ValueError(f"CDP discovery response exceeds {_MAX_CDP_DISCOVERY_BYTES} bytes")
+    payload = json.loads(raw.decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("CDP discovery response is not a JSON object")
+    return payload
+
+
+def _validate_discovered_ws_url(discovery_base: str, ws_url: Any) -> str | None:
+    """Validate ``webSocketDebuggerUrl`` returned by an http(s) discovery endpoint.
+
+    Missing/empty values keep the legacy ``None`` fallback (callers then skip the dedicated
+    browser-level websocket). Present values must be same-authority ``ws(s)://`` URLs and must
+    use ``wss://`` when discovery itself used ``https://``.
+    """
+    if ws_url is None or ws_url == "":
+        return None
+    if not isinstance(ws_url, str):
+        raise RpcError("invalid webSocketDebuggerUrl in CDP discovery response: expected a string")
+    try:
+        ws_parts = _parse_cdp_url(ws_url)
+        base_parts = _parse_cdp_url(discovery_base)
+    except ValueError as exc:
+        raise RpcError(f"invalid webSocketDebuggerUrl from {discovery_base}/json/version: {exc}") from exc
+    if ws_parts.scheme not in ("ws", "wss"):
+        raise RpcError(
+            f"invalid webSocketDebuggerUrl scheme {ws_parts.scheme!r} (expected ws:// or wss://)"
+        )
+    if base_parts.scheme == "https" and ws_parts.scheme != "wss":
+        raise RpcError("HTTPS CDP discovery returned an insecure ws:// webSocketDebuggerUrl (expected wss://)")
+    if _cdp_authority(ws_parts) != _cdp_authority(base_parts):
+        raise RpcError(
+            f"CDP discovery returned mismatched webSocketDebuggerUrl authority "
+            f"({ws_parts.netloc} != {base_parts.netloc}); if a reverse proxy exposes WebSocket on a "
+            "different host, pass the full ws:// or wss:// URL as cdp_url directly"
+        )
+    return ws_url
 
 
 def _remove_profile_dir(path: str) -> None:
@@ -429,18 +523,20 @@ class Sidecar:
     @staticmethod
     def _resolve_external_cdp(cdp_url: str) -> tuple[str, str | None]:
         """Validate an external cdp_url and return ``(cdp_url_for_browser_use, browser_ws_url)``."""
-        url = cdp_url.strip()
-        if url.startswith("ws://") or url.startswith("wss://"):
+        url = cdp_url.strip() if isinstance(cdp_url, str) else ""
+        try:
+            parts = _parse_cdp_url(url)
+        except ValueError as exc:
+            raise RpcError(f"invalid cdp_url {cdp_url!r} (expected http://host:port or ws://...): {exc}") from exc
+        if parts.scheme in ("ws", "wss"):
             return url, url
-        if not (url.startswith("http://") or url.startswith("https://")):
-            raise RpcError(f"invalid cdp_url {cdp_url!r} (expected http://host:port or ws://...)")
         base = url.rstrip("/")
         try:
-            version = http_get_json(base + "/json/version", timeout=5.0)
+            version = _fetch_cdp_version(base, timeout=5.0)
         except Exception as exc:
             raise RpcError(f"cannot reach external CDP endpoint {base}/json/version: {exc}") from exc
-        ws_url = version.get("webSocketDebuggerUrl")
-        return base, (ws_url if isinstance(ws_url, str) and ws_url else None)
+        ws_url = _validate_discovered_ws_url(base, version.get("webSocketDebuggerUrl"))
+        return base, ws_url
 
     @staticmethod
     def _collect_secrets(params_value: Any) -> dict[str, str]:

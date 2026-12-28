@@ -4,6 +4,8 @@
 
 ## 2026-12-28
 
+- 浏览器外部 `cdp_url` discovery 加固（借鉴 Bloodwright 的外部 CDP 校验思路）：`/json/version` 禁止跟随重定向、响应上限 64 KiB；校验 `webSocketDebuggerUrl` 语法、同源 authority 一致性与 `https`→`wss` 约束；新增 `browser/test_cdp_discovery_unit.py`。
+- 完成 Bloodwright 与现有 browser-use 0.13.14 sidecar 的对比评估：Bloodwright 为 pre-alpha Playwright 启动器/薄封装，缺少被动 HTTP/WS 抓包、多 Agent 标签隔离与 stale 保护、人机接管投屏、Scope/SSRF 策略硬门与密钥脱敏，不替换现有浏览器栈（详见 `docs/design/06-浏览器与流量.md`）。
 - 提示词体系强化：统一授权渗透身份；主 Agent 与执行 Agent 提示词分流；子 Agent 报告加防伪造包装；上下文压缩改为 9 段摘要并保留尾部原文。
 - 攻击面测绘与 JS 强化：
   - 项目与会话的授权范围（Scope）硬门。

@@ -94,23 +94,32 @@ function positiveInt(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : null;
 }
 
-/** Normalize one `model_limits` entry; returns null when the context window is missing/invalid. */
-export function normalizeModelLimitOverride(raw: unknown): ModelLimitOverride | null {
-  if (!isRecord(raw)) return null;
-  const contextWindow = positiveInt(raw.context_window);
-  if (contextWindow === null) return null;
-  return { context_window: contextWindow, max_output_tokens: positiveInt(raw.max_output_tokens) };
+/**
+ * Normalize one `model_limits` entry using backend `merge_model_limits` semantics (integer
+ * values, `max_output_tokens` ≤ 0 → `null`). Entries with a missing/invalid `context_window`
+ * are kept with `context_window: 0` instead of being dropped, so a malformed hand-edited entry
+ * surfaces in the form / a later PUT 400 rather than being silently deleted on the next save.
+ */
+export function normalizeModelLimitOverride(raw: unknown): ModelLimitOverride {
+  if (!isRecord(raw)) return { context_window: 0, max_output_tokens: null };
+  return {
+    context_window: positiveInt(raw.context_window) ?? 0,
+    max_output_tokens: positiveInt(raw.max_output_tokens),
+  };
 }
 
-/** Normalize the `model_limits` override map: trim keys, drop empty keys / invalid entries, integer values. */
+/**
+ * Normalize the `model_limits` override map: trim keys and integer-normalize values. Only blank
+ * model ids are dropped (matching `merge_model_limits`); entries with an invalid `context_window`
+ * are preserved with `context_window: 0` so saving never silently wipes hand-edited settings.
+ */
 export function normalizeModelLimits(raw: unknown): Record<string, ModelLimitOverride> {
   if (!isRecord(raw)) return {};
   const out: Record<string, ModelLimitOverride> = {};
   for (const [rawKey, rawEntry] of Object.entries(raw)) {
     const key = rawKey.trim();
     if (!key) continue;
-    const override = normalizeModelLimitOverride(rawEntry);
-    if (override) out[key] = override;
+    out[key] = normalizeModelLimitOverride(rawEntry);
   }
   return out;
 }
@@ -127,7 +136,7 @@ export function normalizeAppConfig(raw: unknown): AppConfig {
     subagent_max_turns: num(data.subagent_max_turns, 50),
     max_tokens: num(data.max_tokens, 16000),
     auto_compact: bool(data.auto_compact, true),
-    microcompact: bool(data.microcompact, true),
+    microcompact: bool(data.microcompact, false),
     auto_compact_threshold_tokens: num(data.auto_compact_threshold_tokens, 150000),
     memory_auto_extract: bool(data.memory_auto_extract, true),
     memory_auto_consolidate: bool(data.memory_auto_consolidate, true),
@@ -216,6 +225,8 @@ export async function getConfig(signal?: AbortSignal): Promise<ConfigResponse> {
   return configResponseFrom(await readJson(res));
 }
 
+export const CONFIG_SAVED_EVENT = "oxsy:config-saved";
+
 export async function updateConfig(patch: ConfigPatch, signal?: AbortSignal): Promise<ConfigResponse> {
   const res = await request("/config", {
     method: "PUT",
@@ -223,5 +234,10 @@ export async function updateConfig(patch: ConfigPatch, signal?: AbortSignal): Pr
     body: JSON.stringify(sanitizeConfigPatch(patch)),
     signal,
   });
-  return configResponseFrom(await readJson(res));
+  const result = configResponseFrom(await readJson(res));
+  // Notify app-store / context meter immediately (do not wait for SettingsPage's async onSaved).
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(CONFIG_SAVED_EVENT));
+  }
+  return result;
 }

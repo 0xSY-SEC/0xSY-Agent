@@ -256,7 +256,7 @@ flowchart LR
 - **授权范围硬门**：项目可配置域名、排除域名、CIDR、端口与裸 IP 开关。启用后，`browser`、`web_fetch`、`traffic_replay`、`bash`、`js_analyze` 的每一次出网（含重定向的每一跳）都要先过范围校验，越界一律拒绝；子 Agent 自动继承，模型无法篡改。
 - **SRC 非破坏红线**：SRC 模式下，写型命令、写型浏览器动作需要人工确认，非安全方法的请求重放被直接拒绝。这条红线优先于权限模式和放行规则。
 - **权限确认**：AI 执行页面脚本、提交表单、上传文件等操作，以及带工具权限声明的 Skill 时，会弹出确认卡片等待人工放行；超时未处理按拒绝处理。
-- **危险操作拦截**：删除（`rm -r`/`-f`、工作目录之外的路径）、移动/覆盖已有文件、格式化磁盘、关机重启、远程主机上的破坏命令、SQL `DROP`/`TRUNCATE`/无 WHERE 的 `DELETE`/`UPDATE`、非安全方法的请求重放、清空拓扑图等操作会先弹出确认卡片，**默认的 `bypassPermissions` 模式下同样生效**，`allow` 规则与 Skill 的 `allowed-tools` 不能跳过。确认卡片上的「本会话允许」只记住这一次操作的目标（例如 `/work/project/build`），不会放开整类命令。可用 `settings.json` 的 `risk_gate`（`enabled` / `level` / `exempt_paths`）或环境变量 `OXSY_RISK_GATE`、`OXSY_RISK_GATE_LEVEL`、`OXSY_RISK_GATE_EXEMPT_PATHS` 调整或关闭；详见 [API 参考](./docs/参考/API参考.md#危险操作拦截闸门配置)。
+- **危险操作拦截**：删除（`rm -r`/`-f`、工作目录之外的路径、`rmdir`/`unlink`/`shred`/`trash-put`/`git rm` 等）、移动/覆盖已有文件、格式化磁盘、关机重启、远程主机上的破坏命令、SQL `DROP`/`TRUNCATE`/`DELETE`/无 WHERE 的 `UPDATE`、非安全方法的请求重放、清空拓扑图等操作会先弹出确认卡片，**默认的 `bypassPermissions` 模式下同样生效**，`allow` 规则与 Skill 的 `allowed-tools` 不能跳过。**删除类操作在任何 `level` 和 `exempt_paths` 下都会弹窗**（`level = "high"` 或把路径加入豁免都不会放行删除）；`exempt_paths` 只对移动 / 覆盖生效。确认卡片上的「本会话允许」只记住这一次操作的目标（例如 `/work/project/build`），不会放开整类命令。可用 `settings.json` 的 `risk_gate`（`enabled` / `level` / `exempt_paths`）或环境变量 `OXSY_RISK_GATE`、`OXSY_RISK_GATE_LEVEL`、`OXSY_RISK_GATE_EXEMPT_PATHS` 调整或关闭；详见 [API 参考](./docs/参考/API参考.md#危险操作拦截闸门配置)。
 - **本会话允许的范围**：网络类命令按「命令 + HTTP 方法 + 目标主机」记忆（例如对一条 `curl GET https://a.example/x` 选择本会话允许后，`-X DELETE` 或换目标主机仍会再次询问）。
 - **网络边界**：默认拦截私网与回环地址；云元数据地址 `169.254.0.0/16` 默认拦截，仅对已授权的本地靶场才应关闭。
 - **重定向逐跳校验**：请求重放与网页抓取对每一跳重定向重新执行地址策略校验。

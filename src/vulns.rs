@@ -677,13 +677,33 @@ fn next_manual_traffic_id(id: u64) -> u64 {
 ///
 /// `param` is matched case-sensitively (`userId` and `userid` are distinct parameters); the
 /// `(method, url, category, param)` hash collision case is resolved by linear probing in
-/// [`VulnStore::add_or_update`].
+/// [`VulnStore::add_or_update`]. Unattributed (`None` project) callers use this legacy hash;
+/// project-attributed callers must use [`manual_traffic_id_for_project`] so different projects
+/// never share a synthetic id for the same URL (BUG-44).
 pub fn manual_traffic_id(method: &str, url: &str, category: &str, param: Option<&str>) -> u64 {
+    manual_traffic_id_for_project(None, method, url, category, param)
+}
+
+/// Project-aware variant of [`manual_traffic_id`]: `project_id` (trimmed) is part of the hash
+/// input, so two projects finding the same URL/method/category/param get distinct synthetic ids
+/// and never overwrite each other's records.
+pub fn manual_traffic_id_for_project(
+    project_id: Option<&str>,
+    method: &str,
+    url: &str,
+    category: &str,
+    param: Option<&str>,
+) -> u64 {
+    let project = project_id.map(str::trim).unwrap_or_default();
     let method = method.trim().to_ascii_uppercase();
     let url = url.trim();
     let category = category.trim().to_ascii_lowercase();
     let param = param.map(|p| p.trim()).unwrap_or_default();
-    let key = format!("{method}\n{url}\n{category}\n{param}");
+    let key = if project.is_empty() {
+        format!("{method}\n{url}\n{category}\n{param}")
+    } else {
+        format!("{project}\n{method}\n{url}\n{category}\n{param}")
+    };
     fnv1a64(key.as_bytes()) % MANUAL_TRAFFIC_ID_SPAN + MANUAL_TRAFFIC_ID_BASE
 }
 
@@ -944,9 +964,10 @@ pub struct VulnPatch {
     pub poc: Option<String>,
     pub note: Option<String>,
     pub related_traffic_ids: Option<Vec<u64>>,
-    /// Set a new owning project id (v1 UI does not send this; used for manual corrections).
+    /// Deprecated / rejected: `project_id` is immutable after creation (`BUG-41`). Passing
+    /// `Some` here makes [`VulnStore::update`] return [`VulnUpdateError::ProjectIdImmutable`].
     pub project_id: Option<String>,
-    /// Reset `project_id` to `None` (record becomes unattributed).
+    /// Deprecated / rejected: clearing `project_id` is immutable-violating (`BUG-41`).
     pub clear_project: bool,
     /// Optional field names explicitly cleared (`confidence`, `param`, `payload`, `poc`, `note`).
     pub clear: Vec<String>,
@@ -1002,6 +1023,8 @@ pub enum VulnUpdateError {
     /// Manual records use a synthetic `traffic_id` derived from method/url/category/param, so
     /// changing `category` would break the id ↔ record invariant.
     ManualCategoryLocked,
+    /// `project_id` cannot be changed or cleared after a record is created (BUG-41).
+    ProjectIdImmutable,
 }
 
 impl VulnUpdateError {
@@ -1011,6 +1034,7 @@ impl VulnUpdateError {
             Self::Invalid(_) => None,
             Self::CategoryConflict { .. } => Some("category_conflict"),
             Self::ManualCategoryLocked => Some("manual_category_locked"),
+            Self::ProjectIdImmutable => Some("project_id_immutable"),
         }
     }
 }
@@ -1019,6 +1043,9 @@ impl std::fmt::Display for VulnUpdateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Invalid(msg) => f.write_str(msg),
+            Self::ProjectIdImmutable => f.write_str(
+                "project_id is immutable after creation and cannot be changed or cleared; delete and re-create the record under the target project instead",
+            ),
             Self::CategoryConflict {
                 traffic_id,
                 category,
@@ -1462,9 +1489,15 @@ impl VulnStore {
 
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
 
-        // Manual (synthetic) ids derive from `(method, url, category, param)`. Hash collisions
-        // are resolved by linear probing: only a record with the same finding identity
-        // (url/method/param) is treated as an upsert, otherwise the next free id is used.
+        // Manual (synthetic) ids derive from `(project_id, method, url, category, param)`.
+        // Hash collisions (and legacy ids from other projects) are resolved by linear
+        // probing: only a record with the same project + finding identity (url/method/param)
+        // is treated as an upsert, otherwise the next free id is used (BUG-44).
+        let manual_project = explicit_project.clone().or_else(|| snapshot.project_id.clone());
+        let manual_project_norm = manual_project
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
         let mut traffic_id = new.traffic_id;
         if is_manual_traffic_id(traffic_id) {
             let want_url = explicit_url.clone().or_else(|| snapshot.url.clone());
@@ -1479,9 +1512,15 @@ impl VulnStore {
                     .find(|r| r.traffic_id == candidate && r.category == category)
                 {
                     Some(existing) => {
+                        let existing_project = existing
+                            .project_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty());
                         if existing.url == want_url
                             && existing.method == want_method
                             && existing.param == want_param
+                            && existing_project == manual_project_norm
                         {
                             traffic_id = candidate;
                             resolved = true;
@@ -1507,6 +1546,34 @@ impl VulnStore {
             .iter()
             .position(|r| r.traffic_id == traffic_id && r.category == category)
         {
+            // Ownership gate (BUG-27): an existing project-owned record must not be overwritten
+            // by a different project or by a caller without a project (same traffic_id +
+            // category is not proof of ownership).
+            if let Some(existing_project) = guard.records[idx]
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                let incoming_project = explicit_project
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .or_else(|| {
+                        snapshot
+                            .project_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                    });
+                if incoming_project != Some(existing_project) {
+                    return Err(format!(
+                        "vulnerability record #{} (traffic_id={traffic_id}, category={category}) belongs to project `{existing_project}` and cannot be overwritten under project `{}`",
+                        guard.records[idx].id,
+                        incoming_project.unwrap_or("<none>")
+                    ));
+                }
+            }
             let updated_record = {
                 let record = &mut guard.records[idx];
                 record.verdict = verdict;
@@ -1621,6 +1688,9 @@ impl VulnStore {
             Some(raw) => Some(validate_verdict(raw).map_err(invalid)?),
             None => None,
         };
+        if patch.project_id.is_some() || patch.clear_project {
+            return Err(VulnUpdateError::ProjectIdImmutable);
+        }
         let confidence = match clean_opt(patch.confidence.clone()) {
             Some(raw) => Some(Some(validate_confidence(&raw).map_err(invalid)?)),
             None => None,
@@ -1640,8 +1710,6 @@ impl VulnStore {
             || patch.poc.is_some()
             || patch.note.is_some()
             || patch.related_traffic_ids.is_some()
-            || patch.project_id.is_some()
-            || patch.clear_project
             || clear("confidence")
             || clear("param")
             || clear("payload")
@@ -1711,11 +1779,6 @@ impl VulnStore {
         }
         if let Some(ids) = patch.related_traffic_ids {
             record.related_traffic_ids = clean_related(ids, record.traffic_id);
-        }
-        if patch.clear_project {
-            record.project_id = None;
-        } else if let Some(project_id) = clean_opt(patch.project_id.clone()) {
-            record.project_id = Some(project_id);
         }
         let now = now_unix_ms();
         record.updated_at = if now > record.updated_at {
@@ -2717,6 +2780,98 @@ mod tests {
     }
 
     #[test]
+    fn manual_traffic_id_for_project_isolates_projects_and_probes_cross_project_collisions() {
+        let p_a = manual_traffic_id_for_project(Some("proj-a"), "GET", "https://shared.test/api?x=1", "sqli", Some("x"));
+        let p_a_again = manual_traffic_id_for_project(Some(" proj-a "), "get", "https://shared.test/api?x=1", "SQLI", Some("x"));
+        let p_b = manual_traffic_id_for_project(Some("proj-b"), "GET", "https://shared.test/api?x=1", "sqli", Some("x"));
+        assert_eq!(p_a, p_a_again, "normalized project id hashes identically");
+        assert_ne!(p_a, p_b, "different projects must get different synthetic ids");
+        assert_ne!(p_a, manual_traffic_id("GET", "https://shared.test/api?x=1", "sqli", Some("x")));
+        assert_eq!(
+            manual_traffic_id_for_project(None, "GET", "https://shared.test/api?x=1", "sqli", Some("x")),
+            manual_traffic_id("GET", "https://shared.test/api?x=1", "sqli", Some("x")),
+            "None project keeps legacy hash"
+        );
+        assert!(is_manual_traffic_id(p_a) && is_manual_traffic_id(p_b));
+
+        // Same URL/category/param recorded manually in two different projects creates two
+        // independent records and never overwrites the other project's verdict (BUG-44).
+        let store = VulnStore::new(None);
+        let mk = |project: &str, verdict: &str| NewVuln {
+            traffic_id: manual_traffic_id_for_project(Some(project), "GET", "https://shared.test/api?x=1", "sqli", Some("x")),
+            related_traffic_ids: Vec::new(),
+            session_id: Some(format!("sess-{project}")),
+            project_id: Some(project.to_string()),
+            owner: Some("main".into()),
+            category: "sqli".into(),
+            verdict: verdict.to_string(),
+            confidence: None,
+            param: Some("x".into()),
+            payload: None,
+            poc: None,
+            note: None,
+            url: Some("https://shared.test/api?x=1".into()),
+            method: Some("GET".into()),
+            path: Some("/api".into()),
+            author: Some("main".into()),
+        };
+        let (ra, updated_a) = store.add_or_update(mk("proj-a", "confirmed"), TrafficSnapshot::default()).unwrap();
+        assert!(!updated_a);
+        let (rb, updated_b) = store.add_or_update(mk("proj-b", "not_vulnerable"), TrafficSnapshot::default()).unwrap();
+        assert!(!updated_b, "project B record must not upsert onto project A's record");
+        assert_ne!(ra.id, rb.id);
+        assert_ne!(ra.traffic_id, rb.traffic_id);
+        // Re-annotating project A upserts only A's record.
+        let (ra2, updated_a2) = store.add_or_update(mk("proj-a", "suspected"), TrafficSnapshot::default()).unwrap();
+        assert!(updated_a2);
+        assert_eq!(ra2.id, ra.id);
+        assert_eq!(store.get(ra.id).unwrap().verdict, "suspected");
+        assert_eq!(store.get(rb.id).unwrap().verdict, "not_vulnerable");
+        assert_eq!(store.len(), 2);
+
+        // Even if caller supplies a colliding manual id directly, probing skips a record
+        // owned by a different project instead of merging into it.
+        let mut forced = mk("proj-b", "confirmed");
+        forced.traffic_id = ra.traffic_id;
+        forced.url = Some("https://other-proj.test/x".into());
+        let (rb2, updated_b2) = store.add_or_update(forced, TrafficSnapshot::default()).unwrap();
+        assert!(!updated_b2);
+        assert_ne!(rb2.traffic_id, ra.traffic_id);
+        assert_eq!(store.get(ra.id).unwrap().project_id.as_deref(), Some("proj-a"));
+    }
+
+    #[test]
+    fn update_rejects_project_id_change_and_clear() {
+        let store = VulnStore::new(None);
+        let mut nv = new_vuln(4242, "sqli", "suspected");
+        nv.project_id = Some("proj-a".into());
+        let (rec, _) = store
+            .add_or_update(nv, TrafficSnapshot { project_id: Some("proj-a".into()), ..Default::default() })
+            .unwrap();
+
+        for patch in [
+            VulnPatch { project_id: Some("proj-b".into()), ..Default::default() },
+            VulnPatch { clear_project: true, ..Default::default() },
+            VulnPatch { project_id: Some("proj-a".into()), verdict: Some("confirmed".into()), ..Default::default() },
+        ] {
+            let err = store.update(rec.id, patch).unwrap_err();
+            assert_eq!(err, VulnUpdateError::ProjectIdImmutable);
+            assert_eq!(err.code(), Some("project_id_immutable"));
+        }
+        let still = store.get(rec.id).unwrap();
+        assert_eq!(still.project_id.as_deref(), Some("proj-a"));
+        assert_eq!(still.verdict, "suspected", "rejected patch must not partially apply");
+
+        // Normal field updates still work.
+        let updated = store
+            .update(rec.id, VulnPatch { verdict: Some("confirmed".into()), ..Default::default() })
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.verdict, "confirmed");
+        assert_eq!(updated.project_id.as_deref(), Some("proj-a"));
+    }
+
+    #[test]
     fn manual_traffic_id_hash_collision_linear_probes_instead_of_overwriting() {
         let store = VulnStore::new(None);
         let base_id = manual_traffic_id("GET", "https://collide.test/a", "sqli", Some("id"));
@@ -2779,6 +2934,69 @@ mod tests {
         assert!(!updated);
         assert_eq!(record3.traffic_id, next_manual_traffic_id(expected_probe));
         assert_eq!(store.len(), 3);
+    }
+
+    #[test]
+    fn upsert_rejects_cross_project_or_unattributed_overwrite_of_owned_record() {
+        let store = VulnStore::new(None);
+        let snapshot = TrafficSnapshot {
+            project_id: Some("proj-a".into()),
+            session_id: Some("s1".into()),
+            url: Some("https://a.test/".into()),
+            method: Some("GET".into()),
+            path: Some("/".into()),
+            ..Default::default()
+        };
+        let mut first = new_vuln(42, "sqli", "confirmed");
+        first.project_id = Some("proj-a".into());
+        first.payload = Some("' OR 1=1--".into());
+        first.note = Some("original".into());
+        let (orig, updated) = store.add_or_update(first, snapshot.clone()).unwrap();
+        assert!(!updated);
+
+        // Different project must be rejected and leave original untouched.
+        let mut other = new_vuln(42, "sqli", "not_vulnerable");
+        other.project_id = Some("proj-b".into());
+        other.payload = Some("evil".into());
+        other.poc = Some("evil-poc".into());
+        other.note = Some("overwrite attempt".into());
+        let err = store
+            .add_or_update(other, snapshot.clone())
+            .expect_err("cross-project overwrite must fail");
+        assert!(err.contains("proj-a") && err.contains("proj-b"), "{err}");
+
+        // Unattributed caller (project_id None on both new and snapshot) must be rejected too.
+        let unattributed_snap = TrafficSnapshot {
+            project_id: None,
+            session_id: Some("s-cli".into()),
+            url: snapshot.url.clone(),
+            method: snapshot.method.clone(),
+            path: snapshot.path.clone(),
+            owner: None,
+        };
+        let mut unattributed = new_vuln(42, "sqli", "not_vulnerable");
+        unattributed.poc = Some("evil-poc".into());
+        let err2 = store
+            .add_or_update(unattributed, unattributed_snap)
+            .expect_err("unattributed overwrite of project-owned record must fail");
+        assert!(err2.contains("proj-a"), "{err2}");
+
+        let kept = store.get(orig.id).unwrap();
+        assert_eq!(kept.project_id.as_deref(), Some("proj-a"));
+        assert_eq!(kept.verdict, "confirmed");
+        assert_eq!(kept.payload.as_deref(), Some("' OR 1=1--"));
+        assert_eq!(kept.note.as_deref(), Some("original"));
+
+        // Same project (including when snapshot carries project and new.project_id omitted) works.
+        let mut same_proj = new_vuln(42, "sqli", "suspected");
+        same_proj.poc = Some("updated-poc".into());
+        let (updated_rec, updated_flag) = store
+            .add_or_update(same_proj, snapshot)
+            .expect("same project update must succeed");
+        assert!(updated_flag);
+        assert_eq!(updated_rec.verdict, "suspected");
+        assert_eq!(updated_rec.project_id.as_deref(), Some("proj-a"));
+        assert_eq!(updated_rec.poc.as_deref(), Some("updated-poc"));
     }
 
     #[test]

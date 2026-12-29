@@ -7,7 +7,7 @@
 
 ### 11. Web 控制台（已实现）
 
-> **历史版本存档（v0.10 时期）**：§11.2–§11.6 的路由/请求响应契约、前端页面与已知限制已大面积过时。当前真实契约以 README 与 §16 为准，例如：`POST /api/sessions` 必须带 `project_id` 且立即写 `.meta.json`（不再是懒创建）；`POST /api/sessions/{id}/messages` 返回 JSON `{accepted:"started"|"queued"}`，SSE 走独立的 `GET /api/sessions/{id}/events`；`GET /api/sessions/{id}` 返回含 `messages/plan/topology/running/has_pending` 等字段的对象而非原始 `MessageParam` 数组；`/mcp`、`/tasks`、`/settings` 均为真实页面（设置页可编辑）；SSE 断线前端自动重连续传且断开不取消运行；`bash` 支持后台运行；`trim_trailing_user_messages` 已不存在（现为 `begin_user_turn` 合并修复）。仍成立：无权限审批 UI（`Ask` 在无 prompter 时由 `DenyPrompter` 拒绝）、无 OpenTelemetry。
+> **历史版本存档（v0.10 时期）**：§11.2–§11.6 的路由/请求响应契约、前端页面与已知限制已大面积过时。当前真实契约以 README 与 §16 为准，例如：`POST /api/sessions` 必须带 `project_id` 且立即写 `.meta.json`（不再是懒创建）；`POST /api/sessions/{id}/messages` 返回 JSON `{accepted:"started"|"queued"}`，SSE 走独立的 `GET /api/sessions/{id}/events`；`GET /api/sessions/{id}` 返回含 `messages/plan/topology/running/has_pending` 等字段的对象而非原始 `MessageParam` 数组；`/mcp`、`/tasks`、`/settings` 均为真实页面（设置页可编辑）；SSE 断线前端自动重连续传且断开不取消运行；`bash` 支持后台运行；`trim_trailing_user_messages` 已不存在（现为 `begin_user_turn` 合并修复）。仍成立：无 OpenTelemetry；`Ask` 在无 prompter 的嵌入式上下文由 `DenyPrompter` 拒绝。注：原「无权限审批 UI」已过时——2026-12-28 起已提供 Web 审批卡片与 CLI TTY 审批（见 §16.44）。
 
 > 定位：面向“Agent 平台”的 Web 控制台外壳（后续加 Agents / MCP / Skills / 任务 / 设置等模块），对话是其中一个页面。技术栈：**Next.js 16（App Router）+ React 19 + TypeScript + Tailwind CSS v4 + shadcn/ui（new-york 风格，基于官方 Dashboard 模板）+ radix-ui + cmdk + next-themes + sonner + Geist 字体 + react-markdown/remark-gfm**。静态导出到 `web/out`，由 `oxsy web` 单进程托管。
 
@@ -43,7 +43,7 @@ oxsy web（Rust：axum + tower-http）
 | POST | `/api/sessions/{id}/abort` | 置协作式 `cancel_flag`，返回 `{ok, was_running}` |
 | DELETE | `/api/sessions/{id}` | 删除 transcript + memory（运行中 409） |
 | GET | `/api/sessions/{id}/tasks` | 会话的后台任务（异步子 Agent）列表：`{tasks:[{id, kind:"agent", status, description, agent_type, model, started_at, ended_at, duration_ms, turns, input_tokens, output_tokens, error}]}`；运行中可查；无 slot → `[]`；非法 id 400 |
-| GET | `/api/agents/{agent_id}/transcript` | 读取任意子 Agent 落盘对话（同步/异步均可）：`{id, meta, messages:[raw MessageParam]}`；读取 `<transcript_dir>/<id>.jsonl` + `.json`；非法 id 400、缺失 404 |
+| GET | `/api/agents/{agent_id}/transcript?session_id=&project_id=` | 读取子 Agent 落盘对话（同步/异步均可）：`{id, meta, messages:[raw MessageParam]}`；读取 `<transcript_dir>/<id>.jsonl` + `.json`。**归属校验**：必须带调用方所在的 `session_id` 和/或 `project_id`，只返回元数据里记录的归属与之匹配的记录（会话所有 → `session_id` 相同；仅项目所有 → `project_id` 相同）；无归属信息的旧记录视为归属**默认项目**：带默认项目 `project_id` 可读，带其他项目或仅带 `session_id` 仍 404（前端回退到工具结果文本）。非法 id 400、缺参数 400、归属不符/缺失统一 404（不泄露他人 agent id 是否存在） |
 | GET | `/api/usage/overview`、`/api/usage/records`、`/api/usage/filters`、`/api/usage/export.csv` | Token 用量账本（§16.23）：过滤参数 `from`/`to`/`project_id`/`unassigned`/`session_id`/`agent_id`/`agent_type`/`model`/`source`；records 分页默认 50 最大 500；非法参数 400 |
 
 SSE 事件（每条 `data:` 一个 JSON）：`text_delta`、`thinking_delta`、`assistant_message`（含 `thinking` 字段）、`tool_use_start`、`tool_result`、`subagent_event`（`parent_tool_use_id / agent_name / agent_id / event`，内层事件与顶层同构；同步与后台异步子 Agent 都会转发，异步的 `parent_tool_use_id` 为启动它的 `agent` tool_use id）、`turn_done`、`error`，最后必发 `done {session_id, ok, cancelled}`；`KeepAlive` 心跳防代理超时。斜杠命令入队前经 `expand_slash_command` 展开（与 CLI 一致）。
@@ -92,8 +92,9 @@ SSE 事件（每条 `data:` 一个 JSON）：`text_delta`、`thinking_delta`、`
 
 #### 11.6 已知限制
 
-- （历史 v0.10 限制，已过时）MCP / 任务已为真实页面，Web 已支持附件上传、会话重命名与搜索、项目化工作区、用量/漏洞看板等；仍无权限审批 UI（配置为 `ask` 时 `Ask` 仍由 `DenyPrompter` 直接拒绝，需要显式 allow 规则或 `bypassPermissions`）。
+- （历史 v0.10 限制，已过时）MCP / 任务已为真实页面，Web 已支持附件上传、会话重命名与搜索、项目化工作区、用量/漏洞看板等；权限审批 UI 已由 §16.44 补齐（Web 审批卡片 + CLI TTY 提示），`Ask` 不再由 `DenyPrompter` 一律拒绝。
 - （已按后续实现修正）前端 SSE 断线后自动重连并按 `seq` 续传（`use-session-events`）；对话运行中切到其他页面/断开 SSE 只停止转发，不会取消后端运行；服务重启后运行中的任务丢失（磁盘 transcript 保留已完成部分）。
+- 事件流状态同步规则（2026-12-29）：① `hello.epoch` 变化（后端重启）或任意 `hello.reset`（含首个 hello）都先 `GET /api/sessions/{id}` 对齐再重放——重启会清空内存中的运行态、子 Agent 与待审批，快照是唯一权威；对齐期间到达的事件缓冲，对齐后只应用 `seq > last_seq` 的部分。② 服务端 `running` 为权威：重连拿到快照为 `running:false` 时无条件纠正本地「运行中 / 停止中」（仅排除本地 POST 在途与对齐期间新到达的 `run_start`），避免 `done` 丢失后停止键常亮、自动续跑被抑制。③ `POST /messages` 返回 `accepted:"started"` 即本地标记运行中（与随后的 `run_start` 幂等），该窗口内的下一条消息判为「排队」而非再次「发送」。④ 对齐时把快照末尾属于当前 turn 的全部助手文本块（被思考块分隔的 `A` / `B`）一并打上 run/turn 标记，随后到达的 `assistant_message` 全文不再把 `B` 替换成 `A+B` 造成重复。⑤ 对齐缓冲溢出时保留 `permission_request` / `permission_resolved` / `run_start` / `done` / `error`（上限 200 条），恢复游标停在最早保留事件之前，保证其不被去重守卫丢弃；连续 3 次溢出后若仍有 ≥200 条待转发则追加一次快照对齐。纯逻辑回归测试见 `web/tests/`（`cd web && npm test`，Node 原生 `node:test`，无新增依赖）。
 - （已按后续实现修正）LLM 流/重试可取消、并发工具 `abort_all`、前台 bash 可杀进程组；`DELETE` 现已清理 transcript/memory/meta/plan/topology/blackboard/coverage/附件/子 Agent 记录并停止该会话浏览器实例。
 - （历史）前端历史时间线不还原工具耗时与运行中状态；子 Agent 内部事件不写入主 transcript（实时靠 `subagent_event`，刷新靠 `GET /api/agents/{id}/transcript`）。`bash` 已支持 `run_in_background`（后台命令分区已实现），`tasks`/`transcript` 状态在服务重启后丢失。
 - 切换模型只更新 provider 与 `ctx.model`，不重建系统提示词里的 `Model:` 行；推理等级默认 `none`（不传 thinking 参数）；网关目录里超出 `none|low|medium|high|xhigh|max` 的等级值由前端过滤。
@@ -117,6 +118,7 @@ SSE 事件（每条 `data:` 一个 JSON）：`text_delta`、`thinking_delta`、`
 - 编排器把父事件 `tx` 与当前 `tool_use` id 传入每次工具调用的 `ToolContext`（`subagent_event_tx` / `parent_tool_use_id`）；`agent` 工具把它们带入 `run_subagent` → `agents/runtime.rs::execute_subagent_loop` 在并发排空子事件时把 `ThinkingDelta / TextDelta / ToolUseStart / ToolResult` 包装为 `SubagentEvent` 发往父流（最终文本/用量/错误的内部统计不变）。
 - SSE：`{"type":"subagent_event","parent_tool_use_id":"…","agent_name":"general-purpose","agent_id":"…","event":{…}}`；同步子 Agent 与后台异步子 Agent 都转发（异步在 `run_background_subagent` 中用同一 `SubagentEventForwarder` 接入 `execute_subagent_loop`；父运行结束后的发送失败被忽略）；嵌套深度上限仍为 1。
 - 后台任务可观测性：`SessionSlot` 持有 `tasks: Arc<TaskRegistry>`（创建/重建 `AgentContext` 时注入 `ctx.tasks` / `ctx.tool_ctx.tasks`），因此运行中 `slot.ctx` 被移入循环任务时仍可经 `GET /api/sessions/{id}/tasks` 查询任务（`TaskState` → JSON）；`/api/agents/{agent_id}/transcript` 读取 `default_transcript_dir()`（受 `OXSY_HOME` 影响）下的 `<id>.jsonl` 消息与 `<id>.json` 元数据（校验 id 字符集；元数据缺失/损坏返回 `null`，坏行 500）。
+- 子 Agent 对话记录的归属与级联删除：`persist_transcript` 在 `<id>.json` 中写入 `session_id` / `project_id`（取自子上下文；CLI 等无会话运行写 `null`）。读取接口按上表校验归属（硬约束 6）。`delete_session_core` 在会话文件删除后调用 `remove_session_derived_data`：删除元数据记录了**该会话**的 `<id>.jsonl|.json|.log`、该会话启动的后台命令清单与日志（`tasks::remove_bash_task_files(BashTaskOwner::Session)`）以及用量账本中该会话的条目（`UsageStore::remove_session`）；`DELETE /api/projects/{id}?purge=true` 另外删除仅归属该项目（无会话）的对话记录、无会话的后台命令记录与该项目用量条目（`UsageStore::remove_project`），普通删除（detach）保留这些数据。均为尽力而为，不阻塞删除。**旧记录处理**：写入归属之前落盘的 `<id>.json` 没有 `session_id`/`project_id`，无法证明属于任何会话/项目，因此读取接口不再提供（前端回退到 `agent` 工具结果文本），也不会被任何删除级联清掉，需人工清理 `~/.0xsy/agents/`。
 
 ---
 
@@ -149,3 +151,64 @@ SSE 事件（每条 `data:` 一个 JSON）：`text_delta`、`thinking_delta`、`
 - P3-1/P3-2/P3-3：活动段摘要按钮去掉覆盖可见摘要的通用 `aria-label`（改为 `title` 提示，按钮可访问内容直接含摘要与失败数）；新增 `DotWave`、运行琥珀呼吸点及新增加载图标补 `motion-reduce:animate-none`；`browser` 的 `click`/`type`/`scroll` 行宾语不再重复英文动作词（如「正在点击 元素 #12」「输入 元素 #5 · "admin" ↵」）。
 - 复审后整页端到端回归：独立端口 `next dev` + 本地 mock SSE + 本机 Chrome Playwright 共 35 项断言全部 PASS（深浅色、6 组宽度零横向溢出、390px 面包屑不折行、活动段可访问内容含摘要、Bash/diff/高亮、流式全流程文本零重复、0 pageerror、排除既有 `SidebarMenuSkeleton` 警告后 0 console.error）；`npm run typecheck` 与 `npm run lint` 均通过，`web/out` 始终零改动。
 
+
+---
+
+#### 11.9 设计变量与结构规范（结构化设计基础层，2026-12-29）
+
+在 `web/src/app/globals.css` 建立结构化设计 token，并以 token 统一 `web/src/components/ui/` 的 25 个 shadcn 基础组件。总原则：**通过尺寸/间距/圆角档位与对齐提升秩序感，不新增任何渐变、玻璃、模糊、3D 或装饰性阴影**（既有 `.glass*` 类保留，仅把硬编码圆角/尺寸换成 token）。
+
+**1. 原生 CSS 变量（`:root`，可用 `var()` 访问）**
+
+| 类别 | 变量 | 数值 |
+| --- | --- | --- |
+| 尺寸档位 | `--size-16` / `--size-24` / `--size-32` / `--size-40` / `--size-48` | 16px / 24px / 32px / 40px / 48px |
+| 图标容器 | `--size-icon` / `--size-icon-md` / `--size-icon-lg` / `--size-icon-xl` | `--size-16`(16) / `--size-24`(24) / `--size-32`(32) / `--size-40`(40) |
+| 控件高度 | `--size-control-xs` / `--size-control-sm` / `--size-control` / `--size-control-lg` | `--size-24`(24) / `--size-32`(32) / `--size-40`(40) / `--size-48`(48) |
+| 头像 | `--size-avatar-sm` / `--size-avatar-md` / `--size-avatar-lg` | 24px / 32px / 40px |
+| 间距（4px 栅格，对应 Tailwind 1 单位 = 4px） | `--space-1` .. `--space-16` | 4 / 8 / 12 / 16 / 20 / 24 / 32 / 40 / 48 / 64 px |
+| 圆角档位 | `--radius-inline` / `--radius-control` / `--radius-nested` / `--radius-card` / `--radius-overlay` / `--radius-full` | 4px / 8px / 12px / 16px / 24px / 9999px |
+| 兼容 | `--radius` | `var(--radius-card)`（16px） |
+
+**2. `@theme inline` 的 Tailwind 映射**
+
+| Tailwind 类 | token | 结果 |
+| --- | --- | --- |
+| `size-icon` / `h-icon` / `w-icon` / `p-icon` / `gap-icon` 等 | `--spacing-icon: var(--size-icon)` | 16px |
+| `*-icon-md` / `*-icon-lg` / `*-icon-xl` | `--spacing-icon-md|lg|xl` | 24 / 32 / 40px |
+| `h-control-xs` / `h-control-sm` / `h-control` / `h-control-lg`（及 `size-control*`） | `--spacing-control-xs|sm|control|lg` | 24 / 32 / 40 / 48px |
+| `size-avatar-sm|md|lg`（及 `h-*`/`w-*`） | `--spacing-avatar-sm|md|lg` | 24 / 32 / 40px |
+| `rounded-xs` | `--radius-xs: var(--radius-inline)` | 4px |
+| `rounded-sm` | `--radius-sm: var(--radius-control)` | 8px |
+| `rounded-md` | `--radius-md: var(--radius-nested)` | 12px |
+| `rounded-lg` | `--radius-lg: var(--radius-card)` | 16px |
+| `rounded-xl` / `rounded-2xl` | `--radius-xl|2xl: var(--radius-overlay)` | 24px（`2xl` 为过渡别名，新代码用 `lg`/`xl`） |
+
+**3. 工具类**
+
+- `.icon-first-line`：`margin-block-start: max(0px, calc((1lh - var(--size-icon)) / 2))`，用于多行文本首行与 16px 行内图标垂直居中；父容器 `flex items-start`，图标 `size-icon shrink-0 icon-first-line`，单行直接用 `items-center`。
+- `.icon-first-line-md`：同上，对应 24px 图标（`--size-icon-md`）。
+- `.glass-panel` / `.glass` / `.glass-strong` 圆角由 18px 归到 `var(--radius-card)`（16px）；`.chat-prose code:not(pre code)` 圆角改为 `var(--radius-inline)`（4px）。
+
+**4. 四条结构规则**
+
+1. **尺寸**：图标/头像容器 16/24/32/40；控件高度 24/32/40/48。
+2. **间距**：只用 4px 倍数；禁用 0.5/1.5/2.5/3.5 等半档，按最近 4px 档归位、平局向上（2→4、6→8、10→12、14→16）。
+3. **圆角**：4/8/12/16/24 档；控件 8，嵌套 12，卡片 16，弹层/大容器 24，胶囊/头像 full；嵌套同心：内圆角 = max(0, 外圆角 - 内边距)（例：外层 16 + 内边距 8 → 内层 8；外层 16 + 内边距 4 → 内层 12；外层 24 + 内边距 8 → 内层 16；外层 24 + 内边距 16 → 内层 8）。
+4. **对齐**：同级元素共用左对齐线；行内图标与文字首行垂直居中。
+
+**5. 基础组件统一约定（`web/src/components/ui/`）**
+
+- **Button**：尺寸 `xs`=24(`h-control-xs`)、`sm`=32(`h-control-sm`)、`default`=40(`h-control`)、`lg`=48(`h-control-lg`)；图标按钮 `icon`=40(`size-control`)、`icon-xs`=24、`icon-sm`=32、`icon-lg`=48；圆角 `rounded-sm`(8)；内隙 4px 倍数；`[&_svg]` 统一 `size-icon`(16)。
+- **Input / Textarea / Select**：默认高度 40(`h-control`；Select `sm` 为 32)，Textarea 最小高度 40(`min-h-control`)；圆角 `rounded-sm`(8)；图标 16px；`px-3`、`py-1/2`。
+- **Badge**：`h-control-xs`(24)、`rounded-full`、`gap-1`、`px-2`、图标 16px。
+- **Card**：`rounded-lg`(16)，内部 `gap-6` / `px-6` / `py-6`（4px 倍数）。
+- **Dialog / Sheet / Command**：大弹层 `rounded-xl`(24)；Dialog `p-6`，Sheet header/footer `p-4` / `gap-2`，Command 输入栏 `h-control`(40) / 命令面板输入与行 `h-control-lg`(48)。
+- **DropdownMenu / SelectContent / Popover / ContextMenu**：内容 `rounded-md`(12)，内边距 `p-1`(4)，菜单项 `rounded-sm`(8)，满足 12-4=8 同心；菜单项/标签/分组标题 padding 归到 4px 倍数（`py-2`、`px-2`），图标 16px。Popover 内容 `p-4`(16)。
+- **Tooltip / Kbd**：Tooltip 内容 `rounded-sm`(8)、`px-3 py-2`、箭头 `size-3 rounded-xs`；Kbd `rounded-xs`(4)、`h-5 min-w-5 px-1`。
+- **Avatar**：`sm`=`size-avatar-sm`(24)、`default`=`size-avatar-md`(32)、`lg`=`size-avatar-lg`(40)；`rounded-full`；角标 8/12px，GroupCount 24/32/40 且同档。
+- **Sidebar**：面板 `rounded-lg`(16)；菜单按钮统一采用控件档位（`default`=`h-control-sm`(32)、`sm`=`h-control-xs`(24)、`lg`=`h-control-lg`(48)），圆角 `rounded-sm`(8)，图标 `size-icon`，折叠态 `size-control-sm`(32)；子菜单按钮 `h-control-sm`(32)、`rounded-sm`(8)；分组标签/动作、角标归入对应控件档位并保持居中；`SidebarInput` 高 32。
+- **Table / Empty / Breadcrumb**：表格头 `h-control`(40)、单元格 `p-2`；空状态 `rounded-lg`(16)、插画容器 `size-icon-xl`(40) + 内部图标 `size-icon-md`(24) + `rounded-md`(12)；面包屑间距 `gap-2`/`sm:gap-3`、分隔图标 16px、省略号容器 `size-control`(40)。
+- **Switch**：轨道 default 20×32、sm 16×24，圆角 `rounded-full`；滑块 16/12px。
+- **Skeleton**：`rounded-sm`(8)。
+- 焦点环宽度（如 `focus-visible:ring-[3px]`）属于可访问性，保留不动；不引入任何新的渐变/玻璃/模糊/3D/装饰性阴影。

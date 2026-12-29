@@ -2,8 +2,9 @@
 //!
 //! * [`estimate_tokens`] — cheap `chars / 4` heuristic over text, `tool_use` input and
 //!   `tool_result` content.
-//! * [`microcompact`] — clears the content of old `tool_result` blocks (keeps the most recent
-//!   N) without touching any other blocks or calling the model.
+//! * [`microcompact`] — clears the text content of old `tool_result` blocks (keeps the most
+//!   recent N and preserves image/non-text blocks inside cleared results) without touching
+//!   any other blocks or calling the model.
 //! * [`autocompact`] — when the context approaches the configured threshold, asks the same
 //!   [`LlmProvider`] (with no tools and a dedicated summarizer system prompt) for a
 //!   structured `<summary>` block and replaces the earlier history with one summary user
@@ -25,7 +26,7 @@ use anthropic::types::messages::{
 };
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 
 /// Placeholder that replaces the content of cleared old tool results.
 pub const CLEARED_TOOL_RESULT_PLACEHOLDER: &str = "[Old tool result content cleared]";
@@ -41,6 +42,18 @@ pub const MAX_TRANSCRIPT_CHARS: usize = 400_000;
 /// shorter (for example a stray "Let me read the file first.") is treated as a failed
 /// summarization so it can never replace the conversation history.
 pub const MIN_SUMMARY_CHARS: usize = 200;
+
+/// Below this context window (after an optional `OXSY_AUTO_COMPACT_WINDOW` cap), autocompact
+/// is disabled: the output reserve plus the compaction buffer leave no room for a summary
+/// that would not immediately re-trigger another summarization on the next turn. Overflow is
+/// handled by local truncation instead (BUG-48).
+pub const MIN_AUTOCOMPACT_WINDOW_TOKENS: usize = 32_000;
+
+/// Threshold returned by [`compute_model_auto_compact_threshold`] and
+/// [`resolved_auto_compact_threshold`] when autocompact is disabled for a small-window model
+/// (see [`MIN_AUTOCOMPACT_WINDOW_TOKENS`]). It is larger than any achievable token count, so
+/// `should_autocompact` / `should_microcompact` never trigger.
+pub const AUTOCOMPACT_DISABLED_THRESHOLD: usize = usize::MAX;
 
 /// Appended to the summary user message when recent messages are preserved verbatim after it.
 /// The summary was written without seeing them (they were excluded from the summarizer
@@ -106,6 +119,16 @@ pub fn estimate_tokens(messages: &[MessageParam]) -> usize {
 /// [`estimate_tokens`] uses the per-character token weights described above.
 pub fn estimate_chars(messages: &[MessageParam]) -> usize {
     messages.iter().map(|message| message_text(message, raw_chars)).sum()
+}
+
+/// Estimate non-message prompt overhead tokens (system prompt + tool schemas) using the
+/// same character weights as [`estimate_tokens`]. Used so `last_context_tokens` after a
+/// compaction includes system/tools overhead instead of dropping it to `None` (BUG-33).
+pub fn estimate_prompt_overhead_tokens(
+    system_prompt: &str,
+    tools: &[anthropic::types::messages::ToolUnion],
+) -> usize {
+    token_units(system_prompt).div_ceil(4) + json_weight(&tools, token_units).div_ceil(4)
 }
 
 /// Rough token units where 4 ASCII characters = 4 units (1 token) and one non-ASCII
@@ -234,11 +257,14 @@ pub struct MicrocompactStats {
     pub chars_freed: usize,
 }
 
-/// Clear the content of every `tool_result` block except the `keep_recent` most recent ones.
+/// Clear the text content of every `tool_result` block except the `keep_recent` most recent
+/// ones.
 ///
-/// Only `tool_result.content` is replaced (with [`CLEARED_TOOL_RESULT_PLACEHOLDER`]);
+/// Text-only `tool_result.content` is replaced with [`CLEARED_TOOL_RESULT_PLACEHOLDER`];
 /// `tool_use_id`, `is_error` and all other blocks (user/assistant text, `tool_use`, ...) are
-/// left untouched. Running it twice is a no-op the second time.
+/// left untouched. When a `tool_result` contains image (or other non-text) content blocks,
+/// only its text blocks are replaced by one placeholder and the image blocks are preserved so
+/// the model keeps old visual evidence (BUG-54). Running it twice is a no-op the second time.
 pub fn microcompact(messages: &mut [MessageParam], keep_recent: usize) -> MicrocompactStats {
     // Locate every tool_result block as (message index, block index), in history order.
     let mut locations: Vec<(usize, usize)> = Vec::new();
@@ -261,14 +287,13 @@ pub fn microcompact(messages: &mut [MessageParam], keep_recent: usize) -> Microc
         let Some(result) = tool_result_block_mut(messages, message_index, block_index) else {
             continue;
         };
-        let freed = match &result.content {
-            Some(content) if !is_empty_or_cleared(content) => {
-                tool_result_content_text(content, raw_chars)
-            }
-            _ => continue,
+        let Some(content) = result.content.as_ref() else {
+            continue;
         };
-        result.content =
-            Some(ToolResultBlockParamContent::Text(CLEARED_TOOL_RESULT_PLACEHOLDER.to_string()));
+        let Some((cleared, freed)) = clear_tool_result_content(content) else {
+            continue;
+        };
+        result.content = Some(cleared);
         stats.cleared += 1;
         stats.chars_freed += freed;
     }
@@ -276,16 +301,72 @@ pub fn microcompact(messages: &mut [MessageParam], keep_recent: usize) -> Microc
     stats
 }
 
-/// Empty content, content that is already the placeholder, or blocks we do not understand
-/// are left alone.
-fn is_empty_or_cleared(content: &ToolResultBlockParamContent) -> bool {
+/// Build the cleared form of one `tool_result` content together with the number of text
+/// characters removed. `None` means there is nothing to clear (empty content, already the
+/// placeholder, or only non-text blocks such as images).
+///
+/// Text-only results collapse to [`CLEARED_TOOL_RESULT_PLACEHOLDER`] as before. Results that
+/// carry image (or other non-text) blocks keep those blocks in order and replace all text
+/// blocks with a single placeholder at the position of the first text block (BUG-54).
+fn clear_tool_result_content(
+    content: &ToolResultBlockParamContent,
+) -> Option<(ToolResultBlockParamContent, usize)> {
     match content {
         ToolResultBlockParamContent::Text(text) => {
-            text.is_empty() || text == CLEARED_TOOL_RESULT_PLACEHOLDER
+            if text.is_empty() || text == CLEARED_TOOL_RESULT_PLACEHOLDER {
+                return None;
+            }
+            Some((
+                ToolResultBlockParamContent::Text(CLEARED_TOOL_RESULT_PLACEHOLDER.to_string()),
+                raw_chars(text),
+            ))
         }
-        ToolResultBlockParamContent::Blocks(blocks) => blocks.is_empty(),
-        // Already the placeholder, or a block shape this version does not understand.
-        _ => true,
+        ToolResultBlockParamContent::Blocks(items) => {
+            if items.is_empty() {
+                return None;
+            }
+            let has_non_text = items
+                .iter()
+                .any(|item| !matches!(item, ToolResultBlockParamContentItem::Text(_)));
+            let mut freed = 0usize;
+            let mut has_text = false;
+            for item in items {
+                if let ToolResultBlockParamContentItem::Text(text) = item
+                    && !text.text.is_empty()
+                    && text.text != CLEARED_TOOL_RESULT_PLACEHOLDER
+                {
+                    freed += raw_chars(&text.text);
+                    has_text = true;
+                }
+            }
+            if !has_text {
+                return None;
+            }
+            if !has_non_text {
+                return Some((
+                    ToolResultBlockParamContent::Text(CLEARED_TOOL_RESULT_PLACEHOLDER.to_string()),
+                    freed,
+                ));
+            }
+            let mut cleared_items = Vec::with_capacity(items.len());
+            let mut placeholder_pushed = false;
+            for item in items {
+                match item {
+                    ToolResultBlockParamContentItem::Text(_) => {
+                        if !placeholder_pushed {
+                            cleared_items.push(ToolResultBlockParamContentItem::text(
+                                CLEARED_TOOL_RESULT_PLACEHOLDER,
+                            ));
+                            placeholder_pushed = true;
+                        }
+                    }
+                    other => cleared_items.push(other.clone()),
+                }
+            }
+            Some((ToolResultBlockParamContent::Blocks(cleared_items), freed))
+        }
+        // A block shape this version does not understand is left alone.
+        _ => None,
     }
 }
 
@@ -332,7 +413,10 @@ pub enum AutoCompactOutcome {
 /// * `effective = window - reserve`;
 /// * `base = effective - crate::config::AUTOCOMPACT_BUFFER_TOKENS`;
 /// * with a valid `pct_override` (`0 < p <= 100`), use `min(base, floor(effective * p / 100))`;
-/// * clamp to at least [`crate::config::MIN_AUTO_COMPACT_THRESHOLD_TOKENS`].
+/// * clamp to at least `min(MIN_AUTO_COMPACT_THRESHOLD_TOKENS, window / 4)`;
+/// * return [`AUTOCOMPACT_DISABLED_THRESHOLD`] when a positive (capped) `window` is smaller
+///   than [`MIN_AUTOCOMPACT_WINDOW_TOKENS`], so tiny windows do not re-summarize every turn
+///   (BUG-48). A zero window means "unknown" and keeps the historical minimum clamp.
 ///
 /// Example: 1M context window with 384k max output → 1_000_000 - 20_000 - 13_000 = 967_000.
 pub fn compute_model_auto_compact_threshold(
@@ -344,6 +428,9 @@ pub fn compute_model_auto_compact_threshold(
     let window = window_cap
         .filter(|cap| *cap > 0)
         .map_or(context_window, |cap| context_window.min(cap));
+    if window > 0 && window < MIN_AUTOCOMPACT_WINDOW_TOKENS {
+        return AUTOCOMPACT_DISABLED_THRESHOLD;
+    }
     let reserve = max_output_tokens
         .unwrap_or(crate::config::SUMMARY_OUTPUT_RESERVE_TOKENS)
         .min(crate::config::SUMMARY_OUTPUT_RESERVE_TOKENS);
@@ -356,7 +443,12 @@ pub fn compute_model_auto_compact_threshold(
         }
         _ => base,
     };
-    threshold.max(crate::config::MIN_AUTO_COMPACT_THRESHOLD_TOKENS)
+    let min_threshold = if window == 0 {
+        crate::config::MIN_AUTO_COMPACT_THRESHOLD_TOKENS
+    } else {
+        crate::config::MIN_AUTO_COMPACT_THRESHOLD_TOKENS.min(window / 4)
+    };
+    threshold.max(min_threshold)
 }
 
 /// Whether a percentage override is usable (`0 < pct <= 100`).
@@ -381,7 +473,8 @@ fn parse_auto_compact_window_cap(raw: &str) -> Option<usize> {
 /// When `limits` has a positive `context_window` for `model`, derive a model-relative
 /// threshold from the window metadata, honoring the environment overrides
 /// `OXSY_AUTOCOMPACT_PCT_OVERRIDE` (`0 < p <= 100`) and `OXSY_AUTO_COMPACT_WINDOW` (positive
-/// window cap). Otherwise fall back to the flat `settings.auto_compact_threshold_tokens`
+/// window cap). Tiny windows return [`AUTOCOMPACT_DISABLED_THRESHOLD`] (warned once).
+/// Otherwise fall back to the flat `settings.auto_compact_threshold_tokens`
 /// fallback (from settings / `OXSY_AUTO_COMPACT_THRESHOLD`).
 pub fn resolved_auto_compact_threshold(
     model: &str,
@@ -390,13 +483,24 @@ pub fn resolved_auto_compact_threshold(
 ) -> usize {
     let pct_env = std::env::var("OXSY_AUTOCOMPACT_PCT_OVERRIDE").ok();
     let window_env = std::env::var("OXSY_AUTO_COMPACT_WINDOW").ok();
-    resolved_auto_compact_threshold_with_env(
+    let threshold = resolved_auto_compact_threshold_with_env(
         model,
         settings,
         limits,
         pct_env.as_deref(),
         window_env.as_deref(),
-    )
+    );
+    if threshold == AUTOCOMPACT_DISABLED_THRESHOLD {
+        static WARNED: Once = Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                model = model.trim(),
+                min_window = MIN_AUTOCOMPACT_WINDOW_TOKENS,
+                "autocompact disabled for a small context window; relying on local truncation"
+            );
+        });
+    }
+    threshold
 }
 
 /// Pure/testable core of [`resolved_auto_compact_threshold`] with explicit env raw values.
@@ -561,24 +665,25 @@ fn is_segment_start(kind: &str, has_tool_result: bool) -> bool {
 }
 
 /// If the kept first user message and the first kept tail message have the same role (for
-/// example a plain user prompt followed by another plain user turn), merge them so the
-/// history never contains two consecutive same-role messages.
+/// example the summary user message followed by the preserved latest user instruction), merge
+/// them — repeating for any contiguous same-role leading messages — so the history never
+/// contains two consecutive same-role messages.
 fn normalize_role_junction(messages: &mut Vec<MessageParam>, prefix_len: usize) {
     if prefix_len == 0 || messages.len() <= prefix_len {
         return;
     }
-    if messages[prefix_len - 1].kind() != messages[prefix_len].kind() {
-        return;
+    while messages.len() > prefix_len && messages[prefix_len - 1].kind() == messages[prefix_len].kind()
+    {
+        let source = messages.remove(prefix_len);
+        let role = source.kind().to_string();
+        let mut blocks = message_content_blocks(&messages[prefix_len - 1]);
+        blocks.extend(message_content_blocks(&source));
+        messages[prefix_len - 1] = if role == "assistant" {
+            MessageParam::assistant(MessageContentParam::Blocks(blocks))
+        } else {
+            MessageParam::user(MessageContentParam::Blocks(blocks))
+        };
     }
-    let source = messages.remove(prefix_len);
-    let role = source.kind().to_string();
-    let mut blocks = message_content_blocks(&messages[prefix_len - 1]);
-    blocks.extend(message_content_blocks(&source));
-    messages[prefix_len - 1] = if role == "assistant" {
-        MessageParam::assistant(MessageContentParam::Blocks(blocks))
-    } else {
-        MessageParam::user(MessageContentParam::Blocks(blocks))
-    };
 }
 
 fn message_content_blocks(message: &MessageParam) -> Vec<ContentBlockParam> {
@@ -617,11 +722,11 @@ fn segment_starts(messages: &[MessageParam]) -> Vec<usize> {
 /// Start index of the recent messages kept verbatim after compaction (`messages.len()` means
 /// nothing is preserved).
 ///
-/// * The default candidate is the most recent complete user round (everything after the last
-///   real user message). When that round fits in 25% of the autocompact threshold, its
-///   leading assistant boundary is preferred so the summary user message alternates cleanly
-///   with an assistant message (if the round is only a user message, it is kept and merged
-///   into the summary user message by [`normalize_role_junction`]).
+/// * The default candidate is the most recent complete user round, starting at the last real
+///   user message itself so the user's latest instruction stays verbatim (BUG-50). When that
+///   round fits in 25% of the autocompact threshold, its start index is returned; the summary
+///   user message is merged with the preserved user message by [`normalize_role_junction`] so
+///   messages still alternate.
 /// * When the last round is too large (or there is no real user message in history), the tail
 ///   falls back to the most recent complete assistant+tool_result segments that fit in the
 ///   budget, or to nothing (`messages.len()`) when even the newest segment is too large.
@@ -644,19 +749,12 @@ fn select_preserved_tail_start(messages: &[MessageParam], threshold_tokens: usiz
     if let Some(user_index) = messages
         .iter()
         .rposition(|message| message.kind() == "user" && !message_has_tool_result(message))
+        && user_index > 0
+        && suffix_tokens(user_index) <= budget
     {
-        if user_index > 0 && suffix_tokens(user_index) <= budget {
-            let assistant_start = messages[user_index + 1..]
-                .iter()
-                .position(|message| message.kind() == "assistant")
-                .map(|offset| user_index + 1 + offset);
-            return match assistant_start {
-                Some(index) => index,
-                // No assistant boundary in this round yet: keep the user message verbatim;
-                // `normalize_role_junction` merges it into the summary user message.
-                None => user_index,
-            };
-        }
+        // Keep the latest real user instruction verbatim; `normalize_role_junction` merges
+        // it into the summary user message so the history stays strictly alternating.
+        return user_index;
     }
 
     let mut best = len;
@@ -789,8 +887,8 @@ pub async fn autocompact_with_retry(
         !preserved.is_empty(),
     )));
     compacted.extend(preserved);
-    // The summary is a user message; merge defensively if the preserved tail starts with a
-    // user message (normally the tail starts at an assistant boundary and is already valid).
+    // The summary is a user message; merge it with a preserved leading user message (the
+    // latest real user instruction, BUG-50) so the history stays strictly alternating.
     normalize_role_junction(&mut compacted, 1);
     *messages = compacted;
     let tokens_after = estimate_tokens(messages);
@@ -1408,7 +1506,7 @@ mod tests {
     }
 
     #[test]
-    fn microcompact_clears_old_tool_result_image_blocks_together_with_text() {
+    fn microcompact_preserves_tool_result_image_blocks_and_clears_only_text() {
         let rich_result = |id: &str, text: &str| -> ContentBlockParam {
             serde_json::from_value(json!({
                 "type": "tool_result",
@@ -1429,17 +1527,49 @@ mod tests {
         assert_eq!(stats.examined, 2);
         assert_eq!(stats.cleared, 1);
         assert_eq!(stats.kept, 1);
+        assert_eq!(stats.chars_freed, "old screenshot".len());
 
         let json = serde_json::to_value(&messages).unwrap();
         let blocks = json[0]["content"].as_array().unwrap();
-        // The old result (text + image) was replaced by the text placeholder.
-        assert_eq!(blocks[0]["content"], json!(CLEARED_TOOL_RESULT_PLACEHOLDER));
+        // The old result's text is replaced but its image block is preserved (BUG-54).
+        let old = blocks[0]["content"].as_array().expect("old content blocks");
+        assert_eq!(old.len(), 2, "{old:?}");
+        assert_eq!(old[0]["type"], "text");
+        assert_eq!(old[0]["text"], CLEARED_TOOL_RESULT_PLACEHOLDER);
+        assert_eq!(old[1]["type"], "image");
+        assert_eq!(old[1]["source"]["data"], "QUFB");
         // The recent result keeps both its text block and its image block.
         let recent = blocks[1]["content"].as_array().expect("recent content blocks");
         assert_eq!(recent.len(), 2);
         assert_eq!(recent[0]["type"], "text");
+        assert_eq!(recent[0]["text"], "recent screenshot");
         assert_eq!(recent[1]["type"], "image");
         assert_eq!(recent[1]["source"]["data"], "QUFB");
+
+        // Idempotent: placeholder + image is not cleared again.
+        let again = microcompact(&mut messages, 1);
+        assert_eq!(again.cleared, 0);
+        assert_eq!(again.examined, 2);
+        assert_eq!(again.chars_freed, 0);
+    }
+
+    #[test]
+    fn microcompact_leaves_image_only_tool_results_untouched() {
+        let image_only: ContentBlockParam = serde_json::from_value(json!({
+            "type": "tool_result",
+            "tool_use_id": "t_img",
+            "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUFB"}}
+            ]
+        }))
+        .expect("image-only tool_result fixture");
+        let mut messages = vec![tool_results_message(vec![image_only])];
+        let before = messages.clone();
+        let stats = microcompact(&mut messages, 0);
+        assert_eq!(stats.examined, 1);
+        assert_eq!(stats.cleared, 0, "nothing textual to clear; the image must be kept");
+        assert_eq!(stats.chars_freed, 0);
+        assert_eq!(messages, before);
     }
 
     #[test]
@@ -1510,15 +1640,92 @@ mod tests {
             compute_model_auto_compact_threshold(1_000_000, Some(384_000), Some(f64::NAN), None),
             967_000
         );
-        // Tiny windows clamp to the minimum accepted threshold.
+        // Tiny windows cannot host the reserve, compaction buffer and a summary that would
+        // not immediately re-trigger autocompact, so autocompact is disabled (BUG-48).
         assert_eq!(
             compute_model_auto_compact_threshold(20_000, None, None, None),
-            crate::config::MIN_AUTO_COMPACT_THRESHOLD_TOKENS
+            AUTOCOMPACT_DISABLED_THRESHOLD
         );
+        assert_eq!(
+            compute_model_auto_compact_threshold(8_192, Some(4_096), None, None),
+            AUTOCOMPACT_DISABLED_THRESHOLD
+        );
+        assert_eq!(
+            compute_model_auto_compact_threshold(16_384, Some(1_024), None, None),
+            AUTOCOMPACT_DISABLED_THRESHOLD
+        );
+        // The smallest enabled window still uses the formula (32k - 8192 - 13k = 10808).
+        assert_eq!(
+            compute_model_auto_compact_threshold(32_000, Some(8_192), None, None),
+            10_808
+        );
+        // Zero means "unknown" and keeps the historical minimum clamp.
         assert_eq!(
             compute_model_auto_compact_threshold(0, None, None, None),
             crate::config::MIN_AUTO_COMPACT_THRESHOLD_TOKENS
         );
+    }
+
+    #[test]
+    fn small_window_models_disable_autocompact_and_keep_unknown_window_flat() {
+        let settings = CompactSettings {
+            auto_compact: true,
+            auto_compact_threshold_tokens: 150_000,
+            ..CompactSettings::default()
+        };
+        let limits = HashMap::from([
+            (
+                "vendor/charglm-4".to_string(),
+                ModelLimits { context_window: 8_192, max_output_tokens: Some(4_096) },
+            ),
+            (
+                "vendor/glm-4v-flash".to_string(),
+                ModelLimits { context_window: 16_384, max_output_tokens: Some(1_024) },
+            ),
+            (
+                "vendor/zero".to_string(),
+                ModelLimits { context_window: 0, max_output_tokens: None },
+            ),
+        ]);
+        assert_eq!(
+            resolved_auto_compact_threshold_with_env("vendor/charglm-4", &settings, &limits, None, None),
+            AUTOCOMPACT_DISABLED_THRESHOLD,
+            "8192/4096 must not clamp to 1000 and re-summarize every turn"
+        );
+        assert_eq!(
+            resolved_auto_compact_threshold_with_env("vendor/glm-4v-flash", &settings, &limits, None, None),
+            AUTOCOMPACT_DISABLED_THRESHOLD
+        );
+        // BUG-25 fallback preserved: no/zero window metadata falls back to the flat
+        // settings threshold.
+        assert_eq!(
+            resolved_auto_compact_threshold_with_env("vendor/missing", &settings, &limits, None, None),
+            150_000
+        );
+        assert_eq!(
+            resolved_auto_compact_threshold_with_env("vendor/zero", &settings, &limits, None, None),
+            150_000
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_autocompact_does_not_summarize_even_with_measured_tokens() {
+        let reply = long_summary("SHOULD NOT RUN");
+        let provider = ScriptedProvider::new(vec![Ok(reply.as_str())]);
+        let settings = CompactSettings {
+            auto_compact: true,
+            auto_compact_threshold_tokens: AUTOCOMPACT_DISABLED_THRESHOLD,
+            ..CompactSettings::default()
+        };
+        let mut messages = vec![user_text("latest instruction"), assistant_text("reply")];
+        assert!(!should_autocompact(&messages, Some(50_000), &settings));
+        let micro = CompactSettings { microcompact: true, ..settings.clone() };
+        assert!(!should_microcompact(&messages, Some(50_000), &micro));
+        let before = messages.clone();
+        let outcome = autocompact(&mut messages, &provider, &settings, Some(50_000), None, None).await;
+        assert!(matches!(outcome, AutoCompactOutcome::Skipped { enabled: true, .. }), "got {outcome:?}");
+        assert_eq!(messages, before, "messages stay intact; local overflow truncation owns recovery");
+        assert!(provider.seen().is_empty(), "no extra summarizer LLM call");
     }
 
     #[test]
@@ -2082,19 +2289,34 @@ mod tests {
         };
         assert!(summary.starts_with("COMPACTED ENGAGEMENT"), "{summary}");
 
-        // Preserved tail: assistant(t_recent) + tool_result(t_recent) + final assistant text.
-        assert_eq!(messages.len(), 4, "summary + 3 preserved messages: {messages:?}");
+        // Preserved tail: latest user instruction + assistant(t_recent) + tool_result(t_recent)
+        // + final assistant text. The summary user message merges with the preserved user
+        // message (BUG-50).
+        assert_eq!(messages.len(), 4, "summary+user merged + 3 preserved messages: {messages:?}");
         assert_eq!(messages[0].kind(), "user");
-        let MessageContentParam::Text(summary_text) = messages[0].content().unwrap().as_ref().clone()
+        let MessageContentParam::Blocks(blocks) = messages[0].content().unwrap().as_ref().clone()
         else {
-            panic!("summary message must be plain text when the tail starts with an assistant");
+            panic!("merged summary must be a blocks user message");
         };
+        let summary_text = blocks
+            .iter()
+            .find_map(|block| match block {
+                ContentBlockParam::Text(text) if text.text.contains("<summary>") => {
+                    Some(text.text.clone())
+                }
+                _ => None,
+            })
+            .expect("summary text block");
         assert!(summary_text.contains(&format!("<summary>\n{summary}\n</summary>")), "{summary_text}");
         assert!(summary_text.contains("kept verbatim"), "{summary_text}");
         assert!(summary_text.contains(PRESERVED_MESSAGES_NOTE), "{summary_text}");
         assert!(
             summary_text.contains("Full pre-compaction transcript (for exact payloads, headers or outputs not in this summary): /tmp/oxsy-sessions/sess-123.jsonl"),
             "{summary_text}"
+        );
+        assert!(
+            blocks.iter().any(|block| matches!(block, ContentBlockParam::Text(text) if text.text == "Now test the login endpoint")),
+            "latest user instruction must be preserved verbatim: {blocks:?}"
         );
         assert_eq!(messages[1].kind(), "assistant");
         for pair in messages.windows(2) {
@@ -2109,16 +2331,76 @@ mod tests {
         assert!(serialized.contains("RECENT_ASSISTANT_MARKER"), "{serialized}");
 
         // The summarizer only sees the portion that is being summarized: the preserved tail
-        // (and its tool_use/tool_result) must not be in the request transcript.
+        // (including the latest user instruction and its tool_use/tool_result) must not be in
+        // the request transcript.
         let seen = provider.seen();
         assert_eq!(seen.len(), 1);
         let request_text = seen[0].messages[0]["content"].as_str().unwrap();
         assert!(request_text.contains("OLD_ASSISTANT_MARKER"), "{request_text}");
         assert!(request_text.contains("OLD_TOOL_OUTPUT_MARKER"), "{request_text}");
-        assert!(request_text.contains("Now test the login endpoint"), "the user prompt before the preserved assistant tail is summarized: {request_text}");
+        assert!(
+            !request_text.contains("Now test the login endpoint"),
+            "the latest user instruction is preserved verbatim, not summarized: {request_text}"
+        );
         assert!(!request_text.contains("RECENT_SECRET_OUTPUT"), "{request_text}");
         assert!(!request_text.contains("RECENT_ASSISTANT_MARKER"), "{request_text}");
         assert!(!request_text.contains("t_recent"), "{request_text}");
+    }
+
+    #[tokio::test]
+    async fn autocompact_preserves_latest_user_instruction_verbatim_from_user_tail() {
+        let reply = long_summary("LATEST USER TAIL");
+        let provider = ScriptedProvider::new(vec![Ok(reply.as_str())]);
+        let settings = CompactSettings {
+            auto_compact_threshold_tokens: 2_000,
+            ..CompactSettings::default()
+        };
+        let mut messages = vec![
+            user_text(&format!("old task {}", "o".repeat(8_000))),
+            assistant_text("old assistant reply"),
+            user_text("latest instruction: never touch production"),
+            MessageParam::assistant(MessageContentParam::Blocks(vec![tool_use(
+                "t_latest",
+                "bash",
+                json!({"command": "curl prod-check"}),
+            )])),
+            tool_results_message(vec![tool_result("t_latest", Some("LATEST_TOOL_OUTPUT"), false)]),
+            assistant_text("LATEST_ASSISTANT_REPLY"),
+        ];
+
+        let outcome = autocompact(&mut messages, &provider, &settings, None, None, None).await;
+        let AutoCompactOutcome::Compacted { .. } = outcome else {
+            panic!("expected Compacted, got {outcome:?}");
+        };
+
+        // The latest real user instruction is preserved verbatim and merged into the summary
+        // user message so roles still alternate.
+        let serialized = serde_json::to_string(&messages).unwrap();
+        assert!(serialized.contains("latest instruction: never touch production"), "{serialized}");
+        assert_eq!(messages[0].kind(), "user");
+        assert_eq!(messages[1].kind(), "assistant");
+        for pair in messages.windows(2) {
+            assert_ne!(pair[0].kind(), pair[1].kind(), "roles must alternate: {serialized}");
+        }
+        let MessageContentParam::Blocks(blocks) = messages[0].content().unwrap().as_ref().clone()
+        else {
+            panic!("summary + preserved user message must be merged blocks");
+        };
+        assert!(blocks.iter().any(|block| matches!(block, ContentBlockParam::Text(text) if text.text.contains("<summary>") && text.text.contains("LATEST USER TAIL"))));
+        assert!(blocks.iter().any(|block| matches!(block, ContentBlockParam::Text(text) if text.text.contains("latest instruction: never touch production"))));
+        assert_no_dangling_tool_result(&messages[1..]);
+
+        // The latest user instruction is preserved verbatim, so it is excluded from the
+        // summarizer transcript.
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 1);
+        let request_text = seen[0].messages[0]["content"].as_str().unwrap();
+        assert!(request_text.contains("old assistant reply"), "{request_text}");
+        assert!(
+            !request_text.contains("latest instruction: never touch production"),
+            "preserved user message must not be summarized: {request_text}"
+        );
+        assert!(!request_text.contains("LATEST_TOOL_OUTPUT"), "{request_text}");
     }
 
     #[tokio::test]

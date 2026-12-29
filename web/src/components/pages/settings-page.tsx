@@ -21,8 +21,8 @@ import { cn, errorMessage } from "@/lib/utils";
 
 function InfoRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="flex flex-col gap-1 py-2.5 first:pt-0 last:pb-0 sm:flex-row sm:items-start sm:justify-between sm:gap-6">
-      <dt className="shrink-0 text-xs text-muted-foreground sm:w-28 sm:pt-0.5">{label}</dt>
+    <div className="flex flex-col gap-1 py-3 first:pt-0 last:pb-0 sm:flex-row sm:items-start sm:justify-between sm:gap-6">
+      <dt className="shrink-0 text-xs text-muted-foreground sm:w-28 sm:pt-1">{label}</dt>
       <dd className="min-w-0 flex-1 text-sm sm:text-right">{children}</dd>
     </div>
   );
@@ -31,23 +31,23 @@ function InfoRow({ label, children }: { label: string; children: React.ReactNode
 function StatusBadge({ loading, error, hasMeta }: { loading: boolean; error: string | null; hasMeta: boolean }) {
   if (loading && !hasMeta) {
     return (
-      <Badge variant="outline" className="gap-1.5 font-normal text-muted-foreground">
-        <span className="size-1.5 rounded-full bg-muted-foreground/50" />
+      <Badge variant="outline" className="gap-2 font-normal text-muted-foreground">
+        <span className="size-2 rounded-full bg-muted-foreground/50" />
         正在检查
       </Badge>
     );
   }
   if (error || !hasMeta) {
     return (
-      <Badge variant="outline" className="gap-1.5 border-destructive/30 font-normal text-destructive">
-        <span className="size-1.5 rounded-full bg-destructive" />
+      <Badge variant="outline" className="gap-2 border-destructive/30 font-normal text-destructive">
+        <span className="size-2 rounded-full bg-destructive" />
         {error ? "连接异常" : "未连接"}
       </Badge>
     );
   }
   return (
-    <Badge variant="outline" className="gap-1.5 font-normal text-muted-foreground">
-      <span className="size-1.5 rounded-full bg-emerald-500" />
+    <Badge variant="outline" className="gap-2 font-normal text-muted-foreground">
+      <span className="size-2 rounded-full bg-emerald-500" />
       运行中
     </Badge>
   );
@@ -65,8 +65,8 @@ function ConfigFormSkeleton() {
           <CardContent className="grid grid-cols-1 gap-5 px-5 py-5 md:grid-cols-2">
             {[0, 1, 2, 3].map((field) => (
               <div key={field} className="space-y-2">
-                <Skeleton className="h-3.5 w-20" />
-                <Skeleton className="h-9 w-full" />
+                <Skeleton className="h-4 w-20" />
+                <Skeleton className="h-control w-full" />
               </div>
             ))}
           </CardContent>
@@ -151,13 +151,15 @@ export function SettingsPage() {
         <Card className="border-destructive/30 bg-destructive/5 py-0 shadow-none">
           <CardContent className="flex flex-col gap-4 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-start gap-3">
-              <CircleAlert className="mt-0.5 size-5 shrink-0 text-destructive" />
+              <CircleAlert className="size-icon shrink-0 icon-first-line text-destructive" />
               <div className="space-y-1">
                 <p className="text-sm font-medium text-foreground">无法加载可编辑配置</p>
                 <p className="text-xs text-muted-foreground">
-                  {configError.status === 404
-                    ? "当前后端可能未升级到支持配置接口的版本，暂不支持在线修改配置。"
-                    : configError.message}
+                  {configError.status === 401
+                    ? "后端要求 Web 访问令牌：请在弹出的令牌对话框中输入令牌（见 ~/.0xsy/web-token 或 OXSY_HOME/web-token），或刷新后用 /?token=<令牌> 打开。"
+                    : configError.status === 404
+                      ? "当前后端可能未升级到支持配置接口的版本，暂不支持在线修改配置。"
+                      : configError.message}
                 </p>
                 <p className="text-xs text-muted-foreground">下方仍可查看只读环境信息。</p>
               </div>
@@ -192,9 +194,9 @@ export function SettingsPage() {
           </CardHeader>
           <CardContent className="px-5 py-4">
             {store.error && !meta ? (
-              <div className="mb-4 flex flex-col gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2.5 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
-                <span className="flex items-center gap-2">
-                  <CircleAlert className="size-3.5 shrink-0 text-destructive" />
+              <div className="mb-4 flex flex-col gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-3 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
+                <span className="flex items-start gap-2">
+                  <CircleAlert className="size-icon shrink-0 icon-first-line text-destructive" />
                   无法连接后端服务，环境信息暂不可用。
                 </span>
                 <button
@@ -210,8 +212,8 @@ export function SettingsPage() {
               <div className="space-y-4 py-1">
                 {[0, 1, 2, 3, 4].map((index) => (
                   <div key={index} className="flex items-center justify-between gap-6">
-                    <Skeleton className="h-3.5 w-20" />
-                    <Skeleton className="h-3.5 w-48" />
+                    <Skeleton className="h-4 w-20" />
+                    <Skeleton className="h-4 w-48" />
                   </div>
                 ))}
               </div>
@@ -292,17 +294,17 @@ export function SettingsPage() {
                       aria-pressed={selected}
                       onClick={() => setTheme(value)}
                       className={cn(
-                        "relative flex flex-col items-center gap-2 rounded-xl border px-2 py-3 text-xs font-medium transition-colors outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50",
+                        "relative flex flex-col items-center gap-2 rounded-md border px-2 py-3 text-xs font-medium transition-colors outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50",
                         selected
                           ? "border-foreground bg-accent text-accent-foreground"
                           : "border-border text-muted-foreground hover:bg-accent/50 hover:text-foreground",
                       )}
                     >
-                      <Icon className="size-4" />
+                      <Icon className="size-icon" />
                       {label}
                       {selected ? (
-                        <span className="absolute top-1.5 right-1.5 flex size-3.5 items-center justify-center rounded-full bg-foreground text-background">
-                          <Check className="size-2.5" />
+                        <span className="absolute top-2 right-2 flex size-icon-md items-center justify-center rounded-full bg-foreground text-background">
+                          <Check className="size-icon" />
                         </span>
                       ) : null}
                     </button>
@@ -322,8 +324,8 @@ export function SettingsPage() {
             </CardHeader>
             <CardContent className="space-y-4 px-5 py-4">
               <div className="flex items-center gap-3">
-                <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-primary text-primary-foreground">
-                  <BrandMark className="size-5" />
+                <div className="flex size-icon-xl shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground">
+                  <BrandMark className="size-icon-md" />
                 </div>
                 <div className="min-w-0">
                   <p className="text-sm font-semibold tracking-tight">0xSY Agent</p>

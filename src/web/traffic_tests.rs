@@ -299,10 +299,12 @@ async fn traffic_detail_and_delete_endpoints() {
     let (st, _, _) = send(&app, get("/api/traffic/-5")).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    // DELETE clears all entries and returns ok:true.
-    let (st, _, body) = send(&app, delete("/api/traffic")).await;
+    // DELETE clears all entries (explicit all=true) and returns ok:true with the removed count.
+    let (st, _, body) = send(&app, delete("/api/traffic?all=true")).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"ok": true}));
+    let deleted: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(deleted["ok"], true);
+    assert_eq!(deleted["deleted"], 3);
     let (_, _, b) = send(&app, get("/api/traffic")).await;
     let v: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(v["entries"], json!([]));
@@ -382,7 +384,7 @@ async fn traffic_stream_emits_new_update_and_clear_frames() {
     assert_eq!(ev_up["entry"]["state"], "complete");
 
     // DELETE -> expect `clear` without entry.
-    let (st, _, _) = send(&app, delete("/api/traffic")).await;
+    let (st, _, _) = send(&app, delete("/api/traffic?all=true")).await;
     assert_eq!(st, StatusCode::OK);
     let (_, ev_clear) = next_data_frame(&mut body).await;
     assert_eq!(ev_clear["type"], "traffic");

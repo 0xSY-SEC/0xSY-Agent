@@ -91,6 +91,27 @@ impl Tool for EditTool {
             .filter(|path| !path.is_empty())
     }
 
+    /// `edit` always rewrites an existing file, so it is reported as a medium-risk
+    /// overwrite of that file (the checker applies the configured level / exempt paths).
+    fn risk_assessment(
+        &self,
+        input: &serde_json::Value,
+        ctx: &ToolContext,
+    ) -> Option<crate::tools::risk::RiskHit> {
+        let raw = input.get("file_path").and_then(serde_json::Value::as_str)?.trim();
+        let path = resolve_path(&ctx.cwd, raw);
+        let meta = std::fs::metadata(&path).ok()?;
+        if meta.is_dir() {
+            return None;
+        }
+        Some(crate::tools::risk::RiskHit::new(
+            crate::tools::risk::RiskLevel::Medium,
+            crate::tools::risk::RiskCategory::Overwrite,
+            format!("修改已有文件 {}", display_path(&path, &ctx.cwd)),
+            path.to_string_lossy().into_owned(),
+        ))
+    }
+
     async fn call(&self, input: serde_json::Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
         let parsed: EditInput = serde_json::from_value(input)
             .map_err(|e| ToolError::new(format!("invalid input for edit: {e}")))?;
@@ -341,5 +362,25 @@ mod tests {
             Some("secrets/key.txt".to_string())
         );
         assert_eq!(tool.permission_subject(&json!({"file_path": "  "})), None);
+    }
+
+    #[test]
+    fn risk_assessment_reports_edits_of_existing_files() {
+        let dir = TempDir::new("edit-risk");
+        let ctx = dir.ctx();
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+        let tool = EditTool::new();
+        // A missing file is an error from `call`, not a risk hit.
+        assert_eq!(
+            tool.risk_assessment(&json!({"file_path": "nope.rs", "old_string": "a", "new_string": "b"}), &ctx),
+            None
+        );
+        let hit = tool
+            .risk_assessment(&json!({"file_path": "main.rs", "old_string": "a", "new_string": "b"}), &ctx)
+            .expect("editing an existing file is a risk hit");
+        assert_eq!(hit.level, crate::tools::risk::RiskLevel::Medium);
+        assert_eq!(hit.category, crate::tools::risk::RiskCategory::Overwrite);
+        assert!(hit.reason.contains("修改已有文件"), "{}", hit.reason);
+        assert!(hit.target.ends_with("main.rs"), "{}", hit.target);
     }
 }

@@ -81,6 +81,16 @@ impl ToolContext {
     pub fn scope(&self) -> Option<Arc<crate::scope::ScopePolicy>> {
         self.parent_agent.as_ref().and_then(|parent| parent.scope.clone())
     }
+
+    /// Engagement workflow mode of the calling agent run, read from the parent-agent
+    /// snapshot attached per tool call by `AgentContext::execution_env` (so every derived
+    /// subagent inherits it). Defaults to `RedTeam` outside an agent loop.
+    pub fn engagement_mode(&self) -> crate::engagement::EngagementMode {
+        self.parent_agent
+            .as_ref()
+            .map(|parent| parent.engagement_mode)
+            .unwrap_or_default()
+    }
 }
 
 /// Test helper: attach a scope policy to a standalone `ToolContext` by building a parent-agent
@@ -98,6 +108,27 @@ pub(crate) fn tool_ctx_with_test_scope(
     let agents = AgentRegistry::with_user_dir(&ctx.cwd, None);
     let mut parent = parent_context(provider, ToolRegistry::new(), &ctx.cwd, agents);
     parent.scope = Some(Arc::new(scope));
+    ctx.parent_agent = Some(Arc::new(ParentAgentState::from_context(&parent)));
+    ctx
+}
+
+/// Test helper: attach an engagement mode to a standalone `ToolContext` via a parent-agent
+/// snapshot (mirrors production `AgentContext::execution_env`).
+#[cfg(test)]
+pub(crate) fn tool_ctx_with_test_engagement_mode(
+    mut ctx: ToolContext,
+    mode: crate::engagement::EngagementMode,
+) -> ToolContext {
+    use crate::agents::registry::AgentRegistry;
+    use crate::agents::testing::{ScriptedProvider, parent_context};
+    use crate::tools::registry::ToolRegistry;
+
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let agents = AgentRegistry::with_user_dir(&ctx.cwd, None);
+    let mut parent = parent_context(provider, ToolRegistry::new(), &ctx.cwd, agents);
+    parent.engagement_mode = mode;
+    parent.scope = ctx.scope();
+    parent.session_id = ctx.session_id.clone().unwrap_or_default();
     ctx.parent_agent = Some(Arc::new(ParentAgentState::from_context(&parent)));
     ctx
 }
@@ -218,6 +249,30 @@ pub trait Tool: Send + Sync {
         PermissionDecision::Allow
     }
 
+    /// SRC-mode non-destructive red line (BUG-32). Returning `Some(reason)` requires explicit
+    /// user confirmation (`Ask`) in SRC sessions; the permission checker applies this gate
+    /// **before** `bypassPermissions`, `allow` rules and inline-skill allow rules so the
+    /// SRC red line can never be silently bypassed. `Deny`/`Plan` modes still deny.
+    /// Default: no SRC-specific restriction.
+    fn src_redline(&self, _input: &serde_json::Value, _ctx: &ToolContext) -> Option<String> {
+        None
+    }
+
+    /// Dangerous-operation gate (delete / move / overwrite / disk / remote destruction).
+    /// Returning `Some(hit)` makes the permission checker ask the user **before**
+    /// `bypassPermissions`, allow rules and inline-skill `allowed-tools`, so risky calls
+    /// always show the approval card; Plan mode denies, `dontAsk` denies, deny rules and hard
+    /// denies still win. The checker decides whether the hit's level is covered by the
+    /// configured gate level and whether the target is exempt (deletes ignore both and always
+    /// prompt), so tools only report the raw classification. Default: no risk (`None`).
+    fn risk_assessment(
+        &self,
+        _input: &serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> Option<crate::tools::risk::RiskHit> {
+        None
+    }
+
     /// The value matched by `tool(pattern)` permission rules — e.g. the `command` for bash,
     /// the `file_path` for read/write/edit, the `pattern` for glob/grep. `None` means
     /// `tool(pattern)` rules never match this tool (whole-tool rules still do).
@@ -294,6 +349,8 @@ mod tests {
         assert_eq!(tool.validate_input(&input, &ctx), Ok(()));
         assert_eq!(tool.check_permissions(&input, &ctx), PermissionDecision::Allow);
         assert_eq!(tool.permission_subject(&input), None);
+        assert_eq!(tool.src_redline(&input, &ctx), None);
+        assert_eq!(tool.risk_assessment(&input, &ctx), None);
         // Deferred-loading and search extension points also default to "no opinion".
         assert!(!tool.should_defer());
         assert!(!tool.always_load());

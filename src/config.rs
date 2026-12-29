@@ -273,6 +273,9 @@ pub struct FileSettings {
     pub permission_mode: Option<PermissionMode>,
     /// Permission rule lists (`allow` / `ask` / `deny`).
     pub permissions: Option<PermissionSettings>,
+    /// Dangerous-operation gate (`enabled`, `level`, `exempt_paths`); see
+    /// `crate::tools::risk::RiskGateSettings`. Later layers override earlier ones whole.
+    pub risk_gate: Option<crate::tools::risk::RiskGateSettings>,
     /// Tool hook commands (`PreToolUse` / `PostToolUse` / `PostToolUseFailure`).
     pub hooks: Option<HookSettings>,
     /// MCP servers keyed by server name (`{ "name": { "command": "...", "args": [...], ... } }`).
@@ -453,6 +456,11 @@ pub struct Config {
     pub permission_mode: PermissionMode,
     /// Permission rules merged (unioned) from all settings layers.
     pub permissions: PermissionSettings,
+    /// Dangerous-operation gate: prompts before delete / move / overwrite / disk / remote
+    /// destruction even in `bypassPermissions` (default enabled, `high_and_medium`).
+    /// Deletes always prompt regardless of `level` and are never exempted by `exempt_paths`.
+    /// Env: `OXSY_RISK_GATE`, `OXSY_RISK_GATE_LEVEL`, `OXSY_RISK_GATE_EXEMPT_PATHS`.
+    pub risk_gate: crate::tools::risk::RiskGateSettings,
     /// Tool hooks merged from all settings layers.
     pub hooks: HookSettings,
     /// Whether hooks run at all (`OXSY_HOOKS=0` disables them).
@@ -591,6 +599,7 @@ impl Default for Config {
             llm_retry_mid_stream: DEFAULT_LLM_RETRY_MID_STREAM,
             permission_mode: PermissionMode::BypassPermissions,
             permissions: PermissionSettings::default(),
+            risk_gate: crate::tools::risk::RiskGateSettings::default(),
             hooks: HookSettings::default(),
             hooks_enabled: true,
             mcp_servers: HashMap::new(),
@@ -1038,6 +1047,11 @@ impl Config {
                 cfg.permissions.ask.extend(permissions.ask.iter().cloned());
                 cfg.permissions.deny.extend(permissions.deny.iter().cloned());
             }
+            // The dangerous-operation gate is replaced whole by the highest layer that sets it.
+            if let Some(risk_gate) = &layer.risk_gate {
+                cfg.risk_gate = risk_gate.clone();
+                cfg.risk_gate.normalize();
+            }
             if let Some(hooks) = &layer.hooks {
                 cfg.hooks.pre_tool_use.extend(hooks.pre_tool_use.iter().cloned());
                 cfg.hooks.post_tool_use.extend(hooks.post_tool_use.iter().cloned());
@@ -1383,6 +1397,15 @@ impl Config {
                 expected: "one of default, acceptEdits, plan, bypassPermissions, dontAsk",
             })?;
         }
+        cfg.risk_gate.apply_env(&env).map_err(|(name, value)| ConfigError::InvalidEnv {
+            name,
+            value,
+            expected: match name {
+                "OXSY_RISK_GATE" => "a boolean (true/false, 1/0, yes/no, on/off)",
+                "OXSY_RISK_GATE_LEVEL" => "one of high, high_and_medium, all_writes",
+                _ => "a path list",
+            },
+        })?;
         if let Some(value) = parse_env_bool(&env, "OXSY_HOOKS")? {
             cfg.hooks_enabled = value;
         }
@@ -1630,6 +1653,11 @@ impl Config {
                 expected: "<= llm_retry_max_ms",
             });
         }
+
+        // Publish the resolved gate so every `PermissionChecker` built from this `Config`
+        // (agent contexts, subagents, Web hot-reload) applies the same dangerous-operation
+        // policy without each call site threading it through.
+        crate::permissions::set_default_risk_gate(cfg.risk_gate.clone());
 
         Ok(cfg)
     }
@@ -2349,6 +2377,60 @@ mod tests {
         assert_eq!(cfg.permissions.deny, vec!["bash(rm *)"], "user deny rules are kept");
         assert_eq!(cfg.hooks.pre_tool_use.len(), 1);
         assert_eq!(cfg.hooks.post_tool_use.len(), 1);
+    }
+
+    #[test]
+    fn risk_gate_defaults_layers_and_env_overrides() {
+        use crate::tools::risk::{RiskGateLevel, RiskGateSettings};
+        let no_env = |_: &str| None;
+
+        // Default: enabled at high_and_medium, no exemptions.
+        let cfg = Config::resolve(Path::new("/tmp"), None, None, no_env).unwrap();
+        assert_eq!(cfg.risk_gate, RiskGateSettings::default());
+        assert!(cfg.risk_gate.enabled);
+        assert_eq!(cfg.risk_gate.level, RiskGateLevel::HighAndMedium);
+
+        // Settings layers: the higher layer replaces the whole gate block.
+        let user: FileSettings = serde_json::from_str(
+            r#"{"risk_gate": {"enabled": true, "level": "high", "exempt_paths": ["/tmp/scratch"]}}"#,
+        )
+        .unwrap();
+        let cfg = Config::resolve(Path::new("/tmp"), Some(&user), None, no_env).unwrap();
+        assert_eq!(cfg.risk_gate.level, RiskGateLevel::High);
+        assert_eq!(cfg.risk_gate.exempt_paths, vec!["/tmp/scratch/".to_string()]);
+        let project: FileSettings =
+            serde_json::from_str(r#"{"risk_gate": {"enabled": false}}"#).unwrap();
+        let cfg = Config::resolve(Path::new("/tmp"), Some(&user), Some(&project), no_env).unwrap();
+        assert!(!cfg.risk_gate.enabled, "project layer replaces the user layer");
+        assert!(cfg.risk_gate.exempt_paths.is_empty(), "the whole block is replaced");
+
+        // Environment variables override settings.
+        let env = |name: &str| match name {
+            "OXSY_RISK_GATE" => Some("0".to_string()),
+            "OXSY_RISK_GATE_LEVEL" => Some("all_writes".to_string()),
+            "OXSY_RISK_GATE_EXEMPT_PATHS" => Some("/a:/b/".to_string()),
+            _ => None,
+        };
+        let cfg = Config::resolve(Path::new("/tmp"), Some(&user), None, env).unwrap();
+        assert!(!cfg.risk_gate.enabled);
+        assert_eq!(cfg.risk_gate.level, RiskGateLevel::AllWrites);
+        assert_eq!(cfg.risk_gate.exempt_paths, vec!["/a/".to_string(), "/b/".to_string()]);
+
+        // Invalid values are reported like other invalid env vars.
+        let env = |name: &str| (name == "OXSY_RISK_GATE").then(|| "maybe".to_string());
+        let err = Config::resolve(Path::new("/tmp"), None, None, env).unwrap_err();
+        assert!(err.to_string().contains("OXSY_RISK_GATE"), "{err}");
+        let env = |name: &str| (name == "OXSY_RISK_GATE_LEVEL").then(|| "yolo".to_string());
+        let err = Config::resolve(Path::new("/tmp"), None, None, env).unwrap_err();
+        assert!(err.to_string().contains("OXSY_RISK_GATE_LEVEL"), "{err}");
+
+        // An invalid level in a settings file is a parse error.
+        let bad: Result<FileSettings, _> = serde_json::from_str(r#"{"risk_gate": {"level": "nope"}}"#);
+        assert!(bad.is_err());
+
+        // Resolving a config publishes the gate for PermissionChecker::new().
+        let cfg = Config::resolve(Path::new("/tmp"), Some(&user), Some(&project), no_env).unwrap();
+        assert_eq!(crate::permissions::default_risk_gate(), cfg.risk_gate);
     }
 
     #[test]

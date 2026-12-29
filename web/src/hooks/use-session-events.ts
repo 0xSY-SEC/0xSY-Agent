@@ -46,6 +46,45 @@ export interface UseSessionEventsOptions {
 
 const RECONNECT_BASE_MS = 600;
 const RECONNECT_MAX_MS = 8000;
+/** Bounds for events buffered while a mid-stream reset reconcile is in flight. */
+const RESET_BUFFER_MAX_EVENTS = 1000;
+const RESET_BUFFER_MAX_BYTES = 4 * 1024 * 1024;
+/** Consecutive snapshot reconciles allowed after buffer overflow before applying the tail. */
+const RESET_RECONCILE_MAX_PASSES = 3;
+/**
+ * Buffered events the reconcile still has to forward after the last allowed overflow pass.
+ * Beyond it the tail is abandoned and a final snapshot is requested instead, so the resume
+ * cursor can never skip past a `done` / `permission_request` that no snapshot would restore.
+ */
+const RESET_FINAL_SNAPSHOT_MIN_BUFFERED = 200;
+
+/**
+ * Events that carry state no later snapshot can rebuild incrementally: permission cards, run
+ * start/end, errors. While a reset reconcile is in flight they are kept even when the bulk
+ * delta buffer overflows, so a lagging stream never loses a `done` behind a burst of text.
+ */
+const RESET_PINNED_EVENT_TYPES = new Set<string>([
+  "permission_request",
+  "permission_resolved",
+  "run_start",
+  "done",
+  "error",
+]);
+
+/** Bounded number of pinned (non-delta) events kept across an overflow; newest win. */
+const RESET_PINNED_MAX_EVENTS = 200;
+
+function isResetPinnedEvent(event: SseEvent): boolean {
+  return RESET_PINNED_EVENT_TYPES.has(event.type);
+}
+
+function estimateEventBytes(event: SseEvent): number {
+  try {
+    return JSON.stringify(event).length * 2;
+  } catch {
+    return 1024;
+  }
+}
 
 /** Server greeting frame: identifies the event-log epoch and the seq cursor to resume from. */
 export interface HelloFrameInfo {
@@ -121,6 +160,12 @@ export function acceptEventSeq(state: EventCursorState, seq: number): boolean {
   return true;
 }
 
+function resolveEventSeq(event: SseEvent, seq: number | null): number | null {
+  if (typeof seq === "number" && Number.isFinite(seq)) return seq;
+  const inline = (event as { seq?: unknown }).seq;
+  return typeof inline === "number" && Number.isFinite(inline) ? inline : null;
+}
+
 function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) {
@@ -138,6 +183,298 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
     }, ms);
     signal.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+export interface SessionEventStreamParams {
+  sessionId: string;
+  initialSince: number | null;
+  /** Transport; `openSessionEvents` from `lib/api` in the app, a scripted one in tests. */
+  openSessionEvents: typeof openSessionEvents;
+  setState: (state: EventsConnectionState) => void;
+  /** Callbacks are read through getters so the stream always uses the latest render's handlers. */
+  onEvent: () => UseSessionEventsOptions["onEvent"];
+  onOpen: () => UseSessionEventsOptions["onOpen"];
+  onReset: () => UseSessionEventsOptions["onReset"];
+  onError: () => UseSessionEventsOptions["onError"];
+}
+
+/**
+ * React-free core of `useSessionEvents`: opens the session event stream, applies the hello /
+ * epoch / reset bookkeeping and reconnects with back-off until the returned disposer is called.
+ * Split out so the protocol logic can be unit-tested without a DOM.
+ */
+export function createSessionEventStream(params: SessionEventStreamParams): () => void {
+  const streamSessionId = params.sessionId;
+  const initialSince = params.initialSince;
+  const controller = new AbortController();
+  let cancelled = false;
+  let attempt = 0;
+  const liveOnly = initialSince === null;
+  const cursorState = createEventCursor(initialSince);
+  /** Greetings seen by this effect instance; the first one is a normal connect handshake. */
+  let helloCount = 0;
+  /** True while a mid-stream reset is being reconciled: events are queued, not forwarded. */
+  let resetBuffering = false;
+  let pendingReset: Promise<void> | null = null;
+  /** Guards against a detached reset reconcile committing after an epoch restart/session end. */
+  let resetGeneration = 0;
+  const resetBuffer: Array<{ event: SseEvent; seq: number | null }> = [];
+  /** Non-delta control events kept across overflows (permission / run lifecycle / errors). */
+  const resetPinned: Array<{ event: SseEvent; seq: number | null }> = [];
+  let resetBufferBytes = 0;
+  let resetBufferOverflow = false;
+  /** Highest event seq observed while buffering a reset, used to resume after an overflow retry. */
+  let maxBufferedSeq: number | null = null;
+  /** Set when a backend restart invalidated the local state: the next connect must reconcile. */
+  let needsReconcileAfterRestart = false;
+  params.setState("connecting");
+
+  const clearResetBuffers = () => {
+    resetBuffer.length = 0;
+    resetPinned.length = 0;
+    resetBufferBytes = 0;
+    resetBufferOverflow = false;
+    maxBufferedSeq = null;
+  };
+
+  const dispatchAccepted = (event: SseEvent, seq: number | null): void => {
+    if (cancelled) return;
+    const nextSeq = resolveEventSeq(event, seq);
+    if (nextSeq !== null) {
+      // Replay overlap guard: never apply an event at or below the resume cursor twice.
+      if (!acceptEventSeq(cursorState, nextSeq)) return;
+    }
+    params.onEvent()(event, streamSessionId);
+  };
+
+  const runResetReconcile = async (initialHello: HelloFrameInfo, generation: number): Promise<void> => {
+    const hello = initialHello;
+    let pass = 0;
+    let resumeCursorOverride: number | null = null;
+    let forceFinalSnapshot = false;
+    for (;;) {
+      pass += 1;
+      resetBufferOverflow = false;
+      resetBuffer.length = 0;
+      resetBufferBytes = 0;
+      let reconciled: boolean | undefined;
+      if (!params.onReset()) {
+        reconciled = false;
+      } else {
+        try {
+          reconciled = await params.onReset()?.({
+            sessionId: streamSessionId,
+            epoch: hello.epoch ?? cursorState.epoch,
+            lastSeq: hello.lastSeq,
+          });
+        } catch {
+          reconciled = false;
+        }
+      }
+      if (cancelled || generation !== resetGeneration) return;
+      if (resetBufferOverflow) {
+        // Events overflowed the bounded buffer while the snapshot was in flight. Skip frames up
+        // to the overflow point when resuming, and fetch a fresh snapshot when passes remain.
+        // Pinned control events arrived after that snapshot, so the resume cursor must stop
+        // before the oldest of them — otherwise the dedupe guard would drop them as "covered".
+        const overflowSeq = maxBufferedSeq ?? 0;
+        const firstPinnedSeq = resetPinned.length > 0 ? resetPinned[0].seq : null;
+        const limit = firstPinnedSeq !== null ? Math.min(overflowSeq, firstPinnedSeq - 1) : overflowSeq;
+        resumeCursorOverride = Math.max(resumeCursorOverride ?? 0, limit);
+        if (pass < RESET_RECONCILE_MAX_PASSES) continue;
+        // Last pass still overflowed: do not jump to the newest seq with events still in the
+        // buffer — they could include a `done` / `permission_request` the snapshot in hand
+        // predates. Run one bounded final reconcile whose snapshot is taken after them.
+        forceFinalSnapshot = resetBuffer.length + resetPinned.length >= RESET_FINAL_SNAPSHOT_MIN_BUFFERED;
+      }
+      const resumeEpoch = hello.epoch ?? cursorState.epoch;
+      if (reconciled === false) {
+        // Reconcile unavailable / failed: fall back to splicing the recovered suffix onto the
+        // existing timeline rather than dropping it (legacy behaviour).
+        cursorState.cursor = resumeCursorOverride ?? 0;
+        cursorState.cursorEpoch = resumeEpoch;
+      } else if (hello.lastSeq !== null) {
+        // The reconciled history snapshot already covers everything up to the greeting's tip;
+        // only forward frames published after the reset.
+        cursorState.cursor =
+          resumeCursorOverride !== null ? Math.max(resumeCursorOverride, hello.lastSeq) : hello.lastSeq;
+        cursorState.cursorEpoch = resumeEpoch;
+      } else {
+        cursorState.cursor = resumeCursorOverride ?? 0;
+        cursorState.cursorEpoch = resumeEpoch;
+      }
+      if (forceFinalSnapshot && params.onReset()) {
+        // Re-run the reconcile once more without clearing the buffers: its snapshot is taken
+        // after every buffered event, so the forwarded tail is covered by authoritative state
+        // even though its control events were dropped.
+        try {
+          await params.onReset()?.({
+            sessionId: streamSessionId,
+            epoch: resumeEpoch,
+            lastSeq: maxBufferedSeq,
+          });
+        } catch {
+          // Best-effort: the resumed tail is still applied below.
+        }
+        if (cancelled || generation !== resetGeneration) return;
+      }
+      break;
+    }
+    resetBuffering = false;
+    const buffered = resetBuffer.splice(0, resetBuffer.length);
+    resetBufferBytes = 0;
+    // Control events rescued from an overflow are forwarded after the tail (ordered by seq).
+    const pinned = resetPinned.splice(0, resetPinned.length);
+    for (const entry of [...buffered, ...pinned]) {
+      if (cancelled || generation !== resetGeneration) break;
+      dispatchAccepted(entry.event, entry.seq);
+    }
+  };
+
+  const startResetReconcile = (hello: HelloFrameInfo): void => {
+    resetBuffering = true;
+    clearResetBuffers();
+    const generation = ++resetGeneration;
+    const tracked: Promise<void> = runResetReconcile(hello, generation).finally(() => {
+      if (pendingReset === tracked) pendingReset = null;
+    });
+    pendingReset = tracked;
+  };
+
+  const connect = async (): Promise<void> => {
+    while (!cancelled && !controller.signal.aborted) {
+      // Per-attempt abort: lets a `hello` with a new backend epoch end this stream and
+      // immediately reconnect from `since=0` with the new epoch.
+      const attemptController = new AbortController();
+      const onEffectAbort = () => attemptController.abort();
+      controller.signal.addEventListener("abort", onEffectAbort, { once: true });
+      let restartFromStart = false;
+      try {
+        await params.openSessionEvents(streamSessionId, {
+          since: cursorState.cursor,
+          epoch: cursorState.epoch,
+          signal: attemptController.signal,
+          onOpen: () => {
+            if (cancelled || attemptController.signal.aborted) return;
+            attempt = 0;
+            params.setState("connected");
+            params.onOpen?.()?.(streamSessionId);
+          },
+          onEvent: (event, seq) => {
+            if (cancelled || attemptController.signal.aborted) return;
+            const hello = parseHelloFrame(event);
+            if (hello) {
+              const isFirstHello = helloCount === 0;
+              helloCount += 1;
+              const previousEpoch = cursorState.epoch;
+              const epochChanged = hello.epoch !== null && previousEpoch !== null && hello.epoch !== previousEpoch;
+              if (isFirstHello) {
+                if (needsReconcileAfterRestart || hello.reset) {
+                  // Greeting that invalidates the local cursor: after a backend restart
+                  // (detected by the epoch comparison of an earlier connection) or when the
+                  // server itself flags the resume position as unusable. Align the page with
+                  // the current process state (running flag, approvals, timeline) first.
+                  needsReconcileAfterRestart = false;
+                  applyHelloFrame(cursorState, hello, liveOnly);
+                  startResetReconcile(hello);
+                  return;
+                }
+                // Normal connect handshake.
+                applyHelloFrame(cursorState, hello, liveOnly);
+                return;
+              }
+              // The backend restarted (new epoch): our `since` belongs to the old event log.
+              // Reconnect from seq 0 so every new-epoch event is replayed, not just those
+              // after the stale cursor (and not skipped before replay starts).
+              if (epochChanged) {
+                applyHelloFrame(cursorState, hello, liveOnly);
+                restartFromStart = true;
+                // A restart empties the in-memory run/task/approval state of every session:
+                // the snapshot taken after reconnecting is the only authority for "is the
+                // session running" and for pending approval cards, so always reconcile.
+                needsReconcileAfterRestart = true;
+                resetGeneration += 1;
+                resetBuffering = false;
+                clearResetBuffers();
+                pendingReset = null;
+                params.setState("connecting");
+                attemptController.abort();
+                return;
+              }
+              // A repeated greeting while a reset reconcile is running carries no new info.
+              if (resetBuffering) return;
+              if (hello.reset) {
+                // Mid-stream reset (receiver lagged past the ring buffer): the frames that
+                // follow are only a suffix — never splice them onto a timeline with a gap.
+                // Reconcile full history instead and buffer events until that settles.
+                applyHelloFrame(cursorState, hello, liveOnly);
+                startResetReconcile(hello);
+                return;
+              }
+              applyHelloFrame(cursorState, hello, liveOnly);
+            }
+            if (resetBuffering) {
+              const eventSeq = resolveEventSeq(event, seq);
+              if (eventSeq !== null && (maxBufferedSeq === null || eventSeq > maxBufferedSeq)) {
+                maxBufferedSeq = eventSeq;
+              }
+              if (isResetPinnedEvent(event)) {
+                // Control events survive an overflow: the snapshot may predate them, and a
+                // lost `done` / `permission_request` cannot be rebuilt from the tail.
+                if (resetPinned.length >= RESET_PINNED_MAX_EVENTS) resetPinned.shift();
+                resetPinned.push({ event, seq });
+                return;
+              }
+              const size = estimateEventBytes(event);
+              if (
+                resetBuffer.length + 1 > RESET_BUFFER_MAX_EVENTS ||
+                resetBufferBytes + size > RESET_BUFFER_MAX_BYTES
+              ) {
+                // Bound memory during a slow reconcile: drop the partial tail and remember that
+                // another snapshot reconcile is required before forwarding events.
+                resetBufferOverflow = true;
+                resetBuffer.length = 0;
+                resetBufferBytes = 0;
+                return;
+              }
+              resetBuffer.push({ event, seq });
+              resetBufferBytes += size;
+              return;
+            }
+            dispatchAccepted(event, seq);
+          },
+        });
+      } catch (error) {
+        if (cancelled || controller.signal.aborted) return;
+        if (!restartFromStart) {
+          if (isAbortError(error)) return;
+          params.onError?.()?.(error);
+        }
+      } finally {
+        controller.signal.removeEventListener("abort", onEffectAbort);
+      }
+      if (pendingReset) {
+        // The backend may close the stream right after a reset greeting; let the reconcile
+        // finish committing the resume cursor before reconnecting.
+        await pendingReset;
+      }
+      if (cancelled || controller.signal.aborted) return;
+      if (restartFromStart) continue;
+
+      // Stream closed or failed: reconnect with exponential backoff from the last seen seq.
+      attempt += 1;
+      params.setState("reconnecting");
+      const delay = Math.min(RECONNECT_BASE_MS * 2 ** Math.min(attempt - 1, 4), RECONNECT_MAX_MS);
+      await abortableSleep(delay, controller.signal);
+    }
+  };
+
+  void connect();
+
+  return () => {
+    cancelled = true;
+    controller.abort();
+  };
 }
 
 /**
@@ -163,7 +500,6 @@ export function useSessionEvents({
   onOpenRef.current = onOpen;
   onResetRef.current = onReset;
   onErrorRef.current = onError;
-
   React.useEffect(() => {
     // `generation` is a deliberate extra trigger: bumping it forces a fresh connection.
     void generation;
@@ -172,175 +508,16 @@ export function useSessionEvents({
       return;
     }
 
-    const streamSessionId = sessionId;
-    const controller = new AbortController();
-    let cancelled = false;
-    let attempt = 0;
-    const liveOnly = initialSince === null;
-    const cursorState = createEventCursor(initialSince);
-    /** Greetings seen by this effect instance; the first one is a normal connect handshake. */
-    let helloCount = 0;
-    /** True while a mid-stream reset is being reconciled: events are queued, not forwarded. */
-    let resetBuffering = false;
-    let pendingReset: Promise<void> | null = null;
-    /** Guards against a detached reset reconcile committing after an epoch restart/session end. */
-    let resetGeneration = 0;
-    const resetBuffer: Array<{ event: SseEvent; seq: number | null }> = [];
-    setState("connecting");
-
-    const dispatchAccepted = (event: SseEvent, seq: number | null): void => {
-      if (cancelled) return;
-      const nextSeq =
-        typeof seq === "number" && Number.isFinite(seq)
-          ? seq
-          : typeof event.seq === "number" && Number.isFinite(event.seq)
-            ? event.seq
-            : null;
-      if (nextSeq !== null) {
-        // Replay overlap guard: never apply an event at or below the resume cursor twice.
-        if (!acceptEventSeq(cursorState, nextSeq)) return;
-      }
-      onEventRef.current(event, streamSessionId);
-    };
-
-    const runResetReconcile = async (hello: HelloFrameInfo, generation: number): Promise<void> => {
-      let reconciled: boolean | undefined;
-      if (!onResetRef.current) {
-        reconciled = false;
-      } else {
-        try {
-          reconciled = await onResetRef.current({
-            sessionId: streamSessionId,
-            epoch: hello.epoch ?? cursorState.epoch,
-            lastSeq: hello.lastSeq,
-          });
-        } catch {
-          reconciled = false;
-        }
-      }
-      if (cancelled || generation !== resetGeneration) return;
-      const resumeEpoch = hello.epoch ?? cursorState.epoch;
-      if (reconciled === false) {
-        // Reconcile unavailable / failed: fall back to splicing the recovered suffix onto the
-        // existing timeline rather than dropping it (legacy behaviour).
-        cursorState.cursor = 0;
-        cursorState.cursorEpoch = resumeEpoch;
-      } else if (hello.lastSeq !== null) {
-        // The reconciled history snapshot already covers everything up to the greeting's tip;
-        // only forward frames published after the reset.
-        cursorState.cursor = hello.lastSeq;
-        cursorState.cursorEpoch = resumeEpoch;
-      } else {
-        cursorState.cursor = 0;
-        cursorState.cursorEpoch = resumeEpoch;
-      }
-      resetBuffering = false;
-      const buffered = resetBuffer.splice(0, resetBuffer.length);
-      for (const entry of buffered) {
-        if (cancelled || generation !== resetGeneration) break;
-        dispatchAccepted(entry.event, entry.seq);
-      }
-    };
-
-    const connect = async (): Promise<void> => {
-      while (!cancelled && !controller.signal.aborted) {
-        // Per-attempt abort: lets a `hello` with a new backend epoch end this stream and
-        // immediately reconnect from `since=0` with the new epoch.
-        const attemptController = new AbortController();
-        const onEffectAbort = () => attemptController.abort();
-        controller.signal.addEventListener("abort", onEffectAbort, { once: true });
-        let restartFromStart = false;
-        try {
-          await openSessionEvents(streamSessionId, {
-            since: cursorState.cursor,
-            epoch: cursorState.epoch,
-            signal: attemptController.signal,
-            onOpen: () => {
-              if (cancelled || attemptController.signal.aborted) return;
-              attempt = 0;
-              setState("connected");
-              onOpenRef.current?.(streamSessionId);
-            },
-            onEvent: (event, seq) => {
-              if (cancelled || attemptController.signal.aborted) return;
-              const hello = parseHelloFrame(event);
-              if (hello) {
-                const isFirstHello = helloCount === 0;
-                helloCount += 1;
-                const previousEpoch = cursorState.epoch;
-                const epochChanged = hello.epoch !== null && previousEpoch !== null && hello.epoch !== previousEpoch;
-                if (epochChanged) {
-                  // The backend restarted (new epoch): our `since` belongs to the old event log.
-                  // Reconnect from seq 0 so every new-epoch event is replayed, not just those
-                  // after the stale cursor (and not skipped before replay starts).
-                  applyHelloFrame(cursorState, hello, liveOnly);
-                  restartFromStart = true;
-                  resetGeneration += 1;
-                  resetBuffering = false;
-                  resetBuffer.length = 0;
-                  pendingReset = null;
-                  setState("connecting");
-                  attemptController.abort();
-                  return;
-                }
-                // A repeated greeting while a reset reconcile is running carries no new info.
-                if (resetBuffering) return;
-                if (!isFirstHello && hello.reset) {
-                  // Mid-stream reset (receiver lagged past the ring buffer): the frames that
-                  // follow are only a suffix — never splice them onto a timeline with a gap.
-                  // Reconcile full history instead and buffer events until that settles.
-                  applyHelloFrame(cursorState, hello, liveOnly);
-                  resetBuffering = true;
-                  const generation = ++resetGeneration;
-                  const task = runResetReconcile(hello, generation);
-                  let tracked: Promise<void> | null = null;
-                  tracked = task.finally(() => {
-                    if (pendingReset === tracked) pendingReset = null;
-                  });
-                  pendingReset = tracked;
-                  return;
-                }
-                applyHelloFrame(cursorState, hello, liveOnly);
-                return;
-              }
-              if (resetBuffering) {
-                resetBuffer.push({ event, seq });
-                return;
-              }
-              dispatchAccepted(event, seq);
-            },
-          });
-        } catch (error) {
-          if (cancelled || controller.signal.aborted) return;
-          if (!restartFromStart) {
-            if (isAbortError(error)) return;
-            onErrorRef.current?.(error);
-          }
-        } finally {
-          controller.signal.removeEventListener("abort", onEffectAbort);
-        }
-        if (pendingReset) {
-          // The backend may close the stream right after a reset greeting; let the reconcile
-          // finish committing the resume cursor before reconnecting.
-          await pendingReset;
-        }
-        if (cancelled || controller.signal.aborted) return;
-        if (restartFromStart) continue;
-
-        // Stream closed or failed: reconnect with exponential backoff from the last seen seq.
-        attempt += 1;
-        setState("reconnecting");
-        const delay = Math.min(RECONNECT_BASE_MS * 2 ** Math.min(attempt - 1, 4), RECONNECT_MAX_MS);
-        await abortableSleep(delay, controller.signal);
-      }
-    };
-
-    void connect();
-
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
+    void createSessionEventStream({
+      sessionId,
+      initialSince,
+      openSessionEvents,
+      setState,
+      onEvent: () => onEventRef.current,
+      onOpen: () => onOpenRef.current,
+      onReset: () => onResetRef.current,
+      onError: () => onErrorRef.current,
+    });
   }, [sessionId, initialSince, generation]);
 
   return { state };

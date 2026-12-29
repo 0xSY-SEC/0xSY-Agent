@@ -4,9 +4,11 @@ import {
   BookOpen,
   Bot,
   Check,
+  CircleAlert,
   Copy,
   Info,
   MessageSquarePlus,
+  RefreshCw,
   Search,
   SearchX,
   ShieldCheck,
@@ -152,10 +154,10 @@ function AgentDetailSheet({
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" showCloseButton={false} className="flex w-full flex-col gap-0 p-0 sm:max-w-[480px]">
-        <div className="flex shrink-0 items-start gap-3 border-b px-4 py-3.5 md:px-5">
-          <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl border bg-muted/40 text-foreground">
-            <Bot className="size-4" aria-hidden="true" />
+      <SheetContent side="right" showCloseButton={false} className="flex w-full flex-col gap-0 p-0 sm:max-w-120">
+        <div className="flex shrink-0 items-start gap-3 border-b px-4 py-4 md:px-5">
+          <div className="flex size-icon-xl shrink-0 items-center justify-center rounded-md border bg-muted/40 text-foreground">
+            <Bot className="size-icon" aria-hidden="true" />
           </div>
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
@@ -164,7 +166,7 @@ function AgentDetailSheet({
               </SheetTitle>
               <Badge
                 variant={builtin ? "default" : "outline"}
-                className={cn("h-5 px-2 text-[10px] font-normal", !builtin && "text-muted-foreground")}
+                className={cn("h-control-xs px-2 text-[10px] font-normal", !builtin && "text-muted-foreground")}
               >
                 {builtin ? "内置" : "自定义"}
               </Badge>
@@ -184,17 +186,17 @@ function AgentDetailSheet({
               size="icon-sm"
               aria-label="关闭 Agent 详情"
               title="关闭"
-              className="-mt-1 -mr-1 shrink-0 text-muted-foreground hover:text-foreground"
+              className="shrink-0 text-muted-foreground hover:text-foreground"
             >
-              <X className="size-4" />
+              <X className="size-icon" />
             </Button>
           </SheetClose>
         </div>
 
         <div className="scrollbar-thin min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-4 md:px-5">
-          <section className="space-y-1.5">
-            <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              <BookOpen className="size-3.5" aria-hidden="true" />
+          <section className="space-y-2">
+            <h3 className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+              <BookOpen className="size-icon" aria-hidden="true" />
               描述
             </h3>
             <p className="text-sm leading-relaxed text-foreground">{agent.description || "后端未提供描述"}</p>
@@ -202,20 +204,23 @@ function AgentDetailSheet({
           </section>
 
           <section className="space-y-2">
-            <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              <Wrench className="size-3.5" aria-hidden="true" />
+            <h3 className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+              <Wrench className="size-icon" aria-hidden="true" />
               工具权限与限制
             </h3>
             {meta ? (
-              <div className="space-y-2 rounded-lg border bg-muted/25 p-3 text-xs">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <ShieldCheck className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <div className="space-y-2 rounded-md border bg-muted/25 p-3 text-xs">
+                <div className="flex flex-wrap items-start gap-2">
+                  <ShieldCheck
+                    className="size-icon shrink-0 icon-first-line text-muted-foreground"
+                    aria-hidden="true"
+                  />
                   <span className="font-medium text-foreground">{meta.toolMode}</span>
                 </div>
                 {meta.tools.length > 0 ? (
                   <div className="flex flex-wrap gap-1">
                     {meta.tools.map((tool) => (
-                      <code key={tool} className="rounded border bg-muted/40 px-1 py-0.5 font-mono text-[10px]">
+                      <code key={tool} className="rounded-xs border bg-muted/40 px-1 py-1 font-mono text-[10px]">
                         {tool}
                       </code>
                     ))}
@@ -231,28 +236,28 @@ function AgentDetailSheet({
                 </div>
               </div>
             ) : builtin ? (
-              <p className="rounded-lg border border-dashed bg-muted/20 p-3 text-xs leading-relaxed text-muted-foreground">
+              <p className="rounded-md border border-dashed bg-muted/20 p-3 text-xs leading-relaxed text-muted-foreground">
                 内置子 Agent 由后端注册；当前 <code className="font-mono">/api/meta</code>{" "}
                 仅返回名称、描述与内置标记，未暴露工具白名单与 max_turns。
               </p>
             ) : (
-              <p className="rounded-lg border border-dashed bg-muted/20 p-3 text-xs leading-relaxed text-muted-foreground">
+              <p className="rounded-md border border-dashed bg-muted/20 p-3 text-xs leading-relaxed text-muted-foreground">
                 自定义 Agent 由后端从用户/项目配置加载；当前 <code className="font-mono">/api/meta</code>{" "}
                 仅返回名称与描述，未暴露 system prompt、工具白名单与 max_turns。
               </p>
             )}
           </section>
 
-          <section className="space-y-1.5">
-            <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              <Info className="size-3.5" aria-hidden="true" />
+          <section className="space-y-2">
+            <h3 className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+              <Info className="size-icon" aria-hidden="true" />
               调用方式
             </h3>
-            <div className="rounded-lg border bg-muted/25 p-3">
+            <div className="rounded-md border bg-muted/25 p-3">
               <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
+                <div className="min-w-0 space-y-2">
                   <p className="text-xs font-medium text-foreground">让主 Agent 通过 agent 工具委派</p>
-                  <pre className="mt-1.5 overflow-x-auto font-mono text-[11px] leading-relaxed text-muted-foreground">
+                  <pre className="overflow-x-auto font-mono text-[11px] leading-relaxed text-muted-foreground">
                     {invocation}
                   </pre>
                 </div>
@@ -260,11 +265,11 @@ function AgentDetailSheet({
                   type="button"
                   variant="outline"
                   size="xs"
-                  className="h-8 shrink-0 gap-1 px-2 text-[11px]"
+                  className="h-control-sm shrink-0 gap-1 px-2 text-[11px]"
                   onClick={() => void handleCopy()}
                   data-testid="agent-detail-copy"
                 >
-                  {copied ? <Check className="size-3 text-emerald-600" /> : <Copy className="size-3" />}
+                  {copied ? <Check className="size-icon text-emerald-600" /> : <Copy className="size-icon" />}
                   复制
                 </Button>
               </div>
@@ -276,13 +281,13 @@ function AgentDetailSheet({
           </section>
 
           <div className="flex flex-wrap gap-2 border-t pt-4">
-            <Button asChild size="sm" className="h-9 gap-1.5 text-xs">
+            <Button asChild size="sm" className="h-control gap-2 text-xs">
               <Link prefetch={false} href="/chat/">
-                <MessageSquarePlus className="size-3.5" />
+                <MessageSquarePlus className="size-icon" />
                 打开对话委派任务
               </Link>
             </Button>
-            <Button asChild variant="outline" size="sm" className="h-9 gap-1.5 text-xs">
+            <Button asChild variant="outline" size="sm" className="h-control gap-2 text-xs">
               <Link prefetch={false} href="/tasks/">
                 查看子 Agent 任务
               </Link>
@@ -295,7 +300,7 @@ function AgentDetailSheet({
 }
 
 export function AgentsPage() {
-  const { meta, loading, error, refreshMeta } = useAppStore();
+  const { meta, loading, metaError, metaErrorDetail, refreshMeta } = useAppStore();
   const agents = React.useMemo(() => meta?.agents ?? [], [meta?.agents]);
   const [query, setQuery] = React.useState("");
   const [sourceFilter, setSourceFilter] = React.useState<SourceFilter>("all");
@@ -364,7 +369,29 @@ export function AgentsPage() {
             </Badge>
           ) : null
         }
+        actions={
+          <Button type="button" variant="outline" size="sm" onClick={() => void refreshMeta()} disabled={loading}>
+            <RefreshCw className={loading ? "animate-spin" : undefined} />
+            刷新
+          </Button>
+        }
       />
+
+      {metaError && agents.length > 0 ? (
+        <div className="flex flex-col gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
+          <span className="flex items-start gap-2">
+            <CircleAlert className="size-icon shrink-0 icon-first-line text-destructive" />
+            Agent 列表刷新失败{metaErrorDetail ? `：${metaErrorDetail}` : ""}（当前展示最近一次成功获取的结果）
+          </span>
+          <button
+            type="button"
+            onClick={() => void refreshMeta()}
+            className="shrink-0 self-start font-medium text-foreground hover:underline sm:self-auto"
+          >
+            重试
+          </button>
+        </div>
+      ) : null}
 
       {loading ? (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
@@ -372,23 +399,27 @@ export function AgentsPage() {
             <Card key={index} className="gap-4 py-5">
               <CardHeader className="px-5">
                 <div className="flex items-center gap-3">
-                  <Skeleton className="size-9 rounded-lg" />
-                  <div className="space-y-1.5">
+                  <Skeleton className="size-icon-xl rounded-md" />
+                  <div className="space-y-2">
                     <Skeleton className="h-4 w-28" />
                     <Skeleton className="h-3 w-14" />
                   </div>
                 </div>
               </CardHeader>
               <CardContent className="space-y-2 px-5">
-                <Skeleton className="h-3.5 w-full" />
-                <Skeleton className="h-3.5 w-4/5" />
-                <Skeleton className="h-3.5 w-2/3" />
+                <Skeleton className="h-4 w-full" />
+                <Skeleton className="h-4 w-4/5" />
+                <Skeleton className="h-4 w-2/3" />
               </CardContent>
             </Card>
           ))}
         </div>
-      ) : error && !meta ? (
-        <ErrorState onRetry={() => void refreshMeta()} />
+      ) : metaError && !meta ? (
+        <ErrorState
+          title="无法加载 Agents 列表"
+          description={metaErrorDetail || "请确认 0xSY Agent 后端（oxsy web）已启动，然后点击重试。"}
+          onRetry={() => void refreshMeta()}
+        />
       ) : agents.length === 0 ? (
         <Card className="py-0">
           <Empty className="p-10">
@@ -404,9 +435,9 @@ export function AgentsPage() {
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-2" data-testid="agents-toolbar">
-            <div className="relative min-w-[180px] flex-1 sm:max-w-xs">
+            <div className="relative min-w-45 flex-1 sm:max-w-xs">
               <Search
-                className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+                className="pointer-events-none absolute top-1/2 left-3 size-icon -translate-y-1/2 text-muted-foreground"
                 aria-hidden="true"
               />
               <Input
@@ -415,22 +446,22 @@ export function AgentsPage() {
                 placeholder="搜索 Agent 名称或描述…"
                 aria-label="搜索 Agent"
                 data-testid="agents-search"
-                className="h-8 pr-8 pl-8 text-xs"
+                className="h-control-sm pr-8 pl-8 text-xs"
               />
               {query ? (
                 <button
                   type="button"
                   onClick={() => setQuery("")}
                   aria-label="清空搜索"
-                  className="absolute top-1/2 right-1 -translate-y-1/2 rounded-sm p-1.5 text-muted-foreground hover:text-foreground"
+                  className="absolute top-1/2 right-0 flex size-control-sm -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
                 >
-                  <X className="size-3.5" />
+                  <X className="size-icon" />
                 </button>
               ) : null}
             </div>
             {/* biome-ignore lint/a11y/useSemanticElements: compact segmented filter control wrapping buttons */}
             <div
-              className="inline-flex items-center rounded-lg border bg-muted/40 p-0.5"
+              className="inline-flex items-center rounded-md border bg-muted/40 p-1"
               role="group"
               aria-label="按来源筛选 Agent"
             >
@@ -444,14 +475,14 @@ export function AgentsPage() {
                     onClick={() => setSourceFilter(option.value)}
                     data-testid={`agents-source-${option.value}`}
                     className={cn(
-                      "h-7 rounded-md px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                      "inline-flex h-control-xs items-center gap-1 rounded-sm px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
                       selected
                         ? "bg-background text-foreground shadow-xs"
                         : "text-muted-foreground hover:text-foreground",
                     )}
                   >
                     {option.label}
-                    <span className="ml-1.5 tabular-nums text-muted-foreground">{option.count}</span>
+                    <span className="tabular-nums text-muted-foreground">{option.count}</span>
                   </button>
                 );
               })}
@@ -460,7 +491,13 @@ export function AgentsPage() {
               显示 {filtered.length} / {agents.length}
             </span>
             {hasFilters ? (
-              <Button type="button" variant="ghost" size="sm" onClick={resetFilters} className="h-8 px-2 text-xs">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={resetFilters}
+                className="h-control-sm px-2 text-xs"
+              >
                 重置筛选
               </Button>
             ) : null}
@@ -496,14 +533,14 @@ export function AgentsPage() {
                   >
                     <CardHeader className="px-5">
                       <div className="flex items-start gap-3">
-                        <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border bg-muted/40 text-foreground">
-                          <Bot className="size-4" />
+                        <div className="flex size-icon-xl shrink-0 items-center justify-center rounded-md border bg-muted/40 text-foreground">
+                          <Bot className="size-icon" />
                         </div>
-                        <div className="min-w-0 flex-1">
+                        <div className="min-w-0 flex-1 space-y-1">
                           <CardTitle className="truncate font-mono text-sm font-semibold" title={agent.name}>
                             {agent.name}
                           </CardTitle>
-                          <CardDescription className="mt-1 text-xs">
+                          <CardDescription className="text-xs">
                             {meta ? `${meta.label} · 子 Agent` : builtin ? "内置子 Agent" : "子 Agent"}
                           </CardDescription>
                         </div>
@@ -515,39 +552,39 @@ export function AgentsPage() {
                         </Badge>
                       </div>
                     </CardHeader>
-                    <CardContent className="flex-1 px-5">
+                    <CardContent className="flex-1 space-y-3 px-5">
                       <p className="line-clamp-3 text-sm leading-relaxed text-muted-foreground">
                         {agent.description || "暂无描述"}
                       </p>
-                      <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
                         {meta ? (
                           <>
-                            <span className="rounded border bg-muted/40 px-1.5 py-0.5">{meta.toolMode}</span>
-                            <span className="rounded border bg-muted/40 px-1.5 py-0.5">{meta.maxTurns}</span>
+                            <span className="rounded-full border bg-muted/40 px-2 py-1">{meta.toolMode}</span>
+                            <span className="rounded-full border bg-muted/40 px-2 py-1">{meta.maxTurns}</span>
                           </>
                         ) : builtin ? (
-                          <span className="rounded border bg-muted/40 px-1.5 py-0.5">内置子 Agent</span>
+                          <span className="rounded-full border bg-muted/40 px-2 py-1">内置子 Agent</span>
                         ) : (
-                          <span className="rounded border bg-muted/40 px-1.5 py-0.5">由后端配置定义</span>
+                          <span className="rounded-full border bg-muted/40 px-2 py-1">由后端配置定义</span>
                         )}
                       </div>
                     </CardContent>
-                    <CardFooter className="flex-wrap gap-1.5 px-5 pt-0">
+                    <CardFooter className="flex-wrap gap-2 px-5 pt-0">
                       <Button
                         type="button"
                         size="sm"
-                        className="h-8 flex-1 gap-1.5 text-xs"
+                        className="h-control-sm flex-1 gap-2 text-xs"
                         onClick={() => setActiveAgentName(agent.name)}
                         data-testid={`agent-open-${agent.name}`}
                       >
-                        <BookOpen className="size-3.5" />
+                        <BookOpen className="size-icon" />
                         查看详情
                       </Button>
                       <Button
                         type="button"
                         variant="outline"
                         size="icon-sm"
-                        className="size-8"
+                        className="size-control-sm"
                         onClick={() => void handleQuickCopy(agent)}
                         aria-label={`复制 ${agent.name} 的委派参数`}
                         title="复制 agent 工具委派参数"
@@ -555,7 +592,13 @@ export function AgentsPage() {
                       >
                         {copiedName === agent.name ? <Check className="text-emerald-600" /> : <Copy />}
                       </Button>
-                      <Button asChild variant="outline" size="icon-sm" className="size-8" title="打开对话委派任务">
+                      <Button
+                        asChild
+                        variant="outline"
+                        size="icon-sm"
+                        className="size-control-sm"
+                        title="打开对话委派任务"
+                      >
                         <Link prefetch={false} href="/chat/" aria-label={`在对话中委派 ${agent.name}`}>
                           <MessageSquarePlus />
                         </Link>

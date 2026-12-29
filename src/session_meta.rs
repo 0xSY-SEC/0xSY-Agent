@@ -84,6 +84,13 @@ pub struct SessionMeta {
     /// Optional session-level scope override (takes precedence over `Project.scope` when set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopePolicy>,
+    /// Optional session-level model override (BUG-42). Persisted so a rebuilt context
+    /// (server restart or a dropped slot context) keeps using the model the session switched
+    /// to, and `GET /api/sessions/{id}` resolves `compact_threshold` against the same model.
+    /// `None` means "follow the global configured model". Always stored only when different
+    /// from the configured default so switching back to the default stays dynamic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 fn deserialize_engagement_mode_lenient<'de, D>(deserializer: D) -> Result<EngagementMode, D::Error>
@@ -114,6 +121,7 @@ impl Default for SessionMeta {
             last_context_tokens: None,
             engagement_mode: EngagementMode::RedTeam,
             scope: None,
+            model: None,
         }
     }
 }
@@ -138,6 +146,7 @@ impl SessionMeta {
             last_context_tokens: None,
             engagement_mode: EngagementMode::RedTeam,
             scope: None,
+            model: None,
         }
     }
 
@@ -269,6 +278,7 @@ pub fn load_or_derive(
         last_context_tokens: None,
         engagement_mode: EngagementMode::RedTeam,
         scope: None,
+        model: None,
     }
 }
 
@@ -622,16 +632,58 @@ fn block_tool_use_ids(message: &Value) -> Vec<String> {
         .collect()
 }
 
+fn user_value_has_tool_result(message: &Value) -> bool {
+    if message.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    match message.get("content") {
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_result")),
+        _ => false,
+    }
+}
+
+fn user_value_text(message: &Value) -> String {
+    match message.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Whether a user-role message is purely a runtime/system injection (`<task-notification>`,
+/// `<subagent-message>`, `<system-reminder>` or `CONTINUE_PROMPT`) rather than real user input.
+/// Tool-result messages are never synthetic for interruption purposes: an answered tool call
+/// whose model continuation never arrived IS an interrupted run.
+fn is_synthetic_user_value(message: &Value) -> bool {
+    if message.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    if user_value_has_tool_result(message) {
+        return false;
+    }
+    clean_user_visible_text(&user_value_text(message)).is_none()
+}
+
 /// Whether the raw history is in an unclosed state when no run is active:
-/// the last user/assistant message is `user` (text or tool_result with no assistant reply),
-/// or it is `assistant` with `tool_use` ids unmatched by any subsequent `tool_result`.
+/// the last non-synthetic user/assistant message is `user` (real user text or tool_result with
+/// no assistant reply), or it is `assistant` with `tool_use` ids unmatched by any subsequent
+/// `tool_result`. Synthetic trailing injections (`<task-notification>`, `<system-reminder>`,
+/// `<subagent-message>`, `CONTINUE_PROMPT`) are skipped so opening an idle session whose tail
+/// was written by a background notification never looks interrupted (BUG-05).
 pub fn is_interrupted_values(messages: &[Value]) -> bool {
-    let last_valid = messages
-        .iter()
-        .filter(|m| matches!(m.get("role").and_then(Value::as_str), Some("user" | "assistant")));
-    let Some(last) = last_valid.last() else {
+    let Some(last_pos) = messages.iter().rposition(|m| {
+        matches!(m.get("role").and_then(Value::as_str), Some("user" | "assistant"))
+            && !is_synthetic_user_value(m)
+    }) else {
         return false;
     };
+    let last = &messages[last_pos];
     match last.get("role").and_then(Value::as_str) {
         Some("user") => true,
         Some("assistant") => {
@@ -639,12 +691,6 @@ pub fn is_interrupted_values(messages: &[Value]) -> bool {
             if ids.is_empty() {
                 return false;
             }
-            // Find index of `last` to look at subsequent tool_results (in case there were
-            // non-effective messages filtered out after it).
-            let last_pos = messages
-                .iter()
-                .rposition(|m| std::ptr::eq(m, last))
-                .unwrap_or(messages.len().saturating_sub(1));
             let mut answered = HashSet::new();
             for msg in &messages[last_pos + 1..] {
                 collect_tool_result_ids(msg, &mut answered);
@@ -1352,6 +1398,55 @@ mod tests {
             json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "x", "input": {}}]}),
         ];
         assert!(is_interrupted_values(&dangling));
+    }
+
+    #[test]
+    fn interrupted_detection_skips_trailing_synthetic_user_messages() {
+        let completed = json!({"role": "assistant", "content": [{"type": "text", "text": "all done"}]});
+        let user_hi = json!({"role": "user", "content": "scan target"});
+
+        // Tail injections after a finished assistant reply are not user interruptions (BUG-05).
+        for synthetic in [
+            json!({"role": "user", "content": "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>"}),
+            json!({"role": "user", "content": "<subagent-message>\nupdate\n</subagent-message>"}),
+            json!({"role": "user", "content": "<system-reminder>\nbackground update\n</system-reminder>"}),
+            json!({"role": "user", "content": CONTINUE_PROMPT}),
+            json!({"role": "user", "content": [{"type": "text", "text": "<task-notification><task-id>b2</task-id></task-notification>"}]}),
+        ] {
+            let history = vec![user_hi.clone(), completed.clone(), synthetic.clone()];
+            assert!(
+                !is_interrupted_values(&history),
+                "synthetic tail must not be marked interrupted: {synthetic}"
+            );
+        }
+
+        // A history containing ONLY synthetic messages has no pending user turn.
+        assert!(!is_interrupted_values(&[
+            json!({"role": "user", "content": "<task-notification><task-id>b1</task-id></task-notification>"})
+        ]));
+
+        // Unanswered real user text is still interrupted even with trailing CONTINUE_PROMPT.
+        assert!(is_interrupted_values(&[
+            user_hi.clone(),
+            completed.clone(),
+            json!({"role": "user", "content": "next step"}),
+            json!({"role": "user", "content": CONTINUE_PROMPT}),
+        ]));
+
+        // Trailing tool_result is still interrupted (assistant never continued after tool ran).
+        assert!(is_interrupted_values(&[
+            user_hi.clone(),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "bash", "input": {}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}),
+            json!({"role": "user", "content": "<task-notification><task-id>b1</task-id></task-notification>"}),
+        ]));
+
+        // Dangling tool_use followed by a system reminder is still interrupted (tool_use unanswered).
+        assert!(is_interrupted_values(&[
+            user_hi,
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t9", "name": "bash", "input": {}}]}),
+            json!({"role": "user", "content": "<system-reminder>reminder</system-reminder>"}),
+        ]));
     }
 
     #[test]

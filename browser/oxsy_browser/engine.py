@@ -257,6 +257,12 @@ class BrowserEngine:
         )
         logger.info("browser-use attached to %s in %.2fs (max_tabs=%d)", cdp_url, time.monotonic() - started, max_tabs)
 
+    def set_policy(self, policy: DomainPolicy) -> None:
+        """Swap the URL/scope policy on the engine and its TabScope (BUG-26)."""
+        self._policy = policy
+        if self.scope is not None:
+            self.scope._policy = policy
+
     async def detach(self) -> None:
         """Disconnect browser-use from CDP without closing the browser process."""
         session, self._session = self._session, None

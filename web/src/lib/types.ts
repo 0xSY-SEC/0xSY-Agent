@@ -1,5 +1,7 @@
 // Shared types for the 0xSY Agent Web UI. Mirrors the `oxsy web` backend contract.
 
+import type { SessionTopology } from "./topology";
+
 // ---------------------------------------------------------------------------
 // Backend metadata & sessions
 // ---------------------------------------------------------------------------
@@ -180,8 +182,31 @@ export interface SessionDetail {
   running?: boolean;
   /** True when the session has a queued message waiting for the next turn. */
   has_pending?: boolean;
+  /** True when the persisted transcript had unreadable/corrupt lines that were skipped. */
+  corrupt?: boolean;
+  /** Alias of `corrupt` returned by newer backends. */
+  transcript_corrupt?: boolean;
+  /** User-facing warning attached to the session snapshot (e.g. partial transcript corruption). */
+  warning?: string | null;
   /** Main agent's numbered task plan (`GET /api/sessions/{id}`; absent/null when none). */
   plan?: SessionPlan | null;
+  /** Session-level structured output JSON Schema (`GET /api/sessions/{id}` `output_schema`). */
+  output_schema?: Record<string, unknown> | boolean | null;
+  /** Still-pending interactive permission approvals (`GET /api/sessions/{id}` `pending_approvals`). */
+  pending_approvals?: PendingApprovalInfo[];
+  /** Persisted network topology snapshot carried by `GET /api/sessions/{id}` (no extra request needed). */
+  topology?: SessionTopology | null;
+}
+
+/** One still-pending interactive permission request returned by the session snapshot / approvals API. */
+export interface PendingApprovalInfo {
+  request_id: string;
+  session_id?: string;
+  tool_name?: string;
+  reason?: string;
+  summary?: string;
+  /** Epoch milliseconds after which the backend auto-denies the request. */
+  expires_at_ms?: number;
 }
 
 /** Status of one numbered plan step (main agent `update_plan` tool). */
@@ -360,6 +385,8 @@ export interface RunStartEvent {
   run_id?: string;
   trigger?: RunTrigger | string;
   client_id?: string;
+  /** Safe renderable image URLs/data URIs for user `image` blocks (BUG-67 backend parity). */
+  images?: string[];
 }
 
 /** A queued message was delivered into the conversation (next to the model's following output). */
@@ -370,6 +397,8 @@ export interface UserMessageEvent {
   text?: string;
   source?: string;
   client_id?: string;
+  /** Safe renderable image URLs/data URIs for user `image` blocks (BUG-67). */
+  images?: string[];
 }
 
 /** Full snapshot of the session's background tasks; published whenever task state changes. */
@@ -434,6 +463,22 @@ export interface PermissionResolvedEvent {
   decision?: PermissionResolvedDecision | string;
 }
 
+/** Non-fatal model-anomaly guard warning (repeated tool call, finish-reason mismatch, ...). */
+export interface ModelAnomalyWarningEvent {
+  type: "model_anomaly_warning";
+  seq?: number;
+  run_id?: string;
+  turn?: number;
+  category?: string;
+  severity?: string;
+  observed_count?: number;
+  threshold?: number;
+  tool_name?: string | null;
+  tool_call_id?: string | null;
+  warning_injected?: boolean;
+  message?: string;
+}
+
 /** Events forwarded from a synchronous subagent run; same shapes as top-level events, own `turn`. */
 export type SubagentInnerEvent =
   | TextDeltaEvent
@@ -455,7 +500,19 @@ export interface SubagentEvent {
   event?: SubagentInnerEvent;
 }
 
+/** Full network topology snapshot pushed by `update_topology` (also forwarded from subagents). */
+export interface TopologySseEvent {
+  type: "topology";
+  seq?: number;
+  run_id?: string;
+  title?: string | null;
+  nodes?: unknown[];
+  edges?: unknown[];
+  updated_at_ms?: number;
+}
+
 export type SseEvent =
+  | TopologySseEvent
   | TextDeltaEvent
   | ThinkingDeltaEvent
   | AssistantMessageEvent
@@ -470,6 +527,7 @@ export type SseEvent =
   | TasksEvent
   | PlanEvent
   | LlmRetryEvent
+  | ModelAnomalyWarningEvent
   | SessionMetaEvent
   | PermissionRequestEvent
   | PermissionResolvedEvent;
@@ -582,12 +640,20 @@ export interface NoticeItem {
   kind: "notice";
   id: string;
   text: string;
+  /** Visual emphasis (defaults to the neutral muted stop-notice style when omitted). */
+  severity?: "info" | "warning" | "error";
+  /** Extra context shown as a hover tooltip (e.g. anomaly category / observed counts). */
+  tooltip?: string;
+  /** Local creation time in epoch ms; used to keep fresh non-persisted notices across reconnects. */
+  createdAt?: number;
 }
 
 export interface ErrorItem {
   kind: "error";
   id: string;
   text: string;
+  /** Local creation time in epoch ms; used to keep fresh errors across reconnect reconciles. */
+  createdAt?: number;
 }
 
 export type TimelineItem = UserItem | AssistantTextItem | ThinkingItem | ToolItem | NoticeItem | ErrorItem;

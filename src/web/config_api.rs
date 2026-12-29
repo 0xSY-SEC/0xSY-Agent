@@ -785,9 +785,13 @@ where
     Config::resolve(&base.cwd, user_fs.as_ref(), project_fs.as_ref(), |name| env(name))
         .map_err(|err| format!("invalid effective configuration: {err}"))?;
     let mut cfg = base.clone();
-    // `model_limits` layers merge per model id across settings files (project over user),
-    // matching `Config::resolve`; the PUT handler replaces the settings-level override map
-    // explicitly so removed ids clear their overrides.
+    // `model_limits` layers merge per model id across settings files (project over user)
+    // into a fresh map, matching `Config::resolve` (which starts from `model_limits: {}`).
+    // Never seed from `base.model_limits`: `base` is usually the previous runtime snapshot,
+    // so seeding from it kept overrides whose ids were removed from settings (BUG-01).
+    // `Config.model_limits` stays override-only; catalog metadata is layered underneath at
+    // runtime by `WebState::effective_model_limits_for`.
+    let mut merged_model_limits: HashMap<String, ModelLimits> = HashMap::new();
     let mut model_limit_layers: Vec<&Value> = Vec::new();
     for map in [user_map, project_map].into_iter().flatten() {
         if let Some(limits) = map.get("model_limits") {
@@ -803,9 +807,10 @@ where
     apply_settings_map_to_config(&mut cfg, &env_map);
     for limits_value in model_limit_layers {
         if let Ok(layer) = serde_json::from_value::<HashMap<String, ModelLimits>>(limits_value.clone()) {
-            crate::config::merge_model_limits(&mut cfg.model_limits, &layer);
+            crate::config::merge_model_limits(&mut merged_model_limits, &layer);
         }
     }
+    cfg.model_limits = merged_model_limits;
     cfg.cwd = base.cwd.clone();
     cfg.validate_effective()
         .map_err(|err| format!("invalid effective configuration: {err}"))?;
@@ -1033,7 +1038,7 @@ async fn put_config(
     } else {
         None
     };
-    let mut candidate = match effective_config_from_maps(
+    let candidate = match effective_config_from_maps(
         &before,
         Some(&candidate_map),
         project_map.as_ref(),
@@ -2233,11 +2238,14 @@ mod tests {
         {
             let guard = slot.ctx.lock().await;
             let ctx = guard.as_ref().unwrap();
-            // Settings override removed: the runtime map falls back to the synthesized catalog
-            // metadata for the configured model, while the explicit gpt-5.4 override remains.
+            // Settings override removed: `runtime-model` has no gateway/ZCode-specific window
+            // metadata, so it leaves `model_limits` and autocompact falls back to the flat
+            // `auto_compact_threshold_tokens` (no fabricated 1M window). The explicit gpt-5.4
+            // override remains.
             assert_eq!(
                 ctx.model_limits.get("runtime-model"),
-                Some(&ModelLimits { context_window: 1_000_000, max_output_tokens: Some(128_000) })
+                None,
+                "removed override must not fall back to a fabricated catch-all window"
             );
             assert_eq!(
                 ctx.model_limits.get("gpt-5.4").map(|limits| limits.context_window),
@@ -2253,10 +2261,10 @@ mod tests {
         {
             let guard = slot.ctx.lock().await;
             let ctx = guard.as_ref().unwrap();
-            assert_eq!(
-                ctx.model_limits.get("runtime-model"),
-                Some(&ModelLimits { context_window: 1_000_000, max_output_tokens: Some(128_000) }),
-                "clearing settings overrides keeps synthesized catalog metadata at runtime"
+            assert!(
+                ctx.model_limits.is_empty(),
+                "clearing settings overrides leaves no settings override entries (unknown models use flat threshold): {:?}",
+                ctx.model_limits
             );
         }
         let raw: Value =
@@ -2265,6 +2273,55 @@ mod tests {
         let (st, gv) = req(&app, "GET", "/api/config", b"").await;
         assert_eq!(st, StatusCode::OK, "{gv}");
         assert_eq!(gv["model_limits"], json!({}));
+    }
+
+    #[test]
+    fn effective_config_model_limits_ignore_stale_base_and_layer_user_project() {
+        let dir = TempDir::new("cfg-limits-stale-base");
+        let mut base = base_config(&dir);
+        base.model_limits.insert(
+            "stale/removed".into(),
+            ModelLimits { context_window: 999_999, max_output_tokens: None },
+        );
+        base.model_limits.insert(
+            "shared/model".into(),
+            ModelLimits { context_window: 888_888, max_output_tokens: None },
+        );
+        let user = serde_json::from_value::<Map<String, Value>>(json!({
+            "model_limits": {
+                "user/only": {"context_window": 120_000},
+                "shared/model": {"context_window": 110_000}
+            }
+        }))
+        .unwrap();
+        let project = serde_json::from_value::<Map<String, Value>>(json!({
+            "model_limits": {
+                "project/only": {"context_window": 210_000},
+                "shared/model": {"context_window": 220_000}
+            }
+        }))
+        .unwrap();
+        let eff = effective_config_from_maps(&base, Some(&user), Some(&project), |_| None).unwrap();
+        assert!(!eff.model_limits.contains_key("stale/removed"));
+        assert_eq!(
+            eff.model_limits.get("user/only").map(|l| l.context_window),
+            Some(120_000)
+        );
+        assert_eq!(
+            eff.model_limits.get("project/only").map(|l| l.context_window),
+            Some(210_000)
+        );
+        assert_eq!(
+            eff.model_limits.get("shared/model").map(|l| l.context_window),
+            Some(220_000)
+        );
+
+        // Clearing user model_limits while project still has entries keeps only project entries.
+        let empty = Map::new();
+        let eff2 = effective_config_from_maps(&eff, Some(&empty), Some(&project), |_| None).unwrap();
+        assert!(!eff2.model_limits.contains_key("user/only"));
+        assert!(!eff2.model_limits.contains_key("stale/removed"));
+        assert_eq!(eff2.model_limits.len(), 2);
     }
 
     #[tokio::test]

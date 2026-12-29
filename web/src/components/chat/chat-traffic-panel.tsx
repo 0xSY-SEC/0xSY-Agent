@@ -67,7 +67,7 @@ function StatusInline({ entry }: { entry: TrafficSummary }) {
     );
   }
   if (entry.state === "pending") {
-    return <Loader2 className="size-3 animate-spin text-muted-foreground" aria-label="pending" />;
+    return <Loader2 className="size-icon animate-spin text-muted-foreground" aria-label="pending" />;
   }
   if (entry.status !== null) {
     return (
@@ -82,18 +82,18 @@ function StatusInline({ entry }: { entry: TrafficSummary }) {
 function CompactHeaders({ headers }: { headers: Record<string, string> | undefined }) {
   const rows = Object.entries(headers ?? {});
   return (
-    <details open className="overflow-hidden rounded-lg border text-xs" data-testid="chat-traffic-headers">
+    <details open className="overflow-hidden rounded-md border text-xs" data-testid="chat-traffic-headers">
       <summary className="cursor-pointer bg-muted/30 px-2 py-1 text-[11px] font-medium text-muted-foreground select-none">
         Headers（{rows.length}）
       </summary>
-      <div className="border-t px-2 py-1.5">
+      <div className="border-t px-2 py-2">
         {rows.length === 0 ? (
           <p className="text-[11px] text-muted-foreground">（无）</p>
         ) : (
           rows.map(([k, v]) => (
             <div
               key={k}
-              className="flex gap-1.5 py-0.5 font-mono text-[11px] leading-relaxed"
+              className="flex gap-2 py-1 font-mono text-[11px] leading-relaxed"
               data-testid="chat-traffic-header-row"
             >
               <span className="shrink-0 text-muted-foreground">{k}:</span>
@@ -129,14 +129,14 @@ const TrafficRow = React.memo(function TrafficRow({
       data-testid={`chat-traffic-row-${entry.id}`}
       data-owner={entry.owner ?? undefined}
       className={cn(
-        "flex w-full flex-col gap-0.5 border-b border-border/50 px-2.5 py-1.5 text-left outline-none transition-colors hover:bg-accent/40 focus-visible:bg-accent/50",
+        "flex w-full flex-col gap-1 border-b border-border/50 px-3 py-2 text-left outline-none transition-colors hover:bg-accent/40 focus-visible:bg-accent/50",
         selected && "bg-accent/60 hover:bg-accent/60",
       )}
     >
-      <div className="flex min-w-0 items-center gap-1.5">
+      <div className="flex min-w-0 items-center gap-2">
         <span
           className={cn(
-            "inline-flex shrink-0 items-center rounded border px-1 py-0.5 font-mono text-[10px] leading-none font-semibold",
+            "inline-flex shrink-0 items-center rounded-full border px-2 py-1 font-mono text-[10px] leading-none font-semibold",
             methodBadgeClass(isWs ? "WS" : entry.method),
           )}
         >
@@ -147,14 +147,14 @@ const TrafficRow = React.memo(function TrafficRow({
         </span>
         <StatusInline entry={entry} />
       </div>
-      <div className="flex min-w-0 items-center gap-1.5 text-[11px]">
+      <div className="flex min-w-0 items-center gap-2 text-[11px]">
         <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground" title={entry.url || entry.path}>
           {entry.path || entry.url}
         </span>
         <VulnChips entryId={entry.id} vulns={vulns} max={2} testIdPrefix="chat-traffic-vuln-chip" />
         <span
           className={cn(
-            "shrink-0 rounded border px-1 py-0.5 text-[10px] leading-none font-medium",
+            "shrink-0 rounded-full border px-2 py-1 text-[10px] leading-none font-medium",
             trafficSourceBadgeClass(source),
           )}
           data-testid={`chat-traffic-source-badge-${entry.id}`}
@@ -165,10 +165,10 @@ const TrafficRow = React.memo(function TrafficRow({
         </span>
         {entry.owner ? (
           <span
-            className="inline-flex max-w-[96px] shrink-0 items-center gap-1 truncate font-mono text-[10px] text-muted-foreground"
+            className="inline-flex max-w-24 shrink-0 items-center gap-1 truncate font-mono text-[10px] text-muted-foreground"
             title={`owner: ${entry.owner}`}
           >
-            <span className={cn("size-1.5 shrink-0 rounded-full", trafficOwnerDotClass(entry.owner))} />
+            <span className={cn("size-2 shrink-0 rounded-full", trafficOwnerDotClass(entry.owner))} />
             <span className="truncate">{shortTrafficOwner(entry.owner, 8)}</span>
           </span>
         ) : null}
@@ -459,15 +459,11 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
 
   return (
     <div className="flex h-full min-h-0 w-full flex-1 flex-col bg-transparent" data-testid="chat-traffic-panel">
-      <div className="shrink-0 space-y-2 border-b px-3 py-2.5">
+      <div className="shrink-0 space-y-2 border-b px-3 py-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <h2 className="text-sm font-semibold">流量</h2>
-            <Badge
-              variant="secondary"
-              className="h-5 rounded-md px-1.5 font-mono text-[11px] tabular-nums"
-              data-testid="chat-traffic-count"
-            >
+            <Badge variant="secondary" className="font-mono text-[11px] tabular-nums" data-testid="chat-traffic-count">
               {filteredEntries.length === scopedEntries.length
                 ? filteredEntries.length
                 : `${filteredEntries.length}/${scopedEntries.length}`}
@@ -478,7 +474,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
             >
               <span
                 className={cn(
-                  "size-1.5 rounded-full",
+                  "size-2 rounded-full",
                   connState === "connected" ? "bg-emerald-500" : "animate-pulse bg-amber-500",
                 )}
               />
@@ -498,14 +494,14 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
           </Button>
         </div>
 
-        <div className="flex items-center rounded-md border bg-muted/30 p-0.5">
+        <div className="flex items-center rounded-md border bg-muted/30 p-1">
           <button
             type="button"
             onClick={() => setScope("session")}
             aria-pressed={scope === "session"}
             data-testid="chat-traffic-scope-session"
             className={cn(
-              "flex-1 rounded px-2 py-1 text-xs transition-colors",
+              "flex-1 rounded-sm px-2 py-1 text-xs transition-colors",
               scope === "session"
                 ? "bg-background font-medium text-foreground shadow-xs"
                 : "text-muted-foreground hover:text-foreground",
@@ -519,7 +515,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
             aria-pressed={scope === "all"}
             data-testid="chat-traffic-scope-all"
             className={cn(
-              "flex-1 rounded px-2 py-1 text-xs transition-colors",
+              "flex-1 rounded-sm px-2 py-1 text-xs transition-colors",
               scope === "all"
                 ? "bg-background font-medium text-foreground shadow-xs"
                 : "text-muted-foreground hover:text-foreground",
@@ -529,14 +525,14 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-2">
           <Select value={ownerFilter} onValueChange={setOwnerFilter}>
             <SelectTrigger
               size="sm"
               aria-label="Owner 筛选"
               title="按流量来源 owner 筛选（主 Agent / 子 Agent / web_fetch / bash 代理）"
               data-testid="chat-traffic-owner-filter"
-              className="h-8 w-[108px] shrink-0 text-xs"
+              className="w-27 shrink-0 text-xs"
             >
               <SelectValue placeholder="全部 Owner" />
             </SelectTrigger>
@@ -555,7 +551,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
               aria-label="流量来源筛选"
               title="按流量来源筛选（浏览器 / Agent / Repeater）"
               data-testid="chat-traffic-source-filter"
-              className="h-8 w-[104px] shrink-0 text-xs"
+              className="w-26 shrink-0 text-xs"
             >
               <SelectValue placeholder="全部来源" />
             </SelectTrigger>
@@ -567,15 +563,15 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
               ))}
             </SelectContent>
           </Select>
-          <div className="relative min-w-[120px] flex-1">
-            <Search className="pointer-events-none absolute top-1/2 left-2 size-3 -translate-y-1/2 text-muted-foreground" />
+          <div className="relative min-w-30 flex-1">
+            <Search className="pointer-events-none absolute top-1/2 left-2 size-icon -translate-y-1/2 text-muted-foreground" />
             <Input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="搜索 URL / Method / 来源"
               aria-label="搜索面板流量"
               data-testid="chat-traffic-search"
-              className="h-8 pl-7 text-xs"
+              className="h-control-sm pl-8 text-xs"
             />
           </div>
         </div>
@@ -590,7 +586,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
           data-testid="chat-traffic-list"
         >
           {filteredEntries.length === 0 ? (
-            <div className="flex h-full min-h-[150px] flex-col items-center justify-center gap-3 px-5 py-6 text-center">
+            <div className="flex h-full min-h-38 flex-col items-center justify-center gap-3 px-5 py-6 text-center">
               {scope === "session" && !sessionId ? (
                 <>
                   <p className="text-xs leading-relaxed text-muted-foreground" data-testid="chat-traffic-empty-draft">
@@ -642,7 +638,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
         </div>
         {filteredEntries.length > 0 ? (
           <div
-            className="flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t px-2.5 py-1.5 text-[11px] text-muted-foreground"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t px-3 py-2 text-[11px] text-muted-foreground"
             data-testid="chat-traffic-pagination"
           >
             <span className="font-mono tabular-nums" data-testid="chat-traffic-pagination-info">
@@ -658,9 +654,9 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
                 aria-label="上一页"
                 title="上一页"
                 data-testid="chat-traffic-page-prev"
-                className="h-6 gap-0.5 px-1.5 text-[11px]"
+                className="text-[11px]"
               >
-                <ChevronLeft className="size-3" aria-hidden="true" />
+                <ChevronLeft className="size-icon" aria-hidden="true" />
                 上一页
               </Button>
               <Button
@@ -672,10 +668,10 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
                 aria-label="下一页"
                 title="下一页"
                 data-testid="chat-traffic-page-next"
-                className="h-6 gap-0.5 px-1.5 text-[11px]"
+                className="text-[11px]"
               >
                 下一页
-                <ChevronRight className="size-3" aria-hidden="true" />
+                <ChevronRight className="size-icon" aria-hidden="true" />
               </Button>
             </div>
           </div>
@@ -684,13 +680,13 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
 
       {selectedId !== null ? (
         <div className="flex min-h-0 flex-1 flex-col bg-transparent" data-testid="chat-traffic-detail">
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b px-2.5 py-1.5">
-            <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px]">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2 text-[11px]">
               <span className="font-mono font-semibold">#{selectedId}</span>
               {detail ? (
                 <span
                   className={cn(
-                    "shrink-0 rounded border px-1.5 py-0.5 text-[10px] leading-none font-medium",
+                    "shrink-0 rounded-full border px-2 py-1 text-[10px] leading-none font-medium",
                     trafficSourceBadgeClass(detail.source),
                   )}
                   data-testid="chat-traffic-detail-source"
@@ -709,7 +705,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
               ) : null}
               {detail?.owner ? (
                 <span
-                  className="max-w-[120px] truncate rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-700 dark:text-sky-300"
+                  className="max-w-30 truncate rounded-full bg-sky-500/10 px-2 py-1 text-[10px] text-sky-700 dark:text-sky-300"
                   title={`owner: ${detail.owner}${detail.tab_id ? `\ntab_id: ${detail.tab_id}` : ""}`}
                   data-testid="chat-traffic-detail-owner"
                 >
@@ -718,7 +714,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
               ) : null}
               {detail?.tab_id ? (
                 <span
-                  className="max-w-[90px] truncate font-mono text-[10px] text-muted-foreground"
+                  className="max-w-23 truncate font-mono text-[10px] text-muted-foreground"
                   title={`tab_id: ${detail.tab_id}`}
                 >
                   tab:{detail.tab_id}
@@ -743,9 +739,9 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
                 }
                 onClick={() => void handleReplay()}
                 data-testid="chat-traffic-replay-btn"
-                className="h-6 gap-1 px-2 text-[11px]"
+                className="text-[11px]"
               >
-                {replaying ? <Loader2 className="size-3 animate-spin" /> : <Repeat className="size-3" />}
+                {replaying ? <Loader2 className="size-icon animate-spin" /> : <Repeat className="size-icon" />}
                 重放
               </Button>
               <Button
@@ -765,21 +761,21 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
 
           {detailLoading && !detail ? (
             <div className="flex items-center gap-2 p-4 text-xs text-muted-foreground" role="status">
-              <Loader2 className="size-3.5 animate-spin" />
+              <Loader2 className="size-icon animate-spin" />
               正在加载详情…
             </div>
           ) : detailError && !detail ? (
             <p className="p-3 text-xs text-destructive">{detailError}</p>
           ) : detail ? (
             <>
-              <div className="flex shrink-0 items-center gap-1 border-b bg-muted/15 px-2.5 py-1">
+              <div className="flex shrink-0 items-center gap-2 border-b bg-muted/15 px-3 py-1">
                 <button
                   type="button"
                   onClick={() => setTab("request")}
                   aria-pressed={tab === "request"}
                   data-testid="chat-traffic-tab-request"
                   className={cn(
-                    "rounded px-2 py-0.5 text-xs transition-colors",
+                    "rounded-sm px-2 py-1 text-xs transition-colors",
                     tab === "request"
                       ? "bg-background font-medium shadow-xs ring-1 ring-border"
                       : "text-muted-foreground",
@@ -793,7 +789,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
                   aria-pressed={tab === "response"}
                   data-testid="chat-traffic-tab-response"
                   className={cn(
-                    "rounded px-2 py-0.5 text-xs transition-colors",
+                    "rounded-sm px-2 py-1 text-xs transition-colors",
                     tab === "response"
                       ? "bg-background font-medium shadow-xs ring-1 ring-border"
                       : "text-muted-foreground",
@@ -804,12 +800,12 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
                 <CopyIconButton text={detail.url || detail.path} label="复制请求 URL" />
               </div>
 
-              <div className="scrollbar-thin min-h-0 flex-1 space-y-2.5 overflow-y-auto p-2.5">
+              <div className="scrollbar-thin min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
                 <TrafficVulnSection vulns={selectedVulns} currentTrafficId={selectedId} onOpenEntry={handleSelectRow} />
                 {replayInfo ? (
                   <div
                     className={cn(
-                      "rounded-lg border px-2.5 py-1.5 text-xs break-all",
+                      "rounded-md border px-3 py-2 text-xs break-all",
                       replayInfo.ok
                         ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
                         : "border-destructive/30 bg-destructive/5 text-destructive",
@@ -825,7 +821,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
                 {tab === "request" ? (
                   <>
                     <div
-                      className="rounded-lg border bg-muted/35 px-2 py-1.5 font-mono text-[11px] break-all"
+                      className="rounded-md border bg-muted/35 px-3 py-2 font-mono text-[11px] break-all"
                       data-testid="chat-traffic-start-line"
                     >
                       {detail.method} {detail.path || "/"} HTTP/1.1
@@ -848,7 +844,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
                 ) : (
                   <>
                     <div
-                      className="rounded-lg border bg-muted/35 px-2 py-1.5 font-mono text-xs"
+                      className="rounded-md border bg-muted/35 px-3 py-2 font-mono text-xs"
                       data-testid="chat-traffic-status-line"
                     >
                       {detail.status !== null ? (
@@ -861,7 +857,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
                       )}
                     </div>
                     {detail.state === "failed" ? (
-                      <p className="rounded-lg border border-destructive/30 bg-destructive/5 p-2 text-xs text-destructive">
+                      <p className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
                         {detail.error || "请求失败"}
                       </p>
                     ) : detail.state === "pending" ? (
@@ -895,7 +891,7 @@ export function ChatTrafficPanel({ sessionId, entries, connState, onClose, onSen
           data-testid="chat-traffic-open-full"
           className="inline-flex shrink-0 items-center gap-1 font-medium text-sky-600 hover:underline dark:text-sky-400"
         >
-          <ExternalLink className="size-3" />
+          <ExternalLink className="size-icon" />
           打开完整流量页
         </AppLink>
       </div>

@@ -75,6 +75,10 @@ pub struct AgentContext {
     pub last_context_tokens: Option<usize>,
     /// Permission rules + mode, consulted for every tool call by the execution pipeline.
     pub permissions: Arc<PermissionChecker>,
+    /// Run-scoped inline skill `allowed-tools` allow rules (BUG-02). Lives only on this
+    /// `AgentContext` (never in the shared `PermissionChecker` and never inherited by child
+    /// agents); cleared on run entry/exit and new user turns.
+    pub skill_allow_rules: Vec<crate::permissions::PermissionRule>,
     /// Resolves `Ask` permission decisions (default: non-interactive denial).
     pub prompter: Arc<dyn PermissionPrompter>,
     /// PreToolUse / PostToolUse / PostToolUseFailure hook runner.
@@ -261,6 +265,16 @@ impl AgentContext {
 
         let tasks = Arc::new(TaskRegistry::new());
         let initial_session_id = crate::session::new_session_id();
+        let session_dir = cfg
+            .session_dir
+            .clone()
+            .unwrap_or_else(crate::session::default_session_dir);
+        // BUG-53: per-session tool outputs/results live under `<session_dir>/tool-results/<sid>/`
+        // (not in the shared `~/.0xsy/tool-output` directory or `/tmp`) so session deletion and
+        // TTL sweeps can remove them. Falls back to the legacy directory only for invalid ids.
+        let session_tool_output_dir =
+            crate::session::session_tool_results_dir(&session_dir, &initial_session_id)
+                .unwrap_or_else(tool_output_dir);
         let tool_ctx = ToolContext {
             caller_id: Some("main".to_string()),
             session_id: Some(initial_session_id.clone()),
@@ -268,7 +282,7 @@ impl AgentContext {
             cwd: cfg.cwd.clone(),
             bash_timeout_ms: cfg.bash_timeout_ms,
             max_result_size_chars: cfg.max_result_size_chars,
-            tool_output_dir: tool_output_dir(),
+            tool_output_dir: session_tool_output_dir,
             parent_agent: None,
             parent_tool_use_id: None,
             subagent_event_tx: None,
@@ -295,6 +309,7 @@ impl AgentContext {
             model_limits: Arc::new(cfg.model_limits.clone()),
             last_context_tokens: None,
             permissions,
+            skill_allow_rules: Vec::new(),
             prompter,
             hooks,
             agents: Arc::new(AgentRegistry::new(&cfg.cwd)),
@@ -313,10 +328,7 @@ impl AgentContext {
             wait_background_on_end: cfg.wait_background_on_end,
             session_id: initial_session_id,
             caller_id: "main".to_string(),
-            session_dir: cfg
-                .session_dir
-                .clone()
-                .unwrap_or_else(crate::session::default_session_dir),
+            session_dir: session_dir.clone(),
             coordinator_mode: cfg.coordinator_mode,
             engagement_mode: cfg.engagement_mode,
             output_schema: None,
@@ -340,6 +352,11 @@ impl AgentContext {
     pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
         self.session_id = session_id.into();
         self.tool_ctx.session_id = Some(self.session_id.clone());
+        // Keep the per-session tool-results directory aligned with the pinned session id
+        // (BUG-53); invalid ids keep the previous directory.
+        if let Some(dir) = crate::session::session_tool_results_dir(&self.session_dir, &self.session_id) {
+            self.tool_ctx.tool_output_dir = dir;
+        }
         self
     }
 
@@ -361,6 +378,7 @@ impl AgentContext {
         ToolExecutionEnv {
             tool_ctx,
             permissions: Arc::clone(&self.permissions),
+            skill_allow_rules: Arc::new(self.skill_allow_rules.clone()),
             prompter: Arc::clone(&self.prompter),
             hooks: Arc::clone(&self.hooks),
         }
@@ -512,6 +530,8 @@ impl AgentContext {
 
     /// [`AgentContext::begin_user_turn`] with explicit message content.
     pub fn begin_user_turn_content(&mut self, content: MessageContentParam) {
+        // A new user turn never inherits an earlier turn's inline skill `allowed-tools`.
+        self.skill_allow_rules.clear();
         // Complete any dangling `tool_use` blocks first: a failed round can leave the history
         // ending in an assistant message whose tool calls never got results. Without this the
         // next request is rejected by the API.
@@ -541,6 +561,10 @@ impl AgentContext {
     /// (moving the meta message off index 0 and merging it into the trailing user message,
     /// see `providers::normalize_request_messages`) so the API request never starts with two
     /// consecutive `user` messages and the volatile date does not break the cached prefix.
+    /// Both providers (Anthropic in `providers/llm.rs`, OpenAI in `providers/openai.rs`) call
+    /// that helper immediately before building the wire request; token estimation and
+    /// compaction operate on `self.messages` (which never contains the meta message), so no
+    /// consumer other than the provider normalization point sees meta at index 0.
     /// `self.messages` itself is left untouched, so the meta message is never persisted or
     /// replayed twice.
     pub fn request_messages(&self) -> Vec<MessageParam> {
@@ -735,6 +759,70 @@ mod tests {
     }
 
     #[test]
+    fn request_messages_are_wire_normalized_without_invalid_roles_or_leading_date() {
+        let ctx_dir = TempDir::new("request-messages-normalize");
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(crate::tools::BashTool::new()));
+        let mut ctx = AgentContext::from_config(&cfg_for(ctx_dir.path()), Arc::new(NoopProvider), Arc::new(registry));
+        ctx.user_context = UserContext::date_only("2026-12-21");
+        ctx.push_user_message("hello");
+
+        // Both real providers (Anthropic in providers/llm.rs and OpenAI in providers/openai.rs)
+        // run `normalize_request_messages` on the wire payload built from `request_messages()`.
+        // The raw prepend stays an internal representation (history itself is never mutated);
+        // normalizing moves the volatile meta reminder off index 0 so the request starts with
+        // the real user prompt, never has consecutive user messages, and keeps the prompt-cache
+        // prefix free of the date.
+        let normalized = crate::providers::normalize_request_messages(&ctx.request_messages());
+        assert_eq!(normalized.len(), 1, "{normalized:?}");
+        assert_eq!(normalized[0].kind(), "user");
+        let content = normalized[0].content().unwrap();
+        let MessageContentParam::Text(text) = content.as_ref() else {
+            panic!("merged user message must be text");
+        };
+        assert!(text.starts_with("hello\n\n<system-reminder>"), "{text}");
+        assert!(text.contains("Today's date is 2026-12-21."), "{text}");
+
+        // History still stores only the real prompt.
+        assert_eq!(ctx.messages.len(), 1);
+        assert_eq!(ctx.messages[0].content().unwrap().as_ref(), &MessageContentParam::Text("hello".into()));
+    }
+
+    #[test]
+    fn request_messages_normalize_keeps_tool_result_blocks_first() {
+        let ctx_dir = TempDir::new("request-messages-tool-result");
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(crate::tools::BashTool::new()));
+        let mut ctx = AgentContext::from_config(&cfg_for(ctx_dir.path()), Arc::new(NoopProvider), Arc::new(registry));
+        ctx.user_context = UserContext::date_only("2026-12-21");
+        ctx.messages.push(MessageParam::user("do it"));
+        let assistant: MessageParam = serde_json::from_value(serde_json::json!({
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": "bash", "input": {}}]
+        }))
+        .unwrap();
+        ctx.messages.push(assistant);
+        let tool_result: MessageParam = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]
+        }))
+        .unwrap();
+        ctx.messages.push(tool_result);
+
+        let normalized = crate::providers::normalize_request_messages(&ctx.request_messages());
+        let roles: Vec<&str> = normalized.iter().map(MessageParam::kind).collect();
+        assert_eq!(roles, vec!["user", "assistant", "user"]);
+        let last = serde_json::to_value(&normalized[2]).unwrap();
+        let blocks = last["content"].as_array().expect("blocks");
+        assert_eq!(blocks[0]["type"], "tool_result", "{blocks:?}");
+        assert_eq!(blocks.last().unwrap()["type"], "text", "{blocks:?}");
+        assert!(
+            blocks.last().unwrap()["text"].as_str().unwrap().contains("Today's date is 2026-12-21."),
+            "{blocks:?}"
+        );
+    }
+
+    #[test]
     fn from_config_loads_agents_and_execution_env_attaches_parent_snapshot() {
         let dir = TempDir::new("agents");
         std::fs::create_dir_all(dir.path().join(".0xsy").join("agents")).unwrap();
@@ -913,6 +1001,11 @@ mod tests {
         assert!(!one.session_id.is_empty());
         assert_ne!(one.session_id, two.session_id, "each new context gets a fresh session id");
         assert_eq!(one.session_dir, session_dir, "configured session_dir is used");
+        assert_eq!(
+            one.tool_ctx.tool_output_dir,
+            crate::session::session_tool_results_dir(&session_dir, &one.session_id).unwrap(),
+            "tool outputs are session-scoped under <session_dir>/tool-results/<sid>"
+        );
 
         // Without a configured dir the default `~/.0xsy/sessions` (or OXSY_HOME override) applies.
         let default_ctx = AgentContext::from_config(
@@ -936,6 +1029,11 @@ mod tests {
             resumed.execution_env().tool_ctx.session_id.as_deref(),
             Some("existing-session"),
             "execution_env must expose the resumed session id to tools"
+        );
+        assert_eq!(
+            resumed.tool_ctx.tool_output_dir,
+            crate::session::session_tool_results_dir(&session_dir, "existing-session").unwrap(),
+            "with_session_id re-points the per-session tool output directory"
         );
     }
 

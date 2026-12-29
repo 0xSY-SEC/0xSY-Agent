@@ -45,8 +45,10 @@ import {
   type TrafficListResponse,
   type TrafficSourceFilter,
   type TrafficStreamEvent,
+  type TrafficStreamParams,
   type TrafficSummary,
   trafficBodyBytes,
+  trafficEntryScope,
   trafficSourceMatchesQuery,
   upsertTrafficSummaries,
 } from "@/lib/traffic";
@@ -125,6 +127,10 @@ export function TrafficPage() {
   }, [urlEntryParam]);
 
   const [entries, setEntries] = React.useState<TrafficSummary[]>([]);
+  // Latest list snapshot for resolving the ownership scope of a selected entry without
+  // re-creating callbacks that only receive an id.
+  const entriesScopeRef = React.useRef<TrafficSummary[]>(entries);
+  entriesScopeRef.current = entries;
   const [initialLoading, setInitialLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [connectionState, setConnectionState] = React.useState<TrafficConnectionState>("connecting");
@@ -177,7 +183,7 @@ export function TrafficPage() {
   const ownerFilterRef = React.useRef("all");
   const sourceFilterRef = React.useRef<TrafficSourceFilter>("all");
   const lastUrlSessionRef = React.useRef(urlEntryId !== null ? "" : initialUrlSession);
-  /** `?entry=` id already selected via the deep link (history.replaceState does not update it). */
+  /** Last `?entry=` id applied to the selection (the address bar and `useSearchParams` may lag). */
   const entryHandledRef = React.useRef<number | null>(null);
   const pendingEventsRef = React.useRef<TrafficStreamEvent[]>([]);
   const selectedIdRef = React.useRef<number | null>(null);
@@ -200,13 +206,20 @@ export function TrafficPage() {
     return `${sessionFilterRef.current}\u0000${ownerFilterRef.current}\u0000${sourceFilterRef.current}\u0000${projectValue}\u0000${activeProject ?? ""}`;
   }, []);
 
-  /** Server query params for the current project scope (`unassigned=true` takes precedence). */
-  const currentProjectQuery = React.useCallback((): { project_id?: string; unassigned?: boolean } => {
-    const projectValue = projectFilterRef.current;
-    if (isUnassignedFilter(projectValue)) return { unassigned: true };
-    const activeProject = resolveProjectFilterId(projectValue, activeProjectIdRef.current) ?? undefined;
-    return activeProject ? { project_id: activeProject } : {};
-  }, []);
+  /** Server-side filter params shared by the snapshot fetch and the SSE stream subscription. */
+  const streamScopeParams = React.useMemo<TrafficStreamParams>(() => {
+    const params: TrafficStreamParams = {};
+    if (sessionFilter !== "all") params.session_id = sessionFilter;
+    if (ownerFilter !== "all") params.owner = ownerFilter;
+    if (sourceFilter !== "all") params.source = sourceFilter;
+    if (isUnassignedFilter(projectFilter)) {
+      params.unassigned = true;
+    } else {
+      const scopedProject = resolveProjectFilterId(projectFilter, activeProjectId);
+      if (scopedProject) params.project_id = scopedProject;
+    }
+    return params;
+  }, [activeProjectId, ownerFilter, projectFilter, sessionFilter, sourceFilter]);
 
   const logLiveEvent = React.useCallback((item: { clear?: boolean; entry?: TrafficSummary }) => {
     liveLogRef.current.push({ seq: ++liveSeqRef.current, ...item });
@@ -300,7 +313,10 @@ export function TrafficPage() {
     const seq = ++detailSeqRef.current;
 
     try {
-      const data = await fetchTrafficDetail(id, controller.signal);
+      // Scope the detail request to the entry's own project/session (backend enforces ownership).
+      const summary = entriesScopeRef.current.find((e) => e.id === id);
+      const scope = summary ? trafficEntryScope(summary) : undefined;
+      const data = await fetchTrafficDetail(id, controller.signal, scope);
       if (seq !== detailSeqRef.current || controller.signal.aborted) return;
       cacheDetail(detailCacheRef.current, data);
       if (selectedIdRef.current === id) {
@@ -343,13 +359,24 @@ export function TrafficPage() {
     if (opts?.clearCache) detailCacheRef.current.clear();
   }, []);
 
-  /** Drop `?entry=` from the live URL (without triggering a Next navigation). */
-  const clearEntryParam = React.useCallback(() => {
-    entryHandledRef.current = null;
+  /**
+   * Keep `?entry=<id>` in the live URL in sync with the current selection (without triggering a
+   * Next navigation). Deep links therefore survive refresh / sharing, manual row selections
+   * replace the param, and `null` removes it when the detail is explicitly closed or scoped out.
+   */
+  const syncEntryParam = React.useCallback((id: number | null) => {
+    entryHandledRef.current = id;
     try {
       const url = new URL(window.location.href);
-      if (!url.searchParams.has("entry")) return;
-      url.searchParams.delete("entry");
+      const currentRaw = url.searchParams.get("entry");
+      if (id === null) {
+        if (currentRaw === null) return;
+        url.searchParams.delete("entry");
+      } else {
+        const nextRaw = String(id);
+        if (currentRaw === nextRaw) return;
+        url.searchParams.set("entry", nextRaw);
+      }
       const next = `${url.pathname}${url.search}${url.hash}`;
       const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
       if (next !== current) window.history.replaceState(window.history.state, "", next);
@@ -409,7 +436,7 @@ export function TrafficPage() {
         setLoadError(null);
         snapshotOkRef.current = true;
         clearSelectedDetail({ clearCache: true });
-        clearEntryParam();
+        syncEntryParam(null);
         return;
       }
 
@@ -428,7 +455,7 @@ export function TrafficPage() {
         }
       }
     },
-    [clearEntryParam, clearSelectedDetail, collectStreamEvents, scheduleSelectedDetailRefresh],
+    [clearSelectedDetail, collectStreamEvents, scheduleSelectedDetailRefresh, syncEntryParam],
   );
 
   // Supplement session filter options from browser pool instances (best-effort, once on mount).
@@ -444,8 +471,17 @@ export function TrafficPage() {
     return () => controller.abort();
   }, []);
 
-  // Initial REST snapshot + native EventSource stream (with reconnect resync).
+  // Initial REST snapshot + native EventSource stream (with reconnect resync). Re-runs whenever
+  // the server-side scope changes so the stream is rebuilt with the same filter params.
   React.useEffect(() => {
+    setConnectionState("connecting");
+    // New scope: drop any buffered replay frames from the previous scope.
+    if (pendingEventsRef.current.length > 0) {
+      pendingEventsRef.current = [];
+      setBufferedCount(0);
+    }
+    liveSeqRef.current = 0;
+    liveLogRef.current = [];
     let disposed = false;
     let openedOnce = false;
     let sawError = false;
@@ -454,16 +490,7 @@ export function TrafficPage() {
       const scopeKey = currentScopeKey();
       const sinceSeq = liveSeqRef.current;
       try {
-        const activeSession = sessionFilterRef.current !== "all" ? sessionFilterRef.current : undefined;
-        const activeOwner = ownerFilterRef.current !== "all" ? ownerFilterRef.current : undefined;
-        const activeSource = sourceFilterRef.current !== "all" ? sourceFilterRef.current : undefined;
-        const data = await fetchTraffic({
-          limit: INITIAL_LIMIT,
-          session_id: activeSession,
-          ...currentProjectQuery(),
-          owner: activeOwner,
-          source: activeSource,
-        });
+        const data = await fetchTraffic({ limit: INITIAL_LIMIT, ...streamScopeParams });
         if (disposed || currentScopeKey() !== scopeKey) return;
         applySnapshotData(data, sinceSeq);
       } catch (error) {
@@ -482,38 +509,48 @@ export function TrafficPage() {
 
     void loadSnapshot(false);
 
-    const disposeStream = openTrafficStream({
-      onOpen: () => {
-        if (disposed) return;
-        setConnectionState("connected");
-        // Resync after any reconnect (or first open when the initial snapshot failed / is pending).
-        if (openedOnce || sawError || !snapshotOkRef.current) void loadSnapshot(true);
-        openedOnce = true;
-        sawError = false;
+    const disposeStream = openTrafficStream(
+      {
+        onOpen: () => {
+          if (disposed) return;
+          setConnectionState("connected");
+          // Resync after any reconnect (or first open when the initial snapshot failed / is pending).
+          if (openedOnce || sawError || !snapshotOkRef.current) void loadSnapshot(true);
+          openedOnce = true;
+          sawError = false;
+        },
+        onError: () => {
+          if (disposed) return;
+          sawError = true;
+          setConnectionState("reconnecting");
+        },
+        onEvent: (event) => {
+          if (disposed) return;
+          if (pausedRef.current) {
+            // Log the frame (scope-filtered) even though visible state stays frozen, so a
+            // reconnect snapshot + replay supersedes it instead of letting a later resume
+            // resurrect entries cleared while disconnected.
+            collectStreamEvents([event], true);
+            pendingEventsRef.current.push(event);
+            setBufferedCount(pendingEventsRef.current.length);
+            return;
+          }
+          applyStreamEvents([event]);
+        },
       },
-      onError: () => {
-        if (disposed) return;
-        sawError = true;
-        setConnectionState("reconnecting");
-      },
-      onEvent: (event) => {
-        if (disposed) return;
-        if (pausedRef.current) {
-          // Log the frame (scope-filtered) even though visible state stays frozen, so a
-          // reconnect snapshot + replay supersedes it instead of letting a later resume
-          // resurrect entries cleared while disconnected.
-          collectStreamEvents([event], true);
-          pendingEventsRef.current.push(event);
-          setBufferedCount(pendingEventsRef.current.length);
-          return;
-        }
-        applyStreamEvents([event]);
-      },
-    });
+      streamScopeParams,
+    );
 
     return () => {
       disposed = true;
       disposeStream();
+    };
+  }, [applySnapshotData, applyStreamEvents, collectStreamEvents, currentScopeKey, streamScopeParams]);
+
+  // Abort in-flight detail work only when leaving the page; the snapshot/stream effect above
+  // intentionally re-runs on filter changes without disturbing the selected detail pane.
+  React.useEffect(() => {
+    return () => {
       detailAbortRef.current?.abort();
       detailSeqRef.current += 1;
       if (detailRefreshTimerRef.current !== null) {
@@ -521,7 +558,7 @@ export function TrafficPage() {
         detailRefreshTimerRef.current = null;
       }
     };
-  }, [applySnapshotData, applyStreamEvents, collectStreamEvents, currentProjectQuery, currentScopeKey]);
+  }, []);
 
   const handleSelect = React.useCallback(
     (id: number) => {
@@ -540,15 +577,16 @@ export function TrafficPage() {
         setDetailError(null);
       }
       setDetailLoading(true);
+      syncEntryParam(id);
       void fetchDetailIntoState(id, Boolean(cached));
     },
-    [fetchDetailIntoState],
+    [fetchDetailIntoState, syncEntryParam],
   );
 
   const handleCloseDetail = React.useCallback(() => {
     clearSelectedDetail();
-    clearEntryParam();
-  }, [clearEntryParam, clearSelectedDetail]);
+    syncEntryParam(null);
+  }, [clearSelectedDetail, syncEntryParam]);
 
   const handleTogglePause = React.useCallback(() => {
     if (!pausedRef.current) {
@@ -568,7 +606,8 @@ export function TrafficPage() {
     if (clearing) return;
     setClearing(true);
     try {
-      await clearTraffic();
+      // The confirmation dialog promises a global clear that ignores current filters (BUG-08).
+      await clearTraffic({ all: true });
       // Record the clear in the live log so an in-flight snapshot cannot resurrect cleared rows.
       logLiveEvent({ clear: true });
       pendingEventsRef.current = [];
@@ -582,7 +621,7 @@ export function TrafficPage() {
       setLoadError(null);
       snapshotOkRef.current = true;
       clearSelectedDetail({ clearCache: true });
-      clearEntryParam();
+      syncEntryParam(null);
       setClearDialogOpen(false);
       toast.success("已清空流量记录");
     } catch (error) {
@@ -594,7 +633,7 @@ export function TrafficPage() {
     } finally {
       setClearing(false);
     }
-  }, [clearEntryParam, clearSelectedDetail, clearing, logLiveEvent]);
+  }, [clearSelectedDetail, clearing, logLiveEvent, syncEntryParam]);
 
   const handleToggleSort = React.useCallback(
     (key: TrafficSortKey) => {
@@ -609,45 +648,17 @@ export function TrafficPage() {
     [sortKey],
   );
 
-  /** Refetch the snapshot for the current session/owner/project scope and replace the list. */
-  const refetchScopeSnapshot = React.useCallback(
-    async (errorTitle: string) => {
-      const scopeKey = currentScopeKey();
-      const sinceSeq = liveSeqRef.current;
-      const activeSession = sessionFilterRef.current !== "all" ? sessionFilterRef.current : undefined;
-      const activeOwner = ownerFilterRef.current !== "all" ? ownerFilterRef.current : undefined;
-      const activeSource = sourceFilterRef.current !== "all" ? sourceFilterRef.current : undefined;
-      try {
-        const data = await fetchTraffic({
-          limit: INITIAL_LIMIT,
-          session_id: activeSession,
-          ...currentProjectQuery(),
-          owner: activeOwner,
-          source: activeSource,
-        });
-        if (currentScopeKey() !== scopeKey) return;
-        applySnapshotData(data, sinceSeq);
-      } catch (error) {
-        if (currentScopeKey() !== scopeKey || isAbortError(error)) return;
-        const message = errorMessage(error);
-        setLoadError(message);
-        toast.error(errorTitle, { description: message });
-      }
-    },
-    [applySnapshotData, currentProjectQuery, currentScopeKey],
-  );
-
   const handleSessionFilterChange = React.useCallback(
     (value: string) => {
       sessionFilterRef.current = value;
       setSessionFilter(value);
-      // Drop out-of-scope rows immediately (keeps the count badge honest); the snapshot replaces them.
+      // Drop out-of-scope rows immediately (keeps the count badge honest); the scoped main
+      // effect rebuilds the stream and loads the matching snapshot.
       setEntries((prev) => (value === "all" ? prev : prev.filter((entry) => entry.session_id === value)));
       clearSelectedDetail();
-      clearEntryParam();
-      void refetchScopeSnapshot("切换会话失败");
+      syncEntryParam(null);
     },
-    [clearEntryParam, clearSelectedDetail, refetchScopeSnapshot],
+    [clearSelectedDetail, syncEntryParam],
   );
 
   const handleOwnerFilterChange = React.useCallback(
@@ -656,10 +667,9 @@ export function TrafficPage() {
       setOwnerFilter(value);
       setEntries((prev) => (value === "all" ? prev : prev.filter((entry) => entry.owner === value)));
       clearSelectedDetail();
-      clearEntryParam();
-      void refetchScopeSnapshot("切换来源失败");
+      syncEntryParam(null);
     },
-    [clearEntryParam, clearSelectedDetail, refetchScopeSnapshot],
+    [clearSelectedDetail, syncEntryParam],
   );
 
   const handleSourceFilterChange = React.useCallback(
@@ -670,13 +680,13 @@ export function TrafficPage() {
         value === "all" ? prev : prev.filter((entry) => normalizeTrafficSource(entry.source) === value),
       );
       clearSelectedDetail();
-      clearEntryParam();
-      void refetchScopeSnapshot("切换流量来源失败");
+      syncEntryParam(null);
     },
-    [clearEntryParam, clearSelectedDetail, refetchScopeSnapshot],
+    [clearSelectedDetail, syncEntryParam],
   );
 
-  // Project scope change: drop entries outside the new scope, clear the selection, and refetch.
+  // Project scope change: drop entries outside the new scope and clear the selection; the scoped
+  // main effect rebuilds the stream and refetches the snapshot under the new project.
   const handleProjectFilterChange = React.useCallback(
     (value: string, opts?: { keepSelection?: boolean }) => {
       projectFilterRef.current = value;
@@ -688,15 +698,14 @@ export function TrafficPage() {
       );
       if (!opts?.keepSelection) {
         clearSelectedDetail({ clearCache: true });
-        clearEntryParam();
+        syncEntryParam(null);
       }
-      void refetchScopeSnapshot("切换项目失败");
     },
-    [clearEntryParam, clearSelectedDetail, refetchScopeSnapshot],
+    [clearSelectedDetail, syncEntryParam],
   );
 
-  // Follow sidebar project switches while the filter token is «当前项目»: refetch the snapshot
-  // under the new project (the SSE connection itself stays open and is filtered client-side).
+  // Follow sidebar project switches while the filter token is «当前项目»: the scoped stream effect
+  // rebuilds the SSE connection and snapshot under the new project.
   const prevActiveProjectRef = React.useRef(activeProjectId);
   React.useEffect(() => {
     const previous = prevActiveProjectRef.current;
@@ -705,7 +714,13 @@ export function TrafficPage() {
     if (projectFilterRef.current !== PROJECT_FILTER_ACTIVE) return;
     // The store resolves the active project asynchronously on a cold page load: keep a
     // `?entry=` deep-link selection made before that resolution completed.
-    const keepSelection = previous === null && entryHandledRef.current !== null;
+    let hasEntryParam = false;
+    try {
+      hasEntryParam = new URL(window.location.href).searchParams.has("entry");
+    } catch {
+      // History API unavailable — ignore.
+    }
+    const keepSelection = previous === null && (entryHandledRef.current !== null || hasEntryParam);
     handleProjectFilterChange(PROJECT_FILTER_ACTIVE, { keepSelection });
   }, [activeProjectId, handleProjectFilterChange]);
 
@@ -886,7 +901,7 @@ export function TrafficPage() {
 
       {loadError ? (
         <div
-          className="shrink-0 border-b border-amber-500/25 bg-amber-500/10 px-4 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+          className="shrink-0 border-b border-amber-500/25 bg-amber-500/10 px-4 py-2 text-xs text-amber-700 dark:text-amber-300"
           role="status"
           data-testid="traffic-load-warning"
         >
@@ -950,7 +965,7 @@ export function TrafficPage() {
         <DialogContent data-testid="traffic-clear-dialog" showCloseButton={false} className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-base">
-              <Trash2 className="size-4 text-destructive" aria-hidden="true" />
+              <Trash2 className="size-icon text-destructive" aria-hidden="true" />
               清空全部流量？
             </DialogTitle>
             <DialogDescription className="space-y-2 text-xs leading-relaxed">
@@ -975,7 +990,7 @@ export function TrafficPage() {
               onClick={() => setClearDialogOpen(false)}
               disabled={clearing}
               data-testid="traffic-clear-cancel"
-              className="h-8 text-xs"
+              className="h-control-sm text-xs"
             >
               取消
             </Button>
@@ -986,9 +1001,9 @@ export function TrafficPage() {
               onClick={() => void handleClear()}
               disabled={clearing}
               data-testid="traffic-clear-confirm"
-              className="h-8 gap-1.5 text-xs"
+              className="h-control-sm gap-2 text-xs"
             >
-              {clearing ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
+              {clearing ? <Loader2 className="size-icon animate-spin" /> : <Trash2 className="size-icon" />}
               {clearing ? "清空中…" : "确认清空"}
             </Button>
           </DialogFooter>

@@ -150,20 +150,16 @@ export function TrafficToolbar({
         : "全部项目";
 
   return (
-    <div className="shrink-0 space-y-2.5 border-b bg-background px-3 py-2.5 sm:px-4" data-testid="traffic-toolbar">
+    <div className="shrink-0 space-y-3 border-b bg-background px-3 py-3 sm:px-4" data-testid="traffic-toolbar">
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-3">
           <div className="flex items-center gap-2">
             <h1 className="text-base font-semibold tracking-tight">流量</h1>
-            <Badge
-              variant="secondary"
-              className="h-5 rounded-md px-1.5 font-mono text-[11px] tabular-nums"
-              data-testid="traffic-count-badge"
-            >
+            <Badge variant="secondary" className="font-mono text-[11px] tabular-nums" data-testid="traffic-count-badge">
               {filteredCount === totalCount ? totalCount : `${filteredCount}/${totalCount}`}
             </Badge>
           </div>
-          <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground" title={liveLabel}>
+          <span className="inline-flex items-center gap-2 text-xs text-muted-foreground" title={liveLabel}>
             <span
               className={cn(
                 "size-2 rounded-full",
@@ -218,7 +214,7 @@ export function TrafficToolbar({
               "SSE 已连接"
             ) : connectionState === "reconnecting" ? (
               <>
-                <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                <Loader2 className="size-icon animate-spin" aria-hidden="true" />
                 重连中…
               </>
             ) : (
@@ -226,7 +222,7 @@ export function TrafficToolbar({
             )}
           </span>
 
-          <span className="mx-0.5 hidden h-4 w-px bg-border sm:inline-block" aria-hidden="true" />
+          <span className="hidden h-4 w-px bg-border sm:inline-block" aria-hidden="true" />
 
           <Button
             type="button"
@@ -237,9 +233,9 @@ export function TrafficToolbar({
             aria-label={paused ? "继续实时" : "暂停实时"}
             title={paused ? "继续接收并应用实时流量更新" : "暂停实时更新（期间的新事件会先缓存）"}
             data-testid="traffic-pause-toggle"
-            className="h-8 gap-1.5 text-xs"
+            className="h-control-sm gap-2 text-xs"
           >
-            {paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+            {paused ? <Play className="size-icon" /> : <Pause className="size-icon" />}
             {paused ? "继续实时" : "暂停实时"}
           </Button>
 
@@ -254,14 +250,14 @@ export function TrafficToolbar({
           ) : null}
 
           {hasSessionFilter ? (
-            <Button asChild variant="outline" size="sm" className="h-8 gap-1.5 text-xs">
+            <Button asChild variant="outline" size="sm" className="h-control-sm gap-2 text-xs">
               <a
                 href={sessionHarUrl}
                 download={`traffic-session-${safeSessionSegment}.har`}
                 data-testid="traffic-export-har-session"
                 title={`仅导出当前会话（session_id: ${sessionFilter}）的 HAR，范围：${projectScopeHint}，不包含其它会话流量`}
               >
-                <Download className="size-3.5" />
+                <Download className="size-icon" />
                 导出当前会话 HAR
               </a>
             </Button>
@@ -273,21 +269,21 @@ export function TrafficToolbar({
               disabled
               data-testid="traffic-export-har-session"
               title="请先选择会话（session_id）后再导出当前会话 HAR"
-              className="h-8 gap-1.5 text-xs"
+              className="h-control-sm gap-2 text-xs"
             >
-              <Download className="size-3.5" />
+              <Download className="size-icon" />
               导出当前会话 HAR
             </Button>
           )}
 
-          <Button asChild variant="outline" size="sm" className="h-8 gap-1.5 text-xs">
+          <Button asChild variant="outline" size="sm" className="h-control-sm gap-2 text-xs">
             <a
               href={filterHarUrl}
               download={filterHarFilename}
               data-testid="traffic-export-har-filter"
               title={`按当前筛选导出 HAR（项目 / 方法 / 会话 / Owner / 来源 / 搜索；项目范围：${projectScopeHint}${hasBackendFilter ? "" : "；当前无筛选，等同全部流量"}）；状态类别与隐藏静态资源仅在本页生效，不包含在导出中`}
             >
-              <Download className="size-3.5" />
+              <Download className="size-icon" />
               导出当前筛选 HAR
             </a>
           </Button>
@@ -300,9 +296,9 @@ export function TrafficToolbar({
             disabled={clearing}
             title="清空所有会话的流量与重放记录（需要确认）"
             data-testid="traffic-clear"
-            className="h-8 gap-1.5 text-xs text-muted-foreground hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
+            className="h-control-sm gap-2 text-xs text-muted-foreground hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
           >
-            {clearing ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
+            {clearing ? <Loader2 className="size-icon animate-spin" /> : <Trash2 className="size-icon" />}
             清空
           </Button>
         </div>
@@ -319,7 +315,7 @@ export function TrafficToolbar({
 
         <div className="relative min-w-[160px] flex-1 sm:max-w-xs sm:flex-none sm:w-64">
           <Search
-            className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+            className="pointer-events-none absolute top-1/2 left-3 size-icon -translate-y-1/2 text-muted-foreground"
             aria-hidden="true"
           />
           <Input
@@ -328,7 +324,7 @@ export function TrafficToolbar({
             placeholder="搜索 URL / Path / Method / 来源…"
             aria-label="搜索流量"
             data-testid="traffic-search"
-            className="h-8 pl-8 text-xs"
+            className="h-control-sm pl-8 text-xs"
           />
         </div>
 
@@ -338,7 +334,7 @@ export function TrafficToolbar({
             aria-label="方法筛选"
             title="按 HTTP 方法筛选"
             data-testid="traffic-method-filter"
-            className="h-8 w-[116px] text-xs"
+            className="h-control-sm w-[116px] text-xs"
           >
             <SelectValue placeholder="全部方法" />
           </SelectTrigger>
@@ -358,7 +354,7 @@ export function TrafficToolbar({
             aria-label="状态筛选"
             title="按状态码类别筛选"
             data-testid="traffic-status-filter"
-            className="h-8 w-[108px] text-xs"
+            className="h-control-sm w-[108px] text-xs"
           >
             <SelectValue placeholder="全部状态" />
           </SelectTrigger>
@@ -378,7 +374,7 @@ export function TrafficToolbar({
             aria-label="会话筛选"
             title="按会话筛选（session_id；含浏览器实例与 Agent 流量）"
             data-testid="traffic-session-filter"
-            className="h-8 w-[156px] font-mono text-xs"
+            className="h-control-sm w-[156px] font-mono text-xs"
           >
             <SelectValue placeholder="全部会话" />
           </SelectTrigger>
@@ -398,7 +394,7 @@ export function TrafficToolbar({
             aria-label="Owner 筛选"
             title="按流量来源 owner 筛选（主 Agent / 子 Agent / web_fetch / bash 代理）"
             data-testid="traffic-owner-filter"
-            className="h-8 w-[132px] text-xs"
+            className="h-control-sm w-[132px] text-xs"
           >
             <SelectValue placeholder="全部 Owner" />
           </SelectTrigger>
@@ -418,7 +414,7 @@ export function TrafficToolbar({
             aria-label="流量来源筛选"
             title="按流量来源筛选（浏览器 / Agent / Repeater）"
             data-testid="traffic-source-filter"
-            className="h-8 w-[124px] text-xs"
+            className="h-control-sm w-[124px] text-xs"
           >
             <SelectValue placeholder="全部来源" />
           </SelectTrigger>
@@ -437,7 +433,7 @@ export function TrafficToolbar({
             aria-label="漏洞结论筛选"
             title="按 AI 漏洞标注结论筛选（未测试 = 没有关联漏洞记录）"
             data-testid="traffic-vuln-filter"
-            className="h-8 w-[124px] text-xs"
+            className="h-control-sm w-[124px] text-xs"
           >
             <SelectValue placeholder="全部结论" />
           </SelectTrigger>
@@ -457,7 +453,7 @@ export function TrafficToolbar({
             aria-label="漏洞类型筛选"
             title="按 AI 漏洞标注类型筛选"
             data-testid="traffic-vuln-category-filter"
-            className="h-8 w-[136px] text-xs"
+            className="h-control-sm w-[136px] text-xs"
           >
             <SelectValue placeholder="全部类型" />
           </SelectTrigger>
@@ -472,7 +468,7 @@ export function TrafficToolbar({
         </Select>
 
         <div
-          className="flex items-center gap-2 rounded-md px-1 py-1"
+          className="flex items-center gap-2 rounded-sm px-1 py-1"
           title="隐藏图片、样式、字体、媒体及静态扩展名请求"
         >
           <Switch

@@ -548,6 +548,7 @@ mod tests {
                 traffic: None,
             },
             permissions: Arc::new(PermissionChecker::new(PermissionMode::BypassPermissions, &PermissionSettings::default())),
+            skill_allow_rules: Arc::new(Vec::new()),
             prompter: Arc::new(DenyPrompter),
             hooks: Arc::new(HookRunner::disabled()),
         }

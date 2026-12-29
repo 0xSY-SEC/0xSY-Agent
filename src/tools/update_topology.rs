@@ -4,9 +4,9 @@
 //! Any agent (including subagents) may add/update the title, nodes and edges; only the main
 //! agent may clear the graph or remove entries. The tool merges the model-supplied nodes/edges
 //! into the persisted session topology under a per-session lock, emits
-//! [`AgentEvent::TopologyUpdate`] on the current run's event channel (the Web runner persists it
-//! and publishes a `topology` session SSE event), and echoes a compact node/edge summary back to
-//! the model.
+//! [`AgentEvent::TopologyUpdate`] on the current run's event channel (the Web runner merges the
+//! snapshot into the persisted graph under the same lock and publishes a `topology` session SSE
+//! event), and echoes a compact node/edge summary back to the model.
 
 use crate::core::events::AgentEvent;
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
@@ -319,23 +319,66 @@ impl Tool for UpdateTopologyTool {
         })
     }
 
-    /// Any input carrying topology mutation fields writes the persisted session topology, so
-    /// Plan mode must gate it like any other write. Inputs without any mutation field are
-    /// rejected by `parse_topology_input` before any state change.
+    /// Any input carrying an effective topology mutation writes the persisted session
+    /// topology, so Plan mode must gate it like any other write. This mirrors
+    /// `parse_topology_input`'s action semantics rather than mere key presence: `clear: false`,
+    /// empty arrays and malformed fields are no-ops (or rejected before any write) and count
+    /// as read-only; `clear: true`, any `title` string/null (including clearing) and any
+    /// non-empty `nodes`/`edges`/`remove_nodes`/`remove_edges` array are writes.
     fn is_read_only(&self, input: &Value) -> bool {
-        !input.as_object().is_some_and(|object| {
-            object.keys().any(|key| {
-                matches!(
-                    key.as_str(),
-                    "title" | "nodes" | "edges" | "remove_nodes" | "remove_edges" | "clear"
-                )
-            })
-        })
+        let Some(object) = input.as_object() else {
+            return true;
+        };
+        let clear = object.get("clear").and_then(Value::as_bool) == Some(true);
+        let title = matches!(object.get("title"), Some(Value::String(_)) | Some(Value::Null));
+        let non_empty_array = |key: &str| {
+            object
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty())
+        };
+        let mutating = clear
+            || title
+            || non_empty_array("nodes")
+            || non_empty_array("edges")
+            || non_empty_array("remove_nodes")
+            || non_empty_array("remove_edges");
+        !mutating
     }
 
     /// Topology updates must be applied in call order (each call merges into the prior graph).
     fn is_concurrency_safe(&self, _input: &Value) -> bool {
         false
+    }
+
+    /// Clearing the graph or removing nodes / edges is a medium-risk operation. The session
+    /// scope distinguishes `clear` from removals so approving one does not allow the other.
+    fn risk_assessment(&self, input: &Value, _ctx: &ToolContext) -> Option<crate::tools::risk::RiskHit> {
+        let object = input.as_object()?;
+        let non_empty_array = |key: &str| {
+            object.get(key).and_then(Value::as_array).is_some_and(|items| !items.is_empty())
+        };
+        let cleared = object.get("clear").and_then(Value::as_bool) == Some(true);
+        let removes_nodes = non_empty_array("remove_nodes");
+        let removes_edges = non_empty_array("remove_edges");
+        if !cleared && !removes_nodes && !removes_edges {
+            return None;
+        }
+        let (reason, target) = if cleared {
+            ("清空拓扑图", "clear")
+        } else if removes_nodes && removes_edges {
+            ("删除拓扑节点和边", "remove_nodes_edges")
+        } else if removes_nodes {
+            ("删除拓扑节点", "remove_nodes")
+        } else {
+            ("删除拓扑边", "remove_edges")
+        };
+        Some(crate::tools::risk::RiskHit::new(
+            crate::tools::risk::RiskLevel::Medium,
+            crate::tools::risk::RiskCategory::Delete,
+            reason,
+            target,
+        ))
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
@@ -442,6 +485,86 @@ mod tests {
     }
 
     #[test]
+    fn update_topology_is_read_only_reflects_effective_mutation_semantics() {
+        let tool = UpdateTopologyTool::new();
+        // No-ops and inputs rejected before any write are read-only.
+        for input in [
+            json!({}),
+            json!({"clear": false}),
+            json!({"clear": null}),
+            json!({"clear": "not-a-bool"}),
+            json!({"nodes": []}),
+            json!({"edges": []}),
+            json!({"remove_nodes": []}),
+            json!({"remove_edges": []}),
+            json!({"nodes": "not-an-array"}),
+            json!({"title": 5}),
+            json!({"unknown": true}),
+            json!([1, 2, 3]),
+        ] {
+            assert!(tool.is_read_only(&input), "expected read-only for {input}");
+        }
+        // Every effective mutation (including clearing the title or resetting the graph) is a write.
+        for input in [
+            json!({"clear": true}),
+            json!({"title": "sec.lab"}),
+            json!({"title": ""}),
+            json!({"title": null}),
+            json!({"nodes": [{"id": "host:a"}]}),
+            json!({"edges": [{"from": "a", "to": "b"}]}),
+            json!({"remove_nodes": ["host:a"]}),
+            json!({"remove_edges": [{"from": "a", "to": "b"}]}),
+            json!({"clear": false, "nodes": [{"id": "host:a"}]}),
+        ] {
+            assert!(!tool.is_read_only(&input), "expected write for {input}");
+        }
+    }
+
+    #[test]
+    fn update_topology_risk_assessment_gates_clear_and_removals() {
+        let tool = UpdateTopologyTool::new();
+        let ctx = ToolContext {
+            caller_id: Some("main".into()),
+            session_id: None,
+            project_id: None,
+            cwd: std::env::temp_dir(),
+            bash_timeout_ms: 1_000,
+            max_result_size_chars: 1_000,
+            tool_output_dir: std::env::temp_dir(),
+            parent_agent: None,
+            parent_tool_use_id: None,
+            subagent_event_tx: None,
+            skills: None,
+            tasks: None,
+            tools: None,
+            traffic: None,
+        };
+        // Pure additions / title / empty inputs are not gated.
+        assert_eq!(tool.risk_assessment(&json!({"nodes": [{"id": "a"}]}), &ctx), None);
+        assert_eq!(tool.risk_assessment(&json!({"title": "x"}), &ctx), None);
+        assert_eq!(tool.risk_assessment(&json!({"clear": false}), &ctx), None);
+        assert_eq!(tool.risk_assessment(&json!({"remove_nodes": []}), &ctx), None);
+        assert_eq!(tool.risk_assessment(&json!({}), &ctx), None);
+        // clear / remove_nodes / remove_edges are medium deletions with distinct scopes.
+        let clear = tool.risk_assessment(&json!({"clear": true}), &ctx).unwrap();
+        assert_eq!(clear.level, crate::tools::risk::RiskLevel::Medium);
+        assert_eq!(clear.category, crate::tools::risk::RiskCategory::Delete);
+        assert_eq!(clear.reason, "清空拓扑图");
+        assert_eq!(clear.scope, "delete:clear");
+        let nodes = tool.risk_assessment(&json!({"remove_nodes": ["a", "b"]}), &ctx).unwrap();
+        assert_eq!(nodes.reason, "删除拓扑节点");
+        assert_eq!(nodes.scope, "delete:remove_nodes");
+        let edges = tool.risk_assessment(&json!({"remove_edges": [{"from": "a", "to": "b"}]}), &ctx).unwrap();
+        assert_eq!(edges.reason, "删除拓扑边");
+        assert_eq!(edges.scope, "delete:remove_edges");
+        let both = tool
+            .risk_assessment(&json!({"remove_nodes": ["a"], "remove_edges": [{"from": "a", "to": "b"}]}), &ctx)
+            .unwrap();
+        assert_eq!(both.reason, "删除拓扑节点和边");
+        assert_eq!(both.scope, "delete:remove_nodes_edges");
+    }
+
+    #[test]
     fn update_topology_schema_and_flags() {
         let tool = UpdateTopologyTool::new();
         assert_eq!(tool.name(), UPDATE_TOPOLOGY_TOOL_NAME);
@@ -451,6 +574,8 @@ mod tests {
         );
         assert!(!tool.is_read_only(&json!({"clear": true})));
         assert!(!tool.is_read_only(&json!({"title": "x"})));
+        assert!(tool.is_read_only(&json!({"clear": false})));
+        assert!(tool.is_read_only(&json!({"nodes": []})));
         assert!(!tool.is_concurrency_safe(&json!({})));
         assert!(!tool.should_defer());
         assert!(tool.description().contains("WriteOwner"));

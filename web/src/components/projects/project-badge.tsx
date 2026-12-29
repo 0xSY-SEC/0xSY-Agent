@@ -21,7 +21,7 @@ export function ProjectBadge({
   return (
     <Badge
       variant="outline"
-      className={cn("max-w-48 gap-1.5 border-border/80 bg-background/60 px-2 font-normal", className)}
+      className={cn("max-w-48 gap-2 border-border/80 bg-background/60 px-2 font-normal", className)}
       title={title ?? project.name}
     >
       <span

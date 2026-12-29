@@ -37,8 +37,9 @@ use serde_json::{Map, Value};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::task::JoinHandle;
 
 /// Default timeout for one hook command (seconds).
 pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 30;
@@ -48,6 +49,10 @@ pub const MIN_HOOK_TIMEOUT_SECS: u64 = 1;
 pub const MAX_HOOK_TIMEOUT_SECS: u64 = 3_600;
 /// Upper bound on how long we wait for hook output pipes after the process exited.
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum bytes captured from each hook output pipe (stdout/stderr). Excess output is
+/// drained and discarded so a runaway hook cannot block on a full pipe or exhaust memory.
+/// 512 KiB leaves room for a hook that echoes a maximum-size stdin payload unchanged.
+pub const MAX_HOOK_OUTPUT_BYTES: usize = 512 * 1024;
 /// Maximum serialized bytes of `tool_input` embedded in the hook stdin payload. Larger inputs
 /// are replaced by a small object marked `"truncated": true` with a bounded preview.
 pub const MAX_HOOK_TOOL_INPUT_BYTES: usize = 256 * 1024;
@@ -355,6 +360,43 @@ fn limit_hook_tool_input(input: &Value) -> Value {
     }
 }
 
+/// Read at most [`MAX_HOOK_OUTPUT_BYTES`] from `pipe`, continuing to drain (and discard) any
+/// excess so the child never blocks writing to a full pipe and memory stays bounded.
+async fn read_bounded_output<R: AsyncRead + Unpin>(pipe: Option<R>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let Some(mut pipe) = pipe else {
+        return out;
+    };
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = MAX_HOOK_OUTPUT_BYTES.saturating_sub(out.len());
+                if remaining > 0 {
+                    let keep = remaining.min(n);
+                    out.extend_from_slice(&chunk[..keep]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Wait for a pipe reader after the child exited; if it is still running (for example a
+/// detached grandchild holds the pipe open), abort and reap it instead of leaking the task.
+async fn collect_bounded_output(mut task: JoinHandle<Vec<u8>>) -> Vec<u8> {
+    match tokio::time::timeout(PIPE_DRAIN_TIMEOUT, &mut task).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+            Vec::new()
+        }
+    }
+}
+
 /// Run one hook command with the JSON payload on stdin and a hard timeout.
 async fn run_hook_command(hook: &HookCommand, payload: &Value, cwd: &Path) -> HookOutcome {
     let mut outcome = HookOutcome::default();
@@ -386,22 +428,8 @@ async fn run_hook_command(hook: &HookCommand, payload: &Value, cwd: &Path) -> Ho
         })
     });
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stdout_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut buf).await;
-        }
-        buf
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stderr_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut buf).await;
-        }
-        buf
-    });
+    let stdout_task = tokio::spawn(read_bounded_output(child.stdout.take()));
+    let stderr_task = tokio::spawn(read_bounded_output(child.stderr.take()));
 
     let wait_result = tokio::time::timeout(hook.timeout, child.wait()).await;
     // The child exited (or timed out): stop any pending stdin write and close the pipe.
@@ -414,6 +442,8 @@ async fn run_hook_command(hook: &HookCommand, payload: &Value, cwd: &Path) -> Ho
             tracing::warn!(command = %hook.command, %err, "failed to wait for hook command; ignoring");
             stdout_task.abort();
             stderr_task.abort();
+            let _ = tokio::time::timeout(PIPE_DRAIN_TIMEOUT, stdout_task).await;
+            let _ = tokio::time::timeout(PIPE_DRAIN_TIMEOUT, stderr_task).await;
             return outcome;
         }
         Err(_) => {
@@ -424,20 +454,19 @@ async fn run_hook_command(hook: &HookCommand, payload: &Value, cwd: &Path) -> Ho
             );
             kill_process_tree(&mut child);
             let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            // Abort the readers explicitly: a detached grandchild may still hold the pipe
+            // write ends, so awaiting them would stall for PIPE_DRAIN_TIMEOUT and dropping the
+            // handles un-aborted would leak tasks.
+            stdout_task.abort();
+            stderr_task.abort();
             let _ = tokio::time::timeout(PIPE_DRAIN_TIMEOUT, stdout_task).await;
             let _ = tokio::time::timeout(PIPE_DRAIN_TIMEOUT, stderr_task).await;
             return outcome;
         }
     };
 
-    let stdout_bytes = match tokio::time::timeout(PIPE_DRAIN_TIMEOUT, stdout_task).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => Vec::new(),
-    };
-    let stderr_bytes = match tokio::time::timeout(PIPE_DRAIN_TIMEOUT, stderr_task).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => Vec::new(),
-    };
+    let stdout_bytes = collect_bounded_output(stdout_task).await;
+    let stderr_bytes = collect_bounded_output(stderr_task).await;
     let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
 
@@ -701,6 +730,68 @@ mod tests {
         let outcome = runner.run_pre_tool_use("bash", &json!({}), dir.path()).await;
         assert_eq!(outcome.blocking.as_deref(), Some("first"));
         assert!(!marker.exists(), "hooks after a blocking hook must not run");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_output_is_bounded_and_excess_is_drained() {
+        let dir = TempDir::new("hooks-output-bound");
+        // Emit ~1MB (2x the 512KB capture cap) on stdout; the hook must finish without
+        // buffering the whole stream and the captured context must stay bounded.
+        let runner = HookRunner::with_timeout(
+            &settings(&[("bash", "yes x | head -c 1000000")], &[], &[]),
+            Duration::from_secs(5),
+        );
+        let started = Instant::now();
+        let outcome = runner.run_pre_tool_use("bash", &json!({}), dir.path()).await;
+        assert_eq!(outcome.additional_context.len(), 1);
+        let captured = outcome.additional_context[0].len();
+        assert!(captured > 0, "hook stdout should still be captured");
+        assert!(
+            captured <= MAX_HOOK_OUTPUT_BYTES,
+            "hook stdout capture must be bounded (got {captured} bytes)"
+        );
+        assert!(started.elapsed() < Duration::from_secs(4), "hook took {:?}", started.elapsed());
+
+        // Exit-2 stderr (the blocking reason) is bounded too.
+        let runner = HookRunner::with_timeout(
+            &settings(&[("bash", "yes y | head -c 1000000 >&2; exit 2")], &[], &[]),
+            Duration::from_secs(5),
+        );
+        let outcome = runner.run_pre_tool_use("bash", &json!({}), dir.path()).await;
+        let reason = outcome.blocking.expect("blocking reason");
+        assert!(!reason.is_empty());
+        assert!(
+            reason.len() <= MAX_HOOK_OUTPUT_BYTES,
+            "hook stderr capture must be bounded (got {} bytes)",
+            reason.len()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_aborts_output_readers_even_when_a_detached_grandchild_holds_pipes() {
+        if !crate::browser::binary_on_path("setsid") {
+            eprintln!("skipping detached-pipe timeout test: setsid is not available");
+            return;
+        }
+        let dir = TempDir::new("hooks-detached-pipe");
+        // `setsid` moves the grandchild out of the hook's process group, so the timeout kill
+        // cannot terminate it and it keeps the stdout/stderr pipe write ends open for 2s.
+        // Dropping (instead of aborting) the reader tasks would wait PIPE_DRAIN_TIMEOUT twice.
+        let command = "setsid sleep 2 & sleep 5";
+        let runner = HookRunner::with_timeout(
+            &settings(&[("bash", command)], &[], &[]),
+            Duration::from_millis(250),
+        );
+        let started = Instant::now();
+        let outcome = runner.run_pre_tool_use("bash", &json!({}), dir.path()).await;
+        let elapsed = started.elapsed();
+        assert_eq!(outcome, HookOutcome::default());
+        assert!(
+            elapsed < Duration::from_millis(1_500),
+            "timeout must abort pipe readers instead of waiting for drain: {elapsed:?}"
+        );
     }
 
     #[cfg(unix)]

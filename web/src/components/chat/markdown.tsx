@@ -97,14 +97,14 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
   };
 
   return (
-    <div className="group/code relative my-[0.85em] rounded-[10px] bg-code-surface first:mt-0 last:mb-0">
+    <div className="group/code relative my-[0.85em] rounded-md bg-code-surface first:mt-0 last:mb-0">
       {language ? (
-        <div className="px-4 pt-2.5 pb-0.5 font-mono text-[11px] text-muted-foreground select-none">{language}</div>
+        <div className="px-4 pt-3 pb-1 font-mono text-[11px] text-muted-foreground select-none">{language}</div>
       ) : null}
       <pre
         className={cn(
-          "scrollbar-thin overflow-x-auto px-4 pb-3.5 font-mono text-[12.5px] leading-[1.6]",
-          language ? "pt-1.5" : "pt-3.5",
+          "scrollbar-thin overflow-x-auto px-4 pb-4 font-mono text-[12.5px] leading-[1.6]",
+          language ? "pt-2" : "pt-4",
           wrap ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre",
         )}
       >
@@ -114,7 +114,7 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
       </pre>
       <div
         className={cn(
-          "absolute top-1.5 right-1.5 flex items-center gap-0.5 rounded-md border border-border/50 bg-background/95 p-0.5 opacity-0 transition-opacity duration-150 ease-out group-focus-within/code:opacity-100 group-hover/code:opacity-100",
+          "absolute top-2 right-2 flex items-center gap-1 rounded-md border border-border/50 bg-background/95 p-1 opacity-0 transition-opacity duration-150 ease-out group-focus-within/code:opacity-100 group-hover/code:opacity-100",
           copied && "opacity-100",
         )}
       >
@@ -125,11 +125,11 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
             aria-label={wrap ? "关闭自动换行" : "开启自动换行"}
             title={wrap ? "关闭自动换行" : "开启自动换行"}
             className={cn(
-              "flex size-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
+              "flex size-control-xs items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
               wrap && manualWrap === true && "text-foreground",
             )}
           >
-            <WrapText className="size-3" aria-hidden="true" />
+            <WrapText className="size-icon" aria-hidden="true" />
           </button>
         ) : null}
         <button
@@ -137,13 +137,13 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
           onClick={() => void handleCopy()}
           aria-label="复制代码"
           title="复制代码"
-          className="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          className="flex h-control-xs items-center gap-1 rounded-sm px-2 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
         >
           <IconSwap iconKey={copied ? "check" : "copy"}>
             {copied ? (
-              <Check className="size-3 text-soft-green" aria-hidden="true" />
+              <Check className="size-icon text-soft-green" aria-hidden="true" />
             ) : (
-              <Copy className="size-3" aria-hidden="true" />
+              <Copy className="size-icon" aria-hidden="true" />
             )}
           </IconSwap>
           <span className={cn(copied && "text-soft-green")}>{copied ? "已复制" : "复制"}</span>
@@ -256,7 +256,7 @@ const markdownComponents: Components = {
   ),
   li: ProseListItem,
   blockquote: ({ children }) => (
-    <blockquote className="my-[0.85em] border-l-2 border-muted-foreground/25 pl-3.5 text-muted-foreground first:mt-0 last:mb-0">
+    <blockquote className="my-[0.85em] border-l-2 border-muted-foreground/25 pl-4 text-muted-foreground first:mt-0 last:mb-0">
       {children}
     </blockquote>
   ),
@@ -278,9 +278,9 @@ const markdownComponents: Components = {
   tbody: ({ children }) => <tbody className="[&>tr:last-child]:border-0">{children}</tbody>,
   tr: ({ children }) => <tr className="border-b border-border/50">{children}</tr>,
   th: ({ children }) => (
-    <th className="px-2.5 py-2 text-left align-top text-[13px] font-medium text-muted-foreground">{children}</th>
+    <th className="px-3 py-2 text-left align-top text-[13px] font-medium text-muted-foreground">{children}</th>
   ),
-  td: ({ children }) => <td className="px-2.5 py-2 align-top [&>p]:my-0">{children}</td>,
+  td: ({ children }) => <td className="px-3 py-2 align-top [&>p]:my-0">{children}</td>,
   img: ({ src, alt, title }) => (
     // biome-ignore lint/performance/noImgElement: markdown images are arbitrary remote/content URLs
     <img
@@ -297,7 +297,7 @@ const markdownComponents: Components = {
       checked={checked}
       disabled={disabled}
       readOnly
-      className="mr-1.5 translate-y-px accent-foreground"
+      className="mr-2 translate-y-px accent-foreground"
     />
   ),
 };

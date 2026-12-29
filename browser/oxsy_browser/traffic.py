@@ -39,6 +39,22 @@ from .security import sanitize_traffic_payload
 
 logger = logging.getLogger("oxsy_browser.traffic")
 
+
+class InterceptionError(RuntimeError):
+    """CDP ``Fetch`` request interception could not be enabled on a page session.
+
+    Raised instead of silently continuing: without interception the session's requests would leave
+    Chrome without the scope/domain policy being applied.
+    """
+
+    def __init__(self, failures: dict[str, str]):
+        self.failures = dict(failures)
+        detail = "; ".join(f"{sid}: {err}" for sid, err in sorted(self.failures.items()))
+        super().__init__(
+            "request interception (CDP Fetch.enable) failed for "
+            f"{len(self.failures)} page session(s); refusing to proceed without it: {detail}"
+        )
+
 MAX_BODY_BYTES = 256 * 1024  # 262144 bytes
 SCRIPT_MAX_BODY_BYTES = 5 * 1024 * 1024  # 5242880 bytes (5 MiB) for Script/JS responses
 WS_MAX_FRAME_CHARS = 65536  # per-frame data cap for traffic_ws notifications
@@ -52,6 +68,11 @@ _RESPONSE_HEADERS_GRACE_S = 0.5  # emit status+headers if loadingFinished has no
 # can legitimately never emit Network.loadingFinished (unread fetch bodies, SSE / streaming
 # responses, sendBeacon), so status + headers are forwarded early after the grace period.
 _EARLY_HEADERS_RESOURCE_TYPES = frozenset({"Fetch", "XHR", "EventSource", "Ping", "Preflight"})
+# Request-interception (CDP Fetch) hard gate: how many times ``Fetch.enable`` is attempted per
+# page session and how long to wait between attempts. If every attempt fails the session is
+# reported as *unprotected* and the sidecar refuses to drive it (fail closed, never fail open).
+_FETCH_ENABLE_ATTEMPTS = 3
+_FETCH_ENABLE_RETRY_DELAY = 0.2
 
 # Content types whose request bodies must be preserved as raw bytes (base64) even when the
 # bytes happen to be valid UTF-8. Text-ish types (JSON, form-urlencoded, plain, XML, ...) stay text.
@@ -673,11 +694,78 @@ class TrafficCapture:
         self._redirects: list[_RedirectWaiter] = []
         self._seq: dict[tuple[str, str], int] = {}
         self._page_sessions: set[str] = set()
+        # Page sessions whose ``Fetch.enable`` was acknowledged by Chrome, and the sessions whose
+        # enable failed after all retries (``{session_id: error}``). While a session is unprotected
+        # its requests would leave Chrome unchecked, so the sidecar must not act on it.
+        self._fetch_enabled: set[str] = set()
+        self._fetch_broken: dict[str, str] = {}
         self._bg: set[asyncio.Task] = set()
         self._enable_tasks: set[asyncio.Task] = set()
         self._ready = asyncio.Event()
 
     # ------------------------------------------------------------------ lifecycle
+
+    async def set_policy(self, policy: Any) -> None:
+        """Swap the request-level CDP Fetch policy (BUG-26) and make sure every page session that
+        is already open is intercepted under the new policy.
+
+        ``Fetch.enable`` is normally sent when a page target attaches. Sessions that attached while
+        no policy was set (``policy=None``) or whose enable failed never got it, so re-asserting it
+        here closes that gap for already-open tabs (subresources, iframes, in-page ``fetch``). The
+        call is idempotent for sessions that already have it.
+
+        Swapping to a non-enforcing policy is symmetric and silent: ``Fetch`` stays enabled (the
+        policy object itself decides what is allowed) and nothing is re-sent or disabled.
+
+        Raises ``InterceptionError`` when a session still cannot be intercepted after retries, so
+        the caller can fail closed instead of leaving that tab unchecked.
+        """
+        self._policy = policy
+        if policy is None:
+            return
+        failures = await self.ensure_interception()
+        if failures:
+            raise InterceptionError(failures)
+
+    def interception_wanted(self) -> bool:
+        """True when request interception is required (a policy object is set)."""
+        return self._policy is not None
+
+    def unprotected_sessions(self) -> dict[str, str]:
+        """Page sessions currently attached without a working ``Fetch`` interception.
+
+        Returns ``{session_id: error}``. Empty when every attached page session is intercepted.
+        """
+        return {
+            sid: err
+            for sid, err in self._fetch_broken.items()
+            if sid in self._page_sessions
+        }
+
+    async def ensure_interception(self) -> dict[str, str]:
+        """(Re-)enable ``Fetch`` on every attached page session that does not have it yet.
+
+        Returns the sessions that are still unprotected after retries (empty dict on success).
+        """
+        if not self.interception_wanted():
+            return {}
+        pending = [
+            sid for sid in self._page_sessions if sid not in self._fetch_enabled
+        ]
+        if not pending:
+            return {}
+        results = await asyncio.gather(
+            *(self._enable_fetch(sid) for sid in pending), return_exceptions=True
+        )
+        failures: dict[str, str] = {}
+        for sid, result in zip(pending, results):
+            # _enable_fetch returns the error text on failure (None on success); gather only wraps
+            # real exceptions (e.g. a cancelled task) in the results list.
+            if isinstance(result, BaseException):
+                failures[sid] = str(result) or type(result).__name__
+            elif isinstance(result, str) and result:
+                failures[sid] = result
+        return failures
 
     async def start(self) -> None:
         if self._task is None:
@@ -730,6 +818,8 @@ class TrafficCapture:
         self._hops.clear()
         self._seq.clear()
         self._ws_sockets.clear()
+        self._fetch_enabled.clear()
+        self._fetch_broken.clear()
 
     def _fail_pending(self, exc: Exception) -> None:
         for fut in list(self._pending.values()):
@@ -887,6 +977,8 @@ class TrafficCapture:
             sid = params.get("sessionId")
             if sid:
                 self._page_sessions.discard(sid)
+                self._fetch_enabled.discard(sid)
+                self._fetch_broken.pop(sid, None)
                 dead_target = self._session_targets.pop(sid, None)
                 if dead_target:
                     self._net_ready_targets.discard(dead_target)
@@ -953,25 +1045,56 @@ class TrafficCapture:
     async def _enable_network(self, session_id: str, target_id: str = "") -> None:
         try:
             await self._send("Network.enable", dict(_NETWORK_ENABLE_PARAMS), session_id)
-            if self._policy is not None:
-                try:
-                    await self._send(
-                        "Fetch.enable",
-                        {
-                            "patterns": [
-                                {"urlPattern": "http://*", "requestStage": "Request"},
-                                {"urlPattern": "https://*", "requestStage": "Request"},
-                            ]
-                        },
-                        session_id,
-                    )
-                except Exception as exc:
-                    logger.warning("Fetch.enable failed for session %s: %s", session_id, exc)
-            if target_id:
-                self._net_ready_targets.add(target_id)
-            logger.debug("Network.enable sent for session %s", session_id)
         except Exception as exc:
             logger.warning("Network.enable failed for session %s: %s", session_id, exc)
+        # Request interception is a hard gate, not a capture nicety: enable it independently of
+        # Network.enable and record the outcome so an unprotected session is never driven silently.
+        if self.interception_wanted():
+            error = await self._enable_fetch(session_id)
+            if error is not None:
+                logger.error(
+                    "Fetch.enable failed for session %s after %d attempts: %s; the session is "
+                    "NOT intercepted and will be refused",
+                    session_id,
+                    _FETCH_ENABLE_ATTEMPTS,
+                    error,
+                )
+        if target_id:
+            self._net_ready_targets.add(target_id)
+        logger.debug("Network.enable sent for session %s", session_id)
+
+    async def _enable_fetch(self, session_id: str) -> str | None:
+        """Enable ``Fetch`` request-stage interception on one page session, with retries.
+
+        Returns ``None`` on success, or the last error message when every attempt failed. On
+        success the session is removed from the unprotected set.
+        """
+        last_error = ""
+        for attempt in range(1, _FETCH_ENABLE_ATTEMPTS + 1):
+            try:
+                await self._send(
+                    "Fetch.enable",
+                    {
+                        "patterns": [
+                            {"urlPattern": "http://*", "requestStage": "Request"},
+                            {"urlPattern": "https://*", "requestStage": "Request"},
+                        ]
+                    },
+                    session_id,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                last_error = str(exc) or type(exc).__name__
+                if attempt < _FETCH_ENABLE_ATTEMPTS:
+                    await asyncio.sleep(_FETCH_ENABLE_RETRY_DELAY)
+                continue
+            self._fetch_enabled.add(session_id)
+            self._fetch_broken.pop(session_id, None)
+            return None
+        self._fetch_enabled.discard(session_id)
+        self._fetch_broken[session_id] = last_error
+        return last_error
 
     async def _handle_fetch_paused(self, session_id: str, params: dict) -> None:
         """CDP Fetch request-stage handler: fail disallowed HTTP(S) requests before they leave

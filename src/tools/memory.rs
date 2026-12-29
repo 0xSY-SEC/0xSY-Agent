@@ -473,6 +473,26 @@ impl Tool for MemoryTool {
         self.is_read_only(input)
     }
 
+    /// Deleting a memory entry is a medium-risk operation.
+    fn risk_assessment(&self, input: &Value, _ctx: &ToolContext) -> Option<crate::tools::risk::RiskHit> {
+        if action_name(input).as_deref() != Some("delete") {
+            return None;
+        }
+        let target = input
+            .get("filename")
+            .or_else(|| input.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("");
+        Some(crate::tools::risk::RiskHit::new(
+            crate::tools::risk::RiskLevel::Medium,
+            crate::tools::risk::RiskCategory::Delete,
+            format!("删除记忆条目 `{target}`"),
+            target,
+        ))
+    }
+
     fn validate_input(&self, input: &Value, _ctx: &ToolContext) -> Result<(), String> {
         let parsed = parse_input(input)?;
         match parsed.action {
@@ -763,6 +783,26 @@ impl Tool for AgentMemoryTool {
         self.is_read_only(input)
     }
 
+    /// Deleting a memory entry is a medium-risk operation.
+    fn risk_assessment(&self, input: &Value, _ctx: &ToolContext) -> Option<crate::tools::risk::RiskHit> {
+        if action_name(input).as_deref() != Some("delete") {
+            return None;
+        }
+        let target = input
+            .get("filename")
+            .or_else(|| input.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("");
+        Some(crate::tools::risk::RiskHit::new(
+            crate::tools::risk::RiskLevel::Medium,
+            crate::tools::risk::RiskCategory::Delete,
+            format!("删除记忆条目 `{target}`"),
+            target,
+        ))
+    }
+
     fn validate_input(&self, input: &Value, _ctx: &ToolContext) -> Result<(), String> {
         let parsed = parse_input(input)?;
         match parsed.action {
@@ -796,6 +836,38 @@ mod tests {
     use super::*;
     use crate::tools::util::test_support::TempDir;
     use std::path::Path;
+
+    #[test]
+    fn memory_risk_assessment_gates_only_delete() {
+        use crate::tools::risk::{RiskCategory, RiskLevel};
+        let dir = TempDir::new("memory-risk");
+        let ctx = dir.ctx();
+        let tool = MemoryTool::new();
+        // Read-only actions and writes are not gated.
+        for input in [
+            json!({"action": "list"}),
+            json!({"action": "search", "query": "x"}),
+            json!({"action": "read", "filename": "note"}),
+            json!({"action": "write", "name": "note", "content": "body"}),
+            json!({}),
+            json!({"action": "bogus"}),
+        ] {
+            assert_eq!(tool.risk_assessment(&input, &ctx), None, "{input}");
+        }
+        // delete is a medium deletion naming the entry (filename or name).
+        let hit = tool
+            .risk_assessment(&json!({"action": "delete", "filename": "deploy-notes", "scope": "project"}), &ctx)
+            .expect("delete is gated");
+        assert_eq!(hit.level, RiskLevel::Medium);
+        assert_eq!(hit.category, RiskCategory::Delete);
+        assert_eq!(hit.reason, "删除记忆条目 `deploy-notes`");
+        assert_eq!(hit.target, "deploy-notes");
+        assert_eq!(hit.scope, "delete:deploy-notes");
+        let by_name = tool.risk_assessment(&json!({"action": "DELETE", "name": "other"}), &ctx).unwrap();
+        assert_eq!(by_name.target, "other");
+        // Different entries never share a session key.
+        assert_ne!(hit.scope, by_name.scope);
+    }
 
     struct EnvHomeGuard {
         previous: Option<std::ffi::OsString>,

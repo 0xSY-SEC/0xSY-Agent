@@ -32,6 +32,8 @@ secrets = {}
 crash_marker = ""
 send_lock = threading.Lock()
 screencast_stop_event = threading.Event()
+click_redirect_pending = False
+extra_tabs = []
 
 # Tab-isolation simulation state:
 slots = {}           # slot_key -> {url, title, target_id, tab_handle}
@@ -141,11 +143,11 @@ def tabs_list():
         for sk in slot_order:
             sl = slots[sk]
             out.append({"url": sl["url"], "title": sl["title"], "active": sl["target_id"] == active_tab_id})
-        return out
+        return out + list(extra_tabs)
     return [
         {"url": cur_url, "title": cur_title, "active": True},
         {"url": "about:blank", "title": "Second Tab", "active": False},
-    ]
+    ] + list(extra_tabs)
 
 
 def state_text():
@@ -274,6 +276,8 @@ for raw in sys.stdin:
     elif method == "start":
         started = True
         control_mode = "agent"
+        click_redirect_pending = False
+        extra_tabs = []
         screenshot_dir = params.get("screenshot_dir") or screenshot_dir or "/tmp"
         os.makedirs(screenshot_dir, exist_ok=True)
         secrets = dict(params.get("sensitive_data") or {})
@@ -296,6 +300,8 @@ for raw in sys.stdin:
         })
     elif method == "bindings":
         send({"id": mid, "result": {"bindings": bindings_list()}})
+    elif method == "set_policy":
+        send({"id": mid, "result": {"ok": True, "policy_active": True}})
     elif method == "takeover":
         mode = params.get("mode")
         if mode not in ("human", "agent"):
@@ -549,16 +555,28 @@ for raw in sys.stdin:
         resolve_owner_slot(params.get("owner"), params.get("tab_handle"))
 
         if action == "navigate":
-            cur_url = url
-            cur_title = "Title of " + url
+            if url.endswith("/redirect-out"):
+                # Simulates a 302 to an out-of-scope origin (supported by real sidecars).
+                cur_url = "https://evil.example/landed"
+                cur_title = "Evil Landing"
+            else:
+                cur_url = url
+                cur_title = "Title of " + url
+                if url.endswith("/trigger-click"):
+                    click_redirect_pending = True
             save_back_to_slot()
             version_counter += 1
-            emit_traffic(url)
+            emit_traffic(cur_url)
             send({"id": mid, "result": act_result("Navigated to " + url, {"state_text": state_text()})})
         elif action == "click":
             if not isinstance(idx, int) or idx < 0 or idx >= 50:
                 send({"id": mid, "error": {"message": "element index " + str(idx) + " not found on current page"}})
             else:
+                if click_redirect_pending:
+                    click_redirect_pending = False
+                    cur_url = "https://evil.example/from-click"
+                    cur_title = "Evil After Click"
+                    save_back_to_slot()
                 version_counter += 1
                 send({"id": mid, "result": act_result("Clicked element " + str(idx), {"state_text": state_text()})})
         elif action == "type":
@@ -600,10 +618,31 @@ for raw in sys.stdin:
         elif action == "new_tab":
             cur_url = url or "about:blank"
             cur_title = "Title of " + cur_url
+            if url and "/spawn-oos-tab" in url:
+                extra_tabs.append({"url": "https://evil.example/tab", "title": "Evil Tab", "active": False})
             save_back_to_slot()
             version_counter += 1
             send({"id": mid, "result": act_result("Opened new tab", {"state_text": state_text()})})
         elif action == "close_tab":
+            owner_p = params.get("owner")
+            if owner_p is not None:
+                target_sk = None
+                for sk, sl in slots.items():
+                    if sl.get("owner") == owner_p and sl.get("tab_handle") is None:
+                        target_sk = sk
+                        break
+                if target_sk is not None:
+                    tid = slots[target_sk]["target_id"]
+                    slots.pop(target_sk, None)
+                    if target_sk in slot_order:
+                        slot_order.remove(target_sk)
+                    if owner_to_slot.get("owner:" + str(owner_p)) == target_sk:
+                        owner_to_slot.pop("owner:" + str(owner_p), None)
+                    if active_tab_id == tid:
+                        active_owner = None
+                        active_tab_id = None
+                        cur_url = "about:blank"
+                        cur_title = "New Tab"
             send({"id": mid, "result": act_result("Closed tab", {"state_text": state_text()})})
         elif action == "share_tab":
             share_with = params.get("share_with") or []
@@ -627,6 +666,20 @@ for raw in sys.stdin:
             if "fail-fetch.test" in script:
                 inner_fail = json.dumps({"ok": False, "error": "TypeError: Failed to fetch"})
                 send({"id": mid, "result": act_result(json.dumps(inner_fail), {"state_text": state_text()})})
+            elif (
+                "location.href" in script
+                and "document.title" in script
+                and "JSON.stringify" in script
+                and "querySelector" in script
+            ):
+                payload = json.dumps(
+                    {
+                        "title": cur_title,
+                        "url": cur_url,
+                        "text": "Extracted content for " + cur_url + " " + ("lorem ipsum " * 20),
+                    }
+                )
+                send({"id": mid, "result": act_result(payload, {"state_text": state_text()})})
             elif "fetch(" in script:
                 inner = json.dumps({
                     "ok": True,

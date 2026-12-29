@@ -8,7 +8,7 @@ import { cn } from "@/lib/utils";
 function RestartBadge() {
   return (
     <span
-      className="rounded border border-amber-500/40 bg-amber-500/10 px-1 py-px text-[10px] leading-4 font-normal text-amber-700 dark:text-amber-300"
+      className="inline-flex h-control-xs items-center rounded-full border border-amber-500/40 bg-amber-500/10 px-2 text-[10px] leading-none font-normal text-amber-700 dark:text-amber-300"
       title="保存后需重启 oxsy web 才能生效"
     >
       需重启
@@ -51,7 +51,7 @@ export function NumberInputField({
   return (
     <div className="min-w-0 space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-2">
           <Label htmlFor={id}>{label}</Label>
           {restartRequired ? <RestartBadge /> : null}
         </div>
@@ -105,12 +105,12 @@ export function SwitchField({
   return (
     <div
       className={cn(
-        "flex min-w-0 items-center justify-between gap-4 rounded-lg border px-4 py-3 transition-colors",
+        "flex min-w-0 items-start justify-between gap-4 rounded-md border px-4 py-3 transition-colors",
         checked ? "bg-muted/20" : "bg-transparent",
       )}
     >
       <div className="min-w-0 space-y-1">
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-2">
           <Label htmlFor={id} className="cursor-pointer">
             {label}
           </Label>

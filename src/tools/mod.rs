@@ -16,6 +16,7 @@ pub mod memory;
 pub mod orchestrator;
 pub mod registry;
 pub mod respond_to_parent;
+pub mod risk;
 pub mod send_message;
 pub mod skill;
 pub mod spawn_agent;

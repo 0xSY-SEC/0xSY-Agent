@@ -60,6 +60,7 @@ import {
   type VulnCategory,
   type VulnCounts,
   type VulnRecord,
+  type VulnScopeParams,
   type VulnStreamEvent,
   type VulnVerdict,
   vulnCategoryLabel,
@@ -76,7 +77,7 @@ const VULNS_PAGE_SIZE = 50;
 
 /** Single-colour type badge (only verdict badges keep semantic colours). */
 const CATEGORY_BADGE_CLASS =
-  "inline-flex items-center rounded border border-border bg-muted/50 px-1.5 py-0.5 text-[11px] leading-none font-medium whitespace-nowrap text-muted-foreground";
+  "inline-flex h-control-xs shrink-0 items-center rounded-full border border-border bg-muted/50 px-2 text-[11px] leading-none font-medium whitespace-nowrap text-muted-foreground";
 
 interface ListFilters {
   verdict: VerdictFilter;
@@ -118,6 +119,18 @@ function vulnProjectListQuery(
   return projectId ? { project_id: projectId } : {};
 }
 
+/**
+ * Ownership scope for `PATCH`/`DELETE /api/vulns/{id}` (mandatory on the backend). Derived from
+ * the record itself so the mutation is checked against the project/session the row belongs to;
+ * a record without a project is only mutable under the `unassigned` scope.
+ */
+function vulnRecordScope(record: Pick<VulnRecord, "project_id" | "session_id">): VulnScopeParams {
+  const projectId = record.project_id?.trim();
+  if (projectId) return { project_id: projectId };
+  const sessionId = record.session_id?.trim();
+  return sessionId ? { session_id: sessionId } : { project_id: "unassigned" };
+}
+
 function StatTile({
   label,
   value,
@@ -134,7 +147,7 @@ function StatTile({
   testId: string;
 }) {
   return (
-    <Card className="gap-1 py-2.5 sm:gap-1.5 sm:py-3.5" data-testid={`${testId}-card`}>
+    <Card className="gap-1 py-3 sm:gap-2 sm:py-4" data-testid={`${testId}-card`}>
       <CardHeader className="px-2 sm:px-4">
         <CardDescription className="flex items-center justify-between gap-1 text-[10px] font-medium sm:gap-2 sm:text-xs">
           <span className="truncate">{label}</span>
@@ -153,7 +166,7 @@ function StatTile({
 
 function DetailField({ label, children, className }: { label: string; children: React.ReactNode; className?: string }) {
   return (
-    <div className={cn("min-w-0 space-y-0.5", className)}>
+    <div className={cn("min-w-0 space-y-1", className)}>
       <dt className="text-[11px] font-medium text-muted-foreground">{label}</dt>
       <dd className="min-w-0 text-xs">{children}</dd>
     </div>
@@ -168,17 +181,17 @@ function TrafficLinkButton({ id }: { id: number }) {
     <AppLink
       href={href}
       data-testid={`vulns-related-${id}`}
-      className="inline-flex items-center gap-1 rounded-md border bg-background px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground shadow-xs transition-colors hover:bg-accent"
+      className="inline-flex h-control-xs items-center gap-1 rounded-sm border bg-background px-2 font-mono text-[11px] font-medium text-foreground shadow-xs transition-colors hover:bg-accent"
       title={`在流量页定位并查看流量 #${id}`}
     >
       #{id}
-      <ExternalLink className="size-2.5 text-muted-foreground" aria-hidden="true" />
+      <ExternalLink className="size-icon shrink-0 text-muted-foreground" aria-hidden="true" />
     </AppLink>
   );
 }
 
 const CHIP_CLASS =
-  "inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40";
+  "inline-flex h-control-xs shrink-0 items-center gap-2 rounded-full border px-2 text-[11px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40";
 
 function filterChipClass(selected: boolean): string {
   return cn(
@@ -532,29 +545,35 @@ export function VulnsPage() {
       }
     };
 
-    const disposeStream = openVulnStream({
-      onOpen: () => {
-        if (disposed) return;
-        setConnState("connected");
-        if (openedOnce || sawError) void loadListRef.current();
-        openedOnce = true;
-        sawError = false;
-        connectedAt = Date.now();
+    // Server-side ownership filter for the live stream: same project scope as the list request
+    // so records of other projects (urls, params, PoCs, notes) are never pushed to this page.
+    const streamScope: VulnScopeParams = vulnProjectListQuery(projectFilter, activeProjectId);
+    const disposeStream = openVulnStream(
+      {
+        onOpen: () => {
+          if (disposed) return;
+          setConnState("connected");
+          if (openedOnce || sawError) void loadListRef.current();
+          openedOnce = true;
+          sawError = false;
+          connectedAt = Date.now();
+        },
+        onError: () => {
+          if (disposed) return;
+          sawError = true;
+          setConnState("reconnecting");
+        },
+        onEvent: applyEvent,
       },
-      onError: () => {
-        if (disposed) return;
-        sawError = true;
-        setConnState("reconnecting");
-      },
-      onEvent: applyEvent,
-    });
+      streamScope,
+    );
 
     return () => {
       disposed = true;
       if (reloadTimer !== null) window.clearTimeout(reloadTimer);
       disposeStream();
     };
-  }, [applyItems, applyTotal, changePage, matchesCurrentFilters]);
+  }, [applyItems, applyTotal, changePage, matchesCurrentFilters, projectFilter, activeProjectId]);
 
   React.useEffect(() => {
     return () => {
@@ -626,7 +645,7 @@ export function VulnsPage() {
       );
       if (totalDelta !== 0) applyTotal((prev) => prev + totalDelta);
       try {
-        const updated = await patchVuln(target.id, { verdict: nextVerdict });
+        const updated = await patchVuln(target.id, { verdict: nextVerdict }, undefined, vulnRecordScope(target));
         const record: VulnRecord = {
           ...(updated ?? { ...target, verdict: nextVerdict }),
           verdict: nextVerdict,
@@ -661,7 +680,7 @@ export function VulnsPage() {
     const target = selectedRecord;
     setDeleting(true);
     try {
-      await deleteVuln(target.id);
+      await deleteVuln(target.id, undefined, vulnRecordScope(target));
       const wasVisible = itemsRef.current.some((item) => item.id === target.id);
       applyItems((prev) => removeVulnRecord(prev, target.id));
       if (wasVisible && !deletedIdsRef.current.has(target.id)) {
@@ -727,7 +746,7 @@ export function VulnsPage() {
             <Badge
               variant="outline"
               className={cn(
-                "gap-1.5 font-normal",
+                "gap-2 font-normal",
                 unsupported
                   ? "text-muted-foreground"
                   : connected
@@ -740,7 +759,7 @@ export function VulnsPage() {
             >
               <span
                 className={cn(
-                  "size-1.5 rounded-full",
+                  "size-2 rounded-full",
                   unsupported ? "bg-muted-foreground/50" : connected ? "bg-emerald-500" : "animate-pulse bg-amber-500",
                 )}
                 aria-hidden="true"
@@ -793,7 +812,7 @@ export function VulnsPage() {
           </Card>
         ) : (
           <>
-            <div className="grid grid-cols-5 gap-1.5 sm:gap-3" data-testid="vulns-stats">
+            <div className="grid grid-cols-5 gap-2 sm:gap-3" data-testid="vulns-stats">
               <StatTile
                 label="总记录"
                 value={counts.total}
@@ -841,10 +860,10 @@ export function VulnsPage() {
                 onChange={selectProjectFilter}
                 includeUnassigned
                 testId="vulns-project-filter"
-                triggerClassName="w-[180px]"
+                triggerClassName="w-45"
               />
               <fieldset
-                className="m-0 inline-flex min-w-0 flex-wrap items-center rounded-lg border bg-muted/40 p-0.5"
+                className="m-0 inline-flex min-w-0 flex-wrap items-center rounded-md border bg-muted/40 p-1"
                 aria-label="按漏洞结论筛选"
                 data-testid="vulns-verdict-filter"
               >
@@ -859,14 +878,14 @@ export function VulnsPage() {
                       onClick={() => selectVerdictFilter(opt.value)}
                       data-testid={`vulns-verdict-${opt.value}`}
                       className={cn(
-                        "h-7 rounded-md px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                        "inline-flex h-control-xs items-center gap-1 rounded-sm px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
                         selected
                           ? "bg-background text-foreground shadow-xs"
                           : "text-muted-foreground hover:text-foreground",
                       )}
                     >
                       {opt.label}
-                      <span className="ml-1.5 tabular-nums text-muted-foreground">{initialLoading ? "…" : count}</span>
+                      <span className="tabular-nums text-muted-foreground">{initialLoading ? "…" : count}</span>
                     </button>
                   );
                 })}
@@ -878,7 +897,7 @@ export function VulnsPage() {
                   aria-label="按漏洞类型筛选"
                   title="按漏洞类型筛选"
                   data-testid="vulns-category-filter"
-                  className="h-8 w-[140px] text-xs"
+                  className="h-control-sm w-35 text-xs"
                 >
                   <SelectValue placeholder="全部类型" />
                 </SelectTrigger>
@@ -898,7 +917,7 @@ export function VulnsPage() {
                   aria-label="按会话筛选"
                   title="按会话筛选（session_id）"
                   data-testid="vulns-session-filter"
-                  className="h-8 w-[176px] font-mono text-xs"
+                  className="h-control-sm w-44 font-mono text-xs"
                 >
                   <SelectValue placeholder="全部会话" />
                 </SelectTrigger>
@@ -912,9 +931,9 @@ export function VulnsPage() {
                 </SelectContent>
               </Select>
 
-              <div className="relative min-w-[200px] flex-1 sm:max-w-xs">
+              <div className="relative min-w-50 flex-1 sm:max-w-xs">
                 <Search
-                  className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+                  className="pointer-events-none absolute top-1/2 left-3 size-icon -translate-y-1/2 text-muted-foreground"
                   aria-hidden="true"
                 />
                 <Input
@@ -923,7 +942,7 @@ export function VulnsPage() {
                   placeholder="搜索参数、Payload、说明或 URL…"
                   aria-label="搜索漏洞记录"
                   data-testid="vulns-search"
-                  className="h-8 pr-7 pl-8 text-xs"
+                  className="h-control-sm pr-8 pl-8 text-xs"
                 />
                 {query ? (
                   <button
@@ -931,9 +950,9 @@ export function VulnsPage() {
                     onClick={() => changeQuery("")}
                     aria-label="清空搜索"
                     data-testid="vulns-search-clear"
-                    className="absolute top-1/2 right-2 -translate-y-1/2 rounded-sm text-muted-foreground hover:text-foreground"
+                    className="absolute top-1/2 right-0 flex size-control-sm -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
                   >
-                    <X className="size-3.5" />
+                    <X className="size-icon" />
                   </button>
                 ) : null}
               </div>
@@ -945,7 +964,7 @@ export function VulnsPage() {
                   size="sm"
                   onClick={resetFilters}
                   data-testid="vulns-reset-filters"
-                  className="h-8 px-2 text-xs"
+                  className="h-control-sm px-2 text-xs"
                 >
                   重置筛选
                 </Button>
@@ -953,7 +972,7 @@ export function VulnsPage() {
             </div>
 
             <fieldset
-              className="scrollbar-thin m-0 flex min-w-0 flex-wrap items-center gap-1.5 border-0 p-0 max-sm:flex-nowrap max-sm:overflow-x-auto max-sm:pb-1"
+              className="scrollbar-thin m-0 flex min-w-0 flex-wrap items-center gap-2 border-0 p-0 max-sm:flex-nowrap max-sm:overflow-x-auto max-sm:pb-1"
               data-testid="vulns-category-chips"
             >
               <legend className="sr-only">按漏洞类型快速筛选</legend>
@@ -964,7 +983,7 @@ export function VulnsPage() {
                 data-testid="vulns-chip-all"
                 className={filterChipClass(categoryFilter === "all")}
               >
-                <span className="inline-flex size-1.5 rounded-full bg-muted-foreground/40" aria-hidden="true" />
+                <span className="inline-flex size-2 rounded-full bg-muted-foreground/40" aria-hidden="true" />
                 全部类型
                 <span className="tabular-nums text-muted-foreground">{initialLoading ? "…" : allCategoryCount}</span>
               </button>
@@ -981,7 +1000,7 @@ export function VulnsPage() {
                     title={`${category.label}：${count} 条`}
                     className={filterChipClass(selected)}
                   >
-                    <span className="inline-flex size-1.5 rounded-full bg-muted-foreground/40" aria-hidden="true" />
+                    <span className="inline-flex size-2 rounded-full bg-muted-foreground/40" aria-hidden="true" />
                     {category.label}
                     <span className="tabular-nums text-muted-foreground">{initialLoading ? "…" : count}</span>
                   </button>
@@ -1006,7 +1025,7 @@ export function VulnsPage() {
               </span>
               {listLoading ? (
                 <Loader2
-                  className="size-3.5 shrink-0 animate-spin text-muted-foreground"
+                  className="size-icon shrink-0 animate-spin text-muted-foreground"
                   aria-label="加载中"
                   data-testid="vulns-list-loading"
                 />
@@ -1029,7 +1048,7 @@ export function VulnsPage() {
                   className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground"
                   role="status"
                 >
-                  <Loader2 className="size-4 animate-spin" />
+                  <Loader2 className="size-icon animate-spin" />
                   正在加载漏洞库…
                 </div>
               </Card>
@@ -1103,23 +1122,27 @@ export function VulnsPage() {
                     <CardDescription className="text-xs">点击任意记录查看完整证据、Payload 与关联流量</CardDescription>
                   </CardHeader>
                   <CardContent className="px-0">
-                    <Table className="min-w-[640px]" data-testid="vulns-table">
+                    <Table className="min-w-160" data-testid="vulns-table">
                       <TableHeader>
                         <TableRow className="hover:bg-transparent">
-                          <TableHead className="h-9 pl-4 text-xs font-medium text-muted-foreground">类型</TableHead>
-                          <TableHead className="h-9 text-xs font-medium text-muted-foreground">结论</TableHead>
-                          <TableHead className="h-9 text-xs font-medium text-muted-foreground">目标</TableHead>
-                          <TableHead className="hidden h-9 text-xs font-medium text-muted-foreground md:table-cell">
+                          <TableHead className="h-control pl-4 text-xs font-medium text-muted-foreground">
+                            类型
+                          </TableHead>
+                          <TableHead className="h-control text-xs font-medium text-muted-foreground">结论</TableHead>
+                          <TableHead className="h-control text-xs font-medium text-muted-foreground">目标</TableHead>
+                          <TableHead className="hidden h-control text-xs font-medium text-muted-foreground md:table-cell">
                             参数 / Payload
                           </TableHead>
-                          <TableHead className="hidden h-9 text-xs font-medium text-muted-foreground lg:table-cell">
+                          <TableHead className="hidden h-control text-xs font-medium text-muted-foreground lg:table-cell">
                             说明
                           </TableHead>
-                          <TableHead className="hidden h-9 text-xs font-medium text-muted-foreground sm:table-cell">
+                          <TableHead className="hidden h-control text-xs font-medium text-muted-foreground sm:table-cell">
                             会话
                           </TableHead>
-                          <TableHead className="h-9 text-xs font-medium text-muted-foreground">更新时间</TableHead>
-                          <TableHead className="h-9 w-10 pr-4">
+                          <TableHead className="h-control text-xs font-medium text-muted-foreground">
+                            更新时间
+                          </TableHead>
+                          <TableHead className="h-control w-10 pr-4">
                             <span className="sr-only">查看详情</span>
                           </TableHead>
                         </TableRow>
@@ -1146,7 +1169,7 @@ export function VulnsPage() {
                               }}
                               className="cursor-pointer outline-none focus-visible:bg-accent/50"
                             >
-                              <TableCell className="py-2.5 pl-4 align-top">
+                              <TableCell className="py-3 pl-4 align-top">
                                 <span className={CATEGORY_BADGE_CLASS} data-testid={`vulns-cell-category-${item.id}`}>
                                   {categoryText}
                                 </span>
@@ -1156,10 +1179,10 @@ export function VulnsPage() {
                                 </div>
                                 {showProjectTags ? <ProjectTag projectId={item.project_id} className="mt-1" /> : null}
                               </TableCell>
-                              <TableCell className="py-2.5 align-top">
+                              <TableCell className="py-3 align-top">
                                 <span
                                   className={cn(
-                                    "inline-flex items-center rounded border px-1.5 py-0.5 text-[11px] leading-none font-medium whitespace-nowrap",
+                                    "inline-flex h-control-xs items-center rounded-full border px-2 text-[11px] leading-none font-medium whitespace-nowrap",
                                     vulnVerdictBadgeClass(item.verdict),
                                   )}
                                   data-testid={`vulns-cell-verdict-${item.id}`}
@@ -1170,12 +1193,12 @@ export function VulnsPage() {
                                   <div className="mt-1 text-[10px] text-muted-foreground">置信度 {item.confidence}</div>
                                 ) : null}
                               </TableCell>
-                              <TableCell className="max-w-[240px] py-2.5 align-top">
-                                <div className="flex min-w-0 items-center gap-1.5">
+                              <TableCell className="max-w-60 py-3 align-top">
+                                <div className="flex min-w-0 items-center gap-2">
                                   {item.method ? (
                                     <span
                                       className={cn(
-                                        "inline-flex shrink-0 items-center rounded border px-1 py-0.5 font-mono text-[10px] leading-none font-semibold",
+                                        "inline-flex shrink-0 items-center rounded-xs border px-1 py-1 font-mono text-[10px] leading-none font-semibold",
                                         methodBadgeClass(item.method),
                                       )}
                                     >
@@ -1192,16 +1215,16 @@ export function VulnsPage() {
                                 </div>
                                 {item.url && item.url !== targetPath ? (
                                   <div
-                                    className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground"
+                                    className="mt-1 truncate font-mono text-[10px] text-muted-foreground"
                                     title={item.url}
                                   >
                                     {item.url}
                                   </div>
                                 ) : null}
                               </TableCell>
-                              <TableCell className="hidden max-w-[240px] py-2.5 align-top md:table-cell">
+                              <TableCell className="hidden max-w-60 py-3 align-top md:table-cell">
                                 {item.param || item.payload || item.poc ? (
-                                  <div className="space-y-0.5">
+                                  <div className="space-y-1">
                                     {item.param ? (
                                       <div
                                         className="truncate font-mono text-[11px]"
@@ -1234,7 +1257,7 @@ export function VulnsPage() {
                                   <span className="text-xs text-muted-foreground">—</span>
                                 )}
                               </TableCell>
-                              <TableCell className="hidden max-w-[220px] py-2.5 align-top lg:table-cell">
+                              <TableCell className="hidden max-w-55 py-3 align-top lg:table-cell">
                                 {item.note ? (
                                   <p
                                     className="line-clamp-2 text-xs leading-relaxed break-words text-muted-foreground"
@@ -1247,7 +1270,7 @@ export function VulnsPage() {
                                   <span className="text-xs text-muted-foreground">—</span>
                                 )}
                               </TableCell>
-                              <TableCell className="hidden py-2.5 align-top sm:table-cell">
+                              <TableCell className="hidden py-3 align-top sm:table-cell">
                                 {item.session_id ? (
                                   <AppLink
                                     href={`/chat?session=${encodeURIComponent(item.session_id)}`}
@@ -1259,7 +1282,7 @@ export function VulnsPage() {
                                     }}
                                     title={`在对话页打开会话 ${item.session_id}`}
                                     data-testid={`vulns-cell-session-${item.id}`}
-                                    className="inline-flex max-w-[120px] items-center gap-1 truncate font-mono text-[11px] text-sky-600 hover:underline dark:text-sky-400"
+                                    className="inline-flex max-w-30 items-center gap-1 truncate font-mono text-[11px] text-sky-600 hover:underline dark:text-sky-400"
                                   >
                                     {shortVulnSessionId(item.session_id)}
                                   </AppLink>
@@ -1268,15 +1291,15 @@ export function VulnsPage() {
                                 )}
                               </TableCell>
                               <TableCell
-                                className="py-2.5 align-top text-xs whitespace-nowrap text-muted-foreground"
+                                className="py-3 align-top text-xs whitespace-nowrap text-muted-foreground"
                                 title={formatDateTime(item.updated_at)}
                               >
                                 {formatRelativeTime(item.updated_at) || "—"}
                               </TableCell>
-                              <TableCell className="py-2.5 pr-4 text-right align-top text-muted-foreground">
+                              <TableCell className="py-3 pr-4 text-right align-top text-muted-foreground">
                                 <span className="inline-flex items-center gap-1 text-[11px]">
                                   <span className="sr-only">查看详情</span>
-                                  <ChevronRight className="ml-auto size-4" aria-hidden="true" />
+                                  <ChevronRight className="ml-auto size-icon" aria-hidden="true" />
                                 </span>
                               </TableCell>
                             </TableRow>
@@ -1304,9 +1327,9 @@ export function VulnsPage() {
                         aria-label="上一页"
                         title="上一页"
                         data-testid="vulns-page-prev"
-                        className="h-7 gap-0.5 px-2 text-[11px]"
+                        className="h-control-sm gap-1 px-2 text-[11px]"
                       >
-                        <ChevronLeft className="size-3" aria-hidden="true" />
+                        <ChevronLeft className="size-icon" aria-hidden="true" />
                         上一页
                       </Button>
                       <Button
@@ -1318,10 +1341,10 @@ export function VulnsPage() {
                         aria-label="下一页"
                         title="下一页"
                         data-testid="vulns-page-next"
-                        className="h-7 gap-0.5 px-2 text-[11px]"
+                        className="h-control-sm gap-1 px-2 text-[11px]"
                       >
                         下一页
-                        <ChevronRight className="size-3" aria-hidden="true" />
+                        <ChevronRight className="size-icon" aria-hidden="true" />
                       </Button>
                     </div>
                   </div>
@@ -1344,8 +1367,8 @@ export function VulnsPage() {
               <SheetHeader className="shrink-0 space-y-2 border-b px-4 py-4 text-left">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 space-y-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge variant="secondary" className="h-5 rounded-md px-1.5 font-mono text-[11px]">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge variant="secondary" className="h-control-xs rounded-full px-2 font-mono text-[11px]">
                         #{selectedRecord.id}
                       </Badge>
                       <span className={CATEGORY_BADGE_CLASS}>
@@ -1353,7 +1376,7 @@ export function VulnsPage() {
                       </span>
                       <span
                         className={cn(
-                          "inline-flex items-center rounded border px-1.5 py-0.5 text-[11px] leading-none font-medium",
+                          "inline-flex h-control-xs items-center rounded-full border px-2 text-[11px] leading-none font-medium",
                           vulnVerdictBadgeClass(selectedRecord.verdict),
                         )}
                         data-testid="vulns-detail-verdict"
@@ -1361,7 +1384,7 @@ export function VulnsPage() {
                         {vulnVerdictLabel(selectedRecord.verdict)}
                       </span>
                       {selectedRecord.confidence ? (
-                        <span className="rounded bg-muted/60 px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                        <span className="inline-flex h-control-xs items-center rounded-full bg-muted/60 px-2 text-[11px] text-muted-foreground">
                           置信度 {selectedRecord.confidence}
                         </span>
                       ) : null}
@@ -1392,7 +1415,7 @@ export function VulnsPage() {
               </SheetHeader>
 
               <div className="scrollbar-thin min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
-                <dl className="grid grid-cols-1 gap-3 rounded-lg border bg-muted/15 p-3 sm:grid-cols-2">
+                <dl className="grid grid-cols-1 gap-3 rounded-sm border bg-muted/15 p-3 sm:grid-cols-2">
                   <DetailField label="作者">{selectedRecord.author || "AI"}</DetailField>
                   <DetailField label="项目">
                     {selectedRecord.project_id === undefined ? (
@@ -1410,7 +1433,7 @@ export function VulnsPage() {
                         className="inline-flex max-w-full items-center gap-1 font-mono text-xs text-sky-600 hover:underline dark:text-sky-400"
                       >
                         <span className="truncate">{shortVulnSessionId(selectedRecord.session_id, 24)}</span>
-                        <ExternalLink className="size-3 shrink-0" aria-hidden="true" />
+                        <ExternalLink className="size-icon shrink-0" aria-hidden="true" />
                       </AppLink>
                     ) : (
                       <span className="text-muted-foreground">—</span>
@@ -1427,11 +1450,11 @@ export function VulnsPage() {
                     </span>
                   </DetailField>
                   <DetailField label="目标请求" className="sm:col-span-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
                       {selectedRecord.method ? (
                         <span
                           className={cn(
-                            "inline-flex shrink-0 items-center rounded border px-1 py-0.5 font-mono text-[10px] leading-none font-semibold",
+                            "inline-flex shrink-0 items-center rounded-xs border px-1 py-1 font-mono text-[10px] leading-none font-semibold",
                             methodBadgeClass(selectedRecord.method),
                           )}
                         >
@@ -1454,11 +1477,11 @@ export function VulnsPage() {
                   </DetailField>
                 </dl>
 
-                <section className="space-y-1.5">
+                <section className="space-y-2">
                   <h3 className="text-xs font-medium text-muted-foreground">参数</h3>
                   {selectedRecord.param ? (
                     <span
-                      className="inline-flex max-w-full rounded border bg-muted/40 px-2 py-1 font-mono text-[11.5px] break-all"
+                      className="inline-flex max-w-full rounded-xs border bg-muted/40 px-2 py-1 font-mono text-[11.5px] break-all"
                       data-testid="vulns-detail-param"
                     >
                       {selectedRecord.param}
@@ -1468,7 +1491,7 @@ export function VulnsPage() {
                   )}
                 </section>
 
-                <section className="space-y-1.5">
+                <section className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <h3 className="text-xs font-medium text-muted-foreground">
                       PoC（HTTP 报文 / curl，可直接粘贴到 Burp / Yakit 重放）
@@ -1477,7 +1500,7 @@ export function VulnsPage() {
                   </div>
                   {selectedRecord.poc ? (
                     <pre
-                      className="scrollbar-thin max-h-80 overflow-auto rounded-lg border bg-muted/30 p-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre select-text"
+                      className="scrollbar-thin max-h-80 overflow-auto rounded-sm border bg-muted/30 p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre select-text"
                       data-testid="vulns-detail-poc"
                     >
                       {selectedRecord.poc}
@@ -1487,7 +1510,7 @@ export function VulnsPage() {
                   )}
                 </section>
 
-                <section className="space-y-1.5">
+                <section className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <h3 className="text-xs font-medium text-muted-foreground">Payload</h3>
                     {selectedRecord.payload ? (
@@ -1496,7 +1519,7 @@ export function VulnsPage() {
                   </div>
                   {selectedRecord.payload ? (
                     <pre
-                      className="scrollbar-thin max-h-72 overflow-auto rounded-lg border bg-muted/30 p-2.5 font-mono text-[11.5px] leading-relaxed break-words whitespace-pre-wrap select-text"
+                      className="scrollbar-thin max-h-72 overflow-auto rounded-sm border bg-muted/30 p-3 font-mono text-[11.5px] leading-relaxed break-words whitespace-pre-wrap select-text"
                       data-testid="vulns-detail-payload"
                     >
                       {selectedRecord.payload}
@@ -1506,11 +1529,11 @@ export function VulnsPage() {
                   )}
                 </section>
 
-                <section className="space-y-1.5">
+                <section className="space-y-2">
                   <h3 className="text-xs font-medium text-muted-foreground">说明 / 证据</h3>
                   {selectedRecord.note ? (
                     <p
-                      className="rounded-lg border bg-muted/20 p-2.5 text-xs leading-relaxed break-words whitespace-pre-wrap select-text"
+                      className="rounded-sm border bg-muted/20 p-3 text-xs leading-relaxed break-words whitespace-pre-wrap select-text"
                       data-testid="vulns-detail-note"
                     >
                       {selectedRecord.note}
@@ -1520,9 +1543,9 @@ export function VulnsPage() {
                   )}
                 </section>
 
-                <section className="space-y-1.5">
+                <section className="space-y-2">
                   <h3 className="text-xs font-medium text-muted-foreground">关联流量</h3>
-                  <div className="flex flex-wrap items-center gap-1.5" data-testid="vulns-detail-related">
+                  <div className="flex flex-wrap items-center gap-2" data-testid="vulns-detail-related">
                     {isManualTrafficId(selectedRecord.traffic_id) ? (
                       <span className="text-[11px] text-muted-foreground" data-testid="vulns-detail-manual">
                         手动记录 · 无关联抓包（由 curl/bash 等抓包库之外的测试记录）
@@ -1534,7 +1557,7 @@ export function VulnsPage() {
                       </>
                     )}
                     {selectedRecord.related_traffic_ids.length > 0 ? (
-                      <span className="ml-1 text-[11px] text-muted-foreground">关联</span>
+                      <span className="text-[11px] text-muted-foreground">关联</span>
                     ) : null}
                     {selectedRecord.related_traffic_ids.map((id) => (
                       <TrafficLinkButton key={id} id={id} />
@@ -1550,7 +1573,7 @@ export function VulnsPage() {
 
               <div className="glass-bar flex shrink-0 flex-col gap-2 border-t px-4 py-3">
                 <div className="flex flex-wrap items-center gap-1" data-testid="vulns-verdict-edit">
-                  <span className="mr-1 text-[11px] text-muted-foreground">标记为</span>
+                  <span className="text-[11px] text-muted-foreground">标记为</span>
                   {VULN_VERDICTS.map((verdict) => {
                     const active = selectedRecord.verdict === verdict.value;
                     return (
@@ -1563,9 +1586,9 @@ export function VulnsPage() {
                         aria-pressed={active}
                         onClick={() => void handleSetVerdict(verdict.value)}
                         data-testid={`vulns-verdict-set-${verdict.value}`}
-                        className="h-7 flex-1 px-2 text-[11px] sm:h-6 sm:flex-none"
+                        className="h-control-sm flex-1 px-2 text-[11px] sm:h-control-xs sm:flex-none"
                       >
-                        {verdictSaving === verdict.value ? <Loader2 className="size-3 animate-spin" /> : null}
+                        {verdictSaving === verdict.value ? <Loader2 className="size-icon animate-spin" /> : null}
                         {verdict.label}
                       </Button>
                     );
@@ -1579,9 +1602,9 @@ export function VulnsPage() {
                     onClick={() => setDeleteDialogOpen(true)}
                     disabled={deleting}
                     data-testid="vulns-detail-delete"
-                    className="h-7 gap-1.5 text-xs text-destructive hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
+                    className="h-control-sm gap-2 text-xs text-destructive hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
                   >
-                    <Trash2 className="size-3.5" />
+                    <Trash2 className="size-icon" />
                     删除
                   </Button>
                 </div>
@@ -1600,7 +1623,7 @@ export function VulnsPage() {
         <DialogContent data-testid="vulns-delete-dialog" showCloseButton={false} className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-base">
-              <Trash2 className="size-4 text-destructive" aria-hidden="true" />
+              <Trash2 className="size-icon text-destructive" aria-hidden="true" />
               删除这条漏洞标注？
             </DialogTitle>
             <DialogDescription className="text-xs leading-relaxed">
@@ -1617,7 +1640,7 @@ export function VulnsPage() {
               onClick={() => setDeleteDialogOpen(false)}
               disabled={deleting}
               data-testid="vulns-delete-cancel"
-              className="h-8 text-xs"
+              className="h-control-sm text-xs"
             >
               取消
             </Button>
@@ -1628,9 +1651,9 @@ export function VulnsPage() {
               onClick={() => void handleConfirmDelete()}
               disabled={deleting}
               data-testid="vulns-delete-confirm"
-              className="h-8 gap-1.5 text-xs"
+              className="h-control-sm gap-2 text-xs"
             >
-              {deleting ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
+              {deleting ? <Loader2 className="size-icon animate-spin" /> : <Trash2 className="size-icon" />}
               {deleting ? "删除中…" : "确认删除"}
             </Button>
           </DialogFooter>

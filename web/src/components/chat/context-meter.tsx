@@ -76,13 +76,13 @@ export function ContextMeter({ contextTokens, compactThreshold, contextWindow, c
       aria-valuenow={Math.round(percent)}
       aria-valuetext={tooltip}
       className={cn(
-        "inline-flex items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums select-none",
-        compact ? "h-5 max-w-full" : "h-5 gap-2",
+        "inline-flex h-control-xs items-center gap-2 text-[11px] text-muted-foreground tabular-nums select-none",
+        compact && "max-w-full",
       )}
       title={tooltip}
     >
       <span className="whitespace-nowrap">上下文 {formatContextTokens(tokens)}</span>
-      <div className={cn("overflow-hidden rounded-full bg-muted", compact ? "h-1.5 w-12" : "h-1.5 w-24")}>
+      <div className={cn("overflow-hidden rounded-full bg-muted", compact ? "h-2 w-12" : "h-2 w-24")}>
         <div
           data-slot="context-meter-bar"
           className={cn("h-full rounded-full transition-all", barClass)}

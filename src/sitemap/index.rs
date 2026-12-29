@@ -2999,7 +2999,7 @@ impl SiteMapStore {
                 p.sort
             ));
         }
-        let limit = p.limit.clamp(1, 500);
+        let limit = p.limit.min(500);
         let prefix = normalize_tree_prefix(&p.prefix);
         let q_opt = p.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let flat_mode = p.flat || q_opt.is_some();

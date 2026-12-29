@@ -371,10 +371,10 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
       >
         {task ? (
           <>
-            <div className="flex shrink-0 items-start gap-3 border-b px-4 py-3.5 md:px-5">
+            <div className="flex shrink-0 items-start gap-3 border-b px-4 py-4 md:px-5">
               <div
                 className={cn(
-                  "mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl border bg-muted/40",
+                  "flex size-icon-xl shrink-0 items-center justify-center rounded-md border bg-muted/40",
                   liveStatus === "failed"
                     ? "border-red-500/30 text-red-500"
                     : liveStatus === "running"
@@ -383,9 +383,9 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                 )}
               >
                 {task.kind === "bash" ? (
-                  <Terminal className="size-4" aria-hidden="true" />
+                  <Terminal className="size-icon-md" aria-hidden="true" />
                 ) : (
-                  <Bot className="size-4" aria-hidden="true" />
+                  <Bot className="size-icon-md" aria-hidden="true" />
                 )}
               </div>
               <div className="min-w-0 flex-1 space-y-2">
@@ -409,7 +409,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
 
                 {task.kind === "bash" || task.command ? (
                   <code
-                    className="block max-h-24 overflow-y-auto rounded-md border bg-muted/40 px-2.5 py-1.5 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap text-foreground scrollbar-thin"
+                    className="block max-h-24 overflow-y-auto rounded-sm border bg-muted/40 px-3 py-2 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap text-foreground scrollbar-thin"
                     data-testid="task-log-command"
                     title={task.command ?? undefined}
                   >
@@ -472,12 +472,12 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                   aria-label={isAgentTask ? `停止子 Agent：${titleText}` : `停止进程：${titleText}`}
                   title={isAgentTask ? "停止该后台子 Agent 任务" : "终止该后台进程 / 任务"}
                   data-testid="task-log-stop"
-                  className="h-8 shrink-0 gap-1 px-2.5 text-xs text-muted-foreground hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
+                  className="h-control-sm shrink-0 gap-1 px-3 text-xs text-muted-foreground hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
                 >
                   {stopping ? (
-                    <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                    <Loader2 className="size-icon animate-spin" aria-hidden="true" />
                   ) : (
-                    <Square className="size-3 fill-current" aria-hidden="true" />
+                    <Square className="size-icon fill-current" aria-hidden="true" />
                   )}
                   {isAgentTask ? "停止子 Agent" : "停止进程"}
                 </Button>
@@ -490,9 +490,9 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                   aria-label="关闭日志抽屉"
                   title="关闭"
                   data-testid="task-log-close"
-                  className="-mt-1 -mr-1 shrink-0 text-muted-foreground hover:text-foreground"
+                  className="shrink-0 text-muted-foreground hover:text-foreground"
                 >
-                  <X className="size-4" />
+                  <X className="size-icon" />
                 </Button>
               </SheetClose>
             </div>
@@ -501,7 +501,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
               <div className="flex min-w-0 items-center gap-2 text-[11px] text-muted-foreground" role="status">
                 <span
                   className={cn(
-                    "size-1.5 shrink-0 rounded-full",
+                    "size-2 shrink-0 rounded-full",
                     terminalError
                       ? "bg-destructive"
                       : tailPhase === "done"
@@ -512,7 +512,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                 />
                 <span data-testid="task-log-tail-state">{tailStatusText}</span>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-2">
                 <Button
                   type="button"
                   variant="outline"
@@ -522,12 +522,12 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                   title={isAgentTask ? "复制全部结果文本" : "复制当前全部日志文本"}
                   aria-label={isAgentTask ? "复制全部结果" : "复制全部日志"}
                   data-testid="task-log-copy-all"
-                  className="h-8 gap-1 text-xs"
+                  className="h-control-sm gap-1 text-xs"
                 >
                   {copiedAll ? (
-                    <Check className="size-3 text-emerald-600" aria-hidden="true" />
+                    <Check className="size-icon text-emerald-600" aria-hidden="true" />
                   ) : (
-                    <Copy className="size-3" aria-hidden="true" />
+                    <Copy className="size-icon" aria-hidden="true" />
                   )}
                   复制全部
                 </Button>
@@ -539,9 +539,9 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                     onClick={handleClearScreen}
                     title="只清空当前窗口显示，不会删除服务端日志文件"
                     data-testid="task-log-clear"
-                    className="h-8 text-xs text-muted-foreground hover:text-foreground"
+                    className="h-control-sm text-xs text-muted-foreground hover:text-foreground"
                   >
-                    <Eraser className="size-3" aria-hidden="true" />
+                    <Eraser className="size-icon" aria-hidden="true" />
                     清空屏幕
                   </Button>
                 ) : null}
@@ -552,9 +552,9 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                   onClick={handleRefresh}
                   title={isAgentTask ? "重新加载子 Agent 结果" : "从 offset=0 重新加载完整输出"}
                   data-testid="task-log-refresh"
-                  className="h-8 text-xs"
+                  className="h-control-sm text-xs"
                 >
-                  <RefreshCw className="size-3" aria-hidden="true" />
+                  <RefreshCw className="size-icon" aria-hidden="true" />
                   刷新
                 </Button>
               </div>
@@ -562,7 +562,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
 
             {task.error ? (
               <div
-                className="mx-4 mt-3 shrink-0 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 font-mono text-xs break-words whitespace-pre-wrap text-red-600 md:mx-5 dark:text-red-400"
+                className="mx-4 mt-3 shrink-0 rounded-sm border border-red-500/30 bg-red-500/10 px-3 py-2 font-mono text-xs break-words whitespace-pre-wrap text-red-600 md:mx-5 dark:text-red-400"
                 data-testid="task-log-error"
               >
                 {task.error}
@@ -613,14 +613,14 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
                   data-testid="task-log-jump-bottom"
                   className="absolute right-4 bottom-4 z-10 gap-1 rounded-full border bg-background/95 text-foreground shadow-md hover:bg-accent hover:text-accent-foreground"
                 >
-                  <ArrowDown className="size-3.5" aria-hidden="true" />
+                  <ArrowDown className="size-icon" aria-hidden="true" />
                   回到底部
                 </Button>
               ) : null}
             </div>
 
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-4 py-2.5 text-[11px] text-muted-foreground md:px-5">
-              <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-4 py-3 text-[11px] text-muted-foreground md:px-5">
+              <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
                 {!isAgentTask ? (
                   <span className="font-mono tabular-nums" data-testid="task-log-offset">
                     offset: {committedOffset}
@@ -633,7 +633,7 @@ function TaskLogSheetInner({ task, open, onOpenChange, onRefreshRequest }: TaskL
               </div>
               {!isAgentTask ? (
                 <span className="flex items-center gap-1 text-[10px] text-muted-foreground/80">
-                  <CircleAlert className="size-3 shrink-0" aria-hidden="true" />
+                  <CircleAlert className="size-icon shrink-0" aria-hidden="true" />
                   清空屏幕只清除本地显示，不影响服务端日志
                 </span>
               ) : null}

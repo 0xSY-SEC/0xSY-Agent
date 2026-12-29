@@ -2,8 +2,19 @@
 //!
 //! Every event published gets a monotonic `seq` (starting at 1) inserted into its JSON
 //! object, is kept in a bounded ring buffer for `?since=<seq>` replay, and is broadcast to
-//! live SSE subscribers. Lagging subscribers receive a broadcast `Lagged` error and the SSE
-//! endpoint closes the stream so the client can reconnect with `since=<lastSeq>`.
+//! live SSE subscribers. Lagging subscribers receive a broadcast `Lagged` error and recover
+//! from the ring buffer (or close the stream with a reset when control events were evicted).
+//!
+//! BUG-36: bulk text/thinking deltas and one-shot control events (`permission_request`,
+//! `permission_resolved`, `plan`, `topology`, `run_start`, `done`, ...) share `seq` and the
+//! ring, but when the ring is full **deltas are evicted first**. Deltas are retained only in
+//! spare capacity: a delta arriving when the ring is full of control events is dropped, and
+//! new control events always evict a retained delta before any control event. Control events
+//! are evicted in FIFO order and tracked by `max_evicted_control_seq`, so a consumer whose
+//! resume cursor is still at or past that watermark never loses a control event and never
+//! triggers a spurious `hello {reset:true}` just because streamed deltas were dropped.
+//! Memory stays bounded by `capacity` entries (deltas are small stream chunks; large complete
+//! payloads such as `assistant_message` / `tool_result` are control-classified and retained).
 
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -13,6 +24,26 @@ use tokio::sync::broadcast;
 
 /// Number of events retained for replay (`?since=`); older events are evicted.
 pub const DEFAULT_EVENT_CAPACITY: usize = 4096;
+
+fn is_delta_type(value: &Value) -> bool {
+    matches!(
+        value.get("type").and_then(Value::as_str),
+        Some("text_delta" | "thinking_delta" | "tool_input_delta")
+    )
+}
+
+/// Whether an event is a high-volume streaming delta (evictable before control events).
+pub fn is_bulk_delta_event(value: &Value) -> bool {
+    if is_delta_type(value) {
+        return true;
+    }
+    if value.get("type").and_then(Value::as_str) == Some("subagent_event")
+        && let Some(inner) = value.get("event")
+    {
+        return is_delta_type(inner);
+    }
+    false
+}
 
 /// Server process epoch (`<pid>-<start_ms>`), generated once per process and shared by every
 /// session/SSE stream so clients can detect a server restart / sequence reset.
@@ -27,10 +58,21 @@ pub fn process_epoch() -> &'static str {
     })
 }
 
+struct BufferedEvent {
+    seq: u64,
+    is_delta: bool,
+    value: Value,
+}
+
 struct EventLog {
     /// Sequence number assigned to the next published event (starts at 1).
     next_seq: u64,
-    buffer: VecDeque<Value>,
+    /// Retained events in ascending `seq` order (deltas may have gaps).
+    buffer: VecDeque<BufferedEvent>,
+    /// Highest `seq` among evicted non-delta (control) events. Because control events are
+    /// evicted in FIFO order, every control event with `seq <= max_evicted_control_seq` has
+    /// been evicted and every control event with `seq > max_evicted_control_seq` is retained.
+    max_evicted_control_seq: u64,
 }
 
 /// Append-only ring buffer + broadcast channel of session events.
@@ -56,6 +98,7 @@ impl SessionEvents {
             log: Mutex::new(EventLog {
                 next_seq: 1,
                 buffer: VecDeque::with_capacity(capacity.min(DEFAULT_EVENT_CAPACITY)),
+                max_evicted_control_seq: 0,
             }),
             tx,
         }
@@ -65,22 +108,40 @@ impl SessionEvents {
         self.log.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Insert `"seq": n` into `value`, append it to the ring buffer (evicting the oldest
-    /// event when full) and broadcast it to live subscribers. Returns the assigned sequence.
-    ///
-    /// The broadcast happens while the log lock is held so live subscribers observe events in
-    /// exactly the same order as their sequence numbers.
-    pub fn publish(&self, mut value: Value) -> u64 {
+    /// Publish an event, classifying bulk text/thinking deltas as evictable before control events.
+    pub fn publish(&self, value: Value) -> u64 {
+        let is_delta = is_bulk_delta_event(&value);
+        self.publish_classified(value, is_delta)
+    }
+
+    /// Publish a control-plane event (`permission_request`, `plan`, `done`, ...). Control
+    /// events are never evicted while a delta remains in the ring buffer.
+    pub fn publish_control(&self, value: Value) -> u64 {
+        self.publish_classified(value, false)
+    }
+
+    fn publish_classified(&self, mut value: Value, is_delta: bool) -> u64 {
         let mut log = self.lock();
         let seq = log.next_seq;
         log.next_seq += 1;
         if let Some(object) = value.as_object_mut() {
             object.insert("seq".to_string(), Value::from(seq));
         }
-        if log.buffer.len() >= self.capacity {
-            log.buffer.pop_front();
+        log.buffer.push_back(BufferedEvent { seq, is_delta, value: value.clone() });
+        while log.buffer.len() > self.capacity {
+            match log.buffer.iter().position(|entry| entry.is_delta) {
+                Some(index) => {
+                    log.buffer.remove(index);
+                }
+                None => {
+                    if let Some(front) = log.buffer.pop_front() {
+                        log.max_evicted_control_seq = log.max_evicted_control_seq.max(front.seq);
+                    } else {
+                        break;
+                    }
+                }
+            }
         }
-        log.buffer.push_back(value.clone());
         let _ = self.tx.send(value);
         seq
     }
@@ -95,29 +156,25 @@ impl SessionEvents {
         let log = self.lock();
         log.buffer
             .iter()
-            .filter(|value| event_seq(value).is_some_and(|seq| seq > since))
-            .cloned()
+            .filter(|entry| entry.seq > since)
+            .map(|entry| entry.value.clone())
             .collect()
     }
 
-    /// Like [`SessionEvents::replay_since`], but also reports whether the returned events are
-    /// contiguous with `since` (the first replayed event is exactly `since + 1`). `false`
-    /// means events in `(since, ..]` were evicted from the ring buffer and the caller should
-    /// signal a reset/close instead of silently delivering a gap.
+    /// Like [`SessionEvents::replay_since`], but also reports whether the returned events
+    /// contain every retained control event after `since` (i.e. no **control** event after
+    /// `since` was evicted; evicted streaming deltas do not count as a gap because assistant
+    /// messages / snapshots carry complete turn text). `false` means control events in
+    /// `(since, ..]` were evicted and the caller must signal a reset/close instead.
     pub fn replay_since_checked(&self, since: u64) -> (Vec<Value>, bool) {
         let log = self.lock();
-        let last_seq = log.next_seq.saturating_sub(1);
         let events: Vec<Value> = log
             .buffer
             .iter()
-            .filter(|value| event_seq(value).is_some_and(|seq| seq > since))
-            .cloned()
+            .filter(|entry| entry.seq > since)
+            .map(|entry| entry.value.clone())
             .collect();
-        let contiguous = match events.first().and_then(event_seq) {
-            Some(first) => first == since.saturating_add(1),
-            // No newer event exists: nothing was missed (`since` at/after the tip).
-            None => since >= last_seq,
-        };
+        let contiguous = since >= log.max_evicted_control_seq;
         (events, contiguous)
     }
 
@@ -130,18 +187,29 @@ impl SessionEvents {
     /// `seq > since` (`None` replays nothing) under one lock, so the reported `last_seq`
     /// and replay set are consistent.
     pub fn snapshot_since(&self, since: Option<u64>) -> (u64, Vec<Value>) {
+        let (last_seq, events, _) = self.snapshot_since_checked(since);
+        (last_seq, events)
+    }
+
+    /// Like [`SessionEvents::snapshot_since`], also returning whether the replay contains
+    /// all control events after `since` (no unrecoverable control-plane gap).
+    pub fn snapshot_since_checked(&self, since: Option<u64>) -> (u64, Vec<Value>, bool) {
         let log = self.lock();
         let last_seq = log.next_seq.saturating_sub(1);
-        let events = match since {
+        let events: Vec<Value> = match since {
             Some(since) => log
                 .buffer
                 .iter()
-                .filter(|value| event_seq(value).is_some_and(|seq| seq > since))
-                .cloned()
+                .filter(|entry| entry.seq > since)
+                .map(|entry| entry.value.clone())
                 .collect(),
             None => Vec::new(),
         };
-        (last_seq, events)
+        let contiguous = match since {
+            Some(since) => since >= log.max_evicted_control_seq,
+            None => true,
+        };
+        (last_seq, events, contiguous)
     }
 
     /// Number of active broadcast subscribers (live SSE streams).
@@ -160,9 +228,6 @@ impl SessionEvents {
     }
 }
 
-fn event_seq(value: &Value) -> Option<u64> {
-    value.get("seq").and_then(Value::as_u64)
-}
 
 #[cfg(test)]
 mod tests {
@@ -315,5 +380,112 @@ mod tests {
         assert_eq!(events.subscriber_count(), 1);
         drop(rx);
         assert_eq!(events.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn deltas_never_evict_control_events_when_the_ring_is_full_of_controls() {
+        let events = SessionEvents::new(4);
+        let control_seqs: Vec<u64> = (1..=4)
+            .map(|n| events.publish(json!({"type": "permission_request", "request_id": format!("r{n}")})))
+            .collect();
+        assert_eq!(events.len(), 4);
+        for n in 0..1000 {
+            events.publish(json!({"type": "text_delta", "text": format!("d{n}")}));
+            events.publish(json!({
+                "type": "subagent_event",
+                "event": {"type": "text_delta", "text": "nested"}
+            }));
+        }
+        assert_eq!(events.len(), 4, "ring size stays bounded");
+        let retained = events.replay_since(0);
+        let seqs: Vec<u64> = retained.iter().filter_map(|v| v["seq"].as_u64()).collect();
+        assert_eq!(seqs, control_seqs, "deltas must be dropped instead of evicting controls: {retained:?}");
+        assert!(
+            events.replay_since_checked(0).1,
+            "delta-only eviction must never flag an unrecoverable control gap"
+        );
+    }
+
+    #[test]
+    fn control_events_evict_deltas_before_older_controls() {
+        let events = SessionEvents::new(4);
+        let first = events.publish(json!({"type": "permission_request", "request_id": "r1"}));
+        for n in 0..20 {
+            events.publish(json!({"type": "text_delta", "text": format!("d{n}")}));
+        }
+        let retained = events.replay_since(0);
+        assert!(
+            retained.iter().any(|v| v["seq"].as_u64() == Some(first)),
+            "first control must survive a full delta ring: {retained:?}"
+        );
+
+        // Adding another control into a ring that still holds deltas evicts a delta, not the
+        // oldest control, and the watermark still only advances for evicted controls.
+        let second = events.publish_control(json!({"type": "done", "run_id": "r1"}));
+        let (retained, contiguous) = events.replay_since_checked(0);
+        assert!(contiguous, "no control event was evicted");
+        let seqs: Vec<u64> = retained.iter().filter_map(|v| v["seq"].as_u64()).collect();
+        assert!(seqs.contains(&first), "older control retained: {seqs:?}");
+        assert!(seqs.contains(&second), "new control retained: {seqs:?}");
+        assert_eq!(events.len(), 4);
+    }
+
+    #[test]
+    fn permission_request_survives_delta_flood_without_reset() {
+        let events = SessionEvents::new(8);
+        let permission_seq = events.publish(json!({
+            "type": "permission_request",
+            "session_id": "s1",
+            "request_id": "req-1",
+        }));
+        // Publish 100 bulk deltas (and nested subagent deltas) — 12x the ring capacity.
+        for n in 0..100 {
+            events.publish(json!({"type": "text_delta", "text": format!("d{n}")}));
+            events.publish(json!({
+                "type": "subagent_event",
+                "event": {"type": "thinking_delta", "text": "t"},
+            }));
+        }
+        assert_eq!(events.len(), 8, "ring size stays bounded");
+
+        let replay = events.replay_since(0);
+        assert!(
+            replay.iter().any(|v| v["type"] == "permission_request" && v["seq"] == permission_seq),
+            "permission_request must not be evicted by deltas: {replay:?}"
+        );
+        let (checked_replay, contiguous) = events.replay_since_checked(0);
+        assert!(contiguous, "delta-only eviction must not report an unrecoverable gap");
+        assert!(checked_replay.iter().any(|v| v["request_id"] == "req-1"));
+
+        let (last_seq, snapshot, snap_contiguous) = events.snapshot_since_checked(Some(0));
+        assert_eq!(last_seq, events.last_seq());
+        assert!(snap_contiguous);
+        assert!(snapshot.iter().any(|v| v["type"] == "permission_request"));
+
+        // Other control events (done, plan, topology) are also protected.
+        events.publish_control(json!({"type": "done", "run_id": "r1"}));
+        let retained = events.replay_since(0);
+        assert!(retained.iter().any(|v| v["type"] == "done"));
+        assert!(events.replay_since_checked(0).1);
+    }
+
+    #[test]
+    fn control_watermark_still_detects_real_control_eviction() {
+        let events = SessionEvents::new(3);
+        for n in 1..=4u64 {
+            events.publish_control(json!({"type": "permission_request", "request_id": format!("r{n}")}));
+        }
+        // Capacity 3: r1 (seq 1) was evicted; r2, r3, r4 (seq 2, 3, 4) remain.
+        let (replay0, contiguous0) = events.replay_since_checked(0);
+        assert!(!contiguous0, "client at seq 0 missed evicted control event seq 1");
+        assert_eq!(replay0.len(), 3);
+
+        // A client that already received seq 1 lost no control event it had not seen.
+        let (replay1, contiguous1) = events.replay_since_checked(1);
+        assert!(contiguous1, "client at seq 1 has seen all evicted control events");
+        let seqs: Vec<u64> = replay1.iter().filter_map(|v| v["seq"].as_u64()).collect();
+        assert_eq!(seqs, vec![2, 3, 4]);
+        assert!(!events.snapshot_since_checked(Some(0)).2);
+        assert!(events.snapshot_since_checked(Some(1)).2);
     }
 }

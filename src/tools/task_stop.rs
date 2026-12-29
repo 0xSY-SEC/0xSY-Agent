@@ -21,7 +21,7 @@ pub const TASK_STOP_DESCRIPTION: &str = "Stop a running background task (an agen
 `run_in_background=true`, identified by its `agentId`, or a background shell command launched with `bash` and \
 `run_in_background=true`). For a background command the entire process group/tree is terminated (SIGTERM, then \
 SIGKILL after a grace period). The task is marked `killed` and a `<task-notification>` with the stopped status is \
-sent to the conversation. Calling it on a task that already finished returns a hint and changes nothing.";
+sent to the conversation. Calling it on a task that already finished returns a hint and changes nothing. Fork subagents cannot use this tool: it is inherited only because a fork shares the parent's tool array for prompt caching, and calling it from a fork is rejected.";
 
 /// Stop the operating-system process tree / process group of a Bash task (`task.pid`).
 ///

@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, Copy, Plug, RefreshCw } from "lucide-react";
+import { Check, Copy, Plug, Plus, RefreshCw } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -43,21 +43,21 @@ function ExampleCard({ title, hint, code, testId }: { title: string; hint: strin
   };
 
   return (
-    <div className="overflow-hidden rounded-xl border bg-card/70 shadow-xs">
-      <div className="flex items-center justify-between gap-2 border-b bg-muted/40 px-3 py-1.5 text-xs font-medium">
+    <div className="overflow-hidden rounded-lg border bg-card/70 shadow-xs">
+      <div className="flex items-center justify-between gap-2 border-b bg-muted/40 px-3 py-2 text-xs font-medium">
         <span className="min-w-0 truncate">{title}</span>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-2">
           <span className="hidden font-mono text-[10px] font-normal text-muted-foreground sm:inline">{hint}</span>
           <Button
             type="button"
             variant="outline"
             size="xs"
-            className="h-8 gap-1 px-2 text-[11px]"
+            className="h-control-sm gap-1 px-2 text-[11px]"
             onClick={() => void handleCopy()}
             aria-label={`复制${title}示例`}
             data-testid={testId}
           >
-            {copied ? <Check className="size-3 text-emerald-600" /> : <Copy className="size-3" />}
+            {copied ? <Check className="size-icon text-emerald-600" /> : <Copy className="size-icon" />}
             复制
           </Button>
         </div>
@@ -69,7 +69,15 @@ function ExampleCard({ title, hint, code, testId }: { title: string; hint: strin
   );
 }
 
-export function McpEmptyState({ onRefresh, refreshing }: { onRefresh: () => void; refreshing: boolean }) {
+export function McpEmptyState({
+  onRefresh,
+  refreshing,
+  onCreate,
+}: {
+  onRefresh: () => void;
+  refreshing: boolean;
+  onCreate?: () => void;
+}) {
   return (
     <Card className="border-dashed bg-muted/20 py-0">
       <Empty className="p-6 md:p-10">
@@ -79,9 +87,11 @@ export function McpEmptyState({ onRefresh, refreshing }: { onRefresh: () => void
           </EmptyMedia>
           <EmptyTitle>尚未配置 MCP 服务器</EmptyTitle>
           <EmptyDescription>
-            当前后端未返回任何 MCP 服务器。在 <code className="font-mono">~/.0xsy/settings.json</code> 或项目{" "}
+            点击「新增 MCP 服务器」即可添加 stdio 或 Streamable HTTP 服务，保存后立即连接并写入{" "}
+            <code className="font-mono">settings.json</code>（无需重启）。也可手动编辑{" "}
+            <code className="font-mono">~/.0xsy/settings.json</code> 或项目{" "}
             <code className="font-mono">.0xsy/settings.json</code> 的 <code className="font-mono">mcp_servers</code>{" "}
-            中添加配置并重启后，点击「重新检查」即可加载。
+            后重启服务加载。
           </EmptyDescription>
         </EmptyHeader>
 
@@ -103,11 +113,17 @@ export function McpEmptyState({ onRefresh, refreshing }: { onRefresh: () => void
 
           <p className="text-center text-xs text-muted-foreground">
             HTTP Token 建议用{" "}
-            <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">{`\${ENV_NAME}`}</code>{" "}
+            <code className="rounded-xs bg-muted px-1 py-1 font-mono text-[11px]">{`\${ENV_NAME}`}</code>{" "}
             环境变量引用，避免把真实密钥明文写入配置文件。
           </p>
 
-          <div className="flex justify-center pt-1">
+          <div className="flex flex-wrap justify-center gap-2 pt-1">
+            {onCreate ? (
+              <Button type="button" size="sm" onClick={onCreate} data-testid="mcp-empty-create">
+                <Plus />
+                新增 MCP 服务器
+              </Button>
+            ) : null}
             <Button type="button" variant="outline" size="sm" onClick={onRefresh} disabled={refreshing}>
               <RefreshCw className={refreshing ? "animate-spin" : undefined} />
               重新检查

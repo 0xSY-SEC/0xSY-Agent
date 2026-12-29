@@ -9,9 +9,10 @@
 //! findings into the pool's persistent [`crate::vulns::VulnStore`].
 
 use crate::browser::{BrowserPool, resolve_pool_for_tool};
+use crate::permissions::PermissionDecision;
 use crate::traffic::replay::{
     BatchProbeItem, BatchProbeOutcome, BatchProbeSpec, ReplayCaller, ReplayError, ReplayInput,
-    execute_batch_probes, execute_replay_with_scope, parse_replay_input,
+    execute_batch_probes, execute_replay_with_scope, is_safe_probe_method, parse_replay_input,
 };
 use crate::traffic::{
     BodyEncoding, TrafficBody, TrafficDetail, TrafficFilter, TrafficStore, base64_decode,
@@ -21,8 +22,8 @@ use crate::traffic::{
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
 use crate::vulns::{
     VULN_CATEGORY_KEYS, VULN_CONFIDENCES, VULN_VERDICT_KEYS, NewVuln, TrafficSnapshot, VulnFilter,
-    VulnRecord, manual_poc_for, manual_traffic_id, repro_poc_from_detail, validate_category,
-    validate_confidence, validate_verdict,
+    VulnRecord, manual_poc_for, manual_traffic_id_for_project, repro_poc_from_detail,
+    validate_category, validate_confidence, validate_verdict,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
@@ -73,18 +74,95 @@ fn pool_secrets(pool: &BrowserPool) -> Vec<String> {
     crate::traffic::merge_redaction_secrets(&extra)
 }
 
-/// Whether a traffic entry belongs to the caller's project scope. Unscoped callers (`None`) may
-/// access every entry; project-scoped callers only entries tagged with the exact same project.
+/// Unified traffic/vuln ownership rule shared by `traffic_query` / `traffic_get` /
+/// `traffic_annotate` / `traffic_replay` annotations and `js_analyze` (BUG-27, BUG-39).
+///
+/// * A project-scoped caller can access entries of the same project (matching the project
+///   isolation model used by `traffic_query`); unassigned entries (`project_id = null`, e.g.
+///   manual takeover tabs) are accessible only with `include_unassigned` AND when they belong to
+///   the caller's own session.
+/// * A project-less caller (CLI / unscoped) can access unassigned entries, or project-owned
+///   entries belonging to its own session — never arbitrary project entries.
+pub(crate) fn entry_accessible(
+    entry_project: Option<&str>,
+    entry_session: Option<&str>,
+    caller_project: Option<&str>,
+    caller_session: Option<&str>,
+    include_unassigned: bool,
+) -> bool {
+    fn norm(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|v| !v.is_empty())
+    }
+    let entry_project = norm(entry_project);
+    let entry_session = norm(entry_session);
+    let caller_project = norm(caller_project);
+    let caller_session = norm(caller_session);
+    match caller_project {
+        Some(caller) => {
+            if entry_project == Some(caller) {
+                true
+            } else if entry_project.is_none() {
+                include_unassigned
+                    && entry_session.is_some()
+                    && caller_session.is_some()
+                    && entry_session == caller_session
+            } else {
+                false
+            }
+        }
+        None => match entry_project {
+            None => true,
+            Some(_) => {
+                entry_session.is_some()
+                    && caller_session.is_some()
+                    && entry_session == caller_session
+            }
+        },
+    }
+}
+
+/// [`entry_accessible`] plus a same-session requirement when both the entry and the caller carry
+/// a session id. Used by `js_analyze` so intel from another session of the same project is never
+/// mixed into the caller's sitemap/blackboard (BUG-39).
+pub(crate) fn entry_accessible_in_session(
+    entry_project: Option<&str>,
+    entry_session: Option<&str>,
+    caller_project: Option<&str>,
+    caller_session: Option<&str>,
+    include_unassigned: bool,
+) -> bool {
+    if !entry_accessible(
+        entry_project,
+        entry_session,
+        caller_project,
+        caller_session,
+        include_unassigned,
+    ) {
+        return false;
+    }
+    fn norm(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|v| !v.is_empty())
+    }
+    match (norm(entry_session), norm(caller_session)) {
+        (Some(entry), Some(caller)) => entry == caller,
+        _ => true,
+    }
+}
+
+/// Back-compat wrapper for the common (non-unassigned) access check.
 fn entry_in_caller_scope(
     entry_project: Option<&str>,
+    entry_session: Option<&str>,
     caller_project: Option<&str>,
+    caller_session: Option<&str>,
 ) -> bool {
-    match caller_project {
-        None => true,
-        Some(caller) => {
-            entry_project.map(str::trim).filter(|p| !p.is_empty()) == Some(caller)
-        }
-    }
+    entry_accessible(
+        entry_project,
+        entry_session,
+        caller_project,
+        caller_session,
+        false,
+    )
 }
 
 fn sanitize_output_headers(
@@ -130,7 +208,9 @@ impl Tool for TrafficQueryTool {
 (substring of url/path/method/host; `q` also accepted), `session_id` (exact session id), `project_id` \
 (caller's project scope; when the caller is project-scoped this filter is fixed to the caller's project and \
 cannot be widened), `owner` (exact caller/agent id), `source` (browser|repeater|agent), \
-`limit` (default 50, max 500). Returns newest-first compact summary lines (one JSON object per line); \
+`limit` (default 50, max 500). `include_unassigned` (default false): when true, also include unattributed \
+(`project_id = null`, e.g. manual takeover tab) entries belonging to the caller's session — without it, \
+unassigned entries are hidden from project-scoped callers. Returns newest-first compact summary lines (one JSON object per line); \
 when more entries match than `limit`, the header reports how many were skipped. \
 Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to resend/modify a request."
     }
@@ -147,6 +227,7 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
                 "session_id": { "type": "string", "description": "Filter to one session id (exact match)." },
                 "project_id": { "type": "string", "description": "Project scope filter (defaults to the caller project_id)." },
                 "owner": { "type": "string", "description": "Filter to one tab owner (caller id like main or subagent id, exact match)." },
+                "include_unassigned": { "type": "boolean", "description": "Also include unassigned (project_id=null) entries belonging to the caller's session (default false)." },
                 "source": { "type": "string", "description": "Optional source filter: browser, repeater or agent." },
                 "limit": { "type": "integer", "minimum": 1, "description": "Max entries to return (default 50, max 500)." }
             }
@@ -218,7 +299,52 @@ Use `traffic_get` with an `id` for full headers and bodies, `traffic_replay` to 
             owner: input.get("owner").and_then(Value::as_str).map(str::to_string),
             source: input.get("source").and_then(Value::as_str).map(str::to_string),
         };
+        let include_unassigned = input
+            .get("include_unassigned")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let caller_session = ctx_session(ctx);
         let mut entries = pool.traffic_store().query(&filter);
+        // Apply the unified ownership rule (project + session) to query results as well, so an
+        // out-of-scope entry can never leak through a model-supplied `session_id`/`project_id`
+        // filter (BUG-27, BUG-39).
+        entries.retain(|e| {
+            entry_accessible(
+                e.project_id.as_deref(),
+                e.session_id.as_deref(),
+                caller_project.as_deref(),
+                caller_session.as_deref(),
+                false,
+            )
+        });
+        if include_unassigned
+            && let Some(cs) = caller_session.as_deref()
+        {
+            // Unassigned entries (`project_id = null`, e.g. manual takeover tabs) are only
+            // visible for the caller's own session (BUG-39).
+            let unassigned_filter = TrafficFilter {
+                session_id: Some(cs.to_string()),
+                project_id: None,
+                unassigned: true,
+                limit: usize::MAX,
+                ..filter.clone()
+            };
+            let mut seen: std::collections::HashSet<u64> =
+                entries.iter().map(|e| e.id).collect();
+            for item in pool.traffic_store().query(&unassigned_filter) {
+                if entry_accessible(
+                    item.project_id.as_deref(),
+                    item.session_id.as_deref(),
+                    caller_project.as_deref(),
+                    Some(cs),
+                    true,
+                ) && seen.insert(item.id)
+                {
+                    entries.push(item);
+                }
+            }
+            entries.sort_by(|a, b| b.id.cmp(&a.id));
+        }
         let total_matches = entries.len();
         let skipped = total_matches.saturating_sub(limit);
         entries.truncate(limit);
@@ -396,13 +522,22 @@ Frame lists are still truncated for context size."
         let pool = pool_for(&self.pool, ctx);
         let secrets = pool_secrets(&pool);
         let caller_project = ctx_project(ctx);
+        let caller_session = ctx_session(ctx);
         let Some(detail) = pool.traffic_store().get(id) else {
             return Ok(ToolResult::error(format!("traffic entry {id} not found"))
                 .with_summary(format!("traffic_get → {id} not found")));
         };
-        // Ownership check: a project-scoped caller can only read entries tagged with the same
-        // project (mismatched or unattributed entries are reported as not found).
-        if !entry_in_caller_scope(detail.summary.project_id.as_deref(), caller_project.as_deref()) {
+        // Ownership check: callers only read entries inside their project/session scope
+        // (out-of-scope entries are reported as not found). Unassigned entries
+        // (`project_id = null`) belonging to the caller's own session — e.g. manual takeover
+        // tabs surfaced by `traffic_query(include_unassigned=true)` — are readable (BUG-39).
+        if !entry_accessible(
+            detail.summary.project_id.as_deref(),
+            detail.summary.session_id.as_deref(),
+            caller_project.as_deref(),
+            caller_session.as_deref(),
+            true,
+        ) {
             return Ok(ToolResult::error(format!("traffic entry {id} not found"))
                 .with_summary(format!("traffic_get → {id} not found")));
         }
@@ -410,7 +545,14 @@ Frame lists are still truncated for context size."
             .vuln_store()
             .list_for_traffic(id)
             .into_iter()
-            .filter(|v| entry_in_caller_scope(v.project_id.as_deref(), caller_project.as_deref()))
+            .filter(|v| {
+                entry_in_caller_scope(
+                    v.project_id.as_deref(),
+                    v.session_id.as_deref(),
+                    caller_project.as_deref(),
+                    caller_session.as_deref(),
+                )
+            })
             .collect();
         let text = format_detail_for_model(&detail, body_offset, body_limit, which, &annotations, &secrets);
         Ok(ToolResult::ok(text).with_summary(format!("traffic_get → #{id}")))
@@ -1174,7 +1316,7 @@ async fn run_batch_replay(
         ))
         .with_summary("traffic_replay: invalid batch input"));
     }
-    if src_mode && !matches!(spec.method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+    if src_mode && !is_safe_probe_method(&spec.method) {
         return Ok(ToolResult::error(format!(
             "traffic_replay batch: method `{}` is not allowed in SRC mode (only GET, HEAD, OPTIONS)",
             spec.method
@@ -1240,6 +1382,58 @@ async fn run_batch_replay(
     Ok(ToolResult::ok(text).with_summary(summary))
 }
 
+impl TrafficReplayTool {
+    /// SRC non-destructive method gate covering BOTH single and batch modes. When `method` is
+    /// omitted on a single replay of an existing entry `id`, the inherited original method is
+    /// resolved from the traffic store (mirrors `resolve_input`).
+    fn src_method_rejection(&self, input: &Value, ctx: &ToolContext) -> Option<String> {
+        if !ctx.engagement_mode().is_src() {
+            return None;
+        }
+        let method = replay_effective_method(self, input, ctx);
+        if is_safe_probe_method(&method) {
+            None
+        } else {
+            Some(format!(
+                "traffic_replay: method `{method}` is not allowed in SRC mode (only GET, HEAD, OPTIONS)"
+            ))
+        }
+    }
+}
+
+/// Resolve the HTTP method a replay will actually use: `batch.method` for batch replays,
+/// otherwise an explicit `method`, otherwise the original entry's method (when replaying by
+/// `id`), defaulting to `GET`.
+fn replay_effective_method(tool: &TrafficReplayTool, input: &Value, ctx: &ToolContext) -> String {
+    if input.get("batch").filter(|v| !v.is_null()).is_some() {
+        input
+            .get("batch")
+            .and_then(|b| b.get("method"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("GET")
+            .to_ascii_uppercase()
+    } else if let Some(explicit) = input
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        explicit.to_ascii_uppercase()
+    } else if let Some(id) = input.get("id").and_then(Value::as_u64) {
+        pool_for(&tool.pool, ctx)
+            .traffic_store()
+            .get(id)
+            .map(|d| d.summary.method.trim().to_string())
+            .filter(|m| !m.is_empty() && m != "WS")
+            .unwrap_or_else(|| "GET".to_string())
+            .to_ascii_uppercase()
+    } else {
+        "GET".to_string()
+    }
+}
+
 #[async_trait]
 impl Tool for TrafficReplayTool {
     fn name(&self) -> &str {
@@ -1263,7 +1457,8 @@ vulnerability annotation after a successful replay; `poc` is a directly reproduc
 request packet (request line + headers + blank line + body, pasteable directly into Burp Repeater / Yakit), and \
 only use a curl command or script when no HTTP packet can be produced; it is auto-generated (HTTP packet from the \
 captured request, falling back to curl when the body is binary/partial) when omitted; `annotate_target` chooses original, \
-replay or both (default both links the original and replay entries). \
+replay or both (default both links the original and replay entries). In SRC mode both single replay \
+and batch only allow methods GET, HEAD, OPTIONS. \
 BATCH MODE: pass `batch` (mutually exclusive with `id`/`url`) for rate-limited path probing inside the \
 project scope (requires an enforced project scope; returns compact JSON with per-path status/size/mime/\
 traffic_id/location/duration_ms/likely_soft_404, baseline, rejected_paths, blocked_bypass and interesting). \
@@ -1281,7 +1476,7 @@ the vulnerability library."
             "properties": {
                 "id": { "type": "integer", "minimum": 0, "description": "Existing traffic entry id to replay." },
                 "url": { "type": "string", "description": "Target URL (required when `id` omitted; overrides entry URL otherwise)." },
-                "method": { "type": "string", "description": "HTTP method override (e.g. GET, POST, PUT)." },
+                "method": { "type": "string", "description": "HTTP method override (e.g. GET, POST, PUT; SRC mode only allows GET, HEAD, OPTIONS)." },
                 "headers": { "type": "object", "additionalProperties": {"type": "string"}, "description": "Headers to send (replaces original headers when provided)." },
                 "body": { "type": ["string", "null"], "description": "Request body to send (string or null)." },
                 "body_encoding": { "type": "string", "enum": ["text", "base64"], "description": "Encoding of an explicit `body` (default text; base64 decodes to raw bytes)." },
@@ -1343,7 +1538,10 @@ the vulnerability library."
         false
     }
 
-    fn validate_input(&self, input: &Value, _ctx: &ToolContext) -> Result<(), String> {
+    fn validate_input(&self, input: &Value, ctx: &ToolContext) -> Result<(), String> {
+        if let Some(msg) = self.src_method_rejection(input, ctx) {
+            return Err(msg);
+        }
         if input.get("batch").filter(|v| !v.is_null()).is_some() {
             if input.get("id").filter(|v| !v.is_null()).is_some() {
                 return Err("traffic_replay: `batch` cannot be combined with `id`".into());
@@ -1366,6 +1564,15 @@ the vulnerability library."
         parse_replay_annotate(input).map(|_| ())
     }
 
+    fn check_permissions(&self, input: &Value, ctx: &ToolContext) -> PermissionDecision {
+        // SRC non-destructive red line: hard Deny so neither allow rules nor
+        // `bypassPermissions` can let a worker send write methods via replay (BUG-32).
+        if let Some(msg) = self.src_method_rejection(input, ctx) {
+            return PermissionDecision::Deny(msg);
+        }
+        PermissionDecision::Allow
+    }
+
     fn permission_subject(&self, input: &Value) -> Option<String> {
         // Subject is the raw target URL so rules like `traffic_replay(https://api.example.com/*)` match.
         input
@@ -1386,7 +1593,29 @@ the vulnerability library."
             .or_else(|| input.get("id").and_then(Value::as_u64).map(|id| format!("id:{id}")))
     }
 
+    /// Replaying a non-safe HTTP method (anything but GET / HEAD / OPTIONS) is a high-risk
+    /// operation. The method is resolved the same way as the SRC red line (explicit `method`,
+    /// `batch.method`, the original entry's method, default GET).
+    fn risk_assessment(&self, input: &Value, ctx: &ToolContext) -> Option<crate::tools::risk::RiskHit> {
+        let method = replay_effective_method(self, input, ctx);
+        if is_safe_probe_method(&method) {
+            return None;
+        }
+        let target = self
+            .permission_subject(input)
+            .unwrap_or_default();
+        Some(crate::tools::risk::RiskHit::new(
+            crate::tools::risk::RiskLevel::High,
+            crate::tools::risk::RiskCategory::RemoteDestructive,
+            format!("重放 `{method}` 请求（非安全方法，可能修改目标数据）"),
+            target,
+        ))
+    }
+
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+        if let Some(msg) = self.src_method_rejection(&input, ctx) {
+            return Ok(ToolResult::error(msg).with_summary("traffic_replay: SRC method rejected"));
+        }
         if input.get("batch").filter(|v| !v.is_null()).is_some() {
             return run_batch_replay(&self.pool, &input, ctx).await;
         }
@@ -1444,55 +1673,102 @@ the vulnerability library."
                 };
                 if let Some((fields, target)) = annotation {
                     let replay_id = res.entry_id;
-                    let orig_id = res.replayed_from.or(parsed.id);
+                    let orig_id = res.replayed_from.or(parsed.id).filter(|id| *id != 0);
                     let stored_replay = replay_id != 0;
+                    // Ownership gate (BUG-40): never anchor or link an annotation onto a
+                    // `traffic_id` outside the caller's scope. Inaccessible original/related
+                    // ids fall back to `replay_id` (or manual id) with an explicit warning.
+                    let traffic_store = pool.traffic_store();
+                    let id_in_caller_scope = |id: u64| -> bool {
+                        traffic_store
+                            .get(id)
+                            .map(|d| {
+                                entry_in_caller_scope(
+                                    d.summary.project_id.as_deref(),
+                                    d.summary.session_id.as_deref(),
+                                    caller_project.as_deref(),
+                                    caller_session.as_deref(),
+                                )
+                            })
+                            .unwrap_or(false)
+                    };
+                    let mut scope_warnings: Vec<String> = Vec::new();
+                    let usable_orig_id = match orig_id {
+                        Some(oid) if id_in_caller_scope(oid) => Some(oid),
+                        Some(oid) => {
+                            scope_warnings.push(format!(
+                                "original traffic #{oid} is outside the caller's project/session scope; annotation not attached to it"
+                            ));
+                            None
+                        }
+                        None => None,
+                    };
                     // Storage disabled/exhausted (`entry_id == 0`): the replay has no traffic
                     // entry. Anchor the annotation on a synthetic manual id built from the
                     // resolved request instead of a ghost `traffic_id = 0` record.
                     let (resolved_method, resolved_url) = if stored_replay {
                         (String::new(), String::new())
                     } else {
-                        resolved_replay_target(&parsed, pool.traffic_store().as_ref())
+                        resolved_replay_target(&parsed, traffic_store.as_ref())
                     };
                     let manual_id = (!stored_replay).then(|| {
-                        manual_traffic_id(
+                        manual_traffic_id_for_project(
+                            caller_project.as_deref(),
                             &resolved_method,
                             &resolved_url,
                             &fields.category,
                             fields.param.as_deref(),
                         )
                     });
-                    let (primary, mut related): (u64, Vec<u64>) = match target.as_str() {
-                        "replay" => {
-                            let primary = if stored_replay {
-                                replay_id
-                            } else {
-                                manual_id.unwrap_or(replay_id)
-                            };
-                            (primary, orig_id.filter(|id| *id != 0).into_iter().collect())
-                        }
-                        _ => {
-                            // "both" and "original" attach to the original entry and link the replay.
-                            let primary = orig_id.filter(|id| *id != 0).unwrap_or_else(|| {
-                                if stored_replay {
-                                    replay_id
-                                } else {
-                                    manual_id.unwrap_or(replay_id)
-                                }
-                            });
-                            let mut rel = Vec::new();
-                            if stored_replay && primary != replay_id {
-                                rel.push(replay_id);
-                            }
-                            (primary, rel)
+                    let fallback_anchor = || {
+                        if stored_replay {
+                            replay_id
+                        } else {
+                            manual_id.unwrap_or(replay_id)
                         }
                     };
-                    related.extend(fields.related_traffic_ids.iter().copied());
-                    if !stored_replay {
-                        related.retain(|id| *id != 0);
+                    let (primary, mut related): (u64, Vec<u64>) = match target.as_str() {
+                        "replay" => {
+                            let primary = fallback_anchor();
+                            (primary, usable_orig_id.into_iter().collect())
+                        }
+                        _ => match usable_orig_id {
+                            // "both" and "original" attach to the original entry and link the replay.
+                            Some(oid) => {
+                                let rel = if stored_replay && oid != replay_id { vec![replay_id] } else { Vec::new() };
+                                (oid, rel)
+                            }
+                            None => (fallback_anchor(), Vec::new()),
+                        },
+                    };
+                    for rid in &fields.related_traffic_ids {
+                        let rid = *rid;
+                        if (!stored_replay && rid == 0) || rid == primary || related.contains(&rid) {
+                            continue;
+                        }
+                        let known_out_of_scope = traffic_store
+                            .get(rid)
+                            .is_some_and(|d| {
+                                !entry_in_caller_scope(
+                                    d.summary.project_id.as_deref(),
+                                    d.summary.session_id.as_deref(),
+                                    caller_project.as_deref(),
+                                    caller_session.as_deref(),
+                                )
+                            });
+                        if known_out_of_scope {
+                            scope_warnings.push(format!(
+                                "related traffic #{rid} is outside the caller's project/session scope; omitted from annotation"
+                            ));
+                            continue;
+                        }
+                        related.push(rid);
                     }
-                    let primary_detail = pool.traffic_store().get(primary);
-                    let replay_detail = pool.traffic_store().get(replay_id);
+                    for w in &scope_warnings {
+                        text.push_str(&format!("\nWarning: {w}."));
+                    }
+                    let primary_detail = traffic_store.get(primary);
+                    let replay_detail = if stored_replay { traffic_store.get(replay_id) } else { None };
                     let attr_summary = primary_detail
                         .as_ref()
                         .map(|d| &d.summary)
@@ -1504,9 +1780,9 @@ the vulnerability library."
                             url: (!resolved_url.is_empty()).then(|| resolved_url.clone()),
                             method: (!resolved_method.is_empty()).then(|| resolved_method.clone()),
                             path: (!resolved_url.is_empty()).then(|| path_from_url(&resolved_url)),
-                            session_id: None,
-                            project_id: None,
-                            owner: None,
+                            session_id: ctx.session_id.clone(),
+                            project_id: caller_project.clone(),
+                            owner: ctx.caller_id.clone(),
                         }
                     } else {
                         TrafficSnapshot::default()
@@ -1741,6 +2017,7 @@ with a negative result, and `suspected` when evidence is unclear."
         let pool = pool_for(&self.pool, ctx);
         let _ = pool_secrets(&pool);
         let caller_project = ctx_project(ctx);
+        let caller_session = ctx_session(ctx);
         let (snapshot, new, poc_is_auto) = match obj.get("traffic_id").and_then(Value::as_u64) {
             Some(traffic_id) => {
                 let Some(detail) = pool.traffic_store().get(traffic_id) else {
@@ -1750,11 +2027,13 @@ record a finding verified outside the traffic store"
                     ))
                     .with_summary(format!("traffic_annotate → traffic #{traffic_id} not found")));
                 };
-                // Project ownership: a project-scoped caller may only annotate entries owned by
-                // the same project; mismatched/unattributed entries look like "not found".
+                // Project/session ownership: callers may only annotate entries inside their
+                // scope (mismatched entries look like "not found").
                 if !entry_in_caller_scope(
                     detail.summary.project_id.as_deref(),
+                    detail.summary.session_id.as_deref(),
                     caller_project.as_deref(),
+                    caller_session.as_deref(),
                 ) {
                     return Ok(ToolResult::error(format!(
                         "traffic entry {traffic_id} not found — omit traffic_id and pass url to \
@@ -1849,8 +2128,13 @@ record a finding verified outside the traffic store"
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| path_from_url(&url));
-                let traffic_id =
-                    manual_traffic_id(&method, &url, &fields.category, fields.param.as_deref());
+                let traffic_id = manual_traffic_id_for_project(
+                    caller_project.as_deref(),
+                    &method,
+                    &url,
+                    &fields.category,
+                    fields.param.as_deref(),
+                );
                 let snapshot = TrafficSnapshot {
                     url: Some(url.clone()),
                     method: Some(method.clone()),
@@ -1885,6 +2169,25 @@ record a finding verified outside the traffic store"
                 (snapshot, new, poc_is_auto)
             }
         };
+        if caller_project.is_none() {
+            for related_id in &new.related_traffic_ids {
+                if let Some(related) = pool.traffic_store().get(*related_id)
+                    && !entry_in_caller_scope(
+                        related.summary.project_id.as_deref(),
+                        related.summary.session_id.as_deref(),
+                        None,
+                        caller_session.as_deref(),
+                    )
+                {
+                    return Ok(ToolResult::error(format!(
+                        "traffic_annotate: related traffic entry {related_id} belongs to another project and cannot be linked"
+                    ))
+                    .with_summary(format!(
+                        "traffic_annotate → related #{related_id} cross-project"
+                    )));
+                }
+            }
+        }
         let record_result = if poc_is_auto {
             pool.vuln_store().add_or_update_auto_poc(new, snapshot)
         } else {
@@ -1938,6 +2241,44 @@ mod tests {
 
     fn sample_notif(key: &str, url: &str, method: &str) -> Value {
         json!({"key": key, "phase": "request", "request": {"method": method, "url": url, "headers": {"X-A": "1"}, "timestamp_ms": 100}})
+    }
+
+    #[test]
+    fn traffic_replay_risk_assessment_gates_non_safe_methods() {
+        use crate::tools::risk::{RiskCategory, RiskLevel};
+        let (store, pool) = make_pool(BrowserPolicyConfig::default());
+        let tool = TrafficReplayTool::with_pool(Arc::clone(&pool));
+        let dir = TempDir::new("replay-risk");
+        let ctx = dir.ctx();
+        let hit = |input: &Value| tool.risk_assessment(input, &ctx);
+        // Safe methods are not gated (explicit, default, lowercase).
+        assert_eq!(hit(&json!({"url": "https://a.test/", "method": "GET"})), None);
+        assert_eq!(hit(&json!({"url": "https://a.test/", "method": "head"})), None);
+        assert_eq!(hit(&json!({"url": "https://a.test/", "method": "OPTIONS"})), None);
+        assert_eq!(hit(&json!({"url": "https://a.test/"})), None);
+        // Non-safe methods are high risk and name the method + target.
+        for method in ["POST", "PUT", "PATCH", "DELETE", "post", "TRACE"] {
+            let h = hit(&json!({"url": "https://a.test/api", "method": method})).expect(method);
+            assert_eq!(h.level, RiskLevel::High, "{method}");
+            assert_eq!(h.category, RiskCategory::RemoteDestructive, "{method}");
+            assert!(h.reason.contains(&method.to_ascii_uppercase()), "{method}: {}", h.reason);
+            assert_eq!(h.target, "https://a.test/api");
+        }
+        // Batch replays resolve the batch method (default GET).
+        assert_eq!(hit(&json!({"batch": {"base_url": "https://a.test/", "paths": ["/x"]}})), None);
+        let batch = hit(&json!({"batch": {"base_url": "https://a.test/", "method": "PUT", "paths": ["/x"]}})).unwrap();
+        assert!(batch.reason.contains("PUT"), "{}", batch.reason);
+        assert_eq!(batch.target, "https://a.test/");
+        // Replaying by id inherits the stored entry's method.
+        store.handle_notification_tagged(&sample_notif("k", "https://a.test/del", "DELETE"), Some("s1"), Some("p1"));
+        store.handle_notification_tagged(&sample_notif("k2", "https://a.test/get", "GET"), Some("s1"), Some("p1"));
+        let rows = store.query(&TrafficFilter::default());
+        let del_id = rows.iter().find(|r| r.method == "DELETE").map(|r| r.id).expect("DELETE row");
+        let get_id = rows.iter().find(|r| r.method == "GET").map(|r| r.id).expect("GET row");
+        let inherited = hit(&json!({"id": del_id})).expect("inherited DELETE is gated");
+        assert!(inherited.reason.contains("DELETE"), "{}", inherited.reason);
+        assert_eq!(inherited.target, format!("id:{del_id}"));
+        assert_eq!(hit(&json!({"id": get_id})), None);
     }
 
     #[test]
@@ -2934,11 +3275,38 @@ mod tests {
         assert_eq!(v3["vuln"]["author"], "subagent-7");
         let mut bare_ctx = dir.ctx();
         bare_ctx.session_id = None;
-        // Different category on another entry with no ctx caller/session keeps nulls.
-        let res4 = tool
+        // BUG-27: a caller without project_id cannot annotate an entry owned by `proj-ctx`.
+        let denied_cross = tool
             .call(json!({"traffic_id": plain_id, "category": "ssrf", "verdict": "skipped"}), &bare_ctx)
             .await
             .unwrap();
+        assert!(denied_cross.is_error && denied_cross.content.contains("not found"), "{}", denied_cross.content);
+        // Different category on an unattributed entry with no ctx caller/session keeps nulls.
+        let untagged_id = {
+            let mut found = None;
+            for s in store.query(&TrafficFilter::default()) {
+                if s.project_id.is_none() {
+                    found = Some(s.id);
+                    break;
+                }
+            }
+            found
+        };
+        let untagged_id = match untagged_id {
+            Some(id) => id,
+            None => {
+                store.handle_notification(&json!({
+                    "key": "bare-untagged", "phase": "request",
+                    "request": {"method": "GET", "url": "http://untagged.test/x", "headers": {}, "timestamp_ms": 3}
+                }));
+                store.query(&TrafficFilter::default()).into_iter().find(|s| s.key == "bare-untagged").unwrap().id
+            }
+        };
+        let res4 = tool
+            .call(json!({"traffic_id": untagged_id, "category": "ssrf", "verdict": "skipped"}), &bare_ctx)
+            .await
+            .unwrap();
+        assert!(!res4.is_error, "{}", res4.content);
         let v4: Value = serde_json::from_str(&res4.content).unwrap();
         assert_eq!(v4["vuln"]["author"], "main");
         assert_eq!(v4["vuln"]["owner"], Value::Null);
@@ -3018,7 +3386,16 @@ mod tests {
         let vuln = &v["vuln"];
         let tid = vuln["traffic_id"].as_u64().unwrap();
         assert!(crate::vulns::is_manual_traffic_id(tid), "synthetic id: {tid}");
-        assert_eq!(tid, crate::vulns::manual_traffic_id("POST", "https://target.test/api/item?id=1", "sqli", Some("id")));
+        assert_eq!(
+            tid,
+            crate::vulns::manual_traffic_id_for_project(
+                Some("proj-curl"),
+                "POST",
+                "https://target.test/api/item?id=1",
+                "sqli",
+                Some("id"),
+            )
+        );
         assert_eq!(vuln["url"], "https://target.test/api/item?id=1");
         assert_eq!(vuln["method"], "POST");
         assert_eq!(vuln["path"], "/api/item");
@@ -3362,7 +3739,13 @@ mod tests {
         let records = pool.vuln_store().list(&VulnFilter::default()).0;
         assert_eq!(records.len(), 1);
         let record = &records[0];
-        let expected_tid = manual_traffic_id("POST", &url, "sqli", Some("x"));
+        let expected_tid = manual_traffic_id_for_project(
+            ctx.project_id.as_deref(),
+            "POST",
+            &url,
+            "sqli",
+            Some("x"),
+        );
         assert!(
             crate::vulns::is_manual_traffic_id(record.traffic_id),
             "synthetic id: {}",
@@ -3894,6 +4277,119 @@ mod tests {
             assert!(res.content.contains("403") && res.content.contains("cross-project"), "{}", res.content);
             assert!(!res.content.contains("127.0.0.1"), "{}", res.content);
         }
+    }
+
+    #[test]
+    fn entry_in_caller_scope_unit_rules() {
+        // Project-scoped callers only see exact same project.
+        assert!(entry_in_caller_scope(Some("pa"), Some("s1"), Some("pa"), Some("s1")));
+        assert!(!entry_in_caller_scope(Some("pb"), Some("s1"), Some("pa"), Some("s1")));
+        assert!(!entry_in_caller_scope(None, Some("s1"), Some("pa"), Some("s1")));
+        // Project-less caller: only unattributed entries or same-session entries.
+        assert!(entry_in_caller_scope(None, None, None, None));
+        assert!(entry_in_caller_scope(None, Some("s2"), None, Some("s1")));
+        assert!(entry_in_caller_scope(None, None, Some("  "), None));
+        assert!(entry_in_caller_scope(Some("pb"), Some("s1"), None, Some("s1")));
+        assert!(!entry_in_caller_scope(Some("pb"), Some("s2"), None, Some("s1")));
+        assert!(!entry_in_caller_scope(Some("pb"), None, None, Some("s1")));
+        assert!(!entry_in_caller_scope(Some("pb"), Some("s1"), None, None));
+    }
+
+    #[tokio::test]
+    async fn unscoped_caller_cannot_read_or_annotate_other_projects_traffic() {
+        let (store, pool) = make_pool(BrowserPolicyConfig::default());
+        store.handle_notification_for_project(
+            &sample_notif("pb", "http://b.test/secret-token", "GET"),
+            Some("s-b"), Some("i"), Some("proj-b"),
+        );
+        store.handle_notification_for_project(
+            &sample_notif("pa-same-sess", "http://a.test/same-session", "GET"),
+            Some("s-cli"), Some("i"), Some("proj-a"),
+        );
+        store.handle_notification(&json!({
+            "key": "loose-sess", "phase": "request",
+            "request": {"method": "GET", "url": "http://loose.test/s", "headers": {}, "timestamp_ms": 3},
+            "session_id": "s-other"
+        }));
+        let rows = store.query(&TrafficFilter::default());
+        let id_b = rows.iter().find(|s| s.key == "pb").unwrap().id;
+        let id_pa_same = rows.iter().find(|s| s.key == "pa-same-sess").unwrap().id;
+        let id_loose = rows.iter().find(|s| s.key == "loose-sess").unwrap().id;
+
+        // Seed an existing verdict on project B's entry.
+        let snap_b = TrafficSnapshot::from_detail(&store.get(id_b).unwrap());
+        pool.vuln_store()
+            .add_or_update(
+                NewVuln {
+                    traffic_id: id_b,
+                    category: "sqli".into(),
+                    verdict: "confirmed".into(),
+                    note: Some("proj-b-secret-note".into()),
+                    project_id: Some("proj-b".into()),
+                    session_id: Some("s-b".into()),
+                    ..Default::default()
+                },
+                snap_b,
+            )
+            .unwrap();
+
+        // Caller with project_id=None but its own session s-cli.
+        let dir = TempDir::new("traffic-unscoped-caller");
+        let mut ctx = dir.ctx();
+        ctx.project_id = None;
+        ctx.session_id = Some("s-cli".into());
+        let g = TrafficGetTool::with_pool(pool.clone());
+        let a = TrafficAnnotateTool::with_pool(pool.clone());
+
+        // Reading another project's entry fails and does not leak URL or note.
+        let got_b = g.call(json!({"id": id_b}), &ctx).await.unwrap();
+        assert!(got_b.is_error && got_b.content.contains("not found"), "{}", got_b.content);
+        assert!(!got_b.content.contains("secret-token") && !got_b.content.contains("proj-b-secret-note"));
+
+        // Annotating another project's entry fails and leaves verdict unchanged.
+        let ann_b = a
+            .call(json!({"traffic_id": id_b, "category": "sqli", "verdict": "not_vulnerable", "poc": "hijack"}), &ctx)
+            .await
+            .unwrap();
+        assert!(ann_b.is_error && ann_b.content.contains("not found"), "{}", ann_b.content);
+        let rec_b = pool.vuln_store().list_for_traffic(id_b).into_iter().find(|v| v.category == "sqli").unwrap();
+        assert_eq!(rec_b.verdict, "confirmed");
+        assert_eq!(rec_b.note.as_deref(), Some("proj-b-secret-note"));
+
+        // Linking a foreign related_traffic_id is rejected for project-less callers too.
+        let ann_rel = a
+            .call(
+                json!({
+                    "url": "http://loose.test/manual", "category": "xss", "verdict": "suspected",
+                    "related_traffic_ids": [id_b]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(
+            ann_rel.is_error && ann_rel.content.contains("belongs to another project"),
+            "{}",
+            ann_rel.content
+        );
+
+        // Same-session project entry and unattributed entry are accessible; project_id stays null
+        // on the vuln when caller has no project but entry has no project.
+        let got_loose = g.call(json!({"id": id_loose}), &ctx).await.unwrap();
+        assert!(!got_loose.is_error, "{}", got_loose.content);
+        let ok_loose = a
+            .call(json!({"traffic_id": id_loose, "category": "csrf", "verdict": "suspected"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!ok_loose.is_error, "{}", ok_loose.content);
+
+        // Pure same-session access rule still permits entries recorded under this session.
+        assert!(entry_in_caller_scope(
+            store.get(id_pa_same).and_then(|d| d.summary.project_id).as_deref(),
+            Some("s-cli"),
+            None,
+            Some("s-cli")
+        ));
     }
 
     // -----------------------------------------------------------------------

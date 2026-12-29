@@ -11,6 +11,7 @@ import {
   draftFromConfig,
   isDraftDirty,
   MODEL_LIMIT_FIELD_LIMITS,
+  mapBackendConfigErrorToFields,
   modelLimitsEqual,
   NUMERIC_FIELD_LIMITS,
   parseModelLimitInputs,
@@ -23,7 +24,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { getModelLimits } from "@/lib/api";
+import { ApiError, getModelLimits } from "@/lib/api";
 import { type AppConfig, type ConfigPatch, updateConfig } from "@/lib/config-api";
 import { REASONING_LABELS, REASONING_LEVELS } from "@/lib/models";
 import type { ModelInfo } from "@/lib/types";
@@ -115,6 +116,7 @@ export function ConfigForm({
   const [draft, setDraft] = React.useState<ConfigDraft>(() => draftFromConfig(initialConfig));
   const [saving, setSaving] = React.useState(false);
   const [saveError, setSaveError] = React.useState<string | null>(null);
+  const [serverFieldErrors, setServerFieldErrors] = React.useState<Partial<Record<string, string>>>({});
 
   // Model-limit override editing + auto-fill lookup state (模型与推理 card).
   const [limitEdit, setLimitEdit] = React.useState<{
@@ -152,6 +154,7 @@ export function ConfigForm({
     : null;
   const draftErrors = validateDraft(draft);
   const errors: Partial<Record<string, string>> = {
+    ...serverFieldErrors,
     ...draftErrors,
     ...(parsedLimitInputs ? parsedLimitInputs.errors : {}),
   };
@@ -229,6 +232,7 @@ export function ConfigForm({
   }, [draft.model, modelOptions]);
 
   const patchDraft = <K extends keyof ConfigDraft>(key: K, value: ConfigDraft[K]) => {
+    setServerFieldErrors({});
     setDraft((prev) => ({ ...prev, [key]: value }));
   };
 
@@ -240,6 +244,7 @@ export function ConfigForm({
 
   const handleLimitInputChange = (field: "context_window" | "max_output_tokens", raw: string) => {
     if (!trimmedModel) return;
+    setServerFieldErrors({});
     const currentContext = activeEdit ? activeEdit.context_window : baseContextInput;
     const currentMaxOutput = activeEdit ? activeEdit.max_output_tokens : baseMaxOutputInput;
     const next =
@@ -258,6 +263,7 @@ export function ConfigForm({
 
   const handleResetModelLimits = () => {
     if (!trimmedModel) return;
+    setServerFieldErrors({});
     setDraft((prev) => ({
       ...prev,
       model_limits: clearModelLimitOverride(prev.model_limits, trimmedModel),
@@ -270,6 +276,7 @@ export function ConfigForm({
     setDraft(draftFromConfig(snapshot));
     setLimitEdit(null);
     setSaveError(null);
+    setServerFieldErrors({});
   };
 
   const handleSave = async () => {
@@ -282,6 +289,7 @@ export function ConfigForm({
     }
     setSaving(true);
     setSaveError(null);
+    setServerFieldErrors({});
     try {
       const serverConfig = await updateConfig(patch);
       const nextSnapshot: AppConfig = { ...snapshot, ...serverConfig };
@@ -315,6 +323,10 @@ export function ConfigForm({
     } catch (error) {
       const message = errorMessage(error);
       setSaveError(message);
+      if (error instanceof ApiError && error.status === 400) {
+        const fieldErrors = mapBackendConfigErrorToFields(message);
+        if (Object.keys(fieldErrors).length > 0) setServerFieldErrors(fieldErrors);
+      }
       toast.error("保存配置失败", { description: message });
     } finally {
       setSaving(false);
@@ -375,7 +387,7 @@ export function ConfigForm({
       <Card className="gap-0 py-0">
         <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
           <CardTitle className="flex items-center gap-2 text-base">
-            <Brain className="size-4 text-muted-foreground" />
+            <Brain className="size-icon text-muted-foreground" />
             模型与推理
           </CardTitle>
           <CardDescription>默认对话模型、推理强度、轮次与输出上限</CardDescription>
@@ -401,7 +413,7 @@ export function ConfigForm({
             />
             {showLongModelValue ? (
               <p
-                className="rounded-md border bg-muted/30 px-2 py-1.5 font-mono text-[11px] leading-relaxed break-all text-muted-foreground"
+                className="rounded-md border bg-muted/30 px-2 py-2 font-mono text-[11px] leading-relaxed break-all text-muted-foreground"
                 data-testid="cfg-model-full-value"
               >
                 当前模型 ID：<span className="text-foreground">{trimmedModel}</span>
@@ -421,7 +433,7 @@ export function ConfigForm({
           {trimmedModel ? (
             <div className="space-y-3 md:col-span-2" data-testid="cfg-model-limits">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs font-medium text-muted-foreground">模型上下文限制</span>
                   <span className="text-[11px] text-muted-foreground/80">来自模型元数据，可手动覆盖</span>
                 </div>
@@ -433,10 +445,10 @@ export function ConfigForm({
                     data-testid="cfg-model-limits-reset"
                     disabled={saving}
                     onClick={handleResetModelLimits}
-                    className="h-7 px-2 text-[11px]"
+                    className="h-control-sm px-2 text-[11px]"
                     title="清除当前模型的覆盖值，恢复为自动填充"
                   >
-                    <RotateCcw className="size-3" />
+                    <RotateCcw className="size-icon" />
                     恢复自动
                   </Button>
                 ) : null}
@@ -455,11 +467,12 @@ export function ConfigForm({
                 <NumberInputField
                   id="cfg-max-output-tokens"
                   testId="cfg-max-output-tokens"
-                  label="最大输出 Tokens"
+                  label="压缩预留输出 Tokens"
                   monoFieldName="max_output_tokens"
                   min={MODEL_LIMIT_FIELD_LIMITS.max_output_tokens.min}
                   value={maxOutputInput}
                   error={errors.max_output_tokens}
+                  hint="只影响自动压缩阈值（计算阈值时预留的输出空间），不修改实际请求的 max_tokens；模型回复的实际输出上限由上方「最大输出 Tokens」（max_tokens）控制。"
                   onChange={(value) => handleLimitInputChange("max_output_tokens", value)}
                 />
               </div>
@@ -536,10 +549,10 @@ export function ConfigForm({
 
           <div className="space-y-2 md:col-span-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-2">
                 <Label htmlFor="cfg-models">备用模型链</Label>
                 <span
-                  className="rounded border border-amber-500/40 bg-amber-500/10 px-1 py-px text-[10px] leading-4 font-normal text-amber-700 dark:text-amber-300"
+                  className="inline-flex h-control-xs items-center rounded-full border border-amber-500/40 bg-amber-500/10 px-2 text-[10px] leading-none font-normal text-amber-700 dark:text-amber-300"
                   title="保存后需重启 oxsy web 才能生效"
                 >
                   需重启
@@ -567,7 +580,7 @@ export function ConfigForm({
       <Card className="gap-0 py-0">
         <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
           <CardTitle className="flex items-center gap-2 text-base">
-            <ShieldCheck className="size-4 text-muted-foreground" />
+            <ShieldCheck className="size-icon text-muted-foreground" />
             权限与工作目录
           </CardTitle>
           <CardDescription>工具执行审批策略与会话工作目录</CardDescription>
@@ -660,7 +673,7 @@ export function ConfigForm({
       <Card className="gap-0 py-0">
         <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
           <CardTitle className="flex items-center gap-2 text-base">
-            <Terminal className="size-4 text-muted-foreground" />
+            <Terminal className="size-icon text-muted-foreground" />
             Shell 与浏览器
           </CardTitle>
           <CardDescription>命令执行超时与内置浏览器安全策略</CardDescription>
@@ -710,7 +723,7 @@ export function ConfigForm({
       <Card className="gap-0 py-0">
         <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
           <CardTitle className="flex items-center gap-2 text-base">
-            <ListRestart className="size-4 text-muted-foreground" />
+            <ListRestart className="size-icon text-muted-foreground" />
             模型请求重试
           </CardTitle>
           <CardDescription>LLM 请求失败时的自动重试次数与退避间隔</CardDescription>
@@ -756,7 +769,7 @@ export function ConfigForm({
       {saveError ? (
         <div
           role="alert"
-          className="rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-3 text-xs text-destructive"
+          className="rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-xs text-destructive"
         >
           保存失败：{saveError}（已保留当前编辑内容，可修改后重试或放弃更改）
         </div>
@@ -765,21 +778,24 @@ export function ConfigForm({
       {/* Sticky action bar — only rendered while there are unsaved edits so it never covers the
           form on first load; compact single-row layout on mobile. */}
       {dirty ? (
-        <div className="glass-strong sticky bottom-2 z-20 flex items-center justify-between gap-2 rounded-[18px] px-3 py-1.5 sm:bottom-3 sm:px-4 sm:py-2.5">
+        <div className="glass-strong sticky bottom-2 z-20 flex items-center justify-between gap-2 rounded-lg px-3 py-2 sm:bottom-3 sm:px-4 sm:py-3">
           <div className="flex min-w-0 items-center gap-2">
-            <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium text-amber-700 sm:text-sm dark:text-amber-400">
+            <span className="inline-flex shrink-0 items-center gap-2 text-xs font-medium text-amber-700 sm:text-sm dark:text-amber-400">
               <span className="size-2 rounded-full bg-amber-500" />
               <span className="sm:hidden">未保存</span>
               <span className="hidden sm:inline">有未保存更改</span>
             </span>
             {!valid && errorMessages[0] ? (
-              <span className="min-w-0 truncate text-[11px] text-destructive sm:text-xs" title={errorMessages[0]}>
+              <span
+                className="line-clamp-2 min-w-0 text-[11px] leading-snug break-words text-destructive sm:text-xs"
+                title={errorMessages[0]}
+              >
                 {errorMessages[0]}
               </span>
             ) : null}
           </div>
 
-          <div className="flex shrink-0 items-center justify-end gap-1.5 sm:gap-2">
+          <div className="flex shrink-0 items-center justify-end gap-2">
             <Button
               type="button"
               variant="outline"
@@ -787,7 +803,7 @@ export function ConfigForm({
               onClick={handleDiscard}
               disabled={saving}
               aria-label="放弃更改"
-              className="h-8 px-2.5 text-xs sm:h-8"
+              className="h-control-sm px-3 text-xs"
             >
               <RotateCcw />
               <span className="hidden sm:inline">放弃更改</span>
@@ -798,7 +814,7 @@ export function ConfigForm({
               size="sm"
               onClick={() => void handleSave()}
               disabled={saving || !valid}
-              className="h-8 px-2.5 text-xs"
+              className="h-control-sm px-3 text-xs"
             >
               {saving ? <Loader2 className="animate-spin" /> : <Save />}
               {saving ? "保存中" : "保存更改"}

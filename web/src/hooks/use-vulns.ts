@@ -46,8 +46,8 @@ const LIVE_EVENT_LOG_LIMIT = 2000;
  * initial `GET /api/vulns?limit=500[&project_id=]` snapshot + `/api/vulns/stream` SSE subscription.
  * Reconciled by id; reconnects replace the snapshot (never union with stale rows) and replay any
  * live events that arrived while the snapshot request was in flight. Older backends (404) yield
- * an empty list. The SSE connection is shared across projects; events are filtered client-side
- * by `project_id`.
+ * an empty list. The stream is opened with the same project scope as the snapshot so the backend
+ * filters live events server-side; the client-side `matches` check stays as a second guard.
  */
 export function useTrafficVulns(options?: UseTrafficVulnsOptions): UseTrafficVulnsResult {
   const projectId = options?.projectId?.trim() || null;
@@ -67,6 +67,11 @@ export function useTrafficVulns(options?: UseTrafficVulnsOptions): UseTrafficVul
     let openedOnce = false;
     let sawError = false;
     let snapshotOk = false;
+    // The effect re-runs whenever the project scope changes: drop rows / buffered live events of
+    // the previous scope so they cannot flash or be replayed into the new snapshot.
+    liveLogRef.current = [];
+    setLoading(true);
+    setItems([]);
 
     const loadSnapshot = async () => {
       const scope = projectIdRef.current;
@@ -110,44 +115,31 @@ export function useTrafficVulns(options?: UseTrafficVulnsOptions): UseTrafficVul
       );
     };
 
-    const disposeStream = openVulnStream({
-      onOpen: () => {
-        if (disposed) return;
-        setConnState("connected");
-        // Resync after any reconnect (or first open when the initial snapshot failed / is pending).
-        if (openedOnce || sawError || !snapshotOk) void loadSnapshot();
-        openedOnce = true;
-        sawError = false;
+    const disposeStream = openVulnStream(
+      {
+        onOpen: () => {
+          if (disposed) return;
+          setConnState("connected");
+          // Resync after any reconnect (or first open when the initial snapshot failed / is pending).
+          if (openedOnce || sawError || !snapshotOk) void loadSnapshot();
+          openedOnce = true;
+          sawError = false;
+        },
+        onError: () => {
+          if (disposed) return;
+          sawError = true;
+          setConnState("reconnecting");
+        },
+        onEvent: applyEvent,
       },
-      onError: () => {
-        if (disposed) return;
-        sawError = true;
-        setConnState("reconnecting");
-      },
-      onEvent: applyEvent,
-    });
+      { project_id: projectId },
+    );
 
     return () => {
       disposed = true;
       reloadRef.current = async () => {};
       disposeStream();
     };
-  }, []);
-
-  // Project scope changes: drop stale rows and refetch the snapshot for the new scope.
-  const firstProjectRunRef = React.useRef(true);
-  React.useEffect(() => {
-    // `projectId` is read through the ref inside the reload; reference it here so the effect reruns
-    // (and the snapshot is refetched) whenever the scope changes.
-    void projectId;
-    if (firstProjectRunRef.current) {
-      firstProjectRunRef.current = false;
-      return;
-    }
-    liveLogRef.current = [];
-    setLoading(true);
-    setItems([]);
-    void reloadRef.current();
   }, [projectId]);
 
   const refresh = React.useCallback(() => {

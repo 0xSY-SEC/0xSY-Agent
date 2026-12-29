@@ -68,8 +68,8 @@ function StatCard({
       <CardHeader className="px-5">
         <CardDescription className="flex items-center justify-between gap-2 text-xs font-medium">
           <span>{label}</span>
-          <span className="flex size-7 items-center justify-center rounded-lg bg-muted text-muted-foreground transition-colors group-hover:bg-primary/10 group-hover:text-primary">
-            <Icon className="size-3.5" />
+          <span className="flex size-icon-md items-center justify-center rounded-md bg-muted text-muted-foreground transition-colors group-hover:bg-primary/10 group-hover:text-primary">
+            <Icon className="size-icon" />
           </span>
         </CardDescription>
         <CardTitle className="text-3xl font-semibold tracking-tight tabular-nums">
@@ -78,7 +78,7 @@ function StatCard({
             title={linkLabel}
             aria-label={`${label}：${linkLabel}`}
             data-testid={testId}
-            className="rounded-sm outline-none after:absolute after:inset-0 after:rounded-[18px] focus-visible:after:ring-2 focus-visible:after:ring-ring/60"
+            className="rounded-sm outline-none after:absolute after:inset-0 after:rounded-lg focus-visible:after:ring-2 focus-visible:after:ring-ring/60"
           >
             {loading ? <Skeleton className="h-8 w-14" /> : value}
           </AppLink>
@@ -86,10 +86,10 @@ function StatCard({
       </CardHeader>
       <CardFooter className="px-5 text-xs text-muted-foreground">
         <span className="min-w-0 truncate" title={hint}>
-          {loading ? <Skeleton className="h-3.5 w-32" /> : hint}
+          {loading ? <Skeleton className="h-4 w-32" /> : hint}
         </span>
         <ArrowUpRight
-          className="ml-auto size-3.5 shrink-0 text-muted-foreground/45 transition-all group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-primary"
+          className="ml-auto size-icon shrink-0 text-muted-foreground/45 transition-all group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-primary"
           aria-hidden="true"
         />
       </CardFooter>
@@ -114,8 +114,8 @@ function EnvRow({
 }) {
   return (
     <div className="flex flex-col gap-1 py-3 first:pt-0 last:pb-0 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
-      <dt className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
-        <Icon className="size-3.5" />
+      <dt className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
+        <Icon className="size-icon" />
         {label}
       </dt>
       <dd className="min-w-0 text-sm sm:text-right">
@@ -152,18 +152,18 @@ export function OverviewPage() {
   const defaultEngagementMode = normalizeEngagementMode(meta?.engagement_mode);
   const scopeLabel = activeProject?.name ?? (loading ? "加载中…" : "未选择");
   const serviceBadge = loading ? (
-    <Badge variant="outline" className="gap-1.5 font-normal text-muted-foreground">
-      <span className="size-1.5 rounded-full bg-muted-foreground/50" />
+    <Badge variant="outline" className="gap-2 font-normal text-muted-foreground">
+      <span className="size-2 rounded-full bg-muted-foreground/50" />
       正在连接
     </Badge>
   ) : error || !meta ? (
-    <Badge variant="outline" className="gap-1.5 border-destructive/30 font-normal text-destructive">
-      <span className="size-1.5 rounded-full bg-destructive" />
+    <Badge variant="outline" className="gap-2 border-destructive/30 font-normal text-destructive">
+      <span className="size-2 rounded-full bg-destructive" />
       服务未连接
     </Badge>
   ) : (
-    <Badge variant="outline" className="gap-1.5 font-normal text-muted-foreground">
-      <span className="size-1.5 rounded-full bg-emerald-500" />
+    <Badge variant="outline" className="gap-2 font-normal text-muted-foreground">
+      <span className="size-2 rounded-full bg-emerald-500" />
       服务运行中
     </Badge>
   );
@@ -178,15 +178,15 @@ export function OverviewPage() {
             <AppLink
               href="/projects"
               title="切换或管理项目"
-              className="rounded-md outline-none transition-opacity hover:opacity-85 focus-visible:ring-2 focus-visible:ring-ring/50"
+              className="rounded-full outline-none transition-opacity hover:opacity-85 focus-visible:ring-2 focus-visible:ring-ring/50"
             >
               <Badge
                 variant="outline"
-                className="gap-1.5 font-normal text-muted-foreground"
+                className="gap-2 font-normal text-muted-foreground"
                 title="侧栏当前选中的项目；切换项目后概览会话会随之更新（点击管理项目）"
                 data-testid="overview-project-scope"
               >
-                <span className="size-1.5 rounded-full bg-primary/70" aria-hidden="true" />
+                <span className="size-2 rounded-full bg-primary/70" aria-hidden="true" />
                 当前项目：{scopeLabel}
               </Badge>
             </AppLink>
@@ -295,8 +295,8 @@ export function OverviewPage() {
               <div className="space-y-4 p-5" data-testid="overview-sessions-loading">
                 {[0, 1, 2, 3].map((index) => (
                   <div key={index} className="flex items-center gap-3">
-                    <Skeleton className="size-8 shrink-0 rounded-lg" />
-                    <div className="min-w-0 flex-1 space-y-1.5">
+                    <Skeleton className="size-icon-lg shrink-0 rounded-md" />
+                    <div className="min-w-0 flex-1 space-y-2">
                       <Skeleton className="h-4 w-1/3" />
                       <Skeleton className="h-3 w-1/2" />
                     </div>
@@ -332,14 +332,16 @@ export function OverviewPage() {
               <Table>
                 <TableHeader>
                   <TableRow className="hover:bg-transparent">
-                    <TableHead className="h-9 w-full pl-5 text-xs font-medium text-muted-foreground">会话</TableHead>
-                    <TableHead className="hidden h-9 w-20 text-right text-xs font-medium text-muted-foreground sm:table-cell">
+                    <TableHead className="h-control w-full pl-5 text-xs font-medium text-muted-foreground">
+                      会话
+                    </TableHead>
+                    <TableHead className="hidden h-control w-20 text-right text-xs font-medium text-muted-foreground sm:table-cell">
                       消息数
                     </TableHead>
-                    <TableHead className="h-9 w-24 text-right text-xs font-medium text-muted-foreground">
+                    <TableHead className="h-control w-24 text-right text-xs font-medium text-muted-foreground">
                       更新时间
                     </TableHead>
-                    <TableHead className="h-9 w-10 pr-5">
+                    <TableHead className="h-control w-10 pr-5">
                       <span className="sr-only">打开</span>
                     </TableHead>
                   </TableRow>
@@ -349,8 +351,8 @@ export function OverviewPage() {
                     <TableRow key={session.id} className="group relative cursor-pointer">
                       <TableCell className="w-full max-w-0 py-3 pl-5">
                         <div className="flex min-w-0 items-center gap-3">
-                          <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border bg-muted/40 text-muted-foreground">
-                            <MessageSquare className="size-3.5" />
+                          <div className="flex size-icon-lg shrink-0 items-center justify-center rounded-md border bg-muted/40 text-muted-foreground">
+                            <MessageSquare className="size-icon" />
                           </div>
                           <div className="min-w-0">
                             <AppLink
@@ -379,7 +381,7 @@ export function OverviewPage() {
                           打开会话：{session.title || session.id}
                         </span>
                         <ChevronRight
-                          className="ml-auto size-4 transition-transform group-hover:translate-x-0.5"
+                          className="ml-auto size-icon transition-transform group-hover:translate-x-0.5"
                           aria-hidden="true"
                           data-testid="overview-open-chevron"
                         />
@@ -423,8 +425,8 @@ export function OverviewPage() {
               <div className="space-y-4 py-1">
                 {[0, 1, 2, 3, 4].map((index) => (
                   <div key={index} className="flex items-center justify-between gap-4">
-                    <Skeleton className="h-3.5 w-16" />
-                    <Skeleton className="h-3.5 w-28" />
+                    <Skeleton className="h-4 w-16" />
+                    <Skeleton className="h-4 w-28" />
                   </div>
                 ))}
               </div>
@@ -497,10 +499,10 @@ export function OverviewPage() {
           </CardContent>
           <CardFooter className="border-t px-5 py-3 text-xs text-muted-foreground [.border-t]:pt-3">
             <div className="flex w-full items-center justify-between gap-2">
-              <span className="inline-flex min-w-0 items-center gap-1.5">
+              <span className="inline-flex min-w-0 items-center gap-2">
                 <span
                   className={cn(
-                    "size-1.5 shrink-0 rounded-full",
+                    "size-2 shrink-0 rounded-full",
                     loading ? "bg-muted-foreground/50" : error || !meta ? "bg-destructive" : "bg-emerald-500",
                   )}
                 />

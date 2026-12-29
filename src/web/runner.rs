@@ -28,14 +28,16 @@ use crate::session::{self, SessionError};
 use crate::session_meta;
 use crate::skills::expand_slash_command_with_traffic;
 use crate::usage::{UsageMeta, UsageSource};
-use anthropic::types::messages::{MessageContentParam, MessageParam};
+use anthropic::types::messages::{
+    ContentBlockParam, ImageBlockParamSource, MessageContentParam, MessageParam,
+};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 /// Pick the main provider for a context built from `cfg`: reuse the shared startup provider
@@ -98,6 +100,10 @@ fn deny_timed_out(tool_name: &str, timeout: Duration) -> PermissionDecision {
     ))
 }
 
+/// Maximum consecutive background-notification auto-continue runs between real user actions.
+/// Once reached, automatic wakes are suppressed until a user message/interrupt arrives (BUG-04).
+pub(crate) const MAX_CONSECUTIVE_AUTO_CONTINUES: u32 = 16;
+
 /// Web permission prompter (P1-1): bridges `Ask` decisions from the async tool execution
 /// pipeline to the session SSE stream and the [`ApprovalBroker`].
 ///
@@ -130,7 +136,7 @@ impl WebApprovalPrompter {
     }
 
     fn publish_resolved(&self, request_id: &str, tool_name: &str, decision: &str) {
-        self.events.publish(json!({
+        self.events.publish_control(json!({
             "type": "permission_resolved",
             "session_id": self.session_id,
             "request_id": request_id,
@@ -150,12 +156,8 @@ impl WebApprovalPrompter {
         let mut handle = self.broker.register(&self.session_id, request.clone());
         let request_id = handle.request_id().to_string();
         let timeout = self.broker.timeout();
-        let expires_at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_millis() as u64)
-            .unwrap_or(0)
-            .saturating_add(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
-        self.events.publish(json!({
+        let expires_at_ms = handle.expires_at_ms();
+        self.events.publish_control(json!({
             "type": "permission_request",
             "session_id": self.session_id,
             "request_id": request_id,
@@ -264,6 +266,22 @@ impl PermissionPrompter for WebApprovalPrompter {
         }
     }
 
+    /// Request-aware synchronous lookup: `allow_session` stores `request.session_key`
+    /// (e.g. `bash:git status`), never bare `tool_name`. Without this override the default
+    /// `decide_request` fell back to `decide(tool_name)` and never matched (BUG-34).
+    fn decide_request(&self, request: PermissionRequest) -> PermissionDecision {
+        if self.broker.session_allowed(&self.session_id, &request.session_key) {
+            PermissionDecision::Allow
+        } else if self.cancel_flag.load(Ordering::SeqCst) {
+            deny_cancelled(&request.tool_name)
+        } else {
+            PermissionDecision::Deny(format!(
+                "permission required for {}; denied (interactive approval unavailable in synchronous context)",
+                request.tool_name
+            ))
+        }
+    }
+
     fn decide_async(
         self: Arc<Self>,
         request: PermissionRequest,
@@ -288,8 +306,23 @@ fn ensure_project_memory_section(ctx: &mut AgentContext) {
     }
 }
 
-/// Resolve the effective authorization scope for a session (session-level override first,
-/// otherwise the owning project's scope) and attach it to the agent context.
+/// Resolve the effective authorization scope for a session and attach it to the agent
+/// context.
+///
+/// A session-level `SessionMeta.scope` can only ever *narrow* the owning project's scope —
+/// it never replaces or relaxes it (AGENTS.md hard constraint 4: every request must pass the
+/// scope gate). Concretely:
+/// * no session scope → the project scope applies as-is;
+/// * session scope, no project scope → the session scope applies (the only case where a
+///   session scope is the sole gate);
+/// * both → the project scope always stays enforced; the session scope is applied on top only
+///   when it is provably narrower, i.e. it does not allow anything the project forbids
+///   (`allow_ip_direct` never widens, ports only shrink, and every domain/CIDR rule must
+///   already be permitted by the project). Otherwise the session scope is ignored.
+///
+/// A *set intersection* of wildcard domain rules cannot be expressed as a single
+/// `ScopePolicy`, so "provably narrower" is checked structurally rather than by enumerating
+/// hosts; when in doubt the project scope wins, which is the safe direction.
 fn apply_session_scope(
     state: &WebState,
     meta: Option<&crate::session_meta::SessionMeta>,
@@ -297,14 +330,57 @@ fn apply_session_scope(
     ctx: &mut AgentContext,
 ) {
     let meta_scope = meta.and_then(|meta| meta.scope.clone());
-    let project_scope = if meta_scope.is_none() {
-        project_id
-            .and_then(|pid| state.projects.get(pid))
-            .and_then(|project| project.scope)
-    } else {
-        None
-    };
-    ctx.scope = meta_scope.or(project_scope).map(Arc::new);
+    let project_scope = project_id
+        .and_then(|pid| state.projects.get(pid))
+        .and_then(|project| project.scope);
+    ctx.scope = effective_session_scope(meta_scope.as_ref(), project_scope.as_ref()).map(Arc::new);
+}
+
+/// See [`apply_session_scope`]. Returns the policy to enforce for the session.
+pub(crate) fn effective_session_scope(
+    meta_scope: Option<&crate::scope::ScopePolicy>,
+    project_scope: Option<&crate::scope::ScopePolicy>,
+) -> Option<crate::scope::ScopePolicy> {
+    match (meta_scope, project_scope) {
+        (None, project) => project.cloned(),
+        (Some(session), None) => Some(session.clone()),
+        (Some(session), Some(project)) => {
+            if scope_is_narrower(session, project) {
+                Some(session.clone())
+            } else {
+                Some(project.clone())
+            }
+        }
+    }
+}
+
+/// Whether `session` allows no host that `project` forbids. Conservative: any field that
+/// could widen makes this `false`:
+/// * an empty `domains` + `cidrs` (an unenforced policy would disable the gate entirely);
+/// * `allow_ip_direct` set while the project forbids it;
+/// * an empty `ports` (meaning "any port") while the project restricts ports, or a port the
+///   project does not allow;
+/// * a domain or CIDR rule the project does not list.
+///
+/// `exclude_domains` only ever removes access, so any session exclusion is accepted.
+fn scope_is_narrower(session: &crate::scope::ScopePolicy, project: &crate::scope::ScopePolicy) -> bool {
+    if !session.is_enforced() {
+        return false;
+    }
+    if session.allow_ip_direct && !project.allow_ip_direct {
+        return false;
+    }
+    if !project.ports.is_empty() {
+        if session.ports.is_empty() || session.ports.iter().any(|port| !project.ports.contains(port)) {
+            return false;
+        }
+    }
+    if session.domains.iter().any(|rule| !project.domains.contains(rule))
+        || session.cidrs.iter().any(|cidr| !project.cidrs.contains(cidr))
+    {
+        return false;
+    }
+    true
 }
 
 /// Build a fresh agent context for `session_id`, restoring any persisted transcript.
@@ -358,6 +434,23 @@ pub(crate) fn build_context(
         ctx.last_context_tokens = meta.as_ref().and_then(|meta| meta.last_context_tokens);
     }
     configure_ctx(state, session_id, slot, &mut ctx);
+    // BUG-42: restore a persisted session-level model override so a rebuilt context (server
+    // restart / dropped slot context) keeps using the same model and compaction threshold.
+    if let Some(model) = meta
+        .as_ref()
+        .and_then(|meta| meta.model.as_deref())
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        && model != ctx.model
+        && let Err(err) = apply_model_override(&mut ctx, model)
+    {
+        tracing::warn!(
+            session_id = %session_id,
+            %err,
+            model,
+            "failed to restore persisted session model override; using configured default"
+        );
+    }
     slot.record_config_seen(cfg);
     Ok(ctx)
 }
@@ -445,9 +538,14 @@ pub(crate) fn apply_config_diff_to_ctx(
         }
     }
     if old.model != new.model {
-        // Only follow the new global default when the session has not overridden the model
-        // (ctx.model still equals the old global default); a session override is preserved.
-        if ctx.model == old.model {
+        // Only follow the new global default when the session has not persisted a model
+        // override (BUG-42): a session override is authoritative even if the global default
+        // later happens to catch up with it. Older in-memory sessions without meta keep the
+        // previous heuristic (`ctx.model == old.model`).
+        let pinned = session_meta::load(&state.session_dir, &ctx.session_id)
+            .and_then(|meta| meta.model)
+            .is_some_and(|model| !model.trim().is_empty());
+        if !pinned && ctx.model == old.model {
             if let Err(err) = apply_model_override(ctx, &new.model) {
                 tracing::warn!(%err, model = %new.model, "failed to apply hot-reloaded model; keeping current provider and model");
                 model_error = Some(err);
@@ -590,6 +688,44 @@ pub(crate) fn sync_ctx_with_runtime_config_checked(
     result
 }
 
+/// Persist a session-level model override into `SessionMeta.model` (BUG-42).
+///
+/// The override is stored only when it differs from the current configured default model;
+/// passing `None` (or the configured default) clears the persisted override so the session
+/// follows future global default changes again. Existing meta files are updated under the
+/// shared meta-I/O lock; a missing meta file is a no-op (never creates metadata for an
+/// unknown session).
+pub(crate) fn persist_session_model_override(
+    state: &WebState,
+    session_id: &str,
+    model: Option<&str>,
+) {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return;
+    }
+    let _guard = super::lock_meta_io();
+    let Some(mut meta) = session_meta::load(&state.session_dir, session_id) else {
+        return;
+    };
+    let global_model = state.config_snapshot().model;
+    let next = model
+        .map(str::trim)
+        .filter(|model| !model.is_empty() && *model != global_model.trim())
+        .map(str::to_string);
+    if meta.model == next {
+        return;
+    }
+    meta.model = next;
+    if let Err(err) = session_meta::save(&state.session_dir, &meta) {
+        tracing::warn!(
+            session_id = %session_id,
+            %err,
+            "failed to persist session model override"
+        );
+    }
+}
+
 /// Apply a model override to `ctx`, rebuilding the provider through `ctx.llm_factory` when
 /// the model actually changes. Returns an error when the factory cannot build a provider or
 /// no factory is available (never silently keeps the old provider under a new model label).
@@ -660,13 +796,18 @@ pub(crate) fn apply_effort_override(ctx: &mut AgentContext, effort: Option<Strin
     }
 }
 
-fn apply_overrides_logged(ctx: &mut AgentContext, model: Option<String>, effort: Option<String>) {
+fn apply_overrides_logged(
+    ctx: &mut AgentContext,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Option<String> {
     apply_effort_override(ctx, effort);
-    if let Some(model) = model
-        && let Err(err) = apply_model_override(ctx, &model)
-    {
-        tracing::warn!(%err, %model, "failed to apply queued model override; keeping the current provider");
+    let requested = model?;
+    if let Err(err) = apply_model_override(ctx, &requested) {
+        tracing::warn!(%err, %requested, "failed to apply queued model override; keeping the current provider");
+        return None;
     }
+    Some(requested)
 }
 
 async fn take_pending_overrides(slot: &SessionSlot) -> (Option<String>, Option<String>) {
@@ -738,26 +879,45 @@ pub(crate) fn publish_agent_event(slot: &SessionSlot, run_id: &str, event: &Agen
             slot.events.publish(value);
         }
         AgentEvent::TopologyUpdate { topology } => {
-            // Persist the main agent's network topology so reopening a session (or another client)
-            // restores the graph, then publish the `topology` event to live subscribers.
+            // Persist under the same per-session topology lock used by `update_topology` and
+            // `js_analyze`, re-reading and merging so a stale snapshot event never overwrites a
+            // newer graph (BUG-31). A tombstoned/deleted session is left untouched.
+            let mut published_topology = topology.clone();
             if let Some(state) = slot.state.get().and_then(Weak::upgrade) {
                 let session_id = slot.session_id.get().cloned().unwrap_or_default();
                 if !session_id.is_empty() {
-                    let result = if topology.nodes.is_empty() && topology.edges.is_empty() {
-                        crate::topology::delete_topology(&state.session_dir, &session_id)
-                    } else {
-                        crate::topology::save_topology(&state.session_dir, &session_id, topology)
-                    };
+                    let session_dir = state.session_dir.clone();
+                    let sid = session_id.clone();
+                    let result = crate::topology::with_session_topology_lock(
+                        &session_dir,
+                        &sid,
+                        || {
+                            crate::topology::merge_published_topology(
+                                &session_dir,
+                                &sid,
+                                topology,
+                            )
+                        },
+                    );
                     if let Err(err) = result {
                         tracing::warn!(
                             session_id = %session_id,
                             %err,
                             "failed to persist session topology"
                         );
+                    } else if let Some(current) =
+                        crate::topology::load_topology(&session_dir, &session_id)
+                    {
+                        // Publish the effective persisted graph (merged/superset) so SSE
+                        // subscribers never regress to a stale snapshot.
+                        published_topology = current;
                     }
                 }
             }
-            let mut value = event_to_json(event);
+            let published_event = AgentEvent::TopologyUpdate {
+                topology: published_topology,
+            };
+            let mut value = event_to_json(&published_event);
             if let Some(object) = value.as_object_mut() {
                 object.insert("run_id".to_string(), json!(run_id));
             }
@@ -777,12 +937,78 @@ pub(crate) fn publish_agent_event(slot: &SessionSlot, run_id: &str, event: &Agen
 pub(crate) struct RunSpec {
     trigger: &'static str,
     client_id: Option<String>,
+    /// Rich (attachment-bearing) user message delivered at this run start; surfaced as a
+    /// `user_message` event (and `images` on `run_start`) so SSE clients can rebuild the user
+    /// bubble including images (BUG-67).
+    user_message: Option<UserMessageEvent>,
+}
+
+/// User-visible rich message payload extracted from a `MessageParam` (text + data-URL images).
+#[derive(Debug, Clone)]
+pub(crate) struct UserMessageEvent {
+    pub text: String,
+    pub images: Vec<String>,
+    /// True when the message was queued while a run was already active.
+    pub queued: bool,
+}
+
+/// Maximum total base64 image payload embedded in one SSE user-message event. Images above the
+/// cap are omitted from the event (the full message remains in the persisted transcript).
+const MAX_EVENT_IMAGE_TOTAL_B64: usize = 12 * 1024 * 1024;
+
+/// Extract the user-visible text and inline image data URLs from a rich user `MessageParam`.
+/// Returns `None` for plain-text messages (no image blocks), so ordinary messages keep the
+/// existing event shape (no extra `user_message` event).
+pub(crate) fn user_message_event_from_param(message: &MessageParam) -> Option<UserMessageEvent> {
+    let content = message.content()?;
+    let MessageContentParam::Blocks(blocks) = content.as_ref() else {
+        return None;
+    };
+    let mut texts: Vec<String> = Vec::new();
+    let mut images: Vec<String> = Vec::new();
+    let mut total_b64 = 0usize;
+    for block in blocks.iter() {
+        match block {
+            ContentBlockParam::Text(text) => {
+                if !text.text.is_empty() {
+                    texts.push(text.text.clone());
+                }
+            }
+            ContentBlockParam::Image(image) => {
+                let ImageBlockParamSource::Base64(source) = &image.source else {
+                    continue;
+                };
+                let data = source.data.trim();
+                let media_type = source.media_type.as_str();
+                if data.is_empty()
+                    || !matches!(
+                        media_type,
+                        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                    )
+                {
+                    continue;
+                }
+                let data_url = format!("data:{media_type};base64,{data}");
+                if total_b64.saturating_add(data_url.len()) > MAX_EVENT_IMAGE_TOTAL_B64 {
+                    continue;
+                }
+                total_b64 += data_url.len();
+                images.push(data_url);
+            }
+            _ => {}
+        }
+    }
+    Some(UserMessageEvent {
+        text: texts.join("\n"),
+        images,
+        queued: false,
+    })
 }
 
 /// Build a `RunSpec` with an explicit `trigger` (`"user"`, `"continuation"`, ...) and
 /// optional `client_id` echoed on `run_start`.
 pub(crate) fn run_spec(trigger: &'static str, client_id: Option<String>) -> RunSpec {
-    RunSpec { trigger, client_id }
+    RunSpec { trigger, client_id, user_message: None }
 }
 
 /// Spawn the per-slot supervisor task. `first` is `Some` for a `trigger: "user"` run whose
@@ -809,6 +1035,14 @@ pub(crate) fn spawn_supervisor(
 /// The POST handler's initial run spec (`trigger: "user"`, client id echoed in `run_start`).
 pub(crate) fn user_run_spec(client_id: Option<String>) -> RunSpec {
     run_spec("user", client_id)
+}
+
+/// Initial rich (attachment-bearing) user run carrying images for SSE bubble reconstruction.
+pub(crate) fn user_run_spec_with_message(
+    client_id: Option<String>,
+    user_message: UserMessageEvent,
+) -> RunSpec {
+    RunSpec { trigger: "user", client_id, user_message: Some(user_message) }
 }
 
 /// A rich (attachment-bearing) user message waiting for the next run on a session slot.
@@ -902,6 +1136,150 @@ pub(crate) fn clear_pending_rich(slot: &Arc<SessionSlot>) {
     map.remove(&slot_key(slot));
 }
 
+// ---------------------------------------------------------------------------
+// BUG-55: slot-level event sink for background subagents
+// ---------------------------------------------------------------------------
+
+/// One slot's long-lived forwarder state: forwards events sent by background subagents to
+/// `slot.events` tagged with the slot's latest run id, independently of any single run's
+/// event channel. `identity` guards against stale entries when a slot is dropped/replaced.
+struct BackgroundEventForwarder {
+    identity: Arc<super::SessionEvents>,
+    run_id: Arc<Mutex<String>>,
+    cancel: Arc<tokio::sync::Notify>,
+}
+
+static BACKGROUND_FORWARDERS: OnceLock<Mutex<HashMap<String, BackgroundEventForwarder>>> =
+    OnceLock::new();
+
+fn background_forwarders() -> &'static Mutex<HashMap<String, BackgroundEventForwarder>> {
+    BACKGROUND_FORWARDERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cleanup_background_forwarder(session_id: &str, identity: &Arc<super::SessionEvents>) {
+    let removed = {
+        let mut map = background_forwarders()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map
+            .get(session_id)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.identity, identity))
+        {
+            map.remove(session_id);
+            true
+        } else {
+            false
+        }
+    };
+    if removed {
+        crate::agents::runtime::unregister_background_event_sink(session_id);
+    }
+}
+
+/// Ensure the session has a slot-level background-agent event sink (idempotent per slot).
+/// Replaces a stale entry left by a previous slot with the same session id.
+pub(crate) fn ensure_background_event_sink(slot: &Arc<SessionSlot>, session_id: &str) {
+    let key = session_id.trim();
+    if key.is_empty() || slot.is_deleted() {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+    let mut map = background_forwarders()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = map.get(key) {
+        if Arc::ptr_eq(&existing.identity, &slot.events) {
+            return;
+        }
+        // Stale entry from a dropped/replaced slot with the same session id.
+        if let Some(stale) = map.remove(key) {
+            stale.cancel.notify_one();
+            crate::agents::runtime::unregister_background_event_sink(key);
+        }
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let run_id = Arc::new(Mutex::new(String::new()));
+    let cancel = Arc::new(tokio::sync::Notify::new());
+    let weak_slot = Arc::downgrade(slot);
+    let identity = Arc::clone(&slot.events);
+    let task_identity = Arc::clone(&identity);
+    let task_run_id = Arc::clone(&run_id);
+    let task_cancel = Arc::clone(&cancel);
+    let task_key = key.to_string();
+    handle.spawn(async move {
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = task_cancel.notified() => break,
+                maybe = rx.recv() => match maybe {
+                    Some(event) => event,
+                    None => break,
+                },
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                    let alive = weak_slot.upgrade().is_some_and(|slot| !slot.is_deleted());
+                    if alive {
+                        continue;
+                    }
+                    break;
+                }
+            };
+            let Some(slot) = weak_slot.upgrade() else { break };
+            if slot.is_deleted() {
+                break;
+            }
+            let run_id = task_run_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            publish_agent_event(&slot, &run_id, &event);
+        }
+        cleanup_background_forwarder(&task_key, &task_identity);
+    });
+    crate::agents::runtime::register_background_event_sink(key, tx);
+    map.insert(
+        key.to_string(),
+        BackgroundEventForwarder {
+            identity,
+            run_id,
+            cancel,
+        },
+    );
+}
+
+/// Update the latest run id used to tag background-agent events for this session.
+pub(crate) fn set_background_event_run_id(session_id: &str, run_id: &str) {
+    let key = session_id.trim();
+    if key.is_empty() {
+        return;
+    }
+    if let Some(entry) = background_forwarders()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(key)
+    {
+        *entry
+            .run_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = run_id.to_string();
+    }
+}
+
+/// Stop and unregister the slot-level background-agent sink (session deletion).
+pub(crate) fn shutdown_background_event_sink(session_id: &str) {
+    let key = session_id.trim();
+    if key.is_empty() {
+        return;
+    }
+    let removed = background_forwarders()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(key);
+    crate::agents::runtime::unregister_background_event_sink(key);
+    if let Some(entry) = removed {
+        entry.cancel.notify_one();
+    }
+}
+
 /// Wake the supervisor from the task watcher when work is waiting and the slot is idle.
 /// Serialized with `POST /messages` and the supervisor's idle transition through `coord`.
 pub(crate) fn wake_if_idle(slot: &Arc<SessionSlot>, session_id: &str) {
@@ -920,7 +1298,7 @@ pub(crate) fn wake_if_idle(slot: &Arc<SessionSlot>, session_id: &str) {
         let has_work = !coord.interrupts.is_empty()
             || !slot.inbox.lock().await.is_empty()
             || has_pending_rich(&slot)
-            || slot.tasks.has_pending_model_messages();
+            || (slot.tasks.has_pending_model_messages() && !coord.auto_continue_suppressed);
         if !has_work {
             return;
         }
@@ -980,6 +1358,9 @@ async fn run_supervisor(
     mut ctx: AgentContext,
     mut first: Option<RunSpec>,
 ) {
+    // BUG-55: ensure background subagents use a slot-level event sink instead of holding a
+    // clone of each run's event channel.
+    ensure_background_event_sink(&slot, &session_id);
     loop {
         if slot.is_deleted() {
             slot.running.store(false, Ordering::SeqCst);
@@ -1019,6 +1400,11 @@ async fn run_supervisor(
                 // `trigger:"user"`: the POST handler already pushed the fresh user message
                 // and armed `running` / cleared `cancel`; don't overwrite an abort that
                 // arrived after the POST returned.
+                if spec.trigger != "auto_continue" {
+                    let mut coord = slot.coord.lock().await;
+                    coord.auto_continue_count = 0;
+                    coord.auto_continue_suppressed = false;
+                }
                 spec
             }
             None => {
@@ -1030,14 +1416,30 @@ async fn run_supervisor(
                         return;
                     }
                     // Interrupts take priority over queued rich messages so a long rich queue
-                    // can never starve a user interrupt.
+                    // can never starve a user interrupt. Any real user input resets the
+                    // auto-continue budget/suppression (BUG-04).
                     if let Some(message) = coord.interrupts.pop_front() {
+                        coord.auto_continue_count = 0;
+                        coord.auto_continue_suppressed = false;
                         NextAction::Interrupt(message)
                     } else if let Some(rich) = pop_pending_rich(&slot) {
+                        coord.auto_continue_count = 0;
+                        coord.auto_continue_suppressed = false;
                         NextAction::Rich(rich)
                     } else if !slot.inbox.lock().await.is_empty() {
+                        coord.auto_continue_count = 0;
+                        coord.auto_continue_suppressed = false;
                         NextAction::Continuation
                     } else if slot.tasks.has_pending_model_messages() {
+                        if coord.auto_continue_suppressed
+                            || coord.auto_continue_count >= MAX_CONSECUTIVE_AUTO_CONTINUES
+                        {
+                            coord.auto_continue_suppressed = true;
+                            *slot.ctx.lock().await = Some(ctx);
+                            slot.active.store(false, Ordering::SeqCst);
+                            return;
+                        }
+                        coord.auto_continue_count = coord.auto_continue_count.saturating_add(1);
                         NextAction::AutoContinue
                     } else {
                         // Idle: store the context back while still holding `coord` so a
@@ -1049,22 +1451,35 @@ async fn run_supervisor(
                 };
                 configure_ctx(&state, &session_id, &slot, &mut ctx);
                 let (pending_model, pending_effort) = take_pending_overrides(&slot).await;
-                apply_overrides_logged(&mut ctx, pending_model, pending_effort);
+                if let Some(model) =
+                    apply_overrides_logged(&mut ctx, pending_model, pending_effort)
+                {
+                    persist_session_model_override(&state, &session_id, Some(&model));
+                }
                 match action {
                     NextAction::Rich(rich) => {
                         let trigger = rich.trigger;
                         let client_id = rich.client_id.clone();
+                        // Extract text + inline images before moving the message into history so
+                        // SSE clients can rebuild the queued rich bubble (BUG-67).
+                        let user_message = user_message_event_from_param(&rich.message)
+                            .map(|mut event| {
+                                event.queued = true;
+                                event
+                            });
                         begin_rich_turn(&mut ctx, rich);
                         slot.cancel.store(false, Ordering::SeqCst);
                         slot.running.store(true, Ordering::SeqCst);
-                        RunSpec { trigger, client_id }
+                        RunSpec { trigger, client_id, user_message }
                     }
                     NextAction::Interrupt(message) => {
-                        apply_overrides_logged(
+                        if let Some(model) = apply_overrides_logged(
                             &mut ctx,
                             message.model.clone(),
                             message.reasoning_effort.clone(),
-                        );
+                        ) {
+                            persist_session_model_override(&state, &session_id, Some(&model));
+                        }
                         let shell_traffic =
                             crate::tools::bash::shell_traffic_from_ctx(&ctx.tool_ctx);
                         let expanded = expand_slash_command_with_traffic(
@@ -1082,7 +1497,11 @@ async fn run_supervisor(
                         // arriving after `run_start` is honored.
                         slot.cancel.store(false, Ordering::SeqCst);
                         slot.running.store(true, Ordering::SeqCst);
-                        RunSpec { trigger: "interrupt", client_id: message.client_id }
+                        RunSpec {
+                            trigger: "interrupt",
+                            client_id: message.client_id,
+                            user_message: None,
+                        }
                     }
                     NextAction::Continuation => {
                         // The loop drains the main inbox (and any task notifications) at the
@@ -1091,7 +1510,11 @@ async fn run_supervisor(
                         ctx.begin_user_turn_content(MessageContentParam::Blocks(Vec::new()));
                         slot.cancel.store(false, Ordering::SeqCst);
                         slot.running.store(true, Ordering::SeqCst);
-                        RunSpec { trigger: "continuation", client_id: None }
+                        RunSpec {
+                            trigger: "continuation",
+                            client_id: None,
+                            user_message: None,
+                        }
                     }
                     NextAction::AutoContinue => {
                         // The loop injects pending `<task-notification>` user messages at the
@@ -1100,13 +1523,18 @@ async fn run_supervisor(
                         ctx.begin_user_turn_content(MessageContentParam::Blocks(Vec::new()));
                         slot.cancel.store(false, Ordering::SeqCst);
                         slot.running.store(true, Ordering::SeqCst);
-                        RunSpec { trigger: "auto_continue", client_id: None }
+                        RunSpec {
+                            trigger: "auto_continue",
+                            client_id: None,
+                            user_message: None,
+                        }
                     }
                 }
             }
         };
 
         let run_id = slot.next_run_id();
+        set_background_event_run_id(&session_id, &run_id);
         if is_initial {
             slot.running.store(true, Ordering::SeqCst);
         }
@@ -1118,7 +1546,35 @@ async fn run_supervisor(
         if let Some(client_id) = &spec.client_id {
             run_start["client_id"] = json!(client_id);
         }
+        let user_message_images = spec
+            .user_message
+            .as_ref()
+            .filter(|event| !event.images.is_empty())
+            .map(|event| json!(event.images));
+        if let Some(images) = &user_message_images {
+            run_start["images"] = images.clone();
+        }
         slot.events.publish(run_start);
+        if let Some(user_event) = &spec.user_message {
+            // Deliver rich (attachment-bearing) user messages as a `user_message` event so
+            // clients without a local optimistic bubble (another tab / refreshed page) can
+            // rebuild the bubble with its text and images (BUG-67).
+            let mut value = json!({
+                "type": "user_message",
+                "text": user_event.text,
+                "run_id": run_id,
+            });
+            if user_event.queued {
+                value["source"] = json!("queued");
+            }
+            if let Some(client_id) = &spec.client_id {
+                value["client_id"] = json!(client_id);
+            }
+            if let Some(images) = &user_message_images {
+                value["images"] = images.clone();
+            }
+            slot.events.publish(value);
+        }
 
         configure_ctx(&state, &session_id, &slot, &mut ctx);
         // Group every main/subagent model call of this run under one run id (subagents
@@ -1144,20 +1600,23 @@ async fn run_supervisor(
         // previous message is harmless — analyze_turn searches for the latest real user text.
         let memory_turn_start = ctx.messages.len().saturating_sub(1);
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+        let loop_tx = ev_tx.clone();
         let mut loop_handle = tokio::spawn(async move {
-            let result = run_agent_loop(&mut ctx, ev_tx).await;
+            let result = run_agent_loop(&mut ctx, loop_tx).await;
             (ctx, result)
         });
+        // BUG-55: the runner keeps no sender clone; only the loop (and in-flight tool calls)
+        // hold one, and background subagents use the independent slot sink. Dropping this
+        // clone explicitly makes the run channel close as soon as the loop finishes.
+        drop(ev_tx);
         // Process events concurrently with the loop, but stop when the loop itself returns:
-        // background subagents keep a clone of the event sender after the run ends, and
-        // their late events must not block the run's `done` event or the supervisor.
+        // late events from background subagents no longer share this channel (they use the
+        // slot-level sink), so the run's channel closes with the loop.
         let mut join_result = None;
         loop {
             tokio::select! {
-                // `biased` must check loop completion FIRST: background subagents share `ev_tx`
-                // and can keep `ev_rx` continuously non-empty after the main loop returned.
-                // If `ev_rx` were polled first under `biased`, a busy stream of subagent deltas
-                // would starve `loop_handle` and block `done` (and follow-up user messages).
+                // `biased` must check loop completion FIRST so a busy stream of tool/subagent
+                // deltas can never starve loop completion and delay `done`.
                 biased;
                 result = &mut loop_handle => {
                     // Drain every event the loop already queued before it returned.
@@ -1175,6 +1634,9 @@ async fn run_supervisor(
                 }
             }
         }
+        // Explicitly drop this run's receiver: any stray sender clone can no longer retain
+        // resources and its sends fail silently (BUG-55).
+        drop(ev_rx);
         let join_result = match join_result {
             Some(result) => result,
             None => loop_handle.await,
@@ -1217,6 +1679,8 @@ async fn run_supervisor(
             }
         };
         ctx = ctx_back;
+        // Never retain a per-run event sender on the stored context (BUG-55).
+        ctx.tool_ctx.subagent_event_tx = None;
         let ok = result.is_ok();
         let cancelled = matches!(&result, Err(err) if err.message == CANCELLED_ERROR_MESSAGE);
         // Make sure the persisted context size matches the final in-memory value even when the
@@ -1227,12 +1691,18 @@ async fn run_supervisor(
             ctx.last_context_tokens,
         );
         slot.running.store(false, Ordering::SeqCst);
+        let effective_compact_model = ctx
+            .run_effective_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .unwrap_or(ctx.model.as_str());
         let compact_threshold = crate::context::resolved_auto_compact_threshold(
-            &ctx.model,
+            effective_compact_model,
             &ctx.compact,
             &ctx.model_limits,
         );
-        slot.events.publish(json!({
+        slot.events.publish_control(json!({
             "type": "done",
             "session_id": session_id,
             "run_id": run_id,
@@ -1241,6 +1711,41 @@ async fn run_supervisor(
             "context_tokens": ctx.last_context_tokens,
             "compact_threshold": compact_threshold,
         }));
+        // BUG-04: cap consecutive background-notification auto-continue runs between real
+        // user actions so a model that spawns another background task on every wake cannot
+        // loop forever burning tokens. Pending notifications stay queued for the next user turn.
+        if spec.trigger == "auto_continue" {
+            let limit_hit = {
+                let mut coord = slot.coord.lock().await;
+                if coord.auto_continue_count >= MAX_CONSECUTIVE_AUTO_CONTINUES
+                    && !coord.auto_continue_suppressed
+                {
+                    coord.auto_continue_suppressed = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if limit_hit && !slot.is_deleted() {
+                let message = format!(
+                    "自动续跑已达上限（连续 {MAX_CONSECUTIVE_AUTO_CONTINUES} 次后台通知自动续跑），已暂停自动续跑以避免持续消耗 Token。剩余后台通知已保留，发送任意消息即可继续并恢复自动唤醒。"
+                );
+                tracing::warn!(
+                    session_id = %session_id,
+                    limit = MAX_CONSECUTIVE_AUTO_CONTINUES,
+                    "auto-continue limit reached; suppressing automatic wakes"
+                );
+                slot.events.publish_control(json!({
+                    "type": "error",
+                    "turn": 0,
+                    "session_id": session_id,
+                    "run_id": run_id,
+                    "message": message,
+                    "notice": true,
+                    "auto_continue_limit": true,
+                }));
+            }
+        }
         // Background memory automation is best-effort and must never affect the run result;
         // auto-continue turns without real user prose are skipped inside the scheduler.
         if ok && !cancelled {
@@ -1251,19 +1756,8 @@ async fn run_supervisor(
         if ok && !cancelled && spec.trigger != "auto_continue" {
             maybe_schedule_auto_title(&state, &session_id, &slot, &ctx, &run_id);
         }
-        // Background subagents may still hold a clone of the run's event sender: keep
-        // forwarding their remaining events (tagged with the launching run id) until they
-        // finish, without blocking the run's `done` event above.
-        let late_slot = Arc::clone(&slot);
-        let late_run_id = run_id.clone();
-        tokio::spawn(async move {
-            while let Some(event) = ev_rx.recv().await {
-                if late_slot.is_deleted() {
-                    continue;
-                }
-                publish_agent_event(&late_slot, &late_run_id, &event);
-            }
-        });
+        // Background subagents forward through the slot-level sink (BUG-55); this run's event
+        // channel is closed (receiver dropped above), so no per-run late forwarder is needed.
     }
 }
 
@@ -1540,12 +2034,70 @@ fn title_reasoning_effort(state: &WebState, model: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::testing::{ScriptedProvider, TempDir};
+    use crate::agents::testing::{ScriptedProvider, TempDir, end_turn_reply};
     use crate::config::Config;
     use crate::hooks::{HookMatcherConfig, HookSettings};
     use crate::mcp::McpManager;
     use crate::providers::LlmFactory;
     use crate::tools::ToolRegistry;
+
+    fn scope(domains: &[&str], cidrs: &[&str], ports: &[u16], allow_ip_direct: bool) -> crate::scope::ScopePolicy {
+        crate::scope::ScopePolicy {
+            domains: domains.iter().map(|d| d.to_string()).collect(),
+            exclude_domains: Vec::new(),
+            cidrs: cidrs.iter().map(|c| c.to_string()).collect(),
+            ports: ports.to_vec(),
+            allow_ip_direct,
+        }
+    }
+
+    /// Regression: a session-level scope must never replace or relax the project scope
+    /// (`meta_scope.or(project_scope)` used to let an empty session object disable the gate).
+    #[test]
+    fn session_scope_only_narrows_the_project_scope() {
+        let project = scope(&["example.com", "*.example.com"], &["10.0.0.0/8"], &[80, 443], false);
+
+        // No session scope → project scope unchanged.
+        assert_eq!(effective_session_scope(None, Some(&project)), Some(project.clone()));
+        // Session scope without a project scope is the sole gate.
+        let standalone = scope(&["other.test"], &[], &[], false);
+        assert_eq!(effective_session_scope(Some(&standalone), None), Some(standalone.clone()));
+        // Neither → no scope.
+        assert_eq!(effective_session_scope(None, None), None);
+
+        // Empty session object (the reported bug) must not disable the project gate.
+        let empty = crate::scope::ScopePolicy::default();
+        assert_eq!(effective_session_scope(Some(&empty), Some(&project)), Some(project.clone()));
+
+        // A provably narrower session scope is applied.
+        let narrower = scope(&["example.com"], &[], &[443], false);
+        assert_eq!(effective_session_scope(Some(&narrower), Some(&project)), Some(narrower.clone()));
+        let only_excludes = crate::scope::ScopePolicy {
+            exclude_domains: vec!["evil.example.com".to_string()],
+            ..scope(&["example.com", "*.example.com"], &["10.0.0.0/8"], &[80, 443], false)
+        };
+        assert_eq!(effective_session_scope(Some(&only_excludes), Some(&project)), Some(only_excludes.clone()));
+
+        // Anything that could widen falls back to the project scope.
+        let wider_domain = scope(&["example.com", "attacker.test"], &[], &[], false);
+        assert_eq!(effective_session_scope(Some(&wider_domain), Some(&project)), Some(project.clone()));
+        let wider_cidr = scope(&[], &["10.0.0.0/8", "0.0.0.0/0"], &[], false);
+        assert_eq!(effective_session_scope(Some(&wider_cidr), Some(&project)), Some(project.clone()));
+        let wider_port = scope(&["example.com"], &[], &[443, 8080], false);
+        assert_eq!(effective_session_scope(Some(&wider_port), Some(&project)), Some(project.clone()));
+        let any_port = scope(&["example.com"], &[], &[], false);
+        assert_eq!(effective_session_scope(Some(&any_port), Some(&project)), Some(project.clone()));
+        let ip_direct = scope(&["example.com"], &[], &[], true);
+        assert_eq!(effective_session_scope(Some(&ip_direct), Some(&project)), Some(project.clone()));
+
+        // A project without port restrictions accepts any session port list (still narrower).
+        let any_port_project = scope(&["example.com"], &[], &[], false);
+        let port_restricted = scope(&["example.com"], &[], &[8443], false);
+        assert_eq!(
+            effective_session_scope(Some(&port_restricted), Some(&any_port_project)),
+            Some(port_restricted.clone())
+        );
+    }
 
     fn test_config(dir: &TempDir) -> Config {
         Config {
@@ -2191,6 +2743,431 @@ mod tests {
         assert_eq!(
             broker.resolve("s-1", &request_id, ApprovalDecision::Allow),
             Err(crate::permissions::ApprovalResolveError::ExpiredOrResolved)
+        );
+    }
+
+    #[test]
+    fn web_approval_prompter_sync_decide_request_checks_session_key_not_tool_name() {
+        use crate::permissions::{
+            PermissionChecker, PermissionEvaluation, PermissionMode, PermissionPrompter,
+            PermissionSettings,
+        };
+        let dir = TempDir::new("web-prompter-sync-key");
+        let broker = Arc::new(ApprovalBroker::new(Duration::from_secs(5)));
+        let slot = SessionSlot::new();
+        let prompter = WebApprovalPrompter::new(
+            Arc::clone(&broker),
+            "s-sync".to_string(),
+            Arc::clone(&slot.events),
+            Arc::clone(&slot.cancel),
+        );
+
+        // Resolve the exact session key the permission checker computes for `git status`.
+        let checker = PermissionChecker::new(PermissionMode::Default, &PermissionSettings::default());
+        let bash = crate::tools::bash::BashTool::new();
+        let cfg = test_config(&dir);
+        let ctx = AgentContext::from_config(
+            &cfg,
+            Arc::new(ScriptedProvider::new(vec![])),
+            Arc::new(ToolRegistry::new()),
+        );
+        let key = match checker.evaluate_request(&bash, &json!({"command": "git status"}), &ctx.tool_ctx) {
+            PermissionEvaluation::Ask(req) => req.session_key,
+            other => panic!("expected Ask, got {other:?}"),
+        };
+        broker.allow_session_key("s-sync", &key);
+
+        // Direct request-aware call hits the stored session_key.
+        let request = approval_request("bash", &key);
+        assert_eq!(PermissionPrompter::decide_request(&prompter, request), PermissionDecision::Allow);
+
+        // Full PermissionChecker::evaluate (which invokes `prompter.decide_request`) allows it.
+        assert_eq!(
+            checker.evaluate(&bash, &json!({"command": "git status"}), &ctx.tool_ctx, &prompter),
+            PermissionDecision::Allow,
+        );
+
+        // Other commands and bare tool_name without session key do NOT match.
+        assert!(matches!(
+            checker.evaluate(&bash, &json!({"command": "rm -rf /"}), &ctx.tool_ctx, &prompter),
+            PermissionDecision::Deny(_),
+        ));
+        assert!(matches!(
+            prompter.decide("bash", PermissionDecision::Ask("needs approval".into())),
+            PermissionDecision::Deny(_),
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_continue_is_capped_and_suppressed_until_user_input() {
+        let dir = TempDir::new("runner-auto-continue-cap");
+        let mut cfg = test_config(&dir);
+        cfg.max_turns = 5;
+        let replies = (0..(MAX_CONSECUTIVE_AUTO_CONTINUES as usize + 12))
+            .map(|i| crate::agents::testing::end_turn_reply(&format!("done {i}")))
+            .collect::<Vec<_>>();
+        let provider = Arc::new(crate::agents::testing::ScriptedProvider::new(replies));
+        let state = make_state(&dir, cfg, provider.clone(), None);
+        let session_id = "s-auto-cap";
+        let slot = state.slot(session_id);
+        let mut ctx = build_context(&state, session_id, &slot).expect("build context");
+        ctx.push_user_message("start");
+        slot.active.store(true, Ordering::SeqCst);
+        slot.running.store(true, Ordering::SeqCst);
+        spawn_supervisor(
+            state.clone(),
+            session_id.to_string(),
+            Arc::clone(&slot),
+            ctx,
+            Some(user_run_spec(None)),
+        );
+
+        // Keep injecting background notifications so both in-supervisor AutoContinue and
+        // idle watcher wake_if_idle are exercised.
+        let stop_feed = Arc::new(AtomicBool::new(false));
+        let feeder = tokio::spawn({
+            let slot = Arc::clone(&slot);
+            let stop = Arc::clone(&stop_feed);
+            async move {
+                let mut i = 0u32;
+                while !stop.load(Ordering::SeqCst) {
+                    slot.tasks.push_notification(format!("<task-notification>n{i}</task-notification>"));
+                    i += 1;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        });
+
+        let mut limit_notices = Vec::new();
+        for _ in 0..500 {
+            limit_notices = slot
+                .events
+                .replay_since(0)
+                .into_iter()
+                .filter(|event| event["auto_continue_limit"] == true)
+                .collect();
+            if !limit_notices.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            limit_notices.len(),
+            1,
+            "auto-continue must stop and notify once when hitting the limit"
+        );
+
+        // Keep feeding: no more runs may start while suppressed.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let auto_runs = slot
+            .events
+            .replay_since(0)
+            .into_iter()
+            .filter(|event| event["type"] == "run_start" && event["trigger"] == "auto_continue")
+            .count();
+        assert!(
+            (1..=MAX_CONSECUTIVE_AUTO_CONTINUES as usize).contains(&auto_runs),
+            "auto_continue runs must be bounded by {MAX_CONSECUTIVE_AUTO_CONTINUES}, got {auto_runs}"
+        );
+        let runs_at_cap = slot
+            .events
+            .replay_since(0)
+            .iter()
+            .filter(|e| e["type"] == "run_start")
+            .count();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let runs_after_wait = slot
+            .events
+            .replay_since(0)
+            .iter()
+            .filter(|e| e["type"] == "run_start")
+            .count();
+        assert_eq!(runs_at_cap, runs_after_wait, "no new runs while suppressed");
+        assert!(slot.coord.lock().await.auto_continue_suppressed);
+        assert!(slot.tasks.has_pending_model_messages(), "pending notifications kept for later user turn");
+
+        // Real user input clears suppression and wakes the supervisor.
+        stop_feed.store(true, Ordering::SeqCst);
+        let _ = feeder.await;
+        slot.inbox.lock().await.push("user follow-up".to_string());
+        let mut resumed = false;
+        for _ in 0..200 {
+            wake_if_idle(&slot, session_id);
+            if !slot.coord.lock().await.auto_continue_suppressed {
+                resumed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(resumed, "user message must clear auto-continue suppression");
+
+        slot.deleted.store(true, Ordering::SeqCst);
+        slot.cancel.store(true, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn topology_event_merge_does_not_overwrite_newer_persisted_graph() {
+        let dir = TempDir::new("runner-topo-merge");
+        let state = make_state(
+            &dir,
+            test_config(&dir),
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            None,
+        );
+        let session_id = "sess-topo-merge";
+        let slot = state.slot(session_id);
+        let newer = crate::topology::SessionTopology {
+            title: Some("new".into()),
+            nodes: vec![crate::topology::TopologyNode {
+                id: "new".into(),
+                label: "NEW".into(),
+                kind: crate::topology::TopologyNodeKind::Host,
+                ip: None,
+                hostname: None,
+                domain: None,
+                os: None,
+                services: Vec::new(),
+                status: crate::topology::TopologyNodeStatus::Discovered,
+                notes: None,
+                tags: Vec::new(),
+            }],
+            edges: Vec::new(),
+            updated_at_ms: 2_000,
+        };
+        crate::topology::with_session_topology_lock(&state.session_dir, session_id, || {
+            crate::topology::save_topology(&state.session_dir, session_id, &newer)
+        })
+        .unwrap();
+        // A stale snapshot event (older timestamp, missing the new node) must not clobber it.
+        let stale = crate::topology::SessionTopology {
+            title: Some("old".into()),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            updated_at_ms: 1_000,
+        };
+        publish_agent_event(&slot, "r-1", &AgentEvent::TopologyUpdate { topology: stale });
+        let stored = crate::topology::load_topology(&state.session_dir, session_id).unwrap();
+        assert_eq!(stored, newer, "stale topology event must not overwrite newer graph");
+        let events = slot.events.replay_since(0);
+        let topology_event = events
+            .iter()
+            .find(|e| e["type"] == "topology")
+            .expect("topology event published");
+        assert_eq!(
+            topology_event["nodes"][0]["id"], "new",
+            "SSE must publish the effective persisted graph, not the stale snapshot: {topology_event}"
+        );
+
+        // A newer event missing a node added concurrently still preserves that node.
+        let stale_clear = crate::topology::SessionTopology {
+            updated_at_ms: 1_500,
+            ..Default::default()
+        };
+        publish_agent_event(&slot, "r-2", &AgentEvent::TopologyUpdate { topology: stale_clear });
+        assert!(crate::topology::load_topology(&state.session_dir, session_id).is_some());
+    }
+
+    #[test]
+    fn user_message_event_extracts_text_and_images_from_message_param() {
+        use anthropic::types::messages::{
+            Base64ImageSourceMediaType, ContentBlockParam, ImageBlockParam, MessageParam,
+            TextBlockParam,
+        };
+        let plain = MessageParam::user("hello");
+        assert!(user_message_event_from_param(&plain).is_none());
+
+        let message = MessageParam::user(MessageContentParam::Blocks(vec![
+            ContentBlockParam::Image(ImageBlockParam::new(
+                ImageBlockParamSource::base64("QUJD", Base64ImageSourceMediaType::Png),
+            )),
+            ContentBlockParam::Text(TextBlockParam::new("看这张图")),
+        ]));
+        let event = user_message_event_from_param(&message).expect("rich message event");
+        assert_eq!(event.text, "看这张图");
+        assert_eq!(event.images, vec!["data:image/png;base64,QUJD".to_string()]);
+        assert!(!event.queued);
+    }
+
+    #[tokio::test]
+    async fn rich_run_start_and_user_message_events_carry_images() {
+        // Verify the attachment builder's real ImageBlockParam structure is extracted as a data URL.
+        let dir = TempDir::new("runner-rich-images");
+        let attachment_dir = dir.path().join("attachments").join("sess-img");
+        std::fs::create_dir_all(&attachment_dir).unwrap();
+        let png = b"\x89PNG\r\n\x1a\nTEST-IMAGE-BYTES-FOR-RUNNER";
+        std::fs::write(attachment_dir.join("att1"), png).unwrap();
+        std::fs::write(
+            attachment_dir.join("att1.json"),
+            json!({
+                "id": "att1", "filename": "shot.png", "media_type": "image/png",
+                "kind": "image", "size": png.len()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let message = session_meta::build_user_message_with_attachments(
+            &dir.path().join("attachments"),
+            "sess-img",
+            "看这张图",
+            &[session_meta::AttachmentInput {
+                id: "att1".into(),
+                filename: None,
+                media_type: None,
+                kind: None,
+            }],
+        )
+        .unwrap();
+        let extracted = user_message_event_from_param(&message).expect("extracted rich event");
+        let expected_url = format!("data:image/png;base64,{}", crate::traffic::base64_encode(png));
+        assert_eq!(extracted.images, vec![expected_url.clone()]);
+        assert!(extracted.text.contains("看这张图"));
+
+        let provider = Arc::new(ScriptedProvider::new(vec![end_turn_reply("ok")]));
+        let state = make_state(
+            &dir,
+            test_config(&dir),
+            provider,
+            None,
+        );
+        let session_id = "sess-rich-events";
+        let slot = state.slot(session_id);
+        let ctx = build_context(&state, session_id, &slot).expect("context");
+        let spec = RunSpec {
+            trigger: "user",
+            client_id: Some("rich-client-1".into()),
+            user_message: Some(UserMessageEvent {
+                text: "看这张图".into(),
+                images: vec![expected_url.clone()],
+                queued: true,
+            }),
+        };
+        spawn_supervisor(
+            Arc::clone(&state),
+            session_id.to_string(),
+            Arc::clone(&slot),
+            ctx,
+            Some(spec),
+        );
+        let mut log = Vec::new();
+        for _ in 0..300 {
+            log = slot.events.replay_since(0);
+            if log.iter().any(|event| event["type"] == "done") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            log.iter().any(|event| event["type"] == "done"),
+            "run did not finish: {log:?}"
+        );
+        let run_start = log
+            .iter()
+            .find(|event| event["type"] == "run_start")
+            .expect("run_start");
+        assert_eq!(run_start["client_id"], "rich-client-1");
+        assert_eq!(run_start["images"][0], expected_url, "{run_start}");
+        let user_message = log
+            .iter()
+            .find(|event| event["type"] == "user_message" && event["client_id"] == "rich-client-1")
+            .expect("user_message event");
+        assert_eq!(user_message["text"], "看这张图");
+        assert_eq!(user_message["source"], "queued");
+        assert_eq!(user_message["images"][0], expected_url, "{user_message}");
+    }
+
+    #[tokio::test]
+    async fn background_agent_slot_sink_forwards_events_with_latest_run_id_and_is_idempotent() {
+        let dir = TempDir::new("runner-bg-sink");
+        let state = make_state(
+            &dir,
+            test_config(&dir),
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            None,
+        );
+        let session_id = "bg-sink-runner-sess";
+        let slot = state.slot(session_id);
+        ensure_background_event_sink(&slot, session_id);
+        ensure_background_event_sink(&slot, session_id);
+        set_background_event_run_id(session_id, "r-1");
+        let tx = crate::agents::runtime::background_event_sink(session_id)
+            .expect("slot sink registered");
+        // Re-ensuring must not replace the channel: the original sender still delivers.
+        tx.send(AgentEvent::SubagentEvent {
+            parent_tool_use_id: "toolu_bg_1".into(),
+            agent_name: "explore".into(),
+            agent_id: "a-sink".into(),
+            event: Box::new(AgentEvent::TextDelta { turn: 1, text: "one".into() }),
+        })
+        .unwrap();
+        let mut found = false;
+        for _ in 0..200 {
+            let log = slot.events.replay_since(0);
+            if log.iter().any(|event| {
+                event["type"] == "subagent_event"
+                    && event["agent_id"] == "a-sink"
+                    && event["event"]["text"] == "one"
+                    && event["run_id"] == "r-1"
+            }) {
+                found = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(found, "slot sink forwarded event: {:?}", slot.events.replay_since(0));
+
+        // The slot sink is shared across runs: its run id advances with the latest run.
+        set_background_event_run_id(session_id, "r-2");
+        tx.send(AgentEvent::SubagentEvent {
+            parent_tool_use_id: "toolu_bg_1".into(),
+            agent_name: "explore".into(),
+            agent_id: "a-sink".into(),
+            event: Box::new(AgentEvent::TextDelta { turn: 1, text: "two".into() }),
+        })
+        .unwrap();
+        let mut found = false;
+        for _ in 0..200 {
+            let log = slot.events.replay_since(0);
+            if log.iter().any(|event| {
+                event["type"] == "subagent_event"
+                    && event["event"]["text"] == "two"
+                    && event["run_id"] == "r-2"
+            }) {
+                found = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(found, "slot sink tagged latest run: {:?}", slot.events.replay_since(0));
+
+        // Session deletion shuts the sink down: after the forwarder exits, later sends fail
+        // and no late event is published.
+        shutdown_background_event_sink(session_id);
+        assert!(crate::agents::runtime::background_event_sink(session_id).is_none());
+        let mut rejected = false;
+        for _ in 0..100 {
+            if tx
+                .send(AgentEvent::SubagentEvent {
+                    parent_tool_use_id: "toolu_bg_1".into(),
+                    agent_name: "explore".into(),
+                    agent_id: "a-sink".into(),
+                    event: Box::new(AgentEvent::TextDelta { turn: 1, text: "late".into() }),
+                })
+                .is_err()
+            {
+                rejected = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(rejected, "sink receiver must close after shutdown");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !slot
+                .events
+                .replay_since(0)
+                .iter()
+                .any(|event| event["event"]["text"] == "late"),
+            "shutdown sink must not publish late events"
         );
     }
 }

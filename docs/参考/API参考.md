@@ -40,8 +40,8 @@
 | 字段 / 环境变量 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `enabled` / `OXSY_RISK_GATE` | bool | `true` | 是否启用闸门；`false` 时行为与此前完全一致 |
-| `level` / `OXSY_RISK_GATE_LEVEL` | `high` \| `high_and_medium` \| `all_writes` | `high_and_medium` | `high` 只拦高风险；`high_and_medium` 拦高+中（无法静态判断的命令不拦）；`all_writes` 另含无法判断的命令 |
-| `exempt_paths` / `OXSY_RISK_GATE_EXEMPT_PATHS` | 路径列表 | 空 | 目标位于这些目录（前缀匹配）下的 bash 删除 / 移动 / 覆盖与 `write` / `edit` 覆盖不弹窗；磁盘、远程、SQL、重放与「无法判断」类永不受豁免。环境变量用 `:`、`;` 或 `,` 分隔；条目自动归一为 `/` 分隔并补尾 `/` |
+| `level` / `OXSY_RISK_GATE_LEVEL` | `high` \| `high_and_medium` \| `all_writes` | `high_and_medium` | `high` 只拦高风险；`high_and_medium` 拦高+中（无法静态判断的命令不拦）；`all_writes` 另含无法判断的命令。**删除类命中（`delete`）不受 `level` 影响，任何级别下都弹窗** |
+| `exempt_paths` / `OXSY_RISK_GATE_EXEMPT_PATHS` | 路径列表 | 空 | 目标位于这些目录（前缀匹配）下的 bash 移动 / 覆盖与 `write` / `edit` 覆盖不弹窗；**删除永不受豁免**，磁盘、远程、SQL、重放与「无法判断」类也不受豁免。环境变量用 `:`、`;` 或 `,` 分隔；条目自动归一为 `/` 分隔并补尾 `/` |
 
 `permission_request` 事件字段**无变化**（`request_id`、`tool_name`、`reason`、`summary`、`expires_at_ms`）。闸门触发的请求 `reason` 形如「危险操作（高风险）：递归强制删除（-r -f），目标：/work/project/build」；其 `allow_session` 记忆的键为 `bash:risk:<level>:<category>:<target>`（例如 `bash:risk:high:delete:/work/project/build`），因此「本会话允许」只放开同级别、同类别、同目标的操作。网络类 bash 命令（`curl`、`wget`、`http`、`nc`、`ssh` 等）的会话键自本批次起形如 `bash:curl GET example.com`（方法 + 主机），对一条 `GET` 选择「本会话允许」后，`-X DELETE` 或更换目标主机仍会再次询问。
 

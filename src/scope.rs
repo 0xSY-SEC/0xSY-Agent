@@ -205,11 +205,39 @@ impl ScopePolicy {
         }
     }
 
+    /// Validate one URL reported by a browser page/result (final/redirected/current tab URL).
+    /// Blank URLs and browser-internal pages (`about:blank`, `chrome-error://`, ...) are ignored;
+    /// every other URL must pass [`ScopePolicy::check_url`] (fail closed when enforced).
+    pub fn check_reported_url(&self, url: &str) -> Result<(), ScopeError> {
+        if !self.is_enforced() {
+            return Ok(());
+        }
+        let trimmed = url.trim();
+        if trimmed.is_empty() || is_browser_internal_url(trimmed) {
+            return Ok(());
+        }
+        self.check_url(trimmed)
+    }
+
+    /// Validate every URL echoed in a browser sidecar result (`url`, `tabs[].url`,
+    /// `bindings[].url` and nested `state` equivalents). Returns the first out-of-scope URL
+    /// error; unenforced policies always succeed (BUG-26 defense-in-depth).
+    pub fn check_reported_urls(&self, value: &serde_json::Value) -> Result<(), ScopeError> {
+        if !self.is_enforced() {
+            return Ok(());
+        }
+        let mut urls: Vec<&str> = Vec::new();
+        collect_reported_urls(value, &mut urls, 0);
+        for url in urls {
+            self.check_reported_url(url)?;
+        }
+        Ok(())
+    }
+
     /// Whether `host` belongs to `domains` / `cidrs` (used for intel `in_scope` labels; ignores
     /// port restrictions and `ports`, but still checks `exclude_domains` and `allow_ip_direct`).
     /// An unenforced policy treats every non-empty host as in scope.
-    pub fn host_in_scope(&self, host: &str) -> bool {
-        if !self.is_enforced() {
+    pub fn host_in_scope(&self, host: &str) -> bool {        if !self.is_enforced() {
             return true;
         }
         let raw = host.trim();
@@ -262,9 +290,27 @@ impl ScopePolicy {
         }
     }
 
-    /// Pre-check a shell command: extract every `http(s)://` URL from the command text and
-    /// return the first scope violation. Argument values of `--noproxy`, `--bind` and `--listen`
-    /// are ignored (e.g. `--noproxy '*'` / `--bind 127.0.0.1` are not outbound targets).
+    /// Pre-check a shell command when scope is enforced:
+    /// * extract every literal `http(s)://` (and `ws(s)://`/`ftp://`, which are rejected by
+    ///   scheme policy) URL from the command text and return the first scope violation;
+    /// * reject explicit proxy-bypass / proxy-override flags (`--noproxy`, non-loopback or
+    ///   empty `--proxy` / `-x`, non-empty `NO_PROXY=` assignments) and commands that strip
+    ///   the proxy variables (`unset HTTP_PROXY`, `env -u HTTPS_PROXY`, `env -i`) that would
+    ///   route requests around the scope-enforcing local proxy;
+    /// * extract schemeless host / `host:port` targets passed to common network tools
+    ///   (`curl example.com`, `wget host:8080/x`, `nc host 80`, `ssh user@host`, `nmap ...`)
+    ///   and validate them against scope.
+    ///
+    /// Tokens containing shell variables / command substitution (`$`, `` ` ``) are not
+    /// statically resolvable and are left to the scope-enforcing proxy. Argument values of
+    /// `--bind` and `--listen` are ignored (local server bind addresses, not targets).
+    ///
+    /// **This is best-effort, not an OS-level network sandbox.** Scope enforcement for `bash`
+    /// relies on (a) this textual pre-check and (b) the local proxy reached through
+    /// `HTTP_PROXY`-style variables injected into the child. A program that ignores proxy
+    /// variables (raw TCP/UDP tools, `nc`, `nmap`, DNS) or a sufficiently obfuscated
+    /// removal of them cannot be caught here; the proxy only mediates HTTP(S). Treat the
+    /// gate as a guard against accidental drift rather than a hard network boundary.
     pub fn check_bash_command(&self, command: &str) -> Result<(), ScopeError> {
         if !self.is_enforced() {
             return Ok(());
@@ -276,8 +322,498 @@ impl ScopePolicy {
                 return Err(err);
             }
         }
+        self.check_bash_proxy_bypass(command)?;
+        self.check_bash_schemeless_targets(command)
+    }
+
+    fn check_bash_proxy_bypass(&self, command: &str) -> Result<(), ScopeError> {
+        static NOPROXY_RE: OnceLock<Regex> = OnceLock::new();
+        static NO_PROXY_ENV_RE: OnceLock<Regex> = OnceLock::new();
+        static PROXY_LONG_RE: OnceLock<Regex> = OnceLock::new();
+        static PROXY_SHORT_RE: OnceLock<Regex> = OnceLock::new();
+
+        let noproxy = NOPROXY_RE.get_or_init(|| {
+            Regex::new(r#"(?i)(?:^|[\s;|&(])["']?--noproxy(?:["']|\s+|=|$)"#).expect("noproxy regex")
+        });
+        if noproxy.is_match(command) {
+            return Err(ScopeError {
+                host: "--noproxy".to_string(),
+                reason: "`--noproxy` bypasses the scope-enforcing proxy (forbidden when scope is enforced)"
+                    .to_string(),
+            });
+        }
+
+        // Stripping the injected proxy variables (`unset HTTP_PROXY`, `env -u HTTPS_PROXY`,
+        // `env -i`, `exec env -i`, `export HTTP_PROXY=` with an empty value) lets the child
+        // connect directly to any host, so these are hard rejections, not prompts.
+        self.check_bash_proxy_strip(command)?;
+
+        let no_proxy_env = NO_PROXY_ENV_RE.get_or_init(|| {
+            Regex::new(r#"(?i)(?:^|[\s;|&])(?:export\s+)?NO_PROXY=('[^']*'|"[^"]*"|\S*)"#)
+                .expect("NO_PROXY assignment regex")
+        });
+        for caps in no_proxy_env.captures_iter(command) {
+            let raw_val = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+            let unquoted = raw_val.trim_matches(|c| c == '"' || c == '\'');
+            if !unquoted.is_empty() {
+                return Err(ScopeError {
+                    host: "--proxy".to_string(),
+                    reason: "non-empty `NO_PROXY` assignment bypasses the scope-enforcing proxy"
+                        .to_string(),
+                });
+            }
+        }
+
+        static HTTP_PROXY_ENV_RE: OnceLock<Regex> = OnceLock::new();
+        let http_proxy_env = HTTP_PROXY_ENV_RE.get_or_init(|| {
+            Regex::new(
+                r#"(?i)(?:^|[\s;|&])(?:export\s+)?(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY)=('[^']*'|"[^"]*"|\S*)"#,
+            )
+            .expect("HTTP_PROXY assignment regex")
+        });
+        for caps in http_proxy_env.captures_iter(command) {
+            let raw_val = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            if !is_loopback_env_proxy(raw_val) {
+                return Err(ScopeError {
+                    host: raw_val.trim_matches(|c| c == '"' || c == '\'').to_string(),
+                    reason: "`HTTP_PROXY`/`HTTPS_PROXY` override bypasses the scope-enforcing proxy"
+                        .to_string(),
+                });
+            }
+        }
+
+        let is_loopback_proxy_value = is_loopback_proxy_host_value;
+
+        let proxy_long = PROXY_LONG_RE.get_or_init(|| {
+            Regex::new(r#"--proxy(?:\s*=\s*|\s+)([^\s;|&]+)"#).expect("long proxy flag regex")
+        });
+        for caps in proxy_long.captures_iter(command) {
+            let val = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            if !is_loopback_proxy_value(val) {
+                return Err(ScopeError {
+                    host: val.trim_matches(|c| c == '"' || c == '\'').to_string(),
+                    reason: "`--proxy` override bypasses the scope-enforcing proxy".to_string(),
+                });
+            }
+        }
+
+        // `-x` is curl's short proxy flag; only treat it as such when a curl token exists
+        // (avoids false positives on `tar -x ...` or other commands).
+        let has_curl_word = tokenize_bash_words(command).iter().any(|w| {
+            bash_tool_basename(w).as_deref() == Some("curl")
+        });
+        if has_curl_word {
+            let proxy_short = PROXY_SHORT_RE.get_or_init(|| {
+                Regex::new(r"(?:^|\s)-x\s+([^\s;|&]+)").expect("short proxy flag regex")
+            });
+            for caps in proxy_short.captures_iter(command) {
+                let val = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                if !is_loopback_proxy_value(val) {
+                    return Err(ScopeError {
+                        host: val.trim_matches(|c| c == '"' || c == '\'').to_string(),
+                        reason: "`-x` proxy override bypasses the scope-enforcing proxy".to_string(),
+                    });
+                }
+            }
+        }
         Ok(())
     }
+
+    /// Reject command segments that would strip the scope-enforcing proxy environment
+    /// variables before running a program: `unset HTTP_PROXY ...`, `env -u NAME ...`,
+    /// `env -i ...` (empty environment), `export -n HTTP_PROXY`, or re-assigning an empty
+    /// value (`HTTP_PROXY=` is already rejected by the assignment check below; this covers the
+    /// removal forms). Works per shell segment so `ls && env -u HTTP_PROXY curl x` is caught.
+    fn check_bash_proxy_strip(&self, command: &str) -> Result<(), ScopeError> {
+        const PROXY_VARS: [&str; 8] = [
+            "http_proxy", "https_proxy", "all_proxy", "no_proxy", "ftp_proxy", "rsync_proxy",
+            "HTTP_PROXY", "HTTPS_PROXY",
+        ];
+        let is_proxy_var = |name: &str| {
+            let lower = name.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "http_proxy" | "https_proxy" | "all_proxy" | "no_proxy" | "ftp_proxy" | "rsync_proxy"
+            )
+        };
+        let _ = PROXY_VARS;
+        let reject = |form: &str| ScopeError {
+            host: form.to_string(),
+            reason: format!(
+                "`{form}` removes the scope-enforcing proxy variables; the command would connect directly and bypass project scope"
+            ),
+        };
+        for segment in tokenize_bash_words(command).split(|t| t == "\u{1}") {
+            if segment.is_empty() {
+                continue;
+            }
+            // Skip leading `VAR=value` assignments and wrappers to find the command word.
+            let mut idx = 0usize;
+            while idx < segment.len() {
+                let w = segment[idx].as_str();
+                let is_assignment = w
+                    .split_once('=')
+                    .is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'));
+                let is_wrapper = matches!(w, "sudo" | "command" | "nohup" | "time" | "exec" | "nice" | "builtin");
+                if is_assignment || is_wrapper {
+                    idx += 1;
+                    if is_wrapper {
+                        while idx < segment.len() && segment[idx].starts_with('-') {
+                            idx += 1;
+                        }
+                    }
+                    continue;
+                }
+                break;
+            }
+            let Some(head) = segment.get(idx).map(String::as_str) else { continue };
+            let base = bash_tool_basename(head).unwrap_or_default();
+            let args = &segment[idx + 1..];
+            match base.as_str() {
+                "unset" => {
+                    if args.iter().any(|a| is_proxy_var(a)) {
+                        return Err(reject("unset <proxy>"));
+                    }
+                }
+                "env" => {
+                    // `env -i` (ignore environment) or `env -u NAME`.
+                    let mut i = 0usize;
+                    let mut ignore_env = false;
+                    let mut unset_proxy = false;
+                    while i < args.len() {
+                        let a = args[i].as_str();
+                        if a == "-i" || a == "--ignore-environment" {
+                            ignore_env = true;
+                        } else if a == "-u" || a == "--unset" {
+                            if args.get(i + 1).is_some_and(|n| is_proxy_var(n)) {
+                                unset_proxy = true;
+                            }
+                            i += 1;
+                        } else if let Some(name) = a.strip_prefix("-u").filter(|n| !n.is_empty()) {
+                            if is_proxy_var(name) {
+                                unset_proxy = true;
+                            }
+                        } else if let Some(name) = a.strip_prefix("--unset=") {
+                            if is_proxy_var(name) {
+                                unset_proxy = true;
+                            }
+                        } else if a.starts_with('-') {
+                            // Bundled short flags such as `-iu HTTP_PROXY`.
+                            if a.len() > 1 && a[1..].contains('u') && args.get(i + 1).is_some_and(|n| is_proxy_var(n)) {
+                                unset_proxy = true;
+                            }
+                            if a.contains('i') && !a.starts_with("--") {
+                                ignore_env = true;
+                            }
+                        } else {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    // `env -i` alone only prints nothing; with a command it strips the proxy.
+                    if unset_proxy || (ignore_env && i < args.len()) {
+                        return Err(reject(if unset_proxy { "env -u <proxy>" } else { "env -i" }));
+                    }
+                }
+                "export" => {
+                    if args.iter().any(|a| *a == "-n" || *a == "--unset")
+                        && args.iter().any(|a| is_proxy_var(a))
+                    {
+                        return Err(reject("export -n <proxy>"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn check_bash_schemeless_targets(&self, command: &str) -> Result<(), ScopeError> {
+        let tokens = tokenize_bash_words(command);
+        for segment in tokens.split(|t| t == "\u{1}") {
+            let Some(tool_idx) = segment.iter().position(|t| {
+                bash_tool_basename(t).is_some_and(|b| is_network_tool_name(&b))
+            }) else {
+                continue;
+            };
+            let tool_name = bash_tool_basename(&segment[tool_idx]).unwrap_or_default();
+            let words = &segment[tool_idx + 1..];
+            let mut skip_next = false;
+            for raw_word in words {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                let word = raw_word.trim();
+                if word.is_empty() {
+                    continue;
+                }
+                if let Some(rest) = word.strip_prefix("--url=") {
+                    if let Some(err) = self.check_schemeless_candidate_opt(rest) {
+                        return Err(err);
+                    }
+                    continue;
+                }
+                if word == "--url" {
+                    // Next token is the URL target, never skipped.
+                    continue;
+                }
+                if word.starts_with('-') {
+                    let flag_name = if let Some((name, _)) = word.split_once('=') {
+                        name
+                    } else {
+                        word
+                    };
+                    if !word.contains('=') && flag_takes_non_target_value(&tool_name, flag_name) {
+                        skip_next = true;
+                    }
+                    continue;
+                }
+                if let Some(err) = self.check_schemeless_candidate_opt(word) {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_schemeless_candidate_opt(&self, word: &str) -> Option<ScopeError> {
+        if !looks_like_host_target(word) {
+            return None;
+        }
+        self.check_schemeless_url(word).err()
+    }
+
+    fn check_schemeless_url(&self, target: &str) -> Result<(), ScopeError> {
+        if target.contains("://") {
+            return self.check_url(target);
+        }
+        // Schemeless curl tries HTTP (80) by default; accept when either default HTTP or
+        // default HTTPS satisfies scope (ports list may allow 443 but not 80). A real
+        // non-default `:port` still has to match for both.
+        let http_res = self.check_url(&format!("http://{target}"));
+        match http_res {
+            Ok(()) => Ok(()),
+            Err(http_err) => {
+                let https_res = self.check_url(&format!("https://{target}"));
+                if https_res.is_ok() { Ok(()) } else { Err(http_err) }
+            }
+        }
+    }
+}
+
+fn is_loopback_proxy_host_value(raw_val: &str) -> bool {
+    let val = raw_val.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    if val.is_empty() {
+        return false;
+    }
+    let after_scheme = val.split_once("://").map(|(_, r)| r).unwrap_or(val);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    let hostport = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let (host, _) = split_authority(hostport);
+    matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+fn is_loopback_env_proxy(raw_val: &str) -> bool {
+    is_loopback_proxy_host_value(raw_val)
+}
+
+/// Extract quote-stripped shell words, inserting `"\u{1}"` separator tokens at shell
+/// command boundaries (`;`, `|`, `&`, `(`, `)`) outside quotes.
+pub(crate) fn tokenize_bash_words(command: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                cur.push(next);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            }
+            ';' | '|' | '&' | '(' | ')' => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+                words.push("\u{1}".to_string());
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+pub(crate) fn bash_tool_basename(word: &str) -> Option<String> {
+    let trimmed = word.trim_matches(|c| c == '"' || c == '\'');
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    for ext in [".exe", ".cmd", ".bat"] {
+        if let Some(stripped) = base.strip_suffix(ext) {
+            return Some(stripped.to_string());
+        }
+    }
+    if base.is_empty() { None } else { Some(base) }
+}
+
+fn is_network_tool_name(base: &str) -> bool {
+    matches!(
+        base,
+        "curl"
+            | "wget"
+            | "nc"
+            | "ncat"
+            | "netcat"
+            | "ping"
+            | "ping6"
+            | "nmap"
+            | "masscan"
+            | "nikto"
+            | "nuclei"
+            | "httpx"
+            | "httprobe"
+            | "naabu"
+            | "gobuster"
+            | "ffuf"
+            | "dirsearch"
+            | "dirb"
+            | "feroxbuster"
+            | "wfuzz"
+            | "sqlmap"
+            | "ssh"
+            | "telnet"
+            | "ftp"
+            | "sftp"
+            | "socat"
+            | "aria2c"
+            | "http"
+            | "https"
+            | "xh"
+    )
+}
+
+/// Flags whose next argument is NOT a network target (files, headers, cookies, bodies,
+/// methods, wordlists, etc.). Scoped per tool where short flags collide (`-i`, `-p`, ...).
+fn flag_takes_non_target_value(tool: &str, flag: &str) -> bool {
+    let common = matches!(
+        flag,
+        "--output"
+            | "--header"
+            | "--cookie"
+            | "--cookie-jar"
+            | "--data"
+            | "--data-raw"
+            | "--data-binary"
+            | "--data-ascii"
+            | "--data-urlencode"
+            | "--post-data"
+            | "--post-file"
+            | "--body-data"
+            | "--body-file"
+            | "--form"
+            | "--form-string"
+            | "--upload-file"
+            | "--user-agent"
+            | "--referer"
+            | "--request"
+            | "--method"
+            | "--connect-timeout"
+            | "--max-time"
+            | "--timeout"
+            | "--wordlist"
+            | "--threads"
+            | "--rate"
+            | "--delay"
+            | "--proxy"
+    );
+    if common {
+        return true;
+    }
+    match tool {
+        "curl" => matches!(
+            flag,
+            "-o" | "-H" | "-b" | "-c" | "-d" | "-F" | "-A" | "-e" | "-X" | "-w" | "-D" | "-T" | "-m" | "-u" | "-x"
+        ),
+        "wget" => matches!(flag, "-O" | "-o" | "-P" | "-t" | "-T" | "--bind-address"),
+        "ssh" => matches!(flag, "-i" | "-p" | "-o" | "-l" | "-F" | "-J" | "-L" | "-R" | "-D"),
+        "nmap" | "masscan" => matches!(flag, "-p" | "--ports" | "-iL" | "-oN" | "-oX" | "-oG" | "--exclude"),
+        "gobuster" | "ffuf" | "dirsearch" | "dirb" | "feroxbuster" | "wfuzz" => {
+            matches!(flag, "-w" | "-t" | "-o" | "-s" | "-x" | "-b" | "-H" | "-p")
+        }
+        "nuclei" | "httpx" | "nikto" => matches!(flag, "-H" | "-o" | "-rate" | "-rl" | "-c" | "-t" | "-w"),
+        "nc" | "ncat" | "netcat" => matches!(flag, "-p" | "-i" | "-w" | "-s"),
+        _ => false,
+    }
+}
+
+fn looks_like_host_target(word: &str) -> bool {
+    if word.is_empty()
+        || word.starts_with(['-', '/', '~', '@'])
+        || word.contains(['$', '`', '*'])
+        || word.contains("://")
+        || word.starts_with("./")
+        || word.starts_with("../")
+        || (word.len() >= 3
+            && word.as_bytes()[0].is_ascii_alphabetic()
+            && word.as_bytes()[1] == b':'
+            && matches!(word.as_bytes()[2], b'\\' | b'/'))
+    {
+        return false;
+    }
+    let authority = word.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    if authority.is_empty() {
+        return false;
+    }
+    let (host, _) = split_authority(authority);
+    if host.is_empty() {
+        return false;
+    }
+    if host.parse::<IpAddr>().is_ok() || host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    // Domain-like: non-empty labels separated by single dots, only [A-Za-z0-9._-].
+    host.contains('.')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 fn default_port_for_scheme(scheme: &str) -> Option<u16> {
@@ -285,6 +821,43 @@ fn default_port_for_scheme(scheme: &str) -> Option<u16> {
         "http" => Some(80),
         "https" => Some(443),
         _ => None,
+    }
+}
+
+/// Browser-internal pages ignored by browser URL policy checks (mirror of the sidecar's
+/// post-navigation guard and `Fetch` handler).
+fn is_browser_internal_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower == "about:blank"
+        || lower.starts_with("chrome-error://")
+        || lower.starts_with("chrome://")
+        || lower.starts_with("devtools://")
+        || lower.starts_with("chrome-extension://")
+}
+
+fn collect_reported_urls<'a>(
+    value: &'a serde_json::Value,
+    out: &mut Vec<&'a str>,
+    depth: usize,
+) {
+    if depth > 4 {
+        return;
+    }
+    let Some(obj) = value.as_object() else { return };
+    if let Some(url) = obj.get("url").and_then(serde_json::Value::as_str) {
+        out.push(url);
+    }
+    for key in ["tabs", "bindings"] {
+        if let Some(arr) = obj.get(key).and_then(serde_json::Value::as_array) {
+            for item in arr.iter().take(200) {
+                if let Some(url) = item.get("url").and_then(serde_json::Value::as_str) {
+                    out.push(url);
+                }
+            }
+        }
+    }
+    if let Some(state) = obj.get("state").filter(|state| state.is_object()) {
+        collect_reported_urls(state, out, depth + 1);
     }
 }
 
@@ -523,23 +1096,58 @@ fn parse_cidr(raw: &str) -> Option<ParsedCidr> {
 fn url_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)https?://[^\s"'`<>|;]+"#).expect("valid URL extraction regex")
+        Regex::new(r#"(?i)(?:https?|wss?|ftp)://[^\s"'`<>|;]+"#).expect("valid URL extraction regex")
     })
 }
 
 fn mask_ignored_bash_args(command: &str) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"(?i)--(?:noproxy|bind|listen)(?:=|\s+)(?:'[^']*'|"[^"]*"|\S+)"#)
+    static BIND_RE: OnceLock<Regex> = OnceLock::new();
+    let re = BIND_RE.get_or_init(|| {
+        Regex::new(r#"(?i)--(?:bind|listen)(?:=|\s+)(?:'[^']*'|"[^"]*"|\S+)"#)
             .expect("valid bash argument mask regex")
     });
-    re.replace_all(command, |caps: &regex::Captures<'_>| {
+    let mut masked = re.replace_all(command, |caps: &regex::Captures<'_>| {
         let matched = caps.get(0).map(|m| m.as_str()).unwrap_or("");
         // Keep the flag itself so a flag-looking cluster cannot merge tokens, blank the value.
         let flag_end = matched.find(['=', ' ', '\t']).unwrap_or(matched.len());
         format!("{} ", &matched[..flag_end])
     })
-    .into_owned()
+    .into_owned();
+
+    // Proxy override values are validated separately by `check_bash_proxy_bypass` (loopback
+    // proxies allowed; anything else rejected), so a loopback proxy URL must not be treated as
+    // an outbound target during URL extraction.
+    static PROXY_FLAG_RE: OnceLock<Regex> = OnceLock::new();
+    let proxy_flag = PROXY_FLAG_RE.get_or_init(|| {
+        Regex::new(r#"(?i)--proxy(?:\s*=\s*|\s+)(?:'[^']*'|"[^"]*"|\S+)"#)
+            .expect("valid long proxy flag mask regex")
+    });
+    masked = proxy_flag
+        .replace_all(&masked, "--proxy ")
+        .into_owned();
+
+    static PROXY_ENV_RE: OnceLock<Regex> = OnceLock::new();
+    let proxy_env = PROXY_ENV_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)((?:^|[\s;|&])(?:export\s+)?(?:NO_PROXY|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY)=)(?:'[^']*'|"[^"]*"|\S*)"#,
+        )
+        .expect("valid proxy env assignment mask regex")
+    });
+    masked = proxy_env.replace_all(&masked, "${1} ").into_owned();
+
+    // `-x` is curl's short proxy flag; mask its value only when a curl token exists.
+    let has_curl_word = tokenize_bash_words(&masked)
+        .iter()
+        .any(|w| bash_tool_basename(w).as_deref() == Some("curl"));
+    if has_curl_word {
+        static PROXY_SHORT_RE: OnceLock<Regex> = OnceLock::new();
+        let proxy_short = PROXY_SHORT_RE.get_or_init(|| {
+            Regex::new(r#"(?i)(?:^|\s)-x(?:\s*=\s*|\s+)(?:'[^']*'|"[^"]*"|\S+)"#)
+                .expect("valid short proxy flag mask regex")
+        });
+        masked = proxy_short.replace_all(&masked, " -x ").into_owned();
+    }
+    masked
 }
 
 #[cfg(test)]
@@ -551,6 +1159,84 @@ mod tests {
             domains: domains.iter().map(|s| s.to_string()).collect(),
             ..ScopePolicy::default()
         }
+    }
+
+    #[test]
+    fn check_bash_command_hard_rejects_proxy_variable_removal() {
+        let scope = policy(&["example.com"]);
+        // Positive: every removal form is a hard rejection (never a prompt). Commands that
+        // also carry an out-of-scope URL may be rejected by the URL check first; both are
+        // hard rejections, which is what matters.
+        for cmd in [
+            "unset HTTP_PROXY",
+            "unset HTTPS_PROXY ALL_PROXY",
+            "unset http_proxy; curl https://evil.test/",
+            "unset HTTP_PROXY && curl https://example.com/",
+            "ls && unset HTTP_PROXY",
+            "env -u HTTPS_PROXY curl https://example.com/",
+            "env -u HTTP_PROXY -u HTTPS_PROXY curl https://evil.test/",
+            "env --unset HTTPS_PROXY curl https://example.com/",
+            "env -uHTTPS_PROXY curl https://example.com/",
+            "env -i curl https://example.com/",
+            "env --ignore-environment curl https://example.com/",
+            "env -i sh -c 'curl https://evil.test/'",
+            "exec env -i bash -c 'curl https://evil.test/'",
+            "sudo env -i curl https://example.com/",
+            "env -iu HTTP_PROXY curl https://example.com/",
+            "export -n HTTP_PROXY",
+            "export -n HTTPS_PROXY && curl https://example.com/",
+            "NO_PROXY='*' curl https://example.com/",
+            "HTTP_PROXY= curl https://example.com/",
+        ] {
+            assert!(scope.check_bash_command(cmd).is_err(), "{cmd} must be rejected");
+        }
+        // The removal forms are rejected *by the proxy-strip check* with a message that
+        // names the offending form (in-scope URLs, so the URL check does not fire first).
+        for (cmd, form) in [
+            ("unset HTTP_PROXY", "unset <proxy>"),
+            ("unset http_proxy", "unset <proxy>"),
+            ("unset HTTP_PROXY && curl https://example.com/", "unset <proxy>"),
+            ("env -u HTTPS_PROXY curl https://example.com/", "env -u <proxy>"),
+            ("env -i curl https://example.com/", "env -i"),
+            ("exec env -i bash -c 'curl https://example.com/'", "env -i"),
+            ("sudo env -i curl https://example.com/", "env -i"),
+            ("export -n HTTP_PROXY", "export -n <proxy>"),
+        ] {
+            let err = scope.check_bash_command(cmd).expect_err(cmd);
+            assert!(
+                err.reason.contains("removes the scope-enforcing proxy"),
+                "{cmd}: {}",
+                err.reason
+            );
+            assert_eq!(err.host, form, "{cmd}");
+        }
+
+        // Negative: ordinary commands are not blocked.
+        for cmd in [
+            "curl -s https://example.com/",
+            "unset OTHER_VAR",
+            "unset PATH_HOME_X",
+            "env curl https://example.com/",
+            "env FOO=bar curl https://example.com/",
+            "env -u OTHER_VAR curl https://example.com/",
+            "env -i",
+            "env -u HOME",
+            "export FOO=bar",
+            "export -n OTHER",
+            "HTTP_PROXY=http://127.0.0.1:8888 curl https://example.com/",
+            "NO_PROXY='' curl https://example.com/",
+            "ls",
+            "echo unset HTTP_PROXY",
+            "grep HTTP_PROXY file.txt",
+            "cat .env | grep -i proxy",
+            "printf '%s' 'unset HTTP_PROXY'",
+            "sed 's/HTTP_PROXY/HTTP_PROX/g' notes.md",
+        ] {
+            assert!(scope.check_bash_command(cmd).is_ok(), "{cmd}: {:?}", scope.check_bash_command(cmd));
+        }
+        // Unenforced scope never runs the check.
+        let empty = ScopePolicy::default();
+        assert!(empty.check_bash_command("unset HTTP_PROXY && curl https://evil.test/").is_ok());
     }
 
     #[test]
@@ -804,21 +1490,60 @@ mod tests {
     }
 
     #[test]
-    fn check_bash_command_ignores_noproxy_and_listen_addresses() {
+    fn check_bash_command_blocks_noproxy_but_ignores_listen_addresses() {
         let scope = policy(&["example.com"]);
-        // --noproxy argument is not an outbound target.
-        assert!(scope.check_bash_command("curl --noproxy https://evil.com https://example.com/").is_ok());
-        assert!(scope.check_bash_command("curl --noproxy=https://evil.com https://example.com/").is_ok());
-        assert!(scope.check_bash_command("curl --noproxy '*' https://example.com/").is_ok());
-        // --bind / --listen addresses are skipped.
+        // `--noproxy` bypasses the scope proxy and is rejected when scope is enforced.
+        assert!(scope.check_bash_command("curl --noproxy https://evil.com https://example.com/").is_err());
+        assert!(scope.check_bash_command("curl --noproxy=https://evil.com https://example.com/").is_err());
+        assert!(scope.check_bash_command("curl --noproxy '*' https://example.com/").is_err());
+        // `--bind` / `--listen` addresses are skipped (server bind, not outbound targets).
         assert!(scope
             .check_bash_command("python -m http.server --bind https://evil.com --listen=https://evil.com")
             .is_ok());
         assert!(scope.check_bash_command("python -m http.server --bind 127.0.0.1 8000").is_ok());
         // A real outbound URL after the ignored flag is still blocked.
         assert!(scope
-            .check_bash_command("curl --noproxy '*' https://evil.com/")
+            .check_bash_command("curl --bind 127.0.0.1 https://evil.com/")
             .is_err());
+    }
+
+    #[test]
+    fn check_bash_command_blocks_schemeless_targets_and_proxy_overrides() {
+        let scope = policy(&["example.com"]);
+        // Schemeless hostnames / host:port passed to network tools.
+        assert!(scope.check_bash_command("curl example.com/path").is_ok());
+        assert!(scope.check_bash_command("curl https://example.com/path").is_ok());
+        let err = scope.check_bash_command("curl evil.example/path").unwrap_err();
+        assert_eq!(err.host, "evil.example", "{err}");
+        assert!(scope.check_bash_command("curl -sS evil.example:8080/api").is_err());
+        assert!(scope.check_bash_command("wget evil.example").is_err());
+        assert!(scope.check_bash_command("nc evil.example 80").is_err());
+        assert!(scope.check_bash_command("ssh user@evil.example").is_err());
+        assert!(scope.check_bash_command("curl a.example.com && curl evil.example").is_err());
+        // --url target and non-target flag values (output file / header / cookie).
+        assert!(scope.check_bash_command("curl --url https://example.com/x -o out.json -H 'Accept: text/html'").is_ok());
+        assert!(scope.check_bash_command("curl --url https://evil.example/x -o out.json").is_err());
+
+        // Proxy override flags that route around the injected local proxy.
+        assert!(scope.check_bash_command("curl -x http://127.0.0.1:9999 https://example.com").is_ok());
+        assert!(scope.check_bash_command("curl --proxy http://proxy.evil.example:8080 https://example.com").is_err());
+        assert!(scope.check_bash_command("curl --proxy '' https://example.com").is_err());
+        assert!(scope.check_bash_command("curl -x socks5://proxy.evil.example:1080 https://example.com").is_err());
+        assert!(scope.check_bash_command("NO_PROXY='*' curl https://example.com").is_err());
+        assert!(scope.check_bash_command("NO_PROXY='' curl https://example.com").is_ok());
+        assert!(scope.check_bash_command("HTTP_PROXY=http://evil.example:8080 curl https://example.com").is_err());
+        assert!(scope.check_bash_command("HTTP_PROXY= curl https://example.com").is_err());
+        assert!(scope.check_bash_command("HTTP_PROXY='' curl https://example.com").is_err());
+        assert!(scope.check_bash_command("HTTP_PROXY=http://127.0.0.1:8888 curl https://example.com").is_ok());
+        // Non-curl `-x` flags are not proxy flags.
+        assert!(scope.check_bash_command("grep -x evil.example file.txt").is_ok());
+
+        // Variables / substitution cannot be resolved statically (left to proxy), never
+        // false-positive on `$VAR` tokens or local paths.
+        assert!(scope.check_bash_command("curl \"$TARGET_URL\"").is_ok());
+        assert!(scope.check_bash_command("echo $HOME/out.txt").is_ok());
+        // Non-http schemes rejected.
+        assert!(scope.check_bash_command("curl ws://evil.example/socket").is_err());
     }
 
     #[test]
@@ -839,6 +1564,51 @@ mod tests {
         assert!(bad_cidr.validate().unwrap_err().contains("invalid CIDR"));
         let bad_ip = ScopePolicy { cidrs: vec!["not-an-ip".into()], ..ScopePolicy::default() };
         assert!(bad_ip.validate().is_err());
+    }
+
+    #[test]
+    fn browser_reported_urls_are_checked_when_scope_enforced() {
+        let scope = ScopePolicy {
+            domains: vec!["allowed.test".into()],
+            ports: vec![443],
+            ..ScopePolicy::default()
+        };
+        // Unenforced scope never rejects echoed URLs.
+        assert!(ScopePolicy::default()
+            .check_reported_urls(&serde_json::json!({"url": "https://evil.test/"}))
+            .is_ok());
+
+        assert!(scope
+            .check_reported_urls(&serde_json::json!({
+                "url": "https://allowed.test/page",
+                "tabs": [{"url": "https://allowed.test/other"}, {"url": "about:blank"}],
+            }))
+            .is_ok());
+        // Top-level redirected/sub-navigated URL is rejected.
+        let err = scope
+            .check_reported_urls(&serde_json::json!({"url": "https://evil.test/landed"}))
+            .unwrap_err();
+        assert_eq!(err.host, "evil.test");
+        assert!(err.to_string().starts_with("out of scope: host `evil.test`"));
+        // Any out-of-scope tab URL is rejected too.
+        let err = scope
+            .check_reported_urls(&serde_json::json!({
+                "url": "https://allowed.test/page",
+                "tabs": [{"url": "https://allowed.test/ok"}, {"url": "https://evil.test/tab"}],
+            }))
+            .unwrap_err();
+        assert_eq!(err.host, "evil.test");
+        // Nested `state` / `bindings` URLs are also covered.
+        assert!(scope
+            .check_reported_urls(&serde_json::json!({"state": {"url": "http://allowed.test/"}}))
+            .is_err());
+        assert!(scope
+            .check_reported_urls(&serde_json::json!({"bindings": [{"url": "https://evil.test/"}]}))
+            .is_err());
+        // Browser-internal pages are ignored (navigate failure pages).
+        assert!(scope
+            .check_reported_urls(&serde_json::json!({"url": "chrome-error://chromewebdata/"}))
+            .is_ok());
     }
 
     #[test]

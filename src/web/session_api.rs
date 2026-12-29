@@ -280,6 +280,9 @@ fn search_sessions_blocking(
     for entry in read_dir.flatten() {
         let path = entry.path();
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        if session::is_precompact_archive_file_name(name) {
+            continue;
+        }
         let id = name
             .strip_suffix(".meta.json")
             .or_else(|| name.strip_suffix(&format!(".{}", session::SESSION_TRANSCRIPT_EXT)));
@@ -531,6 +534,7 @@ async fn fork_session(
         last_context_tokens: None,
         engagement_mode: orig_meta.engagement_mode,
         scope: orig_meta.scope.clone(),
+        model: orig_meta.model.clone(),
     };
     if let Err(err) = session_meta::save(&state.session_dir, &meta) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
@@ -1108,6 +1112,7 @@ mod tests {
             last_context_tokens: None,
             engagement_mode: crate::engagement::EngagementMode::RedTeam,
             scope: None,
+            model: None,
         };
         session_meta::save(&state.session_dir, &meta).unwrap();
 

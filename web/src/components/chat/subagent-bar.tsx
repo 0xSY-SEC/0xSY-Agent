@@ -6,6 +6,7 @@ import {
   CircleCheck,
   CircleSlash,
   CircleX,
+  History,
   ListTodo,
   ListTree,
   Loader2,
@@ -25,6 +26,8 @@ import { planProgress } from "@/lib/plan";
 import {
   getStoppableTaskId,
   getSubagentElapsedText,
+  getSubagentRowElapsedText,
+  groupSubagentEntries,
   type SubagentEntry,
   type SubagentStatus,
   subagentStatusLabel,
@@ -51,7 +54,7 @@ export function SubagentStatusIcon({ status, className }: { status: SubagentStat
     case "killed":
       return <CircleSlash className={cn("shrink-0 text-muted-foreground", className)} aria-label="已终止" />;
     default:
-      return <Circle className={cn("shrink-0 text-muted-foreground/60", className)} aria-label="状态未知" />;
+      return <History className={cn("shrink-0 text-muted-foreground", className)} aria-label="状态未知（历史记录）" />;
   }
 }
 
@@ -95,10 +98,10 @@ function PlanSection({ plan }: { plan: SessionPlan }) {
     });
   }, [plan.items]);
   return (
-    <div data-testid="plan-section" className="px-1 pt-0.5 pb-1">
-      <div className="flex items-center justify-between gap-2 px-1 py-1">
-        <span className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-          <ListTodo className="size-3 shrink-0" aria-hidden="true" />
+    <div data-testid="plan-section" className="pt-1 pb-1">
+      <div className="flex items-center justify-between gap-2 px-2 py-1">
+        <span className="flex min-w-0 items-center gap-2 text-[11px] font-medium text-muted-foreground">
+          <ListTodo className="size-icon shrink-0" aria-hidden="true" />
           <span className="shrink-0">任务计划</span>
           {current ? (
             <span className="truncate font-normal text-muted-foreground/80">
@@ -113,7 +116,7 @@ function PlanSection({ plan }: { plan: SessionPlan }) {
         </span>
       </div>
       <div
-        className="mx-1 mb-1.5 h-1 overflow-hidden rounded-full bg-muted"
+        className="mx-2 mb-2 h-1 overflow-hidden rounded-full bg-muted"
         role="progressbar"
         aria-label="任务计划进度"
         aria-valuemin={0}
@@ -133,11 +136,11 @@ function PlanSection({ plan }: { plan: SessionPlan }) {
             data-testid={`plan-item-${number - 1}`}
             data-status={item.status}
             className={cn(
-              "flex items-start gap-2 rounded-lg px-2 py-1.5",
+              "flex items-start gap-2 rounded-lg px-2 py-2",
               item.status === "in_progress" && "bg-accent/60",
             )}
           >
-            <PlanStatusIcon status={item.status} className="mt-0.5 size-3.5" />
+            <PlanStatusIcon status={item.status} className="size-icon icon-first-line" />
             <span className="mt-px w-4 shrink-0 text-right text-[11px] leading-5 font-medium tabular-nums text-muted-foreground">
               {number}.
             </span>
@@ -155,7 +158,7 @@ function PlanSection({ plan }: { plan: SessionPlan }) {
               </div>
               {item.note ? (
                 <div
-                  className="mt-0.5 text-[11px] leading-4 break-words text-muted-foreground"
+                  className="mt-1 text-[11px] leading-4 break-words text-muted-foreground"
                   data-testid={`plan-item-note-${number - 1}`}
                 >
                   {item.note}
@@ -165,6 +168,36 @@ function PlanSection({ plan }: { plan: SessionPlan }) {
           </li>
         ))}
       </ol>
+    </div>
+  );
+}
+
+/** One `h-control` (40px) row slot, so the list cap can be a clean multiple of the row height. */
+const SUBAGENT_ROW_HEIGHT = 40;
+/** Default popover list cap: 10 full rows (10 × 40px) with no half-row clipping at scrollTop 0. */
+const SUBAGENT_LIST_MAX_HEIGHT = SUBAGENT_ROW_HEIGHT * 10;
+
+function SubagentGroupHeader({
+  label,
+  count,
+  testId,
+  divided = false,
+}: {
+  label: string;
+  count: number;
+  testId: string;
+  divided?: boolean;
+}) {
+  return (
+    <div
+      data-testid={testId}
+      className={cn(
+        "flex h-control items-center justify-between gap-2 px-2 text-[11px] font-medium text-muted-foreground",
+        divided && "border-t border-border",
+      )}
+    >
+      <span className="truncate">{label}</span>
+      <span className="shrink-0 tabular-nums text-muted-foreground/80">{count}</span>
     </div>
   );
 }
@@ -184,15 +217,28 @@ function SubagentRow({
   onStop?: (entry: SubagentEntry) => void;
   stopping?: boolean;
 }) {
-  const elapsed = getSubagentElapsedText(entry, now);
-  const title = entryTitle(entry);
-  const typeSuffix = entry.agentType && entry.agentType !== "agent" ? ` · ${entry.agentType}` : "";
   const statusLabel = subagentStatusLabel(entry.status);
+  const isRunning = entry.status === "running";
+  const isUnknown = entry.status === "unknown";
+  // Every row pairs the status icon with its status word, so a row never reads as a bare
+  // "hollow circle + —". The trailing column is the duration/elapsed; `unknown` rows carry
+  // the explanation in the status word instead of repeating it in the duration slot.
+  const elapsed = isUnknown ? getSubagentElapsedText(entry, now) : getSubagentRowElapsedText(entry, now);
+  const title = entryTitle(entry);
+  const agentType = entry.agentType && entry.agentType !== "agent" ? entry.agentType : "";
+  const showType = Boolean(agentType && entry.description);
+  const typeSuffix = showType ? ` · ${agentType}` : "";
+  const tooltip = isUnknown
+    ? `${title}${typeSuffix} · 历史记录：状态与耗时未保存`
+    : `${title}${typeSuffix} · ${statusLabel} · ${elapsed}`;
+  const ariaLabel = isUnknown
+    ? `打开子智能体对话：${title}${typeSuffix}，状态未知（历史记录，状态与耗时未保存）`
+    : `打开子智能体对话：${title}${typeSuffix}，${statusLabel}，${elapsed}`;
   const stoppable = Boolean(onStop && getStoppableTaskId(entry));
   return (
     <div
       className={cn(
-        "flex items-center gap-1 rounded-lg pr-1 transition-colors hover:bg-accent focus-within:bg-accent",
+        "flex h-control items-center gap-2 rounded-lg pr-2 transition-colors hover:bg-accent focus-within:bg-accent",
         active && "bg-accent/70",
       )}
     >
@@ -200,20 +246,43 @@ function SubagentRow({
         type="button"
         onClick={onSelect}
         data-testid={`subagent-row-${entry.key}`}
-        title={`${title}${typeSuffix} · ${statusLabel} · ${elapsed}`}
-        aria-label={`打开子智能体对话：${title}${typeSuffix}，${statusLabel}，${elapsed}`}
-        className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 py-2 text-left outline-none focus-visible:bg-accent focus-visible:ring-2 focus-visible:ring-ring/40"
+        title={tooltip}
+        aria-label={ariaLabel}
+        className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-lg px-2 text-left outline-none focus-visible:bg-accent focus-visible:ring-2 focus-visible:ring-ring/40"
       >
-        <SubagentStatusIcon status={entry.status} className="size-4" />
-        <span className="min-w-0 flex-1 truncate text-[13px] leading-5 text-foreground">
-          {title}
-          {typeSuffix && entry.description ? (
-            <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">{typeSuffix.replace(/^ · /, "")}</span>
-          ) : null}
-        </span>
+        <SubagentStatusIcon status={entry.status} className="size-icon shrink-0" />
         <span
-          className="shrink-0 text-xs tabular-nums text-muted-foreground"
+          className={cn(
+            "shrink-0 text-[11px] leading-4",
+            isRunning ? "font-medium text-foreground" : "text-muted-foreground",
+          )}
+          data-testid={`subagent-status-${entry.key}`}
+        >
+          {statusLabel}
+        </span>
+        <span className="min-w-0 flex-1 truncate text-[13px] leading-5 text-foreground">{title}</span>
+        {showType ? (
+          // Type name yields to the title instead of being clipped at a narrow fixed cap; the
+          // `title` attribute still carries the full text for pathologically long custom names.
+          <span
+            className="max-w-40 min-w-0 shrink truncate font-mono text-[11px] leading-4 text-muted-foreground"
+            data-testid={`subagent-type-${entry.key}`}
+            title={agentType}
+          >
+            {agentType}
+          </span>
+        ) : null}
+        <span
+          className={cn(
+            "min-w-12 shrink-0 text-right text-xs tabular-nums",
+            isUnknown
+              ? "text-muted-foreground/80"
+              : isRunning
+                ? "font-medium text-foreground"
+                : "text-muted-foreground",
+          )}
           data-testid={`subagent-row-elapsed-${entry.key}`}
+          title={isUnknown ? "历史记录：状态与耗时未保存" : undefined}
         >
           {elapsed}
         </span>
@@ -228,7 +297,7 @@ function SubagentRow({
           aria-label={`停止子智能体：${title}`}
           title="停止该子智能体"
           data-testid={`subagent-stop-${entry.key}`}
-          className="relative size-7 shrink-0 text-muted-foreground after:absolute after:-inset-1 after:content-[''] hover:bg-destructive/10 hover:text-destructive"
+          className="relative shrink-0 text-muted-foreground after:absolute after:-inset-1 after:content-[''] hover:bg-destructive/10 hover:text-destructive"
         >
           {stopping ? <Loader2 className="animate-spin" /> : <Square className="fill-current" />}
         </Button>
@@ -267,16 +336,96 @@ function SubagentBarInner({
   const [open, setOpen] = React.useState(false);
   const [logTask, setLogTask] = React.useState<TaskItem | null>(null);
   const [logOpen, setLogOpen] = React.useState(false);
-  const runningCount = entries.filter((entry) => entry.status === "running").length;
+  const grouped = React.useMemo(() => groupSubagentEntries(entries), [entries]);
+  const runningEntries = grouped.running;
+  const historyEntries = grouped.history;
+  const runningCount = runningEntries.length;
   const now = useTicker(Boolean(open && runningCount > 0));
   const hasPlan = Boolean(plan && plan.items.length > 0);
   const progress = planProgress(plan);
+  // Callback-ref state: Radix mounts PopoverContent after open flips, so track the scroll node in state
+  // to re-run the row-snap layout effect as soon as the portal exists.
+  const [scrollEl, setScrollEl] = React.useState<HTMLDivElement | null>(null);
+
+  // Keep the scroll box bottom on a clean boundary so nothing is ever cut in half at the popover
+  // bottom: either N whole subagent rows, or (N-1) rows plus the whole trailing
+  // 「后台命令」 section (separator + heading + hint). Both candidates stay under the cap; the taller
+  // one wins. Only layout metrics are used (offsetTop/offsetHeight): the Radix open animation
+  // scales the portal and transformed rects would make the prefix drift mid-animation.
+  const snapListHeight = React.useCallback(() => {
+    const scroll = scrollEl;
+    if (!scroll) return;
+    const cap = Math.floor(Math.min(window.innerHeight * 0.6, SUBAGENT_LIST_MAX_HEIGHT));
+    const firstRow = scroll.querySelector<HTMLElement>('button[data-testid^="subagent-row-"]');
+    if (!firstRow) {
+      scroll.style.maxHeight = "";
+      return;
+    }
+    // Content fits under the cap: let the CSS max-height stand, nothing is clipped.
+    if (scroll.scrollHeight <= cap) {
+      scroll.style.maxHeight = "";
+      return;
+    }
+    // The scroll box, the list wrapper and the background section all share one offsetParent
+    // (the positioned popover), so their `offsetTop` values are directly comparable and immune to
+    // the Radix open animation (which only changes transforms, never layout offsets).
+    const list = scroll.querySelector<HTMLElement>('[data-testid="subagent-list"]');
+    const prefix = list ? Math.max(0, list.offsetTop - scroll.offsetTop) : 0;
+    const rowHeight = firstRow.offsetHeight || SUBAGENT_ROW_HEIGHT;
+    // Trailing block after the last row (the background-commands section): the gap between the
+    // list wrapper's bottom edge and the popover content edge, so the box may also end exactly
+    // at the content edge with the whole section visible.
+    const trailing = scroll.querySelector<HTMLElement>('[data-testid="background-tasks-section"]');
+    let trailingHeight = 0;
+    if (list && trailing) {
+      trailingHeight = Math.max(0, trailing.offsetTop + trailing.offsetHeight - (list.offsetTop + list.offsetHeight));
+    }
+    const budget = cap - prefix;
+    const rowsOnly = Math.max(1, Math.floor(budget / rowHeight)) * rowHeight;
+    const withTrailing =
+      budget - trailingHeight >= rowHeight
+        ? Math.floor((budget - trailingHeight) / rowHeight) * rowHeight + trailingHeight
+        : 0;
+    scroll.style.maxHeight = `${prefix + Math.max(rowsOnly, withTrailing)}px`;
+  }, [scrollEl]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: plan/entry/group changes resize the list and must re-run the row snap
+  React.useLayoutEffect(() => {
+    if (!open || !scrollEl) return;
+    snapListHeight();
+    const handleResize = () => snapListHeight();
+    window.addEventListener("resize", handleResize);
+    const content = scrollEl.firstElementChild;
+    const observer = content && typeof ResizeObserver !== "undefined" ? new ResizeObserver(handleResize) : null;
+    if (content && observer) observer.observe(content);
+    return () => {
+      window.removeEventListener("resize", handleResize);
+      observer?.disconnect();
+    };
+  }, [open, scrollEl, snapListHeight, hasPlan, entries.length, runningCount, historyEntries.length]);
 
   if (entries.length === 0 && !hasPlan) return null;
 
   const pillLabel = hasPlan
     ? `查看任务计划与子智能体列表（任务 ${progress.completed}/${progress.total}，${entries.length} 个子智能体）`
     : `查看子智能体列表（共 ${entries.length} 个）`;
+  const renderSubagentRow = (entry: SubagentEntry) => {
+    const taskId = getStoppableTaskId(entry);
+    return (
+      <SubagentRow
+        key={entry.key}
+        entry={entry}
+        now={now}
+        active={entry.key === activeKey}
+        onSelect={() => {
+          setOpen(false);
+          onSelect(entry.key);
+        }}
+        onStop={onStopTask}
+        stopping={Boolean(taskId && stoppingTaskId === taskId)}
+      />
+    );
+  };
   return (
     <>
       <div className="flex w-full justify-center" data-testid="subagent-bar">
@@ -286,12 +435,12 @@ function SubagentBarInner({
               type="button"
               data-testid="subagent-pill"
               aria-label={pillLabel}
-              className="glass inline-flex h-8 max-w-full items-center gap-1.5 rounded-full px-3 text-xs text-muted-foreground transition-colors outline-none hover:text-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 data-[state=open]:ring-2 data-[state=open]:ring-ring/40"
+              className="glass inline-flex h-control-sm max-w-full items-center gap-2 rounded-full px-3 text-xs text-muted-foreground transition-colors outline-none hover:text-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 data-[state=open]:ring-2 data-[state=open]:ring-ring/40"
             >
               {hasPlan ? (
-                <ListTodo className="size-3.5 shrink-0" aria-hidden="true" />
+                <ListTodo className="size-icon shrink-0" aria-hidden="true" />
               ) : (
-                <ListTree className="size-3.5 shrink-0" aria-hidden="true" />
+                <ListTree className="size-icon shrink-0" aria-hidden="true" />
               )}
               {hasPlan ? (
                 <span className="shrink-0 tabular-nums" data-testid="subagent-pill-plan">
@@ -315,7 +464,7 @@ function SubagentBarInner({
                 </span>
               ) : null}
               <ChevronDown
-                className={cn("size-3 shrink-0 transition-transform duration-200", open && "rotate-180")}
+                className={cn("size-icon shrink-0 transition-transform duration-200", open && "rotate-180")}
                 aria-hidden="true"
               />
             </button>
@@ -327,45 +476,51 @@ function SubagentBarInner({
             collisionPadding={8}
             aria-label={hasPlan ? "任务计划与子智能体列表" : "子智能体列表"}
             data-testid="subagent-popover"
-            className="glass-strong w-[min(92vw,380px)] rounded-xl p-1.5 text-popover-foreground"
+            className="glass-strong w-[min(92vw,440px)] rounded-xl p-2 text-popover-foreground"
           >
-            <div className="scrollbar-thin max-h-[min(60vh,380px)] overflow-y-auto">
-              {hasPlan && plan ? (
-                <>
-                  <PlanSection plan={plan} />
-                  {entries.length > 0 ? <Separator className="my-1.5" /> : null}
-                </>
-              ) : null}
-              {entries.length > 0 ? (
-                <div className="flex flex-col">
-                  {entries.map((entry) => {
-                    const taskId = getStoppableTaskId(entry);
-                    return (
-                      <SubagentRow
-                        key={entry.key}
-                        entry={entry}
-                        now={now}
-                        active={entry.key === activeKey}
-                        onSelect={() => {
-                          setOpen(false);
-                          onSelect(entry.key);
-                        }}
-                        onStop={onStopTask}
-                        stopping={Boolean(taskId && stoppingTaskId === taskId)}
+            <div
+              ref={setScrollEl}
+              data-testid="subagent-popover-scroll"
+              className="scrollbar-thin max-h-[min(60vh,400px)] overflow-y-auto pb-1"
+            >
+              <div className="flex flex-col">
+                {hasPlan && plan ? (
+                  <>
+                    <PlanSection plan={plan} />
+                    {entries.length > 0 ? <Separator className="my-2" /> : null}
+                  </>
+                ) : null}
+                {entries.length > 0 ? (
+                  <div className="flex flex-col" data-testid="subagent-list">
+                    {runningEntries.length > 0 && historyEntries.length > 0 ? (
+                      <SubagentGroupHeader
+                        label="运行中"
+                        count={runningEntries.length}
+                        testId="subagent-group-running"
                       />
-                    );
-                  })}
-                </div>
-              ) : null}
-              <BackgroundTasksSection
-                open={open}
-                sessionId={sessionId}
-                onOpenTask={(task) => {
-                  setOpen(false);
-                  setLogTask(task);
-                  setLogOpen(true);
-                }}
-              />
+                    ) : null}
+                    {runningEntries.map(renderSubagentRow)}
+                    {historyEntries.length > 0 && runningEntries.length > 0 ? (
+                      <SubagentGroupHeader
+                        label="历史记录"
+                        count={historyEntries.length}
+                        testId="subagent-group-history"
+                        divided
+                      />
+                    ) : null}
+                    {historyEntries.map(renderSubagentRow)}
+                  </div>
+                ) : null}
+                <BackgroundTasksSection
+                  open={open}
+                  sessionId={sessionId}
+                  onOpenTask={(task) => {
+                    setOpen(false);
+                    setLogTask(task);
+                    setLogOpen(true);
+                  }}
+                />
+              </div>
             </div>
           </PopoverContent>
         </Popover>
@@ -495,10 +650,10 @@ export function BackgroundTasksSection({
   return (
     <>
       <div data-testid="background-tasks-section">
-        <Separator className="my-1.5" />
+        <Separator className="my-2" />
         <div className="flex items-center justify-between px-2 py-1">
-          <span className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-            <Terminal className="size-3" aria-hidden="true" />
+          <span className="flex items-center gap-2 text-[11px] font-medium text-muted-foreground">
+            <Terminal className="size-icon" aria-hidden="true" />
             后台命令
             {sessionBashTasks.length > 0 ? (
               <span className="tabular-nums text-muted-foreground/70">({sessionBashTasks.length})</span>
@@ -516,7 +671,7 @@ export function BackgroundTasksSection({
 
         {sessionBashTasks.length === 0 ? (
           showEmptyHint ? (
-            <p className="px-2 py-1.5 text-[11px] text-muted-foreground/75" data-testid="background-tasks-empty">
+            <p className="px-2 py-2 text-[11px] text-muted-foreground/75" data-testid="background-tasks-empty">
               暂无后台命令
             </p>
           ) : null
@@ -531,9 +686,9 @@ export function BackgroundTasksSection({
                   onClick={() => handleRowClick(task)}
                   data-testid={`bash-task-row-${task.id}`}
                   title={`${commandText} · 点击查看日志`}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors outline-none hover:bg-accent focus-visible:bg-accent focus-visible:ring-2 focus-visible:ring-ring/40"
+                  className="flex w-full items-center gap-3 rounded-lg px-2 py-2 text-left transition-colors outline-none hover:bg-accent focus-visible:bg-accent focus-visible:ring-2 focus-visible:ring-ring/40"
                 >
-                  <TaskStatusIcon status={task.status} className="size-3.5" />
+                  <TaskStatusIcon status={task.status} className="size-icon" />
                   <span className="min-w-0 flex-1 truncate font-mono text-xs leading-5 text-foreground">
                     {commandText}
                   </span>
@@ -551,7 +706,7 @@ export function BackgroundTasksSection({
                 prefetch={false}
                 href="/tasks/?kind=bash"
                 onClick={() => onRequestClose?.()}
-                className="px-2 py-1.5 text-center text-[11px] text-muted-foreground hover:text-foreground hover:underline"
+                className="px-2 py-2 text-center text-[11px] text-muted-foreground hover:text-foreground hover:underline"
               >
                 查看全部 {sessionBashTasks.length} 个后台命令 →
               </Link>
@@ -585,15 +740,15 @@ export function SubagentChip({ entry, now, active = false, onSelect }: SubagentC
       title={`${statusLabel} · ${entry.agentType}${entry.description ? ` · ${entry.description}` : ""} · ${elapsed}`}
       aria-label={`打开子 Agent 对话：${entry.agentType}${entry.description ? ` · ${entry.description}` : ""}`}
       className={cn(
-        "glass inline-flex max-w-[260px] shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-left text-[11px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+        "glass inline-flex max-w-65 shrink-0 items-center gap-2 rounded-full px-3 py-1 text-left text-[11px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
         active ? "border-primary/60 text-foreground ring-2 ring-primary/20" : "text-foreground/90",
         entry.status === "failed" && !active && "border-destructive/40",
       )}
     >
-      <SubagentStatusIcon status={entry.status} className="size-2.5" />
+      <SubagentStatusIcon status={entry.status} className="size-icon" />
       <span className="shrink-0 font-mono text-[11px] font-semibold">{entry.agentType}</span>
       {entry.description ? (
-        <span className="max-w-[130px] min-w-0 truncate text-[11px] text-muted-foreground">{entry.description}</span>
+        <span className="max-w-33 min-w-0 truncate text-[11px] text-muted-foreground">{entry.description}</span>
       ) : null}
       <span
         className={cn(

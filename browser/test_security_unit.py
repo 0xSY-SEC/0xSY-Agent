@@ -25,12 +25,24 @@ if str(HERE) not in sys.path:
 
 from oxsy_browser.security import (  # noqa: E402
     DomainPolicy,
+    ScopePolicy,
     UrlBlockedError,
+    is_metadata_ip,
+    is_private_ip,
     sanitize_traffic_payload,
     validate_upload_paths,
 )
 from oxsy_browser.tabscope import Binding, TabScope, TabScopeError  # noqa: E402
 from oxsy_browser.traffic import TrafficCapture  # noqa: E402
+
+# Enforcing-scope params that do not trigger DNS resolution in ``validate_url`` (a non-IP host is
+# resolved when ``allow_metadata`` is off or ``block_private`` is on, and the resolver fails
+# closed for the unresolvable ``*.test`` names used here). Mirrors the existing Fetch tests.
+_NO_DNS_SCOPE_PARAMS = {
+    "block_private": False,
+    "allow_metadata": True,
+    "scope": {"domains": ["good.test"]},
+}
 
 
 class DomainPolicyTests(unittest.TestCase):
@@ -75,6 +87,116 @@ class DomainPolicyTests(unittest.TestCase):
         policy = DomainPolicy(block_private=True)
         with self.assertRaises(UrlBlockedError):
             asyncio.run(policy.validate_url("http://no-such-host.invalid/"))
+
+    def test_6to4_nested_private_and_metadata_addresses_are_blocked(self) -> None:
+        # Parity with Rust `src/browser/policy.rs` (BUG-17).
+        self.assertTrue(is_private_ip("2002:0a00:0001::"))  # 10.0.0.1
+        self.assertTrue(is_private_ip("2002:7f00:0001::"))  # 127.0.0.1
+        self.assertTrue(is_private_ip("2002:c0a8:0001::"))  # 192.168.0.1
+        self.assertFalse(is_private_ip("2002:0808:0808::"))  # 8.8.8.8
+        self.assertTrue(is_metadata_ip("2002:a9fe:a9fe::"))  # 169.254.169.254
+        self.assertTrue(is_metadata_ip("2002:6440:6440::"))  # 100.64.0.1 CGNAT
+        self.assertFalse(is_metadata_ip("2002:0808:0808::"))
+
+
+class ScopePolicyTests(unittest.TestCase):
+    def test_unenforced_scope_is_noop(self) -> None:
+        for data in (None, {}, {"domains": [], "cidrs": [], "ports": [443], "allow_ip_direct": False}):
+            policy = DomainPolicy(block_private=False, scope=data)
+            self.assertFalse(policy.scope.enforced)
+            self.assertEqual(policy.validate_sync("http://anything.test/x"), "http://anything.test/x")
+
+    def test_scope_domains_wildcards_excludes_and_ports(self) -> None:
+        policy = DomainPolicy(
+            block_private=False,
+            scope={
+                "domains": ["*.example.com", "http://127.0.0.1:8787"],
+                "exclude_domains": ["cdn.example.com", "*.internal.example.com"],
+                "ports": [443, 8787],
+            },
+        )
+        self.assertEqual(policy.validate_sync("https://example.com/"), "https://example.com/")
+        self.assertEqual(policy.validate_sync("https://a.b.example.com/p?q=1"), "https://a.b.example.com/p?q=1")
+        self.assertEqual(policy.validate_sync("http://127.0.0.1:8787/api"), "http://127.0.0.1:8787/api")
+        cases = [
+            ("https://cdn.example.com/lib.js", "excluded by scope"),
+            ("https://x.internal.example.com/", "excluded by scope"),
+            ("https://evil.test/", "domain not in scope"),
+            ("https://example.com.evil.test/", "domain not in scope"),
+            ("http://example.com/", "port 80 not in allowed ports"),
+            ("https://example.com:8443/", "port 8443 not in allowed ports"),
+            ("http://127.0.0.1:8788/", "port 8788 not in allowed ports"),
+        ]
+        for url, needle in cases:
+            with self.assertRaises(UrlBlockedError, msg=url) as ctx:
+                policy.validate_sync(url)
+            message = str(ctx.exception)
+            self.assertIn("out of scope: host `", message)
+            self.assertIn(needle, message, f"{url}: {message}")
+
+    def test_scope_bare_domain_matches_exact_only(self) -> None:
+        policy = ScopePolicy({"domains": ["example.com"]})
+        policy.check_url("https://example.com/path")
+        with self.assertRaises(UrlBlockedError):
+            policy.check_url("https://sub.example.com/path")
+
+    def test_scope_cidrs_ip_literals_and_allow_ip_direct(self) -> None:
+        cidr_policy = ScopePolicy({"cidrs": ["10.0.0.0/8", "192.168.10.0/24"], "ports": [80, 8080]})
+        cidr_policy.check_url("http://10.1.2.3/")
+        cidr_policy.check_url("http://192.168.10.9:8080/")
+        with self.assertRaises(UrlBlockedError) as ctx:
+            cidr_policy.check_url("http://11.0.0.1/")
+        self.assertIn("bare IP direct disabled", str(ctx.exception))
+        with self.assertRaises(UrlBlockedError):  # port restriction still applies to CIDRs
+            cidr_policy.check_url("http://10.1.2.3:9999/")
+
+        direct = ScopePolicy({"cidrs": ["10.0.0.0/8"], "allow_ip_direct": True})
+        direct.check_url("http://203.0.113.5/")
+        self.assertEqual(len(list(direct.cidrs)), 1)
+
+        # allow_ip_direct still rejects bare IPs when any hostname rule exists (parity with Rust).
+        mixed = ScopePolicy({"domains": ["example.com"], "allow_ip_direct": True})
+        with self.assertRaises(UrlBlockedError) as ctx:
+            mixed.check_url("http://203.0.113.5/")
+        self.assertIn("bare IP not explicitly in scope", str(ctx.exception))
+
+        # Explicit IP entries in domains and IPv4-mapped IPv6 canonicalization.
+        exact = ScopePolicy({"domains": ["10.0.0.5"]})
+        exact.check_url("http://10.0.0.5/")
+        with self.assertRaises(UrlBlockedError):
+            exact.check_url("http://10.0.0.6/")
+        mapped = ScopePolicy({"cidrs": ["127.0.0.0/8"]})
+        mapped.check_url("http://[::ffff:127.0.0.1]/")
+
+        # Non-http schemes and backslash tricks fail closed.
+        for bad in ("file:///etc/passwd", "ftp://example.com/x", "http://example.com\\@evil.test/"):
+            with self.assertRaises(UrlBlockedError, msg=bad):
+                exact.check_url(bad)
+
+    def test_scope_validation_rejects_bad_shapes_and_policy_params(self) -> None:
+        with self.assertRaises(ValueError):
+            ScopePolicy([])
+        with self.assertRaises(ValueError):
+            ScopePolicy({"domains": "example.com"})
+        with self.assertRaises(ValueError):
+            ScopePolicy({"ports": ["443"]})
+        with self.assertRaises(ValueError):
+            ScopePolicy({"allow_ip_direct": "yes"})
+
+        from oxsy_browser.server import RpcError, _policy_from_params
+
+        policy = _policy_from_params(
+            {
+                "block_private": False,
+                "scope": {"domains": ["good.test"], "ports": [443], "allow_ip_direct": False},
+            }
+        )
+        self.assertTrue(policy.scope.enforced)
+        self.assertEqual(policy.validate_sync("https://good.test/a"), "https://good.test/a")
+        with self.assertRaises(RpcError):
+            _policy_from_params({"scope": "not-an-object"})
+        with self.assertRaises(RpcError):
+            _policy_from_params({"scope": {"cidrs": "10.0.0.0/8"}})
 
 
 class UploadPathTests(unittest.TestCase):
@@ -291,6 +413,382 @@ class TabScopeOwnershipAndPolicyTests(unittest.TestCase):
             with self.assertRaises(TabScopeError):
                 asyncio.run(scope._with_state(binding, "a", "ok", with_state=False))
 
+
+
+class ScopeEnforcementWiringTests(unittest.TestCase):
+    def test_tabscope_target_policy_aborts_out_of_scope_url(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            scope = TabScope(
+                session=_FakeSession([], []),
+                policy=DomainPolicy(
+                    block_private=False,
+                    allow_metadata=True,
+                    scope={"domains": ["good.test"], "ports": [443]},
+                ),
+                control=None,
+                screenshot_dir=Path(td),
+                download_dir=Path(td),
+                upload_root=Path(td),
+            )
+            aborted: list[str] = []
+
+            async def fake_abort(target_id):
+                aborted.append(target_id)
+
+            scope._abort_target_to_blank = fake_abort  # type: ignore[method-assign]
+
+            async def run():
+                await scope._check_target_url("t-good", "https://good.test/page")
+                self.assertEqual(aborted, [])
+                with self.assertRaises(TabScopeError) as ctx:
+                    await scope._check_target_url("t-bad", "https://evil.example/landed")
+                self.assertIn("out of scope: host `evil.example`", str(ctx.exception))
+                self.assertEqual(aborted, ["t-bad"])
+
+            asyncio.run(run())
+
+    def test_cdp_fetch_request_interception_enforces_scope(self) -> None:
+        sent: list[tuple[str, dict, str | None]] = []
+        blocked: list[tuple] = []
+        capture = TrafficCapture(
+            "ws://127.0.0.1:1/devtools/browser/x",
+            emit=lambda _p: None,
+            policy=DomainPolicy(
+                block_private=False,
+                allow_metadata=True,
+                scope={"domains": ["good.test"], "ports": [443], "exclude_domains": ["deny.good.test"]},
+            ),
+            on_blocked=lambda target_id, url, reason, resource_type: blocked.append(
+                (target_id, url, reason, resource_type)
+            ),
+        )
+        capture._session_targets["sess-1"] = "target-1"
+
+        async def fake_send(method, params=None, session_id=None):
+            sent.append((method, params or {}, session_id))
+            return {}
+
+        capture._send = fake_send  # type: ignore[method-assign]
+
+        async def run():
+            await capture._handle_fetch_paused(
+                "sess-1",
+                {
+                    "requestId": "r-ok",
+                    "resourceType": "XHR",
+                    "request": {"url": "https://good.test/api"},
+                },
+            )
+            await capture._handle_fetch_paused(
+                "sess-1",
+                {
+                    "requestId": "r-bad",
+                    "resourceType": "Document",
+                    "request": {"url": "https://evil.example/redirected"},
+                },
+            )
+            # Excluded subdomain also blocked (request-level defense for iframes/subresources).
+            await capture._handle_fetch_paused(
+                "sess-1",
+                {
+                    "requestId": "r-excl",
+                    "resourceType": "SubFrame",
+                    "request": {"url": "https://deny.good.test/frame"},
+                },
+            )
+
+        asyncio.run(run())
+        self.assertEqual(sent[0][0], "Fetch.continueRequest")
+        self.assertEqual(sent[0][1]["requestId"], "r-ok")
+        self.assertEqual(sent[1][0], "Fetch.failRequest")
+        self.assertEqual(sent[1][1]["errorReason"], "BlockedByClient")
+        self.assertEqual(sent[2][0], "Fetch.failRequest")
+        self.assertEqual(len(blocked), 2)
+        self.assertEqual(blocked[0][0], "target-1")
+        self.assertEqual(blocked[0][1], "https://evil.example/redirected")
+        self.assertIn("out of scope", blocked[0][2])
+        self.assertEqual(blocked[1][3], "SubFrame")
+        self.assertIn("excluded by scope", blocked[1][2])
+
+    def test_set_policy_swaps_engine_tabscope_and_traffic_policy(self) -> None:
+        from oxsy_browser.engine import BrowserEngine
+        from oxsy_browser.server import RpcError, Sidecar
+
+        with tempfile.TemporaryDirectory() as td:
+            engine = BrowserEngine(Path(td) / "shots", Path(td) / "dl")
+            scope = TabScope(
+                session=_FakeSession([], []),
+                policy=DomainPolicy(),
+                control=None,
+                screenshot_dir=Path(td),
+                download_dir=Path(td),
+                upload_root=Path(td),
+            )
+            engine._policy = DomainPolicy()
+            engine.scope = scope
+            capture = TrafficCapture("ws://127.0.0.1:1/x", emit=lambda _p: None, policy=engine._policy)
+            sidecar = Sidecar(lambda _obj: None)
+            sidecar._engine = engine
+            sidecar._traffic = capture
+            sidecar._policy = engine._policy
+            # `_engine.started` is fake: mark via session.
+            engine._session = _FakeSession([], [])
+
+            result = asyncio.run(
+                sidecar._set_policy(
+                    {
+                        "block_private": False,
+                        "scope": {"domains": ["good.test"], "ports": [443]},
+                    }
+                )
+            )
+            self.assertTrue(result["ok"])
+            self.assertTrue(result["policy_active"])
+            for policy in (sidecar._policy, engine._policy, scope._policy, capture._policy):
+                self.assertIsNotNone(policy)
+                with self.assertRaises(UrlBlockedError):
+                    policy.validate_sync("https://evil.example/")
+
+            sidecar._engine = None
+            with self.assertRaises(RpcError):
+                asyncio.run(sidecar._set_policy({}))
+
+    # ---------------------------------------------------------------- request interception hard gate
+
+    @staticmethod
+    def _interception_sidecar(send, *, policy=None):
+        """Sidecar with a fake-but-started engine and a TrafficCapture whose CDP sends go to ``send``."""
+        from oxsy_browser.engine import BrowserEngine
+        from oxsy_browser.server import Sidecar
+
+        with tempfile.TemporaryDirectory() as td:
+            engine = BrowserEngine(Path(td) / "shots", Path(td) / "dl")
+            capture = TrafficCapture(
+                "ws://127.0.0.1:1/x", emit=lambda _p: None, policy=policy
+            )
+            capture._send = send  # type: ignore[method-assign]
+            sidecar = Sidecar(lambda _obj: None)
+            sidecar._engine = engine
+            sidecar._traffic = capture
+            sidecar._policy = policy
+            engine._session = _FakeSession([], [])  # marks engine as started
+        return sidecar, engine, capture
+
+    def test_set_policy_enables_fetch_on_already_open_sessions(self) -> None:
+        """A scope enforced after ``start`` must intercept tabs that were already open.
+
+        The capture starts with no policy (so attaching sessions only got ``Network.enable``);
+        ``set_policy`` with an enforcing scope has to re-assert ``Fetch.enable`` on every attached
+        page session, and requests paused on those old sessions are then checked against it.
+        """
+        sent: list[tuple] = []
+
+        async def send(method, params=None, session_id=None):
+            sent.append((method, session_id))
+            return {}
+
+        async def run():
+            sidecar, _engine, capture = self._interception_sidecar(send, policy=None)
+            for sid in ("sess-old-1", "sess-old-2"):
+                capture._page_sessions.add(sid)
+                await capture._enable_network(sid, f"target-{sid}")
+            self.assertEqual([m for m, _ in sent], ["Network.enable", "Network.enable"])
+            sent.clear()
+
+            result = await sidecar._set_policy(dict(_NO_DNS_SCOPE_PARAMS))
+            self.assertTrue(result["ok"])
+            self.assertTrue(result["policy_active"])
+            # Both pre-existing sessions got Fetch.enable (exactly once each).
+            fetch_sessions = [sid for m, sid in sent if m == "Fetch.enable"]
+            self.assertEqual(sorted(fetch_sessions), ["sess-old-1", "sess-old-2"])
+            self.assertEqual(capture.unprotected_sessions(), {})
+
+            # A request paused on an old tab is now judged by the new scope.
+            await capture._handle_fetch_paused(
+                "sess-old-1", {"requestId": "r1", "request": {"url": "https://evil.example/x"}}
+            )
+            await capture._handle_fetch_paused(
+                "sess-old-2", {"requestId": "r2", "request": {"url": "https://good.test/x"}}
+            )
+            self.assertEqual(sent[-2][0], "Fetch.failRequest")
+            self.assertEqual(sent[-1][0], "Fetch.continueRequest")
+
+            # A second set_policy is idempotent: nothing is re-sent for protected sessions.
+            sent.clear()
+            await sidecar._set_policy({**_NO_DNS_SCOPE_PARAMS, "scope": {"domains": ["good.test", "other.test"]}})
+            self.assertNotIn("Fetch.enable", [m for m, _ in sent])
+
+        asyncio.run(run())
+
+    def test_set_policy_back_to_non_enforcing_is_symmetric_and_silent(self) -> None:
+        """Dropping the enforcing scope keeps Fetch armed (the policy decides) and never errors."""
+        sent: list[tuple] = []
+
+        async def send(method, params=None, session_id=None):
+            sent.append((method, session_id))
+            return {}
+
+        async def run():
+            sidecar, _engine, capture = self._interception_sidecar(
+                send, policy=DomainPolicy(**_NO_DNS_SCOPE_PARAMS)
+            )
+            capture._page_sessions.add("sess-1")
+            await capture._enable_network("sess-1", "target-1")
+            self.assertIn(("Fetch.enable", "sess-1"), sent)
+
+            # Drop the scope entirely: the policy becomes non-enforcing (only the scheme
+            # allow-list remains) without any DNS-dependent rule.
+            result = await sidecar._set_policy({"block_private": False})
+            self.assertTrue(result["ok"])
+            self.assertFalse(result["policy_active"])
+            # No Fetch.disable / re-enable churn and no unprotected session.
+            self.assertNotIn("Fetch.disable", [m for m, _ in sent])
+            self.assertEqual([m for m, _ in sent].count("Fetch.enable"), 1)
+            self.assertEqual(capture.unprotected_sessions(), {})
+            # Requests on the tab are still intercepted (now judged by the relaxed policy). An
+            # IP literal (TEST-NET-3, public, not metadata) needs no DNS and is allowed.
+            sent.clear()
+            await capture._handle_fetch_paused(
+                "sess-1", {"requestId": "r1", "request": {"url": "http://203.0.113.5/x"}}
+            )
+            self.assertEqual(sent[-1][0], "Fetch.continueRequest")
+            # Re-enforcing the scope afterwards is likewise silent and keeps Fetch armed.
+            result = await sidecar._set_policy(dict(_NO_DNS_SCOPE_PARAMS))
+            self.assertTrue(result["policy_active"])
+            self.assertEqual([m for m, _ in sent].count("Fetch.enable"), 0)
+            await capture._handle_fetch_paused(
+                "sess-1", {"requestId": "r2", "request": {"url": "http://203.0.113.5/x"}}
+            )
+            self.assertEqual(sent[-1][0], "Fetch.failRequest")
+
+        asyncio.run(run())
+
+    def test_fetch_enable_failure_fails_closed_and_blocks_following_actions(self) -> None:
+        """``Fetch.enable`` failing on every retry must never degrade to "allow everything".
+
+        ``set_policy`` returns an error, the session is reported as unprotected, and later
+        ``act`` calls that could make the browser issue requests are refused with a clear message.
+        Read-only actions stay available so the tab can still be inspected. Once ``Fetch.enable``
+        succeeds again a ``set_policy`` retry re-arms the session and the gate opens.
+        """
+        attempts: dict[str, int] = {}
+        fail_fetch = {"on": True}
+
+        async def send(method, params=None, session_id=None):
+            if method == "Fetch.enable":
+                attempts[session_id] = attempts.get(session_id, 0) + 1
+                if fail_fetch["on"]:
+                    raise RuntimeError("CDP error -32601: Fetch.enable rejected")
+            return {}
+
+        async def run():
+            from oxsy_browser.server import RpcError
+
+            sidecar, _engine, capture = self._interception_sidecar(send, policy=None)
+            capture._page_sessions.add("sess-1")
+            await capture._enable_network("sess-1", "target-1")
+            self.assertNotIn("Fetch.enable", attempts)  # no policy yet -> nothing to intercept
+
+            with self.assertRaises(RpcError) as ctx:
+                await sidecar._set_policy(dict(_NO_DNS_SCOPE_PARAMS))
+            message = str(ctx.exception)
+            self.assertIn("request interception", message)
+            self.assertIn("sess-1", message)
+            # Retried, not tried once.
+            self.assertEqual(attempts["sess-1"], 3)
+            self.assertEqual(
+                capture.unprotected_sessions(),
+                {"sess-1": "CDP error -32601: Fetch.enable rejected"},
+            )
+
+            # Following agent actions that can trigger requests are refused ...
+            for action in (
+                {"action": "navigate", "url": "https://good.test/"},
+                {"action": "click", "index": 1},
+                {"action": "evaluate_js", "script": "fetch('https://evil.example/')"},
+            ):
+                with self.assertRaises(RpcError) as act_ctx:
+                    await sidecar._act(action)
+                self.assertIn("request interception is not active", str(act_ctx.exception))
+
+            # ... while read-only actions are not stopped by the gate (the fake engine has no
+            # real CDP, so they may fail later for unrelated reasons — just not with this error).
+            for action in ({"action": "tabs"}, {"action": "wait", "seconds": 0}):
+                try:
+                    await sidecar._act(action)
+                except RpcError as exc:
+                    self.assertNotIn("request interception is not active", str(exc))
+
+            # The gap closes as soon as Fetch.enable succeeds: retrying set_policy re-arms the
+            # session, the gate opens and the policy is reported active.
+            fail_fetch["on"] = False
+            result = await sidecar._set_policy(dict(_NO_DNS_SCOPE_PARAMS))
+            self.assertTrue(result["ok"])
+            self.assertTrue(result["policy_active"])
+            self.assertEqual(capture.unprotected_sessions(), {})
+            self.assertIsNone(sidecar._interception_error())
+            self.assertEqual(attempts["sess-1"], 4)
+            # A request on the recovered session is now checked against the scope.
+            sent: list[tuple] = []
+            original_send = send
+
+            async def recording_send(method, params=None, session_id=None):
+                sent.append((method, params or {}, session_id))
+                return await original_send(method, params, session_id)
+
+            capture._send = recording_send  # type: ignore[method-assign]
+            await capture._handle_fetch_paused(
+                "sess-1", {"requestId": "r1", "request": {"url": "https://evil.example/x"}}
+            )
+            self.assertEqual(sent[-1][0], "Fetch.failRequest")
+
+        asyncio.run(run())
+
+
+    def test_fetch_enable_failure_at_attach_is_refused_until_recovered(self) -> None:
+        """A session whose Fetch.enable fails when it attaches is reported unprotected, and a
+        later ``set_policy`` retries it instead of leaving the tab unchecked forever."""
+        from oxsy_browser.traffic import InterceptionError
+
+        fail = {"on": True}
+        calls: list[str] = []
+
+        async def send(method, params=None, session_id=None):
+            if method == "Fetch.enable":
+                calls.append(session_id)
+                if fail["on"]:
+                    raise ConnectionError("boom")
+            return {}
+
+        async def run():
+            capture = TrafficCapture(
+                "ws://127.0.0.1:1/x",
+                emit=lambda _p: None,
+                policy=DomainPolicy(**_NO_DNS_SCOPE_PARAMS),
+            )
+            capture._send = send  # type: ignore[method-assign]
+            capture._page_sessions.add("sess-1")
+            await capture._enable_network("sess-1", "target-1")
+            self.assertEqual(len(calls), 3)  # retried at attach
+            self.assertEqual(capture.unprotected_sessions(), {"sess-1": "boom"})
+            # Network readiness is unaffected: the tab is captured, just not intercepted.
+            self.assertIn("target-1", capture._net_ready_targets)
+            with self.assertRaises(InterceptionError) as ctx:
+                await capture.set_policy(DomainPolicy(scope={"domains": ["other.test"]}))
+            self.assertEqual(ctx.exception.failures, {"sess-1": "boom"})
+
+            fail["on"] = False
+            await capture.set_policy(DomainPolicy(scope={"domains": ["other.test"]}))
+            self.assertEqual(capture.unprotected_sessions(), {})
+            # 3 at attach + 3 in the failing set_policy + 1 succeeding retry.
+            self.assertEqual(len(calls), 7)
+
+            # Detaching the session drops it from the bookkeeping.
+            capture._on_event("Target.detachedFromTarget", {"sessionId": "sess-1"}, None)
+            self.assertEqual(capture.unprotected_sessions(), {})
+            self.assertNotIn("sess-1", capture._fetch_enabled)
+
+        asyncio.run(run())
 
 
 class SidecarConcurrencyTests(unittest.TestCase):

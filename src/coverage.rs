@@ -655,9 +655,10 @@ pub fn claim_next(
 /// typo cannot silently pollute the coverage denominator.
 ///
 /// Ownership/lease rules:
-/// * `in_progress` entries require an unexpired lease; workers may mark entries they claimed
-///   (or entries claimed by the main agent for their batch), while a claim held by another
-///   worker is rejected. The main agent may always override an entry.
+/// * `in_progress` entries require an unexpired lease; workers may mark entries they claimed,
+///   while a claim held by another worker is rejected. On entries claimed by `main`, a worker
+///   may only contribute upgrades (`suspected` / `vulnerable`), never `clean` / `skipped`
+///   downgrades. The main agent may always override an entry.
 /// * `pending` entries (including entries whose lease expired and were reclaimed) can only be
 ///   marked by the main agent; workers must claim them with `next` first.
 /// * Terminal entries can be re-marked by the same caller or by the main agent; a different
@@ -756,7 +757,23 @@ pub fn mark_items(
             }
             match item.claimed_by.as_deref() {
                 Some(owner) if owner == caller => {}
-                Some("main") if !caller_is_main => {}
+                Some("main") if !caller_is_main => {
+                    // Workers may only contribute positive upgrades (suspected/vulnerable)
+                    // on paths claimed by main; downgrading to clean/skipped here would
+                    // erase verdict/categories/traffic_ids for a path main is testing.
+                    if !matches!(update.status, CoverageStatus::Suspected | CoverageStatus::Vulnerable) {
+                        results.push(CoverageMarkResult {
+                            key,
+                            ok: false,
+                            status: update.status.as_str(),
+                            message: Some(
+                                "该路径当前由 `main` 领取（租约内），非领取者只能回填升级结论（suspected/vulnerable），不能标记 clean/skipped"
+                                    .to_string(),
+                            ),
+                        });
+                        continue;
+                    }
+                }
                 Some(_) if caller_is_main => {}
                 Some(owner) => {
                     results.push(CoverageMarkResult {
@@ -1554,8 +1571,8 @@ mod tests {
         assert!(!results[0].ok);
         assert!(results[0].message.as_deref().unwrap().contains("领取"), "{:?}", results[0]);
 
-        // Main agent claims a batch and dispatches a worker; the worker may fill in the
-        // main-claimed entry (preserves the SRC dispatch workflow).
+        // Main agent claims an entry and dispatches a worker: the worker may NOT downgrade
+        // it to clean/skipped (BUG-45), but may contribute a positive upgrade.
         let claimed = claim_next(
             &mut cov,
             &CoverageFilter { site: Some("https://a.test/api/x".into()), limit: 1, ..CoverageFilter::default() },
@@ -1569,10 +1586,31 @@ mod tests {
             "w2",
             expired_at + 3,
         );
+        assert!(!results[0].ok, "worker cannot mark main-claimed path clean: {:?}", results[0]);
+        let x = cov.items.iter().find(|i| i.path == "/api/x").unwrap();
+        assert_eq!(x.status, CoverageStatus::InProgress);
+        assert_eq!(x.claimed_by.as_deref(), Some("main"));
+        assert!(x.marked_by.is_none());
+        let results = mark_items(
+            &mut cov,
+            &[mark_input("https://a.test", "/api/x", CoverageStatus::Skipped, Some("skip it"))],
+            "w2",
+            expired_at + 3,
+        );
+        assert!(!results[0].ok, "worker cannot mark main-claimed path skipped: {:?}", results[0]);
+
+        // Positive upgrade by the worker is accepted.
+        let mut upgrade = mark_input("https://a.test", "/api/x", CoverageStatus::Vulnerable, Some("found sqli"));
+        upgrade.verdict = Some("confirmed".into());
+        upgrade.traffic_ids = vec![42];
+        upgrade.categories = vec!["sqli".into()];
+        let results = mark_items(&mut cov, &[upgrade], "w2", expired_at + 3);
         assert!(results[0].ok, "{:?}", results[0]);
         let x = cov.items.iter().find(|i| i.path == "/api/x").unwrap();
+        assert_eq!(x.status, CoverageStatus::Vulnerable);
         assert_eq!(x.marked_by.as_deref(), Some("w2"));
         assert!(x.claimed_by.is_none());
+        assert_eq!(x.traffic_ids, vec![42]);
 
         // A different worker cannot overwrite the terminal result; the same caller or the
         // main agent can.

@@ -78,6 +78,53 @@ pub fn with_session_topology_lock<T>(
     f()
 }
 
+/// Process-wide tombstone of deleted sessions. `delete_session_core` marks a session under the
+/// per-session topology lock before removing its files, so an in-flight `js_analyze` /
+/// `update_topology` write cannot recreate an orphan `<session_id>.topology.json` afterwards.
+static DELETED_SESSIONS: OnceLock<Mutex<HashSet<(PathBuf, String)>>> = OnceLock::new();
+
+fn deleted_session_set() -> &'static Mutex<HashSet<(PathBuf, String)>> {
+    DELETED_SESSIONS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn tombstone_key(session_dir: &Path, session_id: &str) -> (PathBuf, String) {
+    (session_dir.to_path_buf(), session_id.to_string())
+}
+
+/// Mark a session as deleted so later topology writes are refused. Call while holding the
+/// session topology lock (or alongside [`delete_topology`] in the deletion flow).
+pub fn mark_session_deleted(session_dir: &Path, session_id: &str) {
+    if !valid_session_id(session_id) {
+        return;
+    }
+    deleted_session_set()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(tombstone_key(session_dir, session_id));
+}
+
+/// Whether this session has been tombstoned as deleted.
+pub fn session_is_tombstoned(session_dir: &Path, session_id: &str) -> bool {
+    if !valid_session_id(session_id) {
+        return false;
+    }
+    deleted_session_set()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&tombstone_key(session_dir, session_id))
+}
+
+/// Clear a session tombstone (rollback when session deletion failed before removing files).
+pub fn unmark_session_deleted(session_dir: &Path, session_id: &str) {
+    if !valid_session_id(session_id) {
+        return;
+    }
+    deleted_session_set()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&tombstone_key(session_dir, session_id));
+}
+
 const NODE_KIND_LIST: &str = "domain, dc, host, network, user, group, credential, vuln, flag, other";
 const NODE_STATUS_LIST: &str = "unknown, discovered, compromised, controlled, blocked";
 const EDGE_KIND_LIST: &str = "attack, network, membership, trust, other";
@@ -404,6 +451,9 @@ pub fn load_topology(session_dir: &Path, session_id: &str) -> Option<SessionTopo
 }
 
 /// Persist `topology` atomically to `<session_dir>/<session_id>.topology.json`.
+///
+/// Refuses writes for sessions tombstoned by [`mark_session_deleted`] so late/in-flight
+/// writers can never recreate an orphan topology file after session deletion.
 pub fn save_topology(
     session_dir: &Path,
     session_id: &str,
@@ -415,11 +465,76 @@ pub fn save_topology(
             format!("invalid session id `{session_id}`"),
         )
     })?;
+    if session_is_tombstoned(session_dir, session_id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("session `{session_id}` was deleted"),
+        ));
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let bytes = serde_json::to_vec_pretty(topology).map_err(std::io::Error::other)?;
     crate::session::write_atomic(&path, &bytes)
+}
+
+/// Merge a published [`SessionTopology`] snapshot event into the persisted graph. The caller
+/// MUST hold [`with_session_topology_lock`] for this session.
+///
+/// * tombstoned sessions are left untouched;
+/// * a newer persisted graph (`updated_at_ms` greater than the event) is never overwritten by a
+///   stale snapshot event;
+/// * an empty event clears the file only when it is not older than the persisted graph;
+/// * otherwise the event snapshot is merged with any persisted nodes/edges it does not mention
+///   (so an older snapshot event cannot drop nodes added by a concurrent writer).
+pub fn merge_published_topology(
+    session_dir: &Path,
+    session_id: &str,
+    incoming: &SessionTopology,
+) -> std::io::Result<()> {
+    if session_is_tombstoned(session_dir, session_id) {
+        return Ok(());
+    }
+    let current = load_topology(session_dir, session_id);
+    if let Some(current) = current.as_ref()
+        && current.updated_at_ms > incoming.updated_at_ms
+    {
+        return Ok(());
+    }
+    let empty = incoming.nodes.is_empty() && incoming.edges.is_empty();
+    if empty {
+        return delete_topology(session_dir, session_id);
+    }
+    let mut merged = incoming.clone();
+    if let Some(current) = current.as_ref() {
+        if merged.title.is_none() {
+            merged.title = current.title.clone();
+        }
+        for node in &current.nodes {
+            if merged.nodes.len() >= MAX_TOPOLOGY_NODES {
+                break;
+            }
+            if !merged.nodes.iter().any(|existing| existing.id == node.id) {
+                merged.nodes.push(node.clone());
+            }
+        }
+        for edge in &current.edges {
+            if merged.edges.len() >= MAX_TOPOLOGY_EDGES {
+                break;
+            }
+            let key = edge.label.trim().to_lowercase();
+            let exists = merged.edges.iter().any(|existing| {
+                existing.from == edge.from
+                    && existing.to == edge.to
+                    && existing.label.trim().to_lowercase() == key
+            });
+            if !exists {
+                merged.edges.push(edge.clone());
+            }
+        }
+        merged.updated_at_ms = merged.updated_at_ms.max(current.updated_at_ms);
+    }
+    save_topology(session_dir, session_id, &merged)
 }
 
 /// Remove the persisted topology for a session (no-op when it does not exist).
@@ -1629,6 +1744,93 @@ mod tests {
         assert!(save_topology(&dir, "../evil", &empty).is_err());
         delete_topology(&dir, "../evil").unwrap();
         assert!(load_topology(&dir, "../evil").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleted_session_tombstone_blocks_late_topology_saves() {
+        let dir = temp_dir("tombstone");
+        let topology = parse_topology_input(
+            &json!({"nodes": [{"id": "a", "label": "A"}]}),
+            None,
+        )
+        .unwrap();
+        mark_session_deleted(&dir, "sess-tomb");
+        assert!(session_is_tombstoned(&dir, "sess-tomb"));
+        let err = save_topology(&dir, "sess-tomb", &topology).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(load_topology(&dir, "sess-tomb").is_none());
+        assert!(!topology_path(&dir, "sess-tomb").unwrap().exists());
+        // Other sessions remain writable.
+        save_topology(&dir, "sess-live", &topology).unwrap();
+        assert_eq!(load_topology(&dir, "sess-live"), Some(topology));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_published_topology_never_clobbers_newer_nodes() {
+        let dir = temp_dir("merge-published");
+        let older_event = SessionTopology {
+            title: Some("old".into()),
+            nodes: parse_topology_input(&json!({"nodes": [{"id": "old", "label": "OLD"}]}), None)
+                .unwrap()
+                .nodes,
+            edges: Vec::new(),
+            updated_at_ms: 1_000,
+        };
+        let newer_persisted = SessionTopology {
+            title: Some("new".into()),
+            nodes: parse_topology_input(
+                &json!({"nodes": [{"id": "old", "label": "OLD (new)"}, {"id": "new", "label": "NEW"}]}),
+                None,
+            )
+            .unwrap()
+            .nodes,
+            edges: Vec::new(),
+            updated_at_ms: 2_000,
+        };
+        save_topology(&dir, "sess-merge", &newer_persisted).unwrap();
+        // A stale snapshot event arriving after the newer persisted graph must be ignored.
+        merge_published_topology(&dir, "sess-merge", &older_event).unwrap();
+        assert_eq!(load_topology(&dir, "sess-merge"), Some(newer_persisted.clone()));
+
+        // An older clear event must not wipe the newer persisted graph either.
+        let stale_clear = SessionTopology { updated_at_ms: 1_500, ..Default::default() };
+        merge_published_topology(&dir, "sess-merge", &stale_clear).unwrap();
+        assert!(load_topology(&dir, "sess-merge").is_some());
+
+        // A newer event missing a node that another writer just added keeps that node.
+        let newer_event = SessionTopology {
+            title: Some("new".into()),
+            nodes: parse_topology_input(
+                &json!({"nodes": [{"id": "old", "label": "OLD (new)"}, {"id": "event-only", "label": "E"}]}),
+                None,
+            )
+            .unwrap()
+            .nodes,
+            edges: Vec::new(),
+            updated_at_ms: 3_000,
+        };
+        merge_published_topology(&dir, "sess-merge", &newer_event).unwrap();
+        let merged = load_topology(&dir, "sess-merge").unwrap();
+        assert!(merged.nodes.iter().any(|n| n.id == "new"));
+        assert!(merged.nodes.iter().any(|n| n.id == "event-only"));
+        assert_eq!(merged.updated_at_ms, 3_000);
+
+        // A newer clear event deletes the persisted file.
+        let fresh_clear = SessionTopology { updated_at_ms: 4_000, ..Default::default() };
+        merge_published_topology(&dir, "sess-merge", &fresh_clear).unwrap();
+        assert!(load_topology(&dir, "sess-merge").is_none());
+
+        // Tombstoned sessions are never recreated.
+        mark_session_deleted(&dir, "sess-merge");
+        merge_published_topology(
+            &dir,
+            "sess-merge",
+            &SessionTopology { nodes: newer_persisted.nodes.clone(), updated_at_ms: 5_000, ..Default::default() },
+        )
+        .unwrap();
+        assert!(load_topology(&dir, "sess-merge").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

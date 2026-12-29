@@ -31,9 +31,9 @@ export function PageHeader({
   badge?: React.ReactNode;
 }) {
   return (
-    <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+    <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
       <div className="min-w-0 space-y-1">
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-3">
           <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>
           {badge}
         </div>
@@ -80,9 +80,9 @@ export function ErrorState({
 /** Muted inline banner used at the top of the overview when the backend is unreachable. */
 export function ConnectionBanner({ onRetry }: { onRetry: () => void }) {
   return (
-    <div className="flex flex-col gap-3 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm sm:flex-row sm:items-center sm:justify-between">
-      <div className="flex items-start gap-2.5">
-        <CircleAlert className="mt-0.5 size-4 shrink-0 text-destructive" />
+    <div className="flex flex-col gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex items-start gap-3">
+        <CircleAlert className="size-icon shrink-0 icon-first-line text-destructive" />
         <div>
           <p className="font-medium text-foreground">无法连接后端服务</p>
           <p className="text-xs text-muted-foreground">

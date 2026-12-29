@@ -70,19 +70,19 @@ function extensionOf(name: string): string {
 
 function EntryIcon({ entry }: { entry: FileEntry }) {
   if (entry.kind === "dir") {
-    return <Folder className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400" aria-hidden="true" />;
+    return <Folder className="size-icon shrink-0 text-sky-600 dark:text-sky-400" aria-hidden="true" />;
   }
   const ext = extensionOf(entry.name);
   if (IMAGE_EXTENSIONS.has(ext)) {
-    return <FileImage className="size-3.5 shrink-0 text-violet-600 dark:text-violet-400" aria-hidden="true" />;
+    return <FileImage className="size-icon shrink-0 text-violet-600 dark:text-violet-400" aria-hidden="true" />;
   }
   if (ext === ".md" || ext === ".markdown" || ext === ".txt") {
-    return <FileText className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />;
+    return <FileText className="size-icon shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />;
   }
   if (CODE_EXTENSIONS.has(ext)) {
-    return <FileCode2 className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />;
+    return <FileCode2 className="size-icon shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />;
   }
-  return <FileIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />;
+  return <FileIcon className="size-icon shrink-0 text-muted-foreground" aria-hidden="true" />;
 }
 
 /**
@@ -222,28 +222,28 @@ export function SessionFilesSheet({
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" className="w-full gap-0 p-0 sm:max-w-4xl" data-testid="chat-files-sheet">
-        <SheetHeader className="gap-1 border-b px-4 py-3 pr-12">
+        <SheetHeader className="border-b px-4 py-3 pr-12">
           <SheetTitle className="flex items-center gap-2 text-sm">
-            <FolderOpen className="size-4 text-sky-600 dark:text-sky-400" aria-hidden="true" />
+            <FolderOpen className="size-icon text-sky-600 dark:text-sky-400" aria-hidden="true" />
             工作目录文件
             <span className="truncate font-mono text-[11px] font-normal text-muted-foreground">
               {path ? `/${path}` : "/"}
             </span>
           </SheetTitle>
-          <SheetDescription className="flex items-center gap-1.5">
+          <SheetDescription className="flex items-center gap-2">
             <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={root || undefined}>
               {root || "加载中…"}
             </span>
             <button
               type="button"
               onClick={() => void handleCopyPath()}
-              className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+              className="inline-flex shrink-0 items-center gap-1 rounded-sm px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent/60 hover:text-foreground"
               title="复制路径"
             >
               {copied ? (
-                <Check className="size-3" aria-hidden="true" />
+                <Check className="size-icon" aria-hidden="true" />
               ) : (
-                <Copy className="size-3" aria-hidden="true" />
+                <Copy className="size-icon" aria-hidden="true" />
               )}
               {copied ? "已复制" : "复制路径"}
             </button>
@@ -252,7 +252,7 @@ export function SessionFilesSheet({
 
         <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
           <div className="flex min-h-0 flex-1 flex-col border-b sm:w-72 sm:flex-none sm:border-r sm:border-b-0">
-            <div className="flex items-center gap-1.5 border-b px-2.5 py-2">
+            <div className="flex items-center gap-2 border-b px-4 py-2">
               <Button
                 type="button"
                 variant="outline"
@@ -266,7 +266,7 @@ export function SessionFilesSheet({
               </Button>
               <div className="relative min-w-0 flex-1">
                 <Search
-                  className="pointer-events-none absolute top-1/2 left-2 size-3 -translate-y-1/2 text-muted-foreground"
+                  className="pointer-events-none absolute top-1/2 left-2 size-icon -translate-y-1/2 text-muted-foreground"
                   aria-hidden="true"
                 />
                 <Input
@@ -274,7 +274,7 @@ export function SessionFilesSheet({
                   onChange={(event) => setQuery(event.target.value)}
                   placeholder="筛选文件…"
                   aria-label="筛选当前目录文件"
-                  className="h-7 pl-7 text-xs"
+                  className="h-control-sm pl-8 text-xs"
                 />
               </div>
               <Button
@@ -292,10 +292,10 @@ export function SessionFilesSheet({
                 <RefreshCw className={cn(listLoading && "animate-spin")} />
               </Button>
             </div>
-            <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+            <div className="min-h-0 flex-1 overflow-y-auto p-2">
               {listLoading && !list ? (
-                <div className="flex items-center justify-center py-10 text-xs text-muted-foreground">
-                  <Loader2 className="mr-1.5 size-3.5 animate-spin" /> 加载中…
+                <div className="flex items-center justify-center gap-2 py-10 text-xs text-muted-foreground">
+                  <Loader2 className="size-icon animate-spin" /> 加载中…
                 </div>
               ) : listError ? (
                 <div className="px-2 py-6 text-center text-xs text-destructive">{listError}</div>
@@ -304,7 +304,7 @@ export function SessionFilesSheet({
                   {needle ? "没有匹配的文件" : "空目录"}
                 </div>
               ) : (
-                <ul className="space-y-0.5">
+                <ul className="space-y-1">
                   {filteredEntries.map((entry) => {
                     const active = entry.kind === "file" && selectedPath === entry.path;
                     return (
@@ -316,14 +316,14 @@ export function SessionFilesSheet({
                             else setSelectedPath(entry.path);
                           }}
                           className={cn(
-                            "flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-xs outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring",
+                            "flex w-full items-center gap-2 rounded-sm px-2 py-1 text-left text-xs outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring",
                             active && "bg-accent text-accent-foreground",
                           )}
                           title={entry.path}
                           data-testid={`chat-files-entry-${entry.path}`}
                         >
                           {entry.kind === "dir" ? (
-                            <Folder className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400" aria-hidden="true" />
+                            <Folder className="size-icon shrink-0 text-sky-600 dark:text-sky-400" aria-hidden="true" />
                           ) : (
                             <EntryIcon entry={entry} />
                           )}
@@ -345,7 +345,7 @@ export function SessionFilesSheet({
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             {selectedPath ? (
               <>
-                <div className="flex items-center gap-2 border-b px-3 py-2">
+                <div className="flex items-center gap-2 border-b px-4 py-2">
                   <Button
                     type="button"
                     variant="ghost"
@@ -367,8 +367,8 @@ export function SessionFilesSheet({
                 </div>
                 <div className="min-h-0 flex-1 overflow-auto">
                   {fileLoading ? (
-                    <div className="flex items-center justify-center py-12 text-xs text-muted-foreground">
-                      <Loader2 className="mr-1.5 size-3.5 animate-spin" /> 读取文件…
+                    <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
+                      <Loader2 className="size-icon animate-spin" /> 读取文件…
                     </div>
                   ) : fileError ? (
                     <div className="px-4 py-8 text-center text-xs text-destructive">{fileError}</div>
@@ -382,7 +382,7 @@ export function SessionFilesSheet({
                         <Markdown text={file.content} />
                       </div>
                     ) : (
-                      <pre className="p-3 font-mono text-[12px] leading-relaxed break-words whitespace-pre-wrap">
+                      <pre className="p-4 font-mono text-[12px] leading-relaxed break-words whitespace-pre-wrap">
                         {file.content || "（空文件）"}
                       </pre>
                     )
@@ -391,7 +391,7 @@ export function SessionFilesSheet({
               </>
             ) : (
               <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 py-10 text-center text-xs text-muted-foreground">
-                <FolderOpen className="size-7 opacity-60" aria-hidden="true" />
+                <FolderOpen className="size-icon-lg opacity-60" aria-hidden="true" />
                 <p>点击左侧文件夹进入目录，点击文件即可在此预览。</p>
               </div>
             )}

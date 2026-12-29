@@ -92,8 +92,8 @@ export type RunAction =
   /** Apply several events in order (used to flush a coalesced delta batch in one render). */
   | { type: "events"; events: SseEvent[] }
   | { type: "fail"; message: string; clientId?: string }
-  /** Replace the timeline with authoritative history, keeping unconfirmed local user bubbles. */
-  | { type: "reconcile"; items: TimelineItem[] }
+  /** Replace the timeline with authoritative history, keeping unconfirmed local user bubbles and fresh local errors/notices. */
+  | { type: "reconcile"; items: TimelineItem[]; historyUpdatedAt?: number }
   | { type: "idle" };
 
 /**
@@ -147,6 +147,25 @@ function appendAssistantText(
   ];
 }
 
+/** Whether an existing text block could be this turn's partially/fully persisted text. */
+function textsCompatible(existing: string, canonical: string): boolean {
+  if (!existing || !canonical) return false;
+  return (
+    existing === canonical ||
+    canonical.startsWith(existing) ||
+    existing.startsWith(canonical) ||
+    existing.endsWith(canonical) ||
+    canonical.endsWith(existing)
+  );
+}
+
+function findLastAssistantTextIndex(items: TimelineItem[]): number {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    if (items[i].kind === "assistant_text") return i;
+  }
+  return -1;
+}
+
 /**
  * Reconcile the live assistant text blocks of one turn with the canonical full turn text from
  * `assistant_message`. A turn can interleave text and thinking (`text A → thinking → text B`),
@@ -155,22 +174,38 @@ function appendAssistantText(
  * single block after a reconnect that only delivered a suffix.
  */
 function alignAssistantTurnText(items: TimelineItem[], fullText: string, turn: number, runId: number): TimelineItem[] {
-  const indices: number[] = [];
-  for (let i = 0; i < items.length; i += 1) {
-    const item = items[i];
+  let working = items;
+  let indices: number[] = [];
+  for (let i = 0; i < working.length; i += 1) {
+    const item = working[i];
     if (item.kind === "assistant_text" && item.runId === runId && (item.turn ?? 0) === turn) indices.push(i);
   }
   if (indices.length === 0) {
-    return [...items, { kind: "assistant_text", id: nextId("text"), text: fullText, turn, runId }];
+    // A reconcile may have replaced the live block with a history block that has no runId/turn.
+    // Adopt the last assistant text block by position when it is compatible with this turn's
+    // canonical text, so the snapshot text and the canonical `assistant_message` never render twice.
+    const candidateIndex = findLastAssistantTextIndex(working);
+    if (candidateIndex >= 0) {
+      const candidate = working[candidateIndex] as AssistantTextItem;
+      if ((candidate.runId === undefined || candidate.runId === runId) && textsCompatible(candidate.text, fullText)) {
+        const tagged: AssistantTextItem = { ...candidate, runId, turn };
+        working = working.slice();
+        working[candidateIndex] = tagged;
+        indices = [candidateIndex];
+      }
+    }
   }
-  const blocks = indices.map((index) => items[index] as AssistantTextItem);
+  if (indices.length === 0) {
+    return [...working, { kind: "assistant_text", id: nextId("text"), text: fullText, turn, runId }];
+  }
+  const blocks = indices.map((index) => working[index] as AssistantTextItem);
   const combined = blocks.map((block) => block.text).join("");
-  if (combined === fullText) return items;
+  if (combined === fullText) return working;
   // Normal streaming case: canonical text extends exactly what deltas already produced.
   if (fullText.startsWith(combined)) {
     const tail = fullText.slice(combined.length);
-    if (!tail) return items;
-    const next = items.slice();
+    if (!tail) return working;
+    const next = working.slice();
     const lastIndex = indices[indices.length - 1];
     const lastBlock = next[lastIndex] as AssistantTextItem;
     next[lastIndex] = { ...lastBlock, text: lastBlock.text + tail };
@@ -178,7 +213,7 @@ function alignAssistantTurnText(items: TimelineItem[], fullText: string, turn: n
   }
   if (indices.length === 1) {
     // Single block: authoritative full text replaces any partial / suffix-only delta text.
-    const next = items.slice();
+    const next = working.slice();
     next[indices[0]] = { ...blocks[0], text: fullText };
     return next;
   }
@@ -186,7 +221,7 @@ function alignAssistantTurnText(items: TimelineItem[], fullText: string, turn: n
   const lastBlock = blocks[blocks.length - 1];
   if (lastBlock.text && fullText.endsWith(lastBlock.text)) {
     const prefix = fullText.slice(0, fullText.length - lastBlock.text.length);
-    const next = items.slice();
+    const next = working.slice();
     // Earlier blocks together cover `prefix`; keep the first block for it and clear the
     // intermediate text blocks so no segment is rendered twice around the interleaved thinking.
     const firstIndex = indices[0];
@@ -198,7 +233,7 @@ function alignAssistantTurnText(items: TimelineItem[], fullText: string, turn: n
     return next;
   }
   // Fallback: keep the full canonical text in the first block and clear the rest (never duplicate).
-  const next = items.slice();
+  const next = working.slice();
   next[indices[0]] = { ...(next[indices[0]] as AssistantTextItem), text: fullText };
   for (let k = 1; k < indices.length; k += 1) {
     const idx = indices[k];
@@ -399,7 +434,13 @@ function emptyChildren(agentName?: string, agentId?: string, startedAt?: number)
   };
 }
 
-const CHILD_EVENT_TYPES = new Set(["text_delta", "thinking_delta", "tool_use_start", "tool_result"]);
+const CHILD_EVENT_TYPES = new Set([
+  "text_delta",
+  "thinking_delta",
+  "assistant_message",
+  "tool_use_start",
+  "tool_result",
+]);
 
 function stopChildThinkingStreaming(items: SubagentChildItem[]): SubagentChildItem[] {
   let changed = false;
@@ -417,6 +458,47 @@ function findChildToolIndex(items: SubagentChildItem[], id: string): number {
     if (item.kind === "tool" && item.id === id) return i;
   }
   return -1;
+}
+
+function alignChildTurnText(items: SubagentChildItem[], fullText: string, turn: number): SubagentChildItem[] {
+  const indices: number[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (item.kind === "text" && (item.turn ?? 0) === turn) indices.push(i);
+  }
+  if (indices.length === 0) {
+    return [...items, { kind: "text", id: nextId("ctext"), text: fullText, turn }];
+  }
+  const blocks = indices.map((index) => items[index] as SubagentChildText);
+  const combined = blocks.map((block) => block.text).join("");
+  if (combined === fullText) return items;
+  const next = items.slice();
+  if (fullText.startsWith(combined)) {
+    const tail = fullText.slice(combined.length);
+    if (!tail) return items;
+    const lastIndex = indices[indices.length - 1];
+    const lastBlock = blocks[blocks.length - 1];
+    next[lastIndex] = { ...lastBlock, text: lastBlock.text + tail };
+    return next;
+  }
+  if (indices.length === 1) {
+    next[indices[0]] = { ...blocks[0], text: fullText };
+    return next;
+  }
+  const lastBlock = blocks[blocks.length - 1];
+  if (lastBlock.text && fullText.endsWith(lastBlock.text)) {
+    const prefix = fullText.slice(0, fullText.length - lastBlock.text.length);
+    next[indices[0]] = { ...blocks[0], text: prefix };
+    for (let k = 1; k < indices.length - 1; k += 1) {
+      next[indices[k]] = { ...blocks[k], text: "" };
+    }
+    return next;
+  }
+  next[indices[0]] = { ...blocks[0], text: fullText };
+  for (let k = 1; k < indices.length; k += 1) {
+    next[indices[k]] = { ...blocks[k], text: "" };
+  }
+  return next;
 }
 
 /** Place a new child thinking item before any trailing child text of the same turn. */
@@ -509,6 +591,43 @@ function applyChildEvent(children: SubagentChildren, inner: SubagentInnerEvent):
         streaming: true,
       };
       return { ...children, items: insertChildThinking(items, thinking, turn) };
+    }
+
+    case "assistant_message": {
+      // Non-streaming gateways deliver the child's text/thinking only in `assistant_message`.
+      // Canonicalize any delta-built blocks instead of appending the full text a second time.
+      const turn = turnKey(inner.turn);
+      const text = typeof inner.text === "string" ? inner.text : "";
+      const thinking = typeof inner.thinking === "string" ? inner.thinking : "";
+      let items = stopChildThinkingStreaming(children.items);
+      if (thinking.trim()) {
+        let thinkingIndex = -1;
+        for (let i = items.length - 1; i >= 0; i -= 1) {
+          const item = items[i];
+          if (item.kind === "thinking" && item.turn === turn) {
+            thinkingIndex = i;
+            break;
+          }
+        }
+        if (thinkingIndex >= 0) {
+          const prev = items[thinkingIndex] as SubagentChildThinking;
+          if (prev.text !== thinking || prev.streaming) {
+            items = items.slice();
+            items[thinkingIndex] = { ...prev, text: thinking, streaming: false };
+          }
+        } else {
+          const thinkingItem: SubagentChildThinking = {
+            kind: "thinking",
+            id: nextId("cthinking"),
+            text: thinking,
+            turn,
+            streaming: false,
+          };
+          items = insertChildThinking(items, thinkingItem, turn);
+        }
+      }
+      if (text) items = alignChildTurnText(items, text, turn);
+      return items === children.items ? children : { ...children, items };
     }
 
     case "tool_use_start": {
@@ -961,19 +1080,20 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
     case "error": {
       const raw = typeof event.message === "string" && event.message.trim() ? event.message.trim() : "发生未知错误";
       const cancelled = Boolean(event.cancelled) || CANCELLED_MESSAGE_RE.test(raw);
+      const now = Date.now();
       const items = finalizeStreaming(state.items);
       if (cancelled) {
         if (state.cancelledNoted) return { ...state, items, phase: "idle" };
         return {
           ...state,
-          items: [...items, { kind: "notice", id: nextId("notice"), text: "已停止生成" }],
+          items: [...items, { kind: "notice", id: nextId("notice"), text: "已停止生成", createdAt: now }],
           phase: "idle",
           cancelledNoted: true,
         };
       }
       return {
         ...state,
-        items: [...items, { kind: "error", id: nextId("error"), text: raw }],
+        items: [...items, { kind: "error", id: nextId("error"), text: raw, createdAt: now }],
         phase: "idle",
       };
     }
@@ -982,10 +1102,29 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
       let items = finalizeStreaming(state.items);
       let cancelledNoted = state.cancelledNoted;
       if (event.cancelled && !cancelledNoted) {
-        items = [...items, { kind: "notice", id: nextId("notice"), text: "已停止生成" }];
+        items = [...items, { kind: "notice", id: nextId("notice"), text: "已停止生成", createdAt: Date.now() }];
         cancelledNoted = true;
       }
       return { ...state, items, cancelledNoted, phase: "idle" };
+    }
+
+    case "model_anomaly_warning": {
+      // Non-fatal guard notice: shown on the timeline, never drives `running` / `phase`.
+      const severity = mapAnomalyNoticeSeverity(event.severity);
+      const text =
+        typeof event.message === "string" && event.message.trim()
+          ? event.message.trim()
+          : `模型异常提示${typeof event.category === "string" && event.category ? `（${event.category}）` : ""}`;
+      const tooltip = anomalyNoticeTooltip(event);
+      const item: TimelineItem = {
+        kind: "notice",
+        id: nextId("notice"),
+        text,
+        severity,
+        ...(tooltip ? { tooltip } : {}),
+        createdAt: Date.now(),
+      };
+      return { ...state, items: [...state.items, item] };
     }
 
     case "llm_retry":
@@ -1005,7 +1144,7 @@ function applyEvent(state: RunState, event: SseEvent): RunState {
         if (state.cancelledNoted) return { ...state, items, phase: "idle" };
         return {
           ...state,
-          items: [...items, { kind: "notice", id: nextId("notice"), text: "已停止生成" }],
+          items: [...items, { kind: "notice", id: nextId("notice"), text: "已停止生成", createdAt: Date.now() }],
           phase: "idle",
           cancelledNoted: true,
         };
@@ -1087,9 +1226,146 @@ export function coalesceDeltaEvents(events: SseEvent[]): SseEvent[] {
  * not contain yet — sending/queued messages, a delivered message whose transcript write has not
  * landed, or a failed send — in their original relative order after the history items. History
  * bubbles are matched FIFO by exact text, then by prefix (attachment messages append `[附件]`
- * notes to the stored text).
+ * notes to the stored text). Also keeps local `error` / `notice` items (never persisted to the
+ * transcript) that were created after the last persisted history update.
  */
-function mergeReconciledItems(history: TimelineItem[], local: TimelineItem[]): TimelineItem[] {
+function mapAnomalyNoticeSeverity(raw: unknown): "info" | "warning" | "error" {
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (value === "error" || value === "critical" || value === "high" || value === "severe") return "error";
+  if (value === "warning" || value === "warn" || value === "medium") return "warning";
+  return "info";
+}
+
+function anomalyNoticeTooltip(event: Extract<SseEvent, { type: "model_anomaly_warning" }>): string | undefined {
+  const lines: string[] = [];
+  if (typeof event.category === "string" && event.category.trim()) lines.push(`类别：${event.category.trim()}`);
+  if (typeof event.observed_count === "number" && Number.isFinite(event.observed_count)) {
+    const threshold =
+      typeof event.threshold === "number" && Number.isFinite(event.threshold) ? ` / 阈值 ${event.threshold}` : "";
+    lines.push(`触发次数：${event.observed_count}${threshold}`);
+  } else if (typeof event.threshold === "number" && Number.isFinite(event.threshold)) {
+    lines.push(`告警阈值：${event.threshold}`);
+  }
+  if (typeof event.tool_name === "string" && event.tool_name.trim()) lines.push(`工具：${event.tool_name.trim()}`);
+  if (typeof event.turn === "number" && Number.isFinite(event.turn) && event.turn > 0)
+    lines.push(`轮次：${event.turn}`);
+  if (event.warning_injected === true) lines.push("已自动注入纠正提醒");
+  return lines.length > 0 ? lines.join("\n") : undefined;
+}
+
+/** Tolerate clock rounding (history `updated_at` is in seconds) when filtering fresh local notices. */
+const RECONCILE_NOTICE_SKEW_MS = 2000;
+
+function mergeSubagentChildren(local?: SubagentChildren, history?: SubagentChildren): SubagentChildren | undefined {
+  if (!local) return history;
+  if (!history) return local;
+  return {
+    ...history,
+    ...local,
+    items: local.items.length > 0 ? local.items : history.items,
+    agentId: local.agentId ?? history.agentId,
+    agentName: local.agentName ?? history.agentName,
+    startedAt: local.startedAt ?? history.startedAt,
+    finishedAt: local.finishedAt ?? history.finishedAt,
+  };
+}
+
+/** Preserve live tool progress (running status, nested subagent children) over a stale snapshot. */
+function mergeLiveToolItem(historyItem: ToolItem, localItem: ToolItem): ToolItem {
+  const hasHistoryResult = historyItem.content !== undefined || historyItem.isError === true;
+  const children = mergeSubagentChildren(localItem.children, historyItem.children);
+  const keepRunning = localItem.status === "running" && !hasHistoryResult;
+  if (!keepRunning && children === historyItem.children) return historyItem;
+  return {
+    ...historyItem,
+    ...(keepRunning
+      ? {
+          status: "running" as const,
+          live: true,
+          summary: historyItem.summary ?? localItem.summary,
+          ...(localItem.turn !== undefined ? { turn: localItem.turn } : {}),
+        }
+      : {}),
+    ...(children ? { children } : {}),
+  };
+}
+
+function textOverlaps(text: string, candidates: string[]): boolean {
+  if (!text) return true;
+  return candidates.some((candidate) => textsCompatible(text, candidate));
+}
+
+/**
+ * Tag the snapshot's trailing assistant text blocks with the live run/turn they represent.
+ *
+ * One turn can interleave text and thinking (`text A → thinking → text B`). Live deltas merge
+ * that into a single text block, but the persisted history renders it as separate blocks split
+ * by the thinking block. Every one of those blocks belongs to the live turn, so all of them are
+ * tagged — not just the last. Otherwise a canonical `assistant_message` arriving after a
+ * reconnect would only find `B`, replace it with the full `A + B`, and leave `A` in place.
+ */
+function tagReconciledAssistantText(items: TimelineItem[], state: RunState): TimelineItem[] {
+  let liveBlock: AssistantTextItem | null = null;
+  for (let i = state.items.length - 1; i >= 0; i -= 1) {
+    const item = state.items[i];
+    if (item.kind === "assistant_text" && item.runId === state.runId) {
+      liveBlock = item;
+      break;
+    }
+  }
+  if (!liveBlock) return items;
+  const index = findLastAssistantTextIndex(items);
+  if (index < 0) return items;
+  const candidate = items[index] as AssistantTextItem;
+  if (candidate.runId !== undefined) return items;
+  if (!textsCompatible(candidate.text, liveBlock.text)) return items;
+  const lastTurn =
+    liveBlock.turn ??
+    (state.deltaTurns.length > 0 ? state.deltaTurns[state.deltaTurns.length - 1] : undefined) ??
+    (state.thinkingTurns.length > 0 ? state.thinkingTurns[state.thinkingTurns.length - 1] : undefined);
+  // Walk backwards over the snapshot collecting the text blocks of this turn: blocks separated
+  // only by thinking whose running concatenation is still a prefix of the live turn text.
+  const taggedIndices: number[] = [index];
+  let joined = candidate.text;
+  for (let i = index - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (item.kind === "thinking") {
+      // Thinking inside the turn; the live thinking (if streamed) is rendered before the text.
+      if (taggedIndices.length > 0 && items[i + 1]?.kind === "assistant_text") continue;
+      break;
+    }
+    if (item.kind !== "assistant_text" || item.runId !== undefined) break;
+    const previous = items[i - 1];
+    // A text block directly followed by another text block would have been merged by the history
+    // loader, so `i` must be followed by thinking to belong to a split turn.
+    if (previous === undefined || previous.kind !== "thinking") {
+      // Leading text of the turn (text before the first thinking): accept if it completes the prefix.
+      if (joined.length >= liveBlock.text.length) break;
+    }
+    const nextJoined = item.text + joined;
+    if (!liveBlock.text.startsWith(nextJoined)) break;
+    joined = nextJoined;
+    taggedIndices.push(i);
+    // Stop at the start of the turn: the block before the leading text is not text+thinking.
+    if (previous === undefined || previous.kind !== "thinking") break;
+  }
+  const next = items.slice();
+  for (const taggedIndex of taggedIndices) {
+    next[taggedIndex] = {
+      ...(next[taggedIndex] as AssistantTextItem),
+      runId: state.runId,
+      ...(lastTurn !== undefined ? { turn: lastTurn } : {}),
+    };
+  }
+  return next;
+}
+
+function mergeReconciledItems(
+  history: TimelineItem[],
+  local: TimelineItem[],
+  historyUpdatedAt?: number,
+  runId?: number,
+): TimelineItem[] {
   const historyUserIndices: number[] = [];
   for (let i = 0; i < history.length; i += 1) {
     const item = history[i];
@@ -1131,8 +1407,70 @@ function mergeReconciledItems(history: TimelineItem[], local: TimelineItem[]): T
     if (matched >= 0) used.add(matched);
     else pending.push(item);
   }
-  if (pending.length === 0) return history;
-  return [...history, ...pending];
+
+  // Preserve in-flight tool progress and background-subagent live children that the persisted
+  // snapshot cannot carry (subagent_event is live-only and never replayed).
+  const localTools = new Map<string, ToolItem>();
+  for (const item of local) {
+    if (item.kind === "tool") localTools.set(item.id, item);
+  }
+  const historyToolIds = new Set<string>();
+  let mergedHistory = history;
+  for (let i = 0; i < history.length; i += 1) {
+    const item = history[i];
+    if (item.kind !== "tool") continue;
+    historyToolIds.add(item.id);
+    const localTool = localTools.get(item.id);
+    if (!localTool) continue;
+    const merged = mergeLiveToolItem(item, localTool);
+    if (merged === item) continue;
+    if (mergedHistory === history) mergedHistory = history.slice();
+    mergedHistory[i] = merged;
+  }
+
+  // Keep live streaming text/thinking and tools that are not in the snapshot yet.
+  const historyAssistantTexts: string[] = [];
+  const historyThinkingTexts: string[] = [];
+  for (const item of history) {
+    if (item.kind === "assistant_text") historyAssistantTexts.push(item.text);
+    else if (item.kind === "thinking") historyThinkingTexts.push(item.text);
+  }
+  const extraLocal: TimelineItem[] = [];
+  const hasRun = typeof runId === "number";
+  for (const item of local) {
+    if (item.kind === "tool") {
+      if (historyToolIds.has(item.id)) continue;
+      if (item.status === "running" || item.live === true || item.children) extraLocal.push(item);
+      continue;
+    }
+    if (!hasRun) continue;
+    if (item.kind === "assistant_text") {
+      if (item.runId !== runId || !item.text) continue;
+      if (textOverlaps(item.text, historyAssistantTexts)) continue;
+      extraLocal.push(item);
+    } else if (item.kind === "thinking") {
+      if (item.runId !== runId || !item.text) continue;
+      if (!item.live && !item.streaming) continue;
+      if (textOverlaps(item.text, historyThinkingTexts)) continue;
+      extraLocal.push(item);
+    }
+  }
+
+  // Errors ("模型报错…") and stop notices ("已停止生成") are not written to the persisted
+  // transcript. Preserve the ones that happened after the last persisted history write so an
+  // SSE reconnect (which replaces the timeline with `history`) does not erase them.
+  const preserved: TimelineItem[] = [];
+  for (const item of local) {
+    if (item.kind !== "error" && item.kind !== "notice") continue;
+    if (typeof historyUpdatedAt !== "number" || !Number.isFinite(historyUpdatedAt) || historyUpdatedAt <= 0) continue;
+    const createdAt = typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : 0;
+    if (createdAt >= historyUpdatedAt - RECONCILE_NOTICE_SKEW_MS) preserved.push(item);
+  }
+
+  if (extraLocal.length === 0 && preserved.length === 0 && pending.length === 0) {
+    return mergedHistory === history ? history : mergedHistory;
+  }
+  return [...mergedHistory, ...extraLocal, ...preserved, ...pending];
 }
 
 function applyEvents(state: RunState, events: SseEvent[]): RunState {
@@ -1147,10 +1485,12 @@ export function runReducer(state: RunState, action: RunAction): RunState {
       return { ...initialRunState, items: action.items };
     case "reconcile": {
       // Authoritative server history after a resumed run / SSE reset settles; keep local
-      // optimistic user bubbles the server has not confirmed or persisted yet, in order.
+      // optimistic user bubbles, fresh non-persisted errors/stop notices, and live progress
+      // (streaming text, running tools, background subagent children).
+      const historyItems = tagReconciledAssistantText(action.items, state);
       return {
         ...state,
-        items: mergeReconciledItems(action.items, state.items),
+        items: mergeReconciledItems(historyItems, state.items, action.historyUpdatedAt, state.runId),
         phase: "idle",
         cancelledNoted: false,
         deltaTurns: [],
@@ -1218,7 +1558,7 @@ export function runReducer(state: RunState, action: RunAction): RunState {
       // A failed POST (e.g. a queued message rejected) must not disturb an active run's phase.
       return {
         ...state,
-        items: [...items, { kind: "error", id: nextId("error"), text: action.message }],
+        items: [...items, { kind: "error", id: nextId("error"), text: action.message, createdAt: Date.now() }],
       };
     }
     case "idle": {

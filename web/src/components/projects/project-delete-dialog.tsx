@@ -100,13 +100,13 @@ export function ProjectDeleteDialog({ open, onOpenChange, project, onDeleted }: 
 
         {project.is_default && !needsForce && sessionCount === 0 && relatedCount === 0 ? (
           <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-            <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <AlertTriangle className="size-icon shrink-0 icon-first-line" aria-hidden="true" />
             <span>这是默认项目；删除后如果没有其他项目，侧栏将提示先创建项目再开始对话。</span>
           </div>
         ) : needsForce ? (
-          <div className="space-y-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-200">
+          <div className="space-y-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-200">
             <p className="flex items-start gap-2 font-medium">
-              <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+              <AlertTriangle className="size-icon shrink-0 icon-first-line" aria-hidden="true" />
               <span>
                 {sessionCount > 0
                   ? `该项目包含 ${sessionCount} 个会话，删除将同时强制删除这些会话及其附件（force=true）。`
@@ -121,7 +121,7 @@ export function ProjectDeleteDialog({ open, onOpenChange, project, onDeleted }: 
             </p>
           </div>
         ) : (
-          <div className="space-y-1.5 rounded-md border bg-muted/40 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+          <div className="space-y-2 rounded-md border bg-muted/40 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
             <p>项目为空，将直接删除。</p>
             {relatedCount > 0 ? (
               <p>

@@ -22,7 +22,7 @@ export function UsageSourceBadge({ source, className }: { source: string | null 
   return (
     <Badge
       variant="outline"
-      className={cn("h-5 rounded-md px-1.5 text-[11px] font-normal", usageSourceBadgeClass(source), className)}
+      className={cn("text-[11px] font-normal", usageSourceBadgeClass(source), className)}
       title={source ?? undefined}
     >
       {usageSourceLabel(source)}
@@ -48,10 +48,7 @@ export function UsageProjectLabel({
     return (
       <Badge
         variant="outline"
-        className={cn(
-          "gap-1 border-dashed border-border/80 bg-background/60 px-2 font-normal text-muted-foreground",
-          className,
-        )}
+        className={cn("border-dashed border-border/80 bg-background/60 font-normal text-muted-foreground", className)}
         title="未归属任何项目"
       >
         <span className="size-2 shrink-0 rounded-full bg-muted-foreground/40" aria-hidden="true" />
@@ -69,19 +66,13 @@ export function UsageProjectLabel({
   if (resolvedExists === false) {
     return (
       <span
-        className={cn(
-          "inline-flex min-w-0 max-w-[200px] items-center gap-1.5 text-xs text-muted-foreground",
-          className,
-        )}
+        className={cn("inline-flex min-w-0 max-w-[200px] items-center gap-2 text-xs text-muted-foreground", className)}
         title={`${name}（项目已删除） · ${projectId}`}
         data-testid="usage-project-deleted"
       >
         <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: color }} aria-hidden="true" />
         <span className="truncate">{name}</span>
-        <Badge
-          variant="outline"
-          className="h-4 shrink-0 rounded-md border-dashed px-1.5 text-[10px] font-normal text-muted-foreground"
-        >
+        <Badge variant="outline" className="shrink-0 border-dashed text-[10px] font-normal text-muted-foreground">
           已删除
         </Badge>
       </span>
@@ -91,7 +82,7 @@ export function UsageProjectLabel({
     <AppLink
       href={`/projects/?project=${encodeURIComponent(projectId)}`}
       className={cn(
-        "group inline-flex min-w-0 max-w-[200px] items-center gap-1.5 rounded-sm text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+        "group inline-flex min-w-0 max-w-[200px] items-center gap-2 rounded-sm text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
         className,
       )}
       title={`${name}${known ? "" : "（项目已删除）"} · ${projectId}（点击前往项目管理）`}
@@ -119,15 +110,15 @@ export function UsageModelCell({
   const isFallback = isFallbackModel({ model, requested_model: requestedModel ?? null, provider: provider ?? null });
   const sub = provider ? `${model} · ${provider}` : model;
   return (
-    <div className="min-w-0 max-w-[260px] space-y-0.5">
-      <div className="flex items-center gap-1.5">
+    <div className="min-w-0 max-w-[260px] space-y-1">
+      <div className="flex items-center gap-2">
         <span className="truncate text-[13px]" title={model}>
           {short}
         </span>
         {isFallback ? (
           <Badge
             variant="outline"
-            className="h-4 shrink-0 rounded-md border-amber-500/30 bg-amber-500/10 px-1.5 text-[10px] font-normal text-amber-700 dark:text-amber-300"
+            className="shrink-0 border-amber-500/30 bg-amber-500/10 text-[10px] font-normal text-amber-700 dark:text-amber-300"
             title={`请求模型：${requested}`}
           >
             fallback
@@ -153,14 +144,14 @@ export function UsageModelList({ models, max = 2 }: { models: string[]; max?: nu
         <Badge
           key={model}
           variant="outline"
-          className="max-w-[120px] truncate rounded-md px-1.5 font-mono text-[10px] font-normal text-muted-foreground"
+          className="max-w-[120px] truncate font-mono text-[10px] font-normal text-muted-foreground"
           title={model}
         >
           {shortModelName(model) || model}
         </Badge>
       ))}
       {rest.length > 0 ? (
-        <Badge variant="outline" className="rounded-md px-1.5 text-[10px] font-normal text-muted-foreground">
+        <Badge variant="outline" className="text-[10px] font-normal text-muted-foreground">
           +{rest.length}
         </Badge>
       ) : null}
@@ -182,7 +173,7 @@ export function UsageShareMeter({ value, total }: { value: number; total: number
   const pct = sharePercent(value, total);
   return (
     <div className="flex min-w-[104px] items-center gap-2">
-      <div className="h-1.5 w-16 shrink-0 overflow-hidden rounded-full bg-muted">
+      <div className="h-2 w-16 shrink-0 overflow-hidden rounded-full bg-muted">
         <div className="h-full rounded-full bg-primary/80 transition-[width]" style={{ width: `${pct.toFixed(2)}%` }} />
       </div>
       <span className="w-11 text-right text-[11px] tabular-nums text-muted-foreground">
@@ -217,12 +208,9 @@ export function UsageSessionLink({
         title={`会话已删除：${title}（${id}）`}
         data-testid="usage-session-deleted"
       >
-        <span className="flex min-w-0 items-center gap-1.5">
+        <span className="flex min-w-0 items-center gap-2">
           <span className="block truncate text-[13px] text-muted-foreground">{title}</span>
-          <Badge
-            variant="outline"
-            className="h-4 shrink-0 rounded-md border-dashed px-1.5 text-[10px] font-normal text-muted-foreground"
-          >
+          <Badge variant="outline" className="shrink-0 border-dashed text-[10px] font-normal text-muted-foreground">
             已删除
           </Badge>
         </span>
@@ -266,12 +254,12 @@ export function UsageAgentCell({
     );
   const isMain = id === "main";
   return (
-    <div className="min-w-0 max-w-[160px] space-y-0.5">
-      <div className="flex items-center gap-1.5">
+    <div className="min-w-0 max-w-[160px] space-y-1">
+      <div className="flex items-center gap-2">
         {isMain ? (
           <Badge
             variant="outline"
-            className="h-4 shrink-0 rounded-md border-blue-500/25 bg-blue-500/10 px-1.5 text-[10px] font-normal text-blue-700 dark:text-blue-300"
+            className="shrink-0 border-blue-500/25 bg-blue-500/10 text-[10px] font-normal text-blue-700 dark:text-blue-300"
           >
             主 Agent
           </Badge>

@@ -73,15 +73,15 @@ export function ProjectSwitcher({ onNavigate }: { onNavigate?: () => void }) {
               >
                 {activeProject ? (
                   <span
-                    className="flex aspect-square size-8 shrink-0 items-center justify-center rounded-lg text-xs font-semibold text-white shadow-xs"
+                    className="flex size-avatar-md shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white shadow-xs"
                     style={{ backgroundColor: projectColorHex(activeProject.color) }}
                     aria-hidden="true"
                   >
                     {projectInitial(activeProject.name)}
                   </span>
                 ) : (
-                  <span className="flex aspect-square size-8 shrink-0 items-center justify-center rounded-lg bg-sidebar-primary text-sidebar-primary-foreground">
-                    <FolderKanban className="size-4" />
+                  <span className="flex size-avatar-md shrink-0 items-center justify-center rounded-full bg-sidebar-primary text-sidebar-primary-foreground">
+                    <FolderKanban className="size-icon" />
                   </span>
                 )}
                 <span className="grid min-w-0 flex-1 text-left text-sm leading-tight group-data-[collapsible=icon]:hidden">
@@ -90,7 +90,7 @@ export function ProjectSwitcher({ onNavigate }: { onNavigate?: () => void }) {
                   </span>
                   <span className="truncate font-medium">{triggerLabel}</span>
                 </span>
-                <ChevronsUpDown className="ml-auto size-4 shrink-0 text-muted-foreground group-data-[collapsible=icon]:hidden" />
+                <ChevronsUpDown className="ml-auto size-icon shrink-0 text-muted-foreground group-data-[collapsible=icon]:hidden" />
               </SidebarMenuButton>
             </DropdownMenuTrigger>
             <DropdownMenuContent side="right" align="start" sideOffset={8} className="w-64">
@@ -110,7 +110,7 @@ export function ProjectSwitcher({ onNavigate }: { onNavigate?: () => void }) {
                       className="gap-2"
                     >
                       <span
-                        className="flex size-5 shrink-0 items-center justify-center rounded text-[10px] font-semibold text-white"
+                        className="flex size-avatar-sm shrink-0 items-center justify-center rounded-full text-[10px] font-semibold text-white"
                         style={{ backgroundColor: projectColorHex(project.color) }}
                         aria-hidden="true"
                       >
@@ -120,7 +120,7 @@ export function ProjectSwitcher({ onNavigate }: { onNavigate?: () => void }) {
                       {project.is_default ? (
                         <span className="shrink-0 text-[10px] text-muted-foreground">默认</span>
                       ) : null}
-                      {isActive ? <Check className="size-4 shrink-0 text-primary" aria-hidden="true" /> : null}
+                      {isActive ? <Check className="size-icon shrink-0 text-primary" aria-hidden="true" /> : null}
                     </DropdownMenuItem>
                   );
                 })

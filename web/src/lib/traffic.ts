@@ -107,9 +107,8 @@ export interface TrafficListResponse {
   skipped?: number;
 }
 
-export interface TrafficListParams {
-  since?: number;
-  limit?: number;
+/** Server-side traffic filter params shared by `GET /api/traffic` and `/api/traffic/stream`. */
+export interface TrafficFilterParams {
   method?: string;
   /** Numeric HTTP status code only (never `2xx` or `failed` — status class filtering is client-side). */
   status?: number;
@@ -125,7 +124,43 @@ export interface TrafficListParams {
   owner?: string | null;
   /** Exact traffic source filter (`browser` | `agent` | `repeater`). */
   source?: string | null;
+}
+
+export interface TrafficListParams extends TrafficFilterParams {
+  since?: number;
+  limit?: number;
   signal?: AbortSignal;
+}
+
+/** Filter params accepted by `GET /api/traffic/stream`. */
+export type TrafficStreamParams = TrafficFilterParams;
+
+/**
+ * Append the shared traffic filter query params. Both the list snapshot and the SSE stream use
+ * this so their scoping semantics (`unassigned` precedence, trimming) can never drift apart.
+ */
+function appendTrafficFilterParams(search: URLSearchParams, params: TrafficFilterParams): void {
+  if (params.method?.trim()) search.set("method", params.method.trim());
+  if (params.status !== undefined && Number.isFinite(params.status)) search.set("status", String(params.status));
+  if (params.host?.trim()) search.set("host", params.host.trim());
+  if (params.q?.trim()) search.set("q", params.q.trim());
+  if (params.session_id?.trim()) search.set("session_id", params.session_id.trim());
+  const projectId = params.project_id?.trim();
+  if (params.unassigned || projectId === "unassigned") {
+    search.set("unassigned", "true");
+  } else if (projectId) {
+    search.set("project_id", projectId);
+  }
+  if (params.owner?.trim()) search.set("owner", params.owner.trim());
+  if (params.source?.trim()) search.set("source", params.source.trim());
+}
+
+/** Build the `/api/traffic/stream` URL with the shared filter query params. */
+export function trafficStreamUrl(params: TrafficStreamParams = {}): string {
+  const search = new URLSearchParams();
+  appendTrafficFilterParams(search, params);
+  const query = search.toString();
+  return query ? `/api/traffic/stream?${query}` : "/api/traffic/stream";
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -275,19 +310,7 @@ export async function fetchTraffic(params: TrafficListParams = {}): Promise<Traf
   const search = new URLSearchParams();
   if (params.since !== undefined && Number.isFinite(params.since)) search.set("since", String(params.since));
   if (params.limit !== undefined && Number.isFinite(params.limit)) search.set("limit", String(params.limit));
-  if (params.method?.trim()) search.set("method", params.method.trim());
-  if (params.status !== undefined && Number.isFinite(params.status)) search.set("status", String(params.status));
-  if (params.host?.trim()) search.set("host", params.host.trim());
-  if (params.q?.trim()) search.set("q", params.q.trim());
-  if (params.session_id?.trim()) search.set("session_id", params.session_id.trim());
-  const projectId = params.project_id?.trim();
-  if (params.unassigned || projectId === "unassigned") {
-    search.set("unassigned", "true");
-  } else if (projectId) {
-    search.set("project_id", projectId);
-  }
-  if (params.owner?.trim()) search.set("owner", params.owner.trim());
-  if (params.source?.trim()) search.set("source", params.source.trim());
+  appendTrafficFilterParams(search, params);
   const query = search.toString();
   const path = query ? `/api/traffic?${query}` : "/api/traffic";
 
@@ -317,9 +340,47 @@ export async function fetchTraffic(params: TrafficListParams = {}): Promise<Traf
   };
 }
 
-/** GET /api/traffic/{id} — throws ApiError(404) for unknown ids. */
-export async function fetchTrafficDetail(id: number, signal?: AbortSignal): Promise<TrafficDetail> {
-  const data = await requestJson<unknown>(`/api/traffic/${encodeURIComponent(String(id))}`, {
+/** Ownership scope for single-entry traffic calls (mirrors the backend query params). */
+export interface TrafficEntryScope {
+  /** Project the entry must belong to; `"unassigned"` selects entries without a project. */
+  project_id?: string | null;
+  /** Session the entry must belong to. */
+  session_id?: string | null;
+}
+
+/** Scope derived from an entry/detail the client already holds, so detail refetches stay inside it. */
+export function trafficEntryScope(entry: {
+  project_id?: string | null;
+  session_id?: string | null;
+}): TrafficEntryScope {
+  const projectId = entry.project_id?.trim();
+  if (projectId) return { project_id: projectId };
+  const sessionId = entry.session_id?.trim();
+  return sessionId ? { session_id: sessionId } : { project_id: "unassigned" };
+}
+
+function trafficScopeQuery(scope?: TrafficEntryScope): string {
+  const search = new URLSearchParams();
+  const projectId = scope?.project_id?.trim();
+  if (projectId === "unassigned") search.set("unassigned", "true");
+  else if (projectId) search.set("project_id", projectId);
+  const sessionId = scope?.session_id?.trim();
+  if (sessionId) search.set("session_id", sessionId);
+  const query = search.toString();
+  return query ? `?${query}` : "";
+}
+
+/**
+ * GET /api/traffic/{id} — throws ApiError(404) for unknown ids. With `scope` the backend also
+ * answers 404 for an entry outside that project/session (it never reveals that it exists).
+ */
+export async function fetchTrafficDetail(
+  id: number,
+  signal?: AbortSignal,
+  scope?: TrafficEntryScope,
+): Promise<TrafficDetail> {
+  const path = `/api/traffic/${encodeURIComponent(String(id))}${trafficScopeQuery(scope)}`;
+  const data = await requestJson<unknown>(path, {
     headers: { Accept: "application/json" },
     signal,
   });
@@ -328,14 +389,51 @@ export async function fetchTrafficDetail(id: number, signal?: AbortSignal): Prom
   return detail;
 }
 
-/** DELETE /api/traffic — clears all captured traffic entries. */
-export async function clearTraffic(signal?: AbortSignal): Promise<{ ok: boolean }> {
-  const data = await requestJson<{ ok?: unknown }>("/api/traffic", {
+export interface ClearTrafficParams {
+  /** Explicitly clear every captured entry (`?all=true`); takes precedence over scoped fields. */
+  all?: boolean;
+  /** Restrict deletion to one project (`?project_id=...`). */
+  projectId?: string | null;
+  /** Snake-case alias for {@link projectId} (mirrors the query param naming). */
+  project_id?: string | null;
+  /** Restrict deletion to one session (`?session_id=...`). */
+  sessionId?: string | null;
+  /** Snake-case alias for {@link sessionId}. */
+  session_id?: string | null;
+  signal?: AbortSignal;
+}
+
+export interface ClearTrafficResult {
+  ok: boolean;
+  /** Number of removed entries reported by the backend (`0` when omitted by older backends). */
+  deleted: number;
+}
+
+/**
+ * DELETE /api/traffic — requires an explicit scope (`all=true`, `project_id`, or `session_id`);
+ * the backend rejects an unscoped clear with 400.
+ */
+export async function clearTraffic(options: ClearTrafficParams = {}): Promise<ClearTrafficResult> {
+  const search = new URLSearchParams();
+  if (options.all) {
+    search.set("all", "true");
+  } else {
+    const projectId = (options.projectId ?? options.project_id)?.trim();
+    const sessionId = (options.sessionId ?? options.session_id)?.trim();
+    if (projectId && projectId !== "unassigned") search.set("project_id", projectId);
+    if (sessionId) search.set("session_id", sessionId);
+  }
+  const query = search.toString();
+  if (!query) {
+    throw new ApiError(400, "清空流量必须指定 projectId、sessionId 或 all=true");
+  }
+  const data = await requestJson<{ ok?: unknown; deleted?: unknown }>(`/api/traffic?${query}`, {
     method: "DELETE",
     headers: { Accept: "application/json" },
-    signal,
+    signal: options.signal,
   });
-  return { ok: Boolean(data?.ok ?? true) };
+  const deleted = typeof data?.deleted === "number" && Number.isFinite(data.deleted) ? data.deleted : 0;
+  return { ok: Boolean(data?.ok ?? true), deleted };
 }
 
 // ---------------------------------------------------------------------------
@@ -408,14 +506,21 @@ export async function replayTraffic(payload: TrafficReplayRequest, signal?: Abor
 
 export type TrafficExportFormat = "curl" | "python" | "har";
 
-/** `GET /api/traffic/{id}/export?format=curl|python|har` JSON endpoint URL. */
-export function trafficEntryExportUrl(id: number, format: TrafficExportFormat = "har"): string {
-  return `/api/traffic/${encodeURIComponent(String(id))}/export?format=${encodeURIComponent(format)}`;
+/**
+ * `GET /api/traffic/{id}/export?format=curl|python|har` JSON endpoint URL. Pass `scope` to keep
+ * the export inside the caller's project/session (the backend answers 404 outside it).
+ */
+export function trafficEntryExportUrl(
+  id: number,
+  format: TrafficExportFormat = "har",
+  scope?: TrafficEntryScope,
+): string {
+  return `/api/traffic/${encodeURIComponent(String(id))}/export?format=${encodeURIComponent(format)}${trafficScopeQuery(scope).replace(/^\?/, "&")}`;
 }
 
 /** Single-entry HAR export JSON endpoint URL (`{format, content}`). */
-export function trafficEntryHarDownloadUrl(id: number): string {
-  return trafficEntryExportUrl(id, "har");
+export function trafficEntryHarDownloadUrl(id: number, scope?: TrafficEntryScope): string {
+  return trafficEntryExportUrl(id, "har", scope);
 }
 
 /** GET /api/traffic/{id}/export?format=curl|python|har */
@@ -423,8 +528,9 @@ export async function fetchTrafficExport(
   id: number,
   format: TrafficExportFormat,
   signal?: AbortSignal,
+  scope?: TrafficEntryScope,
 ): Promise<{ format: string; content: string }> {
-  const data = await requestJson<{ format?: unknown; content?: unknown }>(trafficEntryExportUrl(id, format), {
+  const data = await requestJson<{ format?: unknown; content?: unknown }>(trafficEntryExportUrl(id, format, scope), {
     headers: { Accept: "application/json" },
     signal,
   });
@@ -548,14 +654,16 @@ export interface TrafficStreamHandlers {
 
 /**
  * Open `/api/traffic/stream` with native EventSource (same-origin GET, auto-reconnect handled by
- * the browser). Returns a disposer that closes the EventSource.
+ * the browser). Filter params are sent as query parameters so the server scopes live events and
+ * resync snapshots; omitting them keeps the legacy global stream. Returns a disposer that closes
+ * the EventSource.
  */
-export function openTrafficStream(handlers: TrafficStreamHandlers): () => void {
+export function openTrafficStream(handlers: TrafficStreamHandlers, params: TrafficStreamParams = {}): () => void {
   if (typeof EventSource === "undefined") {
     handlers.onError?.();
     return () => {};
   }
-  const source = new EventSource("/api/traffic/stream");
+  const source = new EventSource(trafficStreamUrl(params));
   const handleMessage = (event: MessageEvent<string>) => {
     if (typeof event.data !== "string") return;
     const parsed = parseTrafficStreamEvent(event.data);

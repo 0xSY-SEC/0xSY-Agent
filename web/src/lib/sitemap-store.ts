@@ -41,29 +41,47 @@ export const SITEMAP_COMPACT_BREAKPOINT = 640;
 const STORAGE_KEY = "rm_float_pos_v1";
 const PINNED_STORAGE_KEY = "rm_pinned_v1";
 const DEFAULT_SIZE: SitemapFloatSize = { w: 980, h: 680 };
+const VIEWPORT_MARGIN = 8;
 
 function clamp(n: number, min: number, max: number): number {
   if (max < min) return min;
   return Math.min(max, Math.max(min, n));
 }
 
+/** Snap down to the 4px grid without ever exceeding the input (keeps viewport bounds safe). */
+function snap4Down(n: number): number {
+  return Math.floor(n / 4) * 4;
+}
+
+/** Viewport-adaptive default floating size, snapped to the 4px grid. */
+function defaultFloatSize(): SitemapFloatSize {
+  if (typeof window === "undefined") return DEFAULT_SIZE;
+  const min = minFloatSize();
+  const maxW = Math.max(min.w, snap4Down(window.innerWidth - 16));
+  const maxH = Math.max(min.h, snap4Down(window.innerHeight - 16));
+  return {
+    w: clamp(snap4Down(Math.min(DEFAULT_SIZE.w, window.innerWidth - 48)), min.w, maxW),
+    h: clamp(snap4Down(Math.min(DEFAULT_SIZE.h, window.innerHeight - 120)), min.h, maxH),
+  };
+}
+
 /** Minimum size never exceeds the viewport, so narrow phones get a near-fullscreen panel. */
 function minFloatSize(): SitemapFloatSize {
   if (typeof window === "undefined") return { w: SITEMAP_MIN_W, h: SITEMAP_MIN_H };
   return {
-    w: Math.min(SITEMAP_MIN_W, Math.max(280, window.innerWidth - 16)),
-    h: Math.min(SITEMAP_MIN_H, Math.max(240, window.innerHeight - 16)),
+    w: Math.min(SITEMAP_MIN_W, Math.max(280, snap4Down(window.innerWidth - 16))),
+    h: Math.min(SITEMAP_MIN_H, Math.max(240, snap4Down(window.innerHeight - 16))),
   };
 }
 
 function clampSize(size: SitemapFloatSize): SitemapFloatSize {
   if (typeof window === "undefined") return { w: Math.round(size.w), h: Math.round(size.h) };
   const min = minFloatSize();
-  const maxW = Math.max(min.w, window.innerWidth - 16);
-  const maxH = Math.max(min.h, window.innerHeight - 16);
+  const maxW = Math.max(min.w, snap4Down(window.innerWidth - 16));
+  const maxH = Math.max(min.h, snap4Down(window.innerHeight - 16));
   return {
-    w: Math.round(clamp(size.w, min.w, maxW)),
-    h: Math.round(clamp(size.h, min.h, maxH)),
+    w: clamp(Math.round(size.w / 4) * 4, min.w, maxW),
+    h: clamp(Math.round(size.h / 4) * 4, min.h, maxH),
   };
 }
 
@@ -95,7 +113,7 @@ function loadInitialState(): SitemapUiState {
     const size =
       sizeRaw && typeof sizeRaw.w === "number" && typeof sizeRaw.h === "number"
         ? clampSize({ w: sizeRaw.w, h: sizeRaw.h })
-        : clampSize(DEFAULT_SIZE);
+        : DEFAULT_SIZE;
     const posRaw = p.floatPos as Record<string, unknown> | undefined;
     const pos =
       posRaw &&
@@ -165,7 +183,15 @@ export function useSitemapUi(): SitemapUiState {
 }
 
 function openStatePatch(): Partial<SitemapUiState> {
-  const size = clampSize(state.floatSize);
+  // Compact viewports render a near-fullscreen sheet that ignores floatPos/floatSize; don't let
+  // opening there overwrite the saved desktop geometry.
+  if (typeof window !== "undefined" && window.innerWidth < SITEMAP_COMPACT_BREAKPOINT) {
+    return { floatingOpen: true, minimized: false };
+  }
+  // Treat the built-in default size as "not customized" so open adapts to the current viewport.
+  const customSize =
+    state.floatSize.w !== DEFAULT_SIZE.w || state.floatSize.h !== DEFAULT_SIZE.h ? state.floatSize : defaultFloatSize();
+  const size = clampSize(customSize);
   const pos = state.floatPos ? clampVisiblePos(state.floatPos, size) : defaultSitemapFloatPos(size);
   return { floatingOpen: true, minimized: false, floatSize: size, floatPos: pos };
 }
@@ -190,6 +216,23 @@ export const sitemapUiActions = {
     if (!Number.isFinite(size.w) || !Number.isFinite(size.h)) return;
     setState({ floatSize: clampSize(size) }, true);
   },
+  /** Update size and position atomically (used while resizing near the viewport edge). */
+  setFloatGeometry(size: SitemapFloatSize, pos: SitemapFloatPos | null): void {
+    if (!Number.isFinite(size.w) || !Number.isFinite(size.h)) return;
+    const nextSize = clampSize(size);
+    let nextPos = pos;
+    if (nextPos && Number.isFinite(nextPos.x) && Number.isFinite(nextPos.y)) {
+      nextPos = clampVisiblePos(nextPos, nextSize);
+    } else {
+      nextPos = state.floatPos ? clampVisiblePos(state.floatPos, nextSize) : null;
+    }
+    setState({ floatSize: nextSize, floatPos: nextPos }, true);
+  },
+  /** Restore the viewport-adaptive default size and center the floating workbench. */
+  resetFloatGeometry(): void {
+    const size = defaultFloatSize();
+    setState({ floatSize: size, floatPos: defaultSitemapFloatPos(size) }, true);
+  },
   ensureInViewport(): void {
     const size = clampSize(state.floatSize);
     let changed = size.w !== state.floatSize.w || size.h !== state.floatSize.h;
@@ -208,24 +251,24 @@ export const sitemapUiActions = {
   },
 };
 
-/** Clamp a floating window position so the whole panel stays on screen when it fits. */
+/** Clamp a floating window position so the whole panel stays on screen with an 8px margin. */
 function clampVisiblePos(pos: SitemapFloatPos, size: SitemapFloatSize): SitemapFloatPos {
   if (typeof window === "undefined") return pos;
-  const maxX = Math.max(8, window.innerWidth - size.w - 8);
-  const maxY = Math.max(8, window.innerHeight - size.h - 8);
+  const maxX = Math.max(VIEWPORT_MARGIN, window.innerWidth - size.w - VIEWPORT_MARGIN);
+  const maxY = Math.max(VIEWPORT_MARGIN, window.innerHeight - size.h - VIEWPORT_MARGIN);
   return {
-    x: Math.round(clamp(pos.x, 8, maxX)),
-    y: Math.round(clamp(pos.y, 8, maxY)),
+    x: Math.round(clamp(pos.x, VIEWPORT_MARGIN, maxX)),
+    y: Math.round(clamp(pos.y, VIEWPORT_MARGIN, maxY)),
   };
 }
 
 export function defaultSitemapFloatPos(size: SitemapFloatSize): SitemapFloatPos {
   if (typeof window === "undefined") return { x: 120, y: 80 };
-  const maxX = Math.max(8, window.innerWidth - size.w - 16);
-  const maxY = Math.max(8, window.innerHeight - size.h - 16);
+  const maxX = Math.max(VIEWPORT_MARGIN, window.innerWidth - size.w - VIEWPORT_MARGIN);
+  const maxY = Math.max(VIEWPORT_MARGIN, window.innerHeight - size.h - VIEWPORT_MARGIN);
   return {
-    x: Math.round(clamp(window.innerWidth - size.w - 24, 8, maxX)),
-    y: Math.round(clamp(60, 8, maxY)),
+    x: Math.round(clamp(Math.round((window.innerWidth - size.w) / 2), VIEWPORT_MARGIN, maxX)),
+    y: Math.round(clamp(Math.round((window.innerHeight - size.h) / 2) - 24, VIEWPORT_MARGIN, maxY)),
   };
 }
 

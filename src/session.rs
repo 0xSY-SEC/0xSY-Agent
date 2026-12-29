@@ -34,6 +34,171 @@ pub const SESSION_INDEX_FILE: &str = "index.json";
 pub const SESSION_TRANSCRIPT_EXT: &str = "jsonl";
 /// Suffix (after `<session_id>.`) of the session memory file.
 pub const SESSION_MEMORY_SUFFIX: &str = "memory.md";
+/// Filename infix of pre-compaction archive transcripts (`<session_id>.precompact-<ts>.jsonl`).
+pub const PRECOMPACT_ARCHIVE_INFIX: &str = ".precompact-";
+
+/// Whether `name` is a pre-compaction archive transcript (`<session_id>.precompact-<ts>.jsonl`),
+/// not a live session transcript (`<id>.jsonl`). Directory scans that enumerate session ids
+/// must skip these so archives never appear as ghost sessions.
+pub fn is_precompact_archive_file_name(name: &str) -> bool {
+    name.contains(PRECOMPACT_ARCHIVE_INFIX) && name.ends_with(".jsonl")
+}
+
+/// Allocate a unique, non-existing pre-compaction archive path
+/// `<session_dir>/<session_id>.precompact-<millis>.jsonl` for `session_id`.
+pub fn precompact_archive_path(session_dir: &Path, session_id: &str) -> Result<PathBuf, SessionError> {
+    validate_session_id(session_id)?;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let base_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    let mut stamp = base_ms;
+    loop {
+        let candidate = session_dir.join(format!(
+            "{session_id}{PRECOMPACT_ARCHIVE_INFIX}{stamp}.{SESSION_TRANSCRIPT_EXT}"
+        ));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+        // Also mix the process-local sequence counter when two compactions land in the same ms.
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let next = base_ms.saturating_add(seq).saturating_add(1);
+        stamp = stamp.max(next);
+    }
+}
+
+/// Remove all `<session_id>.precompact-*.jsonl` archive files for `session_id` (session deletion).
+/// Returns the number of files removed. Individual file errors are logged and skipped.
+pub fn remove_precompact_archives(session_dir: &Path, session_id: &str) -> usize {
+    if validate_session_id(session_id).is_err() {
+        return 0;
+    }
+    let prefix = format!("{session_id}{PRECOMPACT_ARCHIVE_INFIX}");
+    let Ok(entries) = std::fs::read_dir(session_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&prefix) || !is_precompact_archive_file_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(path = %path.display(), %err, "failed to remove pre-compaction archive");
+            }
+        }
+    }
+    removed
+}
+
+/// Subdirectory under the session directory holding per-session persisted tool results
+/// (`<session_dir>/tool-results/<session_id>/...`). BUG-53.
+pub const TOOL_RESULTS_DIR_NAME: &str = "tool-results";
+/// Age after which abandoned per-session tool-result directories are swept on write.
+pub const STALE_TOOL_RESULTS_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Path `<session_dir>/tool-results/<session_id>` for a valid session id (`None` when the id
+/// is invalid/empty and could escape the session directory).
+pub fn session_tool_results_dir(session_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    validate_session_id(session_id).ok()?;
+    Some(session_dir.join(TOOL_RESULTS_DIR_NAME).join(session_id))
+}
+
+fn count_regular_files(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => count += 1,
+            Ok(kind) if kind.is_dir() => count += count_regular_files(&path),
+            _ => {}
+        }
+    }
+    count
+}
+
+fn newest_mtime_in_dir(dir: &Path) -> Option<SystemTime> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut newest: Option<SystemTime> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let meta = entry.metadata().ok()?;
+        let candidate = if meta.is_dir() {
+            newest_mtime_in_dir(&path).unwrap_or_else(|| meta.modified().unwrap_or(UNIX_EPOCH))
+        } else {
+            meta.modified().unwrap_or(UNIX_EPOCH)
+        };
+        newest = Some(match newest {
+            Some(prev) => prev.max(candidate),
+            None => candidate,
+        });
+    }
+    newest
+}
+
+/// Remove all persisted tool results for `session_id` (`<session_dir>/tool-results/<session_id>`)
+/// when a session is deleted. Returns the number of files removed; missing directories and
+/// invalid ids are ignored. Call from session deletion (`src/web/api.rs::delete_session_core`)
+/// next to `remove_precompact_archives`.
+pub fn remove_session_tool_results(session_dir: &Path, session_id: &str) -> usize {
+    let Some(dir) = session_tool_results_dir(session_dir, session_id) else {
+        return 0;
+    };
+    let files = count_regular_files(&dir);
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => files,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(err) => {
+            tracing::warn!(path = %dir.display(), %err, "failed to remove session tool results");
+            0
+        }
+    }
+}
+
+/// TTL sweep for abandoned per-session tool-result directories under
+/// `<session_dir>/tool-results/`: removes directories whose newest file is at least `max_age`
+/// old. Returns the number of files removed. Best-effort; errors are logged and skipped.
+pub fn prune_stale_tool_results(session_dir: &Path, max_age: Duration) -> usize {
+    let root = session_dir.join(TOOL_RESULTS_DIR_NAME);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_dir() {
+            continue;
+        }
+        let newest = newest_mtime_in_dir(&path)
+            .unwrap_or_else(|| meta.modified().unwrap_or(UNIX_EPOCH));
+        let age = now.duration_since(newest).unwrap_or_default();
+        if age < max_age {
+            continue;
+        }
+        let count = count_regular_files(&path);
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => removed += count.max(1),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(path = %path.display(), %err, "failed to prune stale tool results");
+            }
+        }
+    }
+    removed
+}
 
 /// Default directory for session files: `~/.0xsy/sessions` (honoring `OXSY_HOME`), or a
 /// temp directory when no home directory can be determined.
@@ -155,7 +320,19 @@ pub fn save_session(
         path: session_dir.to_path_buf(),
         source,
     })?;
+    let path = transcript_path(session_dir, session_id)?;
+    save_transcript_to_path(&path, messages)
+}
 
+/// Atomically write `messages` as a JSONL transcript to an explicit `path` (used for
+/// pre-compaction archive snapshots as well as `<session_id>.jsonl`).
+pub fn save_transcript_to_path(path: &Path, messages: &[MessageParam]) -> Result<(), SessionError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| SessionError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
     let mut content = String::new();
     for message in messages {
         let line = serde_json::to_string(message)
@@ -163,9 +340,8 @@ pub fn save_session(
         content.push_str(&line);
         content.push('\n');
     }
-    let path = transcript_path(session_dir, session_id)?;
-    write_atomic(&path, content.as_bytes()).map_err(|source| SessionError::Io {
-        path: path.clone(),
+    write_atomic(path, content.as_bytes()).map_err(|source| SessionError::Io {
+        path: path.to_path_buf(),
         source,
     })
 }
@@ -376,6 +552,9 @@ pub fn session_looks_deleted(session_dir: &Path, session_id: &str) -> bool {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == SESSION_INDEX_FILE || name == "projects.json" {
             return true;
+        }
+        if is_precompact_archive_file_name(&name) {
+            continue;
         }
         if name.ends_with(".meta.json")
             || name.ends_with(&format!(".{SESSION_TRANSCRIPT_EXT}"))
@@ -861,5 +1040,89 @@ mod tests {
             "2025-01-01 01:01:01 UTC"
         );
         assert_eq!(utc_timestamp(UNIX_EPOCH), "1970-01-01 00:00:00 UTC");
+    }
+
+    #[test]
+    fn precompact_archives_are_distinct_excluded_from_ids_and_cleaned_per_session() {
+        let dir = std::env::temp_dir().join(format!("oxsy-precompact-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sessions = dir.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        let sid = "sess-arch-1";
+        let other_sid = "sess-arch-2";
+        let original = vec![
+            MessageParam::user("exact payload: A=123456"),
+            MessageParam::assistant("working on it"),
+        ];
+        save_session(&sessions, sid, &original).unwrap();
+        save_session(&sessions, other_sid, &original).unwrap();
+
+        let p1 = precompact_archive_path(&sessions, sid).unwrap();
+        assert!(p1.to_string_lossy().contains(".precompact-"), "{}", p1.display());
+        save_transcript_to_path(&p1, &original).unwrap();
+        let p2 = precompact_archive_path(&sessions, sid).unwrap();
+        assert_ne!(p1, p2, "archive paths must be unique");
+        save_transcript_to_path(&p2, &original).unwrap();
+
+        // Archive file names are flagged so session-id directory scans skip them.
+        assert!(is_precompact_archive_file_name(
+            p1.file_name().unwrap().to_str().unwrap()
+        ));
+        assert!(!is_precompact_archive_file_name("sess-arch-1.jsonl"));
+        assert!(!is_precompact_archive_file_name("sess-arch-1.meta.json"));
+
+        // Other session's archives and live transcripts survive targeted cleanup.
+        let other_archive = precompact_archive_path(&sessions, other_sid).unwrap();
+        save_transcript_to_path(&other_archive, &original).unwrap();
+
+        let removed = remove_precompact_archives(&sessions, sid);
+        assert_eq!(removed, 2, "both archives for sid removed");
+        assert!(!p1.exists() && !p2.exists());
+        assert!(transcript_path(&sessions, sid).unwrap().exists());
+        assert!(transcript_path(&sessions, other_sid).unwrap().exists());
+        assert!(other_archive.exists(), "other session's archive untouched");
+
+        // Live transcript itself was never the archive and stays intact.
+        let loaded = load_session(&sessions, sid).unwrap();
+        assert_eq!(loaded.len(), original.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_tool_results_are_per_session_removed_and_ttl_pruned() {
+        let dir = std::env::temp_dir().join(format!("oxsy-toolres-test-{}", uuid::Uuid::new_v4()));
+        let sessions = dir.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        let a = session_tool_results_dir(&sessions, "sess-a").unwrap();
+        let b = session_tool_results_dir(&sessions, "sess-b").unwrap();
+        assert_eq!(a, sessions.join("tool-results").join("sess-a"));
+        assert!(session_tool_results_dir(&sessions, "../escape").is_none());
+        assert!(session_tool_results_dir(&sessions, "").is_none());
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("1.txt"), "sensitive result").unwrap();
+        std::fs::write(a.join("2.txt"), "another").unwrap();
+        std::fs::write(b.join("keep.txt"), "other session").unwrap();
+
+        // Deleting session A removes only its directory/files; B and invalid ids are untouched.
+        assert_eq!(remove_session_tool_results(&sessions, "sess-a"), 2);
+        assert!(!a.exists());
+        assert!(b.join("keep.txt").exists());
+        assert_eq!(remove_session_tool_results(&sessions, "sess-a"), 0, "idempotent");
+        assert_eq!(remove_session_tool_results(&sessions, "../bad"), 0);
+
+        // TTL sweep: a huge max_age keeps fresh dirs, a zero max_age prunes them.
+        assert_eq!(prune_stale_tool_results(&sessions, Duration::from_secs(86_400)), 0);
+        assert!(b.join("keep.txt").exists());
+        assert_eq!(prune_stale_tool_results(&sessions, Duration::from_secs(0)), 1);
+        assert!(!b.exists());
+        // Root directory with no subdirs/pruned dirs is a harmless no-op.
+        assert_eq!(prune_stale_tool_results(&sessions, Duration::from_secs(0)), 0);
+        assert_eq!(prune_stale_tool_results(&dir.join("missing"), Duration::from_secs(0)), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -16,7 +16,7 @@ import { modelSourceLabel, reasoningLabel } from "@/lib/models";
 import { cn } from "@/lib/utils";
 
 const triggerClass =
-  "inline-flex h-7 max-w-full items-center gap-1.5 rounded-lg border border-transparent px-2 text-xs outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50";
+  "inline-flex h-control-sm max-w-full items-center gap-2 rounded-sm border border-transparent px-2 text-xs outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50";
 
 /** Compact model + reasoning-effort selectors shown at the top of the chat composer. */
 export function ModelControls({ disabled = false }: { disabled?: boolean }) {
@@ -33,7 +33,7 @@ export function ModelControls({ disabled = false }: { disabled?: boolean }) {
   const singleLevel = levels.length <= 1;
 
   return (
-    <div className="flex min-w-0 flex-wrap items-center gap-0.5">
+    <div className="flex min-w-0 flex-wrap items-center gap-1">
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <button
@@ -43,21 +43,21 @@ export function ModelControls({ disabled = false }: { disabled?: boolean }) {
             title={triggerTitle}
             className={cn(triggerClass, "min-w-0 text-foreground/85")}
           >
-            <Cpu className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+            <Cpu className="size-icon shrink-0 text-muted-foreground" aria-hidden="true" />
             <span className="min-w-0 truncate font-medium">
               {modelLabel}
               {sourceLabel ? <span className="font-normal text-muted-foreground"> · {sourceLabel}</span> : null}
             </span>
-            <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+            <ChevronDown className="size-icon shrink-0 text-muted-foreground" aria-hidden="true" />
           </button>
         </DropdownMenuTrigger>
         <DropdownMenuContent
           side="top"
           align="start"
           sideOffset={6}
-          className="scrollbar-thin max-h-80 w-96 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-lg"
+          className="scrollbar-thin max-h-80 w-96 max-w-[calc(100vw-2rem)] overflow-y-auto"
         >
-          <DropdownMenuLabel className="px-2 py-1.5 text-xs font-normal text-muted-foreground">
+          <DropdownMenuLabel className="px-2 py-2 text-xs font-normal text-muted-foreground">
             选择模型
           </DropdownMenuLabel>
           <DropdownMenuRadioGroup value={selectedModel} onValueChange={selectModel}>
@@ -74,7 +74,7 @@ export function ModelControls({ disabled = false }: { disabled?: boolean }) {
                   title={model.id}
                   className="items-start py-2 [&>span:first-child]:top-1/2 [&>span:first-child]:-translate-y-1/2"
                 >
-                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <div className="flex min-w-0 flex-1 flex-col gap-1">
                     <div className="flex min-w-0 items-baseline gap-1 text-sm leading-snug">
                       <span className="min-w-0 truncate font-medium" title={model.id}>
                         {displayName}
@@ -109,7 +109,7 @@ export function ModelControls({ disabled = false }: { disabled?: boolean }) {
           title="当前模型不支持调整推理等级"
           className={cn(triggerClass, "cursor-not-allowed text-muted-foreground")}
         >
-          <Brain className="size-3.5 shrink-0" aria-hidden="true" />
+          <Brain className="size-icon shrink-0" aria-hidden="true" />
           <span>推理：{effortLabel}</span>
         </button>
       ) : (
@@ -122,20 +122,20 @@ export function ModelControls({ disabled = false }: { disabled?: boolean }) {
               title={`推理等级：${effortLabel}`}
               className={cn(triggerClass, effortIsNone ? "text-muted-foreground" : "text-foreground/85")}
             >
-              <Brain className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <Brain className="size-icon shrink-0 text-muted-foreground" aria-hidden="true" />
               <span className="whitespace-nowrap">推理：{effortLabel}</span>
-              <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <ChevronDown className="size-icon shrink-0 text-muted-foreground" aria-hidden="true" />
             </button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent side="top" align="start" sideOffset={6} className="w-48 rounded-lg">
-            <DropdownMenuLabel className="px-2 py-1.5 text-xs font-normal text-muted-foreground">
+          <DropdownMenuContent side="top" align="start" sideOffset={6} className="w-48">
+            <DropdownMenuLabel className="px-2 py-2 text-xs font-normal text-muted-foreground">
               推理等级
             </DropdownMenuLabel>
             <DropdownMenuRadioGroup value={selectedEffort} onValueChange={selectEffort}>
               {levels.map((level) => (
-                <DropdownMenuRadioItem key={level} value={level} disabled={disabled}>
+                <DropdownMenuRadioItem key={level} value={level} disabled={disabled} className="justify-between">
                   <span>{reasoningLabel(level)}</span>
-                  <span className="ml-auto font-mono text-[10px] text-muted-foreground">{level}</span>
+                  <span className="font-mono text-[10px] text-muted-foreground">{level}</span>
                 </DropdownMenuRadioItem>
               ))}
             </DropdownMenuRadioGroup>
@@ -158,13 +158,9 @@ export function ChatModelBadges() {
   const effortLabel = reasoningLabel(selectedEffort);
 
   return (
-    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-      <Badge
-        variant="secondary"
-        className="h-5 max-w-[16rem] gap-1 rounded-md px-2 font-mono text-[11px] font-medium"
-        title={badgeTitle}
-      >
-        <Cpu className="size-3 shrink-0" aria-hidden="true" />
+    <div className="flex min-w-0 flex-wrap items-center gap-2">
+      <Badge variant="secondary" className="max-w-64 gap-1 px-2 font-mono text-[11px] font-medium" title={badgeTitle}>
+        <Cpu className="size-icon shrink-0" aria-hidden="true" />
         <span className="truncate">
           {shortModel}
           {sourceLabel ? ` · ${sourceLabel}` : ""}
@@ -173,12 +169,12 @@ export function ChatModelBadges() {
       <Badge
         variant="outline"
         className={cn(
-          "h-5 gap-1 rounded-md px-2 text-[11px]",
+          "text-[11px]",
           effortIsNone ? "font-normal text-muted-foreground" : "font-medium text-foreground",
         )}
         title={selectedEffort ? `推理等级：${selectedEffort}` : "推理等级"}
       >
-        <Brain className="size-3 shrink-0" aria-hidden="true" />
+        <Brain className="size-icon shrink-0" aria-hidden="true" />
         推理：{effortLabel}
       </Badge>
     </div>

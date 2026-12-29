@@ -157,13 +157,13 @@ export const ChatComposer = React.memo(function ChatComposer({
   };
 
   return (
-    <div className={cn("oxsy-composer-glow rounded-[20px]", running && "is-streaming")}>
+    <div className={cn("oxsy-composer-glow rounded-xl", running && "is-streaming")}>
       <form
         onSubmit={(event) => {
           event.preventDefault();
           submit();
         }}
-        className="rounded-[19px] bg-card transition-colors duration-150"
+        className="rounded-xl bg-card transition-colors duration-150"
       >
         <input
           ref={fileInputRef}
@@ -194,7 +194,7 @@ export const ChatComposer = React.memo(function ChatComposer({
                   data-filename={att.file.name}
                   title={isError ? att.error || "上传失败" : att.file.name}
                   className={cn(
-                    "group/att relative flex max-w-[210px] items-center gap-2 rounded-lg border bg-muted/30 p-1.5 pr-8 text-xs transition-colors",
+                    "group/att relative flex max-w-53 items-center gap-2 rounded-md border bg-muted/30 p-2 pr-8 text-xs transition-colors",
                     isError && "border-destructive/60 bg-destructive/5",
                   )}
                 >
@@ -203,26 +203,24 @@ export const ChatComposer = React.memo(function ChatComposer({
                     <img
                       src={att.previewUrl}
                       alt={att.file.name}
-                      className="size-12 shrink-0 rounded-md border bg-background object-cover"
+                      className="size-control-lg shrink-0 rounded-xs border bg-background object-cover"
                     />
                   ) : (
-                    <div className="flex size-12 shrink-0 items-center justify-center rounded-md border bg-background text-muted-foreground">
-                      <FileText className="size-5" aria-hidden="true" />
+                    <div className="flex size-control-lg shrink-0 items-center justify-center rounded-xs border bg-background text-muted-foreground">
+                      <FileText className="size-icon-md" aria-hidden="true" />
                     </div>
                   )}
-                  <div className="flex min-w-0 flex-col gap-0.5">
-                    <span className="max-w-[112px] truncate text-[11px] font-medium leading-tight">
-                      {att.file.name}
-                    </span>
+                  <div className="flex min-w-0 flex-col gap-1">
+                    <span className="max-w-28 truncate text-[11px] font-medium leading-tight">{att.file.name}</span>
                     <span className="flex items-center gap-1 text-[10px] leading-tight text-muted-foreground">
                       {isUploading ? (
                         <>
-                          <Loader2 className="size-2.5 animate-spin" aria-hidden="true" />
+                          <Loader2 className="size-icon shrink-0 animate-spin" aria-hidden="true" />
                           <span>上传中…</span>
                         </>
                       ) : isError ? (
                         <>
-                          <CircleAlert className="size-2.5 text-destructive" aria-hidden="true" />
+                          <CircleAlert className="size-icon shrink-0 text-destructive" aria-hidden="true" />
                           <span className="text-destructive">上传失败</span>
                         </>
                       ) : (
@@ -231,7 +229,10 @@ export const ChatComposer = React.memo(function ChatComposer({
                     </span>
                   </div>
                   {isUploading ? (
-                    <Loader2 className="absolute top-1 right-6 size-3 animate-spin text-primary" aria-label="上传中" />
+                    <Loader2
+                      className="absolute top-1 right-8 size-icon animate-spin text-primary"
+                      aria-label="上传中"
+                    />
                   ) : null}
                   <button
                     type="button"
@@ -239,9 +240,9 @@ export const ChatComposer = React.memo(function ChatComposer({
                     aria-label={`移除附件 ${att.file.name}`}
                     title="移除附件"
                     data-testid="remove-attachment"
-                    className="absolute top-0.5 right-0.5 flex size-6 items-center justify-center rounded-full bg-background/80 text-muted-foreground transition-colors after:absolute after:-inset-1.5 after:content-[''] hover:bg-accent hover:text-foreground"
+                    className="absolute top-1 right-1 flex size-control-xs items-center justify-center rounded-full bg-background/80 text-muted-foreground transition-colors after:absolute after:-inset-2 after:content-[''] hover:bg-accent hover:text-foreground"
                   >
-                    <X className="size-3.5" />
+                    <X className="size-icon" />
                   </button>
                 </div>
               );
@@ -249,7 +250,7 @@ export const ChatComposer = React.memo(function ChatComposer({
           </div>
         ) : null}
 
-        <div className="px-4 pt-3 pb-1">
+        <div className="px-3 pt-3 pb-1">
           <Textarea
             ref={textareaRef}
             rows={1}
@@ -260,12 +261,12 @@ export const ChatComposer = React.memo(function ChatComposer({
             disabled={isDisabled}
             placeholder={running ? "运行中：输入消息将排队发送，可立即打断…" : "给 0xSY Agent 发送消息…"}
             aria-label="消息输入框"
-            className="max-h-[200px] min-h-6 resize-none [field-sizing:fixed] border-0 bg-transparent px-0 py-0 text-[13.5px] leading-6 shadow-none focus-visible:border-transparent focus-visible:ring-0 disabled:opacity-60 dark:bg-transparent"
+            className="max-h-50 min-h-control-xs resize-none [field-sizing:fixed] border-0 bg-transparent px-0 py-0 text-[13.5px] leading-6 shadow-none focus-visible:border-transparent focus-visible:ring-0 disabled:opacity-60 dark:bg-transparent"
           />
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 pt-1 pb-2.5">
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-1 pb-3">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -277,7 +278,7 @@ export const ChatComposer = React.memo(function ChatComposer({
                   title="添加图片或文件（支持粘贴/拖拽）"
                   aria-label="添加图片或文件（支持粘贴/拖拽）"
                   data-testid="attach-file-button"
-                  className="size-8 shrink-0 rounded-full text-muted-foreground hover:text-foreground"
+                  className="shrink-0 rounded-full text-muted-foreground hover:text-foreground"
                 >
                   <Paperclip />
                 </Button>
@@ -299,7 +300,7 @@ export const ChatComposer = React.memo(function ChatComposer({
             ) : null}
           </div>
 
-          <div className="ml-auto flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             {contextTokens != null ? (
               <div className="hidden min-w-0 shrink-0 items-center pr-1 sm:block" data-testid="context-meter-slot">
                 <ContextMeter
@@ -320,15 +321,15 @@ export const ChatComposer = React.memo(function ChatComposer({
                       <Button
                         type="button"
                         variant="ghost"
-                        size="icon"
+                        size="icon-sm"
                         onClick={interrupt}
                         disabled={!canSend}
                         aria-label="立即打断并发送"
                         title="立即打断并发送"
                         data-testid="interrupt-send"
-                        className="size-8 rounded-full text-amber-600 transition-transform duration-150 hover:bg-amber-500/10 hover:text-amber-700 active:scale-90 dark:text-amber-400 dark:hover:text-amber-300"
+                        className="rounded-full text-amber-600 transition-transform duration-150 hover:bg-amber-500/10 hover:text-amber-700 active:scale-90 dark:text-amber-400 dark:hover:text-amber-300"
                       >
-                        <Zap className="size-4" />
+                        <Zap className="size-icon" />
                       </Button>
                     </TooltipTrigger>
                     <TooltipContent side="top">立即打断并发送：停止当前回复，用这条消息开始新一轮</TooltipContent>
@@ -336,38 +337,45 @@ export const ChatComposer = React.memo(function ChatComposer({
                 ) : null}
                 <Button
                   type="submit"
-                  size="icon"
+                  size="icon-sm"
                   disabled={!canSend}
                   aria-label="排队发送"
                   title="排队发送（Enter）"
                   data-testid="queue-send"
-                  className="size-8 rounded-full transition-transform duration-150 active:scale-90 disabled:bg-muted disabled:text-muted-foreground/50 disabled:opacity-100"
+                  className="rounded-full transition-transform duration-150 active:scale-90 disabled:bg-muted disabled:text-muted-foreground/50 disabled:opacity-100"
                 >
                   <ArrowUp />
                 </Button>
                 <Button
                   type="button"
                   variant="ghost"
-                  size="icon"
+                  size="icon-sm"
                   onClick={onStop}
-                  disabled={stopping}
+                  aria-busy={stopping || undefined}
                   aria-label={stopping ? "正在停止生成" : "停止生成"}
-                  title="停止生成"
+                  title={stopping ? "正在停止生成…（若长时间未响应，可再次点击请求停止）" : "停止生成"}
                   data-testid="stop-generating"
-                  className="size-8 rounded-full bg-destructive/10 text-destructive transition-transform duration-150 hover:bg-destructive/20 hover:text-destructive active:scale-90"
+                  className={cn(
+                    "rounded-full bg-destructive/10 text-destructive transition-transform duration-150 hover:bg-destructive/20 hover:text-destructive active:scale-90",
+                    stopping && "opacity-80",
+                  )}
                 >
-                  <Square className={cn("size-3.5 fill-current", stopping && "animate-pulse")} />
+                  {stopping ? (
+                    <Loader2 className="size-icon animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Square className="size-icon fill-current" aria-hidden="true" />
+                  )}
                 </Button>
               </>
             ) : (
               <Button
                 type="submit"
-                size="icon"
+                size="icon-sm"
                 disabled={!canSend}
                 aria-label="发送消息"
                 title="发送"
                 data-testid="send-button"
-                className="size-8 rounded-full transition-transform duration-150 active:scale-90 disabled:bg-muted disabled:text-muted-foreground/50 disabled:opacity-100"
+                className="rounded-full transition-transform duration-150 active:scale-90 disabled:bg-muted disabled:text-muted-foreground/50 disabled:opacity-100"
               >
                 <ArrowUp />
               </Button>

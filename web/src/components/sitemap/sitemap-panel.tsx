@@ -71,7 +71,7 @@ const SitemapCanvas = dynamic(() => import("./sitemap-canvas").then((mod) => mod
   ssr: false,
   loading: () => (
     <div className="flex h-full w-full items-center justify-center gap-2 text-xs text-muted-foreground">
-      <Loader2 className="size-4 animate-spin" />
+      <Loader2 className="size-icon shrink-0 animate-spin" />
       正在加载画布…
     </div>
   ),
@@ -157,7 +157,7 @@ function FilterChip(props: {
       title={props.title}
       onClick={props.onClick}
       className={cn(
-        "inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors",
+        "inline-flex h-control-sm shrink-0 items-center gap-1 rounded-sm border px-2 text-[11px] font-medium transition-colors",
         props.active
           ? (props.activeClassName ?? "border-primary/40 bg-primary/10 text-primary")
           : "border-border bg-background/60 text-muted-foreground hover:bg-muted/60 hover:text-foreground",
@@ -180,18 +180,22 @@ function PanelModeSwitch({
 }) {
   return (
     // biome-ignore lint/a11y/useSemanticElements: compact segmented toolbar control wrapping buttons
-    <div className="inline-flex items-center rounded-md border bg-muted/30 p-0.5" role="group" aria-label="路径图视图">
+    <div
+      className="inline-flex max-w-full flex-wrap items-center rounded-md border bg-muted/30 p-1"
+      role="group"
+      aria-label="路径图视图"
+    >
       <button
         type="button"
         aria-pressed={mode === "web"}
         data-testid="sitemap-panel-mode-web"
         onClick={() => onChange("web")}
         className={cn(
-          "inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium transition-colors",
+          "inline-flex h-control-xs items-center gap-1 rounded-sm px-1.5 text-[11px] font-medium transition-colors @sm:px-2",
           mode === "web" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
         )}
       >
-        <Waypoints className="size-3" aria-hidden="true" />
+        <Waypoints className="hidden size-icon @sm:block" aria-hidden="true" />
         网站路径
       </button>
       <button
@@ -200,16 +204,16 @@ function PanelModeSwitch({
         data-testid="sitemap-panel-mode-topology"
         onClick={() => onChange("topology")}
         className={cn(
-          "inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium transition-colors",
+          "inline-flex h-control-xs items-center gap-1 rounded-sm px-1.5 text-[11px] font-medium transition-colors @sm:px-2",
           mode === "topology"
             ? "bg-background text-foreground shadow-xs"
             : "text-muted-foreground hover:text-foreground",
         )}
       >
-        <Network className="size-3" aria-hidden="true" />
+        <Network className="hidden size-icon @sm:block" aria-hidden="true" />
         网络拓扑
         {topologyNodeCount > 0 ? (
-          <span className="rounded bg-muted px-1 text-[10px] tabular-nums opacity-80">{topologyNodeCount}</span>
+          <span className="rounded-full bg-muted px-2 text-[10px] tabular-nums opacity-80">{topologyNodeCount}</span>
         ) : null}
       </button>
       <button
@@ -218,11 +222,11 @@ function PanelModeSwitch({
         data-testid="sitemap-panel-mode-intel"
         onClick={() => onChange("intel")}
         className={cn(
-          "inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium transition-colors",
+          "inline-flex h-control-xs items-center gap-1 rounded-sm px-1.5 text-[11px] font-medium transition-colors @sm:px-2",
           mode === "intel" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
         )}
       >
-        <FileSearch className="size-3" aria-hidden="true" />
+        <FileSearch className="hidden size-icon @sm:block" aria-hidden="true" />
         JS 情报
       </button>
     </div>
@@ -263,8 +267,9 @@ function SitemapPanelInner(props: SitemapPanelProps) {
   const panelMode = panelModeState.sessionId === sessionId ? panelModeState.mode : "web";
   const modeSessionRef = React.useRef<string | null>(sessionId);
   const manualModeRef = React.useRef(false);
-  // Live network/attack topology for the current session: only keep the SSE stream open while the
-  // topology view is visible (a one-shot GET still provides the node count for auto-selection),
+  // Live network/attack topology for the current session: the shared topology store loads the
+  // lightweight `/topology` snapshot once per session (also providing the node count for
+  // auto-selection) and only keeps the SSE stream open while the topology view is visible,
   // avoiding a second long-lived SSE competing with the AI trace stream.
   const topologyState = useSessionTopology(sessionId, panelMode === "topology");
   const topologyNodeCount = topologyState.topology?.nodes.length ?? 0;
@@ -1229,8 +1234,8 @@ function SitemapPanelInner(props: SitemapPanelProps) {
     if (clearBusy) return;
     const scopedProjectId = filterProjectId ?? undefined;
     const confirmText = scopedProjectId
-      ? "确定清空当前项目的路线图索引数据吗？不会删除原始抓包记录，其它项目数据不受影响。"
-      : "确定清空全部项目的路线图索引数据吗？不会删除原始抓包记录。";
+      ? "确定清空当前项目的路径图索引数据吗？不会删除原始抓包记录，其它项目数据不受影响。"
+      : "确定清空全部项目的路径图索引数据吗？不会删除原始抓包记录。";
     if (!window.confirm(confirmText)) return;
     setClearBusy(true);
     try {
@@ -1269,14 +1274,14 @@ function SitemapPanelInner(props: SitemapPanelProps) {
 
   return (
     <div
-      className="flex min-h-0 flex-1 flex-col text-foreground"
+      className="flex min-h-0 min-w-0 flex-1 flex-col text-foreground"
       data-testid="sitemap-panel"
       data-embedded={embedded ? "true" : "false"}
     >
       {panelMode === "intel" ? (
         <>
           <div
-            className="flex shrink-0 flex-wrap items-center gap-1.5 border-b px-2.5 py-2"
+            className="flex shrink-0 flex-wrap items-center gap-2 border-b px-3 py-2"
             data-testid="sitemap-intel-topbar"
           >
             <PanelModeSwitch mode={panelMode} topologyNodeCount={topologyNodeCount} onChange={handleSelectPanelMode} />
@@ -1286,12 +1291,12 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                   type="button"
                   variant="ghost"
                   size="xs"
-                  className="h-7 gap-1 text-[11px] font-normal text-muted-foreground"
+                  className="h-control-sm gap-1 text-[11px] font-normal text-muted-foreground"
                   data-testid="sitemap-float-btn"
                   title="弹出为独立可拖动浮窗"
                   onClick={onRequestFloat}
                 >
-                  <PanelRightOpen className="size-3.5" />
+                  <PanelRightOpen className="size-icon" />
                   弹出浮窗
                 </Button>
               ) : null}
@@ -1300,12 +1305,12 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                   type="button"
                   variant="ghost"
                   size="xs"
-                  className="h-7 gap-1 text-[11px] font-normal text-muted-foreground"
+                  className="h-control-sm gap-1 text-[11px] font-normal text-muted-foreground"
                   data-testid="sitemap-dock-btn"
                   title="停靠到聊天右侧栏"
                   onClick={onRequestDock}
                 >
-                  <PanelRightClose className="size-3.5" />
+                  <PanelRightClose className="size-icon" />
                   停靠
                 </Button>
               ) : null}
@@ -1321,7 +1326,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
       ) : panelMode === "topology" ? (
         <>
           <div
-            className="flex shrink-0 flex-wrap items-center gap-1.5 border-b px-2.5 py-2"
+            className="flex shrink-0 flex-wrap items-center gap-2 border-b px-3 py-2"
             data-testid="sitemap-topology-topbar"
           >
             <PanelModeSwitch mode={panelMode} topologyNodeCount={topologyNodeCount} onChange={handleSelectPanelMode} />
@@ -1331,12 +1336,12 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                   type="button"
                   variant="ghost"
                   size="xs"
-                  className="h-7 gap-1 text-[11px] font-normal text-muted-foreground"
+                  className="h-control-sm gap-1 text-[11px] font-normal text-muted-foreground"
                   data-testid="sitemap-float-btn"
                   title="弹出为独立可拖动浮窗"
                   onClick={onRequestFloat}
                 >
-                  <PanelRightOpen className="size-3.5" />
+                  <PanelRightOpen className="size-icon" />
                   弹出浮窗
                 </Button>
               ) : null}
@@ -1345,12 +1350,12 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                   type="button"
                   variant="ghost"
                   size="xs"
-                  className="h-7 gap-1 text-[11px] font-normal text-muted-foreground"
+                  className="h-control-sm gap-1 text-[11px] font-normal text-muted-foreground"
                   data-testid="sitemap-dock-btn"
                   title="停靠到聊天右侧栏"
                   onClick={onRequestDock}
                 >
-                  <PanelRightClose className="size-3.5" />
+                  <PanelRightClose className="size-icon" />
                   停靠
                 </Button>
               ) : null}
@@ -1366,14 +1371,14 @@ function SitemapPanelInner(props: SitemapPanelProps) {
       ) : (
         <>
           {/* Toolbar */}
-          <div className="shrink-0 space-y-1.5 border-b px-2.5 py-2" data-testid="sitemap-toolbar">
-            <div className="flex flex-wrap items-center gap-1.5">
+          <div className="shrink-0 space-y-2 border-b px-3 py-2" data-testid="sitemap-toolbar">
+            <div className="flex flex-wrap items-center gap-2">
               <PanelModeSwitch
                 mode={panelMode}
                 topologyNodeCount={topologyNodeCount}
                 onChange={handleSelectPanelMode}
               />
-              <div className="inline-flex items-center rounded-md border bg-muted/30 p-0.5">
+              <div className="inline-flex items-center rounded-md border bg-muted/30 p-1">
                 <button
                   type="button"
                   disabled={!sessionId}
@@ -1381,12 +1386,12 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                   data-testid="sitemap-scope-session"
                   onClick={() => setScope("session")}
                   className={cn(
-                    "h-6 rounded px-2 text-[11px] font-medium transition-colors disabled:opacity-40",
+                    "h-control-xs rounded-sm px-2 text-[11px] font-medium transition-colors disabled:opacity-40",
                     scope === "session"
                       ? "bg-background text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground",
                   )}
-                  title={sessionId ? "只看当前会话产生的路线图" : "当前没有选中的会话"}
+                  title={sessionId ? "只看当前会话产生的路径图" : "当前没有选中的会话"}
                 >
                   当前会话
                 </button>
@@ -1396,7 +1401,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                   data-testid="sitemap-scope-all"
                   onClick={() => setScope("all")}
                   className={cn(
-                    "h-6 rounded px-2 text-[11px] font-medium transition-colors",
+                    "h-control-xs rounded-sm px-2 text-[11px] font-medium transition-colors",
                     scope === "all"
                       ? "bg-background text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground",
@@ -1408,7 +1413,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
 
               {/* biome-ignore lint/a11y/useSemanticElements: compact segmented toolbar control wrapping buttons */}
               <div
-                className="inline-flex items-center rounded-md border bg-muted/30 p-0.5"
+                className="inline-flex items-center rounded-md border bg-muted/30 p-1"
                 role="group"
                 aria-label="显示模式"
               >
@@ -1418,13 +1423,13 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                   data-testid="sitemap-mode-tree"
                   onClick={() => setDisplayMode("tree")}
                   className={cn(
-                    "inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
+                    "inline-flex h-control-xs items-center gap-1 rounded-sm px-2 text-[11px] font-medium transition-colors",
                     displayMode === "tree"
                       ? "bg-background text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground",
                   )}
                 >
-                  <ListTree className="size-3" />
+                  <ListTree className="size-icon" />
                   目录树
                 </button>
                 <button
@@ -1433,13 +1438,13 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                   data-testid="sitemap-mode-list"
                   onClick={() => setDisplayMode("list")}
                   className={cn(
-                    "inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
+                    "inline-flex h-control-xs items-center gap-1 rounded-sm px-2 text-[11px] font-medium transition-colors",
                     displayMode === "list"
                       ? "bg-background text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground",
                   )}
                 >
-                  <List className="size-3" />
+                  <List className="size-icon" />
                   路径列表
                 </button>
                 <button
@@ -1448,13 +1453,13 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                   data-testid="sitemap-mode-graph"
                   onClick={() => setDisplayMode("graph")}
                   className={cn(
-                    "inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
+                    "inline-flex h-control-xs items-center gap-1 rounded-sm px-2 text-[11px] font-medium transition-colors",
                     displayMode === "graph"
                       ? "bg-background text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground",
                   )}
                 >
-                  <Waypoints className="size-3" />
+                  <Waypoints className="size-icon" />
                   关系图
                 </button>
               </div>
@@ -1471,7 +1476,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                   setSelectedNodeIds([]);
                 }}
                 testId="sitemap-project-filter"
-                triggerClassName="h-7 w-[168px] text-[11px]"
+                triggerClassName="h-control-sm w-[168px] text-[11px]"
               />
 
               <select
@@ -1479,7 +1484,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                 onChange={(e) => setBrowserFilter(e.target.value)}
                 data-testid="sitemap-browser-select"
                 aria-label="筛选浏览器实例"
-                className="h-7 max-w-[150px] rounded-md border bg-background px-1.5 text-[11px] text-foreground outline-none focus-visible:border-ring"
+                className="h-control-sm max-w-[152px] rounded-sm border bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring"
               >
                 <option value="">全部浏览器</option>
                 {browsers.map((b) => {
@@ -1502,7 +1507,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                 data-testid="sitemap-category-select"
                 aria-label="按语义标签筛选"
                 title="按端点语义标签筛选（透传 category_tag 到 /api/sitemap/tree 与 /api/sitemap/children）"
-                className="h-7 max-w-[136px] rounded-md border bg-background px-1.5 text-[11px] text-foreground outline-none focus-visible:border-ring"
+                className="h-control-sm max-w-[136px] rounded-sm border bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring"
               >
                 <option value="all">全部语义</option>
                 {SITEMAP_CATEGORY_TAGS.map((tag) => (
@@ -1518,7 +1523,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                   onChange={(e) => setTreeSiteSel(e.target.value)}
                   data-testid="sitemap-tree-site-select"
                   aria-label="选择网站"
-                  className="h-7 max-w-[170px] rounded-md border bg-background px-1.5 text-[11px] text-foreground outline-none focus-visible:border-ring"
+                  className="h-control-sm max-w-[172px] rounded-sm border bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring"
                 >
                   {treeSites.map((site) => {
                     const origin = site.url || site.title || site.label;
@@ -1543,7 +1548,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
 
               {displayMode === "graph" ? (
                 <>
-                  <div className="inline-flex items-center rounded-md border bg-muted/30 p-0.5">
+                  <div className="inline-flex items-center rounded-md border bg-muted/30 p-1">
                     <button
                       type="button"
                       aria-pressed={view === "js"}
@@ -1556,7 +1561,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                         setFitSignal((s) => s + 1);
                       }}
                       className={cn(
-                        "h-6 rounded px-2 text-[11px] font-medium transition-colors",
+                        "h-control-xs rounded-sm px-2 text-[11px] font-medium transition-colors",
                         view === "js"
                           ? "bg-background text-foreground shadow-xs"
                           : "text-muted-foreground hover:text-foreground",
@@ -1576,7 +1581,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                         setFitSignal((s) => s + 1);
                       }}
                       className={cn(
-                        "h-6 rounded px-2 text-[11px] font-medium transition-colors",
+                        "h-control-xs rounded-sm px-2 text-[11px] font-medium transition-colors",
                         view === "paths"
                           ? "bg-background text-foreground shadow-xs"
                           : "text-muted-foreground hover:text-foreground",
@@ -1590,7 +1595,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                     type="button"
                     variant="outline"
                     size="xs"
-                    className="h-7 gap-1 text-[11px] font-normal"
+                    className="h-control-sm gap-1 text-[11px] font-normal"
                     data-testid="sitemap-direction-btn"
                     title="切换自动布局方向（左→右 / 上→下）"
                     onClick={() => {
@@ -1600,31 +1605,31 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                     }}
                   >
                     {direction === "LR" ? "左→右" : "上→下"}
-                    <ArrowLeftRight className="size-3" />
+                    <ArrowLeftRight className="size-icon" />
                   </Button>
                 </>
               ) : null}
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              <div className="relative w-40 min-w-[120px] flex-1 sm:max-w-52 sm:flex-none">
-                <Search className="pointer-events-none absolute top-1/2 left-2 size-3 -translate-y-1/2 text-muted-foreground" />
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative w-40 min-w-[120px] flex-1 @[560px]:max-w-52 @[560px]:flex-none">
+                <Search className="pointer-events-none absolute top-1/2 left-2 size-icon -translate-y-1/2 text-muted-foreground" />
                 <Input
                   value={searchInput}
                   onChange={(e) => setSearchInput(e.target.value)}
                   placeholder="筛选路径 / JS 名…"
                   data-testid="sitemap-search-input"
                   aria-label="筛选路径或 JS 名称"
-                  className="h-7 rounded-md pr-6 pl-6 text-[11px]"
+                  className="h-control-sm rounded-sm pr-8 pl-6 text-[11px]"
                 />
                 {searchInput ? (
                   <button
                     type="button"
                     aria-label="清空搜索"
-                    className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground"
+                    className="absolute top-1/2 right-2 flex size-control-xs -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
                     onClick={() => setSearchInput("")}
                   >
-                    <X className="size-3" />
+                    <X className="size-icon" />
                   </button>
                 ) : null}
               </div>
@@ -1662,24 +1667,24 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                 testId="sitemap-layer-ai-trace"
                 title="高亮显示 AI 工具调用实时触达的网站与接口路径"
                 activeClassName="border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                icon={<Sparkles className="size-3" />}
+                icon={<Sparkles className="size-icon shrink-0" />}
               >
                 AI 轨迹
               </FilterChip>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-2">
               {displayMode === "graph" && selectedRealNodes.length > 0 ? (
                 <Button
                   type="button"
                   size="xs"
-                  className="h-7 gap-1 text-[11px]"
+                  className="h-control-sm gap-1 text-[11px]"
                   disabled={batchBusy}
                   data-testid="sitemap-send-selected"
                   onClick={() => void handleSendSelected()}
                   title="将选中的节点（含来源代码与 URL）打包发给 AI 分析"
                 >
-                  {batchBusy ? <Loader2 className="size-3 animate-spin" /> : <Send className="size-3" />}
+                  {batchBusy ? <Loader2 className="size-icon animate-spin" /> : <Send className="size-icon" />}
                   发给 AI（{selectedRealNodes.length}）
                 </Button>
               ) : null}
@@ -1690,49 +1695,49 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                     type="button"
                     variant="outline"
                     size="xs"
-                    className="h-7 gap-1 text-[11px] font-normal"
+                    className="h-control-sm gap-1 text-[11px] font-normal"
                     data-testid="sitemap-reset-layout"
                     title="清空手动摆放位置并重新自动布局"
                     onClick={handleResetLayout}
                   >
-                    <RotateCcw className="size-3" />
+                    <RotateCcw className="size-icon" />
                     重置布局
                   </Button>
                   <Button
                     type="button"
                     variant="outline"
                     size="xs"
-                    className="h-7 gap-1 text-[11px] font-normal"
+                    className="h-control-sm gap-1 text-[11px] font-normal"
                     data-testid="sitemap-expand-sites"
                     title={
                       view === "paths"
-                        ? "展开所有浏览器和网站，把提取出的路径直接放进路线图"
+                        ? "展开所有浏览器和网站，把提取出的路径直接放进路径图"
                         : "展开所有浏览器和网站，显示全部 JS 节点（点击 JS 右上角按钮展开其路径）"
                     }
                     disabled={!hasExpandableSites}
                     onClick={handleExpandSites}
                   >
-                    <ChevronsUp className="size-3" />
+                    <ChevronsUp className="size-icon" />
                     {view === "paths" ? "展开路径" : "展开网站"}
                   </Button>
                   <Button
                     type="button"
                     variant="outline"
                     size="xs"
-                    className="h-7 gap-1 text-[11px] font-normal"
+                    className="h-control-sm gap-1 text-[11px] font-normal"
                     data-testid="sitemap-collapse-all"
                     title="收起所有已展开节点，只保留浏览器根节点"
                     disabled={!anyExpanded}
                     onClick={handleCollapseAll}
                   >
-                    <ChevronsDown className="size-3" />
+                    <ChevronsDown className="size-icon" />
                     收起全部
                   </Button>
                   <Button
                     type="button"
                     variant="ghost"
                     size="xs"
-                    className="h-7 px-1.5 text-muted-foreground"
+                    className="h-control-sm px-2 text-muted-foreground"
                     data-testid="sitemap-fit-view"
                     title="适配视图"
                     aria-label="适配视图"
@@ -1741,7 +1746,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                       setFitSignal((s) => s + 1);
                     }}
                   >
-                    <Maximize2 className="size-3.5" />
+                    <Maximize2 className="size-icon" />
                   </Button>
                 </>
               ) : null}
@@ -1749,10 +1754,10 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                 type="button"
                 variant="ghost"
                 size="xs"
-                className="h-7 px-1.5 text-muted-foreground"
+                className="h-control-sm px-2 text-muted-foreground"
                 data-testid="sitemap-refresh-btn"
                 title={displayMode === "graph" ? "手动刷新统计数据与已展开的子节点" : "手动刷新站点统计与当前视图"}
-                aria-label="刷新路线图"
+                aria-label="刷新路径图"
                 disabled={manualBusy}
                 onClick={() => {
                   if (manualBusy) return;
@@ -1765,19 +1770,19 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                   }
                 }}
               >
-                <RefreshCw className={cn("size-3.5", (manualBusy || overviewLoading) && "animate-spin")} />
+                <RefreshCw className={cn("size-icon", (manualBusy || overviewLoading) && "animate-spin")} />
               </Button>
               <Button
                 type="button"
                 variant="ghost"
                 size="xs"
-                className="h-7 gap-1 px-1.5 text-[11px] font-normal text-muted-foreground hover:text-destructive"
+                className="h-control-sm gap-1 px-2 text-[11px] font-normal text-muted-foreground hover:text-destructive"
                 data-testid="sitemap-clear"
-                title="清空路线图索引数据（不删除抓包记录）"
+                title="清空路径图索引数据（不删除抓包记录）"
                 disabled={clearBusy}
                 onClick={() => void handleClear()}
               >
-                {clearBusy ? <Loader2 className="size-3 animate-spin" /> : <Trash2 className="size-3.5" />}
+                {clearBusy ? <Loader2 className="size-icon animate-spin" /> : <Trash2 className="size-icon" />}
                 清空图数据
               </Button>
 
@@ -1787,12 +1792,12 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                     type="button"
                     variant="ghost"
                     size="xs"
-                    className="h-7 gap-1 text-[11px] font-normal text-muted-foreground"
+                    className="h-control-sm gap-1 text-[11px] font-normal text-muted-foreground"
                     data-testid="sitemap-float-btn"
                     title="弹出为独立可拖动浮窗"
                     onClick={onRequestFloat}
                   >
-                    <PanelRightOpen className="size-3.5" />
+                    <PanelRightOpen className="size-icon" />
                     弹出浮窗
                   </Button>
                 ) : null}
@@ -1801,12 +1806,12 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                     type="button"
                     variant="ghost"
                     size="xs"
-                    className="h-7 gap-1 text-[11px] font-normal text-muted-foreground"
+                    className="h-control-sm gap-1 text-[11px] font-normal text-muted-foreground"
                     data-testid="sitemap-dock-btn"
                     title="停靠到聊天右侧栏"
                     onClick={onRequestDock}
                   >
-                    <PanelRightClose className="size-3.5" />
+                    <PanelRightClose className="size-icon" />
                     停靠
                   </Button>
                 ) : null}
@@ -1882,15 +1887,15 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                 />
 
                 {!overviewEnabled ? (
-                  <div className="pointer-events-none absolute top-3 left-3 z-10 max-w-md rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
-                    路径路线图采集当前未在后端启用，请在服务端开启后点击刷新。
+                  <div className="pointer-events-none absolute top-3 left-3 z-10 max-w-md rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+                    网站路径采集当前未在后端启用，请在服务端开启后点击刷新。
                   </div>
                 ) : null}
 
                 {overviewLoading && browsers.length === 0 && !overviewError ? (
                   <div className="pointer-events-none absolute top-1/2 left-1/2 z-10 -translate-x-1/2 -translate-y-1/2">
                     <div className="flex items-center gap-2 rounded-full border bg-background/90 px-4 py-2 text-xs text-muted-foreground shadow">
-                      <Loader2 className="size-3.5 animate-spin" />
+                      <Loader2 className="size-icon shrink-0 animate-spin" />
                       正在加载路径图…
                     </div>
                   </div>
@@ -1898,8 +1903,8 @@ function SitemapPanelInner(props: SitemapPanelProps) {
 
                 {!overviewLoading && !overviewError && browsers.length === 0 ? (
                   <div className="pointer-events-none absolute top-1/2 left-1/2 z-10 w-80 -translate-x-1/2 -translate-y-1/2 px-4">
-                    <div className="flex flex-col items-center gap-2 rounded-2xl border bg-background/85 p-5 text-center shadow-sm backdrop-blur">
-                      <Waypoints className="size-7 text-sky-500" />
+                    <div className="flex flex-col items-center gap-2 rounded-lg border bg-background/85 p-5 text-center shadow-sm backdrop-blur">
+                      <Waypoints className="size-icon-lg shrink-0 text-sky-500" />
                       <p className="text-sm font-medium">暂无收录的路径节点</p>
                       <p className="text-xs leading-relaxed text-muted-foreground">
                         让 AI 用浏览器访问目标网站后，加载的 JS 与提取出的接口路径会自动出现在这张图上。
@@ -1912,7 +1917,7 @@ function SitemapPanelInner(props: SitemapPanelProps) {
 
             {overviewError ? (
               <div className="pointer-events-auto absolute top-1/2 left-1/2 z-10 w-72 -translate-x-1/2 -translate-y-1/2 space-y-2 rounded-xl border bg-background/95 p-4 text-center shadow-lg">
-                <p className="text-xs font-medium text-destructive">路线图加载失败</p>
+                <p className="text-xs font-medium text-destructive">路径图加载失败</p>
                 <p className="text-[11px] break-all text-muted-foreground">{overviewError}</p>
                 <Button type="button" size="sm" variant="outline" onClick={() => void loadOverview()}>
                   <RefreshCw />
@@ -1935,8 +1940,8 @@ function SitemapPanelInner(props: SitemapPanelProps) {
           </div>
 
           {/* Footer */}
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-2.5 py-1 text-[10px] text-muted-foreground">
-            <div className="flex flex-wrap items-center gap-1.5 font-mono">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-3 py-1 text-[10px] text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-2 font-mono">
               <span>
                 {browserFilter ? visibleBrowserCount : totals.browsers} 浏览器 · {totals.sites} 网站 ·{" "}
                 {totals.endpoints} 接口（隐藏 {totals.hidden}）
@@ -1948,15 +1953,15 @@ function SitemapPanelInner(props: SitemapPanelProps) {
                 <span className="inline-flex items-center gap-1" title="AI 工具轨迹监听状态">
                   <span
                     className={cn(
-                      "size-1.5 rounded-full",
+                      "size-2 rounded-full",
                       sessionId && aiTraceConnected ? "bg-amber-500" : "bg-muted-foreground/40",
                     )}
                   />
                   {sessionId ? (aiTraceConnected ? "AI 轨迹已连接" : "AI 轨迹连接中…") : "会话内开启 AI 轨迹"}
                 </span>
               ) : null}
-              <span className="hidden items-center gap-1 sm:inline-flex">
-                <GripVertical className="size-3" />
+              <span className="hidden items-center gap-1 @[560px]:inline-flex">
+                <GripVertical className="size-icon" />
                 {displayMode === "graph"
                   ? "点卡看详情 · Ctrl+点击多选 · 拖手柄引用"
                   : displayMode === "tree"

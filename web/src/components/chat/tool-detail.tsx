@@ -4,6 +4,7 @@ import { Check, Copy, Loader2 } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { parseAgentResult } from "@/lib/subagent";
 import { computeLineDiff } from "@/lib/tool-summary";
 import type { ToolItem } from "@/lib/types";
 import { cn, copyText } from "@/lib/utils";
@@ -35,17 +36,17 @@ export function CopyIconButton({ text, label }: { text: string; label: string })
     <Button
       type="button"
       variant="ghost"
-      size="icon-sm"
+      size="icon-xs"
       onClick={() => void handleCopy()}
       aria-label={label}
       title={label}
-      className="size-6 text-muted-foreground/70 hover:bg-muted/70 hover:text-foreground"
+      className="text-muted-foreground/70 hover:bg-muted/70 hover:text-foreground"
     >
       <IconSwap iconKey={copied ? "check" : "copy"}>
         {copied ? (
-          <Check className="size-3 text-soft-green" aria-hidden="true" />
+          <Check className="size-icon text-soft-green" aria-hidden="true" />
         ) : (
-          <Copy className="size-3" aria-hidden="true" />
+          <Copy className="size-icon" aria-hidden="true" />
         )}
       </IconSwap>
     </Button>
@@ -68,10 +69,10 @@ function BashDetail({ item, inputText }: { item: ToolItem; inputText: string }) 
   const hasResult = item.content !== undefined && item.content !== null;
   const isError = item.status === "error" || Boolean(item.isError);
   return (
-    <div className="space-y-1.5">
+    <div className="space-y-2">
       <div className="overflow-hidden rounded-md border border-border/50 bg-muted/25">
         {cmd ? (
-          <div className="flex items-start gap-1.5 px-3 py-2">
+          <div className="flex items-start gap-2 px-3 py-2">
             <span className="shrink-0 select-none font-mono text-xs text-muted-foreground/70">$</span>
             <pre className="min-w-0 flex-1 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-foreground/90">
               {cmd}
@@ -79,7 +80,7 @@ function BashDetail({ item, inputText }: { item: ToolItem; inputText: string }) 
             <CopyIconButton text={cmd} label="复制输入" />
           </div>
         ) : null}
-        <div className={cn("px-3 py-2.5", cmd && "border-t border-border/50")}>
+        <div className={cn("px-3 py-3", cmd && "border-t border-border/50")}>
           {hasResult ? (
             <pre
               className={cn(
@@ -90,10 +91,10 @@ function BashDetail({ item, inputText }: { item: ToolItem; inputText: string }) 
               {item.content || "（无输出）"}
             </pre>
           ) : (
-            <div className="flex items-center gap-2 py-0.5 text-xs text-muted-foreground/80" role="status">
+            <div className="flex items-center gap-2 py-1 text-xs text-muted-foreground/80" role="status">
               {item.status === "running" ? (
                 <>
-                  <Loader2 className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                  <Loader2 className="size-icon animate-spin motion-reduce:animate-none" aria-hidden="true" />
                   <span>命令执行中，等待输出…</span>
                 </>
               ) : (
@@ -105,10 +106,10 @@ function BashDetail({ item, inputText }: { item: ToolItem; inputText: string }) 
       </div>
       {extraKeys.length > 0 ? (
         <details className="text-[11px] text-muted-foreground">
-          <summary className="w-fit cursor-pointer select-none rounded px-1 py-0.5 hover:bg-muted/50 hover:text-foreground">
+          <summary className="w-fit cursor-pointer select-none rounded-sm px-2 py-1 hover:bg-muted/50 hover:text-foreground">
             其他参数（{extraKeys.length}）
           </summary>
-          <pre className="scrollbar-thin mt-1 max-h-48 overflow-auto rounded-md bg-code-surface p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all">
+          <pre className="scrollbar-thin mt-1 max-h-48 overflow-auto rounded-md bg-code-surface p-3 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all">
             {inputText}
           </pre>
         </details>
@@ -129,7 +130,7 @@ function DiffDetail({ item }: { item: ToolItem }) {
           <div
             key={line.key}
             className={cn(
-              "flex px-2.5 whitespace-pre-wrap break-all",
+              "flex px-3 whitespace-pre-wrap break-all",
               line.type === "add" && "bg-soft-green/12 text-soft-green",
               line.type === "del" && "bg-soft-red/12 text-soft-red",
               line.type === "same" && "text-muted-foreground/75",
@@ -143,7 +144,7 @@ function DiffDetail({ item }: { item: ToolItem }) {
         ))}
       </div>
       {diff.truncated ? (
-        <div className="border-t border-border/40 bg-muted/20 px-2.5 py-1 text-[10.5px] text-muted-foreground/70">
+        <div className="border-t border-border/40 bg-muted/20 px-3 py-1 text-[10.5px] text-muted-foreground/70">
           仅显示部分差异，完整内容请查看文件或原始参数
         </div>
       ) : null}
@@ -169,9 +170,9 @@ function GenericDetail({ item, inputText }: { item: ToolItem; inputText: string 
   const canGrid = entries.length > 0 && entries.length <= 10 && !hasComplex;
 
   return (
-    <div className="space-y-2.5">
+    <div className="space-y-3">
       {entries.length > 0 ? (
-        <section className="space-y-1.5">
+        <section className="space-y-2">
           <SectionLabel action={<CopyIconButton text={inputText} label="复制输入" />}>
             {isWriteContent ? "内容" : "参数"}
           </SectionLabel>
@@ -180,7 +181,7 @@ function GenericDetail({ item, inputText }: { item: ToolItem; inputText: string 
               {String(item.input.content)}
             </pre>
           ) : canGrid ? (
-            <dl className="grid grid-cols-[minmax(64px,auto)_1fr] gap-x-3 gap-y-1.5 rounded-md border border-border/50 bg-muted/20 px-3 py-2 text-xs">
+            <dl className="grid grid-cols-[minmax(64px,auto)_1fr] gap-x-3 gap-y-2 rounded-md border border-border/50 bg-muted/20 px-3 py-2 text-xs">
               {scalarEntries.map(([k, v]) => (
                 <React.Fragment key={k}>
                   <dt className="font-mono text-[11.5px] text-muted-foreground/75">{k}</dt>
@@ -198,7 +199,7 @@ function GenericDetail({ item, inputText }: { item: ToolItem; inputText: string 
         </section>
       ) : null}
 
-      <section className="space-y-1.5">
+      <section className="space-y-2">
         <SectionLabel action={hasResult ? <CopyIconButton text={item.content ?? ""} label="复制结果" /> : undefined}>
           {isError ? "错误" : "结果"}
         </SectionLabel>
@@ -215,7 +216,7 @@ function GenericDetail({ item, inputText }: { item: ToolItem; inputText: string 
           <div className="flex items-center gap-2 rounded-md bg-muted/20 px-3 py-2 text-xs text-muted-foreground/80">
             {item.status === "running" ? (
               <>
-                <Loader2 className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                <Loader2 className="size-icon animate-spin motion-reduce:animate-none" aria-hidden="true" />
                 <span>工具执行中，等待返回结果…</span>
               </>
             ) : (
@@ -242,13 +243,18 @@ export function ToolDetailBody({ item }: { item: ToolItem }) {
     item.input.old_string !== item.input.new_string;
 
   if (isBash) return <BashDetail item={item} inputText={inputText} />;
+  if (tool === "agent" && typeof item.content === "string" && item.content) {
+    // Unwrap `[Subagent report]` anti-forgery framing and strip `agentId:` / `<usage>` trailers.
+    const parsed = parseAgentResult(item.content);
+    return <GenericDetail item={{ ...item, content: parsed.body }} inputText={inputText} />;
+  }
   if (isEditDiff) {
     return (
-      <div className="space-y-2.5">
+      <div className="space-y-3">
         <SectionLabel action={<CopyIconButton text={inputText} label="复制输入" />}>变更</SectionLabel>
         <DiffDetail item={item} />
         {item.content !== undefined && item.content !== null ? (
-          <pre className="scrollbar-thin max-h-40 overflow-auto rounded-md bg-code-surface p-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap text-muted-foreground">
+          <pre className="scrollbar-thin max-h-40 overflow-auto rounded-md bg-code-surface p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-muted-foreground">
             {item.content}
           </pre>
         ) : null}

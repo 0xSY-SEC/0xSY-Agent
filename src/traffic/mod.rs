@@ -24,7 +24,7 @@ pub mod replay;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex as StdMutex, OnceLock, RwLock};
@@ -777,6 +777,14 @@ impl Default for TrafficFilter {
             owner: None,
             source: None,
         }
+    }
+}
+
+impl TrafficFilter {
+    /// Whether one summary matches this filter (exact same semantics as [`TrafficStore::query`]).
+    /// Used by the filtered traffic SSE stream to decide which live events to forward.
+    pub fn matches_summary(&self, summary: &TrafficSummary) -> bool {
+        CompiledTrafficFilter::compile(self).matches(summary)
     }
 }
 
@@ -2141,25 +2149,35 @@ impl TrafficStore {
         changed
     }
 
-    /// Physically delete every entry of `project_id` (`purge=true`). Publishes a reset sequence
-    /// (`clear` + `update` for every remaining entry) when anything was removed so live clients
-    /// drop purged entries without losing other projects. Returns the exact removed count.
-    pub fn remove_by_project(&self, project_id: &str) -> usize {
+    /// Physically delete every entry matching `project_id` and/or `session_id` (both applied
+    /// conjunctively when provided). Publishes a reset sequence (`clear` + `update` for every
+    /// remaining entry) when anything was removed so live clients refresh their list. Returns
+    /// the exact removed count (0 when neither scope is given).
+    pub fn remove_matching(&self, project_id: Option<&str>, session_id: Option<&str>) -> usize {
+        let project = project_id.map(str::trim).filter(|p| !p.is_empty());
+        let session = session_id.map(str::trim).filter(|s| !s.is_empty());
+        if project.is_none() && session.is_none() {
+            return 0;
+        }
         let (removed, remaining) = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let removed_keys: Vec<String> = guard
                 .entries
                 .iter()
-                .filter(|(_, e)| e.summary.project_id.as_deref() == Some(project_id))
+                .filter(|(_, e)| {
+                    project.is_none_or(|p| e.summary.project_id.as_deref() == Some(p))
+                        && session.is_none_or(|s| e.summary.session_id.as_deref() == Some(s))
+                })
                 .map(|(_, e)| e.summary.key.clone())
                 .collect();
             if removed_keys.is_empty() {
                 return 0;
             }
+            let removed_set: HashSet<&str> = removed_keys.iter().map(String::as_str).collect();
             let removed = removed_keys.len();
             guard
                 .entries
-                .retain(|(_, e)| e.summary.project_id.as_deref() != Some(project_id));
+                .retain(|(_, e)| !removed_set.contains(e.summary.key.as_str()));
             for key in &removed_keys {
                 guard.by_key.remove(key);
             }
@@ -2169,6 +2187,13 @@ impl TrafficStore {
         };
         self.emit_reset_events(remaining);
         removed
+    }
+
+    /// Physically delete every entry of `project_id` (`purge=true`). Publishes a reset sequence
+    /// (`clear` + `update` for every remaining entry) when anything was removed so live clients
+    /// drop purged entries without losing other projects. Returns the exact removed count.
+    pub fn remove_by_project(&self, project_id: &str) -> usize {
+        self.remove_matching(Some(project_id), None)
     }
 
     fn visible_summaries(guard: &StoreInner) -> Vec<TrafficSummary> {

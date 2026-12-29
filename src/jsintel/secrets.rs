@@ -96,9 +96,12 @@ fn line_at(newlines: &[usize], offset: usize) -> usize {
     newlines.partition_point(|&p| p < offset) + 1
 }
 
-/// Mask a secret value so that the raw value is never fully preserved.
+/// Mask a secret value so that the raw value is never fully preserved and short secrets
+/// never leak most of their characters.
 ///
-/// `chars().count() <= 8` → `"****"`; otherwise keep first 4 + `"****"` + last 4.
+/// Length tiers (characters): `<= 8` → `"****"`; `9..=12` → first 2 + `"****"` + last 2;
+/// `13..=16` → first 3 + `"****"` + last 3; `> 16` → first 4 + `"****"` + last 4. Every tier
+/// exposes fewer than half of the characters for lengths ≥ 9 (BUG-16).
 /// URL webhooks keep only scheme+host+path with `access_token=****` / `key=****`.
 pub fn mask_secret(raw: &str) -> String {
     let s = raw.trim();
@@ -133,11 +136,16 @@ pub fn mask_secret(raw: &str) -> String {
     if count <= 8 {
         return "****".to_string();
     }
-    let first: String = s.chars().take(4).collect();
+    let keep = match count {
+        9..=12 => 2,
+        13..=16 => 3,
+        _ => 4,
+    };
+    let first: String = s.chars().take(keep).collect();
     let tail: String = s
         .chars()
         .rev()
-        .take(4)
+        .take(keep)
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
@@ -399,6 +407,24 @@ const g = { password: "123456" };
         assert_eq!(mask_secret("short"), "****");
         assert_eq!(mask_secret("12345678"), "****");
         assert_eq!(mask_secret("LTAI1234567890abcd"), "LTAI****abcd");
+        // Bug-16: 9-12 char secrets expose only 2+2 characters (never most of the value).
+        let cases = [
+            ("123456789", "12****89", 4),
+            ("1234567890", "12****90", 4),
+            ("123456789012", "12****12", 4),
+            ("1234567890123", "123****123", 6),
+            ("1234567890123456", "123****456", 6),
+            ("12345678901234567", "1234****4567", 8),
+        ];
+        for (raw, expected, exposed) in cases {
+            let masked = mask_secret(raw);
+            assert_eq!(masked, expected, "raw len {}", raw.chars().count());
+            assert!(!masked.contains(raw));
+            let visible = masked.chars().filter(|c| *c != '*').count();
+            assert_eq!(visible, exposed);
+            assert!(visible * 2 < raw.chars().count(), "{raw} exposed {visible}");
+        }
+        assert_eq!(mask_secret("1234567890123456").len(), 10);
         let ding = mask_secret("https://oapi.dingtalk.com/robot/send?access_token=secret123456");
         assert!(ding.contains("access_token=****"), "{ding}");
         assert!(!ding.contains("secret123456"), "{ding}");

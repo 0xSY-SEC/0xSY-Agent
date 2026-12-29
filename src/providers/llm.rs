@@ -1077,6 +1077,57 @@ fn is_retryable_call_error(err: &CallError, reason: &str) -> bool {
     }
 }
 
+/// Whether an LLM error message indicates the prompt/context exceeded the model's context
+/// window (HTTP 400 `prompt is too long`, `context_length_exceeded`, `prompt_too_long`,
+/// `model_context_window_exceeded` stream error events, OpenAI `maximum context length`, ...).
+///
+/// Such 400s are not retryable *unmodified* (`is_retryable_call_error` returns `false`), but
+/// the agent loop can recover by locally truncating older history and retrying instead of
+/// letting the session permanently die. Timeout/cancellation strings such as `"context
+/// deadline exceeded"` never match.
+pub fn is_context_overflow_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("context canceled")
+        || lower.contains("context cancelled")
+        || lower.contains("context deadline exceeded")
+    {
+        return false;
+    }
+    const PHRASES: &[&str] = &[
+        "prompt is too long",
+        "prompt_too_long",
+        "context_length_exceeded",
+        "context window exceeded",
+        "context_window_exceeded",
+        "model_context_window_exceeded",
+        "context length exceeded",
+        "maximum context length",
+        "context limit exceeded",
+        "input is too long",
+        "input too long",
+        "input length exceeds",
+        "too many input tokens",
+        "exceeds the context window",
+        "exceed the context window",
+        "exceeds context window",
+        "exceed context window",
+        "exceeds the context length",
+        "exceed the context length",
+        "exceeds model context",
+        "reduce the length of the messages",
+        "reduce the length of your messages",
+    ];
+    if PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    let mentions_context = lower.contains("context window") || lower.contains("context length");
+    let mentions_limit = lower.contains("exceed")
+        || lower.contains("too long")
+        || lower.contains("too large")
+        || lower.contains("overflow");
+    mentions_context && mentions_limit
+}
+
 fn classify_stream_error(
     err: &StreamError,
     emitted_any_delta: bool,
@@ -2418,6 +2469,60 @@ mod tests {
             }
         });
         (format!("http://{addr}"), requests)
+    }
+
+    #[test]
+    fn context_overflow_error_patterns_and_exclusions() {
+        for msg in [
+            "API error: prompt is too long: 210000 tokens > 200000 maximum",
+            "OpenAI API HTTP 400 Bad Request: {\"error\":{\"message\":\"This model's maximum context length is 128000 tokens\",\"code\":\"context_length_exceeded\"}}",
+            "API error event in stream: model_context_window_exceeded",
+            "invalid_request_error: prompt_too_long",
+            "Input is too long for this model",
+            "Please reduce the length of the messages.",
+            "context window exceeded (limit 131072)",
+        ] {
+            assert!(is_context_overflow_error(msg), "should match overflow: {msg}");
+        }
+        for msg in [
+            "request timed out: context deadline exceeded",
+            "request could not be sent: context canceled",
+            "API error (HTTP 400): max_tokens must be a positive integer",
+            "API error (HTTP 400): invalid_request_error: tools[0] schema invalid",
+            "overloaded_error: service overloaded",
+            "context window",
+        ] {
+            assert!(!is_context_overflow_error(msg), "must not match overflow: {msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn http_400_prompt_too_long_is_not_blindly_retried_but_detected_for_recovery() {
+        let gateway = spawn_mock_gateway(vec![MockReply::Json {
+            status: 400,
+            body: error_body("invalid_request_error", "prompt is too long: 210000 tokens > 200000 maximum"),
+            retry_after: None,
+        }])
+        .await;
+        let mut cfg = retry_test_config(&gateway.base_url);
+        cfg.llm_max_retries = 3;
+        let (sleep, _) = instant_sleep();
+        let client = LlmClient::from_config_with_sleep(&cfg, sleep).unwrap();
+        let (result, _text, _notices) = collect_stream(&client, "hi").await;
+        let err = match result {
+            Ok(_) => panic!("400 prompt-too-long must fail the unmodified request"),
+            Err(err) => err,
+        };
+        assert!(
+            is_context_overflow_error(&err.message),
+            "provider error message must remain recognizable as context overflow: {}",
+            err.message
+        );
+        assert_eq!(
+            gateway.requests.lock().unwrap().len(),
+            1,
+            "400 must not be blindly retried with identical payload"
+        );
     }
 
     #[tokio::test]

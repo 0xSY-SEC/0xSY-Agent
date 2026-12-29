@@ -605,6 +605,14 @@ impl McpManager {
         self.read_servers().iter().any(|entry| entry.name == name)
     }
 
+    /// Stored (unexpanded) config for one server, if known.
+    pub fn server_config(&self, name: &str) -> Option<McpServerConfig> {
+        self.read_servers()
+            .iter()
+            .find(|entry| entry.name == name)
+            .map(|entry| entry.config.clone())
+    }
+
     /// `(name, state)` for every configured server, in registration order.
     pub fn servers(&self) -> Vec<(String, McpServerState)> {
         self.read_servers().iter().map(|entry| (entry.name.clone(), entry.legacy_state())).collect()
@@ -805,7 +813,7 @@ impl McpManager {
             .collect()
     }
 
-    async fn status_info_for(&self, name: &str) -> Result<McpServerStatusInfo, String> {
+    pub async fn status_info_for(&self, name: &str) -> Result<McpServerStatusInfo, String> {
         let prompts = self.core.prompts.read().await.get(name).cloned().unwrap_or_default();
         self.read_servers()
             .iter()
@@ -940,6 +948,175 @@ impl McpManager {
             }
         }
         self.status_info_for(name).await
+    }
+
+    /// Add a newly configured server to the runtime, connect it unless `config.disabled`, and
+    /// register its tools in `registry`. Config persistence is handled by the caller.
+    pub async fn add_server(
+        &self,
+        mut config: McpServerConfig,
+        registry: &ToolRegistry,
+    ) -> Result<McpServerStatusInfo, String> {
+        let name = config.name.trim().to_string();
+        if name.is_empty() {
+            return Err("MCP server name must not be empty".to_string());
+        }
+        config.name = name.clone();
+        {
+            let mut servers = self.write_servers();
+            if servers.iter().any(|entry| entry.name == name) {
+                return Err(format!("MCP server `{name}` already exists"));
+            }
+            servers.push(Self::placeholder_entry(&name, &config));
+            servers.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        self.apply_config_to_server(&name, config, registry).await?;
+        self.status_info_for(&name).await
+    }
+
+    /// Replace one existing server's config at runtime, close its old client, reconnect (unless
+    /// disabled), and update registered tools. Config persistence is handled by the caller.
+    pub async fn update_server(
+        &self,
+        name: &str,
+        mut config: McpServerConfig,
+        registry: &ToolRegistry,
+    ) -> Result<McpServerStatusInfo, String> {
+        if !self.has_server(name) {
+            return Err(format!("unknown MCP server `{name}`"));
+        }
+        config.name = name.to_string();
+        self.apply_config_to_server(name, config, registry).await?;
+        self.status_info_for(name).await
+    }
+
+    /// Remove a server from the runtime, close its client, unregister its tools and clear prompts.
+    /// Config persistence is handled by the caller.
+    pub async fn remove_server(&self, name: &str, registry: &ToolRegistry) -> Result<(), String> {
+        let old_client = {
+            let mut servers = self.write_servers();
+            let Some(pos) = servers.iter().position(|entry| entry.name == name) else {
+                return Err(format!("unknown MCP server `{name}`"));
+            };
+            let mut entry = servers.remove(pos);
+            entry.client.take()
+        };
+        if let Some(old) = old_client {
+            old.close().await;
+        }
+        registry.replace_mcp_server_tools(name, Vec::new());
+        self.core.prompts.write().await.remove(name);
+        Ok(())
+    }
+
+    fn placeholder_entry(name: &str, config: &McpServerConfig) -> ServerEntry {
+        ServerEntry {
+            name: name.to_string(),
+            config: config.clone(),
+            enabled: !config.disabled,
+            status: if config.disabled { "disabled".to_string() } else { "connecting".to_string() },
+            last_error: None,
+            latency_ms: None,
+            client: None,
+            tools: Vec::new(),
+            tool_infos: Vec::new(),
+            instructions: None,
+            has_resources: false,
+            consecutive_failures: 0,
+            last_seen_tools_version: 0,
+            last_seen_prompts_version: 0,
+            last_health_probe: None,
+            refreshing: Arc::new(AtomicBool::new(false)),
+            reconnecting: Arc::new(AtomicBool::new(false)),
+            last_reconnect_attempt: None,
+        }
+    }
+
+    /// Shared runtime apply for add/update: detach and close the old client outside locks, clear
+    /// tools/prompts, then connect the new config (unless disabled) and sync registry tools.
+    async fn apply_config_to_server(
+        &self,
+        name: &str,
+        config: McpServerConfig,
+        registry: &ToolRegistry,
+    ) -> Result<(), String> {
+        let (old_client, enabled) = {
+            let mut servers = self.write_servers();
+            let entry = servers
+                .iter_mut()
+                .find(|entry| entry.name == name)
+                .ok_or_else(|| format!("unknown MCP server `{name}`"))?;
+            let old_client = entry.client.take();
+            entry.config = config.clone();
+            entry.enabled = !config.disabled;
+            entry.tools.clear();
+            entry.tool_infos.clear();
+            entry.instructions = None;
+            entry.has_resources = false;
+            entry.consecutive_failures = 0;
+            entry.latency_ms = None;
+            entry.last_error = None;
+            entry.status = if config.disabled { "disabled".to_string() } else { "connecting".to_string() };
+            (old_client, entry.enabled)
+        };
+        if let Some(old) = old_client {
+            old.close().await;
+        }
+        registry.replace_mcp_server_tools(name, Vec::new());
+        self.core.prompts.write().await.remove(name);
+
+        if !enabled {
+            return Ok(());
+        }
+
+        match connect_data(name, &config, self.core.timeout_ms).await {
+            Ok(data) => {
+                let applied = {
+                    let mut servers = self.write_servers();
+                    if let Some(entry) = servers.iter_mut().find(|entry| entry.name == name) {
+                        if entry.enabled {
+                            entry.client = Some(Arc::clone(&data.client));
+                            entry.tools = data.tools;
+                            entry.tool_infos = data.tool_infos;
+                            entry.instructions = data.instructions;
+                            entry.has_resources = data.has_resources;
+                            entry.latency_ms = Some(data.latency_ms);
+                            entry.status = "connected".to_string();
+                            entry.last_error = None;
+                            entry.consecutive_failures = 0;
+                            entry.last_seen_tools_version = data.last_seen_tools_version;
+                            entry.last_seen_prompts_version = data.last_seen_prompts_version;
+                            entry.last_health_probe = Some(Instant::now());
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if applied {
+                    self.core.prompts.write().await.insert(name.to_string(), data.prompts);
+                    self.core.sync_server_tools(name, Some(registry));
+                }
+            }
+            Err(err) => {
+                {
+                    let mut servers = self.write_servers();
+                    if let Some(entry) = servers.iter_mut().find(|entry| entry.name == name) {
+                        if entry.enabled {
+                            entry.status = "failed".to_string();
+                            entry.client = None;
+                        }
+                        entry.last_error = Some(err.to_string());
+                        entry.tools.clear();
+                        entry.tool_infos.clear();
+                    }
+                }
+                registry.replace_mcp_server_tools(name, Vec::new());
+            }
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------

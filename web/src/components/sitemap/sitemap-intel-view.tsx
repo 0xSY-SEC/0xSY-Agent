@@ -127,17 +127,15 @@ function SectionHeader({
 }) {
   return (
     <div className="mb-2 flex flex-wrap items-start justify-between gap-2">
-      <div className="flex min-w-0 items-start gap-1.5">
-        <span className="mt-0.5 shrink-0 text-muted-foreground">{icon}</span>
+      <div className="flex min-w-0 items-start gap-2">
+        <span className="shrink-0 text-muted-foreground">{icon}</span>
         <div className="min-w-0">
           <h3 className="text-xs font-semibold tracking-tight">{title}</h3>
-          {description ? (
-            <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">{description}</p>
-          ) : null}
+          {description ? <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{description}</p> : null}
           <SourceMeta meta={meta ?? null} />
         </div>
       </div>
-      {right ? <div className="flex shrink-0 items-center gap-1.5">{right}</div> : null}
+      {right ? <div className="flex shrink-0 items-center gap-2">{right}</div> : null}
     </div>
   );
 }
@@ -152,8 +150,8 @@ function EmptyInline({ text }: { text: string }) {
 
 function ParseErrorNote({ meta }: { meta: JsIntelEntryMeta | null }) {
   return (
-    <div className="flex items-start gap-1.5 rounded-lg border border-destructive/30 bg-destructive/5 px-2.5 py-1.5 text-[11px] text-destructive">
-      <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
+    <div className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11px] text-destructive">
+      <CircleAlert className="size-icon shrink-0 icon-first-line" />
       <span className="min-w-0 break-all">黑板条目 {meta?.key ?? "intel"} 不是有效的 JSON 契约，已跳过解析。</span>
     </div>
   );
@@ -177,7 +175,7 @@ function TechStackSection({ bundle }: { bundle: JsIntelBundle }) {
   return (
     <section data-testid="sitemap-intel-tech">
       <SectionHeader
-        icon={<Cpu className="size-3.5" />}
+        icon={<Cpu className="size-icon shrink-0 icon-first-line" />}
         title="技术栈与指纹"
         description="来自 JS 源码与抓包响应头的框架 / 后端 / WAF / 组件识别（悬停徽章可看证据）。"
         meta={meta}
@@ -196,7 +194,7 @@ function TechStackSection({ bundle }: { bundle: JsIntelBundle }) {
                 <Card
                   key={group.key}
                   data-testid={`sitemap-intel-tech-${group.key}`}
-                  className="min-w-0 gap-2 rounded-xl py-2.5"
+                  className="min-w-0 gap-2 rounded-lg py-3"
                 >
                   <CardHeader className="px-3">
                     <CardTitle className="flex items-center justify-between gap-2 text-[11px] font-semibold">
@@ -223,7 +221,7 @@ function TechStackSection({ bundle }: { bundle: JsIntelBundle }) {
                               <Badge
                                 variant="secondary"
                                 title={title || label}
-                                className="max-w-full rounded-md bg-muted/70 text-[11px] font-normal"
+                                className="max-w-full rounded-full bg-muted/70 text-[11px] font-normal"
                               >
                                 <span className="truncate">{label}</span>
                               </Badge>
@@ -285,7 +283,7 @@ function SecretsSection({ bundle }: { bundle: JsIntelBundle }) {
   return (
     <section data-testid="sitemap-intel-secrets">
       <SectionHeader
-        icon={<KeyRound className="size-3.5" />}
+        icon={<KeyRound className="size-icon shrink-0 icon-first-line" />}
         title="凭据与配置线索 · 凭据候选"
         description="硬编码密钥 / 密码字段候选。黑板与界面只保留掩码值，原始密钥不会落盘或展示。"
         meta={meta}
@@ -304,11 +302,11 @@ function SecretsSection({ bundle }: { bundle: JsIntelBundle }) {
       ) : (
         <>
           {data.truncated ? <TruncatedNote text="凭据候选过多，黑板已截断（最多 50 条）。" /> : null}
-          <div className="mb-2 flex flex-wrap items-center gap-1.5">
+          <div className="mb-2 flex flex-wrap items-center gap-2">
             <Select value={kindFilter} onValueChange={setKindFilter}>
               <SelectTrigger
                 size="sm"
-                className="h-7 w-[150px] text-[11px]"
+                className="h-control-sm w-[152px] text-[11px]"
                 data-testid="sitemap-intel-secret-kind-filter"
                 aria-label="按凭据类型筛选"
               >
@@ -326,14 +324,14 @@ function SecretsSection({ bundle }: { bundle: JsIntelBundle }) {
               </SelectContent>
             </Select>
             <div className="relative min-w-[120px] flex-1 sm:max-w-[220px]">
-              <Search className="pointer-events-none absolute top-1/2 left-2 size-3 -translate-y-1/2 text-muted-foreground" />
+              <Search className="pointer-events-none absolute top-1/2 left-2 size-icon -translate-y-1/2 text-muted-foreground" />
               <Input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="搜索掩码 / 类型 / 文件…"
                 data-testid="sitemap-intel-secret-search"
                 aria-label="搜索凭据候选"
-                className="h-7 rounded-md pr-2 pl-6 text-[11px]"
+                className="h-control-sm rounded-sm pr-2 pl-6 text-[11px]"
               />
             </div>
           </div>
@@ -344,19 +342,19 @@ function SecretsSection({ bundle }: { bundle: JsIntelBundle }) {
               <Table className="w-full table-fixed text-[11px]">
                 <TableHeader>
                   <TableRow className="bg-muted/30 hover:bg-muted/30">
-                    <TableHead scope="col" className="h-7 w-[68px] px-1.5 text-[10px] sm:w-[96px]">
+                    <TableHead scope="col" className="h-control-sm w-[68px] px-2 text-[10px] sm:w-[96px]">
                       类型
                     </TableHead>
-                    <TableHead scope="col" className="h-7 w-[42px] px-1.5 text-[10px]">
+                    <TableHead scope="col" className="h-control-sm w-[44px] px-2 text-[10px]">
                       级别
                     </TableHead>
-                    <TableHead scope="col" className="h-7 px-1.5 text-[10px]">
+                    <TableHead scope="col" className="h-control-sm px-2 text-[10px]">
                       掩码值 / 片段
                     </TableHead>
-                    <TableHead scope="col" className="hidden h-7 w-[132px] px-1.5 text-[10px] sm:table-cell">
+                    <TableHead scope="col" className="hidden h-control-sm w-[132px] px-2 text-[10px] sm:table-cell">
                       来源
                     </TableHead>
-                    <TableHead scope="col" className="h-7 w-[62px] px-1.5 text-[10px] sm:w-[76px]">
+                    <TableHead scope="col" className="h-control-sm w-[64px] px-2 text-[10px] sm:w-[76px]">
                       操作
                     </TableHead>
                   </TableRow>
@@ -369,28 +367,28 @@ function SecretsSection({ bundle }: { bundle: JsIntelBundle }) {
                     const keyId = `${item.kind}|${item.masked_value}|${item.script_url}|${item.line}`;
                     return (
                       <TableRow key={keyId} data-testid="sitemap-intel-secret-row" className="align-top">
-                        <TableCell className="whitespace-normal px-1.5 py-1.5 align-top text-[11px]">
+                        <TableCell className="whitespace-normal px-2 py-2 align-top text-[11px]">
                           <span className="break-words">{kindLabel}</span>
                           {item.key_name ? (
                             <span
-                              className="mt-0.5 block truncate font-mono text-[9px] text-muted-foreground"
+                              className="mt-1 block truncate font-mono text-[9px] text-muted-foreground"
                               title={item.key_name}
                             >
                               {item.key_name}
                             </span>
                           ) : null}
                         </TableCell>
-                        <TableCell className="whitespace-normal px-1.5 py-1.5 align-top">
+                        <TableCell className="whitespace-normal px-2 py-2 align-top">
                           <Badge
                             variant={tier === "A" ? "default" : "outline"}
                             data-testid="sitemap-intel-secret-tier"
                             title={tier === "A" ? "A 级：高置信密钥格式" : "B 级：键值赋值线索"}
-                            className="rounded px-1 py-0 font-mono text-[10px]"
+                            className="rounded-full px-2 py-0 font-mono text-[10px]"
                           >
                             {tier}
                           </Badge>
                         </TableCell>
-                        <TableCell className="whitespace-normal px-1.5 py-1.5 align-top">
+                        <TableCell className="whitespace-normal px-2 py-2 align-top">
                           <code
                             className="block break-all font-mono text-[11px] leading-snug"
                             title={item.masked_value}
@@ -400,21 +398,21 @@ function SecretsSection({ bundle }: { bundle: JsIntelBundle }) {
                           </code>
                           {item.snippet ? (
                             <p
-                              className="mt-0.5 line-clamp-2 break-all font-mono text-[9px] leading-snug text-muted-foreground"
+                              className="mt-1 line-clamp-2 break-all font-mono text-[9px] leading-snug text-muted-foreground"
                               title={item.snippet}
                             >
                               {item.snippet}
                             </p>
                           ) : null}
                           <p
-                            className="mt-0.5 truncate font-mono text-[9px] text-muted-foreground sm:hidden"
+                            className="mt-1 truncate font-mono text-[9px] text-muted-foreground sm:hidden"
                             title={item.script_url || fileName}
                           >
                             {fileName}
                             {item.line > 0 ? `:${item.line}` : ""}
                           </p>
                         </TableCell>
-                        <TableCell className="hidden whitespace-normal px-1.5 py-1.5 align-top sm:table-cell">
+                        <TableCell className="hidden whitespace-normal px-2 py-2 align-top sm:table-cell">
                           <span
                             className="block truncate font-mono text-[10px] text-foreground"
                             title={item.script_url || fileName}
@@ -425,16 +423,16 @@ function SecretsSection({ bundle }: { bundle: JsIntelBundle }) {
                             <span className="font-mono text-[9px] text-muted-foreground">第 {item.line} 行</span>
                           ) : null}
                         </TableCell>
-                        <TableCell className="whitespace-normal px-1.5 py-1.5 align-top">
+                        <TableCell className="whitespace-normal px-2 py-2 align-top">
                           {hasTrafficLink(item) ? (
                             <AppLink
                               href={trafficEntryHref(item.traffic_id)}
                               data-testid={`sitemap-intel-secret-traffic-${item.traffic_id}`}
                               title={`在流量页定位并查看流量 #${item.traffic_id}`}
-                              className="inline-flex items-center gap-0.5 rounded border bg-background px-1 py-0.5 font-mono text-[10px] text-foreground transition-colors hover:bg-accent"
+                              className="inline-flex items-center gap-1 rounded-full border bg-background px-2 py-1 font-mono text-[10px] text-foreground transition-colors hover:bg-accent"
                             >
                               流量 #{item.traffic_id}
-                              <ExternalLink className="size-2.5" aria-hidden="true" />
+                              <ExternalLink className="size-icon shrink-0" aria-hidden="true" />
                             </AppLink>
                           ) : (
                             <span className="font-mono text-[10px] text-muted-foreground">
@@ -469,7 +467,7 @@ function ConfigSection({ bundle }: { bundle: JsIntelBundle }) {
   return (
     <section data-testid="sitemap-intel-config">
       <SectionHeader
-        icon={<Settings2 className="size-3.5" />}
+        icon={<Settings2 className="size-icon shrink-0 icon-first-line" />}
         title="配置对象与多环境"
         description="从 JS 提取的配置对象（已脱敏），含 baseURL / ApiUrl 等前后端拼接线索。"
         meta={meta}
@@ -484,7 +482,7 @@ function ConfigSection({ bundle }: { bundle: JsIntelBundle }) {
       ) : (
         <>
           {data.truncated ? <TruncatedNote text="配置对象过多，黑板已截断（最多 50 条）。" /> : null}
-          <div className="space-y-1.5">
+          <div className="space-y-2">
             {items.map((block) => {
               const keyId = `${block.key}|${block.script_url}`;
               const open = expandedKey === keyId;
@@ -496,7 +494,7 @@ function ConfigSection({ bundle }: { bundle: JsIntelBundle }) {
                     aria-expanded={open}
                     data-testid="sitemap-intel-config-toggle"
                     onClick={() => setOpenKey(open ? "" : keyId)}
-                    className="flex w-full items-center gap-1.5 px-2 py-1.5 text-left text-[11px] transition-colors hover:bg-muted/40"
+                    className="flex w-full items-center gap-2 px-2 py-2 text-left text-[11px] transition-colors hover:bg-muted/40"
                   >
                     <span className="min-w-0 flex-1 truncate font-mono font-medium text-foreground" title={block.key}>
                       {block.key}
@@ -512,11 +510,11 @@ function ConfigSection({ bundle }: { bundle: JsIntelBundle }) {
                     </span>
                   </button>
                   {open ? (
-                    <div className="min-w-0 border-t px-2 py-1.5">
+                    <div className="min-w-0 border-t px-2 py-2">
                       <p className="mb-1 truncate font-mono text-[9px] text-muted-foreground" title={block.script_url}>
                         来源：{block.script_url || "内联脚本"}
                       </p>
-                      <pre className="max-h-72 overflow-x-auto overflow-y-auto whitespace-pre rounded-md border bg-background/80 p-2 font-mono text-xs leading-relaxed">
+                      <pre className="max-h-72 overflow-x-auto overflow-y-auto whitespace-pre rounded-sm border bg-background/80 p-2 font-mono text-xs leading-relaxed">
                         {formatted || "（空配置）"}
                       </pre>
                     </div>
@@ -549,14 +547,14 @@ function SubdomainsSection({ bundle }: { bundle: JsIntelBundle }) {
   return (
     <section data-testid="sitemap-intel-subdomains">
       <SectionHeader
-        icon={<Globe className="size-3.5" />}
+        icon={<Globe className="size-icon shrink-0 icon-first-line" />}
         title="子域与 Scope 线索"
         description="JS 中出现的域名 / 多环境 URL；授权内标记来自会话或项目 Scope。"
         meta={meta}
         right={
           <label
             htmlFor="sitemap-intel-in-scope-switch"
-            className="flex cursor-pointer items-center gap-1.5 text-[10px] text-muted-foreground"
+            className="flex cursor-pointer items-center gap-2 text-[10px] text-muted-foreground"
           >
             <Switch
               id="sitemap-intel-in-scope-switch"
@@ -579,7 +577,7 @@ function SubdomainsSection({ bundle }: { bundle: JsIntelBundle }) {
       ) : (
         <>
           {data.truncated ? <TruncatedNote text="域名过多，黑板已截断部分条目。" /> : null}
-          <p className="mb-1.5 text-[10px] text-muted-foreground">
+          <p className="mb-2 text-[10px] text-muted-foreground">
             共 <span className="font-mono text-foreground">{domains.length}</span> 个域名，其中授权内{" "}
             <span className="font-mono text-foreground">{inScopeCount}</span> 个
             {onlyInScope && hiddenOutOfScope > 0 ? `（已隐藏 ${hiddenOutOfScope} 个 Scope 外域名）` : ""}
@@ -591,13 +589,13 @@ function SubdomainsSection({ bundle }: { bundle: JsIntelBundle }) {
               <Table className="w-full table-fixed text-[11px]">
                 <TableHeader>
                   <TableRow className="bg-muted/30 hover:bg-muted/30">
-                    <TableHead scope="col" className="h-7 px-1.5 text-[10px]">
+                    <TableHead scope="col" className="h-control-sm px-2 text-[10px]">
                       域名
                     </TableHead>
-                    <TableHead scope="col" className="h-7 w-[76px] px-1.5 text-[10px]">
+                    <TableHead scope="col" className="h-control-sm w-[76px] px-2 text-[10px]">
                       授权范围
                     </TableHead>
-                    <TableHead scope="col" className="hidden h-7 w-[128px] px-1.5 text-[10px] sm:table-cell">
+                    <TableHead scope="col" className="hidden h-control-sm w-[128px] px-2 text-[10px] sm:table-cell">
                       来源
                     </TableHead>
                   </TableRow>
@@ -605,28 +603,28 @@ function SubdomainsSection({ bundle }: { bundle: JsIntelBundle }) {
                 <TableBody>
                   {visible.map((domain) => (
                     <TableRow key={domain.host} data-testid="sitemap-intel-domain-row">
-                      <TableCell className="whitespace-normal px-1.5 py-1.5 align-top">
+                      <TableCell className="whitespace-normal px-2 py-2 align-top">
                         <span className="block break-all font-mono text-[11px]" title={domain.host}>
                           {domain.host}
                         </span>
                         {domain.url ? (
                           <span
-                            className="mt-0.5 block truncate font-mono text-[9px] text-muted-foreground"
+                            className="mt-1 block truncate font-mono text-[9px] text-muted-foreground"
                             title={domain.url}
                           >
                             {domain.url}
                           </span>
                         ) : null}
-                        <span className="mt-0.5 block truncate text-[9px] text-muted-foreground sm:hidden">
+                        <span className="mt-1 block truncate text-[9px] text-muted-foreground sm:hidden">
                           {domainSourceLabel(domain.source)} · {scriptFileName(domain.script_url)}
                         </span>
                       </TableCell>
-                      <TableCell className="whitespace-normal px-1.5 py-1.5 align-top">
+                      <TableCell className="whitespace-normal px-2 py-2 align-top">
                         <span className="inline-flex items-center gap-1 text-[10px]">
                           <span
                             aria-hidden="true"
                             className={cn(
-                              "size-1.5 shrink-0 rounded-full",
+                              "size-2 shrink-0 rounded-full",
                               domain.in_scope ? "bg-emerald-500" : "bg-muted-foreground/40",
                             )}
                           />
@@ -635,7 +633,7 @@ function SubdomainsSection({ bundle }: { bundle: JsIntelBundle }) {
                           </span>
                         </span>
                       </TableCell>
-                      <TableCell className="hidden whitespace-normal px-1.5 py-1.5 align-top sm:table-cell">
+                      <TableCell className="hidden whitespace-normal px-2 py-2 align-top sm:table-cell">
                         <span className="block truncate text-[10px] text-foreground">
                           {domainSourceLabel(domain.source)}
                         </span>
@@ -691,11 +689,11 @@ function SearchSuggestionsSection({ bundle }: { bundle: JsIntelBundle }) {
   return (
     <section data-testid="sitemap-intel-search">
       <SectionHeader
-        icon={<Radar className="size-3.5" />}
+        icon={<Radar className="size-icon shrink-0 icon-first-line" />}
         title="FOFA / Hunter 搜索建议"
         description="仅输出搜索语法建议，不调用任何外部搜索 API，避免指纹外泄与配额消耗。"
         right={
-          <Badge variant="outline" className="rounded px-1.5 py-0 text-[10px] font-normal">
+          <Badge variant="outline" className="rounded-full px-2 py-0 text-[10px] font-normal">
             {suggestions.provided ? "来自黑板" : "基于技术栈生成"}
           </Badge>
         }
@@ -719,11 +717,11 @@ function SearchSuggestionsSection({ bundle }: { bundle: JsIntelBundle }) {
                     type="button"
                     variant="ghost"
                     size="xs"
-                    className="h-6 gap-1 px-1.5 text-[10px] font-normal text-muted-foreground"
+                    className="h-control-xs gap-1 px-2 text-[10px] font-normal text-muted-foreground"
                     data-testid={`sitemap-intel-copy-${block.key}`}
                     onClick={() => void handleCopy(block.key, block.list.join("\n"), `${block.label} 建议`)}
                   >
-                    {copiedKey === block.key ? <Check className="size-3" /> : <Copy className="size-3" />}
+                    {copiedKey === block.key ? <Check className="size-icon" /> : <Copy className="size-icon" />}
                     {copiedKey === block.key ? "已复制" : "复制全部"}
                   </Button>
                 ) : null}
@@ -738,7 +736,7 @@ function SearchSuggestionsSection({ bundle }: { bundle: JsIntelBundle }) {
                         type="button"
                         title="点击复制该查询"
                         onClick={() => void handleCopy(`${block.key}:${query}`, query, `${block.label} 查询`)}
-                        className="block w-full break-all rounded border bg-background/70 px-1.5 py-1 text-left font-mono text-[10px] leading-relaxed transition-colors hover:bg-muted/60"
+                        className="block w-full break-all rounded-sm border bg-background/70 px-2 py-1 text-left font-mono text-[10px] leading-relaxed transition-colors hover:bg-muted/60"
                       >
                         {query}
                       </button>
@@ -792,8 +790,8 @@ export function SitemapIntelView(props: SitemapIntelViewProps) {
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="sitemap-intel-view">
-      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b bg-muted/20 px-2.5 py-1.5 text-[11px]">
-        <FileSearch className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b bg-muted/20 px-3 py-2 text-[11px]">
+        <FileSearch className="size-icon shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="shrink-0 font-medium">JS 情报</span>
         <span
           className="min-w-0 max-w-[46%] truncate text-[10px] text-muted-foreground"
@@ -810,25 +808,25 @@ export function SitemapIntelView(props: SitemapIntelViewProps) {
           type="button"
           variant="ghost"
           size="xs"
-          className="ml-auto h-7 shrink-0 gap-1 px-1.5 text-[11px] font-normal text-muted-foreground"
+          className="ml-auto h-control-sm shrink-0 gap-1 px-2 text-[11px] font-normal text-muted-foreground"
           data-testid="sitemap-intel-refresh"
           title="重新读取会话黑板 intel:* 情报"
           aria-label="刷新 JS 情报"
           disabled={!sessionId || visibleLoading}
           onClick={handleRefresh}
         >
-          <RefreshCw className={cn("size-3.5", visibleLoading && "animate-spin")} />
+          <RefreshCw className={cn("size-icon", visibleLoading && "animate-spin")} />
           刷新
         </Button>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-2.5 py-2.5">
+      <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-3 py-3">
         {!sessionId ? (
           <div
             className="flex flex-col items-center justify-center gap-2 rounded-xl border bg-background/50 px-4 py-10 text-center"
             data-testid="sitemap-intel-no-session"
           >
-            <FileSearch className="size-6 text-muted-foreground" />
+            <FileSearch className="size-icon-md shrink-0 text-muted-foreground" />
             <p className="text-xs font-medium">先选择一个会话，JS 情报按会话黑板存储</p>
             <p className="max-w-sm text-[11px] leading-relaxed text-muted-foreground">
               打开 /chat 中的会话后，Agent 调用 js_analyze 写入的 intel:* 情报会在这里展示；不同会话的黑板相互独立。
@@ -838,10 +836,10 @@ export function SitemapIntelView(props: SitemapIntelViewProps) {
           <div className="mx-auto flex max-w-4xl flex-col gap-5">
             {projectMismatch ? (
               <div
-                className="flex items-start gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
+                className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
                 data-testid="sitemap-intel-project-notice"
               >
-                <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
+                <CircleAlert className="size-icon shrink-0 icon-first-line" />
                 <span className="min-w-0 break-words">
                   当前会话属于项目「{sessionProjectName ?? sessionProjectId}」，与路径图项目筛选
                   {filterProjectName ? `「${filterProjectName}」` : ""}
@@ -852,11 +850,11 @@ export function SitemapIntelView(props: SitemapIntelViewProps) {
 
             {visibleError ? (
               <div
-                className="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-2.5 py-2 text-[11px] text-destructive"
+                className="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11px] text-destructive"
                 data-testid="sitemap-intel-error"
                 role="alert"
               >
-                <CircleAlert className="size-3.5 shrink-0" />
+                <CircleAlert className="size-icon shrink-0" />
                 <span className="min-w-0 flex-1 break-all">加载会话黑板失败：{visibleError}</span>
                 <Button type="button" size="xs" variant="outline" onClick={handleRefresh}>
                   重试
@@ -869,7 +867,7 @@ export function SitemapIntelView(props: SitemapIntelViewProps) {
                 className="flex flex-col items-center justify-center gap-2 rounded-xl border bg-background/50 px-4 py-10 text-xs text-muted-foreground"
                 data-testid="sitemap-intel-loading"
               >
-                <Loader2 className="size-4 animate-spin" />
+                <Loader2 className="size-icon shrink-0 animate-spin" />
                 正在读取会话黑板…
               </div>
             ) : null}
@@ -881,14 +879,14 @@ export function SitemapIntelView(props: SitemapIntelViewProps) {
                 className="flex flex-col items-center gap-2 rounded-xl border bg-background/50 px-4 py-8 text-center"
                 data-testid="sitemap-intel-empty"
               >
-                <FileSearch className="size-6 text-muted-foreground" />
+                <FileSearch className="size-icon-md shrink-0 text-muted-foreground" />
                 <p className="text-xs font-medium">尚未运行 js_analyze</p>
                 <p className="max-w-md text-[11px] leading-relaxed text-muted-foreground">
-                  在对话中让 Agent 调用 <code className="rounded bg-muted px-1 font-mono">js_analyze</code>（如
-                  <code className="rounded bg-muted px-1 font-mono">action="analyze"</code>、
-                  <code className="rounded bg-muted px-1 font-mono">use_captured_js=true</code>
-                  ，或指定目标 <code className="rounded bg-muted px-1 font-mono">url</code>
-                  ），分析结果会写入会话黑板 <code className="rounded bg-muted px-1 font-mono">intel:*</code>
+                  在对话中让 Agent 调用 <code className="rounded-xs bg-muted px-2 py-0 font-mono">js_analyze</code>（如
+                  <code className="rounded-xs bg-muted px-2 py-0 font-mono">action="analyze"</code>、
+                  <code className="rounded-xs bg-muted px-2 py-0 font-mono">use_captured_js=true</code>
+                  ，或指定目标 <code className="rounded-xs bg-muted px-2 py-0 font-mono">url</code>
+                  ），分析结果会写入会话黑板 <code className="rounded-xs bg-muted px-2 py-0 font-mono">intel:*</code>
                   并自动出现在此页。
                 </p>
                 <p className="max-w-md text-[10px] leading-relaxed text-muted-foreground/80">

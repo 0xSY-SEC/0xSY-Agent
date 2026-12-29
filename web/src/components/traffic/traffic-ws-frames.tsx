@@ -44,7 +44,7 @@ export function WsFramesPanel({ frames }: { frames: TrafficWsFrame[] }) {
   return (
     <div className="space-y-3" data-testid="traffic-ws-frames">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-2">
           {(
             [
               { id: "all", label: "全部", count: keyed.length, testid: "ws-filter-all" },
@@ -59,14 +59,14 @@ export function WsFramesPanel({ frames }: { frames: TrafficWsFrame[] }) {
               aria-pressed={filter === opt.id}
               data-testid={opt.testid}
               className={cn(
-                "rounded-md border px-2.5 py-1 text-xs transition-colors",
+                "inline-flex items-center gap-1 rounded-sm border px-3 py-1 text-xs transition-colors",
                 filter === opt.id
                   ? "border-primary/30 bg-accent font-medium text-foreground"
                   : "border-transparent text-muted-foreground hover:bg-accent/50 hover:text-foreground",
               )}
             >
               {opt.label}
-              <span className="ml-1 font-mono text-[10px] tabular-nums opacity-70">{opt.count}</span>
+              <span className="font-mono text-[10px] tabular-nums opacity-70">{opt.count}</span>
             </button>
           ))}
         </div>
@@ -77,7 +77,7 @@ export function WsFramesPanel({ frames }: { frames: TrafficWsFrame[] }) {
 
       {frames.length >= MAX_WS_FRAMES ? (
         <div
-          className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+          className="rounded-sm border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300"
           data-testid="ws-frames-cap-notice"
           role="status"
         >
@@ -109,16 +109,16 @@ export function WsFramesPanel({ frames }: { frames: TrafficWsFrame[] }) {
                 data-opcode={frame.opcode}
                 className="overflow-hidden rounded-lg border"
               >
-                <div className="flex flex-wrap items-center gap-2 border-b bg-muted/25 px-2.5 py-1 text-[11px]">
+                <div className="flex flex-wrap items-center gap-2 border-b bg-muted/25 px-3 py-1 text-[11px]">
                   <span
                     className={cn(
-                      "inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-semibold",
+                      "inline-flex items-center gap-1 rounded-xs px-2 py-1 font-mono text-[10.5px] font-semibold",
                       isSent
                         ? "bg-blue-500/10 text-blue-600 dark:text-blue-400"
                         : "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
                     )}
                   >
-                    {isSent ? <ArrowUp className="size-3" /> : <ArrowDown className="size-3" />}
+                    {isSent ? <ArrowUp className="size-icon" /> : <ArrowDown className="size-icon" />}
                     {isSent ? "sent" : "received"}
                   </span>
                   <span className="font-mono tabular-nums text-muted-foreground">{formatClockTime(frame.time)}</span>
@@ -127,7 +127,7 @@ export function WsFramesPanel({ frames }: { frames: TrafficWsFrame[] }) {
                   </span>
                   {frame.truncated ? (
                     <span
-                      className="rounded border border-amber-500/30 bg-amber-500/10 px-1 py-0.5 font-mono text-[10px] leading-none font-semibold text-amber-700 dark:text-amber-300"
+                      className="rounded-xs border border-amber-500/30 bg-amber-500/10 px-1 py-1 font-mono text-[10px] leading-none font-semibold text-amber-700 dark:text-amber-300"
                       data-testid="ws-frame-truncated-badge"
                       title="该帧内容在抓包时已被截断，仅包含前段数据"
                     >
@@ -141,13 +141,13 @@ export function WsFramesPanel({ frames }: { frames: TrafficWsFrame[] }) {
                       size="xs"
                       onClick={() => toggleExpand(frame.key)}
                       data-testid="ws-frame-expand"
-                      className="ml-auto h-5 px-1.5 text-[10px]"
+                      className="ml-auto h-control-xs px-2 text-[10px]"
                     >
                       {isExpanded ? "收起" : "展开全部"}
                     </Button>
                   ) : null}
                 </div>
-                <pre className="scrollbar-thin max-h-60 overflow-auto p-2.5 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap select-text">
+                <pre className="scrollbar-thin max-h-60 overflow-auto p-3 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap select-text">
                   {shownData}
                 </pre>
               </div>

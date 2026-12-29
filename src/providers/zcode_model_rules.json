@@ -1,11 +1,6 @@
 {
-  "source": "ZCode config/provider/zcode-builtin.json (revision 53) config.modelConfigRules.modelRules; limit fields copied in order",
+  "source": "ZCode config/provider/zcode-builtin.json (revision 53) config.modelConfigRules.modelRules; limit fields copied in order; catch-all `.*` default rule removed (0xSY: unknown models must not inherit a fabricated 1M window)",
   "rules": [
-    {
-      "model_match": ".*",
-      "context_window": 1000000,
-      "max_output_tokens": 128000
-    },
     {
       "model_match": "(?:.*/)?glm[^/]*",
       "context_window": 1000000,

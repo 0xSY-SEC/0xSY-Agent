@@ -55,6 +55,20 @@ const MAX_STATE_TEXT_CHARS: usize = 20_000;
 const MAX_MESSAGE_CHARS: usize = 2_000;
 const MAX_RESULT_CHARS_CAP: usize = 10_000;
 
+/// Browser actions that mutate page state / submit data. In SRC mode they require explicit
+/// confirmation so the non-destructive red line cannot be bypassed by `bypassPermissions`
+/// or allow rules (BUG-32). `type` without `submit` is included because typing can trigger
+/// page scripts / live writes.
+const BROWSER_SRC_WRITE_ACTIONS: &[&str] = &[
+    "click",
+    "click_xy",
+    "type",
+    "select_option",
+    "press_key",
+    "upload_file",
+    "evaluate_js",
+];
+
 const BROWSER_DESCRIPTION: &str = "Control a web browser (Chrome via browser-use sidecar, isolated per session pool). \
 Core actions: `navigate` (`url`), `click` (`index`), `type` (`index` plus `text` OR `secret` name, optional `submit`), \
 `scroll` (`direction` down/up, `amount`), `back`, `forward`, `wait` (`seconds`), `get_state` (page `state_text` with \
@@ -176,7 +190,10 @@ impl Tool for BrowserTool {
         Some(action.to_string())
     }
 
-    fn check_permissions(&self, input: &Value, _ctx: &ToolContext) -> PermissionDecision {
+    fn check_permissions(&self, input: &Value, ctx: &ToolContext) -> PermissionDecision {
+        if let Some(reason) = self.src_redline(input, ctx) {
+            return PermissionDecision::Ask(reason);
+        }
         match input.get("action").and_then(Value::as_str) {
             Some("evaluate_js") => PermissionDecision::Ask(
                 "browser `evaluate_js` runs JavaScript in the page context".to_string(),
@@ -193,6 +210,19 @@ impl Tool for BrowserTool {
             ),
             _ => PermissionDecision::Allow,
         }
+    }
+
+    fn src_redline(&self, input: &Value, ctx: &ToolContext) -> Option<String> {
+        if !ctx.engagement_mode().is_src() {
+            return None;
+        }
+        let action = input.get("action").and_then(Value::as_str)?;
+        if BROWSER_SRC_WRITE_ACTIONS.contains(&action) {
+            return Some(format!(
+                "SRC mode non-destructive policy: browser write action `{action}` requires confirmation"
+            ));
+        }
+        None
     }
 
     fn validate_input(&self, input: &Value, ctx: &ToolContext) -> Result<(), String> {
@@ -246,6 +276,16 @@ impl Tool for BrowserTool {
                     }
                 }
             };
+
+        // Forward the project/session scope into the sidecar (start.scope / set_policy) so
+        // sub-navigation, new tabs, redirects and request-level `Fetch` interception are
+        // gated on the Python side too (BUG-26). An unconfigured/empty scope stays `null`
+        // (legacy behaviour).
+        manager.set_scope(
+            ctx.scope()
+                .filter(|scope| scope.is_enforced())
+                .map(|scope| (*scope).clone()),
+        );
 
         // E3 URL policy pre-check before sidecar execution. Validation returns the WHATWG
         // canonical URL (same parsing rules as Chrome), which is what gets forwarded to the
@@ -322,10 +362,27 @@ impl Tool for BrowserTool {
         let mut res = match manager.request(method, params, None).await {
             Ok(r) => r,
             Err(err) => {
+                let raw = err.to_string();
+                // Normalize sidecar scope rejections (redirects / Fetch-level blocks) to the
+                // unified `out of scope: <reason>` wording and summary.
+                if let Some(idx) = raw.find("out of scope:") {
+                    return Ok(ToolResult::error(raw[idx..].to_string())
+                        .with_summary("browser: out of scope"));
+                }
                 let content = format_tool_error(&action, &err);
                 return Ok(ToolResult::error(content).with_summary(format!("browser {action}: error")));
             }
         };
+        // Defense-in-depth (BUG-26): re-check every URL echoed by the sidecar (current page,
+        // tabs, nested state) because in-page `location.href`, `target=_blank`, 302 redirects,
+        // form submits or iframes may have moved to an out-of-scope origin even when the
+        // initial action URL passed.
+        if let Some(scope) = ctx.scope() {
+            if let Err(err) = scope.check_reported_urls(&res) {
+                return Ok(ToolResult::error(err.to_string())
+                    .with_summary("browser: out of scope"));
+            }
+        }
 
         let want_shot = input
             .get("include_screenshot")
@@ -346,6 +403,12 @@ impl Tool for BrowserTool {
                 .await
             {
                 Ok(shot_res) => {
+                    if let Some(scope) = ctx.scope() {
+                        if let Err(err) = scope.check_reported_urls(&shot_res) {
+                            return Ok(ToolResult::error(err.to_string())
+                                .with_summary("browser: out of scope"));
+                        }
+                    }
                     if let (Some(obj), Some(path)) = (
                         res.as_object_mut(),
                         shot_res.get("screenshot_path").and_then(Value::as_str).map(str::to_string),
@@ -1712,5 +1775,164 @@ mod tests {
             .unwrap();
         assert!(!ok.is_error, "{}", ok.content);
         manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scope_forwarded_to_sidecar_and_result_urls_rechecked_after_subnavigation() {
+        use crate::scope::ScopePolicy;
+        use crate::tools::contract::tool_ctx_with_test_scope;
+
+        let fake = FakeSidecar::new("tool-scope-echo");
+        let manager = fake.manager();
+        let tool = BrowserTool::with_manager(manager.clone());
+        let (_dir, ctx) = test_ctx();
+        let scope = ScopePolicy {
+            domains: vec!["127.0.0.1".into()],
+            ports: vec![9999],
+            ..ScopePolicy::default()
+        };
+        let ctx = tool_ctx_with_test_scope(ctx, scope.clone());
+
+        // In-scope navigate succeeds and the ScopePolicy is serialized into sidecar start.
+        let ok = tool
+            .call(json!({"action": "navigate", "url": "http://127.0.0.1:9999/index.html"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!ok.is_error, "{}", ok.content);
+        let start_params: Value = serde_json::from_str(
+            &std::fs::read_to_string(manager.screenshot_dir().join("start_params.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(start_params["scope"]["domains"], json!(["127.0.0.1"]));
+        assert_eq!(start_params["scope"]["ports"], json!([9999]));
+        assert_eq!(start_params["scope"]["allow_ip_direct"], json!(false));
+
+        // In-page redirect/sub-navigation to an out-of-scope origin: the sidecar result echoes
+        // the external URL -> Rust re-check rejects it with the unified wording.
+        let redir = tool
+            .call(json!({"action": "navigate", "url": "http://127.0.0.1:9999/redirect-out"}), &ctx)
+            .await
+            .unwrap();
+        assert!(redir.is_error, "{}", redir.content);
+        assert!(redir.content.contains("out of scope: host `evil.example`"), "{}", redir.content);
+        assert_eq!(redir.summary.as_deref(), Some("browser: out of scope"));
+        assert!(!redir.content.contains("state_text"), "out-of-scope result must not be echoed");
+
+        // `get_state` on the now out-of-scope page is rejected too (no external content echo).
+        let gs = tool.call(json!({"action": "get_state"}), &ctx).await.unwrap();
+        assert!(gs.is_error && gs.content.contains("out of scope: host `evil.example`"), "{}", gs.content);
+
+        // Click-driven sub-navigation out of scope.
+        let nav = tool
+            .call(json!({"action": "navigate", "url": "http://127.0.0.1:9999/trigger-click"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!nav.is_error, "{}", nav.content);
+        let click = tool.call(json!({"action": "click", "index": 0}), &ctx).await.unwrap();
+        assert!(click.is_error && click.content.contains("out of scope: host `evil.example`"), "{}", click.content);
+
+        // A new tab whose tab list includes an out-of-scope URL is rejected as well.
+        let nt = tool
+            .call(json!({"action": "new_tab", "url": "http://127.0.0.1:9999/new/spawn-oos-tab"}), &ctx)
+            .await
+            .unwrap();
+        assert!(nt.is_error && nt.content.contains("out of scope: host `evil.example`"), "{}", nt.content);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scope_change_after_start_pushes_set_policy_to_sidecar() {
+        use crate::scope::ScopePolicy;
+
+        let fake = FakeSidecar::new("tool-scope-update");
+        let manager = fake.manager();
+        let tool = BrowserTool::with_manager(manager.clone());
+        let (_dir, ctx) = test_ctx();
+
+        // Started without scope.
+        let r = tool.call(json!({"action": "get_state"}), &ctx).await.unwrap();
+        assert!(!r.is_error, "{}", r.content);
+        let start_params: Value = serde_json::from_str(
+            &std::fs::read_to_string(manager.screenshot_dir().join("start_params.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(start_params["scope"].is_null(), "scope disabled keeps legacy behaviour: {start_params}");
+
+        // A later call in a scoped context pushes the scope via `set_policy` before running.
+        let scoped_ctx = crate::tools::contract::tool_ctx_with_test_scope(
+            ctx,
+            ScopePolicy { domains: vec!["127.0.0.1".into()], ..ScopePolicy::default() },
+        );
+        let r = tool
+            .call(json!({"action": "navigate", "url": "http://127.0.0.1:9999/ok"}), &scoped_ctx)
+            .await
+            .unwrap();
+        assert!(!r.is_error, "{}", r.content);
+        let log = std::fs::read_to_string(manager.screenshot_dir().join("rpc_log.jsonl")).unwrap();
+        let set_policy = log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|v| v["method"] == "set_policy")
+            .expect("set_policy RPC sent when scope changes");
+        assert_eq!(set_policy["params"]["scope"]["domains"], json!(["127.0.0.1"]));
+        manager.shutdown().await;
+    }
+
+    #[test]
+    fn src_mode_marks_browser_write_actions_ask_and_cannot_bypass_permissions() {
+        use crate::engagement::EngagementMode;
+        use crate::permissions::{DenyPrompter, PermissionChecker, PermissionEvaluation, PermissionMode, PermissionSettings};
+        use crate::tools::contract::tool_ctx_with_test_engagement_mode;
+
+        let tool = BrowserTool::new();
+        let (_dir, ctx) = test_ctx();
+        let src_ctx = tool_ctx_with_test_engagement_mode(ctx, EngagementMode::Src);
+
+        for action in ["click", "click_xy", "type", "select_option", "press_key", "upload_file", "evaluate_js"] {
+            let input = match action {
+                "click" | "press_key" | "upload_file" | "select_option" | "evaluate_js" | "type" => {
+                    json!({"action": action, "index": 1, "text": "x", "submit": false, "key": "Enter",
+                           "values": ["a"], "file_paths": ["a.txt"], "script": "1", "x": 1.0, "y": 2.0})
+                }
+                _ => json!({"action": action, "x": 1.0, "y": 2.0}),
+            };
+            let decision = tool.check_permissions(&input, &src_ctx);
+            assert!(
+                matches!(&decision, PermissionDecision::Ask(reason) if reason.contains("SRC mode")),
+                "{action}: {decision:?}"
+            );
+            // Even bypassPermissions + explicit allow rule must go through Ask in SRC mode.
+            let checker = PermissionChecker::new(
+                PermissionMode::BypassPermissions,
+                &PermissionSettings {
+                    allow: vec!["browser".into()],
+                    ask: vec![],
+                    deny: vec![],
+                },
+            );
+            match checker.evaluate_request(&tool, &input, &src_ctx) {
+                PermissionEvaluation::Ask(request) => {
+                    assert!(request.reason.contains("SRC mode"), "{action}: {}", request.reason);
+                }
+                other => panic!("{action}: SRC red line bypassed: {other:?}"),
+            }
+            // A non-interactive prompter denies instead of silently allowing.
+            assert!(matches!(
+                checker.evaluate(&tool, &input, &src_ctx, &DenyPrompter),
+                PermissionDecision::Deny(_)
+            ));
+        }
+        for action in ["get_state", "tabs", "navigate", "screenshot", "extract"] {
+            let input = match action {
+                "navigate" => json!({"action": "navigate", "url": "http://127.0.0.1:9999/"}),
+                "extract" => json!({"action": "extract", "selector": "h1"}),
+                _ => json!({"action": action}),
+            };
+            assert_eq!(
+                tool.check_permissions(&input, &src_ctx),
+                PermissionDecision::Allow,
+                "{action} must stay allowed in SRC mode"
+            );
+        }
     }
 }

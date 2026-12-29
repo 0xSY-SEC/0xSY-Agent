@@ -124,14 +124,14 @@ export function ProjectFilter({
         title={`按项目筛选 · 当前：${label}`}
         data-testid={testId}
         data-project-scope={normalizedValue}
-        className={cn("h-8 w-[176px] text-xs", triggerClassName)}
+        className={cn("h-control-sm w-44 text-xs", triggerClassName)}
       >
         <SelectValue placeholder={label} />
       </SelectTrigger>
       <SelectContent>
         {activeProject ? (
           <SelectItem value={PROJECT_FILTER_ACTIVE} data-testid={`${testId}-active`}>
-            <span className="inline-flex min-w-0 items-center gap-1.5">
+            <span className="inline-flex min-w-0 items-center gap-2">
               <span
                 className="size-2 shrink-0 rounded-full"
                 style={{ backgroundColor: projectColorHex(activeProject.color) }}
@@ -156,7 +156,7 @@ export function ProjectFilter({
         {others.length > 0 ? <SelectSeparator /> : null}
         {others.map((project) => (
           <SelectItem key={project.id} value={projectFilterToken(project.id)} data-testid={`${testId}-${project.id}`}>
-            <span className="inline-flex min-w-0 items-center gap-1.5">
+            <span className="inline-flex min-w-0 items-center gap-2">
               <span
                 className="size-2 shrink-0 rounded-full"
                 style={{ backgroundColor: projectColorHex(project.color) }}

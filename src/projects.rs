@@ -814,6 +814,12 @@ pub fn migrate_legacy_sessions(
         if path.extension().and_then(|ext| ext.to_str()) != Some(session::SESSION_TRANSCRIPT_EXT) {
             continue;
         }
+        if path
+            .file_name()
+            .is_some_and(|name| session::is_precompact_archive_file_name(&name.to_string_lossy()))
+        {
+            continue;
+        }
         let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
@@ -1123,6 +1129,7 @@ mod tests {
             last_context_tokens: None,
             engagement_mode: crate::engagement::EngagementMode::RedTeam,
             scope: None,
+            model: None,
         };
         session_meta::save(&session_dir, &meta).unwrap();
 

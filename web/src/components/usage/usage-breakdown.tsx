@@ -32,15 +32,15 @@ const TAB_LABELS: Record<BreakdownTab, string> = {
   source: "按来源",
 };
 
-const HEAD_CLASS = "h-8 px-3 text-[11px] font-medium text-muted-foreground";
-const HEAD_RIGHT_CLASS = "h-8 px-3 text-right text-[11px] font-medium text-muted-foreground";
-const CELL_CLASS = "px-3 py-2.5 text-xs";
-const CELL_RIGHT_CLASS = "px-3 py-2.5 text-right text-xs tabular-nums";
+const HEAD_CLASS = "h-control-sm px-3 text-[11px] font-medium text-muted-foreground";
+const HEAD_RIGHT_CLASS = "h-control-sm px-3 text-right text-[11px] font-medium text-muted-foreground";
+const CELL_CLASS = "px-3 py-3 text-xs";
+const CELL_RIGHT_CLASS = "px-3 py-3 text-right text-xs tabular-nums";
 
 function ProviderBadge({ provider }: { provider: string }) {
   if (!provider) return <span className="text-muted-foreground">—</span>;
   return (
-    <Badge variant="outline" className="h-5 rounded-md px-1.5 font-mono text-[10px] font-normal text-muted-foreground">
+    <Badge variant="outline" className="font-mono text-[10px] font-normal text-muted-foreground">
       {provider}
     </Badge>
   );
@@ -146,7 +146,7 @@ export function UsageBreakdown({
         <TableHeader>
           <TableRow className="hover:bg-transparent">
             <TableHead className={HEAD_CLASS}>模型</TableHead>
-            <TableHead className={HEAD_CLASS}>Provider</TableHead>
+            <TableHead className={HEAD_CLASS}>提供方</TableHead>
             <TableHead className={HEAD_RIGHT_CLASS}>调用</TableHead>
             <TableHead className={HEAD_RIGHT_CLASS}>输入</TableHead>
             <TableHead className={HEAD_RIGHT_CLASS}>输出</TableHead>
@@ -294,7 +294,7 @@ export function UsageBreakdown({
       <Table>
         <TableHeader>
           <TableRow className="hover:bg-transparent">
-            <TableHead className={HEAD_CLASS}>Agent</TableHead>
+            <TableHead className={HEAD_CLASS}>Agent 类型</TableHead>
             <TableHead className={HEAD_CLASS}>所属会话</TableHead>
             <TableHead className={HEAD_CLASS}>项目</TableHead>
             <TableHead className={HEAD_CLASS}>模型</TableHead>
@@ -399,13 +399,13 @@ export function UsageBreakdown({
 
   return (
     <Card className="gap-0 overflow-hidden py-0 shadow-xs" data-testid="usage-breakdown-card">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <h2 className="text-sm font-semibold">维度拆解</h2>
           <div
             role="tablist"
             aria-label="用量维度"
-            className="inline-flex min-w-0 flex-wrap items-center rounded-lg border bg-muted/40 p-0.5"
+            className="inline-flex min-w-0 flex-wrap items-center rounded-sm border bg-muted/40 p-1"
           >
             {TAB_ORDER.map((key) => {
               const selected = tab === key;
@@ -418,7 +418,7 @@ export function UsageBreakdown({
                   onClick={() => setTab(key)}
                   data-testid={`usage-tab-${key}`}
                   className={cn(
-                    "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                    "inline-flex h-control-sm items-center gap-2 rounded-xs px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
                     selected
                       ? "bg-background text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground",

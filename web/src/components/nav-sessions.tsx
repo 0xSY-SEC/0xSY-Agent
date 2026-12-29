@@ -1,6 +1,17 @@
 "use client";
 
-import { Ellipsis, FolderKanban, Loader2, MessageSquare, Pencil, Search, SquarePen, Trash2, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Ellipsis,
+  FolderKanban,
+  Loader2,
+  MessageSquare,
+  Pencil,
+  Search,
+  SquarePen,
+  Trash2,
+  X,
+} from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
 import { AppLink, useAppNavigate } from "@/components/app-link";
@@ -154,6 +165,10 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
   const [renameValue, setRenameValue] = React.useState("");
   const [renaming, setRenaming] = React.useState(false);
 
+  const [deleteTarget, setDeleteTarget] = React.useState<{ id: string; title: string } | null>(null);
+  const [deleting, setDeleting] = React.useState(false);
+  const [deleteError, setDeleteError] = React.useState<string | null>(null);
+
   const searching = Boolean(activeProjectId) && query.trim().length > 0;
 
   // Switching projects resets the (project-scoped) search box.
@@ -228,50 +243,74 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
     [renameTarget, renameValue, renaming, updateSessionTitle],
   );
 
-  const handleDelete = React.useCallback(
-    async (target: { id: string; title: string }) => {
-      const sessionId = target.id;
-      const draftHref = activeProjectId ? `/chat?project=${encodeURIComponent(activeProjectId)}` : "/chat";
-      if (runningSessionId === sessionId) {
+  const openDeleteConfirm = React.useCallback(
+    (target: { id: string; title: string }) => {
+      if (runningSessionId === target.id) {
         toast.error("无法删除会话", { description: "会话正在运行中，请先停止生成" });
         return;
       }
-      try {
-        await deleteSession(sessionId);
-        toast.success("对话已删除", { description: target.title });
+      setDeleteError(null);
+      setDeleteTarget(target);
+    },
+    [runningSessionId],
+  );
+
+  const confirmDelete = React.useCallback(async () => {
+    if (!deleteTarget || deleting) return;
+    const target = deleteTarget;
+    const sessionId = target.id;
+    const draftHref = activeProjectId ? `/chat?project=${encodeURIComponent(activeProjectId)}` : "/chat";
+    if (runningSessionId === sessionId) {
+      toast.error("无法删除会话", { description: "会话正在运行中，请先停止生成" });
+      setDeleteTarget(null);
+      return;
+    }
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await deleteSession(sessionId);
+      toast.success("对话已删除", { description: target.title });
+      setSearchResults((prev) => prev.filter((r) => r.id !== sessionId));
+      if (activeChatSessionId === sessionId) {
+        setActiveChatSessionId(null);
+        setRunningSessionId((current) => (current === sessionId ? null : current));
+        navigate(draftHref);
+      }
+      setDeleteTarget(null);
+      void refreshSessions();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        const message = "会话正在运行中，请先停止生成";
+        setDeleteError(message);
+        toast.error("无法删除会话", { description: message });
+      } else if (err instanceof ApiError && err.status === 404) {
+        toast.info("会话已不存在");
         setSearchResults((prev) => prev.filter((r) => r.id !== sessionId));
         if (activeChatSessionId === sessionId) {
           setActiveChatSessionId(null);
-          setRunningSessionId((current) => (current === sessionId ? null : current));
           navigate(draftHref);
         }
-        void refreshSessions();
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 409) {
-          toast.error("无法删除会话", { description: "会话正在运行中，请先停止生成" });
-        } else if (err instanceof ApiError && err.status === 404) {
-          toast.info("会话已不存在");
-          setSearchResults((prev) => prev.filter((r) => r.id !== sessionId));
-          if (activeChatSessionId === sessionId) {
-            setActiveChatSessionId(null);
-            navigate(draftHref);
-          }
-        } else {
-          toast.error("删除失败", { description: errorMessage(err) });
-        }
-        void refreshSessions();
+        setDeleteTarget(null);
+      } else {
+        const message = errorMessage(err);
+        setDeleteError(message);
+        toast.error("删除失败", { description: message });
       }
-    },
-    [
-      activeChatSessionId,
-      activeProjectId,
-      navigate,
-      refreshSessions,
-      runningSessionId,
-      setActiveChatSessionId,
-      setRunningSessionId,
-    ],
-  );
+      void refreshSessions();
+    } finally {
+      setDeleting(false);
+    }
+  }, [
+    activeChatSessionId,
+    activeProjectId,
+    deleteTarget,
+    deleting,
+    navigate,
+    refreshSessions,
+    runningSessionId,
+    setActiveChatSessionId,
+    setRunningSessionId,
+  ]);
 
   const scopedTotal = activeProjectId
     ? sessions.filter((session) => !session.project_id || session.project_id === activeProjectId).length
@@ -329,14 +368,14 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
           {activeProjectId ? (
             <div className="px-1 pt-2 group-data-[collapsible=icon]:hidden">
               <div className="relative">
-                <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Search className="pointer-events-none absolute top-1/2 left-2 size-icon -translate-y-1/2 text-muted-foreground" />
                 <Input
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder="搜索当前项目会话…"
                   aria-label="搜索会话内容"
                   data-testid="session-search-input"
-                  className="h-8 bg-background/60 pr-7 pl-7 text-xs"
+                  className="h-control-sm bg-background/60 pr-8 pl-7 text-xs"
                 />
                 {query ? (
                   <button
@@ -345,9 +384,9 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                     aria-label="清除搜索"
                     title="清除搜索"
                     data-testid="session-search-clear"
-                    className="absolute top-1/2 right-1.5 flex size-5 -translate-y-1/2 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+                    className="absolute top-1/2 right-2 flex size-control-xs -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
                   >
-                    <X className="size-3.5" />
+                    <X className="size-icon" />
                   </button>
                 ) : null}
               </div>
@@ -355,10 +394,10 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
           ) : null}
 
           {searching ? (
-            <div className="mt-1.5 pr-1 group-data-[collapsible=icon]:hidden" data-testid="session-search-results">
+            <div className="mt-2 pr-1 group-data-[collapsible=icon]:hidden" data-testid="session-search-results">
               {searchLoading && searchResults.length === 0 ? (
-                <p className="flex items-center gap-1.5 px-2 py-3 text-xs text-sidebar-foreground/60" role="status">
-                  <Loader2 className="size-3 animate-spin" />
+                <p className="flex items-center gap-2 px-2 py-3 text-xs text-sidebar-foreground/60" role="status">
+                  <Loader2 className="size-icon animate-spin" />
                   正在搜索…
                 </p>
               ) : searchError ? (
@@ -370,8 +409,8 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                   未找到匹配会话
                 </p>
               ) : (
-                <div className="scrollbar-thin max-h-[min(46vh,380px)] overflow-x-hidden overflow-y-auto py-0.5">
-                  <SidebarMenu className="gap-0.5">
+                <div className="scrollbar-thin max-h-[min(46vh,380px)] overflow-x-hidden overflow-y-auto py-1">
+                  <SidebarMenu className="gap-1">
                     {searchResults.map((result) => {
                       const active = onChat && activeChatSessionId === result.id;
                       const isRunning = runningSessionId === result.id;
@@ -385,14 +424,14 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                             data-testid="session-search-result"
                             data-session-id={result.id}
                             className={cn(
-                              "flex w-full min-w-0 flex-col gap-0.5 rounded-md px-2 py-1.5 pr-8 text-left transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+                              "flex w-full min-w-0 flex-col gap-1 rounded-sm px-2 py-2 pr-8 text-left transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
                               active && "bg-sidebar-accent text-sidebar-accent-foreground",
                             )}
                           >
-                            <div className="flex w-full min-w-0 items-center gap-1.5">
+                            <div className="flex w-full min-w-0 items-center gap-2">
                               <span className="min-w-0 flex-1 truncate text-xs font-medium">{result.title}</span>
                               {result.match_count > 1 ? (
-                                <span className="shrink-0 rounded bg-muted px-1 text-[10px] leading-4 text-muted-foreground">
+                                <span className="shrink-0 rounded-full bg-muted px-1 text-[10px] leading-4 text-muted-foreground">
                                   · {result.match_count} 处
                                 </span>
                               ) : null}
@@ -410,7 +449,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                             isRunning={isRunning}
                             onNavigate={onNavigate}
                             onOpenRename={openRename}
-                            onDelete={(target) => void handleDelete(target)}
+                            onDelete={openDeleteConfirm}
                           />
                         </SidebarMenuItem>
                       );
@@ -438,7 +477,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                 onClick={onNavigate}
                 className="inline-flex items-center gap-1 font-medium text-sidebar-foreground underline-offset-4 hover:underline"
               >
-                <FolderKanban className="size-3.5" />
+                <FolderKanban className="size-icon shrink-0" />
                 前往项目管理
               </AppLink>
             </div>
@@ -455,8 +494,8 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
             </p>
           ) : (
             <>
-              <div className="scrollbar-thin mt-1.5 max-h-[min(42vh,340px)] overflow-x-hidden overflow-y-auto py-0.5 pr-1 group-data-[collapsible=icon]:max-h-none group-data-[collapsible=icon]:overflow-visible group-data-[collapsible=icon]:py-0 group-data-[collapsible=icon]:pr-0">
-                <SidebarMenu className="gap-0.5">
+              <div className="scrollbar-thin mt-2 max-h-[min(42vh,340px)] overflow-x-hidden overflow-y-auto py-1 pr-1 group-data-[collapsible=icon]:max-h-none group-data-[collapsible=icon]:overflow-visible group-data-[collapsible=icon]:py-0 group-data-[collapsible=icon]:pr-0">
+                <SidebarMenu className="gap-1">
                   {visible.map((session) => {
                     const active = onChat && activeChatSessionId === session.id;
                     const isRunning = runningSessionId === session.id;
@@ -471,7 +510,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                             <Badge
                               variant="outline"
                               className={cn(
-                                "h-4 shrink-0 rounded px-1 text-[10px] font-normal group-data-[collapsible=icon]:hidden",
+                                "shrink-0 px-1 text-[10px] font-normal group-data-[collapsible=icon]:hidden",
                                 mode === "src"
                                   ? engagementModeBadgeClass(mode)
                                   : "border-border/70 bg-transparent text-muted-foreground",
@@ -494,7 +533,7 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
                           isRunning={isRunning}
                           onNavigate={onNavigate}
                           onOpenRename={openRename}
-                          onDelete={(target) => void handleDelete(target)}
+                          onDelete={openDeleteConfirm}
                         />
                       </SidebarMenuItem>
                     );
@@ -545,6 +584,58 @@ export function NavSessions({ pathname, onNavigate }: { pathname: string; onNavi
               </Button>
             </DialogFooter>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (open || deleting) return;
+          setDeleteTarget(null);
+          setDeleteError(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md" data-testid="delete-session-dialog">
+          <DialogHeader>
+            <DialogTitle>删除会话</DialogTitle>
+            <DialogDescription>确定要删除会话「{deleteTarget?.title}」吗？此操作不可恢复。</DialogDescription>
+          </DialogHeader>
+          <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive">
+            <AlertTriangle className="size-icon shrink-0 icon-first-line" aria-hidden="true" />
+            <span>该会话的对话记录、附件与相关记忆将被一并删除，且无法恢复。</span>
+          </div>
+          {deleteError ? (
+            <p
+              role="alert"
+              data-testid="delete-session-error"
+              className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            >
+              {deleteError}
+            </p>
+          ) : null}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={deleting}
+              onClick={() => {
+                setDeleteTarget(null);
+                setDeleteError(null);
+              }}
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={deleting || !deleteTarget}
+              onClick={() => void confirmDelete()}
+              data-testid="delete-session-confirm"
+            >
+              {deleting ? <Loader2 className="animate-spin" /> : null}
+              确认删除
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </>

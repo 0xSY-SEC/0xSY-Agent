@@ -62,7 +62,7 @@ function ChildConversation({ subagentChildren, running }: { subagentChildren: Su
   const blocks = React.useMemo(() => buildChildBlocks(items), [items]);
 
   return (
-    <div className="flex min-w-0 flex-col gap-3.5" data-testid="subagent-conversation">
+    <div className="flex min-w-0 flex-col gap-4" data-testid="subagent-conversation">
       {blocks.map((block) => {
         if (block.kind === "chain") {
           return (
@@ -77,15 +77,15 @@ function ChildConversation({ subagentChildren, running }: { subagentChildren: Su
               text={item.text}
               streaming={Boolean(item.streaming)}
               compact
-              className="rounded-md"
+              className="rounded-sm"
             />
           );
         }
         if (item.kind === "text") {
           const streaming = running && block.index === items.length - 1;
           return (
-            <div key={item.id} className="flex gap-2" data-testid="subagent-child-text">
-              <Bot className="mt-1 size-3.5 shrink-0 text-muted-foreground/60" aria-hidden="true" />
+            <div key={item.id} className="flex items-start gap-2" data-testid="subagent-child-text">
+              <Bot className="size-icon shrink-0 icon-first-line text-muted-foreground/60" aria-hidden="true" />
               <div className="min-w-0 flex-1">
                 <Markdown text={item.text} streaming={streaming} />
               </div>
@@ -129,7 +129,7 @@ const TranscriptConversation = React.memo(function TranscriptConversation({ time
   const blocks = React.useMemo(() => buildTranscriptBlocks(timeline), [timeline]);
 
   return (
-    <div className="flex min-w-0 flex-col gap-3.5" data-testid="subagent-transcript">
+    <div className="flex min-w-0 flex-col gap-4" data-testid="subagent-transcript">
       {blocks.map((block) => {
         if (block.kind === "chain") {
           return (
@@ -146,7 +146,7 @@ const TranscriptConversation = React.memo(function TranscriptConversation({ time
             return (
               <div key={item.id} className="flex justify-end">
                 <div
-                  className="max-w-[88%] rounded-[24px_4px_24px_24px] bg-chat-user-bg px-3.5 py-2 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-chat-user-fg"
+                  className="max-w-[88%] rounded-tl-xl rounded-tr-xs rounded-br-xl rounded-bl-xl bg-chat-user-bg px-4 py-2 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-chat-user-fg"
                   data-testid="subagent-transcript-user"
                 >
                   {item.text}
@@ -154,11 +154,11 @@ const TranscriptConversation = React.memo(function TranscriptConversation({ time
               </div>
             );
           case "thinking":
-            return <ThinkingPanel key={item.id} text={item.text} streaming={false} compact className="rounded-md" />;
+            return <ThinkingPanel key={item.id} text={item.text} streaming={false} compact className="rounded-sm" />;
           case "assistant_text":
             return (
-              <div key={item.id} className="flex gap-2" data-testid="subagent-transcript-text">
-                <Bot className="mt-1 size-3.5 shrink-0 text-muted-foreground/60" aria-hidden="true" />
+              <div key={item.id} className="flex items-start gap-2" data-testid="subagent-transcript-text">
+                <Bot className="size-icon shrink-0 icon-first-line text-muted-foreground/60" aria-hidden="true" />
                 <div className="min-w-0 flex-1">
                   <Markdown text={item.text} />
                 </div>
@@ -168,7 +168,7 @@ const TranscriptConversation = React.memo(function TranscriptConversation({ time
             return (
               <div
                 key={item.id}
-                className="rounded-xl border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs leading-relaxed break-words whitespace-pre-wrap text-destructive"
+                className="rounded-sm border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs leading-relaxed break-words whitespace-pre-wrap text-destructive"
               >
                 {item.text}
               </div>
@@ -176,7 +176,7 @@ const TranscriptConversation = React.memo(function TranscriptConversation({ time
           case "notice":
             return (
               <div key={item.id} className="flex justify-center">
-                <span className="inline-flex items-center rounded-full border bg-muted/50 px-2.5 py-0.5 text-[11px] text-muted-foreground">
+                <span className="inline-flex items-center rounded-full border bg-muted/50 px-3 py-1 text-[11px] text-muted-foreground">
                   {item.text}
                 </span>
               </div>
@@ -193,18 +193,18 @@ function TranscriptSkeleton() {
   return (
     <div className="flex flex-col gap-4" data-testid="subagent-transcript-loading" role="status">
       <div className="flex items-center gap-2 text-xs text-muted-foreground">
-        <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+        <Loader2 className="size-icon animate-spin" aria-hidden="true" />
         正在加载完整对话…
       </div>
       <div className="flex flex-col gap-2">
-        <Skeleton className="ml-auto h-9 w-3/4" />
+        <Skeleton className="self-end h-control w-3/4" />
         <Skeleton className="h-4 w-full" />
         <Skeleton className="h-4 w-11/12" />
         <Skeleton className="h-4 w-2/3" />
       </div>
       <div className="flex flex-col gap-2">
-        <Skeleton className="h-14 w-full rounded-lg" />
-        <Skeleton className="h-10 w-full rounded-lg" />
+        <Skeleton className="h-14 w-full" />
+        <Skeleton className="h-control w-full" />
       </div>
       <Skeleton className="h-4 w-4/5" />
     </div>
@@ -213,7 +213,7 @@ function TranscriptSkeleton() {
 
 function ResultSection({ content, isError, note }: { content: string; isError: boolean; note?: string }) {
   const parsed = React.useMemo(() => parseAgentResult(content), [content]);
-  const body = parsed.body || content;
+  const body = parsed.body;
   const metaParts: string[] = [];
   if (parsed.turns !== undefined) metaParts.push(`${parsed.turns} 轮`);
   if (parsed.durationMs !== undefined) metaParts.push(formatDuration(parsed.durationMs));
@@ -221,25 +221,33 @@ function ResultSection({ content, isError, note }: { content: string; isError: b
   return (
     <section className="space-y-2" data-testid="subagent-result">
       <div className="flex items-center justify-between gap-2">
-        <span className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-          <FileText className="size-3.5" aria-hidden="true" />
+        <span className="flex flex-wrap items-center gap-2 text-[11px] font-medium text-muted-foreground">
+          <FileText className="size-icon" aria-hidden="true" />
           结果
-          {isError ? (
-            <Badge variant="destructive" className="h-4 rounded-sm px-1.5 text-[10px]">
+          {parsed.partial ? (
+            <Badge
+              variant="outline"
+              data-testid="subagent-partial-badge"
+              className="border-amber-500/40 bg-amber-500/10 text-[10px] font-normal text-amber-700 dark:text-amber-300"
+            >
+              部分输出（任务未完成）
+            </Badge>
+          ) : isError ? (
+            <Badge variant="destructive" className="text-[10px]">
               错误
             </Badge>
           ) : null}
         </span>
-        <CopyIconButton text={content} label="复制结果" />
+        <CopyIconButton text={body} label="复制结果" />
       </div>
       {note ? (
-        <p className="rounded-lg border border-dashed bg-muted/25 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+        <p className="rounded-sm border border-dashed bg-muted/25 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
           {note}
         </p>
       ) : null}
       {(parsed.worktreeBranch || parsed.worktreePath) && !isError ? (
         <p
-          className="rounded-lg border border-dashed bg-muted/25 px-3 py-2 font-mono text-[11px] leading-relaxed break-all text-muted-foreground"
+          className="rounded-sm border border-dashed bg-muted/25 px-3 py-2 font-mono text-[11px] leading-relaxed break-all text-muted-foreground"
           data-testid="subagent-worktree"
         >
           worktree {parsed.worktreeBranch ? `分支 ${parsed.worktreeBranch}` : ""}
@@ -247,17 +255,17 @@ function ResultSection({ content, isError, note }: { content: string; isError: b
           {parsed.worktreePath ?? ""}
         </p>
       ) : null}
-      {isError ? (
-        <pre className="scrollbar-thin max-h-80 overflow-auto rounded-xl border border-destructive/30 bg-destructive/5 p-3 font-mono text-[11.5px] leading-relaxed break-words whitespace-pre-wrap text-destructive">
-          {content}
+      {isError && !parsed.partial ? (
+        <pre className="scrollbar-thin max-h-80 overflow-auto rounded-sm border border-destructive/30 bg-destructive/5 p-3 font-mono text-[11.5px] leading-relaxed break-words whitespace-pre-wrap text-destructive">
+          {body || "（无输出）"}
         </pre>
       ) : (
-        <div className="glass min-w-0 rounded-xl px-3.5 py-3">
+        <div className="glass min-w-0 rounded-sm px-4 py-3">
           <Markdown text={body} />
         </div>
       )}
       {metaParts.length > 0 ? (
-        <div className="flex flex-wrap items-center gap-x-2.5 text-[11px] text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-x-3 text-[11px] text-muted-foreground">
           {metaParts.map((part) => (
             <span key={part}>{part}</span>
           ))}
@@ -284,7 +292,7 @@ function OverviewMeta({
   className?: string;
 }) {
   return (
-    <div className={cn("min-w-0 space-y-0.5", className)}>
+    <div className={cn("min-w-0 space-y-1", className)}>
       <dt className="text-[10px] text-muted-foreground">{label}</dt>
       <dd className={cn("min-w-0 break-all text-foreground", mono && "font-mono tabular-nums")}>{children}</dd>
     </div>
@@ -298,6 +306,8 @@ export interface SubagentSheetProps {
   entries: SubagentEntry[];
   activeKey: string | null;
   onSelect: (key: string) => void;
+  /** Conversation the sheet belongs to; scopes the transcript request to the caller's session. */
+  sessionId: string | null;
   /** Stop a running background subagent task (POST /sessions/{id}/tasks/{task_id}/stop). */
   onStopTask?: (entry: SubagentEntry) => void;
   stoppingTaskId?: string | null;
@@ -314,6 +324,7 @@ function SubagentSheetInner({
   entries,
   activeKey,
   onSelect,
+  sessionId,
   onStopTask,
   stoppingTaskId = null,
 }: SubagentSheetProps) {
@@ -368,7 +379,7 @@ function SubagentSheetInner({
       if (disposed || inFlight) return;
       inFlight = true;
       try {
-        const data = await getAgentTranscript(agentId, controller.signal);
+        const data = await getAgentTranscript(agentId, sessionId ?? undefined, controller.signal);
         if (disposed || controller.signal.aborted) return;
         setTranscript({ agentId, status: "ready", messages: data.messages });
       } catch (error) {
@@ -397,7 +408,7 @@ function SubagentSheetInner({
       if (intervalId !== null) window.clearInterval(intervalId);
       controller.abort();
     };
-  }, [open, activeKey, agentId, activeStatus, childToolSignature]);
+  }, [open, activeKey, agentId, sessionId, activeStatus, childToolSignature]);
 
   const transcriptForActive = transcript && transcript.agentId === agentId ? transcript : null;
   const transcriptMessages = transcriptForActive?.status === "ready" ? transcriptForActive.messages : null;
@@ -534,10 +545,10 @@ function SubagentSheetInner({
       >
         {activeEntry ? (
           <>
-            <div className="flex shrink-0 items-start gap-3 border-b px-4 py-3.5 md:px-5">
+            <div className="flex shrink-0 items-start gap-3 border-b px-4 py-4 md:px-5">
               <div
                 className={cn(
-                  "mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl border bg-muted/40",
+                  "flex size-icon-xl shrink-0 items-center justify-center rounded-md border bg-muted/40",
                   activeEntry.status === "failed"
                     ? "border-destructive/30 text-destructive"
                     : activeEntry.status === "running"
@@ -545,7 +556,7 @@ function SubagentSheetInner({
                       : "text-foreground",
                 )}
               >
-                <Bot className="size-4" aria-hidden="true" />
+                <Bot className="size-icon-md" aria-hidden="true" />
               </div>
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -556,7 +567,7 @@ function SubagentSheetInner({
                     <span className="font-mono">{activeEntry.agentType}</span>
                     {activeEntry.description ? (
                       <>
-                        <span className="mx-1.5 text-muted-foreground">·</span>
+                        <span className="mx-2 text-muted-foreground">·</span>
                         <span className="font-medium">{activeEntry.description}</span>
                       </>
                     ) : null}
@@ -564,13 +575,13 @@ function SubagentSheetInner({
                   <Badge
                     variant={activeEntry.status === "failed" ? "destructive" : "outline"}
                     className={cn(
-                      "h-5 gap-1 rounded-full px-2 text-[10px] font-normal",
+                      "text-[10px] font-normal",
                       activeEntry.status === "running" && "border-amber-500/40 text-foreground",
                       (activeEntry.status === "killed" || activeEntry.status === "unknown") && "text-muted-foreground",
                     )}
                     data-testid="subagent-sheet-status"
                   >
-                    <SubagentStatusIcon status={activeEntry.status} className="size-2.5" />
+                    <SubagentStatusIcon status={activeEntry.status} className="size-icon" />
                     {subagentStatusLabel(activeEntry.status)}
                   </Badge>
                   <span
@@ -583,7 +594,7 @@ function SubagentSheetInner({
                 <SheetDescription className="text-xs leading-relaxed text-muted-foreground">
                   子 Agent 执行记录 · 概览 / 工具调用 / 完整对话
                 </SheetDescription>
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
                   {agentId ? (
                     <span className="max-w-full truncate font-mono" title={agentId}>
                       ID: {agentId}
@@ -604,12 +615,12 @@ function SubagentSheetInner({
                   aria-label={`停止子智能体：${activeEntry.agentType}`}
                   title="停止该后台子智能体"
                   data-testid="subagent-sheet-stop"
-                  className="mr-1 h-8 shrink-0 gap-1 px-2.5 text-xs text-muted-foreground hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
+                  className="shrink-0 px-3 text-xs text-muted-foreground hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
                 >
                   {stoppingThisTask ? (
-                    <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                    <Loader2 className="size-icon animate-spin" aria-hidden="true" />
                   ) : (
-                    <Square className="size-3 fill-current" aria-hidden="true" />
+                    <Square className="size-icon fill-current" aria-hidden="true" />
                   )}
                   停止
                 </Button>
@@ -621,16 +632,16 @@ function SubagentSheetInner({
                   size="icon-sm"
                   aria-label="关闭子 Agent 对话"
                   title="关闭"
-                  className="-mt-1 -mr-1 shrink-0 text-muted-foreground hover:text-foreground"
+                  className="shrink-0 text-muted-foreground hover:text-foreground"
                 >
-                  <X className="size-4" />
+                  <X className="size-icon" />
                 </Button>
               </SheetClose>
             </div>
 
             {entries.length > 1 ? (
               <div
-                className="scrollbar-thin flex shrink-0 items-center gap-1.5 overflow-x-auto border-b bg-muted/20 px-4 py-2 md:px-5"
+                className="scrollbar-thin flex shrink-0 items-center gap-2 overflow-x-auto border-b bg-muted/20 px-4 py-2 md:px-5"
                 data-testid="subagent-sheet-switcher"
               >
                 <span className="shrink-0 text-[10px] font-medium text-muted-foreground">切换</span>
@@ -647,7 +658,7 @@ function SubagentSheetInner({
             ) : null}
 
             <div
-              className="scrollbar-thin flex shrink-0 items-center gap-1 overflow-x-auto border-b bg-muted/20 px-3 py-1.5 md:px-4"
+              className="scrollbar-thin flex shrink-0 items-center gap-2 overflow-x-auto border-b bg-muted/20 px-4 py-2 md:px-5"
               role="tablist"
               aria-label="子 Agent 详情视图"
               data-testid="subagent-sheet-tabs"
@@ -665,7 +676,7 @@ function SubagentSheetInner({
                     data-testid={`subagent-tab-${item.id}`}
                     onClick={() => setTab(item.id)}
                     className={cn(
-                      "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                      "inline-flex h-control-sm shrink-0 items-center gap-2 rounded-sm px-3 text-xs font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
                       selected
                         ? "bg-background text-foreground shadow-xs"
                         : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
@@ -673,7 +684,7 @@ function SubagentSheetInner({
                   >
                     {item.label}
                     {item.count !== undefined && item.count > 0 ? (
-                      <span className="rounded bg-muted px-1 font-mono text-[10px] tabular-nums text-muted-foreground">
+                      <span className="rounded-full bg-muted px-2 font-mono text-[10px] tabular-nums text-muted-foreground">
                         {item.count}
                       </span>
                     ) : null}
@@ -696,7 +707,7 @@ function SubagentSheetInner({
                 <div className="flex min-w-0 flex-col gap-4">
                   {tab === "overview" ? (
                     <div className="space-y-4" data-testid="subagent-overview">
-                      <dl className="grid grid-cols-2 gap-x-3 gap-y-2.5 rounded-xl border bg-muted/20 p-3 text-[11px] sm:grid-cols-3">
+                      <dl className="grid grid-cols-2 gap-x-3 gap-y-3 rounded-sm border bg-muted/20 p-3 text-[11px] sm:grid-cols-3">
                         <OverviewMeta label="类型" mono>
                           {activeEntry.agentType}
                         </OverviewMeta>
@@ -736,7 +747,7 @@ function SubagentSheetInner({
                       </dl>
                       {taskError ? (
                         <div
-                          className="rounded-xl border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs leading-relaxed break-words whitespace-pre-wrap text-destructive"
+                          className="rounded-sm border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs leading-relaxed break-words whitespace-pre-wrap text-destructive"
                           data-testid="subagent-task-error"
                         >
                           {taskError}
@@ -748,13 +759,13 @@ function SubagentSheetInner({
                         <TranscriptSkeleton />
                       ) : (
                         <div
-                          className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed bg-muted/20 px-4 py-8 text-center text-xs leading-relaxed text-muted-foreground"
+                          className="flex flex-col items-center justify-center gap-2 rounded-sm border border-dashed bg-muted/20 px-4 py-8 text-center text-xs leading-relaxed text-muted-foreground"
                           role="status"
                           data-testid="subagent-overview-pending"
                         >
                           {running ? (
                             <>
-                              <Loader2 className="size-4 animate-spin" aria-hidden="true" />子 Agent
+                              <Loader2 className="size-icon animate-spin" aria-hidden="true" />子 Agent
                               正在运行，等待最终结果…
                             </>
                           ) : (
@@ -766,7 +777,7 @@ function SubagentSheetInner({
                   ) : null}
 
                   {tab === "tools" ? (
-                    <div className="space-y-2.5" data-testid="subagent-tools-tab">
+                    <div className="space-y-3" data-testid="subagent-tools-tab">
                       {toolItems.length > 0 ? (
                         <>
                           <p className="text-[11px] text-muted-foreground">
@@ -779,10 +790,10 @@ function SubagentSheetInner({
                         <TranscriptSkeleton />
                       ) : (
                         <div
-                          className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed bg-muted/20 px-4 py-10 text-center text-xs text-muted-foreground"
+                          className="flex flex-col items-center justify-center gap-2 rounded-sm border border-dashed bg-muted/20 px-4 py-10 text-center text-xs text-muted-foreground"
                           data-testid="subagent-tools-empty"
                         >
-                          <Wrench className="size-5" aria-hidden="true" />
+                          <Wrench className="size-icon-md" aria-hidden="true" />
                           {running ? "子 Agent 运行中，暂未记录到工具调用…" : "暂无工具调用记录"}
                         </div>
                       )}
@@ -807,7 +818,7 @@ function SubagentSheetInner({
                         <>
                           {taskError ? (
                             <div
-                              className="rounded-xl border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs leading-relaxed break-words whitespace-pre-wrap text-destructive"
+                              className="rounded-sm border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs leading-relaxed break-words whitespace-pre-wrap text-destructive"
                               data-testid="subagent-task-error"
                             >
                               {taskError}
@@ -818,7 +829,8 @@ function SubagentSheetInner({
                               className="flex flex-col items-center justify-center gap-2 py-10 text-xs text-muted-foreground"
                               role="status"
                             >
-                              <Loader2 className="size-4 animate-spin" aria-hidden="true" />子 Agent 正在运行，等待输出…
+                              <Loader2 className="size-icon animate-spin" aria-hidden="true" />子 Agent
+                              正在运行，等待输出…
                             </div>
                           ) : hasResult && typeof activeResult === "string" ? (
                             <ResultSection content={activeResult} isError={isError} note={fallbackNote} />

@@ -70,15 +70,35 @@ export function SitemapWorkbench({ sessionId }: { sessionId: string | null }) {
     };
   }, []);
 
-  // Escape to close, simple Tab focus trap and focus restoration to the previously focused control.
+  // Escape closes the innermost open layer first and only closes the floating window when nothing
+  // inside it is open. Capturing on `document` means this handler runs before any inner handler, so
+  // it must NOT swallow the event when an inner layer (node detail dialog, legend popover, …) is
+  // still open; those get the Escape and the window stays. Otherwise the window closes as before.
   React.useEffect(() => {
     if (!floatingOpen || minimized) return;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const dialog = dialogRef.current;
     dialog?.focus({ preventScroll: true });
 
+    /**
+     * True when a dismissible layer inside the window is open and will consume the Escape itself:
+     * the node detail dialog (topology / sitemap) or the edge legend popover. Tree-node and
+     * canvas expand states also use `aria-expanded` but are not "layers", so they are deliberately
+     * excluded — otherwise an expanded tree group would keep the window from closing on Escape.
+     */
+    const hasOpenInnerLayer = () => {
+      const container = dialogRef.current;
+      if (!container) return false;
+      return Boolean(
+        container.querySelector(
+          '[data-testid="topology-node-detail"], [data-testid="sitemap-node-detail"], [data-testid="topology-legend-toggle"][aria-expanded="true"]',
+        ),
+      );
+    };
+
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        if (hasOpenInnerLayer()) return;
         event.preventDefault();
         event.stopPropagation();
         sitemapUiActions.setFloatingOpen(false);
@@ -125,12 +145,12 @@ export function SitemapWorkbench({ sessionId }: { sessionId: string | null }) {
         <button
           type="button"
           data-testid="sitemap-minimized-pill"
-          title="展开路径路线图工作台"
+          title="展开路径图工作台"
           onClick={() => sitemapUiActions.setMinimized(false)}
-          className="glass-strong flex items-center gap-2 rounded-full px-4 py-2.5 text-xs font-medium text-foreground transition-colors hover:ring-2 hover:ring-ring/30"
+          className="glass-strong flex items-center gap-2 rounded-full px-4 py-3 text-xs font-medium text-foreground transition-colors hover:ring-2 hover:ring-ring/30"
         >
-          <Waypoints className="size-4 text-sky-500" aria-hidden="true" />
-          <span>路径路线图</span>
+          <Waypoints className="size-icon text-sky-500" aria-hidden="true" />
+          <span>路径图</span>
         </button>
       </div>,
       document.body,
@@ -159,11 +179,15 @@ export function SitemapWorkbench({ sessionId }: { sessionId: string | null }) {
     const baseX = pos.x;
     const baseY = pos.y;
     const w = size.w;
+    const h = size.h;
 
     const onMove = (ev: PointerEvent) => {
       ev.preventDefault();
-      const nx = clampNum(baseX + (ev.clientX - startX), -w + 140, window.innerWidth - 120);
-      const ny = clampNum(baseY + (ev.clientY - startY), 0, Math.max(0, window.innerHeight - 48));
+      // Keep the whole window on screen with an 8px margin on every side.
+      const maxX = Math.max(8, window.innerWidth - w - 8);
+      const maxY = Math.max(8, window.innerHeight - h - 8);
+      const nx = clampNum(baseX + (ev.clientX - startX), Math.min(8, maxX), maxX);
+      const ny = clampNum(baseY + (ev.clientY - startY), Math.min(8, maxY), maxY);
       sitemapUiActions.setFloatPos({ x: Math.round(nx), y: Math.round(ny) });
     };
     const onUp = () => {
@@ -188,14 +212,25 @@ export function SitemapWorkbench({ sessionId }: { sessionId: string | null }) {
     const startY = e.clientY;
     const baseW = size.w;
     const baseH = size.h;
+    const baseX = pos.x;
+    const baseY = pos.y;
     const minW = Math.min(SITEMAP_MIN_W, Math.max(280, window.innerWidth - 16));
     const minH = Math.min(SITEMAP_MIN_H, Math.max(240, window.innerHeight - 16));
 
     const onMove = (ev: PointerEvent) => {
       ev.preventDefault();
-      const w = clampNum(baseW + (ev.clientX - startX), minW, Math.max(minW, window.innerWidth - pos.x));
-      const h = clampNum(baseH + (ev.clientY - startY), minH, Math.max(minH, window.innerHeight - pos.y));
-      sitemapUiActions.setFloatSize({ w: Math.round(w), h: Math.round(h) });
+      const maxW = Math.max(minW, window.innerWidth - 16);
+      const maxH = Math.max(minH, window.innerHeight - 16);
+      const w = clampNum(baseW + (ev.clientX - startX), minW, maxW);
+      const h = clampNum(baseH + (ev.clientY - startY), minH, maxH);
+      // Once the right/bottom edge hits the viewport margin, shift the window left/up so the
+      // drag can keep growing all the way to innerWidth/innerHeight - 16 (instead of stalling).
+      const nx = clampNum(Math.min(baseX, window.innerWidth - 8 - w), 8, Math.max(8, window.innerWidth - 8 - w));
+      const ny = clampNum(Math.min(baseY, window.innerHeight - 8 - h), 8, Math.max(8, window.innerHeight - 8 - h));
+      sitemapUiActions.setFloatGeometry(
+        { w: Math.round(w), h: Math.round(h) },
+        { x: Math.round(nx), y: Math.round(ny) },
+      );
     };
     const onUp = () => {
       window.removeEventListener("pointermove", onMove);
@@ -217,10 +252,10 @@ export function SitemapWorkbench({ sessionId }: { sessionId: string | null }) {
       data-testid="sitemap-workbench"
       data-compact={compact ? "true" : "false"}
       style={windowStyle}
-      className="glass-strong fixed z-[70] flex flex-col overflow-hidden rounded-[18px] text-foreground outline-none"
+      className="glass-strong fixed z-[70] flex flex-col overflow-hidden rounded-xl text-foreground outline-none"
       role="dialog"
       aria-modal="true"
-      aria-label="路径路线图工作台"
+      aria-label="路径图工作台"
       tabIndex={-1}
     >
       <div
@@ -228,14 +263,14 @@ export function SitemapWorkbench({ sessionId }: { sessionId: string | null }) {
         onPointerDown={compact ? undefined : startHeaderDrag}
         className={
           compact
-            ? "glass-bar flex h-11 shrink-0 items-center justify-between border-b px-3 select-none"
-            : "glass-bar flex h-11 shrink-0 cursor-move touch-none items-center justify-between border-b px-3 select-none"
+            ? "glass-bar flex h-control-lg shrink-0 items-center justify-between border-b px-3 select-none"
+            : "glass-bar flex h-control-lg shrink-0 cursor-move touch-none items-center justify-between border-b px-3 select-none"
         }
       >
-        <div className="flex min-w-0 items-center gap-1.5">
-          {compact ? null : <GripVertical className="size-3.5 shrink-0 text-muted-foreground/60" aria-hidden="true" />}
-          <Waypoints className="size-4 shrink-0 text-sky-500" aria-hidden="true" />
-          <span className="truncate text-xs font-semibold">路径路线图</span>
+        <div className="flex min-w-0 items-center gap-2">
+          {compact ? null : <GripVertical className="size-icon shrink-0 text-muted-foreground/60" aria-hidden="true" />}
+          <Waypoints className="size-icon shrink-0 text-sky-500" aria-hidden="true" />
+          <span className="truncate text-xs font-semibold">路径图</span>
           <span className="hidden text-[11px] text-muted-foreground sm:inline">JS 路径 · 网络拓扑 · JS 情报</span>
         </div>
         <div className="flex shrink-0 items-center gap-1">
@@ -243,7 +278,7 @@ export function SitemapWorkbench({ sessionId }: { sessionId: string | null }) {
             type="button"
             variant="ghost"
             size="icon-sm"
-            className="size-8 cursor-default"
+            className="cursor-default"
             title="最小化为屏幕右下角胶囊"
             aria-label="最小化路径图"
             data-testid="sitemap-minimize-btn"
@@ -255,7 +290,7 @@ export function SitemapWorkbench({ sessionId }: { sessionId: string | null }) {
             type="button"
             variant="ghost"
             size="icon-sm"
-            className="size-8 cursor-default"
+            className="cursor-default"
             title={compact ? "关闭浮窗（Esc）" : "关闭浮窗"}
             aria-label="关闭路径图"
             data-testid="sitemap-close-btn"
@@ -266,19 +301,24 @@ export function SitemapWorkbench({ sessionId }: { sessionId: string | null }) {
         </div>
       </div>
 
-      <div className="relative flex min-h-0 flex-1 flex-col">
+      <div className="@container relative flex min-h-0 flex-1 flex-col">
         <SitemapPanel sessionId={sessionId} onRequestDock={handleRequestDock} />
       </div>
 
       {compact ? null : (
         <div
           data-testid="sitemap-resize-handle"
-          title="拖动调整浮窗大小"
+          title="拖动调整浮窗大小（双击恢复默认尺寸并居中）"
           onPointerDown={startResize}
-          className="absolute right-0 bottom-0 h-5 w-5 cursor-nwse-resize touch-none"
+          onDoubleClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            sitemapUiActions.resetFloatGeometry();
+          }}
+          className="absolute right-0 bottom-0 size-control-xs cursor-nwse-resize touch-none"
           aria-hidden="true"
         >
-          <div className="pointer-events-none absolute right-1.5 bottom-1.5 size-2.5 border-r-2 border-b-2 border-muted-foreground/45" />
+          <div className="pointer-events-none absolute right-2 bottom-2 size-3 border-r-2 border-b-2 border-muted-foreground/45" />
         </div>
       )}
     </div>,

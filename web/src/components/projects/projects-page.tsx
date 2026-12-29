@@ -168,7 +168,7 @@ export function ProjectsPage() {
             size="xs"
             onClick={clearFocusProject}
             data-testid="projects-focus-clear"
-            className="h-6 shrink-0 px-2 text-[11px]"
+            className="h-control-xs shrink-0 px-2 text-[11px]"
           >
             取消定位
           </Button>
@@ -181,18 +181,18 @@ export function ProjectsPage() {
             <Card key={index} className="gap-4 py-5">
               <div className="space-y-3 px-5">
                 <div className="flex items-center gap-3">
-                  <Skeleton className="size-10 rounded-lg" />
-                  <div className="space-y-1.5">
+                  <Skeleton className="size-avatar-lg rounded-full" />
+                  <div className="space-y-2">
                     <Skeleton className="h-4 w-28" />
                     <Skeleton className="h-3 w-20" />
                   </div>
                 </div>
-                <Skeleton className="h-3.5 w-full" />
+                <Skeleton className="h-4 w-full" />
                 <Skeleton className="h-8 w-full" />
                 <div className="grid grid-cols-3 gap-2">
-                  <Skeleton className="h-12 rounded-lg" />
-                  <Skeleton className="h-12 rounded-lg" />
-                  <Skeleton className="h-12 rounded-lg" />
+                  <Skeleton className="h-12 rounded-md" />
+                  <Skeleton className="h-12 rounded-md" />
+                  <Skeleton className="h-12 rounded-md" />
                 </div>
               </div>
             </Card>
@@ -237,7 +237,7 @@ export function ProjectsPage() {
                 key={project.id}
                 data-project-focus={focused ? "true" : undefined}
                 className={cn(
-                  "rounded-[18px] transition-shadow",
+                  "rounded-lg transition-shadow",
                   focused && "ring-2 ring-primary ring-offset-2 ring-offset-background",
                 )}
               >

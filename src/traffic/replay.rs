@@ -88,9 +88,14 @@ impl std::fmt::Display for ReplayError {
     }
 }
 
+/// Whether an HTTP method is non-destructive for SRC probing (`GET`, `HEAD`, `OPTIONS`).
+/// Method names are compared case-insensitively after trimming.
+pub fn is_safe_probe_method(method: &str) -> bool {
+    matches!(method.trim().to_ascii_uppercase().as_str(), "GET" | "HEAD" | "OPTIONS")
+}
+
 #[derive(Debug, Clone, Default)]
-pub struct ReplayInput {
-    pub id: Option<u64>,
+pub struct ReplayInput {    pub id: Option<u64>,
     pub method: Option<String>,
     pub url: Option<String>,
     pub headers: Option<BTreeMap<String, String>>,
@@ -1499,7 +1504,7 @@ pub async fn execute_batch_probes(
     reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| {
         ReplayError::bad_request(format!("invalid HTTP `method` `{method}`"))
     })?;
-    if spec.src_mode && !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+    if spec.src_mode && !is_safe_probe_method(&method) {
         return Err(ReplayError::forbidden(format!(
             "method `{method}` is not allowed in SRC mode (only GET, HEAD, OPTIONS)"
         )));

@@ -34,21 +34,21 @@ function ToolRow({
   const detailId = `tool-detail-${tool.name}`;
   return (
     <div data-testid={`tool-row-${tool.name}`} className="border-b border-border/60 last:border-b-0">
-      <div className="flex items-start gap-2 px-3 py-2.5 sm:px-5">
+      <div className="flex items-start gap-2 px-3 py-3 sm:px-5">
         <button
           type="button"
           onClick={onToggle}
           aria-expanded={expanded}
           aria-controls={detailId}
           data-testid={`tool-expand-${tool.name}`}
-          className="flex min-w-0 flex-1 items-start gap-2.5 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+          className="flex min-w-0 flex-1 items-start gap-3 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
           title={expanded ? "收起工具详情" : "展开工具详情与参数 Schema"}
         >
-          <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border bg-muted/40 text-foreground">
-            <Icon className="size-3.5" aria-hidden="true" />
+          <span className="flex size-icon-lg shrink-0 items-center justify-center rounded-md border bg-muted/40 text-foreground">
+            <Icon className="size-icon" aria-hidden="true" />
           </span>
-          <span className="min-w-0 flex-1">
-            <span className="flex flex-wrap items-center gap-1.5">
+          <span className="flex min-w-0 flex-1 flex-col gap-1">
+            <span className="flex flex-wrap items-center gap-2">
               <span className="truncate font-mono text-sm font-medium" title={tool.name}>
                 {tool.name}
               </span>
@@ -58,7 +58,7 @@ function ToolRow({
             </span>
             <span
               className={cn(
-                "mt-0.5 block text-xs leading-relaxed break-words text-muted-foreground",
+                "block text-xs leading-relaxed break-words text-muted-foreground",
                 !expanded && "line-clamp-1",
               )}
             >
@@ -66,7 +66,10 @@ function ToolRow({
             </span>
           </span>
           <ChevronDown
-            className={cn("mt-1 size-4 shrink-0 text-muted-foreground transition-transform", expanded && "rotate-180")}
+            className={cn(
+              "size-icon shrink-0 icon-first-line text-muted-foreground transition-transform",
+              expanded && "rotate-180",
+            )}
             aria-hidden="true"
           />
         </button>
@@ -74,7 +77,7 @@ function ToolRow({
           type="button"
           variant="ghost"
           size="icon-sm"
-          className="size-8 shrink-0 text-muted-foreground hover:text-foreground"
+          className="size-control-sm shrink-0 text-muted-foreground hover:text-foreground"
           onClick={onCopy}
           aria-label={`复制工具名 ${tool.name}`}
           title="复制工具名"
@@ -93,11 +96,11 @@ function ToolRow({
             </p>
           </section>
           <section className="space-y-1">
-            <h3 className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-              <Code2 className="size-3.5" aria-hidden="true" />
+            <h3 className="flex items-center gap-2 text-[11px] font-medium text-muted-foreground">
+              <Code2 className="size-icon" aria-hidden="true" />
               参数 Schema
             </h3>
-            <div className="rounded-lg border border-dashed bg-background/60 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+            <div className="rounded-md border border-dashed bg-background/60 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
               参数 Schema 可由此处查看
               <span className="font-medium text-foreground">
                 （当前后端 /api/meta 仅返回 name 与 description，未暴露 input schema）
@@ -204,10 +207,10 @@ export function ToolsPage() {
           <div className="space-y-4 p-5">
             {[0, 1, 2, 3, 4, 5].map((index) => (
               <div key={index} className="flex items-center gap-4">
-                <Skeleton className="size-8 shrink-0 rounded-lg" />
+                <Skeleton className="size-icon-lg shrink-0 rounded-md" />
                 <Skeleton className="h-4 w-24 shrink-0" />
-                <Skeleton className="h-3.5 w-14 shrink-0" />
-                <Skeleton className="h-3.5 min-w-0 flex-1" />
+                <Skeleton className="h-4 w-14 shrink-0" />
+                <Skeleton className="h-4 min-w-0 flex-1" />
               </div>
             ))}
           </div>
@@ -230,9 +233,9 @@ export function ToolsPage() {
         <>
           <div className="space-y-2" data-testid="tools-toolbar">
             <div className="flex flex-wrap items-center gap-2">
-              <div className="relative min-w-[180px] flex-1 sm:max-w-xs">
+              <div className="relative min-w-45 flex-1 sm:max-w-xs">
                 <Search
-                  className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+                  className="pointer-events-none absolute top-1/2 left-3 size-icon -translate-y-1/2 text-muted-foreground"
                   aria-hidden="true"
                 />
                 <Input
@@ -241,16 +244,16 @@ export function ToolsPage() {
                   placeholder="搜索工具名、分类或说明…"
                   aria-label="搜索工具"
                   data-testid="tools-search"
-                  className="h-8 pr-8 pl-8 text-xs"
+                  className="h-control-sm pr-8 pl-8 text-xs"
                 />
                 {query ? (
                   <button
                     type="button"
                     onClick={() => setQuery("")}
                     aria-label="清空搜索"
-                    className="absolute top-1/2 right-1 -translate-y-1/2 rounded-sm p-1.5 text-muted-foreground hover:text-foreground"
+                    className="absolute top-1/2 right-0 flex size-control-sm -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
                   >
-                    <X className="size-3.5" />
+                    <X className="size-icon" />
                   </button>
                 ) : null}
               </div>
@@ -259,7 +262,7 @@ export function ToolsPage() {
                 onChange={(event) => setSortMode(event.target.value as SortMode)}
                 aria-label="工具排序方式"
                 data-testid="tools-sort"
-                className="h-8 rounded-md border bg-background px-2 text-xs text-foreground outline-none focus-visible:border-ring"
+                className="h-control-sm rounded-sm border bg-background px-2 text-xs text-foreground outline-none focus-visible:border-ring"
               >
                 <option value="default">默认顺序</option>
                 <option value="name">按名称 A→Z</option>
@@ -269,20 +272,26 @@ export function ToolsPage() {
                 显示 {filtered.length} / {tools.length}
               </span>
               {hasFilters ? (
-                <Button type="button" variant="ghost" size="sm" onClick={resetFilters} className="h-8 px-2 text-xs">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={resetFilters}
+                  className="h-control-sm px-2 text-xs"
+                >
                   重置筛选
                 </Button>
               ) : null}
             </div>
             {/* biome-ignore lint/a11y/useSemanticElements: compact segmented filter control wrapping buttons */}
-            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="按分类筛选工具">
+            <div className="flex flex-wrap items-center gap-2" role="group" aria-label="按分类筛选工具">
               <button
                 type="button"
                 aria-pressed={category === "all"}
                 onClick={() => setCategory("all")}
                 data-testid="tools-category-all"
                 className={cn(
-                  "inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                  "inline-flex h-control-sm items-center gap-1 rounded-sm border px-2 text-[11px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
                   category === "all"
                     ? "border-primary/40 bg-primary/10 text-primary"
                     : "border-border bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground",
@@ -301,7 +310,7 @@ export function ToolsPage() {
                     onClick={() => setCategory(cat)}
                     data-testid={`tools-category-${cat}`}
                     className={cn(
-                      "inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                      "inline-flex h-control-sm items-center gap-1 rounded-sm border px-2 text-[11px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
                       selected
                         ? "border-primary/40 bg-primary/10 text-primary"
                         : "border-border bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground",

@@ -57,17 +57,13 @@ export function TaskStatusBadge({ status, className }: { status: TaskStatus; cla
   return (
     <Badge
       variant="outline"
-      className={cn(
-        "h-5 gap-1 rounded-full px-2 text-[11px] font-medium whitespace-nowrap",
-        badgeTone[status],
-        className,
-      )}
+      className={cn("text-[11px] font-medium whitespace-nowrap", badgeTone[status], className)}
       data-testid={`task-status-badge-${status}`}
     >
       {status === "pending" ? (
-        <Clock className="size-3 shrink-0" aria-hidden="true" />
+        <Clock className="size-icon shrink-0" aria-hidden="true" />
       ) : (
-        <TaskStatusIcon status={status} className="size-3" />
+        <TaskStatusIcon status={status} className="size-icon" />
       )}
       {taskStatusLabel(status)}
     </Badge>

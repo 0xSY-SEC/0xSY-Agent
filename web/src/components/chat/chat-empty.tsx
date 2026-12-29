@@ -41,8 +41,8 @@ export function ChatEmpty({
     return (
       <div className="flex min-h-full w-full flex-col items-center justify-center px-4 py-10 text-center sm:px-6">
         <div className="flex w-full max-w-xl flex-col items-center gap-3">
-          <div className="flex size-12 items-center justify-center rounded-2xl border bg-card text-foreground shadow-sm">
-            <FolderKanban className="size-6" />
+          <div className="flex size-icon-xl items-center justify-center rounded-md border bg-card text-foreground shadow-sm">
+            <FolderKanban className="size-icon-md" />
           </div>
           <h2 className="mt-1 text-2xl font-semibold tracking-tight sm:text-3xl">先创建或选择项目</h2>
           <p className="max-w-md text-sm leading-relaxed text-muted-foreground">
@@ -61,11 +61,11 @@ export function ChatEmpty({
 
   return (
     <div className="oxsy-hero-fade flex min-h-full w-full flex-col items-center justify-center px-4 py-10 text-center sm:px-6">
-      <div className="flex w-full max-w-xl flex-col items-center gap-2.5">
-        <div className="relative flex size-12 items-center justify-center rounded-2xl border border-border/60 bg-muted/40 text-xl font-semibold text-foreground">
+      <div className="flex w-full max-w-xl flex-col items-center gap-3">
+        <div className="relative flex size-avatar-lg items-center justify-center rounded-full border border-border/60 bg-muted/40 text-xl font-semibold text-foreground">
           <span style={{ color: projectColorHex(project.color) }}>{projectInitial(project.name)}</span>
         </div>
-        <span className="mt-1 inline-flex max-w-full items-center gap-1.5 rounded-full border border-border/50 bg-muted/30 px-2.5 py-0.5 text-xs font-medium">
+        <span className="mt-1 inline-flex max-w-full items-center gap-2 rounded-full border border-border/50 bg-muted/30 px-3 py-1 text-xs font-medium">
           <span className="text-[10px] font-normal tracking-wide text-muted-foreground uppercase">当前项目</span>
           <span
             className="size-2 shrink-0 rounded-full"
@@ -84,8 +84,8 @@ export function ChatEmpty({
             工作目录：{project.cwd}
           </p>
         ) : null}
-        <div className="mt-2 flex w-full max-w-md flex-col items-center gap-1.5">
-          <fieldset className="inline-flex items-center rounded-full border border-border/60 bg-muted/30 p-0.5">
+        <div className="mt-2 flex w-full max-w-md flex-col items-center gap-2">
+          <fieldset className="inline-flex items-center rounded-full border border-border/60 bg-muted/30 p-1">
             <legend className="sr-only">新建会话模式</legend>
             {availableModes.map((mode) => {
               const selected = engagementMode === mode;
@@ -122,11 +122,11 @@ export function ChatEmpty({
               disabled={disabled}
               onClick={() => onPick(text)}
               style={{ animationDelay: `${140 + i * 70}ms` }}
-              className="oxsy-stagger-pop group inline-flex items-center gap-2 rounded-full border border-border/50 bg-muted/40 px-3.5 py-2 text-xs text-foreground/85 transition-all duration-200 ease-out outline-none hover:-translate-y-0.5 hover:border-border hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40 disabled:pointer-events-none disabled:opacity-50"
+              className="oxsy-stagger-pop group inline-flex items-center gap-2 rounded-full border border-border/50 bg-muted/40 px-4 py-2 text-xs text-foreground/85 transition-all duration-200 ease-out outline-none hover:-translate-y-0.5 hover:border-border hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40 disabled:pointer-events-none disabled:opacity-50"
             >
-              <Icon className="size-3.5 shrink-0 text-muted-foreground transition-colors group-hover:text-foreground" />
+              <Icon className="size-icon shrink-0 text-muted-foreground transition-colors group-hover:text-foreground" />
               <span className="leading-snug font-medium">{text}</span>
-              <ArrowUpRight className="size-3 shrink-0 text-muted-foreground/40 transition-colors group-hover:text-muted-foreground" />
+              <ArrowUpRight className="size-icon shrink-0 text-muted-foreground/40 transition-colors group-hover:text-muted-foreground" />
             </button>
           ))}
         </div>

@@ -22,7 +22,7 @@ use serde_json::Value;
 pub const SEND_MESSAGE_DESCRIPTION: &str = "Send a message to a background agent by its agentId / task id. If the agent \
 is still running, the message is queued and delivered to it at its next tool round. If the agent has already finished, \
 failed or been stopped, it is resumed in the background from its saved transcript with your message appended as a new \
-user turn. In both cases the agent's reply arrives later as a `<task-notification>`.";
+user turn. In both cases the agent's reply arrives later as a `<task-notification>`. Fork subagents cannot use this tool: it is inherited only because a fork shares the parent's tool array for prompt caching, and calling it from a fork is rejected.";
 
 /// Input schema for the `send_message` tool.
 #[derive(Debug, Deserialize, JsonSchema)]

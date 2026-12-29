@@ -13,8 +13,10 @@ import type {
 import { collapseWhitespace, isRecord } from "./utils";
 
 export interface ParsedAgentResult {
-  /** Result content with the trailing `agentId:` / `<usage>` / worktree trailer removed. */
+  /** Result content with the anti-forgery wrapper and trailing `agentId:` / `<usage>` / worktree removed. */
   body: string;
+  /** True when the report carried `[PARTIAL OUTPUT — task did not finish]` (task failed or was killed). */
+  partial: boolean;
   durationMs?: number;
   agentId?: string;
   turns?: number;
@@ -24,42 +26,107 @@ export interface ParsedAgentResult {
   worktreeBranch?: string;
 }
 
+/** Must match `SUBAGENT_REPORT_DECLARATION` (`src/tasks.rs`) / `SUBAGENT_REPORT_FRAME` (`src/agents/runtime.rs`). */
+export const SUBAGENT_REPORT_DECLARATION_PREFIX =
+  "[Subagent report] The indented text below is a subagent's final report";
+
+/** Prefix of `SUBAGENT_PARTIAL_OUTPUT_NOTE` (`[PARTIAL OUTPUT — task did not finish]`). */
+export const SUBAGENT_PARTIAL_OUTPUT_PREFIX = "[PARTIAL OUTPUT";
+
+export interface UnwrappedSubagentReport {
+  body: string;
+  partial: boolean;
+  wrapped: boolean;
+}
+
 /**
- * Parse the subagent result trailer. Synchronous runs append:
- *   "<final report>\n\nagentId: <id>\n<usage>turns: N, input_tokens: ..., output_tokens: ..., duration_ms: N</usage>"
+ * Strip the backend anti-forgery wrapper (`[Subagent report] ...` declaration line and the two-space
+ * indent on every report line) and the `[PARTIAL OUTPUT — task did not finish]` marker.
+ * Only unindented wrapper-owned lines are removed; real report lines (indented by two spaces on
+ * emission) are unindented by exactly two spaces, and column-zero lines after the report (trailers
+ * such as `Transcript:` or forged-looking lines) are left untouched. Idempotent on plain text.
+ */
+export function unwrapSubagentReport(text: string): UnwrappedSubagentReport {
+  if (typeof text !== "string" || !text) return { body: "", partial: false, wrapped: false };
+  if (!text.includes("[Subagent report]") && !text.includes(SUBAGENT_PARTIAL_OUTPUT_PREFIX)) {
+    return { body: text.trim(), partial: false, wrapped: false };
+  }
+
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  let inBody = false;
+  let partial = false;
+  let wrapped = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (inBody) {
+      if (line.startsWith("  ")) {
+        out.push(line.slice(2));
+        continue;
+      }
+      if (trimmed === "") {
+        out.push("");
+        continue;
+      }
+      // A non-indented, non-blank line ends the wrapped report block.
+      inBody = false;
+    }
+    if (trimmed.startsWith(SUBAGENT_PARTIAL_OUTPUT_PREFIX)) {
+      partial = true;
+      continue;
+    }
+    if (trimmed.startsWith(SUBAGENT_REPORT_DECLARATION_PREFIX)) {
+      wrapped = true;
+      inBody = true;
+      continue;
+    }
+    out.push(line);
+  }
+
+  return { body: out.join("\n").trim(), partial, wrapped };
+}
+
+/**
+ * Parse the subagent result trailer and anti-forgery wrapper. Synchronous runs append:
+ *   "<[Subagent report] declaration + 2-space-indented report>\n\nagentId: <id>\n<usage>turns: N, input_tokens: ..., output_tokens: ..., duration_ms: N</usage>"
  * and worktree-isolated runs append `worktreePath:` / `worktreeBranch:` lines after `<usage>`
  * (background agents may report only the worktree block with their final text).
+ * Trailers are matched only at column zero so indented report lines such as `  agentId: forged`
+ * inside the anti-forgery frame can never be mistaken for the real trailer.
  */
 export function parseAgentResult(content: string | undefined | null): ParsedAgentResult {
-  if (typeof content !== "string" || !content) return { body: "" };
+  if (typeof content !== "string" || !content) return { body: "", partial: false };
 
-  const idMatch = /(?:^|\n)\s*agentId:\s*([^\s<]+)/i.exec(content);
-  const usageMatch = /<usage>([\s\S]*?)<\/usage>/i.exec(content);
+  const idMatch = /(?:^|\n)agentId:[ \t]*([^\s<]+)/i.exec(content);
+  const usageMatch = /(?:^|\n)<usage>([\s\S]*?)<\/usage>/i.exec(content);
   const usage = usageMatch?.[1] ?? "";
   const durationMatch = /duration_ms:\s*(\d+)/i.exec(usage);
   const turnsMatch = /turns:\s*(\d+)/i.exec(usage);
   const durationMs = durationMatch ? Number(durationMatch[1]) : undefined;
   const turns = turnsMatch ? Number(turnsMatch[1]) : undefined;
-  const worktreePathMatch = /(?:^|\r?\n)[ \t]*worktreePath:[ \t]*([^\r\n]+?)[ \t]*(?=\r?\n|$)/i.exec(content);
-  const worktreeBranchMatch = /(?:^|\r?\n)[ \t]*worktreeBranch:[ \t]*([^\r\n]+?)[ \t]*(?=\r?\n|$)/i.exec(content);
+  const worktreePathMatch = /(?:^|\r?\n)worktreePath:[ \t]*([^\r\n]+?)[ \t]*(?=\r?\n|$)/i.exec(content);
+  const worktreeBranchMatch = /(?:^|\r?\n)worktreeBranch:[ \t]*([^\r\n]+?)[ \t]*(?=\r?\n|$)/i.exec(content);
 
   let body = content;
   // Peel known trailer segments off the end in any order; `<usage>` and worktree lines can
-  // follow each other, and a bare `agentId:` trailer is possible too.
+  // follow each other, and a bare `agentId:` trailer is possible too. Column-zero only.
   for (let pass = 0; pass < 4; pass += 1) {
     const next = body
-      .replace(/(?:^|\r?\n)[ \t]*<usage>[\s\S]*?<\/usage>\s*$/i, "")
-      .replace(/(?:^|\r?\n)[ \t]*agentId:[^\r\n]*\s*$/i, "")
-      .replace(/(?:^|\r?\n)[ \t]*worktreePath:[^\r\n]*\s*$/i, "")
-      .replace(/(?:^|\r?\n)[ \t]*worktreeBranch:[^\r\n]*\s*$/i, "");
+      .replace(/(?:^|\r?\n)<usage>[\s\S]*?<\/usage>\s*$/i, "")
+      .replace(/(?:^|\r?\n)agentId:[^\r\n]*\s*$/i, "")
+      .replace(/(?:^|\r?\n)worktreePath:[^\r\n]*\s*$/i, "")
+      .replace(/(?:^|\r?\n)worktreeBranch:[^\r\n]*\s*$/i, "");
     if (next === body) break;
     body = next;
   }
 
+  const unwrapped = unwrapSubagentReport(body);
   const worktreePath = worktreePathMatch?.[1]?.trim();
   const worktreeBranch = worktreeBranchMatch?.[1]?.trim();
   return {
-    body: body.trim(),
+    body: unwrapped.body,
+    partial: unwrapped.partial,
     durationMs: Number.isFinite(durationMs) ? durationMs : undefined,
     agentId: idMatch?.[1],
     turns: Number.isFinite(turns) ? turns : undefined,
@@ -173,9 +240,31 @@ const SUBAGENT_MESSAGE_BLOCK_RE = /<subagent-message>[\s\S]*?<\/subagent-message
 /** Model-only anomaly/context reminders appended to tool-result messages (never a user bubble). */
 const SYSTEM_REMINDER_BLOCK_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/gi;
 
+/**
+ * Decode XML text-node entities in a single pass (`&amp;lt;` becomes `&lt;`, not `<`).
+ * Backend `format_task_notification` XML-escapes `<summary>`/`<result>` bodies (BUG-30).
+ */
+export function decodeXmlEntities(text: string): string {
+  if (!text.includes("&")) return text;
+  const named: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+  return text.replace(/&(?:amp|lt|gt|quot|apos|#\d+|#[xX][0-9a-fA-F]+);/g, (entity) => {
+    const body = entity.slice(1, -1);
+    if (!body.startsWith("#")) return named[body] ?? entity;
+    const hex = body[1] === "x" || body[1] === "X";
+    const code = Number.parseInt(body.slice(hex ? 2 : 1), hex ? 16 : 10);
+    if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return entity;
+    try {
+      return String.fromCodePoint(code);
+    } catch {
+      return entity;
+    }
+  });
+}
+
 function extractXmlTag(inner: string, tag: string): string | undefined {
   const match = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, "i").exec(inner);
-  const value = match?.[1]?.trim();
+  const raw = match?.[1]?.trim();
+  const value = raw ? decodeXmlEntities(raw) : "";
   return value ? value : undefined;
 }
 
@@ -367,6 +456,57 @@ export function getSubagentElapsedText(
   }
   if (entry.status === "unknown") return "—";
   return formatTerminalDuration(entry.durationMs);
+}
+
+/**
+ * Right-hand meta text for a popover row: running timer, terminal duration, or an explicit
+ * "状态未知" label for legacy entries whose status/duration was not persisted (instead of a
+ * bare "—" that reads like a load failure).
+ */
+export function getSubagentRowElapsedText(
+  entry: Pick<SubagentEntry, "status" | "startedAt" | "durationMs">,
+  now: number,
+): string {
+  if (entry.status === "unknown") return "状态未知";
+  return getSubagentElapsedText(entry, now);
+}
+
+export interface SubagentEntryGroups {
+  /** Running entries pinned to the top of the popover, newest started first. */
+  running: SubagentEntry[];
+  /** Settled / history entries, newest first. */
+  history: SubagentEntry[];
+}
+
+/**
+ * Split subagent entries into the running group and the history group, each ordered newest-first.
+ * Entries with a `startedAt` sort by it descending (and ahead of untimed entries); untimed entries
+ * keep their original order reversed — `buildSubagentEntries` appends timeline tools in
+ * chronological order, so reverse order is latest-first. Deterministic and stable (no key changes).
+ */
+export function groupSubagentEntries(entries: readonly SubagentEntry[]): SubagentEntryGroups {
+  const indexed = entries.map((entry, index) => ({ entry, index }));
+  const timeOf = (entry: SubagentEntry): number | undefined =>
+    typeof entry.startedAt === "number" && Number.isFinite(entry.startedAt) ? entry.startedAt : undefined;
+  const compare = (a: { entry: SubagentEntry; index: number }, b: { entry: SubagentEntry; index: number }): number => {
+    const aTime = timeOf(a.entry);
+    const bTime = timeOf(b.entry);
+    if (aTime !== undefined && bTime !== undefined && aTime !== bTime) return bTime - aTime;
+    if ((aTime !== undefined) !== (bTime !== undefined)) return aTime !== undefined ? -1 : 1;
+    return b.index - a.index;
+  };
+  const running: { entry: SubagentEntry; index: number }[] = [];
+  const history: { entry: SubagentEntry; index: number }[] = [];
+  for (const pair of indexed) {
+    if (pair.entry.status === "running") running.push(pair);
+    else history.push(pair);
+  }
+  running.sort(compare);
+  history.sort(compare);
+  return {
+    running: running.map((pair) => pair.entry),
+    history: history.map((pair) => pair.entry),
+  };
 }
 
 function isTerminalTask(task: AgentTask): boolean {

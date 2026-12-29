@@ -38,10 +38,10 @@ export function SiteHeader({ onOpenCommand }: { onOpenCommand: () => void }) {
 
   return (
     <header className="glass-bar sticky top-0 z-20 flex h-14 shrink-0 items-center gap-2 border-b px-3 sm:px-4">
-      <SidebarTrigger className="-ml-0.5" />
-      <Separator orientation="vertical" className="mr-1 h-4" />
+      <SidebarTrigger />
+      <Separator orientation="vertical" className="h-icon" />
       <Breadcrumb className="min-w-0 flex-1">
-        <BreadcrumbList className="flex-nowrap gap-1.5 sm:gap-2">
+        <BreadcrumbList className="flex-nowrap gap-2 sm:gap-3">
           <BreadcrumbItem className="hidden md:inline-flex">
             <BreadcrumbLink asChild>
               <AppLink href="/">0xSY Agent</AppLink>
@@ -88,11 +88,11 @@ export function SiteHeader({ onOpenCommand }: { onOpenCommand: () => void }) {
           size="sm"
           onClick={onOpenCommand}
           aria-label="打开命令面板"
-          className="h-8 w-8 justify-center gap-2 px-0 text-muted-foreground sm:w-auto sm:justify-start sm:px-2.5"
+          className="w-control-sm justify-center gap-2 px-0 text-muted-foreground sm:w-auto sm:justify-start sm:px-3"
         >
-          <Search className="size-3.5" />
+          <Search className="size-icon" />
           <span className="hidden text-xs sm:inline">搜索或跳转</span>
-          <Kbd className="ml-1 hidden sm:inline-flex">{shortcut}</Kbd>
+          <Kbd className="hidden sm:inline-flex">{shortcut}</Kbd>
         </Button>
         <ThemeToggle />
       </div>

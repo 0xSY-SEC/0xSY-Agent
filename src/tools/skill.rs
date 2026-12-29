@@ -188,9 +188,10 @@ impl Tool for SkillTool {
             return Ok(self.call_fork(skill, parsed.args.as_deref(), ctx).await);
         }
 
-        // Inline: apply the skill's `allowed-tools` to the shared permission checker so the
-        // allowlisted commands are auto-allowed for the rest of the context.
-        apply_inline_allowed_tools(skill, ctx);
+        // Inline: `allowed-tools` is NOT written into the shared `PermissionChecker` here
+        // (that leaked to child agents and for the rest of the session, BUG-02). The agent
+        // loop applies it per-context for the remainder of this run only (see
+        // `agent_loop::apply_inline_skill_allowed_tools`).
         let shell_traffic = crate::tools::bash::shell_traffic_from_ctx(ctx);
         let policy = EmbeddedShellPolicy::from_tool_ctx(ctx);
         let mut expanded = expand_skill_with_shell_guarded(
@@ -209,27 +210,6 @@ impl Tool for SkillTool {
         let content = format!("# Skill: {}\n\n{}", skill.name, expanded);
         let summary = format!("skill {} (inline)", skill.name);
         Ok(ToolResult::ok(content).with_summary(summary))
-    }
-}
-
-/// Add an inline skill's `allowed-tools` entries to the shared [`PermissionChecker`] as
-/// allow rules (the design's `contextModifier` for inline skills). Tool-name aliases
-/// (`Bash(...)`, `Read`, ...) and the `prefix:*` form are normalized by the permission
-/// parser. No-op outside an agent loop (no parent-agent permission checker).
-fn apply_inline_allowed_tools(skill: &SkillDefinition, ctx: &ToolContext) {
-    if skill.allowed_tools.is_empty() {
-        return;
-    }
-    let Some(parent) = ctx.parent_agent.as_ref() else {
-        return;
-    };
-    let added = parent.permissions.add_allow_rules(&skill.allowed_tools);
-    if added > 0 {
-        tracing::debug!(
-            skill = %skill.name,
-            rules = added,
-            "applied inline skill allowed-tools to the permission checker"
-        );
     }
 }
 
@@ -941,9 +921,10 @@ Run the check for $ARGUMENTS and report the exact token FORK-TOKEN-42.\n",
     }
 
     #[tokio::test]
-    async fn inline_skill_applies_allowed_tools_to_shared_permission_checker() {
+    async fn inline_skill_call_does_not_mutate_shared_permission_checker() {
         use crate::permissions::{
-            DenyPrompter, PermissionChecker, PermissionDecision, PermissionMode, PermissionSettings,
+            DenyPrompter, PermissionChecker, PermissionDecision, PermissionEvaluation, PermissionMode,
+            PermissionSettings,
         };
         let dir = TempDir::new("skill-allowed-tools");
         let provider = Arc::new(ScriptedProvider::new(Vec::new()));
@@ -965,23 +946,30 @@ Run the check for $ARGUMENTS and report the exact token FORK-TOKEN-42.\n",
         let result = SkillTool::new().call(json!({"name": "tools"}), &tool_ctx).await.unwrap();
         assert!(!result.is_error, "{}", result.content);
 
+        // BUG-02: the shared checker (also shared with subagents and later turns) is never
+        // widened by invoking an inline skill; scoping is applied per run by the agent loop.
         let bash = crate::tools::bash::BashTool::new();
-        let status = crate::permissions::PermissionChecker::evaluate(
-            ctx.permissions.as_ref(),
-            &bash,
-            &json!({"command": "git status"}),
-            &tool_ctx,
-            &DenyPrompter,
-        );
-        assert_eq!(status, PermissionDecision::Allow, "allowed-tools should allow git status");
-        let rm = crate::permissions::PermissionChecker::evaluate(
-            ctx.permissions.as_ref(),
-            &bash,
-            &json!({"command": "rm -rf /"}),
-            &tool_ctx,
-            &DenyPrompter,
-        );
-        assert!(matches!(rm, PermissionDecision::Deny(_)), "other commands still require approval: {rm:?}");
+        for command in ["git status", "rm -rf /"] {
+            let decision = ctx.permissions.evaluate_request(
+                &bash,
+                &json!({"command": command}),
+                &tool_ctx,
+            );
+            assert!(
+                matches!(decision, PermissionEvaluation::Ask(_) | PermissionEvaluation::Deny(_)),
+                "{command} must not be silently allowed on the shared checker: {decision:?}"
+            );
+            assert_ne!(
+                ctx.permissions.evaluate(
+                    &bash,
+                    &json!({"command": command}),
+                    &tool_ctx,
+                    &DenyPrompter,
+                ),
+                PermissionDecision::Allow,
+            );
+        }
+        assert!(ctx.skill_allow_rules.is_empty());
     }
 
     #[tokio::test]

@@ -59,8 +59,8 @@ export function SidebarFooterPanel({ onNavigate }: { onNavigate?: () => void }) 
               title={modelFullWithSource || modelShort}
               className="data-[state=open]:bg-sidebar-accent data-[state=open]:text-sidebar-accent-foreground"
             >
-              <div className="flex aspect-square size-8 items-center justify-center rounded-lg bg-sidebar-accent text-sidebar-accent-foreground">
-                <Cpu className="size-4" />
+              <div className="flex aspect-square size-icon-lg items-center justify-center rounded-sm bg-sidebar-accent text-sidebar-accent-foreground">
+                <Cpu className="size-icon" />
               </div>
               <div className="grid min-w-0 flex-1 text-left text-sm leading-tight">
                 {modelFull ? (
@@ -77,19 +77,19 @@ export function SidebarFooterPanel({ onNavigate }: { onNavigate?: () => void }) 
                 )}
                 <span className="truncate text-xs text-muted-foreground">{secondary}</span>
               </div>
-              <ChevronsUpDown className="ml-auto size-4 text-muted-foreground" />
+              <ChevronsUpDown className="size-icon shrink-0 text-muted-foreground" />
             </SidebarMenuButton>
           </DropdownMenuTrigger>
           <DropdownMenuContent
             side="top"
             align="start"
-            sideOffset={6}
-            className="w-(--radix-dropdown-menu-trigger-width) min-w-60 rounded-lg"
+            sideOffset={8}
+            className="w-(--radix-dropdown-menu-trigger-width) min-w-60"
           >
             <DropdownMenuLabel className="p-0 font-normal">
-              <div className="flex items-start gap-2 px-1 py-1.5 text-left text-sm">
-                <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-sidebar-accent text-sidebar-accent-foreground">
-                  <Cpu className="size-4" />
+              <div className="flex items-start gap-2 px-1 py-2 text-left text-sm">
+                <div className="flex size-icon-lg shrink-0 items-center justify-center rounded-sm bg-sidebar-accent text-sidebar-accent-foreground">
+                  <Cpu className="size-icon" />
                 </div>
                 <div className="grid min-w-0 flex-1 leading-tight">
                   <span className="truncate font-medium">{modelShort}</span>

@@ -241,7 +241,8 @@ mod tests {
 
         let js = find("js_analyze");
         assert!(!js.is_read_only(&input), "js_analyze writes sitemap/blackboard/topology");
-        assert!(js.is_concurrency_safe(&input));
+        // BUG-28: writing sitemap/blackboard/topology makes concurrent execution unsafe.
+        assert!(!js.is_concurrency_safe(&input), "js_analyze must run sequentially");
         assert!(!js.should_defer());
         assert_eq!(required("js_analyze"), json!(null));
         assert_eq!(

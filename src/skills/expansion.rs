@@ -154,10 +154,17 @@ impl EmbeddedShellPolicy {
         if let Some(reason) = pre.blocking {
             return Err(format!("blocked by PreToolUse hook: {}", reason.trim()));
         }
-        match self
-            .permissions
-            .evaluate(&bash, &input, &self.tool_ctx, self.prompter.as_ref())
-        {
+        // Async evaluation + `decide_async` so Web approvals can prompt interactively and
+        // session-allow keys (`request.session_key`) are honoured instead of always failing
+        // in synchronous `decide()` (BUG-34).
+        let decision = match self.permissions.evaluate_request(&bash, &input, &self.tool_ctx) {
+            crate::permissions::PermissionEvaluation::Allow => PermissionDecision::Allow,
+            crate::permissions::PermissionEvaluation::Deny(reason) => PermissionDecision::Deny(reason),
+            crate::permissions::PermissionEvaluation::Ask(request) => {
+                Arc::clone(&self.prompter).decide_async(request).await
+            }
+        };
+        match decision {
             PermissionDecision::Allow => Ok(()),
             PermissionDecision::Deny(reason) => Err(format!("permission denied: {reason}")),
             PermissionDecision::Ask(reason) => Err(format!("permission required: {reason}")),
@@ -861,8 +868,27 @@ async fn run_embedded_shell_with_args(
     args: Option<&str>,
     traffic: Option<&ShellTraffic>,
 ) -> Result<String, String> {
+    // Align with `src/tools/bash.rs`:
+    // 1. Project scope hard gate on the command text (URLs, schemeless targets, proxy
+    //    stripping) before anything is spawned.
+    if let Some(scope) = traffic.and_then(|t| t.config.scope.as_ref()).filter(|s| s.is_enforced())
+        && let Err(e) = scope.check_bash_command(command)
+    {
+        return Err(format!("[shell command blocked: blocked by project scope: {e}]"));
+    }
+    // 2. When the scope-enforcing proxy is mandatory it must start; never run the command
+    //    unproxied (fail closed), exactly like the `bash` tool.
     let proxy = match traffic {
-        Some(t) => t.start_proxy().await,
+        Some(t) => match t.start_proxy().await {
+            Some(p) => Some(p),
+            None if crate::tools::bash::scope_proxy_required(traffic) => {
+                return Err(
+                    "[shell command blocked: blocked by project scope: scope-enforcing proxy failed to start; refusing to run command unproxied]"
+                        .to_string(),
+                );
+            }
+            None => None,
+        },
         None => None,
     };
     let mut cmd = shell_command(command, cwd, args, proxy.as_ref());
@@ -1418,6 +1444,36 @@ api[!`printenv ANTHROPIC_API_KEY || true`]",
         assert!(slash_command_effort(&registry, "/bad go").is_none());
         let bad_expanded = expand_slash_command(&registry, dir.path(), "/bad").await.unwrap();
         assert!(bad_expanded.contains("invalid effort `wrong`"), "{bad_expanded}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skill_shell_embed_honours_scope_precheck_like_bash() {
+        use crate::scope::ScopePolicy;
+        use crate::traffic::proxy::ShellTraffic;
+        use std::sync::Arc;
+
+        // Enforced scope: an out-of-scope URL is rejected before the command runs.
+        let scope = Arc::new(ScopePolicy {
+            domains: vec!["example.com".to_string()],
+            ..ScopePolicy::default()
+        });
+        let traffic = ShellTraffic::from_scope(Arc::clone(&scope), Some("main"), Some("s"), Some("p"));
+        let dir = TempDir::new("skillscope");
+        let evil = skill_with("Out: !`curl -s https://evil.test/ && touch pwned`");
+        let expanded = expand_skill_with_shell_with_traffic(&evil, None, dir.path(), Some(&traffic)).await;
+        assert!(expanded.contains("blocked by project scope"), "{expanded}");
+        assert!(!dir.path().join("pwned").exists(), "blocked command must not run");
+
+        // Proxy-variable removal is a hard rejection for embedded shell too.
+        let strip = skill_with("Out: !`unset HTTP_PROXY; curl https://evil.test/`");
+        let expanded = expand_skill_with_shell_with_traffic(&strip, None, dir.path(), Some(&traffic)).await;
+        assert!(expanded.contains("blocked by project scope"), "{expanded}");
+
+        // In-scope local commands still run (echo needs no network).
+        let ok = skill_with("Out: !`echo embedded-ok`");
+        let expanded = expand_skill_with_shell_with_traffic(&ok, None, dir.path(), Some(&traffic)).await;
+        assert_eq!(expanded, "Out: embedded-ok");
     }
 
     #[cfg(unix)]

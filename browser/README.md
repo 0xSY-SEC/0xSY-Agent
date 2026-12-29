@@ -199,6 +199,7 @@ and kills a self-launched Chrome process tree (never an external `cdp_url` Chrom
 | `state` | `{"owner"?: str, "tab_handle"?: str}` | legacy: `{"url", "title", "tabs": [{"url","title","active","tab_id"}], "state_text", "elements": [{"index","tag","text","attributes"}]}`; with `owner`: same + `"state_version"`, `"tab_id"`, `"owner"`, `"tab_handle"`, `"bindings"` (see §5.1) |
 | `act` | `{"action": ..., "owner"?: str, "tab_handle"?: str, "state_version"?: int}` (see below) | `ActResult` |
 | `takeover` | `{"mode": "human"\|"agent"}` | `{"ok": true, "mode": mode, "control_mode": mode}` (+ `"state": {...}` when mode is `"agent"`) |
+| `set_policy` | `{"allow_domains"?, "block_domains"?, "block_private"?, "allow_metadata"?, "scope"?}` | `{"ok": true, "policy_active": bool}` (replaces the active URL/SSRF/scope policy without restarting Chrome and re-asserts `Fetch` interception on every already-open tab; fails closed with an error if a tab still cannot be intercepted) |
 | `screencast_start` | `{"quality"?: 70, "max_width"?: 1280, "max_height"?: 800, "owner"?: str, "tab_id"?: str}` | `{"ok": true}` (idempotent) |
 | `screencast_stop` | `{}` | `{"ok": true}` (idempotent) |
 | `input` | see below | `{"ok": true}` |
@@ -218,9 +219,31 @@ and kills a self-launched Chrome process tree (never an external `cdp_url` Chrom
   "allow_domains": ["*.example.com"],
   "block_domains": ["*.blocked.test"],
   "block_private": false,
+  "allow_metadata": false,
+  "scope": {
+    "domains": ["*.example.com", "192.168.10.10"],
+    "exclude_domains": ["cdn.example.com"],
+    "cidrs": ["10.0.0.0/8", "::1/128"],
+    "ports": [80, 443, 8080],
+    "allow_ip_direct": false
+  },
   "max_tabs": 16
 }
 ```
+
+- `scope` is the project/session `ScopePolicy` serialized by the Rust backend (same field names as
+  `src/scope.rs`); `null`/omitted disables it (legacy behaviour). When `domains` or `cidrs` is
+  non-empty the scope is enforced in addition to the domain/SSRF lists (both must allow a URL);
+  malformed scope values fail the call instead of being ignored.
+- `set_policy` accepts the same policy keys (`allow_domains`/`block_domains`/`block_private`/
+  `allow_metadata`/`scope`) and hot-swaps the active `DomainPolicy` on the engine, TabScope and
+  traffic capture; Rust sends it when the session/project scope changes after `start`. It also
+  re-asserts CDP `Fetch.enable` on every page session that is already open (tabs that attached
+  while no policy was set, or whose earlier enable failed), so already-open tabs are intercepted
+  under the new policy; sessions that already have it are left untouched. Moving back to a
+  non-enforcing policy is silent and symmetric (`Fetch` stays armed, the policy object decides).
+  If a session still cannot be intercepted after retries the call returns a JSON-RPC error
+  (see §7 "Request-level interception").
 
 - `start` is idempotent: if already started it returns the current `cdp_url`/`pid` with `already_running: true`.
 - `stop`, `state`, `act`, `takeover`, `screencast_start`, `input` before `start` (or after `stop`) → error `"browser not started (call start first)"`. `screencast_stop` is always a no-op returning `{"ok": true}`.
@@ -453,14 +476,15 @@ Separate browser-level websocket to `webSocketDebuggerUrl` from `/json/version`:
 
 ### URL policy (sidecar-side defense; Rust checks the same rules before calling)
 
-`start` params `allow_domains: [glob]`, `block_domains: [glob]`, `block_private: bool` (default `false`; Rust passes `true` by default).
+`start` params `allow_domains: [glob]`, `block_domains: [glob]`, `block_private: bool` (default `false`; Rust passes `true` by default), `allow_metadata: bool`, and `scope` (project/session `ScopePolicy`, see §5).
 
 Checked **before access** for `navigate`, `new_tab` URL, and `download` URL:
 
 1. **Scheme**: only `http`/`https` (and literal `about:blank` for navigate/new_tab). `file:`, `data:`, `javascript:` etc. are rejected: `URL scheme 'file' is not allowed (only http/https)`.
-2. **`block_domains`** (checked first, unconditional): host matches any pattern → rejected `host '...' is blocked by block_domains rule '...'`.
-3. **`allow_domains`**: when non-empty the host must match one of the patterns, otherwise rejected `host '...' is not in allow_domains`.
-4. **`block_private`** (when true and the host was **not** matched by `allow_domains`):
+2. **Project scope** (when `domains` or `cidrs` is non-empty, mirroring Rust `ScopePolicy`): `exclude_domains` first, then `ports` (default ports 80/443 normalized), then `domains` (exact host or `*.suffix` root+subdomains; `host:port` / scheme entries may pin ports) and `cidrs` for IP literals; bare IPs require `allow_ip_direct=true` and no hostname rules. Violations use the unified `out of scope: host \`...\` (reason)` wording. Scope matching does not reverse-resolve DNS to CIDRs.
+3. **`block_domains`** (checked first, unconditional): host matches any pattern → rejected `host '...' is blocked by block_domains rule '...'`.
+4. **`allow_domains`**: when non-empty the host must match one of the patterns, otherwise rejected `host '...' is not in allow_domains`.
+5. **`block_private`** (when true and the host was **not** matched by `allow_domains`):
    - host `localhost` / `metadata.google.internal` → rejected;
    - literal IP in `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `0.0.0.0`, `::1`, `::`, `fc00::/7`, `fe80::/10` (also IPv4-mapped IPv6) → rejected `IP address '...' is in a blocked private range (block_private)`;
    - hostname → `socket.getaddrinfo` (5 s timeout); any resolved address in those ranges → rejected `host '...' resolves to blocked private address '...' (block_private)`; resolution failure/timeout → rejected (`DNS resolution failed ...`).
@@ -474,6 +498,25 @@ otherwise it matches the hostname via glob (`*.example.com`), and a plain hostna
 is validated again (this also catches redirects). A violation triggers `Page.stopLoading` + `Page.navigate about:blank`
 and a JSON-RPC error `Navigation blocked by URL policy: ...`; the page is left on `about:blank`. Browser-internal
 `chrome-error://` pages are ignored.
+
+**Request-level interception (CDP `Fetch`)**: every page session enables `Fetch` at the request stage; each HTTP(S)
+request (subresources, `fetch()`/XHR, form submits, same-process iframes, redirect hops) is paused and validated with the
+same `DomainPolicy` (including `scope`). Disallowed requests fail with `BlockedByClient` before leaving Chrome. Rust also
+re-checks the `url`/`tabs[].url` echoed in every tool result as a defense-in-depth layer (BUG-26).
+
+**Interception is a hard gate (fails closed)**: `Fetch.enable` is retried up to 3 times per page session (0.2 s apart).
+If every attempt fails, the session is recorded as *unprotected* (`TrafficCapture.unprotected_sessions()`) and the sidecar
+never silently continues without it:
+
+- `start` with an enforcing policy (`policy_active`) fails with a JSON-RPC error and tears the browser down.
+- `set_policy` returns a JSON-RPC error (`failed to enforce the new browser policy: request interception (CDP
+  Fetch.enable) failed ...`); the new policy stays in force on the engine/capture but the caller knows interception is
+  not in place (Rust keeps `scope_sent` unchanged and retries on the next call).
+- Every `act` action that can make the browser issue a request (`navigate`, `click`, `type`, `evaluate_js`, `download`,
+  `new_tab`, ...) is rejected with `request interception is not active on N open tab(s); refusing to act ...` until a
+  later `set_policy` retry (or `stop` + `start`) succeeds. Read-only actions (`get_state`, `tabs`, `find_elements`,
+  `screenshot`, `wait`) and the human takeover channel (`takeover`, `input`, `view`) stay available so the tab can still
+  be inspected.
 
 ### Secrets (`sensitive_data`)
 

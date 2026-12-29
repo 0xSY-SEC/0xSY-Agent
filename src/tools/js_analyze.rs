@@ -29,6 +29,7 @@ use crate::jsintel::{
 use crate::sitemap::normalize::{host_of, origin_of};
 use crate::sitemap::{ScriptSourceInput, SiteMapStore};
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
+use crate::tools::traffic::entry_accessible_in_session;
 use crate::topology::{
     self, SessionTopology, TopologyNode, TopologyNodeKind, TopologyNodeStatus,
 };
@@ -47,6 +48,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use url::Url;
@@ -131,6 +133,7 @@ struct AnalyzeInput {
     url: Option<String>,
     script_url: Option<String>,
     use_captured_js: bool,
+    include_unassigned: bool,
     traffic_ids: Vec<u64>,
     dir: Option<String>,
     fetch_missing_chunks: bool,
@@ -218,6 +221,7 @@ fn parse_input(input: &Value) -> Result<AnalyzeInput, String> {
         }
     }
     let use_captured_js = opt_bool(obj, "use_captured_js", true)?;
+    let include_unassigned = opt_bool(obj, "include_unassigned", false)?;
     let fetch_missing_chunks = opt_bool(obj, "fetch_missing_chunks", true)?;
     let persist = opt_bool(obj, "persist", true)?;
     let dir = opt_string(obj, "dir")?;
@@ -290,6 +294,7 @@ fn parse_input(input: &Value) -> Result<AnalyzeInput, String> {
         url,
         script_url,
         use_captured_js,
+        include_unassigned,
         traffic_ids,
         dir,
         fetch_missing_chunks,
@@ -326,6 +331,7 @@ impl Tool for JsAnalyzeTool {
                 "url": { "type": "string", "description": "目标页面 URL（下载 HTML 提取 script src 与 chunk 映射）" },
                 "script_url": { "type": "string", "description": "直接分析的单个 JS URL（可选，与 url 可同时使用）" },
                 "use_captured_js": { "type": "boolean", "description": "是否包含当前会话/项目已抓取的 JS（默认 true）" },
+                "include_unassigned": { "type": "boolean", "description": "是否包含当前会话中未归属（project_id=null，如手动接管标签页）的抓包 JS/流量条目（默认 false）" },
                 "traffic_id": { "type": "integer", "minimum": 0, "description": "指定单个流量条目 id（JS 响应体）" },
                 "traffic_ids": {
                     "type": "array",
@@ -348,7 +354,9 @@ impl Tool for JsAnalyzeTool {
     }
 
     fn is_concurrency_safe(&self, _input: &Value) -> bool {
-        true
+        // Writes sitemap, blackboard and topology concurrently with other tools would race
+        // read-modify-write updates; run sequentially (BUG-28).
+        false
     }
 
     fn should_defer(&self) -> bool {
@@ -374,7 +382,7 @@ impl Tool for JsAnalyzeTool {
         let inter_scope = load_project_scope(ctx);
 
         if args.action == "favicon_hash" {
-            return run_favicon_hash(&args, &policy, inter_scope.as_ref()).await;
+            return run_favicon_hash(&args, &policy, inter_scope.as_deref()).await;
         }
 
         let store = pool.sitemap_store();
@@ -383,20 +391,36 @@ impl Tool for JsAnalyzeTool {
         let project_id = ctx_project(ctx);
         let session_target = persistence_target(ctx);
         let mut collector = ScriptCollector::default();
-        let scope_ref = inter_scope.as_ref();
+        let scope_ref = inter_scope.as_deref();
+
+        let cancel_flag = ctx.cancel_flag();
+        let mut cancelled = is_cancelled(cancel_flag.as_deref());
 
         // 1. Explicitly requested traffic entries.
         for id in &args.traffic_ids {
+            if cancelled {
+                break;
+            }
             let Some(detail) = traffic_store.get(*id) else {
                 collector.skipped += 1;
                 collector.notes.push(format!("traffic #{id} not found"));
                 continue;
             };
-            if !entry_in_project_scope(detail.summary.project_id.as_deref(), project_id.as_deref()) {
+            if !entry_accessible_in_session(
+                detail.summary.project_id.as_deref(),
+                detail.summary.session_id.as_deref(),
+                project_id.as_deref(),
+                session_id.as_deref(),
+                args.include_unassigned,
+            ) {
                 collector.skipped += 1;
-                collector
-                    .notes
-                    .push(format!("traffic #{id} belongs to another project; skipped"));
+                collector.notes.push(access_denied_note(
+                    *id,
+                    &detail.summary,
+                    project_id.as_deref(),
+                    session_id.as_deref(),
+                    args.include_unassigned,
+                ));
                 continue;
             }
             match extract_js_body(&detail, args.max_bytes) {
@@ -421,34 +445,75 @@ impl Tool for JsAnalyzeTool {
             }
         }
 
-        // 2. Captured JS of the current session/project.
-        if args.use_captured_js {
-            let filter = TrafficFilter {
+        // 2. Captured JS of the current session/project (plus explicitly opted-in unassigned
+        // entries of the caller's own session).
+        if !cancelled && args.use_captured_js {
+            let mut summaries = traffic_store.query(&TrafficFilter {
                 session_id: session_id.clone(),
                 project_id: project_id.clone(),
                 limit: MAX_CAPTURED_QUERY,
                 ..TrafficFilter::default()
-            };
-            let summaries = traffic_store.query(&filter);
+            });
+            if args.include_unassigned {
+                if let Some(sid) = session_id.as_deref() {
+                    let unassigned_filter = TrafficFilter {
+                        session_id: Some(sid.to_string()),
+                        project_id: None,
+                        unassigned: true,
+                        limit: MAX_CAPTURED_QUERY,
+                        ..TrafficFilter::default()
+                    };
+                    let mut seen: HashSet<u64> = summaries.iter().map(|s| s.id).collect();
+                    for summary in traffic_store.query(&unassigned_filter) {
+                        if seen.insert(summary.id) {
+                            summaries.push(summary);
+                        }
+                    }
+                    summaries.sort_by(|a, b| b.id.cmp(&a.id));
+                }
+            } else if project_id.is_some()
+                && let Some(sid) = session_id.as_deref()
+            {
+                let hidden_unassigned = traffic_store
+                    .query(&TrafficFilter {
+                        session_id: Some(sid.to_string()),
+                        project_id: None,
+                        unassigned: true,
+                        limit: MAX_CAPTURED_QUERY,
+                        ..TrafficFilter::default()
+                    })
+                    .iter()
+                    .filter(|summary| is_js_summary(summary))
+                    .count();
+                if hidden_unassigned > 0 {
+                    collector.notes.push(format!(
+                        "skipped {hidden_unassigned} unassigned (project_id=null) script traffic entries from this session; set `include_unassigned: true` to include them"
+                    ));
+                }
+            }
             for summary in summaries {
+                if is_cancelled(cancel_flag.as_deref()) {
+                    cancelled = true;
+                    break;
+                }
                 if collector.scripts.len() >= MAX_COLLECTED_CAPTURED {
                     break;
                 }
-                let is_js = summary
-                    .resource_type
-                    .as_deref()
-                    .is_some_and(|rt| rt.eq_ignore_ascii_case("Script"))
-                    || is_script_mime(summary.mime.as_deref());
-                if !is_js {
+                if !is_js_summary(&summary) {
+                    continue;
+                }
+                if !entry_accessible_in_session(
+                    summary.project_id.as_deref(),
+                    summary.session_id.as_deref(),
+                    project_id.as_deref(),
+                    session_id.as_deref(),
+                    args.include_unassigned,
+                ) {
                     continue;
                 }
                 let Some(detail) = traffic_store.get(summary.id) else {
                     continue;
                 };
-                if !entry_in_project_scope(detail.summary.project_id.as_deref(), project_id.as_deref())
-                {
-                    continue;
-                }
                 match extract_js_body(&detail, args.max_bytes) {
                     Some(body) => {
                         let origin = traffic_site_origin(&detail);
@@ -474,22 +539,32 @@ impl Tool for JsAnalyzeTool {
             .as_deref()
             .or(args.script_url.as_deref())
             .and_then(origin_of);
-        if let Some(dir_raw) = args.dir.as_deref() {
-            if let Err(msg) =
-                collect_local_dir(dir_raw, ctx, &args, origin_hint.as_deref(), &mut collector).await
+        if !cancelled
+            && let Some(dir_raw) = args.dir.as_deref()
+        {
+            match collect_local_dir(dir_raw, ctx, &args, origin_hint.as_deref(), &mut collector)
+                .await
             {
-                return Ok(ToolResult::error(format!("js_analyze: {msg}")));
+                Ok(scan_cancelled) => {
+                    if scan_cancelled {
+                        cancelled = true;
+                    }
+                }
+                Err(msg) => return Ok(ToolResult::error(format!("js_analyze: {msg}"))),
             }
         }
 
         // 4. Direct script URL.
-        if let Some(script_url) = args.script_url.as_deref() {
-            match fetch_scoped(
+        if !cancelled
+            && let Some(script_url) = args.script_url.as_deref()
+        {
+            match fetch_scoped_cancellable(
                 script_url,
                 &policy,
                 scope_ref,
                 args.timeout_ms,
                 args.max_bytes,
+                cancel_flag.clone(),
             )
             .await
             {
@@ -521,26 +596,52 @@ impl Tool for JsAnalyzeTool {
                         });
                     }
                 }
+                Err(msg) if msg == CANCELLED_FETCH => cancelled = true,
                 Err(msg) => return Ok(ToolResult::error(format!("js_analyze: {msg}"))),
             }
         }
 
         // 5. Remote page HTML.
-        if let Some(page_url) = args.url.as_deref() {
-            match collect_remote_page(page_url, &args, &policy, scope_ref, &mut collector).await {
-                Ok(_origin) => {}
+        if !cancelled
+            && let Some(page_url) = args.url.as_deref()
+        {
+            match collect_remote_page(
+                page_url,
+                &args,
+                &policy,
+                scope_ref,
+                &mut collector,
+                cancel_flag.clone(),
+            )
+            .await
+            {
+                Ok(_origin) => {
+                    if is_cancelled(cancel_flag.as_deref()) {
+                        cancelled = true;
+                    }
+                }
+                Err(msg) if msg == CANCELLED_FETCH => cancelled = true,
                 Err(msg) => return Ok(ToolResult::error(format!("js_analyze: {msg}"))),
             }
         }
 
         // 6. Runtime-derived missing chunks.
-        let (chunks_fetched, missing_chunk_urls) = collect_missing_chunks(
-            &args,
-            &policy,
-            scope_ref,
-            &mut collector,
-        )
-        .await;
+        let (chunks_fetched, missing_chunk_urls) = if cancelled {
+            (0usize, Vec::new())
+        } else {
+            let result = collect_missing_chunks(
+                &args,
+                &policy,
+                scope_ref,
+                &mut collector,
+                cancel_flag.clone(),
+            )
+            .await;
+            if is_cancelled(cancel_flag.as_deref()) {
+                cancelled = true;
+            }
+            result
+        };
 
         // 7. Truncate to max_scripts.
         if collector.scripts.len() > args.max_scripts {
@@ -553,7 +654,14 @@ impl Tool for JsAnalyzeTool {
         let mut merged = JsIntelReport::default();
         let mut per_script: Vec<(CollectedScript, JsIntelReport)> = Vec::new();
         let mut origins: HashSet<String> = HashSet::new();
-        for script in collector.scripts.drain(..) {
+        let scripts: Vec<CollectedScript> = collector.scripts.drain(..).collect();
+        let total_scripts = scripts.len();
+        for (index, script) in scripts.into_iter().enumerate() {
+            if cancelled || is_cancelled(cancel_flag.as_deref()) {
+                cancelled = true;
+                collector.skipped += total_scripts.saturating_sub(index);
+                break;
+            }
             origins.insert(script.origin.clone());
             let origin_host = host_of(&script.origin);
             let report = {
@@ -577,9 +685,12 @@ impl Tool for JsAnalyzeTool {
         let mut seen_traffic: HashSet<u64> = HashSet::new();
         for id in &args.traffic_ids {
             if let Some(detail) = traffic_store.get(*id)
-                && entry_in_project_scope(
+                && entry_accessible_in_session(
                     detail.summary.project_id.as_deref(),
+                    detail.summary.session_id.as_deref(),
                     project_id.as_deref(),
+                    session_id.as_deref(),
+                    args.include_unassigned,
                 )
                 && seen_traffic.insert(*id)
             {
@@ -600,12 +711,16 @@ impl Tool for JsAnalyzeTool {
                 if !seen_traffic.insert(summary.id) {
                     continue;
                 }
-                if let Some(detail) = traffic_store.get(summary.id)
-                    && entry_in_project_scope(
-                        detail.summary.project_id.as_deref(),
-                        project_id.as_deref(),
-                    )
-                {
+                if !entry_accessible_in_session(
+                    summary.project_id.as_deref(),
+                    summary.session_id.as_deref(),
+                    project_id.as_deref(),
+                    session_id.as_deref(),
+                    args.include_unassigned,
+                ) {
+                    continue;
+                }
+                if let Some(detail) = traffic_store.get(summary.id) {
                     traffic_samples.push(detail);
                 }
             }
@@ -615,10 +730,10 @@ impl Tool for JsAnalyzeTool {
             crate::jsintel::fingerprint::merge_tech_stack(&mut merged.tech_stack, tech);
         }
 
-        // 9. Persist endpoints to the sitemap.
+        // 9. Persist endpoints to the sitemap (skipped when the call was cancelled).
         let mut sitemap_disabled = false;
         let mut sitemap_endpoints_added = 0usize;
-        if args.persist {
+        if args.persist && !cancelled {
             if !store.is_enabled() {
                 sitemap_disabled = true;
             } else {
@@ -661,10 +776,13 @@ impl Tool for JsAnalyzeTool {
             }
         }
         let mut warnings = collector.notes.clone();
+        if cancelled {
+            warnings.push("analysis cancelled before persisting partial results".into());
+        }
         let mut blackboard_saved = false;
         let mut topology_updated = false;
         let mut topology_nodes_added = 0usize;
-        if args.persist {
+        if args.persist && !cancelled {
             if let Some((session_dir, sid)) = session_target.clone() {
                 let author = author_from_ctx(ctx);
                 let report_for_bb = merged.clone();
@@ -691,7 +809,11 @@ impl Tool for JsAnalyzeTool {
                     let dir_for_topo = session_dir;
                     let sid_for_topo = sid;
                     let topo_res = tokio::task::spawn_blocking(move || {
-                        write_intel_topology(&dir_for_topo, &sid_for_topo, &domains)
+                        topology::with_session_topology_lock(
+                            &dir_for_topo,
+                            &sid_for_topo,
+                            || write_intel_topology(&dir_for_topo, &sid_for_topo, &domains),
+                        )
                     })
                     .await;
                     match topo_res {
@@ -794,6 +916,9 @@ impl Tool for JsAnalyzeTool {
         if sitemap_disabled {
             out["sitemap_disabled"] = json!(true);
         }
+        if cancelled {
+            out["cancelled"] = json!(true);
+        }
         if !collector.skipped_out_of_scope.is_empty() {
             out["skipped_out_of_scope"] = json!(
                 collector
@@ -813,12 +938,16 @@ impl Tool for JsAnalyzeTool {
             ctx.max_result_size_chars.min(RESULT_TARGET_CHARS)
         };
         let content = redact_tier_a(&bound_result_json(out, limit));
-        Ok(ToolResult::ok(content).with_summary(format!(
+        let mut summary = format!(
             "js_analyze: {} scripts, {} endpoints, {} secrets",
             merged.scripts_analyzed,
             non_asset.len(),
             merged.secrets.len()
-        )))
+        );
+        if cancelled {
+            summary.push_str(" · cancelled");
+        }
+        Ok(ToolResult::ok(content).with_summary(summary))
     }
 }
 
@@ -888,12 +1017,53 @@ fn default_instance_key(session_id: Option<&str>) -> String {
     }
 }
 
-fn entry_in_project_scope(entry_project: Option<&str>, caller_project: Option<&str>) -> bool {
-    match caller_project {
-        None => true,
-        Some(caller) => {
-            entry_project.map(str::trim).filter(|p| !p.is_empty()) == Some(caller)
+fn is_cancelled(flag: Option<&AtomicBool>) -> bool {
+    flag.is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+fn is_js_summary(summary: &crate::traffic::TrafficSummary) -> bool {
+    summary
+        .resource_type
+        .as_deref()
+        .is_some_and(|rt| rt.eq_ignore_ascii_case("Script"))
+        || is_script_mime(summary.mime.as_deref())
+}
+
+/// Human-readable reason why an explicit `traffic_ids` entry was skipped (shown in `warnings`).
+fn access_denied_note(
+    id: u64,
+    summary: &crate::traffic::TrafficSummary,
+    caller_project: Option<&str>,
+    caller_session: Option<&str>,
+    include_unassigned: bool,
+) -> String {
+    let norm = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let entry_project = norm(summary.project_id.as_deref());
+    let entry_session = norm(summary.session_id.as_deref());
+    let caller_project = norm(caller_project);
+    let caller_session = norm(caller_session);
+    match (entry_project, caller_project) {
+        (None, Some(_)) if !include_unassigned => format!(
+            "traffic #{id} is unassigned (project_id=null); skipped — pass `include_unassigned: true` to include unattributed entries of the current session"
+        ),
+        (None, Some(_)) => format!(
+            "traffic #{id} is unassigned and does not belong to the caller's session; skipped"
+        ),
+        (Some(entry), Some(caller)) if entry != caller => {
+            format!("traffic #{id} belongs to another project; skipped")
         }
+        (Some(_), Some(_)) => {
+            format!("traffic #{id} belongs to another session; skipped")
+        }
+        (Some(_), None) if entry_session.is_none() || entry_session != caller_session => {
+            format!("traffic #{id} is outside the caller's session scope; skipped")
+        }
+        _ => format!("traffic #{id} is outside the caller's scope; skipped"),
     }
 }
 
@@ -961,167 +1131,30 @@ fn sanitize_secret_snippet(text: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Project / session scope (tolerant reader until ScopePolicy is wired into ToolContext)
+// Project / session scope (`ScopePolicy` is the single source of truth, BUG-28)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default)]
-struct InterScope {
-    domains: Vec<String>,
-    exclude_domains: Vec<String>,
-    cidrs: Vec<String>,
-    ports: Vec<u16>,
-    allow_ip_direct: bool,
-}
-
-impl InterScope {
-    fn from_policy(policy: &crate::scope::ScopePolicy) -> Self {
-        Self {
-            domains: policy.domains.clone(),
-            exclude_domains: policy.exclude_domains.clone(),
-            cidrs: policy.cidrs.clone(),
-            ports: policy.ports.clone(),
-            allow_ip_direct: policy.allow_ip_direct,
-        }
-    }
-
-    fn is_enforced(&self) -> bool {
-        !self.domains.is_empty() || !self.cidrs.is_empty()
-    }
-
-    fn from_json(value: &Value) -> Option<Self> {
-        let obj = value.as_object()?;
-        let str_array = |key: &str| -> Vec<String> {
-            obj.get(key)
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let ports = obj
-            .get("ports")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_u64)
-                    .filter_map(|n| u16::try_from(n).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-        Some(Self {
-            domains: str_array("domains"),
-            exclude_domains: str_array("exclude_domains"),
-            cidrs: str_array("cidrs"),
-            ports,
-            allow_ip_direct: obj
-                .get("allow_ip_direct")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        })
-    }
-
-    fn check_url(&self, raw: &str) -> Result<(), String> {
-        if !self.is_enforced() {
-            return Ok(());
-        }
-        if raw.contains('\\') {
-            return Err("out of scope: URL contains a backslash".to_string());
-        }
-        let parsed = Url::parse(raw.trim())
-            .map_err(|e| format!("out of scope: invalid URL ({e})"))?;
-        let scheme = parsed.scheme();
-        if scheme != "http" && scheme != "https" && scheme != "ws" && scheme != "wss" {
-            return Err(format!("out of scope: scheme `{scheme}` is not allowed"));
-        }
-        let host = parsed
-            .host_str()
-            .map(normalized_host)
-            .unwrap_or_default();
-        if host.is_empty() {
-            return Err("out of scope: URL has no host".to_string());
-        }
-        let port = parsed.port_or_known_default().unwrap_or(if scheme == "https" { 443 } else { 80 });
-        if self.matches_excluded(&host) {
-            return Err(format!("out of scope: host `{host}` (domain excluded)"));
-        }
-        let host_matched = if let Ok(ip) = host.parse::<IpAddr>() {
-            self.cidrs.iter().any(|c| ip_in_cidr(ip, c))
-                || self
-                    .domains
-                    .iter()
-                    .any(|d| domain_entry_parts(d).is_some_and(|(pattern, _)| pattern == host))
-        } else {
-            self.domains.iter().any(|entry| {
-                let Some((pattern, entry_port)) = domain_entry_parts(entry) else {
-                    return false;
-                };
-                if entry_port.is_some_and(|p| p != port) {
-                    return false;
-                }
-                host_pattern_matches(&host, &pattern)
-            })
-        };
-        if !host_matched {
-            if host.parse::<IpAddr>().is_ok() && !self.allow_ip_direct {
-                return Err(format!("out of scope: host `{host}` (bare IP direct disabled)"));
-            }
-            return Err(format!("out of scope: host `{host}` (domain not in scope)"));
-        }
-        if !self.ports.is_empty() && !self.ports.contains(&port) {
-            return Err(format!(
-                "out of scope: host `{host}` (port {port} not in allowed ports)"
-            ));
-        }
-        Ok(())
-    }
-
-    fn host_in_scope(&self, host: &str) -> bool {
-        if !self.is_enforced() {
-            return false;
-        }
-        let h = normalized_host(host);
-        if h.is_empty() || self.matches_excluded(&h) {
-            return false;
-        }
-        if let Ok(ip) = h.parse::<IpAddr>() {
-            return self.cidrs.iter().any(|c| ip_in_cidr(ip, c))
-                || self
-                    .domains
-                    .iter()
-                    .any(|d| domain_entry_parts(d).is_some_and(|(pattern, _)| pattern == h));
-        }
-        self.domains.iter().any(|entry| {
-            domain_entry_parts(entry)
-                .is_some_and(|(pattern, _)| host_pattern_matches(&h, &pattern))
-        })
-    }
-
-    fn matches_excluded(&self, host: &str) -> bool {
-        self.exclude_domains.iter().any(|entry| {
-            domain_entry_parts(entry)
-                .is_some_and(|(pattern, _)| host_pattern_matches(host, &pattern))
-        })
-    }
-}
-
-fn load_project_scope(ctx: &ToolContext) -> Option<InterScope> {
+fn load_project_scope(ctx: &ToolContext) -> Option<Arc<crate::scope::ScopePolicy>> {
     // Authoritative source: the ScopePolicy attached to the calling agent run (inherited by
     // subagents). Fall back to a tolerant read of the session meta / project JSON for
     // standalone contexts (CLI / tests) where no scope was attached to the tool context.
+    // Uses `ScopePolicy` directly — never a separate scope implementation — so scheme
+    // allow-list, `allow_ip_direct`, port matching and `host_in_scope` semantics are identical.
+    let parse_enforced = |value: &Value| -> Option<Arc<crate::scope::ScopePolicy>> {
+        serde_json::from_value::<crate::scope::ScopePolicy>(value.clone())
+            .ok()
+            .filter(|p| p.is_enforced())
+            .map(Arc::new)
+    };
     if let Some(policy) = ctx.scope() {
-        let scope = InterScope::from_policy(&policy);
-        return scope.is_enforced().then_some(scope);
+        return policy.is_enforced().then_some(policy);
     }
     let (session_dir, session_id) = persistence_target(ctx)?;
     let meta_path = crate::session_meta::meta_path(&session_dir, &session_id);
     let meta = std::fs::read_to_string(&meta_path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    if let Some(scope) = meta.as_ref().and_then(|m| m.get("scope")).and_then(InterScope::from_json)
+    if let Some(scope) = meta.as_ref().and_then(|m| m.get("scope")).and_then(parse_enforced)
     {
         return Some(scope);
     }
@@ -1141,94 +1174,11 @@ fn load_project_scope(ctx: &ToolContext) -> Option<InterScope> {
     project
         .get("scope")
         .filter(|v| !v.is_null())
-        .and_then(InterScope::from_json)
+        .and_then(parse_enforced)
 }
 
 fn normalized_host(host: &str) -> String {
     host.trim().trim_end_matches('.').to_ascii_lowercase()
-}
-
-fn domain_entry_parts(entry: &str) -> Option<(String, Option<u16>)> {
-    let raw = entry.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if raw.contains("://") {
-        let u = Url::parse(raw).ok()?;
-        let host = u.host_str().map(normalized_host)?;
-        if host.is_empty() {
-            return None;
-        }
-        return Some((host, u.port()));
-    }
-    let no_path = raw.split(['/', '?', '#']).next().unwrap_or(raw).trim();
-    if no_path.is_empty() || no_path == "*" {
-        return None;
-    }
-    let (host, port) = match no_path.rsplit_once(':') {
-        Some((h, p)) if !h.contains(':') && p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => {
-            (h, p.parse::<u16>().ok())
-        }
-        _ => (no_path, None),
-    };
-    let host = normalized_host(host);
-    if host.is_empty() {
-        return None;
-    }
-    Some((host, port))
-}
-
-fn host_pattern_matches(host: &str, pattern: &str) -> bool {
-    let pattern = normalized_host(pattern);
-    if pattern.is_empty() || pattern == "*" {
-        return false;
-    }
-    if let Some(suffix) = pattern.strip_prefix("*.") {
-        if suffix.is_empty() {
-            return false;
-        }
-        return host == suffix || host.ends_with(&format!(".{suffix}"));
-    }
-    if let Some(suffix) = pattern.strip_prefix('.') {
-        if suffix.is_empty() {
-            return false;
-        }
-        return host == suffix || host.ends_with(&format!(".{suffix}"));
-    }
-    host == pattern
-}
-
-fn ip_in_cidr(ip: IpAddr, cidr: &str) -> bool {
-    let cidr = cidr.trim();
-    if cidr.is_empty() {
-        return false;
-    }
-    let Some((net_raw, prefix_raw)) = cidr.split_once('/') else {
-        return cidr.parse::<IpAddr>().ok() == Some(ip);
-    };
-    let Ok(net) = net_raw.trim().parse::<IpAddr>() else {
-        return false;
-    };
-    let Ok(prefix) = prefix_raw.trim().parse::<u32>() else {
-        return false;
-    };
-    match (ip, net) {
-        (IpAddr::V4(ip4), IpAddr::V4(net4)) => {
-            if prefix > 32 {
-                return false;
-            }
-            let mask = if prefix == 0 { 0u32 } else { u32::MAX << (32 - prefix) };
-            (u32::from(ip4) & mask) == (u32::from(net4) & mask)
-        }
-        (IpAddr::V6(ip6), IpAddr::V6(net6)) => {
-            if prefix > 128 {
-                return false;
-            }
-            let mask = if prefix == 0 { 0u128 } else { u128::MAX << (128 - prefix) };
-            (u128::from(ip6) & mask) == (u128::from(net6) & mask)
-        }
-        _ => false,
-    }
 }
 
 fn same_site_domain(host: &str, base_host: &str) -> bool {
@@ -1277,7 +1227,7 @@ struct FetchedResource {
 async fn fetch_scoped(
     url: &str,
     policy: &BrowserPolicyConfig,
-    scope: Option<&InterScope>,
+    scope: Option<&crate::scope::ScopePolicy>,
     timeout_ms: u64,
     max_bytes: usize,
 ) -> Result<FetchedResource, String> {
@@ -1296,10 +1246,34 @@ async fn fetch_scoped(
     }
 }
 
+const CANCELLED_FETCH: &str = "cancelled";
+
+/// [`fetch_scoped`] that races the cooperative cancel flag so an in-flight fetch stops promptly.
+async fn fetch_scoped_cancellable(
+    url: &str,
+    policy: &BrowserPolicyConfig,
+    scope: Option<&crate::scope::ScopePolicy>,
+    timeout_ms: u64,
+    max_bytes: usize,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<FetchedResource, String> {
+    match cancel {
+        Some(flag) if flag.load(Ordering::SeqCst) => Err(CANCELLED_FETCH.to_string()),
+        Some(flag) => {
+            tokio::select! {
+                biased;
+                _ = crate::providers::llm::wait_for_cancel(flag) => Err(CANCELLED_FETCH.to_string()),
+                result = fetch_scoped(url, policy, scope, timeout_ms, max_bytes) => result,
+            }
+        }
+        None => fetch_scoped(url, policy, scope, timeout_ms, max_bytes).await,
+    }
+}
+
 async fn fetch_scoped_inner(
     url: &str,
     policy: &BrowserPolicyConfig,
-    scope: Option<&InterScope>,
+    scope: Option<&crate::scope::ScopePolicy>,
     timeout_ms: u64,
     max_bytes: usize,
 ) -> Result<FetchedResource, String> {
@@ -1319,7 +1293,7 @@ async fn fetch_scoped_inner(
         if let Some(scope) = scope
             && scope.is_enforced()
         {
-            scope.check_url(current.as_str())?;
+            scope.check_url(current.as_str()).map_err(|e| e.to_string())?;
         }
         let addrs = crate::browser::resolve_url_for_connect_async(current.as_str(), policy)
             .await
@@ -1558,14 +1532,36 @@ fn has_sensitive_component(path: &Path) -> Option<String> {
     None
 }
 
-async fn collect_local_dir(
+#[derive(Debug, Clone)]
+struct LocalCandidate {
+    path: PathBuf,
+    canonical: PathBuf,
+    size: u64,
+    vendor_like: bool,
+}
+
+struct LocalScanOutcome {
+    candidates: Vec<LocalCandidate>,
+    notes: Vec<String>,
+    skipped: usize,
+    cancelled: bool,
+}
+
+/// Synchronous local-directory scan (canonicalize/metadata/ignore::WalkBuilder). Runs on the
+/// blocking pool via [`collect_local_dir`] so it never stalls a Tokio worker thread.
+fn scan_local_dir_blocking(
     raw_dir: &str,
-    ctx: &ToolContext,
-    args: &AnalyzeInput,
-    origin_hint: Option<&str>,
-    collector: &mut ScriptCollector,
-) -> Result<(), String> {
-    let cwd = &ctx.cwd;
+    cwd: &Path,
+    max_bytes: usize,
+    max_scripts: usize,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<LocalScanOutcome, String> {
+    let mut outcome = LocalScanOutcome {
+        candidates: Vec::new(),
+        notes: Vec::new(),
+        skipped: 0,
+        cancelled: false,
+    };
     let cwd_canon = std::fs::canonicalize(cwd)
         .map_err(|e| format!("cwd is not accessible: {}", e))?;
     let raw_path = Path::new(raw_dir);
@@ -1618,18 +1614,16 @@ async fn collect_local_dir(
             true
         });
 
-    struct Candidate {
-        path: PathBuf,
-        canonical: PathBuf,
-        size: u64,
-        vendor_like: bool,
-    }
-    let mut candidates: Vec<Candidate> = Vec::new();
     let mut visited = 0usize;
     for entry in builder.build().flatten() {
+        if is_cancelled(cancel.as_deref()) {
+            outcome.cancelled = true;
+            outcome.notes.push("local dir scan cancelled".into());
+            return Ok(outcome);
+        }
         visited += 1;
         if visited > 20_000 {
-            collector.notes.push("local dir walk capped at 20000 entries".into());
+            outcome.notes.push("local dir walk capped at 20000 entries".into());
             break;
         }
         let path = entry.path();
@@ -1650,26 +1644,26 @@ async fn collect_local_dir(
             continue;
         }
         let Ok(canonical) = std::fs::canonicalize(path) else {
-            collector.skipped += 1;
+            outcome.skipped += 1;
             continue;
         };
         if !canonical.starts_with(&cwd_canon) || has_sensitive_component(&canonical).is_some() {
-            collector.skipped += 1;
-            collector
+            outcome.skipped += 1;
+            outcome
                 .notes
                 .push(format!("skipped unsafe/symlink path: {}", path.display()));
             continue;
         }
         let Ok(meta) = std::fs::metadata(&canonical) else {
-            collector.skipped += 1;
+            outcome.skipped += 1;
             continue;
         };
         if !meta.is_file() {
             continue;
         }
         let size = meta.len();
-        if size == 0 || size > args.max_bytes as u64 {
-            collector.skipped += 1;
+        if size == 0 || size > max_bytes as u64 {
+            outcome.skipped += 1;
             continue;
         }
         let name = canonical
@@ -1678,7 +1672,7 @@ async fn collect_local_dir(
             .unwrap_or_default();
         let vendor_like =
             name.contains("chunk-vendors") || name.contains("polyfill") || name.contains("runtime");
-        candidates.push(Candidate {
+        outcome.candidates.push(LocalCandidate {
             path: path.to_path_buf(),
             canonical,
             size,
@@ -1687,21 +1681,52 @@ async fn collect_local_dir(
     }
 
     // Business bundles first (vendor/polyfill/runtime last), then largest first.
-    candidates.sort_by(|a, b| {
+    outcome.candidates.sort_by(|a, b| {
         a.vendor_like
             .cmp(&b.vendor_like)
             .then_with(|| b.size.cmp(&a.size))
             .then_with(|| a.canonical.cmp(&b.canonical))
     });
-    if candidates.len() > args.max_scripts {
-        collector.skipped += candidates.len() - args.max_scripts;
-        candidates.truncate(args.max_scripts);
+    if outcome.candidates.len() > max_scripts {
+        outcome.skipped += outcome.candidates.len() - max_scripts;
+        outcome.candidates.truncate(max_scripts);
+    }
+    Ok(outcome)
+}
+
+/// Collect local `*.js` files. Returns `Ok(true)` when cancelled.
+async fn collect_local_dir(
+    raw_dir: &str,
+    ctx: &ToolContext,
+    args: &AnalyzeInput,
+    origin_hint: Option<&str>,
+    collector: &mut ScriptCollector,
+) -> Result<bool, String> {
+    let cwd = ctx.cwd.clone();
+    let raw_dir_owned = raw_dir.to_string();
+    let max_bytes = args.max_bytes;
+    let max_scripts = args.max_scripts;
+    let cancel_flag = ctx.cancel_flag();
+    let scan_cancel = cancel_flag.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        scan_local_dir_blocking(&raw_dir_owned, &cwd, max_bytes, max_scripts, scan_cancel)
+    })
+    .await
+    .map_err(|err| format!("local dir scan task failed: {err}"))??;
+    collector.skipped += outcome.skipped;
+    collector.notes.extend(outcome.notes);
+    if outcome.cancelled || is_cancelled(cancel_flag.as_deref()) {
+        return Ok(true);
     }
 
     let local_origin = origin_hint
         .map(str::to_string)
         .unwrap_or_else(|| LOCAL_ORIGIN_PREFIX.to_string());
-    for candidate in candidates {
+    for candidate in outcome.candidates {
+        if is_cancelled(cancel_flag.as_deref()) {
+            collector.notes.push("local dir read cancelled".into());
+            return Ok(true);
+        }
         let bytes = match tokio::fs::read(&candidate.path).await {
             Ok(b) => b,
             Err(err) => {
@@ -1735,7 +1760,7 @@ async fn collect_local_dir(
             local: true,
         });
     }
-    Ok(())
+    Ok(false)
 }
 
 fn looks_like_html(res: &FetchedResource) -> bool {
@@ -1757,10 +1782,19 @@ async fn collect_remote_page(
     page_url: &str,
     args: &AnalyzeInput,
     policy: &BrowserPolicyConfig,
-    scope: Option<&InterScope>,
+    scope: Option<&crate::scope::ScopePolicy>,
     collector: &mut ScriptCollector,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<String, String> {
-    let res = fetch_scoped(page_url, policy, scope, args.timeout_ms, args.max_bytes).await?;
+    let res = fetch_scoped_cancellable(
+        page_url,
+        policy,
+        scope,
+        args.timeout_ms,
+        args.max_bytes,
+        cancel.clone(),
+    )
+    .await?;
     if res.status >= 400 {
         return Err(format!(
             "HTTP {} fetching {}",
@@ -1814,6 +1848,9 @@ async fn collect_remote_page(
         (external, inline_scripts)
     };
     for (url, text) in inline_scripts {
+        if is_cancelled(cancel.as_deref()) {
+            return Err(CANCELLED_FETCH.to_string());
+        }
         if text.len() > args.max_bytes {
             collector.skipped += 1;
             continue;
@@ -1830,6 +1867,9 @@ async fn collect_remote_page(
 
     let mut to_fetch: Vec<String> = Vec::new();
     for url in external {
+        if is_cancelled(cancel.as_deref()) {
+            return Err(CANCELLED_FETCH.to_string());
+        }
         if let Some(scope) = scope
             && scope.is_enforced()
             && let Err(err) = scope.check_url(&url)
@@ -1845,13 +1885,27 @@ async fn collect_remote_page(
         collector.skipped += to_fetch.len() - MAX_EXTERNAL_SCRIPTS_PER_PAGE;
         to_fetch.truncate(MAX_EXTERNAL_SCRIPTS_PER_PAGE);
     }
+    if is_cancelled(cancel.as_deref()) {
+        return Err(CANCELLED_FETCH.to_string());
+    }
     let mut fetched: Vec<(usize, String, Result<FetchedResource, String>)> = stream::iter(
         to_fetch
             .into_iter()
             .enumerate()
-            .map(|(idx, url)| async move {
-                let result = fetch_scoped(&url, policy, scope, args.timeout_ms, args.max_bytes).await;
-                (idx, url, result)
+            .map(|(idx, url)| {
+                let cancel = cancel.clone();
+                async move {
+                    let result = fetch_scoped_cancellable(
+                        &url,
+                        policy,
+                        scope,
+                        args.timeout_ms,
+                        args.max_bytes,
+                        cancel,
+                    )
+                    .await;
+                    (idx, url, result)
+                }
             }),
     )
     .buffer_unordered(FETCH_CONCURRENCY)
@@ -1859,6 +1913,9 @@ async fn collect_remote_page(
     .await;
     fetched.sort_by_key(|(idx, _, _)| *idx);
     for (_idx, req_url, result) in fetched {
+        if is_cancelled(cancel.as_deref()) {
+            return Err(CANCELLED_FETCH.to_string());
+        }
         match result {
             Ok(res) if res.status < 400 && !res.truncated && !looks_like_html(&res) => {
                 collector.push(CollectedScript {
@@ -1885,6 +1942,9 @@ async fn collect_remote_page(
                     redact_url(&req_url)
                 ));
             }
+            Err(err) if err == CANCELLED_FETCH => {
+                return Err(CANCELLED_FETCH.to_string());
+            }
             Err(err) => {
                 collector.skipped += 1;
                 collector
@@ -1905,8 +1965,9 @@ struct ChunkCandidate {
 async fn collect_missing_chunks(
     args: &AnalyzeInput,
     policy: &BrowserPolicyConfig,
-    scope: Option<&InterScope>,
+    scope: Option<&crate::scope::ScopePolicy>,
     collector: &mut ScriptCollector,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> (usize, Vec<String>) {
     let collected_urls: HashSet<String> = collector
         .scripts
@@ -1916,6 +1977,9 @@ async fn collect_missing_chunks(
     let mut candidates: Vec<ChunkCandidate> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for script in &collector.scripts {
+        if is_cancelled(cancel.as_deref()) {
+            break;
+        }
         if script.local {
             continue;
         }
@@ -1924,6 +1988,9 @@ async fn collect_missing_chunks(
             continue;
         }
         for raw in extract_chunk_urls(&script.body, &script.origin) {
+            if is_cancelled(cancel.as_deref()) {
+                break;
+            }
             let Ok(parsed) = Url::parse(&raw) else {
                 continue;
             };
@@ -1958,7 +2025,7 @@ async fn collect_missing_chunks(
 
     let mut fetched_urls: HashSet<String> = HashSet::new();
     let mut fetched_count = 0usize;
-    if args.fetch_missing_chunks && !candidates.is_empty() {
+    if args.fetch_missing_chunks && !candidates.is_empty() && !is_cancelled(cancel.as_deref()) {
         let batch: Vec<ChunkCandidate> = candidates
             .iter()
             .take(MAX_CHUNK_FETCH)
@@ -1968,11 +2035,20 @@ async fn collect_missing_chunks(
             batch
                 .into_iter()
                 .enumerate()
-                .map(|(idx, cand)| async move {
-                    let result =
-                        fetch_scoped(&cand.url, policy, scope, args.timeout_ms, args.max_bytes)
-                            .await;
-                    (idx, cand, result)
+                .map(|(idx, cand)| {
+                    let cancel = cancel.clone();
+                    async move {
+                        let result = fetch_scoped_cancellable(
+                            &cand.url,
+                            policy,
+                            scope,
+                            args.timeout_ms,
+                            args.max_bytes,
+                            cancel,
+                        )
+                        .await;
+                        (idx, cand, result)
+                    }
                 }),
         )
         .buffer_unordered(FETCH_CONCURRENCY)
@@ -1980,6 +2056,9 @@ async fn collect_missing_chunks(
         .await;
         fetched.sort_by_key(|(idx, _, _)| *idx);
         for (_idx, cand, result) in fetched {
+            if is_cancelled(cancel.as_deref()) {
+                break;
+            }
             match result {
                 Ok(res) if res.status < 400 && !res.truncated => {
                     let pushed = collector.push(CollectedScript {
@@ -2004,6 +2083,7 @@ async fn collect_missing_chunks(
                         redact_url(&cand.url)
                     ));
                 }
+                Err(err) if err == CANCELLED_FETCH => break,
                 Err(err) => {
                     collector
                         .notes
@@ -2189,7 +2269,7 @@ fn bound_result_json(mut value: Value, limit: usize) -> String {
 async fn run_favicon_hash(
     args: &AnalyzeInput,
     policy: &BrowserPolicyConfig,
-    scope: Option<&InterScope>,
+    scope: Option<&crate::scope::ScopePolicy>,
 ) -> Result<ToolResult, ToolError> {
     let raw_url = match args.url.as_deref().or(args.script_url.as_deref()) {
         Some(u) => u,
@@ -2252,7 +2332,7 @@ async fn resolve_favicon_from_html(
     page: &FetchedResource,
     args: &AnalyzeInput,
     policy: &BrowserPolicyConfig,
-    scope: Option<&InterScope>,
+    scope: Option<&crate::scope::ScopePolicy>,
 ) -> Result<(Vec<u8>, String), String> {
     // Drop the non-Send scraper DOM before any await.
     let mut candidates: Vec<String> = {
@@ -2749,6 +2829,11 @@ fn write_intel_topology(
     session_id: &str,
     domains: &[DomainIntel],
 ) -> Result<(Option<SessionTopology>, usize), String> {
+    if topology::session_is_tombstoned(session_dir, session_id) {
+        return Err(format!(
+            "session `{session_id}` was deleted; topology write aborted"
+        ));
+    }
     let mut topology = topology::load_topology(session_dir, session_id).unwrap_or_default();
     let mut changed = false;
     let mut added = 0usize;
@@ -2853,7 +2938,7 @@ mod tests {
         assert_eq!(tool.name(), JS_ANALYZE_TOOL_NAME);
         assert_eq!(tool.name(), "js_analyze");
         assert!(!tool.is_read_only(&json!({})), "writes sitemap/blackboard/topology");
-        assert!(tool.is_concurrency_safe(&json!({})));
+        assert!(!tool.is_concurrency_safe(&json!({})));
         assert!(!tool.should_defer());
         assert!(tool.description().contains("intel:"));
         let schema = tool.input_schema();
@@ -2875,6 +2960,7 @@ mod tests {
             "url",
             "script_url",
             "use_captured_js",
+            "include_unassigned",
             "traffic_id",
             "traffic_ids",
             "dir",
@@ -3329,6 +3415,42 @@ fetch("/system/user/list");"#
         format!("http://127.0.0.1:{}", addr.port())
     }
 
+    #[test]
+    fn load_project_scope_uses_scope_policy_semantics_directly() {
+        use crate::scope::ScopePolicy;
+        use crate::tools::contract::tool_ctx_with_test_scope;
+
+        let dir = TempDir::new("js-scope-policy-unified");
+        let policy = ScopePolicy {
+            domains: vec!["example.com".into()],
+            ports: vec![443],
+            allow_ip_direct: true,
+            ..ScopePolicy::default()
+        };
+        let ctx = tool_ctx_with_test_scope(parent_ctx(dir.path(), "s1", 0, "main"), policy.clone());
+        let loaded = load_project_scope(&ctx).expect("enforced scope loaded");
+        assert_eq!(*loaded, policy);
+
+        // ws/wss must be rejected just like `ScopePolicy` (the old InterScope allowed them).
+        assert!(loaded.check_url("wss://example.com/socket").is_err());
+        assert!(loaded.check_url("ws://example.com/socket").is_err());
+        assert!(loaded.check_url("https://example.com/ok").is_ok());
+        // host_in_scope matches `ScopePolicy::host_in_scope` (ignores ports, checks domains).
+        assert_eq!(
+            loaded.host_in_scope("sub.example.com"),
+            policy.host_in_scope("sub.example.com")
+        );
+        assert_eq!(
+            loaded.host_in_scope("unrelated.test"),
+            policy.host_in_scope("unrelated.test")
+        );
+
+        // Unenforced scope returns None from `load_project_scope` (preserving same_site fallback).
+        let unenforced_ctx = tool_ctx_with_test_scope(parent_ctx(dir.path(), "s2", 0, "main"), ScopePolicy::default());
+        assert!(load_project_scope(&unenforced_ctx).is_none());
+        assert!(ScopePolicy::default().host_in_scope("anything.test"));
+    }
+
     #[tokio::test]
     async fn remote_page_fetches_scripts_chunks_and_enforces_scope() {
         let base = spawn_mock_site().await;
@@ -3600,5 +3722,386 @@ function login() {{ return fetch("/api/auth/login"); }}
             .unwrap();
         assert!(res.is_error, "{}", res.content);
         assert!(res.content.contains("blocked by policy"), "{}", res.content);
+    }
+
+    fn parent_ctx_with_cancel(
+        dir: &Path,
+        session: &str,
+        flag: Arc<AtomicBool>,
+    ) -> ToolContext {
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let agents = AgentRegistry::with_user_dir(dir, None);
+        let mut ctx = parent_context(provider, ToolRegistry::new(), dir, agents);
+        ctx.engagement_mode = EngagementMode::RedTeam;
+        ctx.agent_depth = 0;
+        ctx.caller_id = "main".to_string();
+        ctx.session_id = session.to_string();
+        ctx.cancel_flag = Some(flag);
+        ctx.tool_ctx.session_id = Some(session.to_string());
+        ctx.session_dir = dir.join("sessions");
+        let mut tool_ctx = ctx.execution_env().tool_ctx;
+        tool_ctx.tool_output_dir = dir.join("tool-output");
+        tool_ctx
+    }
+
+    fn seed_js_entry(
+        traffic: &TrafficStore,
+        key: &str,
+        url: &str,
+        body: &str,
+        session: &str,
+        project: Option<&str>,
+    ) {
+        let req = json!({
+            "key": key, "phase": "request",
+            "request": {
+                "method": "GET", "url": url,
+                "headers": {"Referer": "https://app.test/"},
+                "timestamp_ms": 100,
+            }
+        });
+        let res = json!({
+            "key": key, "phase": "response",
+            "response": {
+                "status": 200, "status_text": "OK",
+                "headers": {"Content-Type": "application/javascript"},
+                "mime": "application/javascript", "resource_type": "Script",
+                "body": body, "body_encoding": "text",
+                "body_truncated": false,
+                "encoded_data_length": body.len(),
+                "timing": {"duration_ms": 1.0, "ttfb_ms": 0.5},
+            }
+        });
+        assert!(traffic.handle_notification_for_project(&req, Some(session), Some("inst"), project));
+        assert!(traffic.handle_notification_for_project(&res, Some(session), Some("inst"), project));
+    }
+
+    #[tokio::test]
+    async fn traffic_ids_enforce_session_scope_and_include_unassigned_opt_in() {
+        let dir = TempDir::new("js-analyze-session-scope");
+        let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+        seed_js_entry(
+            &traffic,
+            "own",
+            "https://app.test/own.js",
+            "fetch('/own/endpoint');",
+            "s1",
+            Some("p1"),
+        );
+        seed_js_entry(
+            &traffic,
+            "cross",
+            "https://app.test/cross.js",
+            "fetch('/cross/endpoint');",
+            "s2",
+            Some("p1"),
+        );
+        seed_js_entry(
+            &traffic,
+            "loose",
+            "https://loose.test/loose.js",
+            "fetch('/loose/endpoint');",
+            "s1",
+            None,
+        );
+        let rows = traffic.query(&TrafficFilter { limit: 10, ..TrafficFilter::default() });
+        let id_of = |key: &str| rows.iter().find(|s| s.key == key).unwrap().id;
+        let own_id = id_of("own");
+        let cross_id = id_of("cross");
+        let loose_id = id_of("loose");
+
+        let pool = pool_for(dir.path(), Arc::clone(&traffic));
+        let tool = JsAnalyzeTool::with_pool(pool);
+        let mut ctx = parent_ctx(dir.path(), "s1", 0, "main");
+        ctx.project_id = Some("p1".to_string());
+
+        // Same project but another session: denied with an explicit warning.
+        let res = tool
+            .call(
+                json!({
+                    "traffic_ids": [cross_id],
+                    "use_captured_js": false,
+                    "fetch_missing_chunks": false,
+                    "persist": false,
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(value["scripts_analyzed"], 0, "{}", res.content);
+        assert!(
+            value["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("another session")),
+            "{}",
+            res.content
+        );
+        assert!(!res.content.contains("/cross/endpoint"));
+
+        // Unassigned entry of the caller's own session: hidden unless explicitly opted in.
+        let res = tool
+            .call(
+                json!({
+                    "traffic_ids": [loose_id],
+                    "use_captured_js": false,
+                    "fetch_missing_chunks": false,
+                    "persist": false,
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(value["scripts_analyzed"], 0, "{}", res.content);
+        assert!(
+            value["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("include_unassigned")),
+            "{}",
+            res.content
+        );
+
+        let res = tool
+            .call(
+                json!({
+                    "traffic_ids": [loose_id],
+                    "include_unassigned": true,
+                    "use_captured_js": false,
+                    "fetch_missing_chunks": false,
+                    "persist": false,
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(value["scripts_analyzed"], 1, "{}", res.content);
+        assert!(res.content.contains("/loose/endpoint"), "{}", res.content);
+
+        // Captured-JS path: own session only by default, plus same-session unassigned when
+        // opted in; the other session's script is never analyzed.
+        let res = tool
+            .call(
+                json!({
+                    "use_captured_js": true,
+                    "fetch_missing_chunks": false,
+                    "persist": false,
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(value["scripts_analyzed"], 1, "{}", res.content);
+        assert!(res.content.contains("/own/endpoint"), "{}", res.content);
+        assert!(!res.content.contains("/cross/endpoint"), "{}", res.content);
+        assert!(!res.content.contains("/loose/endpoint"), "{}", res.content);
+        assert!(
+            value["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("unassigned")),
+            "{}",
+            res.content
+        );
+
+        let res = tool
+            .call(
+                json!({
+                    "use_captured_js": true,
+                    "include_unassigned": true,
+                    "fetch_missing_chunks": false,
+                    "persist": false,
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(value["scripts_analyzed"], 2, "{}", res.content);
+        assert!(res.content.contains("/own/endpoint"), "{}", res.content);
+        assert!(res.content.contains("/loose/endpoint"), "{}", res.content);
+        assert!(!res.content.contains("/cross/endpoint"), "{}", res.content);
+
+        // Own entry via explicit traffic_ids still works.
+        let res = tool
+            .call(
+                json!({
+                    "traffic_ids": [own_id],
+                    "use_captured_js": false,
+                    "fetch_missing_chunks": false,
+                    "persist": false,
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(value["scripts_analyzed"], 1, "{}", res.content);
+    }
+
+    #[tokio::test]
+    async fn cancel_flag_early_exits_scan_and_analysis_without_persisting() {
+        let dir = TempDir::new("js-analyze-cancel");
+        std::fs::write(
+            dir.path().join("app.js"),
+            "const api = 'https://api.target.test/v1'; fetch('/api/cancel/check');",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("other.js"), "fetch('/api/cancel/other');").unwrap();
+
+        // The blocking scanner itself stops promptly when the cancel flag is already set.
+        let flag = Arc::new(AtomicBool::new(true));
+        let scan = scan_local_dir_blocking(
+            &dir.path().to_string_lossy(),
+            dir.path(),
+            5 * 1024 * 1024,
+            40,
+            Some(Arc::clone(&flag)),
+        )
+        .unwrap();
+        assert!(scan.cancelled);
+        assert!(scan.candidates.is_empty());
+
+        let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+        seed_js_entry(
+            &traffic,
+            "cancel-js",
+            "https://app.test/cancel.js",
+            "fetch('/api/cancel/from-traffic');",
+            "sess-cancel",
+            Some("p1"),
+        );
+        let pool = pool_for(dir.path(), traffic);
+        let tool = JsAnalyzeTool::with_pool(pool);
+        let mut ctx = parent_ctx_with_cancel(dir.path(), "sess-cancel", Arc::clone(&flag));
+        ctx.project_id = Some("p1".to_string());
+        let started = std::time::Instant::now();
+        let res = tool
+            .call(
+                json!({
+                    "dir": dir.path().to_string_lossy(),
+                    "use_captured_js": true,
+                    "fetch_missing_chunks": true,
+                    "persist": true,
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        assert!(started.elapsed() < Duration::from_secs(3), "cancel must exit promptly");
+        let value: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(value["cancelled"], true, "{}", res.content);
+        assert_eq!(value["scripts_analyzed"], 0, "{}", res.content);
+        assert_eq!(value["blackboard_saved"], false, "{}", res.content);
+        assert_eq!(value["topology_updated"], false, "{}", res.content);
+        assert!(res.summary.as_deref().unwrap_or("").contains("cancelled"));
+        assert!(
+            !dir.path()
+                .join("sessions")
+                .join("sess-cancel.topology.json")
+                .exists(),
+            "cancelled run must not persist topology"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleted_session_tombstone_blocks_js_analyze_topology_recreation() {
+        let dir = TempDir::new("js-analyze-topo-tombstone");
+        std::fs::write(
+            dir.path().join("app.js"),
+            "const api = 'https://api.target.test/v1'; fetch('/api/tombstone/check');",
+        )
+        .unwrap();
+        let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+        let pool = pool_for(dir.path(), traffic);
+        let tool = JsAnalyzeTool::with_pool(pool);
+        let session_id = "sess-tombstone";
+        let ctx = parent_ctx(dir.path(), session_id, 0, "main");
+        let session_dir = dir.path().join("sessions");
+        topology::mark_session_deleted(&session_dir, session_id);
+
+        let res = tool
+            .call(
+                json!({
+                    "dir": dir.path().to_string_lossy(),
+                    "use_captured_js": false,
+                    "fetch_missing_chunks": false,
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        let value: Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(value["topology_updated"], false, "{}", res.content);
+        assert!(
+            value["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("deleted")),
+            "{}",
+            res.content
+        );
+        assert!(
+            !session_dir.join(format!("{session_id}.topology.json")).exists(),
+            "deleted session topology must not be recreated"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_js_analyze_and_update_topology_keep_both_writes() {
+        let dir = TempDir::new("js-analyze-topo-lock");
+        std::fs::write(
+            dir.path().join("app.js"),
+            "const api = 'https://api.locktarget.test/v1'; fetch('/api/lock/check');",
+        )
+        .unwrap();
+        let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+        let pool = pool_for(dir.path(), traffic);
+        let js_tool = JsAnalyzeTool::with_pool(pool);
+        let topo_tool = crate::tools::update_topology::UpdateTopologyTool::new();
+        let ctx = parent_ctx(dir.path(), "sess-topo-lock", 0, "main");
+
+        let js_ctx = ctx.clone();
+        let topo_ctx = ctx.clone();
+        let js_call = js_tool.call(
+            json!({
+                "dir": dir.path().to_string_lossy(),
+                "use_captured_js": false,
+                "fetch_missing_chunks": false,
+            }),
+            &js_ctx,
+        );
+        let topo_call = topo_tool.call(
+            json!({"nodes": [{"id": "host:lock-edge", "label": "LOCK", "kind": "host"}]}),
+            &topo_ctx,
+        );
+        let (js_res, topo_res) = tokio::join!(js_call, topo_call);
+        let js_res = js_res.unwrap();
+        let topo_res = topo_res.unwrap();
+        assert!(!js_res.is_error, "{}", js_res.content);
+        assert!(!topo_res.is_error, "{}", topo_res.content);
+
+        let stored = topology::load_topology(&dir.path().join("sessions"), "sess-topo-lock")
+            .expect("topology persisted");
+        assert!(
+            stored.nodes.iter().any(|n| n.id == "host:lock-edge"),
+            "update_topology node lost: {:?}",
+            stored.nodes
+        );
+        assert!(
+            stored.nodes.iter().any(|n| n.id == "domain:api.locktarget.test"),
+            "js_analyze domain lost: {:?}",
+            stored.nodes
+        );
     }
 }

@@ -25,7 +25,7 @@ export function ToolScreenshotStrip({ content, nested = false }: { content?: str
 
   return (
     <div
-      className={cn("flex flex-wrap items-start gap-2 py-1", nested ? "ml-2 pl-1" : "ml-4 pl-1.5")}
+      className={cn("flex flex-wrap items-start gap-2 py-1", nested ? "ml-6" : "ml-8")}
       data-testid="tool-screenshots"
     >
       {visible.map((url) => (
@@ -45,11 +45,11 @@ export function ToolScreenshotStrip({ content, nested = false }: { content?: str
             onError={() => markFailed(url)}
             className={cn(
               "max-h-40 w-auto max-w-full rounded-lg border bg-background object-contain transition-opacity group-hover/shot:opacity-90",
-              nested ? "max-w-[200px]" : "max-w-[320px]",
+              nested ? "max-w-50" : "max-w-80",
             )}
           />
-          <span className="pointer-events-none absolute top-1.5 right-1.5 inline-flex size-5 items-center justify-center rounded-md bg-background/85 text-muted-foreground opacity-0 shadow-xs transition-opacity group-hover/shot:opacity-100">
-            <ExternalLink className="size-3" />
+          <span className="pointer-events-none absolute top-2 right-2 inline-flex size-control-xs items-center justify-center rounded-sm bg-background/85 text-muted-foreground opacity-0 shadow-xs transition-opacity group-hover/shot:opacity-100">
+            <ExternalLink className="size-icon" />
           </span>
         </a>
       ))}

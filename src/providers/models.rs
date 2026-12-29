@@ -141,8 +141,10 @@ fn compiled_zcode_rules() -> &'static [CompiledRule] {
 ///
 /// Rules are tested in order with a full match `^(?:pattern)$` (case-insensitive, mirroring
 /// ZCode's JS `i` flag); each matching rule overlays the fields it provides onto the running
-/// result, so later matching rules win and omitted fields keep earlier values. Blank ids yield
-/// `None`; a non-blank id resolves to `None` only when no rule matches (or the table is empty).
+/// result, so later matching rules win and omitted fields keep earlier values. Blank ids and
+/// ids not matched by any specific rule yield `None` — there is deliberately no `.*` catch-all
+/// rule, so unknown models never inherit a fabricated 1M context window and autocompact falls
+/// back to the flat `auto_compact_threshold_tokens` setting.
 pub fn lookup_zcode_model_limits(model_id: &str) -> Option<ModelRuleLimits> {
     let id = model_id.trim();
     if id.is_empty() {
@@ -431,8 +433,9 @@ mod tests {
         assert_eq!(entries[1].display_name, "model-x");
         assert_eq!(entries[1].provider, "team");
         assert_eq!(entries[1].reasoning_levels, vec!["none", "low", "high", "max"]);
-        assert_eq!(entries[1].context_window, Some(1_000_000));
-        assert_eq!(entries[1].max_output_tokens, Some(128_000));
+        // No specific ZCode rule matches `team/gw/model-x`: no fabricated 1M/128k defaults.
+        assert_eq!(entries[1].context_window, None);
+        assert_eq!(entries[1].max_output_tokens, None);
 
         // Existing entry is not duplicated.
         ensure_configured_model(&mut entries, "vendor/model-a");
@@ -494,27 +497,30 @@ mod tests {
         assert_eq!(entries[1].context_window, Some(200_000));
         assert_eq!(entries[1].max_output_tokens, Some(8_192));
 
-        // Zero `context_window` falls through to the next key; invalid/zero output is
-        // treated as missing and filled from the ZCode table (`.*` gives 128k output).
+        // Zero `context_window` falls through to the next key; unknown model without a
+        // specific ZCode rule leaves missing fields as None (no catch-all defaults).
         assert_eq!(entries[2].context_window, Some(128_000));
-        assert_eq!(entries[2].max_output_tokens, Some(128_000));
+        assert_eq!(entries[2].max_output_tokens, None);
 
         // Negative `context_window` falls through to `max_input_tokens`.
         assert_eq!(entries[3].context_window, Some(64_000));
-        assert_eq!(entries[3].max_output_tokens, Some(128_000));
+        assert_eq!(entries[3].max_output_tokens, None);
 
-        // Invalid/zero gateway metadata counts as missing: ZCode defaults fill both fields.
-        assert_eq!(entries[4].context_window, Some(1_000_000));
-        assert_eq!(entries[4].max_output_tokens, Some(128_000));
-        assert_eq!(entries[5].context_window, Some(1_000_000));
-        assert_eq!(entries[5].max_output_tokens, Some(128_000));
-        assert_eq!(entries[6].context_window, Some(1_000_000));
-        assert_eq!(entries[6].max_output_tokens, Some(128_000));
+        // Invalid/zero gateway metadata counts as missing; without ZCode rule hits both fields are None.
+        assert_eq!(entries[4].context_window, None);
+        assert_eq!(entries[4].max_output_tokens, None);
+        assert_eq!(entries[5].context_window, None);
+        assert_eq!(entries[5].max_output_tokens, None);
+        assert_eq!(entries[6].context_window, None);
+        assert_eq!(entries[6].max_output_tokens, None);
 
-        // Synthesized entries also pick up ZCode table defaults.
+        // Synthesized entries for unknown models also leave limits None; known ZCode models get table values.
         let synthesized = synthesize_model_entry("vendor/m1");
-        assert_eq!(synthesized.context_window, Some(1_000_000));
-        assert_eq!(synthesized.max_output_tokens, Some(128_000));
+        assert_eq!(synthesized.context_window, None);
+        assert_eq!(synthesized.max_output_tokens, None);
+        let known = synthesize_model_entry("glm-5.1");
+        assert_eq!(known.context_window, Some(200_000));
+        assert_eq!(known.max_output_tokens, Some(64_000));
     }
 
     #[test]
@@ -522,16 +528,20 @@ mod tests {
         let body = json!({
             "data": [
                 {"id": "vendor/with-meta", "context_window": 1000000, "max_output_tokens": 384000},
-                {"id": "vendor/no-meta"}
+                {"id": "vendor/no-meta"},
+                {"id": "glm-5.1"}
             ]
         });
         let entries = parse_model_catalog(&body);
         let serialized = serde_json::to_value(&entries).unwrap();
         assert_eq!(serialized[0]["context_window"], 1_000_000);
         assert_eq!(serialized[0]["max_output_tokens"], 384_000);
-        // Missing gateway metadata is filled from the ZCode table (`.*` defaults).
-        assert_eq!(serialized[1]["context_window"], 1_000_000);
-        assert_eq!(serialized[1]["max_output_tokens"], 128_000);
+        // Model without gateway metadata and without a specific ZCode rule stays None (omitted).
+        assert!(serialized[1].get("context_window").is_none(), "{serialized}");
+        assert!(serialized[1].get("max_output_tokens").is_none(), "{serialized}");
+        // Model matched by a specific ZCode rule still gets that rule's limits.
+        assert_eq!(serialized[2]["context_window"], 200_000);
+        assert_eq!(serialized[2]["max_output_tokens"], 64_000);
 
         // Fields stay omitted when an entry truly has no metadata.
         let bare = ModelCatalogEntry {
@@ -569,39 +579,34 @@ mod tests {
         );
         assert_eq!(
             limits.get("vendor/m2"),
-            Some(&ModelLimits { context_window: 200_000, max_output_tokens: Some(128_000) }),
-            "zero gateway max_output_tokens is treated as missing and filled by ZCode"
+            Some(&ModelLimits { context_window: 200_000, max_output_tokens: None }),
+            "zero gateway max_output_tokens without a specific ZCode rule stays None"
         );
         assert_eq!(
             limits.get("vendor/no-meta"),
-            Some(&ModelLimits { context_window: 1_000_000, max_output_tokens: Some(128_000) }),
-            "gateway entries without metadata get ZCode defaults"
+            None,
+            "gateway entries without metadata and no specific ZCode rule are not inserted"
         );
     }
 
     #[test]
     fn zcode_model_limits_lookup_follows_rule_order_and_overlays_fields() {
-        assert_eq!(
-            lookup_zcode_model_limits("group/deepseek1017"),
-            Some(ModelRuleLimits {
-                context_window: Some(1_000_000),
-                max_output_tokens: Some(128_000),
-            })
-        );
+        // Ids that only matched the removed `.*` rule now resolve to None.
+        assert_eq!(lookup_zcode_model_limits("group/deepseek1017"), None);
         assert_eq!(
             lookup_zcode_model_limits("remote-magpie/x/deepseek/deepseek-v4.1-flash"),
             Some(ModelRuleLimits {
-                context_window: Some(1_000_000),
+                context_window: None,
                 max_output_tokens: Some(384_000),
             })
         );
-        // `.*gpt-5\.4.*` supplies only context_window; max_output_tokens stays inherited
-        // from the leading `.*` default rule.
+        // `.*gpt-5\.4.*` supplies context_window only; max_output_tokens is None (not inherited
+        // from a `.*` default).
         assert_eq!(
             lookup_zcode_model_limits("gpt-5.4"),
             Some(ModelRuleLimits {
                 context_window: Some(1_050_000),
-                max_output_tokens: Some(128_000),
+                max_output_tokens: None,
             })
         );
         assert_eq!(
@@ -615,17 +620,18 @@ mod tests {
         assert_eq!(
             lookup_zcode_model_limits("DeepSeek-V4.1-Flash"),
             Some(ModelRuleLimits {
-                context_window: Some(1_000_000),
+                context_window: None,
                 max_output_tokens: Some(384_000),
             })
         );
-        // Surrounding whitespace is trimmed; blank ids have no limits.
+        // Surrounding whitespace is trimmed; blank ids and unmatched ids have no limits.
         assert_eq!(
             lookup_zcode_model_limits("  gpt-5.4  "),
             lookup_zcode_model_limits("gpt-5.4")
         );
         assert_eq!(lookup_zcode_model_limits(""), None);
         assert_eq!(lookup_zcode_model_limits("   "), None);
+        assert_eq!(lookup_zcode_model_limits("totally-unknown-model-12345"), None);
     }
 
     #[test]
@@ -640,17 +646,20 @@ mod tests {
         assert_eq!(entries[0].id, "gpt-5.4");
         assert_eq!(entries[0].context_window, Some(555_000));
         assert_eq!(entries[0].max_output_tokens, Some(7_777));
-        // Missing gateway fields are filled from the ZCode table per field.
+        // Missing gateway fields are filled from the ZCode table per field only when a rule supplies them.
         assert_eq!(entries[1].id, "gpt-5.4-pro");
         assert_eq!(entries[1].context_window, Some(555_000));
-        assert_eq!(entries[1].max_output_tokens, Some(128_000));
+        assert_eq!(entries[1].max_output_tokens, None);
     }
 
     #[test]
     fn synthesize_model_entry_fills_limits_from_zcode_table() {
-        let entry = synthesize_model_entry("vendor/unknown-model-xyz");
-        assert_eq!(entry.context_window, Some(1_000_000));
-        assert_eq!(entry.max_output_tokens, Some(128_000));
+        let unknown = synthesize_model_entry("vendor/unknown-model-xyz");
+        assert_eq!(unknown.context_window, None);
+        assert_eq!(unknown.max_output_tokens, None);
+        let known = synthesize_model_entry("glm-5.1");
+        assert_eq!(known.context_window, Some(200_000));
+        assert_eq!(known.max_output_tokens, Some(64_000));
     }
 
     #[test]

@@ -49,7 +49,7 @@ from .control import CdpControl, ControlError
 from .engine import BrowserEngine, EngineError
 from .security import DomainPolicy, redact_obj, redact_text, sanitize_traffic_payload, secret_values
 from .tabscope import TabScopeError
-from .traffic import TrafficCapture
+from .traffic import InterceptionError, TrafficCapture
 from .upload_registry import UploadRegistry
 
 logger = logging.getLogger("oxsy_browser")
@@ -218,6 +218,24 @@ def _string_list(value: Any, name: str) -> list[str]:
     return [item for item in value if item.strip()]
 
 
+def _policy_from_params(params: dict) -> DomainPolicy:
+    """Build a DomainPolicy from ``start`` / ``set_policy`` params (fail closed on bad types)."""
+    allow_domains = _string_list(params.get("allow_domains"), "allow_domains")
+    block_domains = _string_list(params.get("block_domains"), "block_domains")
+    block_private = bool(params.get("block_private", False))
+    allow_metadata = bool(params.get("allow_metadata", False))
+    try:
+        return DomainPolicy(
+            allow_domains=allow_domains,
+            block_domains=block_domains,
+            block_private=block_private,
+            allow_metadata=allow_metadata,
+            scope=params.get("scope"),
+        )
+    except ValueError as exc:
+        raise RpcError(f"invalid browser policy: {exc}") from exc
+
+
 _VIEW_ACTIONS = frozenset(
     {"state", "navigate", "back", "forward", "reload", "new_tab", "activate_tab", "close_tab"}
 )
@@ -342,7 +360,7 @@ class Sidecar:
 
     # ------------------------------------------------------------------ plumbing
 
-    _SERIALIZED_METHODS = frozenset({"start", "stop", "state", "act"})
+    _SERIALIZED_METHODS = frozenset({"start", "stop", "state", "act", "set_policy"})
 
     def notify(self, method: str, params: dict) -> None:
         if method in ("traffic", "traffic_ws"):
@@ -402,6 +420,8 @@ class Sidecar:
             return await self._state(params)
         if method == "act":
             return await self._act(params)
+        if method == "set_policy":
+            return await self._set_policy(params)
         if method == "takeover":
             return await self._takeover(params)
         if method == "screencast_start":
@@ -508,6 +528,38 @@ class Sidecar:
             raise RpcError("browser not started (call start first)")
         return self._engine
 
+    # ``act`` actions that only read from an already-loaded page and never make the browser issue a
+    # new request. They stay available when request interception is broken so the user can still
+    # inspect the tab; every other action is refused (fail closed).
+    _READONLY_ACT_ACTIONS = frozenset({"get_state", "tabs", "find_elements", "screenshot", "wait"})
+
+    def _interception_error(self) -> str | None:
+        """Message when the active policy needs request interception but a page session has none.
+
+        ``None`` when interception is not required (no policy / no traffic capture) or every
+        attached page session has ``Fetch`` enabled.
+        """
+        traffic = self._traffic
+        if traffic is None or not traffic.interception_wanted():
+            return None
+        unprotected = traffic.unprotected_sessions()
+        if not unprotected:
+            return None
+        detail = "; ".join(
+            f"{sid[-8:]}: {err}" for sid, err in sorted(unprotected.items())
+        )
+        return (
+            "request interception is not active on "
+            f"{len(unprotected)} open tab(s); refusing to act because their requests would leave "
+            f"the browser without the scope/URL policy being enforced (CDP Fetch.enable failed: "
+            f"{detail}). Restart the browser (stop + start) or retry set_policy to re-enable it."
+        )
+
+    def _require_interception(self) -> None:
+        message = self._interception_error()
+        if message is not None:
+            raise RpcError(message)
+
     def _require_control(self) -> CdpControl:
         if self._control is None:
             raise RpcError("CDP control channel is not available")
@@ -586,18 +638,9 @@ class Sidecar:
         if width <= 0 or height <= 0:
             raise RpcError(f"invalid window_size {window_size!r} (width/height must be positive)")
 
-        allow_domains = _string_list(params.get("allow_domains"), "allow_domains")
-        block_domains = _string_list(params.get("block_domains"), "block_domains")
-        block_private = bool(params.get("block_private", False))
-        allow_metadata = bool(params.get("allow_metadata", False))
         upload_root = params.get("upload_root") or params.get("cwd") or os.getcwd()
         max_tabs = _coerce_int(params.get("max_tabs"), "max_tabs", default=16, lo=1, hi=1000)
-        policy = DomainPolicy(
-            allow_domains=allow_domains,
-            block_domains=block_domains,
-            block_private=block_private,
-            allow_metadata=allow_metadata,
-        )
+        policy = _policy_from_params(params)
         secrets = self._collect_secrets(params.get("sensitive_data"))
         # Available immediately so traffic notifications emitted during startup are redacted.
         self._secrets = secrets
@@ -730,6 +773,14 @@ class Sidecar:
                     )
                     await traffic.start()
                     await traffic.wait_ready(timeout=10.0)
+                    if policy.active and browser_ws_url:
+                        # An enforcing policy needs request interception on every open page.
+                        # Give late attaches a moment, then fail closed if a session is still
+                        # unprotected instead of returning a browser that leaks requests.
+                        await traffic.ensure_interception()
+                        unprotected = traffic.unprotected_sessions()
+                        if unprotected:
+                            raise InterceptionError(unprotected)
                     if engine.scope is not None:
                         # New owner tabs wait for Network.enable before their first navigation.
                         engine.scope.network_ready = traffic.wait_target_ready
@@ -792,6 +843,36 @@ class Sidecar:
     async def _stop(self, params: dict) -> dict:
         await self._teardown()
         return {"ok": True}
+
+    async def _set_policy(self, params: dict) -> dict:
+        """Replace the active URL/SSRF/scope policy without restarting Chrome (BUG-26).
+
+        Also re-asserts CDP ``Fetch`` interception on every page session that is already open, so
+        tabs that predate an enforcing scope (or whose earlier enable failed) are intercepted too.
+        Fails closed with a JSON-RPC error if a session still cannot be intercepted.
+        """
+        if self._engine is None or not self._engine.started:
+            raise RpcError("browser not started (call start first)")
+        policy = _policy_from_params(params)
+        self._policy = policy
+        setter = getattr(self._engine, "set_policy", None)
+        if callable(setter):
+            setter(policy)
+        traffic = self._traffic
+        if traffic is not None:
+            try:
+                await traffic.set_policy(policy)
+            except InterceptionError as exc:
+                # Keep the stricter of the two policies in force (never silently fall back to the
+                # previous, weaker one) but tell the caller the interception is not in place.
+                raise RpcError(
+                    f"failed to enforce the new browser policy: {exc}"
+                ) from exc
+            if policy.active:
+                unprotected = traffic.unprotected_sessions()
+                if unprotected:
+                    raise RpcError(self._interception_error() or "request interception is not active")
+        return {"ok": True, "policy_active": policy.active}
 
     async def _teardown(self) -> None:
         traffic, self._traffic = self._traffic, None
@@ -1008,6 +1089,10 @@ class Sidecar:
         action = params.get("action")
         if not isinstance(action, str) or not action:
             raise RpcError("act requires an 'action' string")
+        if action not in self._READONLY_ACT_ACTIONS:
+            # Fail closed: a click/type/navigate on a tab whose request interception is not
+            # active would let the requests it triggers leave Chrome unchecked.
+            self._require_interception()
         owner, _tab_handle = self._owner_params(params)
         if owner is not None:
             return await self._owner_act(engine, owner, params)

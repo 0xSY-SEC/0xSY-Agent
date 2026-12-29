@@ -52,7 +52,7 @@ Launch a subagent to handle a self-contained task and return its final report.\n
 - Built-in types: `general-purpose` (full execution tools), `explore` (read-only codebase search: read/glob/grep), `research` (web research: web_search/web_fetch/browser/traffic tools, no shell, cited report). Custom types come from `.0xsy/agents/*.md` and `~/.0xsy/agents/*.md`.\n\
 - `context: \"fork\"` inherits your history, system prompt and tools (shares prompt cache); `isolation: \"worktree\"` runs in a separate git worktree.\n\
 - `max_turns` (1–500) overrides the turn budget (defaults to agent definition `max_turns` or `subagent_max_turns`).\n\
-- For security-testing tasks, the `prompt` MUST instruct the worker to record confirmed/suspected vulnerabilities with `traffic_annotate` (with reproducible PoC) before finishing.";
+- For security-testing tasks, the `prompt` MUST instruct the worker to record confirmed/suspected vulnerabilities with `traffic_annotate` (with reproducible PoC) before finishing. Fork subagents cannot use this tool: it is inherited only because a fork shares the parent's tool array for prompt caching, and calling it from a fork is rejected.";
 
 /// Input schema for the `agent` tool.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -852,12 +852,11 @@ mod tests {
             assert!(
                 !matches!(
                     **inner,
-                    AgentEvent::AssistantMessage(_)
-                        | AgentEvent::TurnDone(_)
+                    AgentEvent::TurnDone(_)
                         | AgentEvent::Error { .. }
                         | AgentEvent::SubagentEvent { .. }
                 ),
-                "only thinking/text/tool events are forwarded: {inner:?}"
+                "only thinking/text/tool/assistant events are forwarded: {inner:?}"
             );
         }
         let has_inner = |pred: &dyn Fn(&AgentEvent) -> bool| {
@@ -866,6 +865,10 @@ mod tests {
                 _ => false,
             })
         };
+        assert!(has_inner(&|event| matches!(
+            event,
+            AgentEvent::AssistantMessage(turn) if turn.text == "a.txt contains: alpha"
+        )));
         assert!(has_inner(&|event| matches!(
             event,
             AgentEvent::ThinkingDelta { turn: 1, text } if text == "I should read a.txt."
@@ -1001,12 +1004,11 @@ mod tests {
             assert!(
                 !matches!(
                     **inner,
-                    AgentEvent::AssistantMessage(_)
-                        | AgentEvent::TurnDone(_)
+                    AgentEvent::TurnDone(_)
                         | AgentEvent::Error { .. }
                         | AgentEvent::SubagentEvent { .. }
                 ),
-                "only thinking/text/tool events are forwarded: {inner:?}"
+                "only thinking/text/tool/assistant events are forwarded: {inner:?}"
             );
         }
         let has_inner = |pred: &dyn Fn(&AgentEvent) -> bool| {
@@ -1015,6 +1017,10 @@ mod tests {
                 _ => false,
             })
         };
+        assert!(has_inner(&|event| matches!(
+            event,
+            AgentEvent::AssistantMessage(turn) if turn.text == "a.txt contains: alpha"
+        )));
         assert!(has_inner(&|event| matches!(
             event,
             AgentEvent::ThinkingDelta { turn: 1, text } if text == "I should read a.txt."

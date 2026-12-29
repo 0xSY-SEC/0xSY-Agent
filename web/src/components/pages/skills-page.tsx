@@ -3,9 +3,11 @@
 import {
   BookOpen,
   Check,
+  CircleAlert,
   Copy,
   FolderGit2,
   MessageSquarePlus,
+  RefreshCw,
   Search,
   SearchX,
   Sparkles,
@@ -103,10 +105,10 @@ function SkillDetailSheet({
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" showCloseButton={false} className="flex w-full flex-col gap-0 p-0 sm:max-w-[480px]">
-        <div className="flex shrink-0 items-start gap-3 border-b px-4 py-3.5 md:px-5">
-          <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl border bg-muted/40 text-foreground">
-            <Sparkles className="size-4" aria-hidden="true" />
+      <SheetContent side="right" showCloseButton={false} className="flex w-full flex-col gap-0 p-0 sm:max-w-120">
+        <div className="flex shrink-0 items-start gap-3 border-b px-4 py-4 md:px-5">
+          <div className="flex size-icon-xl shrink-0 items-center justify-center rounded-md border bg-muted/40 text-foreground">
+            <Sparkles className="size-icon" aria-hidden="true" />
           </div>
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
@@ -115,7 +117,7 @@ function SkillDetailSheet({
               </SheetTitle>
               <Badge
                 variant={builtin ? "default" : "outline"}
-                className={cn("h-5 px-2 text-[10px] font-normal", !builtin && "text-muted-foreground")}
+                className={cn("h-control-xs px-2 text-[10px] font-normal", !builtin && "text-muted-foreground")}
               >
                 {builtin ? "内置" : "自定义"}
               </Badge>
@@ -131,29 +133,29 @@ function SkillDetailSheet({
               size="icon-sm"
               aria-label="关闭技能详情"
               title="关闭"
-              className="-mt-1 -mr-1 shrink-0 text-muted-foreground hover:text-foreground"
+              className="shrink-0 text-muted-foreground hover:text-foreground"
             >
-              <X className="size-4" />
+              <X className="size-icon" />
             </Button>
           </SheetClose>
         </div>
 
         <div className="scrollbar-thin min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-4 md:px-5">
-          <section className="space-y-1.5">
-            <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              <BookOpen className="size-3.5" aria-hidden="true" />
+          <section className="space-y-2">
+            <h3 className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+              <BookOpen className="size-icon" aria-hidden="true" />
               描述
             </h3>
             <p className="text-sm leading-relaxed text-foreground">{skill.description || "后端未提供描述"}</p>
             {builtin ? <p className="text-xs leading-relaxed text-muted-foreground">{builtin.note}</p> : null}
           </section>
 
-          <section className="space-y-1.5">
-            <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              <Terminal className="size-3.5" aria-hidden="true" />
+          <section className="space-y-2">
+            <h3 className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+              <Terminal className="size-icon" aria-hidden="true" />
               使用方式
             </h3>
-            <div className="space-y-2 rounded-lg border bg-muted/25 p-3 text-xs">
+            <div className="space-y-2 rounded-md border bg-muted/25 p-3 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <p className="font-medium text-foreground">1. 斜杠命令（对话输入框）</p>
@@ -165,11 +167,15 @@ function SkillDetailSheet({
                   type="button"
                   variant="outline"
                   size="xs"
-                  className="h-8 shrink-0 gap-1 px-2 text-[11px]"
+                  className="h-control-sm shrink-0 gap-1 px-2 text-[11px]"
                   onClick={() => void handleCopy("slash", slashCommand)}
                   data-testid="skill-detail-copy-slash"
                 >
-                  {copied === "slash" ? <Check className="size-3 text-emerald-600" /> : <Copy className="size-3" />}
+                  {copied === "slash" ? (
+                    <Check className="size-icon text-emerald-600" />
+                  ) : (
+                    <Copy className="size-icon" />
+                  )}
                   复制
                 </Button>
               </div>
@@ -185,11 +191,15 @@ function SkillDetailSheet({
                     type="button"
                     variant="outline"
                     size="xs"
-                    className="h-8 shrink-0 gap-1 px-2 text-[11px]"
+                    className="h-control-sm shrink-0 gap-1 px-2 text-[11px]"
                     onClick={() => void handleCopy("tool", toolInput)}
                     data-testid="skill-detail-copy-tool"
                   >
-                    {copied === "tool" ? <Check className="size-3 text-emerald-600" /> : <Copy className="size-3" />}
+                    {copied === "tool" ? (
+                      <Check className="size-icon text-emerald-600" />
+                    ) : (
+                      <Copy className="size-icon" />
+                    )}
                     复制
                   </Button>
                 </div>
@@ -197,9 +207,9 @@ function SkillDetailSheet({
             </div>
           </section>
 
-          <section className="space-y-1.5">
-            <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              <FolderGit2 className="size-3.5" aria-hidden="true" />
+          <section className="space-y-2">
+            <h3 className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+              <FolderGit2 className="size-icon" aria-hidden="true" />
               来源与加载
             </h3>
             {builtin ? (
@@ -211,7 +221,7 @@ function SkillDetailSheet({
                     允许使用的工具：
                     <span className="mt-1 flex flex-wrap gap-1">
                       {builtin.allowedTools.map((tool) => (
-                        <code key={tool} className="rounded border bg-muted/40 px-1 py-0.5 font-mono text-[10px]">
+                        <code key={tool} className="rounded-xs border bg-muted/40 px-1 py-1 font-mono text-[10px]">
                           {tool}
                         </code>
                       ))}
@@ -229,9 +239,9 @@ function SkillDetailSheet({
           </section>
 
           <div className="flex flex-wrap gap-2 border-t pt-4">
-            <Button asChild size="sm" className="h-9 gap-1.5 text-xs">
+            <Button asChild size="sm" className="h-control gap-2 text-xs">
               <Link prefetch={false} href="/chat/">
-                <MessageSquarePlus className="size-3.5" />
+                <MessageSquarePlus className="size-icon" />
                 打开对话使用
               </Link>
             </Button>
@@ -239,10 +249,10 @@ function SkillDetailSheet({
               type="button"
               variant="outline"
               size="sm"
-              className="h-9 gap-1.5 text-xs"
+              className="h-control gap-2 text-xs"
               onClick={() => void handleCopy("slash", slashCommand)}
             >
-              {copied === "slash" ? <Check className="size-3.5 text-emerald-600" /> : <Copy className="size-3.5" />}
+              {copied === "slash" ? <Check className="size-icon text-emerald-600" /> : <Copy className="size-icon" />}
               复制 {slashCommand}
             </Button>
           </div>
@@ -253,7 +263,7 @@ function SkillDetailSheet({
 }
 
 export function SkillsPage() {
-  const { meta, loading, error, refreshMeta } = useAppStore();
+  const { meta, loading, metaError, metaErrorDetail, refreshMeta } = useAppStore();
   const skills = React.useMemo(() => meta?.skills ?? [], [meta?.skills]);
   const [query, setQuery] = React.useState("");
   const [sourceFilter, setSourceFilter] = React.useState<SourceFilter>("all");
@@ -322,7 +332,29 @@ export function SkillsPage() {
             </Badge>
           ) : null
         }
+        actions={
+          <Button type="button" variant="outline" size="sm" onClick={() => void refreshMeta()} disabled={loading}>
+            <RefreshCw className={loading ? "animate-spin" : undefined} />
+            刷新
+          </Button>
+        }
       />
+
+      {metaError && skills.length > 0 ? (
+        <div className="flex flex-col gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
+          <span className="flex items-start gap-2">
+            <CircleAlert className="size-icon shrink-0 icon-first-line text-destructive" />
+            技能列表刷新失败{metaErrorDetail ? `：${metaErrorDetail}` : ""}（当前展示最近一次成功获取的结果）
+          </span>
+          <button
+            type="button"
+            onClick={() => void refreshMeta()}
+            className="shrink-0 self-start font-medium text-foreground hover:underline sm:self-auto"
+          >
+            重试
+          </button>
+        </div>
+      ) : null}
 
       {loading ? (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
@@ -330,22 +362,26 @@ export function SkillsPage() {
             <Card key={index} className="gap-4 py-5">
               <CardHeader className="px-5">
                 <div className="flex items-center gap-3">
-                  <Skeleton className="size-9 rounded-lg" />
-                  <div className="space-y-1.5">
+                  <Skeleton className="size-icon-xl rounded-md" />
+                  <div className="space-y-2">
                     <Skeleton className="h-4 w-24" />
                     <Skeleton className="h-3 w-14" />
                   </div>
                 </div>
               </CardHeader>
               <CardContent className="space-y-2 px-5">
-                <Skeleton className="h-3.5 w-full" />
-                <Skeleton className="h-3.5 w-3/5" />
+                <Skeleton className="h-4 w-full" />
+                <Skeleton className="h-4 w-3/5" />
               </CardContent>
             </Card>
           ))}
         </div>
-      ) : error && !meta ? (
-        <ErrorState onRetry={() => void refreshMeta()} />
+      ) : metaError && !meta ? (
+        <ErrorState
+          title="无法加载技能列表"
+          description={metaErrorDetail || "请确认 0xSY Agent 后端（oxsy web）已启动，然后点击重试。"}
+          onRetry={() => void refreshMeta()}
+        />
       ) : skills.length === 0 ? (
         <Card className="py-0">
           <Empty className="p-10">
@@ -363,9 +399,9 @@ export function SkillsPage() {
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-2" data-testid="skills-toolbar">
-            <div className="relative min-w-[180px] flex-1 sm:max-w-xs">
+            <div className="relative min-w-45 flex-1 sm:max-w-xs">
               <Search
-                className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+                className="pointer-events-none absolute top-1/2 left-3 size-icon -translate-y-1/2 text-muted-foreground"
                 aria-hidden="true"
               />
               <Input
@@ -374,22 +410,22 @@ export function SkillsPage() {
                 placeholder="搜索技能名称或描述…"
                 aria-label="搜索技能"
                 data-testid="skills-search"
-                className="h-8 pr-8 pl-8 text-xs"
+                className="h-control-sm pr-8 pl-8 text-xs"
               />
               {query ? (
                 <button
                   type="button"
                   onClick={() => setQuery("")}
                   aria-label="清空搜索"
-                  className="absolute top-1/2 right-1 -translate-y-1/2 rounded-sm p-1.5 text-muted-foreground hover:text-foreground"
+                  className="absolute top-1/2 right-0 flex size-control-sm -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
                 >
-                  <X className="size-3.5" />
+                  <X className="size-icon" />
                 </button>
               ) : null}
             </div>
             {/* biome-ignore lint/a11y/useSemanticElements: compact segmented filter control wrapping buttons */}
             <div
-              className="inline-flex items-center rounded-lg border bg-muted/40 p-0.5"
+              className="inline-flex items-center rounded-md border bg-muted/40 p-1"
               role="group"
               aria-label="按来源筛选技能"
             >
@@ -403,14 +439,14 @@ export function SkillsPage() {
                     onClick={() => setSourceFilter(option.value)}
                     data-testid={`skills-source-${option.value}`}
                     className={cn(
-                      "h-7 rounded-md px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                      "inline-flex h-control-xs items-center gap-1 rounded-sm px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
                       selected
                         ? "bg-background text-foreground shadow-xs"
                         : "text-muted-foreground hover:text-foreground",
                     )}
                   >
                     {option.label}
-                    <span className="ml-1.5 tabular-nums text-muted-foreground">{option.count}</span>
+                    <span className="tabular-nums text-muted-foreground">{option.count}</span>
                   </button>
                 );
               })}
@@ -419,7 +455,13 @@ export function SkillsPage() {
               显示 {filtered.length} / {skills.length}
             </span>
             {hasFilters ? (
-              <Button type="button" variant="ghost" size="sm" onClick={resetFilters} className="h-8 px-2 text-xs">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={resetFilters}
+                className="h-control-sm px-2 text-xs"
+              >
                 重置筛选
               </Button>
             ) : null}
@@ -454,14 +496,14 @@ export function SkillsPage() {
                   >
                     <CardHeader className="px-5">
                       <div className="flex items-start gap-3">
-                        <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border bg-muted/40 text-foreground">
-                          <Sparkles className="size-4" />
+                        <div className="flex size-icon-xl shrink-0 items-center justify-center rounded-md border bg-muted/40 text-foreground">
+                          <Sparkles className="size-icon" />
                         </div>
-                        <div className="min-w-0 flex-1">
+                        <div className="min-w-0 flex-1 space-y-1">
                           <CardTitle className="truncate font-mono text-sm font-semibold" title={skill.name}>
                             {skill.name}
                           </CardTitle>
-                          <CardDescription className="mt-1 text-xs">
+                          <CardDescription className="text-xs">
                             {builtin ? `${builtin.label} · 技能包` : "技能包"}
                           </CardDescription>
                         </div>
@@ -473,31 +515,31 @@ export function SkillsPage() {
                         </Badge>
                       </div>
                     </CardHeader>
-                    <CardContent className="flex-1 px-5">
+                    <CardContent className="flex-1 space-y-3 px-5">
                       <p className="line-clamp-3 text-sm leading-relaxed text-muted-foreground">
                         {skill.description || "暂无描述"}
                       </p>
-                      <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                        <span className="rounded border bg-muted/40 px-1.5 py-0.5 font-mono">/{skill.name}</span>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                        <span className="rounded-full border bg-muted/40 px-2 py-1 font-mono">/{skill.name}</span>
                         <span>斜杠命令调用</span>
                       </div>
                     </CardContent>
-                    <CardFooter className="flex-wrap gap-1.5 px-5 pt-0">
+                    <CardFooter className="flex-wrap gap-2 px-5 pt-0">
                       <Button
                         type="button"
                         size="sm"
-                        className="h-8 flex-1 gap-1.5 text-xs"
+                        className="h-control-sm flex-1 gap-2 text-xs"
                         onClick={() => setActiveSkillName(skill.name)}
                         data-testid={`skill-open-${skill.name}`}
                       >
-                        <BookOpen className="size-3.5" />
+                        <BookOpen className="size-icon" />
                         查看详情
                       </Button>
                       <Button
                         type="button"
                         variant="outline"
                         size="icon-sm"
-                        className="size-8"
+                        className="size-control-sm"
                         onClick={() => void handleQuickCopy(skill)}
                         aria-label={`复制调用命令 /${skill.name}`}
                         title={`复制 /${skill.name}`}
@@ -505,7 +547,7 @@ export function SkillsPage() {
                       >
                         {copiedName === skill.name ? <Check className="text-emerald-600" /> : <Copy />}
                       </Button>
-                      <Button asChild variant="outline" size="icon-sm" className="size-8" title="打开对话使用">
+                      <Button asChild variant="outline" size="icon-sm" className="size-control-sm" title="打开对话使用">
                         <Link prefetch={false} href="/chat/" aria-label={`在对话中使用 ${skill.name}`}>
                           <MessageSquarePlus />
                         </Link>

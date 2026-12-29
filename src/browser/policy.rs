@@ -192,10 +192,7 @@ fn is_cgnat_v4(v4: Ipv4Addr) -> bool {
 }
 
 fn is_metadata_ip(ip: &IpAddr) -> bool {
-    let canon = match ip {
-        IpAddr::V6(v6) => v6.to_canonical(),
-        other => *other,
-    };
+    let canon = canonical_ip_for_policy(ip);
     match canon {
         IpAddr::V4(v4) => v4.is_link_local() || is_cgnat_v4(v4),
         IpAddr::V6(v6) => {
@@ -206,6 +203,32 @@ fn is_metadata_ip(ip: &IpAddr) -> bool {
     }
 }
 
+/// Canonicalize an address for SSRF / private-range checks: IPv4-mapped IPv6
+/// (`::ffff:127.0.0.1`) collapses to IPv4 and 6to4 (`2002::/16`) addresses expose their
+/// embedded IPv4 address (`2002:0a00:0001::` -> `10.0.0.1`), matching the Python sidecar
+/// (`security.py::_canonical_ips`). BUG-17.
+fn canonical_ip_for_policy(ip: &IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => {
+            let canon = v6.to_canonical();
+            if let IpAddr::V6(c) = canon {
+                let segs = c.segments();
+                if segs[0] == 0x2002 {
+                    let embedded = Ipv4Addr::new(
+                        (segs[1] >> 8) as u8,
+                        (segs[1] & 0xff) as u8,
+                        (segs[2] >> 8) as u8,
+                        (segs[2] & 0xff) as u8,
+                    );
+                    return IpAddr::V4(embedded);
+                }
+            }
+            canon
+        }
+        other => *other,
+    }
+}
+
 fn check_ip(
     ip: &IpAddr,
     host: &str,
@@ -213,11 +236,9 @@ fn check_ip(
     exact_allowed: bool,
     metadata_allowed: bool,
 ) -> Result<(), String> {
-    // Canonicalize IPv4-mapped / IPv4-compatible IPv6 (`::ffff:127.0.0.1` -> `127.0.0.1`).
-    let canon = match ip {
-        IpAddr::V6(v6) => v6.to_canonical(),
-        other => *other,
-    };
+    // Canonicalize IPv4-mapped / IPv4-compatible IPv6 (`::ffff:127.0.0.1` -> `127.0.0.1`)
+    // and 6to4-embedded IPv4 addresses (BUG-17).
+    let canon = canonical_ip_for_policy(ip);
     // Cloud metadata / link-local / shared address space is always blocked unless
     // allow_metadata is explicitly set; an exact allow_domains entry never opens metadata.
     if is_metadata_ip(&canon) && !metadata_allowed {
@@ -520,6 +541,37 @@ mod tests {
         let addrs = resolve_url_for_connect_async("http://localhost:18099/", &open).await.unwrap();
         assert!(!addrs.is_empty());
         assert!(addrs.iter().all(|a| a.ip().is_loopback() && a.port() == 18099));
+    }
+
+    #[test]
+    fn six_to_four_embedded_ipv4_uses_private_and_metadata_rules() {
+        let strict = BrowserPolicyConfig { block_private: true, ..Default::default() };
+        for url in [
+            "http://[2002:0a00:0001::]/", // 6to4 -> 10.0.0.1
+            "http://[2002:7f00:0001::]/", // 6to4 -> 127.0.0.1
+            "http://[2002:c0a8:0001::]/", // 6to4 -> 192.168.0.1
+            "http://[2002:a9fe:a9fe::]/", // 6to4 -> 169.254.169.254 (metadata)
+            "http://[2002:a9fe:0102::]/", // 6to4 -> 169.254.1.2 (metadata)
+            "http://[2002:6440:0100::]/", // 6to4 -> 100.64.1.0 (CGNAT metadata)
+            "http://[2002:ac10:0101::]/", // 6to4 -> 172.16.1.1
+        ] {
+            assert!(check_url_policy(url, &strict).is_err(), "{url} must be blocked");
+        }
+        // Metadata (169.254/16, 100.64/10) stays blocked even with block_private=false...
+        let open_local = BrowserPolicyConfig { block_private: false, ..Default::default() };
+        assert!(check_url_policy("http://[2002:a9fe:a9fe::]/", &open_local).is_err());
+        assert!(check_url_policy("http://[2002:6440:0100::]/", &open_local).is_err());
+        // ...while other embedded private ranges are allowed with block_private=false.
+        assert!(check_url_policy("http://[2002:0a00:0001::]/", &open_local).is_ok());
+        // Public 6to4 (embedded 8.8.8.8) is not private/metadata.
+        assert!(check_url_policy("http://[2002:0808:0808::]/", &strict).is_ok());
+        // allow_metadata opens metadata 6to4 addresses; block_private=false still leaves them open.
+        let allow_meta = BrowserPolicyConfig {
+            allow_metadata: true,
+            block_private: false,
+            ..Default::default()
+        };
+        assert!(check_url_policy("http://[2002:a9fe:a9fe::]/", &allow_meta).is_ok());
     }
 
     #[test]

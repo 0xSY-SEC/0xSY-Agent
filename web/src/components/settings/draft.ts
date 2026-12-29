@@ -46,8 +46,11 @@ export type NonNegIntKey = (typeof NONNEG_INT_FIELDS)[number];
 export type NumericFieldKey = PositiveIntKey | NonNegIntKey;
 
 /**
- * Per-field integer range mirroring `PUT /api/config` (`src/web/config_api.rs`), so the form
- * never offers a value the backend rejects with 400.
+ * Per-field integer bounds used by the form to give inline feedback alongside the main
+ * `PUT /api/config` checks (`src/web/config_api.rs::validate_patch`). Not an exhaustive mirror:
+ * omitted `max` values mean the form has no upper bound, and cross-field / backend-only rules
+ * (such as `llm_retry_base_ms ≤ llm_retry_max_ms`, checked in `validateDraft`) are handled
+ * separately or returned as a 400 on save.
  */
 export const NUMERIC_FIELD_LIMITS: Record<NumericFieldKey, { min: number; max?: number }> = {
   max_turns: { min: 1, max: 4_294_967_295 },
@@ -209,6 +212,41 @@ export function modelLimitsEqual(
 
 const NUMERIC_FIELDS: readonly NumericFieldKey[] = [...POSITIVE_INT_FIELDS, ...NONNEG_INT_FIELDS];
 
+/** Cross-field message shared by client-side validation and backend-400 mapping. */
+export const RETRY_INTERVAL_CROSS_ERROR = "重试基础间隔需不大于重试最大间隔（llm_retry_base_ms ≤ llm_retry_max_ms）";
+
+/**
+ * Best-effort mapping of a backend `PUT /api/config` 400 error string back to the form field it
+ * belongs to, so the message appears inline under the offending input (not only in the banner).
+ * Handles both `validate_patch` messages (`<key> must be ...`) and `ConfigError::InvalidSetting`
+ * messages (`invalid value for <key>: ... (expected ...)` / `invalid effective configuration: ...`).
+ */
+export function mapBackendConfigErrorToFields(message: string): Partial<Record<string, string>> {
+  const trimmed = message.trim();
+  if (!trimmed) return {};
+  if (trimmed.includes("llm_retry_base_ms") && trimmed.includes("llm_retry_max_ms")) {
+    return { llm_retry_base_ms: RETRY_INTERVAL_CROSS_ERROR };
+  }
+
+  const knownKeys: string[] = [...Object.keys(NUMERIC_FIELD_LABELS), "model"];
+  let bestKey: string | null = null;
+  let bestIndex = Number.POSITIVE_INFINITY;
+  for (const key of knownKeys) {
+    const re = new RegExp(`(?:^|[\\s\`"'(=:])${key}(?=[\\s\`"'(=:,]|$)`);
+    const match = re.exec(trimmed);
+    if (match && match.index < bestIndex) {
+      bestIndex = match.index;
+      bestKey = key;
+    }
+  }
+  if (!bestKey) return {};
+
+  const label = bestKey === "model" ? "模型 ID" : NUMERIC_FIELD_LABELS[bestKey as NumericFieldKey];
+  // Strip the raw `<key>` prefix repetition when the backend already starts with `<key> must be ...`.
+  const withoutPrefix = trimmed.replace(new RegExp(`^${bestKey}\\s+`), "");
+  return { [bestKey]: `${label}：${withoutPrefix}` };
+}
+
 function isNumericFieldDirty(key: NumericFieldKey, raw: string, base: number): boolean {
   const parsed = parseNumericField(key, raw);
   return parsed !== null ? parsed !== base : raw !== String(base);
@@ -246,7 +284,7 @@ function numericError(key: NumericFieldKey): string {
   return `${NUMERIC_FIELD_LABELS[key]}需为整数，且${range}`;
 }
 
-/** Client-side validation: non-empty model and integer ranges for every numeric input. */
+/** Client-side validation: non-empty model, integer ranges, and cross-field retry interval bounds. */
 export function validateDraft(draft: ConfigDraft): Partial<Record<string, string>> {
   const errors: Partial<Record<string, string>> = {};
   const model = draft.model.trim();
@@ -256,6 +294,12 @@ export function validateDraft(draft: ConfigDraft): Partial<Record<string, string
   }
   for (const key of NONNEG_INT_FIELDS) {
     if (parseNumericField(key, draft[key]) === null) errors[key] = numericError(key);
+  }
+  // Mirrors backend `llm_retry_base_ms <= llm_retry_max_ms` (`src/config.rs` validate_effective).
+  const retryBase = parseNumericField("llm_retry_base_ms", draft.llm_retry_base_ms);
+  const retryMax = parseNumericField("llm_retry_max_ms", draft.llm_retry_max_ms);
+  if (retryBase !== null && retryMax !== null && retryBase > retryMax) {
+    errors.llm_retry_base_ms = RETRY_INTERVAL_CROSS_ERROR;
   }
   if (model && Object.hasOwn(draft.model_limits, model)) {
     const override = draft.model_limits[model];

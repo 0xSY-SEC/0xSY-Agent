@@ -125,12 +125,12 @@ export function BlackboardPanel({ sessionId }: { sessionId: string | null }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-background text-foreground" data-testid="blackboard-panel">
-      <div className="shrink-0 space-y-1.5 border-b px-2.5 py-2" data-testid="blackboard-toolbar">
-        <div className="flex items-center gap-1.5">
-          <ClipboardList className="size-4 text-sky-500" aria-hidden="true" />
+      <div className="shrink-0 space-y-2 border-b px-4 py-2" data-testid="blackboard-toolbar">
+        <div className="flex items-center gap-2">
+          <ClipboardList className="size-icon text-sky-500" aria-hidden="true" />
           <span className="text-xs font-semibold">共享黑板</span>
           <span
-            className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+            className="rounded-xs bg-muted px-2 py-1 font-mono text-[10px] text-muted-foreground"
             data-testid="blackboard-version"
             title="黑板版本（每次写入 +1）"
           >
@@ -142,8 +142,8 @@ export function BlackboardPanel({ sessionId }: { sessionId: string | null }) {
           <Button
             type="button"
             variant="ghost"
-            size="xs"
-            className="ml-auto h-7 px-1.5 text-muted-foreground"
+            size="icon-xs"
+            className="ml-auto text-muted-foreground"
             data-testid="blackboard-refresh-btn"
             title="立即刷新黑板"
             aria-label="刷新黑板"
@@ -152,28 +152,28 @@ export function BlackboardPanel({ sessionId }: { sessionId: string | null }) {
               if (sessionId) void load(sessionId, true);
             }}
           >
-            <RefreshCw className={cn("size-3.5", refreshing && "animate-spin")} />
+            <RefreshCw className={cn("size-icon", refreshing && "animate-spin")} />
           </Button>
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-2">
           <div className="relative min-w-0 flex-1">
-            <Search className="pointer-events-none absolute top-1/2 left-2 size-3 -translate-y-1/2 text-muted-foreground" />
+            <Search className="pointer-events-none absolute top-1/2 left-2 size-icon -translate-y-1/2 text-muted-foreground" />
             <Input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="筛选 key / 标题 / 内容 / 标签…"
               aria-label="筛选黑板条目"
               data-testid="blackboard-search-input"
-              className="h-7 rounded-md pr-6 pl-6 text-[11px]"
+              className="h-control-sm rounded-sm pr-8 pl-8 text-[11px]"
             />
             {query ? (
               <button
                 type="button"
                 aria-label="清空搜索"
-                className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground"
+                className="absolute top-1/2 right-1 flex size-control-xs -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
                 onClick={() => setQuery("")}
               >
-                <X className="size-3" />
+                <X className="size-icon" />
               </button>
             ) : null}
           </div>
@@ -182,7 +182,7 @@ export function BlackboardPanel({ sessionId }: { sessionId: string | null }) {
             onChange={(e) => setKindFilter(e.target.value as BlackboardKind | "all")}
             aria-label="筛选黑板类型"
             data-testid="blackboard-kind-filter"
-            className="h-7 max-w-24 rounded-md border bg-background px-1.5 text-[11px] text-foreground outline-none focus-visible:border-ring"
+            className="h-control-sm max-w-24 rounded-sm border bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring"
           >
             <option value="all">全部类型</option>
             {presentKinds.map((kind) => (
@@ -207,7 +207,7 @@ export function BlackboardPanel({ sessionId }: { sessionId: string | null }) {
             className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground"
             data-testid="blackboard-loading"
           >
-            <Loader2 className="size-3.5 animate-spin" />
+            <Loader2 className="size-icon animate-spin" />
             正在加载共享黑板…
           </div>
         ) : error && entries.length === 0 ? (
@@ -224,7 +224,7 @@ export function BlackboardPanel({ sessionId }: { sessionId: string | null }) {
               data-testid="blackboard-retry-btn"
               onClick={() => sessionId && void load(sessionId, true)}
             >
-              <RefreshCw className="size-3" />
+              <RefreshCw className="size-icon" />
               重试
             </Button>
           </div>
@@ -233,7 +233,7 @@ export function BlackboardPanel({ sessionId }: { sessionId: string | null }) {
             className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center"
             data-testid="blackboard-empty"
           >
-            <ClipboardList className="size-7 text-muted-foreground/60" aria-hidden="true" />
+            <ClipboardList className="size-icon-lg text-muted-foreground/60" aria-hidden="true" />
             <p className="text-sm font-medium">黑板还是空的</p>
             <p className="text-xs leading-relaxed text-muted-foreground">
               主 Agent 与子 Agent
@@ -243,7 +243,7 @@ export function BlackboardPanel({ sessionId }: { sessionId: string | null }) {
         ) : (
           <>
             <div
-              className="scrollbar-thin max-h-[42%] shrink-0 overflow-y-auto border-b p-1.5"
+              className="scrollbar-thin max-h-[42%] shrink-0 overflow-y-auto border-b p-2"
               data-testid="blackboard-entry-list"
             >
               {filtered.length === 0 ? (
@@ -267,14 +267,14 @@ export function BlackboardPanel({ sessionId }: { sessionId: string | null }) {
                           aria-pressed={active}
                           onClick={() => setSelectedKey(entry.key)}
                           className={cn(
-                            "flex w-full flex-col gap-0.5 rounded-md border px-2 py-1.5 text-left transition-colors",
+                            "flex w-full flex-col gap-1 rounded-sm border px-2 py-2 text-left transition-colors",
                             active ? "border-primary/40 bg-primary/5" : "border-transparent hover:bg-muted/60",
                           )}
                         >
-                          <div className="flex min-w-0 items-center gap-1.5">
+                          <div className="flex min-w-0 items-center gap-2">
                             <span
                               className={cn(
-                                "shrink-0 rounded border px-1 text-[10px] leading-4",
+                                "shrink-0 rounded-full border px-2 text-[10px] leading-4",
                                 KIND_BADGE_CLASS[entry.kind],
                               )}
                             >
@@ -287,9 +287,9 @@ export function BlackboardPanel({ sessionId }: { sessionId: string | null }) {
                                 : ""}
                             </span>
                           </div>
-                          <div className="flex min-w-0 items-center gap-1.5 text-[10px] text-muted-foreground">
+                          <div className="flex min-w-0 items-center justify-between gap-2 text-[10px] text-muted-foreground">
                             <span className="truncate font-mono">{entry.key}</span>
-                            <span className="ml-auto shrink-0">· {entry.author}</span>
+                            <span className="shrink-0">· {entry.author}</span>
                           </div>
                         </button>
                       </li>
@@ -300,13 +300,13 @@ export function BlackboardPanel({ sessionId }: { sessionId: string | null }) {
             </div>
             {selected ? (
               <div
-                className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-3 py-2.5"
+                className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-4 py-3"
                 data-testid="blackboard-entry-detail"
               >
-                <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-2">
                   <span
                     className={cn(
-                      "rounded border px-1.5 py-0.5 text-[10px] font-medium",
+                      "rounded-full border px-2 py-1 text-[10px] font-medium",
                       KIND_BADGE_CLASS[selected.kind],
                     )}
                   >
@@ -325,9 +325,9 @@ export function BlackboardPanel({ sessionId }: { sessionId: string | null }) {
                   ) : null}
                 </div>
                 {selected.tags.length > 0 ? (
-                  <div className="mt-1.5 flex flex-wrap gap-1">
+                  <div className="mt-2 flex flex-wrap gap-1">
                     {selected.tags.map((tag) => (
-                      <span key={tag} className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                      <span key={tag} className="rounded-full bg-muted px-2 py-1 text-[10px] text-muted-foreground">
                         #{tag}
                       </span>
                     ))}
@@ -347,7 +347,7 @@ export function BlackboardPanel({ sessionId }: { sessionId: string | null }) {
       </div>
 
       <div
-        className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-2.5 py-1 text-[10px] text-muted-foreground"
+        className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-4 py-1 text-[10px] text-muted-foreground"
         data-testid="blackboard-footer"
       >
         <span>

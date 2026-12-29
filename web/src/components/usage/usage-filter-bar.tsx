@@ -90,13 +90,13 @@ export function UsageFilterBar({
   const sourceOptions = sources.includes(source) || source === "all" ? sources : [source, ...sources];
 
   return (
-    <div className="flex flex-wrap items-center gap-2.5" data-testid="usage-filter-bar">
+    <div className="flex flex-wrap items-center gap-3" data-testid="usage-filter-bar">
       <Select value={range} onValueChange={(value) => onRangeChange(value as UsageRange)}>
         <SelectTrigger
           size="sm"
           aria-label="按时间范围筛选"
           data-testid="usage-range-filter"
-          className="h-8 w-[116px] text-xs"
+          className="h-control-sm w-[116px] text-xs"
         >
           <SelectValue />
         </SelectTrigger>
@@ -110,7 +110,7 @@ export function UsageFilterBar({
       </Select>
 
       {range === "custom" ? (
-        <div className="flex flex-wrap items-center gap-1.5" data-testid="usage-custom-range">
+        <div className="flex flex-wrap items-center gap-2" data-testid="usage-custom-range">
           <Input
             type="datetime-local"
             value={customFrom}
@@ -119,7 +119,7 @@ export function UsageFilterBar({
             aria-invalid={Boolean(customRangeError)}
             data-testid="usage-custom-from"
             className={cn(
-              "h-8 w-[186px] text-xs",
+              "h-control-sm w-[188px] text-xs",
               customRangeError && "border-destructive focus-visible:ring-destructive/30",
             )}
           />
@@ -133,7 +133,7 @@ export function UsageFilterBar({
             title="留空表示截至当前时间"
             data-testid="usage-custom-to"
             className={cn(
-              "h-8 w-[186px] text-xs",
+              "h-control-sm w-[188px] text-xs",
               customRangeError && "border-destructive focus-visible:ring-destructive/30",
             )}
           />
@@ -155,7 +155,7 @@ export function UsageFilterBar({
           size="sm"
           aria-label="按项目筛选"
           data-testid="usage-project-filter"
-          className="h-8 w-[172px] text-xs"
+          className="h-control-sm w-[172px] text-xs"
         >
           <SelectValue />
         </SelectTrigger>
@@ -171,7 +171,7 @@ export function UsageFilterBar({
             const known = findProjectById(projects, project.id);
             return (
               <SelectItem key={project.id} value={projectFilterToken(project.id)}>
-                <span className="inline-flex min-w-0 items-center gap-1.5">
+                <span className="inline-flex min-w-0 items-center gap-2">
                   <span
                     className="size-2 shrink-0 rounded-full"
                     style={{ backgroundColor: projectColorHex(known?.color) }}
@@ -190,7 +190,7 @@ export function UsageFilterBar({
           size="sm"
           aria-label="按模型筛选"
           data-testid="usage-model-filter"
-          className="h-8 w-[176px] text-xs"
+          className="h-control-sm w-[176px] text-xs"
           title={model === "all" ? "全部模型" : model}
         >
           <SelectValue />
@@ -210,7 +210,7 @@ export function UsageFilterBar({
           size="sm"
           aria-label="按来源筛选"
           data-testid="usage-source-filter"
-          className="h-8 w-[126px] text-xs"
+          className="h-control-sm w-[128px] text-xs"
         >
           <SelectValue />
         </SelectTrigger>
@@ -225,7 +225,7 @@ export function UsageFilterBar({
       </Select>
 
       <div
-        className="relative min-w-[190px] flex-1 sm:max-w-[260px]"
+        className="relative min-w-[192px] flex-1 sm:max-w-[260px]"
         title={
           keywordDisabled
             ? "筛选项尚未加载成功，暂无法安全解析关键词；请重试加载筛选项"
@@ -233,7 +233,7 @@ export function UsageFilterBar({
         }
       >
         <Search
-          className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+          className="pointer-events-none absolute top-1/2 left-3 size-icon -translate-y-1/2 text-muted-foreground"
           aria-hidden="true"
         />
         <Input
@@ -244,7 +244,7 @@ export function UsageFilterBar({
           aria-describedby={filtersError ? "usage-filters-error" : undefined}
           disabled={keywordDisabled}
           data-testid="usage-keyword-input"
-          className="h-8 pr-7 pl-8 text-xs"
+          className="h-control-sm pr-7 pl-8 text-xs"
         />
         {keywordInput && !keywordDisabled ? (
           <button
@@ -254,7 +254,7 @@ export function UsageFilterBar({
             data-testid="usage-keyword-clear"
             className="absolute top-1/2 right-2 -translate-y-1/2 rounded-sm text-muted-foreground hover:text-foreground"
           >
-            <X className="size-3.5" />
+            <X className="size-icon" />
           </button>
         ) : null}
       </div>
@@ -266,7 +266,7 @@ export function UsageFilterBar({
           size="sm"
           onClick={onReset}
           data-testid="usage-reset-filters"
-          className="h-8 px-2 text-xs"
+          className="h-control-sm px-2 text-xs"
         >
           重置筛选
         </Button>
@@ -277,10 +277,10 @@ export function UsageFilterBar({
           id="usage-filters-error"
           role="alert"
           data-testid="usage-filters-error"
-          className="flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+          className="flex w-full flex-wrap items-center justify-between gap-2 rounded-sm border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
         >
           <span className="flex min-w-0 items-center gap-2">
-            <CircleAlert className="size-3.5 shrink-0" aria-hidden="true" />
+            <CircleAlert className="size-icon shrink-0" aria-hidden="true" />
             <span className="min-w-0">
               筛选项加载失败：{filtersError}
               {keywordReady
@@ -296,9 +296,9 @@ export function UsageFilterBar({
               onClick={onRetryFilters}
               disabled={filtersLoading}
               data-testid="usage-filters-retry"
-              className="h-6 shrink-0"
+              className="h-control-xs shrink-0"
             >
-              {filtersLoading ? <Loader2 className="size-3 animate-spin" /> : <RefreshCw className="size-3" />}
+              {filtersLoading ? <Loader2 className="size-icon animate-spin" /> : <RefreshCw className="size-icon" />}
               重试加载筛选项
             </Button>
           ) : null}

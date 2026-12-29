@@ -141,29 +141,40 @@ export function vulnVerdictShortLabel(verdict: string | null | undefined): strin
 // Badge / chip colour helpers
 // ---------------------------------------------------------------------------
 
-/** Coloured badge classes for a vulnerability category. */
-export function vulnCategoryBadgeClass(category: string | null | undefined): string {
+/**
+ * Group categories into three semantic families so chips stay calm and distinguishable without
+ * a 10-colour rainbow; the verdict badge owns the status palette (red/amber/emerald/muted), so
+ * category hues intentionally avoid those colours.
+ */
+function vulnCategoryTone(category: string | null | undefined): "injection" | "access" | "exposure" | "neutral" {
   switch ((category ?? "").trim()) {
     case "sqli":
-      return "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300";
     case "xss":
-      return "border-orange-500/30 bg-orange-500/10 text-orange-700 dark:text-orange-300";
-    case "ssrf":
-      return "border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-300";
-    case "idor":
-      return "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300";
-    case "auth_bypass":
-      return "border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300";
     case "cmd_injection":
-      return "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300";
-    case "path_traversal":
-      return "border-teal-500/30 bg-teal-500/10 text-teal-700 dark:text-teal-300";
-    case "upload":
-      return "border-fuchsia-500/30 bg-fuchsia-500/10 text-fuchsia-700 dark:text-fuchsia-300";
-    case "info_leak":
-      return "border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300";
+      return "injection";
+    case "idor":
+    case "auth_bypass":
     case "csrf":
-      return "border-lime-600/30 bg-lime-500/10 text-lime-800 dark:text-lime-300";
+      return "access";
+    case "ssrf":
+    case "path_traversal":
+    case "upload":
+    case "info_leak":
+      return "exposure";
+    default:
+      return "neutral";
+  }
+}
+
+/** Coloured badge classes for a vulnerability category (semantic family palette). */
+export function vulnCategoryBadgeClass(category: string | null | undefined): string {
+  switch (vulnCategoryTone(category)) {
+    case "injection":
+      return "border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-300";
+    case "access":
+      return "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300";
+    case "exposure":
+      return "border-teal-500/30 bg-teal-500/10 text-teal-700 dark:text-teal-300";
     default:
       return "border-border bg-muted/50 text-muted-foreground";
   }
@@ -171,27 +182,13 @@ export function vulnCategoryBadgeClass(category: string | null | undefined): str
 
 /** Small dot colour for category filter chips. */
 export function vulnCategoryDotClass(category: string | null | undefined): string {
-  switch ((category ?? "").trim()) {
-    case "sqli":
-      return "bg-rose-500";
-    case "xss":
-      return "bg-orange-500";
-    case "ssrf":
+  switch (vulnCategoryTone(category)) {
+    case "injection":
       return "bg-violet-500";
-    case "idor":
+    case "access":
       return "bg-sky-500";
-    case "auth_bypass":
-      return "bg-indigo-500";
-    case "cmd_injection":
-      return "bg-red-500";
-    case "path_traversal":
+    case "exposure":
       return "bg-teal-500";
-    case "upload":
-      return "bg-fuchsia-500";
-    case "info_leak":
-      return "bg-cyan-500";
-    case "csrf":
-      return "bg-lime-500";
     default:
       return "bg-muted-foreground/50";
   }
@@ -474,9 +471,33 @@ export async function fetchVulns(params: VulnListParams = {}): Promise<VulnListR
   };
 }
 
-/** GET /api/vulns/{id} */
-export async function fetchVuln(id: number, signal?: AbortSignal): Promise<VulnRecord> {
-  const data = await requestJson<unknown>(`/api/vulns/${encodeURIComponent(String(id))}`, {
+/** Ownership scope for single-record calls and the live stream (mirrors the backend query params). */
+export interface VulnScopeParams {
+  /** Project the record must belong to; `"unassigned"` selects records without a project. */
+  project_id?: string | null;
+  /** Session the record must belong to. */
+  session_id?: string | null;
+}
+
+/** Build the `project_id` / `session_id` / `unassigned` query for a vuln scope (empty when unscoped). */
+function vulnScopeQuery(scope?: VulnScopeParams): URLSearchParams {
+  const search = new URLSearchParams();
+  const projectId = scope?.project_id?.trim();
+  if (projectId === "unassigned") {
+    search.set("unassigned", "true");
+  } else if (projectId) {
+    search.set("project_id", projectId);
+  }
+  const sessionId = scope?.session_id?.trim();
+  if (sessionId) search.set("session_id", sessionId);
+  return search;
+}
+
+/** GET /api/vulns/{id} — an explicit scope makes the backend answer 404 for records outside it. */
+export async function fetchVuln(id: number, signal?: AbortSignal, scope?: VulnScopeParams): Promise<VulnRecord> {
+  const query = vulnScopeQuery(scope).toString();
+  const path = `/api/vulns/${encodeURIComponent(String(id))}${query ? `?${query}` : ""}`;
+  const data = await requestJson<unknown>(path, {
     headers: { Accept: "application/json" },
     signal,
   });
@@ -495,9 +516,21 @@ export interface VulnPatch {
   related_traffic_ids?: number[];
 }
 
-/** PATCH /api/vulns/{id} — returns the updated record when the backend echoes it, else null. */
-export async function patchVuln(id: number, patch: VulnPatch, signal?: AbortSignal): Promise<VulnRecord | null> {
-  const data = await requestJson<unknown>(`/api/vulns/${encodeURIComponent(String(id))}`, {
+/**
+ * PATCH /api/vulns/{id} — returns the updated record when the backend echoes it, else null.
+ * `scope` is mandatory on the backend (400 without it) and must match the record (404 otherwise);
+ * callers pass the project/session they are displaying so a stale or foreign id cannot be edited.
+ */
+export async function patchVuln(
+  id: number,
+  patch: VulnPatch,
+  signal?: AbortSignal,
+  scope?: VulnScopeParams,
+): Promise<VulnRecord | null> {
+  const query = vulnScopeQuery(scope).toString();
+  if (!query) throw new ApiError(400, "修改漏洞记录必须指定 project_id 或 session_id");
+  const path = `/api/vulns/${encodeURIComponent(String(id))}?${query}`;
+  const data = await requestJson<unknown>(path, {
     method: "PATCH",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify(patch),
@@ -507,9 +540,16 @@ export async function patchVuln(id: number, patch: VulnPatch, signal?: AbortSign
   return normalizeVulnRecord(data);
 }
 
-/** DELETE /api/vulns/{id} */
-export async function deleteVuln(id: number, signal?: AbortSignal): Promise<{ ok: boolean; deleted: boolean }> {
-  const data = await requestJson<unknown>(`/api/vulns/${encodeURIComponent(String(id))}`, {
+/** DELETE /api/vulns/{id} — same mandatory `scope` rule as {@link patchVuln}. */
+export async function deleteVuln(
+  id: number,
+  signal?: AbortSignal,
+  scope?: VulnScopeParams,
+): Promise<{ ok: boolean; deleted: boolean }> {
+  const query = vulnScopeQuery(scope).toString();
+  if (!query) throw new ApiError(400, "删除漏洞记录必须指定 project_id 或 session_id");
+  const path = `/api/vulns/${encodeURIComponent(String(id))}?${query}`;
+  const data = await requestJson<unknown>(path, {
     method: "DELETE",
     headers: { Accept: "application/json" },
     signal,
@@ -566,14 +606,18 @@ export interface VulnStreamHandlers {
 
 /**
  * Open `/api/vulns/stream` with native EventSource (auto-reconnect handled by the browser).
+ * `scope` is applied server-side: the stream only carries records of that project/session
+ * (unassigned included via `project_id: "unassigned"`), so foreign records never reach this
+ * client. Omitting it subscribes to every record (single-user console "all projects" view).
  * Returns a disposer that closes the EventSource.
  */
-export function openVulnStream(handlers: VulnStreamHandlers): () => void {
+export function openVulnStream(handlers: VulnStreamHandlers, scope?: VulnScopeParams): () => void {
   if (typeof EventSource === "undefined") {
     handlers.onError?.();
     return () => {};
   }
-  const source = new EventSource("/api/vulns/stream");
+  const query = vulnScopeQuery(scope).toString();
+  const source = new EventSource(query ? `/api/vulns/stream?${query}` : "/api/vulns/stream");
   const handleMessage = (event: MessageEvent<string>) => {
     if (typeof event.data !== "string") return;
     const parsed = parseVulnStreamEvent(event.data);

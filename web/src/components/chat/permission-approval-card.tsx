@@ -125,37 +125,37 @@ export function PermissionApprovalCard({ request, position, onDecide, onDismiss 
       data-tool={toolName}
       data-expired={expired ? "true" : "false"}
       className={cn(
-        "glass-strong min-w-0 overflow-hidden rounded-[18px] px-3 py-2.5 text-xs transition-opacity sm:px-4 sm:py-3",
+        "glass-strong min-w-0 overflow-hidden rounded-lg px-3 py-3 text-xs transition-opacity sm:px-4",
         expired && "opacity-60",
       )}
     >
       <span className="sr-only" role="status" aria-live="polite">
         {liveStatus}
       </span>
-      <div className="flex min-w-0 items-start gap-2.5">
+      <div className="flex min-w-0 items-start gap-3">
         <div
           className={cn(
-            "mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-background/60 text-foreground",
+            "flex size-icon-lg shrink-0 items-center justify-center rounded-md border border-border/70 bg-background/60 text-foreground",
             expired && "text-muted-foreground",
           )}
           aria-hidden="true"
         >
-          <ShieldAlert className="size-4" />
+          <ShieldAlert className="size-icon" />
         </div>
-        <div className="min-w-0 flex-1 space-y-1.5">
+        <div className="min-w-0 flex-1 space-y-2">
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
             <h3 id={titleId} className="text-[11px] font-medium tracking-wide text-muted-foreground">
               工具权限审批{queueLabel}
             </h3>
             <Badge
               variant="outline"
-              className="h-5 max-w-full min-w-0 gap-1 rounded-md border-border/80 bg-background/60 px-1.5 font-mono text-[11px] font-medium"
+              className="max-w-full min-w-0 border-border/80 bg-background/60 font-mono text-[11px] font-medium"
             >
               <span className="truncate">{toolName}</span>
             </Badge>
             <span
               className={cn(
-                "ml-auto inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] tabular-nums",
+                "ml-auto inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-1 font-mono text-[10px] tabular-nums",
                 expired
                   ? "border-border/70 text-muted-foreground"
                   : urgent
@@ -165,7 +165,7 @@ export function PermissionApprovalCard({ request, position, onDecide, onDismiss 
               title={expiresAt !== null ? `请求将于 ${new Date(expiresAt).toLocaleTimeString()} 过期` : undefined}
               aria-hidden="true"
             >
-              <Clock className="size-3 shrink-0" />
+              <Clock className="size-icon shrink-0" />
               {expired
                 ? "已过期"
                 : remainingMs !== null
@@ -184,18 +184,18 @@ export function PermissionApprovalCard({ request, position, onDecide, onDismiss 
             <Collapsible
               open={summaryOpen}
               onOpenChange={setSummaryOpen}
-              className="min-w-0 rounded-lg border border-border/70 bg-background/55"
+              className="min-w-0 border border-border/70 bg-background/55"
             >
               <CollapsibleTrigger asChild>
                 <button
                   type="button"
                   data-testid="permission-summary-toggle"
-                  className="flex min-h-8 w-full min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-left text-[11px] text-muted-foreground outline-none transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
+                  className="flex min-h-control-sm w-full min-w-0 items-center gap-2 px-3 py-1 text-left text-[11px] text-muted-foreground outline-none transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
                 >
                   {summaryOpen ? (
-                    <ChevronDown className="size-3 shrink-0" aria-hidden="true" />
+                    <ChevronDown className="size-icon shrink-0" aria-hidden="true" />
                   ) : (
-                    <ChevronRight className="size-3 shrink-0" aria-hidden="true" />
+                    <ChevronRight className="size-icon shrink-0" aria-hidden="true" />
                   )}
                   <span className="shrink-0 font-medium">调用参数{summary.pretty ? "（JSON）" : ""}</span>
                   {!summaryOpen ? (
@@ -204,7 +204,7 @@ export function PermissionApprovalCard({ request, position, onDecide, onDismiss 
                 </button>
               </CollapsibleTrigger>
               <CollapsibleContent>
-                <pre className="scrollbar-thin m-0 max-h-40 overflow-auto border-t border-border/60 px-2.5 py-1.5 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap text-foreground/90">
+                <pre className="scrollbar-thin m-0 max-h-40 overflow-auto border-t border-border/60 px-3 py-2 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap text-foreground/90">
                   {summary.display}
                 </pre>
               </CollapsibleContent>
@@ -214,15 +214,15 @@ export function PermissionApprovalCard({ request, position, onDecide, onDismiss 
           {request.error ? (
             <p
               role="alert"
-              className="flex items-start gap-1.5 rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1 text-[11px] break-words text-destructive"
+              className="flex items-start gap-2 border border-destructive/30 bg-destructive/10 px-3 py-2 text-[11px] break-words text-destructive"
             >
-              <CircleAlert className="mt-0.5 size-3 shrink-0" aria-hidden="true" />
+              <CircleAlert className="size-icon shrink-0 icon-first-line" aria-hidden="true" />
               <span className="min-w-0 flex-1">{request.error}</span>
             </p>
           ) : null}
 
           {expired ? (
-            <div className="flex items-center gap-2 pt-0.5">
+            <div className="flex items-center gap-2 pt-1">
               <Button
                 type="button"
                 variant="outline"
@@ -230,14 +230,14 @@ export function PermissionApprovalCard({ request, position, onDecide, onDismiss 
                 onClick={() => onDismiss(request)}
                 disabled={submitting}
                 data-testid="permission-dismiss"
-                className="h-8 w-full min-w-0 gap-1 bg-background/60 px-3 text-xs sm:w-auto"
+                className="w-full min-w-0 bg-background/60 px-3 text-xs sm:w-auto"
               >
-                <X className="size-3.5" aria-hidden="true" />
+                <X className="size-icon" aria-hidden="true" />
                 关闭
               </Button>
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-2 pt-0.5 min-[420px]:grid-cols-3 sm:flex sm:flex-wrap sm:items-center">
+            <div className="grid grid-cols-1 gap-2 pt-1 min-[420px]:grid-cols-3 sm:flex sm:flex-wrap sm:items-center">
               <Button
                 type="button"
                 size="sm"
@@ -245,12 +245,12 @@ export function PermissionApprovalCard({ request, position, onDecide, onDismiss 
                 disabled={locked}
                 title="仅允许本次工具调用"
                 data-testid="permission-allow"
-                className="h-8 w-full min-w-0 gap-1 px-3 text-xs sm:w-auto"
+                className="w-full min-w-0 px-3 text-xs sm:w-auto"
               >
                 {submitting && request.submittingDecision === "allow" ? (
-                  <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                  <Loader2 className="size-icon animate-spin" aria-hidden="true" />
                 ) : (
-                  <Check className="size-3.5" aria-hidden="true" />
+                  <Check className="size-icon" aria-hidden="true" />
                 )}
                 允许一次
               </Button>
@@ -262,12 +262,12 @@ export function PermissionApprovalCard({ request, position, onDecide, onDismiss 
                 disabled={locked}
                 title="本会话内相同工具与参数不再询问"
                 data-testid="permission-allow-session"
-                className="h-8 w-full min-w-0 gap-1 bg-background/60 px-3 text-xs sm:w-auto"
+                className="w-full min-w-0 bg-background/60 px-3 text-xs sm:w-auto"
               >
                 {submitting && request.submittingDecision === "allow_session" ? (
-                  <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                  <Loader2 className="size-icon animate-spin" aria-hidden="true" />
                 ) : (
-                  <CheckCheck className="size-3.5" aria-hidden="true" />
+                  <CheckCheck className="size-icon" aria-hidden="true" />
                 )}
                 本会话允许
               </Button>
@@ -279,12 +279,12 @@ export function PermissionApprovalCard({ request, position, onDecide, onDismiss 
                 disabled={locked}
                 title="拒绝本次工具调用"
                 data-testid="permission-deny"
-                className="h-8 w-full min-w-0 gap-1 bg-background/60 px-3 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive sm:w-auto"
+                className="w-full min-w-0 bg-background/60 px-3 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive sm:w-auto"
               >
                 {submitting && request.submittingDecision === "deny" ? (
-                  <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                  <Loader2 className="size-icon animate-spin" aria-hidden="true" />
                 ) : (
-                  <Ban className="size-3.5" aria-hidden="true" />
+                  <Ban className="size-icon" aria-hidden="true" />
                 )}
                 拒绝
               </Button>
@@ -312,7 +312,7 @@ export function PermissionApprovalQueue({ requests, onDecide, onDismiss }: Permi
       data-count={requests.length}
       className={cn(
         "flex min-w-0 flex-col gap-2",
-        requests.length > 2 && "scrollbar-thin max-h-[min(52vh,26rem)] overflow-y-auto pr-0.5",
+        requests.length > 2 && "scrollbar-thin max-h-[min(52vh,26rem)] overflow-y-auto pr-1",
       )}
     >
       {requests.map((request, index) => (

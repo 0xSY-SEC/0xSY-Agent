@@ -467,7 +467,7 @@ impl FetchEngine {
 
         if should_try_browser {
             if let Some(tctx) = tool_ctx {
-                match browser_pool::fetch_via_browser(&opts.url, tctx).await {
+                match browser_pool::fetch_via_browser(&opts.url, tctx, project_scope.as_deref()).await {
                     Some(Ok(ex)) => {
                         let is_thin = extract::looks_blocked_or_thin(&ex.title, &ex.text);
                         if !ex.text.trim().is_empty() && !is_thin {

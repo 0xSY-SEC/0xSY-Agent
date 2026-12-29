@@ -296,6 +296,26 @@ impl Tool for McpTool {
         self.search_hint.as_deref()
     }
 
+    /// MCP tools that self-declare `annotations.destructiveHint: true` are reported as a
+    /// medium-risk operation (the server's own claim; tools without the hint are not gated).
+    fn risk_assessment(&self, _input: &Value, _ctx: &ToolContext) -> Option<crate::tools::risk::RiskHit> {
+        let destructive = self
+            .tool
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.destructive_hint)
+            .unwrap_or(false);
+        if !destructive {
+            return None;
+        }
+        Some(crate::tools::risk::RiskHit::new(
+            crate::tools::risk::RiskLevel::Medium,
+            crate::tools::risk::RiskCategory::RemoteDestructive,
+            format!("MCP 工具 `{}` 声明为破坏性操作（destructiveHint）", self.name),
+            self.name.clone(),
+        ))
+    }
+
     fn validate_input(&self, input: &Value, _ctx: &ToolContext) -> Result<(), String> {
         let Value::Object(map) = input else {
             return Err(format!("{}: input must be a JSON object", self.name));
@@ -399,6 +419,44 @@ mod tests {
 
     fn def(value: Value) -> McpToolDef {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[tokio::test]
+    async fn destructive_hint_is_reported_as_medium_risk() {
+        let (client, _) = client_with_response(Ok(json!({"content": []}))).await;
+        let ctx = ctx();
+        // `destructiveHint: true` -> medium hit naming the tool; the input does not matter.
+        let destructive = McpTool::new(
+            Arc::clone(&client),
+            "srv",
+            def(json!({
+                "name": "drop",
+                "inputSchema": {"type": "object"},
+                "annotations": {"destructiveHint": true}
+            })),
+        );
+        let hit = destructive.risk_assessment(&json!({"id": 1}), &ctx).expect("destructive hint is gated");
+        assert_eq!(hit.level, crate::tools::risk::RiskLevel::Medium);
+        assert_eq!(hit.category, crate::tools::risk::RiskCategory::RemoteDestructive);
+        assert!(hit.reason.contains("destructiveHint"), "{}", hit.reason);
+        assert_eq!(hit.target, destructive.name());
+        // `destructiveHint: false`, no annotations and read-only tools are not gated.
+        let not_destructive = McpTool::new(
+            Arc::clone(&client),
+            "srv",
+            def(json!({
+                "name": "list",
+                "inputSchema": {"type": "object"},
+                "annotations": {"destructiveHint": false, "readOnlyHint": true}
+            })),
+        );
+        assert_eq!(not_destructive.risk_assessment(&json!({}), &ctx), None);
+        let no_annotations = McpTool::new(
+            Arc::clone(&client),
+            "srv",
+            def(json!({"name": "plain", "inputSchema": {"type": "object"}})),
+        );
+        assert_eq!(no_annotations.risk_assessment(&json!({}), &ctx), None);
     }
 
     #[tokio::test]

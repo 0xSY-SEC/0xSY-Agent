@@ -1,16 +1,31 @@
 "use client";
 
-import { CircleAlert, RefreshCw } from "lucide-react";
+import { AlertTriangle, CircleAlert, Loader2, Plus, RefreshCw } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
 import { McpEmptyState } from "@/components/mcp/empty-mcp";
 import { type McpCardBusyAction, McpServerCard } from "@/components/mcp/server-card";
+import { McpServerFormDialog } from "@/components/mcp/server-form-dialog";
 import { ErrorState, PageContainer, PageHeader } from "@/components/page-chrome";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ApiError } from "@/lib/api";
-import { listMcpServers, type McpServerInfo, reconnectMcpServer, toggleMcpServer } from "@/lib/mcp-admin";
+import {
+  deleteMcpServer,
+  listMcpServers,
+  type McpServerInfo,
+  reconnectMcpServer,
+  toggleMcpServer,
+} from "@/lib/mcp-admin";
 import { errorMessage, isAbortError } from "@/lib/utils";
 
 const CONNECTING_POLL_MS = 2000;
@@ -30,6 +45,12 @@ export function McpPage() {
   const [actionError, setActionError] = React.useState<string | null>(null);
   const [actionUnavailable, setActionUnavailable] = React.useState(false);
   const [busyMap, setBusyMap] = React.useState<Record<string, Exclude<McpCardBusyAction, null>>>({});
+  const [formDialog, setFormDialog] = React.useState<
+    { mode: "create" } | { mode: "edit"; server: McpServerInfo } | null
+  >(null);
+  const [deleteTarget, setDeleteTarget] = React.useState<McpServerInfo | null>(null);
+  const [deleteSubmitting, setDeleteSubmitting] = React.useState(false);
+  const [deleteError, setDeleteError] = React.useState<string | null>(null);
 
   const serversRef = React.useRef<McpServerInfo[]>(servers);
   const refreshRef = React.useRef<(manual?: boolean) => Promise<boolean>>(async () => false);
@@ -202,6 +223,53 @@ export function McpPage() {
     [clearBusy, commitServers],
   );
 
+  const handleOpenCreate = React.useCallback(() => {
+    setFormDialog({ mode: "create" });
+  }, []);
+
+  const handleOpenEdit = React.useCallback((server: McpServerInfo) => {
+    setFormDialog({ mode: "edit", server });
+  }, []);
+
+  const handleSaved = React.useCallback(async () => {
+    await refreshRef.current(true);
+  }, []);
+
+  const handleConfirmDelete = React.useCallback(async () => {
+    if (!deleteTarget || deleteSubmitting) return;
+    const name = deleteTarget.name;
+    setDeleteSubmitting(true);
+    setDeleteError(null);
+    setBusyMap((prev) => ({ ...prev, [name]: "delete" }));
+    try {
+      await deleteMcpServer(name);
+      commitServers(serversRef.current.filter((server) => server.name !== name));
+      toast.success("已删除 MCP 服务器", { description: name });
+      setDeleteTarget(null);
+      void refreshRef.current(false);
+    } catch (error) {
+      const message = errorMessage(error);
+      if (error instanceof ApiError && error.status === 404) {
+        if (/unknown mcp server/i.test(message)) {
+          toast.info("服务器已不存在", { description: name });
+          commitServers(serversRef.current.filter((server) => server.name !== name));
+          setDeleteTarget(null);
+          void refreshRef.current(false);
+        } else {
+          setActionUnavailable(true);
+          toast.error(UNAVAILABLE_TEXT);
+          setDeleteTarget(null);
+        }
+      } else {
+        setDeleteError(message);
+        toast.error("删除失败", { description: message });
+      }
+    } finally {
+      setDeleteSubmitting(false);
+      clearBusy(name);
+    }
+  }, [clearBusy, commitServers, deleteSubmitting, deleteTarget]);
+
   const total = servers.length;
   const connectedCount = servers.filter((s) => s.status === "connected").length;
   const connectingCount = servers.filter((s) => s.status === "connecting").length;
@@ -209,8 +277,8 @@ export function McpPage() {
   const disconnectedCount = servers.filter((s) => s.status === "disconnected").length;
   const disabledCount = servers.filter((s) => !s.enabled || s.status === "disabled").length;
 
-  const showSkeleton = loading && servers.length === 0 && !loadError;
-  const showBlockingError = !loading && servers.length === 0 && loadError !== null;
+  const showSkeleton = loading && servers.length === 0 && (!loadError || refreshing);
+  const showBlockingError = servers.length === 0 && loadError !== null && (!loading || !refreshing);
 
   return (
     <PageContainer>
@@ -218,10 +286,16 @@ export function McpPage() {
         title="MCP 服务器"
         description="管理 Model Context Protocol 服务器，为 Agent 扩展外部工具、提示词与资源。"
         actions={
-          <Button type="button" variant="outline" size="sm" onClick={handleManualRefresh} disabled={refreshing}>
-            <RefreshCw className={refreshing ? "animate-spin" : undefined} />
-            刷新
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" size="sm" onClick={handleOpenCreate} data-testid="mcp-add-server">
+              <Plus />
+              新增服务器
+            </Button>
+            <Button type="button" variant="outline" size="sm" onClick={handleManualRefresh} disabled={refreshing}>
+              <RefreshCw className={refreshing ? "animate-spin" : undefined} />
+              刷新
+            </Button>
+          </div>
         }
       />
 
@@ -236,12 +310,10 @@ export function McpPage() {
             ) : null}
           </div>
           <p className="text-xs leading-relaxed text-muted-foreground">
-            支持 stdio 与 Streamable HTTP 传输；支持 <code className="font-mono">tools</code> /{" "}
-            <code className="font-mono">prompts</code> 与 <code className="font-mono">list_changed</code> 热更新。请在{" "}
-            <code className="font-mono">~/.0xsy/settings.json</code> 或{" "}
-            <code className="font-mono">.0xsy/settings.json</code> 的 <code className="font-mono">mcp_servers</code>{" "}
-            中配置；HTTP 的 Token 建议使用{" "}
-            <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">{`\${ENV_NAME}`}</code> 环境变量引用。
+            支持 stdio 与 Streamable HTTP 传输，可直接在页面新增、编辑、删除服务器（自动写入{" "}
+            <code className="font-mono">settings.json</code> 的 <code className="font-mono">mcp_servers</code>{" "}
+            并即时连接/断开，无需重启）。HTTP 的 Token 建议使用{" "}
+            <code className="rounded-xs bg-muted px-1 py-1 font-mono text-[11px]">{`\${ENV_NAME}`}</code> 环境变量引用。
           </p>
         </CardContent>
       </Card>
@@ -249,10 +321,10 @@ export function McpPage() {
       {actionUnavailable || (loadError?.status === 404 && servers.length > 0) ? (
         <div
           data-slot="mcp-unavailable-banner"
-          className="flex flex-col gap-3 rounded-xl border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-sm sm:flex-row sm:items-center sm:justify-between"
+          className="flex flex-col gap-3 rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-sm sm:flex-row sm:items-center sm:justify-between"
         >
-          <div className="flex items-center gap-2.5 text-amber-800 dark:text-amber-300">
-            <CircleAlert className="size-4 shrink-0" />
+          <div className="flex items-start gap-3 text-amber-800 dark:text-amber-300">
+            <CircleAlert className="size-icon shrink-0 icon-first-line" />
             <span>{UNAVAILABLE_TEXT}</span>
           </div>
           <Button
@@ -269,9 +341,9 @@ export function McpPage() {
       ) : null}
 
       {actionError ? (
-        <div className="flex flex-col gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-2.5 text-xs text-destructive sm:flex-row sm:items-center sm:justify-between">
-          <span className="flex items-center gap-2">
-            <CircleAlert className="size-3.5 shrink-0" />
+        <div className="flex flex-col gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-xs text-destructive sm:flex-row sm:items-center sm:justify-between">
+          <span className="flex items-start gap-2">
+            <CircleAlert className="size-icon shrink-0 icon-first-line" />
             {actionError}
           </span>
           <button
@@ -285,9 +357,9 @@ export function McpPage() {
       ) : null}
 
       {loadError && loadError.status !== 404 && servers.length > 0 ? (
-        <div className="flex flex-col gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-2.5 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
-          <span className="flex items-center gap-2">
-            <CircleAlert className="size-3.5 shrink-0 text-destructive" />
+        <div className="flex flex-col gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
+          <span className="flex items-start gap-2">
+            <CircleAlert className="size-icon shrink-0 icon-first-line text-destructive" />
             列表刷新失败：{loadError.message}（当前展示最近一次成功获取的状态）
           </span>
           <button
@@ -309,7 +381,7 @@ export function McpPage() {
                 <Skeleton className="h-7 w-28" />
               </CardHeader>
               <CardContent className="space-y-3 px-5 py-4">
-                <Skeleton className="h-9 w-full" />
+                <Skeleton className="h-control w-full" />
                 <Skeleton className="h-4 w-48" />
               </CardContent>
             </Card>
@@ -326,7 +398,7 @@ export function McpPage() {
           onRetry={handleManualRefresh}
         />
       ) : servers.length === 0 ? (
-        <McpEmptyState onRefresh={handleManualRefresh} refreshing={refreshing} />
+        <McpEmptyState onRefresh={handleManualRefresh} refreshing={refreshing} onCreate={handleOpenCreate} />
       ) : (
         <div className="space-y-4">
           {servers.map((server) => (
@@ -336,10 +408,70 @@ export function McpPage() {
               busyAction={busyMap[server.name] ?? null}
               onReconnect={(name) => void handleReconnect(name)}
               onToggle={(name, enabled) => void handleToggle(name, enabled)}
+              onEdit={handleOpenEdit}
+              onDelete={(name) => {
+                const target = serversRef.current.find((s) => s.name === name);
+                if (!target) return;
+                setDeleteError(null);
+                setDeleteTarget(target);
+              }}
             />
           ))}
         </div>
       )}
+
+      <McpServerFormDialog
+        open={formDialog !== null}
+        mode={formDialog?.mode ?? "create"}
+        server={formDialog?.mode === "edit" ? formDialog.server : null}
+        onOpenChange={(open) => {
+          if (!open) setFormDialog(null);
+        }}
+        onSaved={handleSaved}
+      />
+
+      <Dialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (open || deleteSubmitting) return;
+          setDeleteTarget(null);
+          setDeleteError(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md" data-testid="mcp-delete-dialog">
+          <DialogHeader>
+            <DialogTitle>删除 MCP 服务器</DialogTitle>
+            <DialogDescription>确定要删除 MCP 服务器「{deleteTarget?.name}」吗？</DialogDescription>
+          </DialogHeader>
+          <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive">
+            <AlertTriangle className="size-icon shrink-0 icon-first-line" aria-hidden="true" />
+            <span>将从 settings.json 移除该服务器配置，立即断开连接并注销其全部 MCP 工具与 Prompts。</span>
+          </div>
+          {deleteError ? (
+            <p
+              role="alert"
+              className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            >
+              {deleteError}
+            </p>
+          ) : null}
+          <DialogFooter>
+            <Button type="button" variant="outline" disabled={deleteSubmitting} onClick={() => setDeleteTarget(null)}>
+              取消
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={deleteSubmitting || !deleteTarget}
+              onClick={() => void handleConfirmDelete()}
+              data-testid="mcp-delete-confirm"
+            >
+              {deleteSubmitting ? <Loader2 className="animate-spin" /> : null}
+              确认删除
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </PageContainer>
   );
 }

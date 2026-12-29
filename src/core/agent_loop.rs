@@ -205,7 +205,10 @@ pub async fn run_agent_loop(
     // Sticky fallback is per run: a new run starts from the configured primary model.
     ctx.run_effective_model = None;
     ctx.run_effective_llm = None;
+    // Inline skill `allowed-tools` are scoped to a single run and never persist into the next run.
+    ctx.skill_allow_rules.clear();
     let result = run_agent_loop_inner(ctx, tx).await;
+    ctx.skill_allow_rules.clear();
     ctx.output_schema = None;
     result
 }
@@ -267,6 +270,45 @@ async fn run_agent_loop_inner(
             inject_task_notifications(ctx);
         }
 
+        // Sticky fallback: once this run switched to a fallback model, start later turns
+        // of the same run from that model instead of re-paying the primary model's retries.
+        // Resolve it before the context pipeline so autocompact also uses the sticky provider
+        // and the factory is not invoked twice for the same turn (once for compaction, once
+        // for the main request).
+        let normalize_model = |model: &str| {
+            let trimmed = model.trim();
+            trimmed.strip_prefix("openai/").unwrap_or(trimmed).to_string()
+        };
+        let mut sticky_llm: Option<Arc<dyn LlmProvider>> = None;
+        if let Some(effective) = ctx
+            .run_effective_model
+            .clone()
+            .filter(|model| !model.trim().is_empty() && normalize_model(model) != normalize_model(&ctx.model))
+        {
+            if let Some(existing) = ctx.run_effective_llm.clone() {
+                sticky_llm = Some(existing);
+            } else if let Some(factory) = ctx.llm_factory.clone() {
+                match factory(&effective) {
+                    Ok(provider) => {
+                        ctx.run_effective_llm = Some(Arc::clone(&provider));
+                        sticky_llm = Some(provider);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            model = %effective,
+                            "cannot build sticky fallback provider; retrying the primary model"
+                        );
+                        ctx.run_effective_model = None;
+                        ctx.run_effective_llm = None;
+                    }
+                }
+            } else {
+                ctx.run_effective_model = None;
+            }
+        }
+        let mut using_sticky = sticky_llm.is_some();
+
         // Context pipeline for this request: microcompact → autocompact → attachments.
         prepare_request_context(ctx, turn, &tx).await;
         // The context pipeline can be interrupted (autocompact races the cancel flag).
@@ -316,51 +358,15 @@ async fn run_agent_loop_inner(
         {
             sdk_tools.push(structured::structured_output_tool(schema));
         }
-        let system_prompt = schema_system_prompt.as_ref().unwrap_or(&ctx.system_prompt);
-
-        // The user context meta message is prepended for the request only; it never enters
-        // `ctx.messages`.
-        let request_messages = ctx.request_messages();
+        // Owned SystemPrompt (no borrow into `ctx`) so context-overflow recovery can mutate
+        // `ctx.messages` between attempts of the inner retry loop.
+        let system_prompt = schema_system_prompt.clone().unwrap_or_else(|| ctx.system_prompt.clone());
 
         // Stream text and thinking deltas to the event channel as they arrive. Track whether
         // text deltas actually reached the client so structured-output early returns know
         // whether the frontend will already ignore `assistant_message.text` for this turn.
         let mut emitted_text_this_turn = false;
-        // Sticky fallback: once this run switched to a fallback model, start later turns
-        // of the same run from that model instead of re-paying the primary model's retries.
-        let normalize_model = |model: &str| {
-            let trimmed = model.trim();
-            trimmed.strip_prefix("openai/").unwrap_or(trimmed).to_string()
-        };
-        let mut sticky_llm: Option<Arc<dyn LlmProvider>> = None;
-        if let Some(effective) = ctx
-            .run_effective_model
-            .clone()
-            .filter(|model| !model.trim().is_empty() && normalize_model(model) != normalize_model(&ctx.model))
-        {
-            if let Some(existing) = ctx.run_effective_llm.clone() {
-                sticky_llm = Some(existing);
-            } else if let Some(factory) = ctx.llm_factory.clone() {
-                match factory(&effective) {
-                    Ok(provider) => {
-                        ctx.run_effective_llm = Some(Arc::clone(&provider));
-                        sticky_llm = Some(provider);
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            %err,
-                            model = %effective,
-                            "cannot build sticky fallback provider; retrying the primary model"
-                        );
-                        ctx.run_effective_model = None;
-                        ctx.run_effective_llm = None;
-                    }
-                }
-            } else {
-                ctx.run_effective_model = None;
-            }
-        }
-        let mut using_sticky = sticky_llm.is_some();
+        let mut context_overflow_retries: u32 = 0;
         let cancel = ctx.cancel_flag.clone();
         let response = loop {
             let provider: Arc<dyn LlmProvider> = if using_sticky {
@@ -368,14 +374,25 @@ async fn run_agent_loop_inner(
             } else {
                 Arc::clone(&ctx.llm)
             };
+            // Rebuilt on every attempt: local context-overflow truncation mutates `ctx.messages`.
+            // The user context meta message is prepended for the request only; it never enters
+            // `ctx.messages`.
+            let request_messages = ctx.request_messages();
+            let attempt_emitted_delta = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let attempt = {
+                let flag_text = std::sync::Arc::clone(&attempt_emitted_delta);
+                let flag_thinking = std::sync::Arc::clone(&attempt_emitted_delta);
                 let mut on_text = |delta: &str| {
                     if !delta.is_empty() {
                         emitted_text_this_turn = true;
+                        flag_text.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                     let _ = tx.send(AgentEvent::TextDelta { turn, text: delta.to_string() });
                 };
                 let mut on_thinking = |delta: &str| {
+                    if !delta.is_empty() {
+                        flag_thinking.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let _ = tx.send(AgentEvent::ThinkingDelta { turn, text: delta.to_string() });
                 };
                 let mut on_retry = |notice: &crate::providers::LlmRetryNotice| {
@@ -390,7 +407,7 @@ async fn run_agent_loop_inner(
                 };
                 let response_future = provider.stream_turn_cancellable(
                     LlmTurnRequest {
-                        system: system_prompt,
+                        system: &system_prompt,
                         messages: &request_messages,
                         tools: sdk_tools.clone(),
                         reasoning_effort: ctx.reasoning_effort.as_deref(),
@@ -425,6 +442,39 @@ async fn run_agent_loop_inner(
                     ctx.run_effective_llm = None;
                     sticky_llm = None;
                     using_sticky = false;
+                    continue;
+                }
+                Err(err)
+                    if !attempt_emitted_delta.load(std::sync::atomic::Ordering::Relaxed)
+                        && context_overflow_retries < MAX_CONTEXT_OVERFLOW_RECOVERIES
+                        && crate::providers::is_context_overflow_error(&err.message) =>
+                {
+                    let next_attempt = context_overflow_retries + 1;
+                    let dropped = truncate_for_context_overflow(ctx, next_attempt);
+                    if dropped == 0 {
+                        // Nothing safe left to trim; surface the original overflow error.
+                        break Err(err);
+                    }
+                    context_overflow_retries = next_attempt;
+                    ctx.last_context_tokens = None;
+                    persist_main_session(ctx);
+                    let reason = format!(
+                        "context window overflow; locally trimmed {dropped} older message(s) before retry"
+                    );
+                    tracing::warn!(
+                        turn,
+                        attempt = context_overflow_retries,
+                        dropped,
+                        "context overflow from provider; locally truncating history and retrying"
+                    );
+                    let _ = tx.send(AgentEvent::LlmRetry {
+                        attempt: context_overflow_retries,
+                        max_attempts: MAX_CONTEXT_OVERFLOW_RECOVERIES,
+                        delay_ms: 0,
+                        reason,
+                        model: ctx.model.clone(),
+                        phase: crate::providers::llm::RETRY_PHASE_RETRY.to_string(),
+                    });
                     continue;
                 }
                 Err(err) => break Err(err),
@@ -860,8 +910,10 @@ async fn run_agent_loop_inner(
                 }
 
                 // Inline skills with `effort` frontmatter apply their reasoning effort to
-                // this context (persists on `ctx` until the next override).
+                // this context (persists on `ctx` until the next override). Inline skill
+                // `allowed-tools` apply per-context for the remainder of this run only.
                 apply_inline_skill_efforts(ctx, &tool_uses, &results);
+                apply_inline_skill_allowed_tools(ctx, &tool_uses, &results);
 
                 let reminders = repeated_tools.take_reminders();
                 if reminders.is_empty() {
@@ -1116,6 +1168,63 @@ fn apply_inline_skill_efforts(
             tracing::debug!(skill = %name, effort = %applied, "applied inline skill reasoning effort");
         }
     }
+}
+
+/// Apply `allowed-tools` frontmatter of successfully invoked inline skills to this run's
+/// per-context allow rules (`ctx.skill_allow_rules`, consulted by `ToolExecutionEnv`).
+/// Unlike the old shared `PermissionChecker::add_allow_rules`, these rules never touch the
+/// shared checker, never leak into subagents or other sessions, and are cleared when the run
+/// ends or a new user turn begins (BUG-02). Fork skills already narrow their child tool pool.
+fn apply_inline_skill_allowed_tools(
+    ctx: &mut AgentContext,
+    tool_uses: &[ToolUseBlock],
+    results: &[ToolResultBlockParam],
+) {
+    for (block, result) in tool_uses.iter().zip(results.iter()) {
+        if block.name != crate::prompts::TOOL_SKILL || result.is_error.unwrap_or(false) {
+            continue;
+        }
+        let Some(raw_name) = block.input.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let name = raw_name.trim().trim_start_matches('/').trim();
+        if name.is_empty() {
+            continue;
+        }
+        let allowed_tools = ctx
+            .skills
+            .get(name)
+            .filter(|skill| {
+                skill.context == crate::skills::definition::SkillContext::Inline
+                    && !skill.allowed_tools.is_empty()
+            })
+            .map(|skill| skill.allowed_tools.clone());
+        let Some(allowed_tools) = allowed_tools else { continue };
+        let parsed = crate::permissions::parse_allow_rules(&allowed_tools);
+        let mut added = 0usize;
+        for rule in parsed {
+            if !ctx.skill_allow_rules.iter().any(|existing| existing.raw == rule.raw) {
+                ctx.skill_allow_rules.push(rule);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            tracing::debug!(
+                skill = %name,
+                rules = added,
+                "applied inline skill allowed-tools scoped to current run"
+            );
+        }
+    }
+}
+
+/// Compute non-message prompt overhead (system prompt + tool schemas) for post-compaction
+/// context size estimates so a compacted history is never judged without them (BUG-33).
+fn estimate_ctx_prompt_overhead(ctx: &AgentContext) -> usize {
+    crate::context::estimate_prompt_overhead_tokens(
+        &ctx.system_prompt.render(),
+        &ctx.tools.to_sdk_tools(),
+    )
 }
 
 /// Compute the structured-output payload that the tool-execution path will accept for this
@@ -1469,6 +1578,25 @@ fn build_usage_meta(ctx: &AgentContext, source: UsageSource, turn: u32) -> Optio
     })
 }
 
+/// Maximum local-truncation retries after a context-window overflow (400 prompt-too-long /
+/// `context_length_exceeded`) within a single model turn.
+const MAX_CONTEXT_OVERFLOW_RECOVERIES: u32 = 3;
+
+/// Deterministically trim `ctx.messages` after a context-window overflow so the next attempt
+/// fits in a smaller real window. Shrinks to a smaller fraction of the current estimate on
+/// each successive attempt (60% → 35% → 20%) because gateways that omit `context_window` do
+/// not tell us their real limit. Returns the number of dropped messages (0 = nothing to drop).
+fn truncate_for_context_overflow(ctx: &mut AgentContext, attempt: u32) -> usize {
+    let est = crate::context::estimate_tokens(&ctx.messages);
+    let pct: usize = match attempt {
+        1 => 60,
+        2 => 35,
+        _ => 20,
+    };
+    let target = ((est * pct) / 100).min(est.saturating_sub(1)).max(1);
+    crate::context::compact::local_truncate_messages(&mut ctx.messages, target)
+}
+
 /// Run the per-request context pipeline (design doc §3.1 step 3, simplified):
 ///
 /// 1. **microcompact** — when enabled and the context exceeds 9/10 of the (resolved)
@@ -1483,10 +1611,17 @@ async fn prepare_request_context(
     turn: u32,
     tx: &mpsc::UnboundedSender<AgentEvent>,
 ) {
-    // Resolve the threshold for the current model: model-relative when `model_limits` has a
-    // context window for it, otherwise the flat `auto_compact_threshold_tokens` fallback.
+    // Resolve the threshold for the model that will actually serve this request: when the
+    // run switched to a fallback model (`run_effective_model`), its context window governs
+    // both microcompact and autocompact, not the failing primary model's window (BUG-03).
+    let threshold_model = ctx
+        .run_effective_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .unwrap_or(ctx.model.as_str());
     let resolved = crate::context::resolved_auto_compact_threshold(
-        &ctx.model,
+        threshold_model,
         &ctx.compact,
         &ctx.model_limits,
     );
@@ -1525,11 +1660,41 @@ async fn prepare_request_context(
 
     if compact.auto_compact {
         // The summarizer call is attributed to `context.compact` with the same session/project/
-        // agent attribution as this round's chat call.
+        // agent attribution as this round's chat call. When running on a sticky fallback
+        // model, summarize with that provider too (the primary model is failing).
         let compact_usage = build_usage_meta(ctx, UsageSource::ContextCompact, turn);
-        // Full pre-compaction transcript path for read-back: `<session_dir>/<session_id>.jsonl`.
-        let transcript_path = (!ctx.session_id.trim().is_empty())
-            .then(|| ctx.session_dir.join(format!("{}.jsonl", ctx.session_id)));
+        let compact_provider: Option<Arc<dyn LlmProvider>> = ctx
+            .run_effective_model
+            .as_ref()
+            .and_then(|model| {
+                if let Some(llm) = &ctx.run_effective_llm {
+                    return Some(Arc::clone(llm));
+                }
+                ctx.llm_factory
+                    .as_ref()
+                    .and_then(|factory| factory(model).ok())
+            });
+        let compact_llm: &dyn LlmProvider =
+            compact_provider.as_deref().unwrap_or(ctx.llm.as_ref());
+        // Full pre-compaction transcript archive path for read-back. Written BEFORE compaction
+        // from the exact in-memory history that is about to be summarized, because
+        // `persist_main_session` overwrites `<session_id>.jsonl` (BUG-29). Removed again if
+        // compaction is skipped or fails without truncating anything.
+        let mut archive_path: Option<std::path::PathBuf> = None;
+        if ctx.agent_depth == 0 && !ctx.session_id.trim().is_empty() {
+            match crate::session::precompact_archive_path(&ctx.session_dir, &ctx.session_id)
+                .and_then(|path| {
+                    crate::session::save_transcript_to_path(&path, &ctx.messages)?;
+                    Ok(path)
+                }) {
+                Ok(path) => archive_path = Some(path),
+                Err(err) => {
+                    tracing::warn!(%err, "failed to write pre-compaction archive transcript");
+                }
+            }
+        }
+        let messages_len_before = ctx.messages.len();
+        let transcript_path = archive_path.as_deref();
         let cancel = ctx.cancel_flag.clone();
         let mut on_compact_retry = |notice: &crate::providers::LlmRetryNotice| {
             let _ = tx.send(AgentEvent::LlmRetry {
@@ -1545,17 +1710,20 @@ async fn prepare_request_context(
             Some(flag) => {
                 let compact_future = autocompact_with_retry(
                     &mut ctx.messages,
-                    ctx.llm.as_ref(),
+                    compact_llm,
                     &compact,
                     ctx.last_context_tokens,
                     compact_usage.as_ref(),
                     Some(&mut on_compact_retry),
-                    transcript_path.as_deref(),
+                    transcript_path,
                 );
                 tokio::select! {
                     biased;
                     _ = wait_for_cancel(flag) => {
                         tracing::debug!(turn, "autocompact cancelled; skipping context pipeline");
+                        if let Some(path) = &archive_path {
+                            let _ = std::fs::remove_file(path);
+                        }
                         return;
                     }
                     outcome = compact_future => Some(outcome),
@@ -1564,12 +1732,12 @@ async fn prepare_request_context(
             None => Some(
                 autocompact_with_retry(
                     &mut ctx.messages,
-                    ctx.llm.as_ref(),
+                    compact_llm,
                     &compact,
                     ctx.last_context_tokens,
                     compact_usage.as_ref(),
                     Some(&mut on_compact_retry),
-                    transcript_path.as_deref(),
+                    transcript_path,
                 )
                 .await,
             ),
@@ -1578,8 +1746,11 @@ async fn prepare_request_context(
         match outcome {
             AutoCompactOutcome::Compacted { tokens_before, tokens_after, ref summary } => {
                 tracing::info!(turn, tokens_before, tokens_after, "autocompact replaced the conversation with a summary");
-                // The history was replaced; the next response will report the new size.
-                ctx.last_context_tokens = None;
+                // Keep a non-None estimate including system prompt + tool schema overhead
+                // (20–40k tokens that pure message estimation omits, BUG-33) so the very next
+                // request does not underestimate context size until the API reports usage.
+                let overhead = estimate_ctx_prompt_overhead(ctx);
+                ctx.last_context_tokens = Some(tokens_after.saturating_add(overhead));
                 // Persist immediately: even if the turn is cancelled right after compaction,
                 // the disk transcript must hold the compacted history instead of the old one.
                 persist_main_session(ctx);
@@ -1597,11 +1768,26 @@ async fn prepare_request_context(
             }
             AutoCompactOutcome::Failed { message } => {
                 tracing::warn!(turn, %message, "autocompact failed; continuing with local degradation");
-                // Local deterministic truncation happened inside autocompact; reset the
-                // measured size so the next request re-estimates from the trimmed history.
-                ctx.last_context_tokens = None;
+                // Local deterministic truncation happened inside autocompact. Keep the
+                // pre-compaction archive when truncation actually dropped messages (it holds
+                // the only surviving copy of the dropped evidence); otherwise remove the
+                // unused snapshot.
+                let overhead = estimate_ctx_prompt_overhead(ctx);
+                let remaining_estimate = crate::context::estimate_tokens(&ctx.messages);
+                if ctx.messages.len() >= messages_len_before
+                    && let Some(path) = &archive_path
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+                ctx.last_context_tokens =
+                    Some(remaining_estimate.saturating_add(overhead));
             }
-            AutoCompactOutcome::Skipped { .. } => {}
+            AutoCompactOutcome::Skipped { .. } => {
+                // Nothing changed; do not leave an orphan archive snapshot behind.
+                if let Some(path) = &archive_path {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
         }
     }
 
@@ -2927,12 +3113,24 @@ mod tests {
         assert!(summary_message.contains("</summary>"), "{summary_message}");
         assert!(summary_message.contains("This session is being continued from a previous conversation"), "{summary_message}");
         assert!(summary_message.contains("compacted to fit the context window"), "{summary_message}");
-        // The full pre-compaction transcript path is included for read-back.
+        // BUG-29: compaction archives the pre-compaction transcript before `persist_main_session`
+        // overwrites `<session_id>.jsonl`; the summary must point at that archive.
         assert!(summary_message.contains("Full pre-compaction transcript"), "{summary_message}");
+        let archive_prefix = format!("{}.precompact-", ctx.session_id);
+        let archive_name = std::fs::read_dir(&ctx.session_dir)
+            .expect("session dir exists")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .find(|name| name.starts_with(&archive_prefix) && name.ends_with(".jsonl"))
+            .expect("pre-compaction archive transcript written");
+        let archive_path = ctx.session_dir.join(&archive_name);
+        let archive_display = archive_path.to_string_lossy();
         assert!(
-            summary_message.contains(&format!("{}.jsonl", ctx.session_id)),
-            "summary message must point at the session transcript: {summary_message}"
+            summary_message.contains(archive_display.as_ref()),
+            "summary message must point at the pre-compaction archive: {summary_message}"
         );
+        let archived = std::fs::read_to_string(&archive_path).expect("archive readable");
+        assert!(archived.contains("hello"), "archive holds the pre-compaction history: {archived}");
 
         // History: old "hello" replaced by the summary user message, followed by the reply.
         assert_eq!(ctx.messages.len(), 2);
@@ -3166,6 +3364,103 @@ mod tests {
         let seen = provider.seen();
         assert_eq!(seen.len(), 1, "200k context exceeds the resolved 167k threshold");
         assert!(seen[0].system.contains("conversation summarizer"), "{}", seen[0].system);
+    }
+
+    #[tokio::test]
+    async fn context_overflow_400_triggers_local_truncation_and_recovers() {
+        use crate::context::compact::CompactSettings;
+
+        let overflow_msg = "API error (HTTP 400): prompt is too long: 210000 tokens > 200000 maximum";
+        let provider = ScriptedProvider::new(vec![
+            ScriptedReply::Fail(overflow_msg.into()),
+            ScriptedReply::Message {
+                deltas: vec!["recovered".into()],
+                message: message_json(json!([text_block("recovered")]), "end_turn"),
+            },
+        ]);
+        let mut ctx = test_ctx(provider.clone(), 10);
+        isolate_session(&mut ctx);
+        // Unknown model (empty model_limits) + auto_compact disabled: simulates a session that
+        // never triggered threshold-based autocompact and hit a real 200k gateway limit.
+        ctx.model_limits = Arc::new(std::collections::HashMap::new());
+        ctx.compact = CompactSettings {
+            auto_compact: false,
+            microcompact: false,
+            auto_compact_threshold_tokens: 150_000,
+            microcompact_keep_tool_results: 5,
+        };
+        ctx.messages.clear();
+        for i in 0..16 {
+            let body = format!("turn {i} {}", "data ".repeat(600));
+            ctx.messages.push(MessageParam::user(body));
+            ctx.messages.push(MessageParam::assistant(format!("reply {i} {}", "ok ".repeat(600))));
+        }
+        let before_len = ctx.messages.len();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let result = run_agent_loop(&mut ctx, tx).await;
+        assert!(result.is_ok(), "expected recovery from 400 overflow, got {result:?}");
+        let seen = provider.seen();
+        assert_eq!(seen.len(), 2, "one overflow attempt + one truncated retry");
+        let first_msgs = seen[0].messages.as_array().unwrap();
+        let second_msgs = seen[1].messages.as_array().unwrap();
+        assert!(
+            second_msgs.len() < first_msgs.len(),
+            "second request must carry fewer messages: {} vs {}",
+            second_msgs.len(),
+            first_msgs.len()
+        );
+        assert!(ctx.messages.len() < before_len);
+        // First user message preserved by local truncation.
+        assert!(serde_json::to_string(&ctx.messages[0]).unwrap().contains("turn 0"));
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::LlmRetry { reason, .. } if reason.contains("locally trimmed"))),
+            "expected a local-trim retry notice: {events:?}"
+        );
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn non_overflow_400_and_persistent_overflow_do_not_loop() {
+        use crate::context::compact::CompactSettings;
+
+        // A non-overflow 400 must NOT trigger truncation or retry.
+        let bad_request = ScriptedProvider::new(vec![ScriptedReply::Fail(
+            "API error (HTTP 400): invalid_request_error: tools[0] schema invalid".into(),
+        )]);
+        let mut ctx = test_ctx(bad_request.clone(), 10);
+        isolate_session(&mut ctx);
+        ctx.compact = CompactSettings { auto_compact: false, ..ctx.compact.clone() };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        assert!(run_agent_loop(&mut ctx, tx).await.is_err());
+        assert_eq!(bad_request.seen().len(), 1);
+
+        // Persistent overflow beyond what local truncation can fix terminates at the cap.
+        let always_overflow = ScriptedProvider::new(vec![
+            ScriptedReply::Fail("API error (HTTP 400): prompt is too long".into()),
+            ScriptedReply::Fail("API error (HTTP 400): prompt is too long".into()),
+            ScriptedReply::Fail("API error (HTTP 400): prompt is too long".into()),
+            ScriptedReply::Fail("API error (HTTP 400): prompt is too long".into()),
+            ScriptedReply::Fail("API error (HTTP 400): prompt is too long".into()),
+        ]);
+        let mut ctx2 = test_ctx(always_overflow.clone(), 10);
+        isolate_session(&mut ctx2);
+        ctx2.compact = CompactSettings { auto_compact: false, ..ctx2.compact.clone() };
+        ctx2.messages.clear();
+        ctx2.messages.push(MessageParam::user(format!("only one huge prompt {}", "x".repeat(4000))));
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let result = run_agent_loop(&mut ctx2, tx2).await;
+        assert!(result.is_err(), "persistent overflow must fail rather than loop forever");
+        assert!(
+            always_overflow.seen().len() <= 1 + MAX_CONTEXT_OVERFLOW_RECOVERIES as usize,
+            "attempts bounded by MAX_CONTEXT_OVERFLOW_RECOVERIES: {}",
+            always_overflow.seen().len()
+        );
     }
 
     // ---------- unified execution pipeline in the loop (hooks / permissions) ----------

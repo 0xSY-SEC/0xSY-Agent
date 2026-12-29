@@ -320,6 +320,50 @@ impl AgentRegistry {
     pub fn is_empty(&self) -> bool {
         self.agents.is_empty()
     }
+
+    /// Model ids explicitly configured by agent definitions (`None` / blank / `inherit`
+    /// skipped, deduplicated in definition order).
+    pub fn configured_model_ids(&self) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut models = Vec::new();
+        for def in &self.agents {
+            let Some(model) = def.model.as_deref().map(str::trim).filter(|model| {
+                !model.is_empty() && !model.eq_ignore_ascii_case("inherit")
+            }) else {
+                continue;
+            };
+            if seen.insert(model.to_string()) {
+                models.push(model.to_string());
+            }
+        }
+        models
+    }
+}
+
+/// Synthesize catalog limits for every model explicitly named by an agent definition when
+/// `limits` has no entry for it yet. Existing entries (settings overrides, gateway catalog)
+/// always win; models with no ZCode catalog metadata are left absent so they keep using the
+/// flat autocompact threshold.
+pub fn merge_agent_model_limits(
+    limits: &mut HashMap<String, crate::config::ModelLimits>,
+    agents: &AgentRegistry,
+) {
+    for model in agents.configured_model_ids() {
+        if limits.contains_key(&model) {
+            continue;
+        }
+        let entry = crate::providers::synthesize_model_entry(&model);
+        let Some(context_window) = entry.context_window.filter(|window| *window > 0) else {
+            continue;
+        };
+        limits.insert(
+            model,
+            crate::config::ModelLimits {
+                context_window,
+                max_output_tokens: entry.max_output_tokens.filter(|tokens| *tokens > 0),
+            },
+        );
+    }
 }
 
 #[cfg(test)]
@@ -600,6 +644,61 @@ mod tests {
         // Without either layer, built-ins are untouched.
         let builtin_only = AgentRegistry::with_user_dir(&root.path().join("empty-project"), None);
         assert!(builtin_only.get("general-purpose").unwrap().description.starts_with("General-purpose"));
+    }
+
+    #[test]
+    fn merge_agent_model_limits_synthesizes_configured_models_without_overriding() {
+        fn def(name: &str, model: Option<&str>) -> AgentDefinition {
+            AgentDefinition {
+                name: name.into(),
+                description: String::new(),
+                system_prompt: String::new(),
+                tools: AgentToolSet::All,
+                disallowed_tools: Vec::new(),
+                model: model.map(str::to_string),
+                effort: None,
+                max_turns: None,
+                background: false,
+                omit_claude_md: false,
+                context: SubagentContextMode::Fresh,
+                isolation: None,
+                memory: None,
+            }
+        }
+
+        let agents = AgentRegistry::from_agents(vec![
+            def("override", Some("gpt-5.4")),
+            def("zcode", Some("glm-5.1")),
+            def("duplicate", Some("glm-5.1")),
+            def("inherit", None),
+            def("inherit-word", Some("inherit")),
+            def("blank", Some("  ")),
+        ]);
+        assert_eq!(agents.configured_model_ids(), vec!["gpt-5.4", "glm-5.1"]);
+
+        let mut limits = HashMap::from([(
+            "gpt-5.4".to_string(),
+            crate::config::ModelLimits { context_window: 123_456, max_output_tokens: Some(4321) },
+        )]);
+        merge_agent_model_limits(&mut limits, &agents);
+        assert_eq!(
+            limits.get("gpt-5.4"),
+            Some(&crate::config::ModelLimits {
+                context_window: 123_456,
+                max_output_tokens: Some(4321),
+            }),
+            "existing settings/catalog entries must not be overwritten"
+        );
+        let expected = crate::providers::lookup_zcode_model_limits("glm-5.1").unwrap();
+        assert_eq!(
+            limits.get("glm-5.1"),
+            Some(&crate::config::ModelLimits {
+                context_window: expected.context_window.unwrap(),
+                max_output_tokens: expected.max_output_tokens,
+            }),
+            "agent definition model must get its ZCode catalog limits"
+        );
+        assert_eq!(limits.len(), 2, "inherit/blank models are ignored");
     }
 
     #[test]

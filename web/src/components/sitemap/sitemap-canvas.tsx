@@ -56,7 +56,7 @@ export interface SitemapCanvasProps {
 const DEFAULT_EDGE_STYLE: React.CSSProperties = { stroke: "#94a3b8", strokeWidth: 1.4 };
 const AI_EDGE_STYLE: React.CSSProperties = { stroke: "#f59e0b", strokeWidth: 2.2 };
 const FIT_VIEW_OPTIONS = { padding: 0.14, maxZoom: 1.05 };
-const HANDLE_CLASS = "!size-1.5 !border-0 !bg-slate-400/60";
+const HANDLE_CLASS = "!size-2 !border-0 !bg-slate-400/60";
 const RECENT_TRACE_MS = 15000;
 
 function methodBadgeColor(method: string): string {
@@ -102,17 +102,17 @@ function AiBadge({ trace }: { trace?: AiTraceInfo }) {
   }`;
   return (
     <span
-      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-1.5 py-0 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0 text-[10px] font-medium text-amber-700 dark:text-amber-300"
       title={title}
       data-testid="sitemap-ai-badge"
     >
-      <span className="relative flex size-1.5">
+      <span className="relative flex size-2">
         <span className="absolute inline-flex size-full animate-ping rounded-full bg-amber-400 opacity-75" />
-        <span className="relative inline-flex size-1.5 rounded-full bg-amber-500" />
+        <span className="relative inline-flex size-2 rounded-full bg-amber-500" />
       </span>
       {direct ? (
-        <span className="inline-flex items-center gap-0.5">
-          <Sparkles className="size-2.5" aria-hidden="true" />
+        <span className="inline-flex items-center gap-1">
+          <Sparkles className="size-icon" aria-hidden="true" />
           {label}
         </span>
       ) : (
@@ -131,7 +131,7 @@ function DragHandle({ node, className }: { node: SitemapNode; className?: string
       data-testid="sitemap-drag-handle"
       title="按住拖到聊天输入框生成引用卡片（点卡片其他区域拖动节点）"
       className={cn(
-        "nodrag flex size-5 shrink-0 cursor-grab items-center justify-center rounded text-muted-foreground/55 hover:bg-muted hover:text-foreground active:cursor-grabbing",
+        "nodrag flex size-control-xs shrink-0 cursor-grab items-center justify-center rounded-sm text-muted-foreground/55 hover:bg-muted hover:text-foreground active:cursor-grabbing",
         className,
       )}
       onMouseDown={(e) => e.stopPropagation()}
@@ -142,7 +142,7 @@ function DragHandle({ node, className }: { node: SitemapNode; className?: string
         e.dataTransfer.effectAllowed = "copy";
       }}
     >
-      <GripVertical size={13} aria-hidden="true" />
+      <GripVertical className="size-icon" aria-hidden="true" />
     </div>
   );
 }
@@ -183,7 +183,7 @@ function CardShell({
       data-testid="sitemap-node-card"
       data-node-id={id}
       className={cn(
-        "relative rounded-xl border bg-background text-foreground shadow-sm transition-shadow hover:shadow-md",
+        "relative rounded-lg border bg-background text-foreground shadow-sm transition-shadow hover:shadow-md",
         widthClass,
         selected && "border-primary ring-2 ring-primary/60",
         showTrace && hasTrace && "border-amber-500/50",
@@ -206,7 +206,7 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
         <TreeHandles direction={direction} isLeaf={true} />
         <button
           type="button"
-          className="nodrag flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-sky-500/45 bg-sky-500/8 px-3 py-2 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-500/15 dark:text-sky-300"
+          className="nodrag flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-sky-500/45 bg-sky-500/8 px-3 py-2 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-500/15 dark:text-sky-300"
           data-testid="sitemap-load-more"
           onMouseDown={(e) => e.stopPropagation()}
           onClick={(e) => {
@@ -216,7 +216,7 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
           }}
           disabled={loading}
         >
-          {loading ? <Loader2 className="size-3.5 animate-spin" /> : null}
+          {loading ? <Loader2 className="size-icon animate-spin" /> : null}
           {loading ? "正在加载…" : `还有 ${Math.max(1, data.remaining ?? 1)} 条，点击加载`}
         </button>
       </div>
@@ -227,7 +227,7 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
   const toggleBtn = canExpand ? (
     <button
       type="button"
-      className="nodrag flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+      className="nodrag flex size-control-xs shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
       data-testid="sitemap-toggle-expand"
       title={expanded ? "折叠下级" : "展开下级"}
       aria-label={expanded ? "折叠下级" : "展开下级"}
@@ -239,11 +239,11 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
       }}
     >
       {loading ? (
-        <Loader2 className="size-3 animate-spin" />
+        <Loader2 className="size-icon animate-spin" />
       ) : expanded ? (
-        <ChevronDown className="size-3.5" />
+        <ChevronDown className="size-icon" />
       ) : (
-        <ChevronRight className="size-3.5" />
+        <ChevronRight className="size-icon" />
       )}
     </button>
   ) : null;
@@ -260,9 +260,9 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
         direction={direction}
         isLeaf={false}
       >
-        <div className="flex items-center gap-1.5 border-b bg-muted/25 px-2 py-1.5">
+        <div className="flex items-center gap-2 border-b bg-muted/25 px-2 py-2">
           <DragHandle node={node} />
-          <Monitor className="size-3.5 shrink-0 text-sky-500" aria-hidden="true" />
+          <Monitor className="size-icon shrink-0 text-sky-500" aria-hidden="true" />
           <span className="min-w-0 flex-1 truncate text-xs font-semibold" title={node.title || node.label}>
             {node.label}
           </span>
@@ -273,11 +273,11 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
           <AiBadge trace={showTrace ? trace : undefined} />
           {toggleBtn}
         </div>
-        <div className="space-y-1 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+        <div className="space-y-1 px-3 py-2 text-[11px] text-muted-foreground">
           <div className="flex flex-wrap items-center gap-1">
             <span
               className={cn(
-                "rounded px-1.5 py-0.5 text-[10px] font-medium",
+                "rounded-full px-2 py-1 text-[10px] font-medium",
                 meta?.control_mode === "human"
                   ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
                   : "bg-sky-500/12 text-sky-700 dark:text-sky-300",
@@ -306,28 +306,28 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
         direction={direction}
         isLeaf={false}
       >
-        <div className="flex items-center gap-1.5 border-b bg-muted/20 px-2 py-1.5">
+        <div className="flex items-center gap-2 border-b bg-muted/20 px-2 py-2">
           <DragHandle node={node} />
-          <Globe className="size-3.5 shrink-0 text-emerald-500" aria-hidden="true" />
+          <Globe className="size-icon shrink-0 text-emerald-500" aria-hidden="true" />
           <span className="min-w-0 flex-1 truncate text-xs font-semibold" title={node.url || node.title || node.label}>
             {node.label}
           </span>
           <AiBadge trace={showTrace ? trace : undefined} />
           {toggleBtn}
         </div>
-        <div className="space-y-1 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+        <div className="space-y-1 px-3 py-2 text-[11px] text-muted-foreground">
           <div className="font-mono text-[11px] text-foreground/85">
             {node.stats.scripts} 个 JS · {node.stats.endpoints} 个接口
           </div>
           {node.stats.hidden > 0 || node.stats.unauthorized > 0 ? (
             <div className="flex flex-wrap items-center gap-1">
               {node.stats.hidden > 0 ? (
-                <span className="rounded bg-purple-500/12 px-1.5 py-0.5 text-[10px] font-medium text-purple-700 dark:text-purple-300">
+                <span className="rounded-full bg-purple-500/12 px-2 py-1 text-[10px] font-medium text-purple-700 dark:text-purple-300">
                   隐藏 {node.stats.hidden}
                 </span>
               ) : null}
               {node.stats.unauthorized > 0 ? (
-                <span className="rounded bg-orange-500/15 px-1.5 py-0.5 text-[10px] font-medium text-orange-700 dark:text-orange-300">
+                <span className="rounded-full bg-orange-500/15 px-2 py-1 text-[10px] font-medium text-orange-700 dark:text-orange-300">
                   401/403: {node.stats.unauthorized}
                 </span>
               ) : null}
@@ -351,9 +351,9 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
         direction={direction}
         isLeaf={false}
       >
-        <div className="flex items-center gap-1.5 border-b bg-muted/15 px-2 py-1.5">
+        <div className="flex items-center gap-2 border-b bg-muted/15 px-2 py-2">
           <DragHandle node={node} />
-          <FileCode2 className="size-3.5 shrink-0 text-teal-500" aria-hidden="true" />
+          <FileCode2 className="size-icon shrink-0 text-teal-500" aria-hidden="true" />
           <span
             className="min-w-0 flex-1 truncate font-mono text-xs font-medium"
             title={node.url || node.title || node.label}
@@ -363,18 +363,18 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
           <AiBadge trace={showTrace ? trace : undefined} />
           {toggleBtn}
         </div>
-        <div className="space-y-1 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+        <div className="space-y-1 px-3 py-2 text-[11px] text-muted-foreground">
           <div className="flex flex-wrap items-center gap-1">
             <span
               className={cn(
-                "rounded px-1.5 py-0.5 text-[10px] font-medium",
+                "rounded-full px-2 py-1 text-[10px] font-medium",
                 thirdParty ? "bg-muted text-muted-foreground" : "bg-teal-500/12 text-teal-700 dark:text-teal-300",
               )}
             >
               {thirdParty ? "第三方CDN" : "主包·本站"}
             </span>
             {sm?.truncated ? (
-              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
+              <span className="rounded-full bg-amber-500/15 px-2 py-1 text-[10px] text-amber-700 dark:text-amber-300">
                 截断
               </span>
             ) : null}
@@ -406,7 +406,7 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
       direction={direction}
       isLeaf={true}
     >
-      <div className="flex items-center gap-1.5 px-2 pt-1.5 pb-1">
+      <div className="flex items-center gap-2 px-2 pt-2 pb-1">
         <DragHandle node={node} />
         <div className="flex min-w-0 flex-1 items-center gap-1" title={node.url || displayPath}>
           {shownMethods.length > 0 ? (
@@ -414,7 +414,7 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
               <span
                 key={m}
                 className={cn(
-                  "shrink-0 rounded border px-1 py-0 font-mono text-[10px] font-semibold leading-4",
+                  "shrink-0 rounded-full border px-2 py-1 font-mono text-[10px] font-semibold leading-4",
                   methodBadgeColor(m),
                 )}
               >
@@ -422,7 +422,7 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
               </span>
             ))
           ) : (
-            <span className="shrink-0 rounded border bg-muted px-1 font-mono text-[10px] leading-4 text-muted-foreground">
+            <span className="shrink-0 rounded-full border bg-muted px-2 py-1 font-mono text-[10px] leading-4 text-muted-foreground">
               ?
             </span>
           )}
@@ -430,25 +430,25 @@ function SitemapCardNode(props: NodeProps<SitemapFlowNode>) {
         </div>
         <AiBadge trace={showTrace ? trace : undefined} />
       </div>
-      <div className="flex flex-wrap items-center gap-1 px-2.5 pb-1.5 pl-7 text-[10px]">
+      <div className="flex flex-wrap items-center gap-1 px-3 pb-2 pl-8 text-[10px]">
         {ep?.hidden ? (
-          <span className="rounded bg-purple-500/12 px-1.5 py-0.5 font-medium text-purple-700 dark:text-purple-300">
+          <span className="rounded-full bg-purple-500/12 px-2 py-1 font-medium text-purple-700 dark:text-purple-300">
             仅JS · 未请求
           </span>
         ) : statusPill ? (
-          <span className={cn("rounded px-1.5 py-0.5 font-medium tabular-nums", statusPill.cls)}>
+          <span className={cn("rounded-full px-2 py-1 font-medium tabular-nums", statusPill.cls)}>
             {statusPill.text}
           </span>
         ) : null}
         {ep?.cross_origin ? (
-          <span className="rounded bg-blue-500/12 px-1.5 py-0.5 font-medium text-blue-700 dark:text-blue-300">
+          <span className="rounded-full bg-blue-500/12 px-2 py-1 font-medium text-blue-700 dark:text-blue-300">
             跨域
           </span>
         ) : null}
         {ep?.confidence === "callsite" ? (
-          <span className="rounded bg-indigo-500/10 px-1.5 py-0.5 text-indigo-700 dark:text-indigo-300">调用点</span>
+          <span className="rounded-full bg-indigo-500/10 px-2 py-1 text-indigo-700 dark:text-indigo-300">调用点</span>
         ) : null}
-        {ep?.asset ? <span className="rounded bg-muted px-1 py-0.5 text-muted-foreground">静态资源</span> : null}
+        {ep?.asset ? <span className="rounded-full bg-muted px-2 py-1 text-muted-foreground">静态资源</span> : null}
         {ep && ep.query_keys.length > 0 ? (
           <span className="truncate font-mono text-[10px] text-muted-foreground" title={ep.query_keys.join(", ")}>
             ?{ep.query_keys.slice(0, 3).join(",")}
@@ -507,7 +507,7 @@ class SitemapCanvasBoundary extends React.Component<{ children: React.ReactNode 
           <div className="max-w-md break-all">{this.state.error.message}</div>
           <button
             type="button"
-            className="rounded-md border px-2.5 py-1 text-[11px] text-foreground hover:bg-muted"
+            className="h-control-xs rounded-sm border px-3 py-1 text-[11px] text-foreground hover:bg-muted"
             onClick={() => this.setState({ error: null })}
           >
             重试
@@ -645,7 +645,7 @@ function SitemapCanvasInner(props: SitemapCanvasProps) {
         minZoom={0.12}
         maxZoom={2.5}
       >
-        <Background variant={BackgroundVariant.Dots} gap={18} size={1} />
+        <Background variant={BackgroundVariant.Dots} gap={20} size={1} />
         <Controls position="bottom-left" showInteractive={false} />
         <MiniMap
           position="bottom-right"

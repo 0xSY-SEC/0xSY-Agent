@@ -618,6 +618,52 @@ impl UsageStore {
         }
     }
 
+    /// Drop every record attributed to `session_id` (called when the session is deleted) and
+    /// rewrite the ledger file without them. Returns the number of records removed. Records of
+    /// other sessions (including those of the same project) are untouched.
+    pub fn remove_session(&self, session_id: &str) -> usize {
+        self.remove_where(|record| record.session_id.as_deref() == Some(session_id))
+    }
+
+    /// Drop every record attributed to `project_id` (called when a project is purged) and
+    /// rewrite the ledger file without them. Returns the number of records removed. Records
+    /// without a project and records of other projects are untouched.
+    pub fn remove_project(&self, project_id: &str) -> usize {
+        self.remove_where(|record| record.project_id.as_deref() == Some(project_id))
+    }
+
+    /// Remove records matching `predicate` from memory and queue a single atomic rewrite of
+    /// the JSONL file. The rewrite is enqueued while the records write lock is held so no
+    /// concurrent append can be ordered ahead of the snapshot (the same invariant the runtime
+    /// prune path relies on). Returns the number of records removed.
+    fn remove_where(&self, predicate: impl Fn(&UsageRecord) -> bool) -> usize {
+        let mut records = self
+            .records
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = records.len();
+        records.retain(|record| !predicate(record));
+        let removed = before - records.len();
+        if removed == 0 {
+            return 0;
+        }
+        match serialize_jsonl(&records) {
+            Ok(content) => {
+                self.enqueue_rewrite(content);
+                tracing::info!(
+                    removed,
+                    remaining = records.len(),
+                    path = %self.path.display(),
+                    "removed usage records"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to serialize usage store after removal; keeping file");
+            }
+        }
+        removed
+    }
+
     /// Apply startup retention (and rewrite when the load skipped bad lines): keep the last 365
     /// days and at most 200,000 records, and atomically rewrite the JSONL file when anything was
     /// dropped or the original file contained malformed / invalid-UTF-8 lines.
@@ -2653,6 +2699,58 @@ mod tests {
         let overview = store.overview(&UsageFilter::default());
         assert_eq!(overview.by_project[0].project_id, None);
         assert_eq!(overview.by_agent[0].agent_id, "unknown");
+    }
+
+    #[test]
+    fn remove_session_and_remove_project_drop_only_matching_records_and_rewrite_file() {
+        let dir = TempDir::new("usage-remove");
+        let (path, store) = store_in(&dir);
+        let record_for = |session: &str, project: &str| {
+            let mut meta = test_meta(&store, UsageSource::ChatMain);
+            meta.session_id = Some(session.into());
+            meta.project_id = Some(project.into());
+            store.record(&meta, "m", "anthropic", &totals(1, 2, 3, 4));
+        };
+        record_for("s-del", "p1");
+        record_for("s-del", "p1");
+        record_for("s-keep", "p1");
+        record_for("s-other", "p2");
+        let mut unattributed = test_meta(&store, UsageSource::TitleAuto);
+        unattributed.session_id = None;
+        unattributed.project_id = None;
+        store.record(&unattributed, "m", "anthropic", &totals(1, 2, 3, 4));
+        store.flush();
+
+        // Deleting a session removes exactly its records (same-project sibling survives).
+        assert_eq!(store.remove_session("s-del"), 2);
+        store.flush();
+        let remaining = store.query_all(&UsageFilter::default());
+        // Same-millisecond records have no guaranteed order; compare as sets.
+        let mut sessions: Vec<_> = remaining.iter().filter_map(|r| r.session_id.clone()).collect();
+        sessions.sort();
+        assert_eq!(sessions, vec!["s-keep", "s-other"]);
+        assert_eq!(remaining.len(), 3, "the unattributed record survives too");
+        let on_disk = fs::read_to_string(&path).unwrap();
+        assert_eq!(on_disk.lines().count(), 3);
+        assert!(!on_disk.contains("s-del"), "{on_disk}");
+        // Idempotent: nothing left to remove, file untouched.
+        assert_eq!(store.remove_session("s-del"), 0);
+        assert_eq!(store.remove_session("never-existed"), 0);
+        assert_eq!(fs::read_to_string(&path).unwrap(), on_disk);
+
+        // Deleting a project removes its records only; other projects and unattributed stay.
+        assert_eq!(store.remove_project("p1"), 1);
+        store.flush();
+        let remaining = store.query_all(&UsageFilter::default());
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|r| r.project_id.as_deref() != Some("p1")));
+        let on_disk = fs::read_to_string(&path).unwrap();
+        assert_eq!(on_disk.lines().count(), 2);
+        assert!(!on_disk.contains("\"p1\""), "{on_disk}");
+
+        // A store reopened from the rewritten file sees the same surviving records.
+        let reopened = UsageStore::new(path.clone());
+        assert_eq!(reopened.query_all(&UsageFilter::default()).len(), 2);
     }
 
     #[test]

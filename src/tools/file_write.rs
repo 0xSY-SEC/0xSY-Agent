@@ -81,6 +81,26 @@ impl Tool for WriteTool {
             .filter(|path| !path.is_empty())
     }
 
+    /// Overwriting an existing file is a medium-risk operation (creating a new file is not).
+    fn risk_assessment(
+        &self,
+        input: &serde_json::Value,
+        ctx: &ToolContext,
+    ) -> Option<crate::tools::risk::RiskHit> {
+        let raw = input.get("file_path").and_then(serde_json::Value::as_str)?.trim();
+        let path = resolve_path(&ctx.cwd, raw);
+        let meta = std::fs::metadata(&path).ok()?;
+        if meta.is_dir() {
+            return None;
+        }
+        Some(crate::tools::risk::RiskHit::new(
+            crate::tools::risk::RiskLevel::Medium,
+            crate::tools::risk::RiskCategory::Overwrite,
+            format!("覆盖已有文件 {}", display_path(&path, &ctx.cwd)),
+            path.to_string_lossy().into_owned(),
+        ))
+    }
+
     async fn call(&self, input: serde_json::Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
         let parsed: WriteInput = serde_json::from_value(input)
             .map_err(|e| ToolError::new(format!("invalid input for write: {e}")))?;
@@ -228,5 +248,30 @@ mod tests {
             Some("secrets/key.txt".to_string())
         );
         assert_eq!(tool.permission_subject(&json!({"file_path": ""})), None);
+    }
+
+    #[test]
+    fn risk_assessment_only_reports_overwrite_of_existing_file() {
+        let dir = TempDir::new("write-risk");
+        let ctx = dir.ctx();
+        std::fs::write(dir.path().join("exists.txt"), "old").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let tool = WriteTool::new();
+
+        // New file: no risk.
+        assert_eq!(tool.risk_assessment(&json!({"file_path": "new.txt", "content": "x"}), &ctx), None);
+        // Existing file: medium overwrite with the resolved path as target.
+        let hit = tool
+            .risk_assessment(&json!({"file_path": "exists.txt", "content": "x"}), &ctx)
+            .expect("existing file is a risk hit");
+        assert_eq!(hit.level, crate::tools::risk::RiskLevel::Medium);
+        assert_eq!(hit.category, crate::tools::risk::RiskCategory::Overwrite);
+        assert!(hit.reason.contains("覆盖已有文件"), "{}", hit.reason);
+        assert!(hit.target.ends_with("exists.txt"), "{}", hit.target);
+        assert!(hit.scope.starts_with("overwrite:"), "{}", hit.scope);
+        // A directory is rejected by `call`, not gated here.
+        assert_eq!(tool.risk_assessment(&json!({"file_path": "sub", "content": "x"}), &ctx), None);
+        // Missing / invalid input: no opinion.
+        assert_eq!(tool.risk_assessment(&json!({"content": "x"}), &ctx), None);
     }
 }

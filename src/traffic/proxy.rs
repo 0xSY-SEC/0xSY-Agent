@@ -20,8 +20,8 @@
 
 use crate::browser::policy::{BrowserPolicyConfig, resolve_url_for_connect_async};
 use crate::traffic::{
-    NewTrafficExchange, TrafficStore, TrafficState, bash_proxy_owner, build_body_from_bytes,
-    infer_resource_type, is_script_resource, sanitize_captured_headers,
+    NewTrafficExchange, TrafficConfig, TrafficStore, TrafficState, bash_proxy_owner,
+    build_body_from_bytes, infer_resource_type, is_script_resource, sanitize_captured_headers,
 };
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -135,6 +135,32 @@ impl ShellTraffic {
         })
     }
 
+    /// Scope-only proxy handle (BUG-07): enforces `scope` on every HTTP/CONNECT target through
+    /// the local proxy without recording exchanges into the project traffic store. Used when
+    /// traffic capture is disabled/unavailable so `bash` scope enforcement never depends on
+    /// capture being enabled. Callers must fail closed if starting the proxy fails.
+    pub fn from_scope(
+        scope: Arc<crate::scope::ScopePolicy>,
+        caller_id: Option<&str>,
+        session_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> Self {
+        Self {
+            store: Arc::new(TrafficStore::new(TrafficConfig {
+                enabled: false,
+                max_entries: 0,
+                ..TrafficConfig::default()
+            })),
+            config: TrafficProxyConfig {
+                owner: bash_proxy_owner(caller_id),
+                session_id: session_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                project_id: project_id.map(str::trim).filter(|p| !p.is_empty()).map(str::to_string),
+                scope: Some(scope),
+                ..TrafficProxyConfig::default()
+            },
+        }
+    }
+
     /// Start a proxy for one command. Returns `None` (logged at debug) on bind/start failure so
     /// the caller never blocks the original command.
     pub async fn start_proxy(&self) -> Option<TrafficProxy> {
@@ -151,7 +177,7 @@ impl ShellTraffic {
 /// Locally bound capture proxy. Dropping it shuts the listener down and releases the port.
 pub struct TrafficProxy {
     addr: SocketAddr,
-    extra_no_proxy: Vec<String>,
+    no_proxy: String,
     shutdown_tx: watch::Sender<bool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -170,7 +196,8 @@ impl TrafficProxy {
             .map_err(|e| format!("bind 127.0.0.1:0 failed: {e}"))?;
         let addr = listener.local_addr().map_err(|e| format!("local_addr failed: {e}"))?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let extra_no_proxy = config.extra_no_proxy.clone();
+        let scope_enforced = config.scope.as_ref().is_some_and(|s| s.is_enforced());
+        let no_proxy = build_no_proxy_list(addr.port(), scope_enforced, &config.extra_no_proxy);
         let ctx = Arc::new(ProxyContext {
             store,
             config,
@@ -179,7 +206,7 @@ impl TrafficProxy {
         let handle = tokio::spawn(run_proxy(listener, ctx, shutdown_rx));
         Ok(Self {
             addr,
-            extra_no_proxy,
+            no_proxy,
             shutdown_tx,
             handle: Some(handle),
         })
@@ -194,26 +221,11 @@ impl TrafficProxy {
         format!("http://{}", self.addr)
     }
 
-    /// `NO_PROXY` list: the proxy's own loopback endpoint (never proxy itself), local oxsy
-    /// web/frontend origins (avoid proxying/recursing oxsy's own APIs), plus configured extras.
+    /// `NO_PROXY` list: when project scope is enforced, ONLY the proxy's own loopback endpoint
+    /// (so local ports 8080/3000 or custom `extra_no_proxy` entries cannot bypass the scope
+    /// proxy via `NO_PROXY`); otherwise the historical loopback/oxsy-web list (BUG-07).
     pub fn no_proxy_list(&self) -> String {
-        let port = self.addr.port();
-        let mut entries = vec![
-            format!("127.0.0.1:{port}"),
-            format!("localhost:{port}"),
-            format!("[::1]:{port}"),
-            "127.0.0.1:8080".to_string(),
-            "localhost:8080".to_string(),
-            "127.0.0.1:3000".to_string(),
-            "localhost:3000".to_string(),
-        ];
-        for item in &self.extra_no_proxy {
-            let trimmed = item.trim();
-            if !trimmed.is_empty() && !entries.iter().any(|e| e == trimmed) {
-                entries.push(trimmed.to_string());
-            }
-        }
-        entries.join(",")
+        self.no_proxy.clone()
     }
 
     /// Gracefully stop accepting connections and wait briefly for in-flight captures to finish
@@ -239,6 +251,27 @@ impl Drop for TrafficProxy {
             }
         }
     }
+}
+
+fn build_no_proxy_list(port: u16, scope_enforced: bool, extra_no_proxy: &[String]) -> String {
+    let mut entries = vec![
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+    ];
+    if scope_enforced {
+        return entries.join(",");
+    }
+    for default_entry in ["127.0.0.1:8080", "localhost:8080", "127.0.0.1:3000", "localhost:3000"] {
+        entries.push(default_entry.to_string());
+    }
+    for item in extra_no_proxy {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !entries.iter().any(|e| e == trimmed) {
+            entries.push(trimmed.to_string());
+        }
+    }
+    entries.join(",")
 }
 
 /// Inject the proxy environment variables into a child command. Must be called after the

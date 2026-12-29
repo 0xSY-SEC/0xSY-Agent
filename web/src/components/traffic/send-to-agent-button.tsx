@@ -6,7 +6,12 @@ import { toast } from "sonner";
 import { useAppNavigate } from "@/components/app-link";
 import { useAppStore } from "@/components/app-store";
 import { Button } from "@/components/ui/button";
-import { extractTrafficResponsePayload, fetchTrafficDetail, type TrafficDetail } from "@/lib/traffic";
+import {
+  extractTrafficResponsePayload,
+  fetchTrafficDetail,
+  type TrafficDetail,
+  trafficEntryScope,
+} from "@/lib/traffic";
 import { buildTrafficDraftPrompt, buildTrafficPacketReport, decideTrafficPacket } from "@/lib/traffic-packet";
 import { cn, errorMessage } from "@/lib/utils";
 
@@ -34,7 +39,7 @@ export function SendTrafficToAgentButton({ detail, onLocalSend, className }: Sen
       // Re-fetch detail on click so we get the complete latest stored response body.
       let full: TrafficDetail = detail;
       try {
-        full = await fetchTrafficDetail(detail.id);
+        full = await fetchTrafficDetail(detail.id, undefined, trafficEntryScope(detail));
       } catch {
         // Keep the already-loaded detail if a background refresh fails.
       }
@@ -92,9 +97,9 @@ export function SendTrafficToAgentButton({ detail, onLocalSend, className }: Sen
       title="生成数据包上下文报告（截断/非标准图片不内嵌）放入输入框，确认后再发送"
       aria-label="发给 Agent 分析"
       data-testid="traffic-send-to-agent"
-      className={cn("h-6 shrink-0 gap-1 px-2 text-[11px]", className)}
+      className={cn("h-control-xs shrink-0 gap-1 px-2 text-[11px]", className)}
     >
-      {sending ? <Loader2 className="size-3 animate-spin" /> : <Sparkles className="size-3 text-sky-500" />}
+      {sending ? <Loader2 className="size-icon animate-spin" /> : <Sparkles className="size-icon text-sky-500" />}
       发给 Agent 分析
     </Button>
   );

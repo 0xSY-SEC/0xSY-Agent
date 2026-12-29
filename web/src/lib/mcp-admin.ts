@@ -198,3 +198,124 @@ export async function toggleMcpServer(name: string, enabled: boolean, signal?: A
   if (!server) throw new ApiError(res.status, "后端未返回服务器状态");
   return server;
 }
+
+// ---------------------------------------------------------------------------
+// Server config CRUD (POST / PATCH / DELETE / GET config)
+// ---------------------------------------------------------------------------
+
+export interface McpServerConfigPayload {
+  name: string;
+  transport?: string;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  disabled?: boolean;
+}
+
+export type McpServerConfigPatch = Partial<{
+  transport: string | null;
+  command: string | null;
+  args: string[] | null;
+  env: Record<string, string> | null;
+  url: string | null;
+  headers: Record<string, string> | null;
+  disabled: boolean | null;
+}>;
+
+export interface McpServerStoredConfig {
+  name: string;
+  transport: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  url: string;
+  headers: Record<string, string>;
+  disabled: boolean;
+}
+
+export interface McpServerConfigDetail {
+  config: McpServerStoredConfig;
+  scope: string;
+  server: McpServerInfo | null;
+}
+
+function stringRecord(raw: unknown): Record<string, string> {
+  if (!isRecord(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === "string") out[key] = value;
+  }
+  return out;
+}
+
+function normalizeStoredConfig(raw: unknown, fallbackName: string): McpServerStoredConfig {
+  const data = isRecord(raw) ? raw : {};
+  const args = Array.isArray(data.args) ? data.args.filter((v): v is string => typeof v === "string") : [];
+  const rawTransport = typeof data.transport === "string" ? data.transport.trim() : "";
+  return {
+    name: typeof data.name === "string" && data.name ? data.name : fallbackName,
+    transport: rawTransport || (typeof data.command === "string" && data.command ? "stdio" : "streamable-http"),
+    command: typeof data.command === "string" ? data.command : "",
+    args,
+    env: stringRecord(data.env),
+    url: typeof data.url === "string" ? data.url : "",
+    headers: stringRecord(data.headers),
+    disabled: Boolean(data.disabled),
+  };
+}
+
+export async function createMcpServer(input: McpServerConfigPayload, signal?: AbortSignal): Promise<McpServerInfo> {
+  const res = await request("", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(input),
+    signal,
+  });
+  const data = await readJson(res);
+  const server = isRecord(data) ? normalizeMcpServer(data.server, input.name) : null;
+  if (!server) throw new ApiError(res.status, "后端未返回服务器状态");
+  return server;
+}
+
+export async function getMcpServerConfig(name: string, signal?: AbortSignal): Promise<McpServerConfigDetail> {
+  const res = await request(`/${encodeURIComponent(name)}`, {
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+    signal,
+  });
+  const data = await readJson(res);
+  if (!isRecord(data)) throw new ApiError(res.status, "后端未返回服务器配置");
+  return {
+    config: normalizeStoredConfig(data.config, name),
+    scope: typeof data.scope === "string" ? data.scope : "user",
+    server: normalizeMcpServer(data.server, name),
+  };
+}
+
+export async function updateMcpServer(
+  name: string,
+  patch: McpServerConfigPatch,
+  signal?: AbortSignal,
+): Promise<McpServerInfo> {
+  const res = await request(`/${encodeURIComponent(name)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(patch),
+    signal,
+  });
+  const data = await readJson(res);
+  const server = isRecord(data) ? normalizeMcpServer(data.server, name) : null;
+  if (!server) throw new ApiError(res.status, "后端未返回服务器状态");
+  return server;
+}
+
+export async function deleteMcpServer(name: string, signal?: AbortSignal): Promise<void> {
+  const res = await request(`/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  await readJson(res);
+}

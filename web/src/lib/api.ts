@@ -9,6 +9,7 @@ import {
 } from "./models";
 import { normalizePlan } from "./plan";
 import { emptyScopePolicy, normalizeScopePolicy } from "./projects";
+import { normalizeTopology } from "./topology";
 import type {
   AgentTask,
   AgentTaskStatus,
@@ -18,6 +19,7 @@ import type {
   Meta,
   ModelInfo,
   ModelLimitsInfo,
+  PendingApprovalInfo,
   PermissionDecision,
   ProjectInput,
   ProjectSummary,
@@ -50,6 +52,9 @@ async function request(path: string, init?: RequestInit): Promise<Response> {
 }
 
 async function readError(res: Response): Promise<string> {
+  if (res.status === 401) {
+    return "需要 Web 访问令牌（401）：请在弹窗中输入令牌（见 ~/.0xsy/web-token 或 OXSY_HOME/web-token），或用 /?token=<令牌> 打开";
+  }
   try {
     const text = (await res.text()).trim();
     if (text) {
@@ -94,6 +99,35 @@ function normalizeSession(raw: unknown): SessionSummary {
     ...(engagementMode ? { engagement_mode: engagementMode } : {}),
     ...(scope ? { scope } : {}),
   };
+}
+
+function normalizePendingApproval(raw: unknown): PendingApprovalInfo | null {
+  if (!isRecord(raw)) return null;
+  const requestId = typeof raw.request_id === "string" ? raw.request_id.trim() : "";
+  if (!requestId) return null;
+  const sessionId = typeof raw.session_id === "string" ? raw.session_id.trim() : "";
+  const toolName = typeof raw.tool_name === "string" ? raw.tool_name : "";
+  const reason = typeof raw.reason === "string" ? raw.reason : "";
+  const summary = typeof raw.summary === "string" ? raw.summary : "";
+  const expiresAt = finiteNumber(raw.expires_at_ms);
+  return {
+    request_id: requestId,
+    ...(sessionId ? { session_id: sessionId } : {}),
+    tool_name: toolName,
+    reason,
+    summary,
+    ...(expiresAt !== undefined && expiresAt > 0 ? { expires_at_ms: expiresAt } : {}),
+  };
+}
+
+function normalizePendingApprovals(raw: unknown): PendingApprovalInfo[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PendingApprovalInfo[] = [];
+  for (const entry of raw) {
+    const normalized = normalizePendingApproval(entry);
+    if (normalized) out.push(normalized);
+  }
+  return out;
 }
 
 function normalizeProject(raw: unknown): ProjectSummary | null {
@@ -364,19 +398,6 @@ export async function listSessions(projectId?: string | null): Promise<SessionSu
   return list.map(normalizeSession).filter((s) => s.id !== "");
 }
 
-/** Legacy session creation (`POST /api/sessions`); requires a project id. Prefer `createProjectSession`. */
-export async function createSession(projectId: string, mode?: EngagementMode): Promise<SessionSummary> {
-  const body: Record<string, unknown> = { project_id: projectId };
-  if (mode) body.mode = mode;
-  const res = await request("/sessions", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify(body),
-  });
-  const session = normalizeSession(await readJson<unknown>(res));
-  return session;
-}
-
 export async function getSession(id: string): Promise<SessionDetail> {
   const res = await request(`/sessions/${encodeURIComponent(id)}`, {
     headers: { Accept: "application/json" },
@@ -408,6 +429,14 @@ export async function getSession(id: string): Promise<SessionDetail> {
     ...(cwd ? { cwd } : {}),
     ...(typeof data.running === "boolean" ? { running: data.running } : {}),
     ...(typeof data.has_pending === "boolean" ? { has_pending: data.has_pending } : {}),
+    output_schema: isRecord(data.output_schema) || typeof data.output_schema === "boolean" ? data.output_schema : null,
+    ...(Array.isArray(data.pending_approvals)
+      ? { pending_approvals: normalizePendingApprovals(data.pending_approvals) }
+      : {}),
+    topology: normalizeTopology(data.topology),
+    corrupt: data.corrupt === true,
+    transcript_corrupt: data.transcript_corrupt === true,
+    warning: typeof data.warning === "string" && data.warning.trim() ? data.warning.trim() : null,
     plan,
   };
 }
@@ -488,10 +517,22 @@ export async function stopTask(
 }
 
 /**
- * Persisted transcript of any subagent (sync or async). Throws ApiError(404) while unavailable.
+ * Persisted transcript of a subagent (sync or async) owned by `sessionId`.
+ *
+ * The backend only serves a transcript whose recorded owner matches the caller's session
+ * (AGENTS.md hard constraint 6), so `sessionId` is required: a request without it is rejected
+ * with ApiError(400). A record written before ownership was tracked is treated as owned by
+ * the default project; a session request alone therefore yields ApiError(404) for it and the
+ * caller should fall back to the agent tool result.
+ * Throws ApiError(404) while unavailable.
  */
-export async function getAgentTranscript(agentId: string, signal?: AbortSignal): Promise<AgentTranscript> {
-  const res = await request(`/agents/${encodeURIComponent(agentId)}/transcript`, {
+export async function getAgentTranscript(
+  agentId: string,
+  sessionId: string | undefined,
+  signal?: AbortSignal,
+): Promise<AgentTranscript> {
+  const query = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+  const res = await request(`/agents/${encodeURIComponent(agentId)}/transcript${query}`, {
     headers: { Accept: "application/json" },
     cache: "no-store",
     signal,
@@ -526,6 +567,10 @@ export interface PostMessageOptions {
   client_id?: string;
   /** Uploaded attachments to attach to this user message. */
   attachments?: MessageAttachment[];
+  /** Session-level structured output JSON Schema applied from the next run. */
+  outputSchema?: Record<string, unknown> | boolean;
+  /** Clear a previously configured session `output_schema` at the next run start. */
+  clearOutputSchema?: boolean;
 }
 
 export interface PostMessageResult {
@@ -548,6 +593,8 @@ export async function postMessage(
   const effort = options.reasoning_effort?.trim();
   if (effort) body.reasoning_effort = effort;
   if (options.mode === "queue" || options.mode === "interrupt") body.mode = options.mode;
+  if (options.outputSchema !== undefined) body.output_schema = options.outputSchema;
+  if (options.clearOutputSchema) body.clear_output_schema = true;
   const clientId = options.client_id?.trim();
   if (clientId) body.client_id = clientId;
   if (Array.isArray(options.attachments) && options.attachments.length > 0) {
@@ -857,23 +904,6 @@ export function parseSseMessage(frame: string): SseMessage | null {
   return { id, event: eventName, data: dataLines.join("\n") };
 }
 
-/**
- * Parse one SSE frame into a typed event. Returns null for non-JSON / typeless / id-only frames.
- */
-export function parseSseFrame(frame: string): SseEvent | null {
-  const message = parseSseMessage(frame);
-  if (!message) return null;
-  const payload = message.data.trim();
-  if (!payload || payload === "[DONE]") return null;
-  try {
-    const parsed: unknown = JSON.parse(payload);
-    if (isRecord(parsed) && typeof parsed.type === "string") return parsed as unknown as SseEvent;
-  } catch {
-    // Malformed JSON frame — skip it rather than breaking the stream.
-  }
-  return null;
-}
-
 export interface SessionEventsOptions {
   /** Resume cursor: replays buffered events with `seq > since`, then live. Omit for live-only. */
   since?: number | null;
@@ -993,53 +1023,6 @@ export async function openSessionEvents(sessionId: string, options: SessionEvent
   } finally {
     if (!reachedEnd) {
       // Consumer stopped early (abort/unmount): tell the browser we no longer need the body.
-      try {
-        await reader.cancel();
-      } catch {
-        // Stream already closed / errored — nothing to cancel.
-      }
-    }
-    reader.releaseLock();
-  }
-}
-
-/**
- * Incrementally decode an SSE response body into events. Frames are separated by a blank line
- * (`\n\n`, tolerating `\r\n`); partial chunks are buffered until the separator arrives.
- * Kept for any caller that still consumes a raw text/event-stream Response.
- */
-export async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator<SseEvent> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder("utf-8");
-  let buffer = "";
-  let reachedEnd = false;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) {
-        reachedEnd = true;
-        break;
-      }
-      if (value) buffer += decoder.decode(value, { stream: true });
-      buffer = buffer.replace(/\r\n/g, "\n");
-      let sep = buffer.indexOf("\n\n");
-      while (sep !== -1) {
-        const frame = buffer.slice(0, sep);
-        buffer = buffer.slice(sep + 2);
-        const event = parseSseFrame(frame);
-        if (event) yield event;
-        sep = buffer.indexOf("\n\n");
-      }
-    }
-    buffer += decoder.decode();
-    buffer = buffer.replace(/\r\n/g, "\n");
-    if (buffer.trim()) {
-      const event = parseSseFrame(buffer);
-      if (event) yield event;
-    }
-  } finally {
-    if (!reachedEnd) {
-      // The consumer stopped early (e.g. after `done`): tell the browser we no longer need the body.
       try {
         await reader.cancel();
       } catch {

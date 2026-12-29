@@ -237,6 +237,23 @@ impl ToolRegistry {
         filtered
     }
 
+    /// Snapshot this registry into a new one with the same tools, registration order and
+    /// initial deferred-tool activation state, but an **independent** activation set.
+    ///
+    /// Used to derive fork subagents: the initial tool array stays byte-identical to the
+    /// parent's (preserving the shared prompt-cache prefix) while a `tool_search` call in the
+    /// fork or the parent no longer leaks into the other's visible tool list.
+    pub fn clone_with_independent_activation(&self) -> ToolRegistry {
+        let mut snapshot = ToolRegistry::new();
+        for tool in self.tools() {
+            snapshot.register(Arc::clone(&tool));
+        }
+        for name in self.activated_names() {
+            snapshot.activate(&name);
+        }
+        snapshot
+    }
+
     /// Convert the tools the model should currently see into Anthropic SDK tool definitions:
     /// every non-deferred tool (or `always_load` tool) plus the deferred tools that have been
     /// activated via `tool_search`.
@@ -450,6 +467,32 @@ mod tests {
 
     fn named_deferred(name: &'static str) -> Arc<dyn Tool> {
         Arc::new(Deferred { name, always_load: false })
+    }
+
+    #[test]
+    fn independent_activation_clone_preserves_tool_array_but_isolates_activation() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(EchoTool));
+        registry.register(named_deferred("mcp__s__a"));
+        registry.register(named_deferred("mcp__s__b"));
+        registry.register(named_deferred("mcp__s__c"));
+        assert!(registry.activate("mcp__s__a"));
+
+        let fork = registry.clone_with_independent_activation();
+        assert_eq!(fork.names(), registry.names(), "registration order is preserved");
+        assert_eq!(sdk_names(&fork), sdk_names(&registry), "initial tool array is identical");
+        assert!(fork.is_activated("mcp__s__a"), "parent activation snapshot is copied");
+
+        assert!(fork.activate("mcp__s__b"));
+        assert!(fork.is_activated("mcp__s__b"));
+        assert!(!registry.is_activated("mcp__s__b"), "fork activation must not leak to parent");
+        assert!(sdk_names(&fork).contains(&"mcp__s__b".to_string()));
+
+        assert!(registry.activate("mcp__s__c"));
+        assert!(!fork.is_activated("mcp__s__c"), "parent activation must not leak to fork");
+        assert!(!sdk_names(&fork).contains(&"mcp__s__c".to_string()));
+        assert_eq!(registry.activated_names(), vec!["mcp__s__a", "mcp__s__c"]);
+        assert_eq!(fork.activated_names(), vec!["mcp__s__a", "mcp__s__b"]);
     }
 
     #[test]

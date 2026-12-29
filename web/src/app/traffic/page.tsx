@@ -11,7 +11,7 @@ export const metadata: Metadata = {
 function TrafficFallback() {
   return (
     <div className="flex h-full min-h-0 flex-1 items-center justify-center gap-2 text-muted-foreground" role="status">
-      <Loader2 className="size-4 animate-spin" />
+      <Loader2 className="size-icon animate-spin" />
       <span className="text-xs">正在加载流量面板…</span>
     </div>
   );

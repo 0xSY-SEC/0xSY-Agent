@@ -121,17 +121,17 @@ function KindBadge({ kind }: { kind: TaskKind }) {
   return kind === "bash" ? (
     <Badge
       variant="outline"
-      className="h-5 gap-1 rounded-md border-amber-500/25 bg-amber-500/[0.07] px-1.5 font-mono text-[11px] font-medium text-amber-700 dark:text-amber-400"
+      className="border-amber-500/25 bg-amber-500/[0.07] font-mono text-[11px] font-medium text-amber-700 dark:text-amber-400"
     >
-      <Terminal className="size-3" aria-hidden="true" />
+      <Terminal className="size-icon" aria-hidden="true" />
       Bash
     </Badge>
   ) : (
     <Badge
       variant="outline"
-      className="h-5 gap-1 rounded-md border-blue-500/25 bg-blue-500/[0.07] px-1.5 text-[11px] font-medium text-blue-600 dark:text-blue-400"
+      className="border-blue-500/25 bg-blue-500/[0.07] text-[11px] font-medium text-blue-600 dark:text-blue-400"
     >
-      <Bot className="size-3" aria-hidden="true" />
+      <Bot className="size-icon" aria-hidden="true" />
       Agent
     </Badge>
   );
@@ -148,18 +148,18 @@ function SessionInfo({ task, showProjectTag }: { task: TaskItem; showProjectTag:
           <Link
             prefetch={false}
             href={`/chat/?session=${encodeURIComponent(task.session_id)}`}
-            className="inline-flex items-center gap-0.5 text-xs text-primary hover:underline"
+            className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
             data-testid={`task-chat-link-${task.id}`}
             onClick={(event) => event.stopPropagation()}
           >
             去对话
-            <ExternalLink className="size-2.5" aria-hidden="true" />
+            <ExternalLink className="size-icon shrink-0" aria-hidden="true" />
           </Link>
         </div>
       ) : (
         <span className="text-xs text-muted-foreground/80">来自当前进程会话</span>
       )}
-      {showProjectTag ? <ProjectTag projectId={task.project_id} className="mt-1 h-5 px-1.5 text-[10px]" /> : null}
+      {showProjectTag ? <ProjectTag projectId={task.project_id} className="mt-1 text-[10px]" /> : null}
     </>
   );
 }
@@ -178,10 +178,10 @@ function TaskErrorToggle({ task, expanded, onToggle }: { task: TaskItem; expande
       title="点击展开/收起完整错误信息"
       className="mt-1 flex max-w-full items-center gap-1 text-left text-[11px] text-red-600 hover:underline dark:text-red-400"
     >
-      <CircleAlert className="size-3 shrink-0" aria-hidden="true" />
+      <CircleAlert className="size-icon shrink-0" aria-hidden="true" />
       <span className="min-w-0 truncate font-mono">{task.error}</span>
       <ChevronDown
-        className={cn("size-3 shrink-0 transition-transform", expanded && "rotate-180")}
+        className={cn("size-icon shrink-0 transition-transform", expanded && "rotate-180")}
         aria-hidden="true"
       />
     </button>
@@ -194,16 +194,13 @@ function TaskActions({
   stopping,
   onOpenLog,
   onStopTask,
-  compact = false,
 }: {
   task: TaskItem;
   active: boolean;
   stopping: boolean;
   onOpenLog: (task: TaskItem) => void;
   onStopTask: (task: TaskItem) => void;
-  compact?: boolean;
 }) {
-  const sizeClass = compact ? "h-8" : "h-7";
   return (
     <>
       <Button
@@ -215,9 +212,9 @@ function TaskActions({
           onOpenLog(task);
         }}
         data-testid={`task-log-btn-${task.id}`}
-        className={cn(sizeClass, "gap-1 px-2.5 text-xs")}
+        className="h-control-sm gap-1 px-3 text-xs"
       >
-        <ScrollText className="size-3" aria-hidden="true" />
+        <ScrollText className="size-icon" aria-hidden="true" />
         日志/详情
       </Button>
       <Button
@@ -231,15 +228,12 @@ function TaskActions({
         }}
         title={active ? "停止该任务 / 进程" : "任务已结束，无需停止"}
         data-testid={`task-stop-btn-${task.id}`}
-        className={cn(
-          sizeClass,
-          "px-2 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive disabled:opacity-40",
-        )}
+        className="h-control-sm px-2 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive disabled:opacity-40"
       >
         {stopping ? (
-          <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+          <Loader2 className="size-icon animate-spin" aria-hidden="true" />
         ) : (
-          <Square className="size-2.5 fill-current" aria-hidden="true" />
+          <Square className="size-icon fill-current" aria-hidden="true" />
         )}
         停止
       </Button>
@@ -292,10 +286,10 @@ const TaskTableRow = React.memo(function TaskTableRow({
         className="cursor-pointer"
         title="点击行打开日志与详情"
       >
-        <TableCell className="px-3 py-2.5">
+        <TableCell className="px-3 py-3">
           <KindBadge kind={task.kind} />
         </TableCell>
-        <TableCell className="whitespace-normal px-3 py-2.5">
+        <TableCell className="whitespace-normal px-3 py-3">
           <button
             type="button"
             onClick={(event) => {
@@ -303,40 +297,40 @@ const TaskTableRow = React.memo(function TaskTableRow({
               onOpenLog(task);
             }}
             title={`点击查看详情与日志：${primaryText}`}
-            className="flex w-full items-center rounded-sm text-left outline-none hover:underline hover:decoration-dotted hover:underline-offset-4 focus-visible:ring-2 focus-visible:ring-ring/40"
+            className="flex w-full items-center gap-2 rounded-sm text-left outline-none hover:underline hover:decoration-dotted hover:underline-offset-4 focus-visible:ring-2 focus-visible:ring-ring/40"
             data-testid={`task-open-${task.id}`}
           >
             {task.kind === "bash" ? (
               <>
-                <span className="mr-1.5 shrink-0 font-mono text-xs text-muted-foreground/60 select-none">$</span>
+                <span className="shrink-0 font-mono text-xs text-muted-foreground/60 select-none">$</span>
                 <span className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">{primaryText}</span>
               </>
             ) : (
               <span className="min-w-0 flex-1 truncate text-[13px] text-foreground">{primaryText}</span>
             )}
           </button>
-          <div className="mt-0.5 flex items-center gap-2 text-[10px] text-muted-foreground/80">
+          <div className="mt-1 flex items-center gap-2 text-[10px] text-muted-foreground/80">
             <span className="max-w-full truncate">{secondaryText}</span>
             {task.kind === "agent" && task.agent_type ? (
-              <span className="shrink-0 rounded border bg-muted/50 px-1 py-px text-[10px] text-muted-foreground">
+              <span className="shrink-0 rounded-xs border bg-muted/50 px-1 py-px text-[10px] text-muted-foreground">
                 {task.agent_type}
               </span>
             ) : null}
           </div>
           <TaskErrorToggle task={task} expanded={errorExpanded} onToggle={() => onToggleError(task.id)} />
         </TableCell>
-        <TableCell className="px-3 py-2.5">
+        <TableCell className="px-3 py-3">
           <SessionInfo task={task} showProjectTag={showProjectTag} />
         </TableCell>
-        <TableCell className="px-3 py-2.5">
+        <TableCell className="px-3 py-3">
           <TaskStatusBadge status={task.status} />
         </TableCell>
-        <TableCell className="px-3 py-2.5 text-right">
+        <TableCell className="px-3 py-3 text-right">
           <span className="font-mono text-xs tabular-nums" data-testid={`task-duration-${task.id}`}>
             {formatTaskElapsed(task, now)}
           </span>
         </TableCell>
-        <TableCell className="px-3 py-2.5 text-right">
+        <TableCell className="px-3 py-3 text-right">
           <span
             className={cn(
               "font-mono text-xs tabular-nums whitespace-nowrap",
@@ -347,8 +341,8 @@ const TaskTableRow = React.memo(function TaskTableRow({
             {formatTaskUsage(task)}
           </span>
         </TableCell>
-        <TableCell className="sticky right-0 z-10 bg-background/95 px-3 py-2.5 text-right shadow-[-8px_0_12px_-12px_rgba(0,0,0,0.45)] backdrop-blur-sm">
-          <div className="flex items-center justify-end gap-1.5">
+        <TableCell className="sticky right-0 z-10 bg-background/95 px-3 py-3 text-right shadow-[-8px_0_12px_-12px_rgba(0,0,0,0.45)] backdrop-blur-sm">
+          <div className="flex items-center justify-end gap-2">
             <TaskActions
               task={task}
               active={active}
@@ -365,7 +359,7 @@ const TaskTableRow = React.memo(function TaskTableRow({
           className="hover:bg-red-500/[0.06]"
           data-testid={`task-error-row-${task.id}`}
         >
-          <TableCell colSpan={7} className="whitespace-normal bg-red-500/[0.04] px-4 py-2.5">
+          <TableCell colSpan={7} className="whitespace-normal bg-red-500/[0.04] px-4 py-3">
             <pre className="font-mono text-xs leading-relaxed break-words whitespace-pre-wrap text-red-600 dark:text-red-400">
               {task.error}
             </pre>
@@ -413,7 +407,7 @@ const TaskCard = React.memo(function TaskCard({
       className="cursor-pointer space-y-2 px-3 py-3 outline-none transition-colors hover:bg-accent/30 focus-visible:bg-accent/40"
       title="点击卡片打开日志与详情"
     >
-      <div className="flex flex-wrap items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-2">
         <KindBadge kind={task.kind} />
         <TaskStatusBadge status={task.status} />
         <span
@@ -432,12 +426,12 @@ const TaskCard = React.memo(function TaskCard({
             onOpenLog(task);
           }}
           title={`点击查看详情与日志：${primaryText}`}
-          className="flex w-full items-start rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+          className="flex w-full items-start gap-2 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
           data-testid={`task-open-${task.id}`}
         >
           {task.kind === "bash" ? (
             <>
-              <span className="mr-1.5 shrink-0 font-mono text-xs text-muted-foreground/60 select-none">$</span>
+              <span className="shrink-0 font-mono text-xs leading-relaxed text-muted-foreground/60 select-none">$</span>
               <span className="min-w-0 flex-1 font-mono text-xs leading-relaxed break-words text-foreground">
                 {primaryText}
               </span>
@@ -448,10 +442,10 @@ const TaskCard = React.memo(function TaskCard({
             </span>
           )}
         </button>
-        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
           <span className="min-w-0 max-w-full truncate">{secondaryText}</span>
           {task.kind === "agent" && task.agent_type ? (
-            <span className="shrink-0 rounded border bg-muted/50 px-1 py-px text-[10px] text-muted-foreground">
+            <span className="shrink-0 rounded-xs border bg-muted/50 px-1 py-px text-[10px] text-muted-foreground">
               {task.agent_type}
             </span>
           ) : null}
@@ -459,7 +453,7 @@ const TaskCard = React.memo(function TaskCard({
         <TaskErrorToggle task={task} expanded={errorExpanded} onToggle={() => onToggleError(task.id)} />
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
           <span
             className={cn(
@@ -474,21 +468,14 @@ const TaskCard = React.memo(function TaskCard({
             <SessionInfo task={task} showProjectTag={showProjectTag} />
           </div>
         </div>
-        <div className="flex items-center gap-1.5">
-          <TaskActions
-            task={task}
-            active={active}
-            stopping={stopping}
-            onOpenLog={onOpenLog}
-            onStopTask={onStopTask}
-            compact
-          />
+        <div className="flex items-center gap-2">
+          <TaskActions task={task} active={active} stopping={stopping} onOpenLog={onOpenLog} onStopTask={onStopTask} />
         </div>
       </div>
 
       {hasError && errorExpanded && task.error ? (
         <pre
-          className="rounded-md border border-red-500/25 bg-red-500/[0.05] p-2.5 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap text-red-600 dark:text-red-400"
+          className="rounded-sm border border-red-500/25 bg-red-500/[0.05] p-3 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap text-red-600 dark:text-red-400"
           data-testid={`task-error-row-${task.id}`}
         >
           {task.error}
@@ -516,7 +503,7 @@ function TaskSortHead({
   const Icon = active ? (sortDir === "asc" ? ArrowUp : ArrowDown) : ArrowUpDown;
   return (
     <TableHead
-      className={cn("h-9 text-xs text-muted-foreground", className)}
+      className={cn("h-control text-xs text-muted-foreground", className)}
       aria-sort={active ? (sortDir === "asc" ? "ascending" : "descending") : "none"}
     >
       <button
@@ -530,7 +517,7 @@ function TaskSortHead({
         )}
       >
         <span>{label}</span>
-        <Icon className={cn("size-3 shrink-0", active ? "opacity-100" : "opacity-45")} aria-hidden="true" />
+        <Icon className={cn("size-icon shrink-0", active ? "opacity-100" : "opacity-45")} aria-hidden="true" />
       </button>
     </TableHead>
   );
@@ -648,27 +635,27 @@ function TaskListTableInner({
             type="button"
             variant="outline"
             size="xs"
-            className="h-7 gap-0.5 px-2 text-[11px]"
+            className="h-control-sm gap-1 px-2 text-[11px]"
             disabled={safePage <= 0}
             onClick={() => goToPage(safePage - 1)}
             aria-label="上一页"
             data-testid="tasks-page-prev"
           >
-            <ChevronLeft className="size-3" aria-hidden="true" />
+            <ChevronLeft className="size-icon" aria-hidden="true" />
             上一页
           </Button>
           <Button
             type="button"
             variant="outline"
             size="xs"
-            className="h-7 gap-0.5 px-2 text-[11px]"
+            className="h-control-sm gap-1 px-2 text-[11px]"
             disabled={safePage >= pageCount - 1}
             onClick={() => goToPage(safePage + 1)}
             aria-label="下一页"
             data-testid="tasks-page-next"
           >
             下一页
-            <ChevronRight className="size-3" aria-hidden="true" />
+            <ChevronRight className="size-icon" aria-hidden="true" />
           </Button>
         </div>
       </div>
@@ -688,7 +675,7 @@ function TaskListTableInner({
             }}
             aria-label="任务排序字段"
             data-testid="tasks-mobile-sort-select"
-            className="h-7 rounded-md border bg-background px-1.5 text-[11px] text-foreground outline-none focus-visible:border-ring"
+            className="h-control-sm rounded-sm border bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring"
           >
             {(Object.keys(SORT_LABELS) as TaskSortKey[]).map((key) => (
               <option key={key} value={key}>
@@ -700,13 +687,13 @@ function TaskListTableInner({
             type="button"
             variant="outline"
             size="xs"
-            className="h-7 gap-1 px-2 text-[11px]"
+            className="h-control-sm gap-1 px-2 text-[11px]"
             disabled={sortKey === "default"}
             onClick={() => setSortDir((prev) => (prev === "asc" ? "desc" : "asc"))}
             aria-label={sortDir === "asc" ? "当前升序，点击切换为降序" : "当前降序，点击切换为升序"}
             data-testid="tasks-mobile-sort-dir"
           >
-            {sortDir === "asc" ? <ArrowUp className="size-3" /> : <ArrowDown className="size-3" />}
+            {sortDir === "asc" ? <ArrowUp className="size-icon" /> : <ArrowDown className="size-icon" />}
             {sortDir === "asc" ? "升序" : "降序"}
           </Button>
           <span className="ml-auto font-mono tabular-nums">
@@ -744,11 +731,11 @@ function TaskListTableInner({
               sortDir={sortDir}
               onToggle={() => toggleSort("kind")}
             />
-            <TableHead className="h-9 px-3 text-xs text-muted-foreground">描述 / 命令</TableHead>
-            <TableHead className="h-9 w-[164px] px-3 text-xs text-muted-foreground">所属会话</TableHead>
+            <TableHead className="h-control px-3 text-xs text-muted-foreground">描述 / 命令</TableHead>
+            <TableHead className="h-control w-[164px] px-3 text-xs text-muted-foreground">所属会话</TableHead>
             <TaskSortHead
               label="状态"
-              className="w-[98px] px-3"
+              className="w-[100px] px-3"
               active={sortKey === "status"}
               sortDir={sortDir}
               onToggle={() => toggleSort("status")}
@@ -769,7 +756,7 @@ function TaskListTableInner({
               sortDir={sortDir}
               onToggle={() => toggleSort("usage")}
             />
-            <TableHead className="sticky right-0 z-20 h-9 w-[176px] bg-background/95 px-3 text-right text-xs text-muted-foreground shadow-[-8px_0_12px_-12px_rgba(0,0,0,0.45)] backdrop-blur-sm">
+            <TableHead className="sticky right-0 z-20 h-control w-[176px] bg-background/95 px-3 text-right text-xs text-muted-foreground shadow-[-8px_0_12px_-12px_rgba(0,0,0,0.45)] backdrop-blur-sm">
               操作
             </TableHead>
           </TableRow>

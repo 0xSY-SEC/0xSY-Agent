@@ -158,18 +158,18 @@ function ToolCallCardInner({ item, onOpenSubagent, subagentStatus }: ToolCallCar
         <button
           type="button"
           title={fullTitle}
-          className="group/rowbtn -mx-1.5 flex w-[calc(100%+0.75rem)] items-center gap-1.5 rounded-md px-1.5 py-1 text-left outline-none transition-colors duration-150 hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring/40"
+          className="group/rowbtn -mx-2 flex w-[calc(100%+1rem)] items-center gap-2 rounded-sm px-2 py-1 text-left outline-none transition-colors duration-150 hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring/40"
         >
-          <span className="inline-flex size-3 shrink-0 items-center justify-center">
+          <span className="inline-flex size-icon shrink-0 items-center justify-center">
             {running ? (
               <span
-                className="size-[5px] rounded-full bg-oxsy-amber animate-pulse motion-reduce:animate-none"
+                className="size-1 rounded-full bg-oxsy-amber animate-pulse motion-reduce:animate-none"
                 style={{ animationDuration: "2s" }}
                 role="status"
                 aria-label={subagentRunning ? "子 Agent 运行中" : "执行中"}
               />
             ) : isError ? (
-              <CircleX className="size-3 text-soft-red" aria-label="执行失败" />
+              <CircleX className="size-icon text-soft-red" aria-label="执行失败" />
             ) : null}
           </span>
           <span
@@ -191,8 +191,8 @@ function ToolCallCardInner({ item, onOpenSubagent, subagentStatus }: ToolCallCar
             {info.object || "…"}
           </span>
           {info.hasDiff ? (
-            <span className="shrink-0 font-mono text-[11px] tabular-nums">
-              {info.plus > 0 ? <span className="mr-1.5 text-soft-green">+{info.plus}</span> : null}
+            <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums">
+              {info.plus > 0 ? <span className="text-soft-green">+{info.plus}</span> : null}
               {info.minus > 0 ? <span className="text-soft-red">-{info.minus}</span> : null}
             </span>
           ) : null}
@@ -203,7 +203,7 @@ function ToolCallCardInner({ item, onOpenSubagent, subagentStatus }: ToolCallCar
           ) : null}
           <ChevronDown
             className={cn(
-              "size-3 shrink-0 text-muted-foreground/50 transition-all duration-200 ease-out",
+              "size-icon shrink-0 text-muted-foreground/50 transition-all duration-200 ease-out",
               open ? "rotate-180 opacity-100" : "opacity-0 group-hover/rowbtn:opacity-100",
             )}
             aria-hidden="true"
@@ -214,7 +214,7 @@ function ToolCallCardInner({ item, onOpenSubagent, subagentStatus }: ToolCallCar
       <ToolScreenshotStrip content={item.content} nested />
 
       {agentSummary ? (
-        <div className="ml-5 flex items-center gap-1 py-0.5 pr-1 text-[11px] text-muted-foreground">
+        <div className="ml-4 flex items-center gap-2 py-1 pr-2 text-[11px] text-muted-foreground">
           {openSheet ? (
             <button
               type="button"
@@ -222,12 +222,12 @@ function ToolCallCardInner({ item, onOpenSubagent, subagentStatus }: ToolCallCar
               data-testid={`agent-open-${item.id}`}
               title={`${agentRowTitle} · 点击查看子 Agent 对话`}
               aria-label={`查看子 Agent 对话：${agentRowTitle}`}
-              className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-1 text-left outline-none transition-colors duration-150 hover:bg-muted/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40"
+              className="flex min-w-0 flex-1 items-center gap-2 rounded-sm px-2 py-1 text-left outline-none transition-colors duration-150 hover:bg-muted/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40"
             >
               {running ? (
                 <DotWave className="text-foreground/80" />
               ) : (
-                <Bot className="size-3 shrink-0 text-muted-foreground/70" aria-hidden="true" />
+                <Bot className="size-icon shrink-0 text-muted-foreground/70" aria-hidden="true" />
               )}
               <span className="min-w-0 truncate">
                 <span className="font-medium text-foreground/85">子 Agent</span>
@@ -241,8 +241,8 @@ function ToolCallCardInner({ item, onOpenSubagent, subagentStatus }: ToolCallCar
               {agentSummary.thinking ? <DotWave className="text-muted-foreground/60" /> : null}
             </button>
           ) : (
-            <div className="flex min-w-0 flex-1 items-center gap-1.5 px-1.5 py-1">
-              <Bot className="size-3 shrink-0 text-muted-foreground/70" aria-hidden="true" />
+            <div className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1">
+              <Bot className="size-icon shrink-0 text-muted-foreground/70" aria-hidden="true" />
               <span className="min-w-0 truncate">{agentRowTitle}</span>
             </div>
           )}
@@ -252,10 +252,10 @@ function ToolCallCardInner({ item, onOpenSubagent, subagentStatus }: ToolCallCar
               variant="ghost"
               size="xs"
               onClick={openSheet}
-              className="h-6 shrink-0 gap-1 rounded-md px-1.5 text-[11px] font-normal text-muted-foreground hover:text-foreground"
+              className="shrink-0 text-[11px] font-normal text-muted-foreground hover:text-foreground"
               aria-label={`查看对话：${agentRowTitle}`}
             >
-              <MessageSquare className="size-3" aria-hidden="true" />
+              <MessageSquare className="size-icon" aria-hidden="true" />
               查看对话
             </Button>
           ) : null}
@@ -263,7 +263,7 @@ function ToolCallCardInner({ item, onOpenSubagent, subagentStatus }: ToolCallCar
       ) : null}
 
       <CollapsibleContent className="oxsy-collapse">
-        <div className="pt-1.5 pb-2.5 pl-5 pr-1">
+        <div className="pt-2 pb-3 pl-6 pr-2">
           <ToolDetailBody item={item} />
         </div>
       </CollapsibleContent>
@@ -353,7 +353,7 @@ function ToolChainInner({
   // Inside the subagent sheet the user explicitly opened the conversation: show the rail directly.
   if (nested) {
     return (
-      <div className="ml-1.5 flex min-w-0 flex-col gap-0.5 border-l border-border/60 py-0.5 pl-3">
+      <div className="ml-2 flex min-w-0 flex-col gap-1 border-l border-border/60 py-1 pl-3">
         {steps.map((entry) => (
           <ToolCallCard
             key={entry.key}
@@ -377,9 +377,9 @@ function ToolChainInner({
         <button
           type="button"
           title={open ? "收起活动" : "展开活动"}
-          className="-mx-1.5 flex h-7 w-[calc(100%+0.75rem)] items-center gap-2 rounded-md px-1.5 text-left outline-none transition-colors duration-150 hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring/40"
+          className="-mx-2 flex h-control-sm w-[calc(100%+1rem)] items-center gap-2 rounded-sm px-2 text-left outline-none transition-colors duration-150 hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring/40"
         >
-          <HeaderIcon className="size-3.5 shrink-0 text-muted-foreground/75" aria-hidden="true" />
+          <HeaderIcon className="size-icon shrink-0 text-muted-foreground/75" aria-hidden="true" />
           {live ? (
             <LiveSegmentLabel tools={tools} liveSince={liveSince} />
           ) : (
@@ -388,8 +388,8 @@ function ToolChainInner({
                 {groupLabel}
               </span>
               {errorCount > 0 ? (
-                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-soft-red/10 px-1.5 py-0.5 text-[10px] font-medium text-soft-red">
-                  <CircleAlert className="size-2.5" aria-hidden="true" />
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-soft-red/10 px-2 py-1 text-[10px] font-medium text-soft-red">
+                  <CircleAlert className="size-icon" aria-hidden="true" />
                   {errorCount} 失败
                 </span>
               ) : null}
@@ -402,7 +402,7 @@ function ToolChainInner({
           )}
           <ChevronDown
             className={cn(
-              "size-3 shrink-0 text-muted-foreground/55 transition-all duration-200 ease-out",
+              "size-icon shrink-0 text-muted-foreground/55 transition-all duration-200 ease-out",
               open ? "rotate-180 opacity-100" : "opacity-0 group-hover/seg:opacity-100",
             )}
             aria-hidden="true"
@@ -410,7 +410,7 @@ function ToolChainInner({
         </button>
       </CollapsibleTrigger>
       <CollapsibleContent className="oxsy-collapse">
-        <div className="mt-1 mb-1.5 ml-[7px] flex flex-col gap-0.5 border-l border-border/70 py-1 pl-3">
+        <div className="mt-1 mb-2 ml-2 flex flex-col gap-1 border-l border-border/70 py-1 pl-3">
           {steps.map((entry) => (
             <ToolCallCard
               key={entry.key}

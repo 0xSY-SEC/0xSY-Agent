@@ -25,16 +25,18 @@ import {
   KIND_META,
   NODE_STATUS_META,
   nodeSubtitle,
+  TOPOLOGY_NODE_HEIGHT,
+  TOPOLOGY_NODE_WIDTH,
   type TopologyEdge,
   type TopologyNode,
   type TopologyNodeKind,
 } from "@/lib/topology";
+import { computeTopologyRoutes, type TopologyEdgeRoute } from "@/lib/topology-route";
 import { cn } from "@/lib/utils";
 
 export type TopologyFlowNodeData = {
   node: TopologyNode;
   direction: "LR" | "TB";
-  dimmed: boolean;
 };
 
 export type TopologyFlowNode = Node<TopologyFlowNodeData, "topology">;
@@ -53,6 +55,8 @@ export type TopologyFlowEdgeData = {
   highlighted: boolean;
   /** Toggled by the canvas: labels only appear for selected-node incident or hovered edges. */
   showLabel?: boolean;
+  /** Obstacle-aware orthogonal route computed from the current (dragged) node positions. */
+  route?: TopologyEdgeRoute;
 };
 
 export type TopologyFlowEdge = Edge<TopologyFlowEdgeData, "topology">;
@@ -67,13 +71,15 @@ export interface TopologyCanvasProps {
   onNodeDragStop: (positions: Array<{ id: string; position: { x: number; y: number } }>) => void;
 }
 
-const FIT_VIEW_OPTIONS = { padding: 0.16, minZoom: 0.25, maxZoom: 1.1 };
+// React Flow treats numeric padding as pixels (4px grid): leave room for outer wrap-around
+// lanes, edge labels and the floating controls without clipping the node bounding box.
+const FIT_VIEW_OPTIONS = { padding: 40, minZoom: 0.25, maxZoom: 1.1 };
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 1.6;
 const PRO_OPTIONS = { hideAttribution: true };
-const HANDLE_CLASS = "!size-1.5 !border-0 !bg-slate-400/60";
+const HANDLE_CLASS = "!size-2 !border-0 !bg-slate-400/60";
 const DIM_OPACITY = 0.15;
-const EDGE_INTERACTION_WIDTH = 22;
+const EDGE_INTERACTION_WIDTH = 24;
 
 const KIND_MINIMAP_COLORS: Record<TopologyNodeKind, string> = {
   domain: "#a855f7",
@@ -112,46 +118,60 @@ function TopologyHandles({ direction }: { direction: "LR" | "TB" }) {
   );
 }
 
-function TopologyCardNode({ data, selected }: NodeProps<TopologyFlowNode>) {
-  const { node, direction, dimmed } = data;
+const TopologyNodeActivateContext = React.createContext<((nodeId: string) => void) | null>(null);
+
+const TopologyCardNode = React.memo(function TopologyCardNode({ data, selected }: NodeProps<TopologyFlowNode>) {
+  const { node, direction } = data;
+  const activateNode = React.useContext(TopologyNodeActivateContext);
   const meta = KIND_META[node.kind] ?? KIND_META.other;
   const statusMeta = NODE_STATUS_META[node.status];
   const Icon = meta.icon;
   const subtitle = nodeSubtitle(node);
 
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    event.stopPropagation();
+    activateNode?.(node.id);
+  };
+
   return (
+    // biome-ignore lint/a11y/useSemanticElements: React Flow renders custom nodes as divs; a native button would fight node dragging
     <div
       data-testid="topology-node-card"
       data-node-id={node.id}
       data-kind={node.kind}
       data-status={node.status}
-      data-dimmed={dimmed ? "true" : "false"}
+      role="button"
+      tabIndex={0}
+      aria-label={`节点：${node.label}，类型 ${meta.label}，状态 ${statusMeta.label}`}
+      onKeyDown={handleKeyDown}
+      style={{ width: TOPOLOGY_NODE_WIDTH, height: TOPOLOGY_NODE_HEIGHT }}
       className={cn(
-        "relative w-[220px] rounded-xl border bg-background text-foreground shadow-sm transition-[box-shadow,opacity] hover:shadow-md",
+        "relative rounded-lg border bg-background text-foreground shadow-sm transition-[box-shadow,opacity] hover:shadow-md focus-visible:ring-2 focus-visible:ring-primary/60 focus-visible:outline-none",
         selected && "border-primary ring-2 ring-primary/50",
-        dimmed && "opacity-25 saturate-50",
       )}
     >
       <TopologyHandles direction={direction} />
-      <div className={cn("absolute inset-y-0 left-0 w-1 rounded-l-xl", meta.bar)} aria-hidden="true" />
-      <div className="flex items-center gap-2 py-2 pr-2.5 pl-3">
-        <span className={cn("flex size-7 shrink-0 items-center justify-center rounded-md border", meta.badge)}>
-          <Icon className="size-3.5" aria-hidden="true" />
+      <div className={cn("absolute inset-y-0 left-0 w-1 rounded-l-lg", meta.bar)} aria-hidden="true" />
+      <div className="flex h-full items-center gap-2 pr-3 pl-3">
+        <span className={cn("flex size-icon-md shrink-0 items-center justify-center rounded-md border", meta.badge)}>
+          <Icon className="size-icon" aria-hidden="true" />
         </span>
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-2">
             <span className="min-w-0 flex-1 truncate text-xs font-semibold" title={node.label}>
               {node.label}
             </span>
             {node.status !== "unknown" ? (
               <span
-                className={cn("shrink-0 rounded px-1 py-0.5 text-[9px] leading-none font-medium", statusMeta.badge)}
+                className={cn("shrink-0 rounded-full px-2 py-1 text-[9px] leading-none font-medium", statusMeta.badge)}
               >
                 {statusMeta.label}
               </span>
             ) : null}
           </div>
-          <div className="mt-0.5 flex min-w-0 items-center gap-1 text-[10px] text-muted-foreground">
+          <div className="mt-1 flex min-w-0 items-center gap-1 text-[10px] text-muted-foreground">
             <span className={cn("shrink-0", meta.accent)}>{meta.label}</span>
             {subtitle ? (
               <>
@@ -166,7 +186,7 @@ function TopologyCardNode({ data, selected }: NodeProps<TopologyFlowNode>) {
       </div>
     </div>
   );
-}
+});
 
 const nodeTypes = {
   topology: TopologyCardNode,
@@ -184,15 +204,20 @@ function TopologyEdgeView({
   markerEnd,
   data,
 }: EdgeProps<TopologyFlowEdge>) {
-  const [edgePath, labelX, labelY] = getSmoothStepPath({
-    sourceX,
-    sourceY,
-    sourcePosition,
-    targetX,
-    targetY,
-    targetPosition,
-  });
   if (!data) return null;
+  const fallback = data.route
+    ? null
+    : getSmoothStepPath({
+        sourceX,
+        sourceY,
+        sourcePosition,
+        targetX,
+        targetY,
+        targetPosition,
+      });
+  const edgePath = data.route?.path ?? fallback?.[0] ?? "";
+  const labelX = data.route?.labelX ?? fallback?.[1] ?? sourceX;
+  const labelY = data.route?.labelY ?? fallback?.[2] ?? sourceY;
   const kindMeta = EDGE_KIND_META[data.edge.kind] ?? EDGE_KIND_META.other;
   const statusMeta = EDGE_STATUS_META[data.edge.status] ?? EDGE_STATUS_META.confirmed;
   const accent = statusMeta.color ?? kindMeta.stroke;
@@ -212,7 +237,7 @@ function TopologyEdgeView({
         <EdgeLabelRenderer>
           <div
             className={cn(
-              "nodrag nopan pointer-events-none absolute rounded-md border bg-background/95 px-1.5 py-0.5 text-[11px] leading-none font-medium whitespace-nowrap text-foreground shadow-sm",
+              "nodrag nopan pointer-events-none absolute rounded-sm border bg-background/95 px-2 py-1 text-[11px] leading-none font-medium whitespace-nowrap text-foreground shadow-sm",
               data.dimmed && "opacity-50",
             )}
             style={{
@@ -281,7 +306,7 @@ class TopologyCanvasBoundary extends React.Component<{ children: React.ReactNode
           <div className="max-w-md break-all">{this.state.error.message}</div>
           <button
             type="button"
-            className="rounded-md border px-2.5 py-1 text-[11px] text-foreground hover:bg-muted"
+            className="h-control-xs rounded-sm border px-3 py-1 text-[11px] text-foreground hover:bg-muted"
             onClick={() => this.setState({ error: null })}
           >
             重试
@@ -293,11 +318,56 @@ class TopologyCanvasBoundary extends React.Component<{ children: React.ReactNode
   }
 }
 
+function styleEdge(incoming: TopologyFlowEdge, hovered: boolean, route?: TopologyEdgeRoute): TopologyFlowEdge {
+  const data = incoming.data;
+  if (!data) return incoming;
+  const style = edgeStyleInfo(data, hovered);
+  return {
+    ...incoming,
+    type: "topology",
+    animated: false,
+    data: { ...data, showLabel: Boolean(data.highlighted) || hovered, route: route ?? data.route },
+    style: {
+      stroke: style.color,
+      strokeWidth: style.strokeWidth,
+      opacity: style.opacity,
+      strokeDasharray: style.dash,
+    },
+    markerEnd: {
+      type: MarkerType.ArrowClosed,
+      width: 16,
+      height: 16,
+      color: style.color,
+    },
+  };
+}
+
 function TopologyCanvasInner(props: TopologyCanvasProps) {
   const { nodes, edges, direction, fitSignal } = props;
   const { fitView } = useReactFlow<TopologyFlowNode, TopologyFlowEdge>();
   const lastFitRef = React.useRef<number>(-1);
   const [hoveredEdgeId, setHoveredEdgeId] = React.useState<string | null>(null);
+  const hoveredEdgeIdRef = React.useRef<string | null>(null);
+  const hoverFrameRef = React.useRef<number | null>(null);
+
+  // Throttle hover state to at most one update per animation frame so sweeping the pointer across
+  // edges never triggers a burst of full edge-list renders.
+  const scheduleHoveredEdge = React.useCallback((edgeId: string | null) => {
+    if (hoveredEdgeIdRef.current === edgeId) return;
+    hoveredEdgeIdRef.current = edgeId;
+    if (hoverFrameRef.current !== null) return;
+    hoverFrameRef.current = window.requestAnimationFrame(() => {
+      hoverFrameRef.current = null;
+      setHoveredEdgeId(hoveredEdgeIdRef.current);
+    });
+  }, []);
+  React.useEffect(() => {
+    return () => {
+      if (hoverFrameRef.current !== null) window.cancelAnimationFrame(hoverFrameRef.current);
+    };
+  }, []);
+
+  const activateNode = React.useCallback((nodeId: string) => props.onNodeClick(nodeId), [props.onNodeClick]);
 
   // Local React Flow node state keeps dragging smooth (position changes stay inside the canvas
   // and are only lifted to the panel when the drag stops).
@@ -325,7 +395,8 @@ function TopologyCanvasInner(props: TopologyCanvasProps) {
           old.position.x === merged.position.x &&
           old.position.y === merged.position.y &&
           old.data === merged.data &&
-          old.selected === merged.selected
+          old.selected === merged.selected &&
+          old.className === merged.className
         ) {
           return old;
         }
@@ -336,32 +407,30 @@ function TopologyCanvasInner(props: TopologyCanvasProps) {
     });
   }, [nodes]);
 
+  // Routes follow the local flowNodes state so dragged nodes keep their edges attached and the
+  // obstacle-aware channels are recomputed for the current positions.
+  const routes = React.useMemo(() => {
+    const routeNodes = flowNodes.map((node) => ({ id: node.id, x: node.position.x, y: node.position.y }));
+    const routeEdges = edges.map((edge) => ({ id: edge.id, source: edge.source, target: edge.target }));
+    return computeTopologyRoutes(routeNodes, routeEdges, direction);
+  }, [flowNodes, edges, direction]);
+
+  // Non-hovered presentation is computed once per edges/routes change; hovering only recomputes
+  // the one edge under the pointer instead of restyling all edges.
+  const baseEdges = React.useMemo<TopologyFlowEdge[]>(() => {
+    return edges.map((incoming) => styleEdge(incoming, false, routes.get(incoming.id)));
+  }, [edges, routes]);
+
   const styledEdges = React.useMemo<TopologyFlowEdge[]>(() => {
-    return edges.map((incoming) => {
-      const data = incoming.data;
-      if (!data) return incoming;
-      const hovered = hoveredEdgeId === incoming.id;
-      const style = edgeStyleInfo(data, hovered);
-      return {
-        ...incoming,
-        type: "topology",
-        animated: false,
-        data: { ...data, showLabel: Boolean(data.highlighted) || hovered },
-        style: {
-          stroke: style.color,
-          strokeWidth: style.strokeWidth,
-          opacity: style.opacity,
-          strokeDasharray: style.dash,
-        },
-        markerEnd: {
-          type: MarkerType.ArrowClosed,
-          width: 15,
-          height: 15,
-          color: style.color,
-        },
-      };
+    if (!hoveredEdgeId) return baseEdges;
+    let changed = false;
+    const next = baseEdges.map((incoming) => {
+      if (incoming.id !== hoveredEdgeId) return incoming;
+      changed = true;
+      return styleEdge(incoming, true);
     });
-  }, [edges, hoveredEdgeId]);
+    return changed ? next : baseEdges;
+  }, [baseEdges, hoveredEdgeId]);
 
   React.useEffect(() => {
     if (lastFitRef.current === fitSignal) return;
@@ -381,62 +450,64 @@ function TopologyCanvasInner(props: TopologyCanvasProps) {
 
   return (
     <div className="relative h-full w-full" data-testid="topology-canvas" data-direction={direction}>
-      <ReactFlow<TopologyFlowNode, TopologyFlowEdge>
-        nodes={flowNodes}
-        edges={styledEdges}
-        nodeTypes={nodeTypes}
-        edgeTypes={edgeTypes}
-        onNodesChange={handleNodesChange}
-        onNodeClick={(_event, node) => props.onNodeClick(node.id)}
-        onNodeDragStart={(_event, node, draggedNodes) => {
-          const list = draggedNodes && draggedNodes.length > 0 ? draggedNodes : [node];
-          for (const dragged of list) draggingIdsRef.current.add(dragged.id);
-        }}
-        onNodeDragStop={(_event, node, draggedNodes) => {
-          const list = draggedNodes && draggedNodes.length > 0 ? draggedNodes : [node];
-          for (const dragged of list) draggingIdsRef.current.delete(dragged.id);
-          props.onNodeDragStop(
-            list.map((dragged) => ({
-              id: dragged.id,
-              position: { x: Math.round(dragged.position.x), y: Math.round(dragged.position.y) },
-            })),
-          );
-        }}
-        onEdgeMouseEnter={(_event, edge) => setHoveredEdgeId(edge.id)}
-        onEdgeMouseLeave={() => setHoveredEdgeId(null)}
-        onPaneClick={() => props.onPaneClick()}
-        nodesConnectable={false}
-        nodesDraggable={true}
-        elementsSelectable={true}
-        multiSelectionKeyCode={null}
-        selectionKeyCode={null}
-        deleteKeyCode={null}
-        fitView
-        fitViewOptions={FIT_VIEW_OPTIONS}
-        proOptions={PRO_OPTIONS}
-        minZoom={MIN_ZOOM}
-        maxZoom={MAX_ZOOM}
-      >
-        <Background variant={BackgroundVariant.Dots} gap={18} size={1} />
-        <Controls position="bottom-left" showInteractive={false} />
-        <MiniMap<TopologyFlowNode>
-          position="bottom-right"
-          pannable
-          zoomable
-          ariaLabel="拓扑缩略图"
-          nodeColor={minimapNodeColor}
-          nodeStrokeColor="transparent"
-          nodeStrokeWidth={0}
-          nodeBorderRadius={3}
-          bgColor="var(--card)"
-          maskColor="color-mix(in oklab, var(--background) 72%, transparent)"
-          maskStrokeColor="var(--muted-foreground)"
-          maskStrokeWidth={1}
-          width={168}
-          height={112}
-          className="rounded-lg border shadow-sm"
-        />
-      </ReactFlow>
+      <TopologyNodeActivateContext.Provider value={activateNode}>
+        <ReactFlow<TopologyFlowNode, TopologyFlowEdge>
+          nodes={flowNodes}
+          edges={styledEdges}
+          nodeTypes={nodeTypes}
+          edgeTypes={edgeTypes}
+          onNodesChange={handleNodesChange}
+          onNodeClick={(_event, node) => props.onNodeClick(node.id)}
+          onNodeDragStart={(_event, node, draggedNodes) => {
+            const list = draggedNodes && draggedNodes.length > 0 ? draggedNodes : [node];
+            for (const dragged of list) draggingIdsRef.current.add(dragged.id);
+          }}
+          onNodeDragStop={(_event, node, draggedNodes) => {
+            const list = draggedNodes && draggedNodes.length > 0 ? draggedNodes : [node];
+            for (const dragged of list) draggingIdsRef.current.delete(dragged.id);
+            props.onNodeDragStop(
+              list.map((dragged) => ({
+                id: dragged.id,
+                position: { x: Math.round(dragged.position.x), y: Math.round(dragged.position.y) },
+              })),
+            );
+          }}
+          onEdgeMouseEnter={(_event, edge) => scheduleHoveredEdge(edge.id)}
+          onEdgeMouseLeave={() => scheduleHoveredEdge(null)}
+          onPaneClick={() => props.onPaneClick()}
+          nodesConnectable={false}
+          nodesDraggable={true}
+          elementsSelectable={true}
+          multiSelectionKeyCode={null}
+          selectionKeyCode={null}
+          deleteKeyCode={null}
+          fitView
+          fitViewOptions={FIT_VIEW_OPTIONS}
+          proOptions={PRO_OPTIONS}
+          minZoom={MIN_ZOOM}
+          maxZoom={MAX_ZOOM}
+        >
+          <Background variant={BackgroundVariant.Dots} gap={20} size={1} />
+          <Controls position="top-left" showInteractive={false} />
+          <MiniMap<TopologyFlowNode>
+            position="bottom-right"
+            pannable
+            zoomable
+            ariaLabel="拓扑缩略图"
+            nodeColor={minimapNodeColor}
+            nodeStrokeColor="transparent"
+            nodeStrokeWidth={0}
+            nodeBorderRadius={4}
+            bgColor="var(--card)"
+            maskColor="color-mix(in oklab, var(--background) 72%, transparent)"
+            maskStrokeColor="var(--muted-foreground)"
+            maskStrokeWidth={1}
+            width={168}
+            height={112}
+            className="hidden rounded-lg border shadow-sm md:block"
+          />
+        </ReactFlow>
+      </TopologyNodeActivateContext.Provider>
     </div>
   );
 }

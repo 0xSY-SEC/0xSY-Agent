@@ -182,6 +182,9 @@ fn session_project_counts(state: &WebState) -> HashMap<String, usize> {
     if let Ok(read_dir) = std::fs::read_dir(&state.session_dir) {
         for entry in read_dir.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
+            if session::is_precompact_archive_file_name(&name) {
+                continue;
+            }
             let id = name
                 .strip_suffix(".meta.json")
                 .or_else(|| name.strip_suffix(".jsonl"));
@@ -208,6 +211,9 @@ pub(crate) fn project_session_ids(state: &WebState, project_id: &str) -> Vec<Str
     if let Ok(read_dir) = std::fs::read_dir(&state.session_dir) {
         for entry in read_dir.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
+            if session::is_precompact_archive_file_name(&name) {
+                continue;
+            }
             let id = name
                 .strip_suffix(".meta.json")
                 .or_else(|| name.strip_suffix(".jsonl"));
@@ -407,6 +413,9 @@ async fn delete_project(
     if state.projects.get(&id).is_none() {
         return json_error(StatusCode::NOT_FOUND, format!("project not found: {id}"));
     }
+    // Captured before `projects.delete` promotes another project to default: pre-ownership
+    // subagent transcripts belong to the default project and are purged only with it.
+    let removing_default = state.projects.get(&id).is_some_and(|project| project.is_default);
     let state_for_scan = Arc::clone(&state);
     let id_for_scan = id.clone();
     let session_ids = match tokio::task::spawn_blocking(move || {
@@ -490,7 +499,7 @@ async fn delete_project(
     // Associated vulnerabilities / traffic / site-map records: by default detach them from the
     // project (move to "unattributed") so historical evidence is never silently destroyed.
     // `purge=true` physically deletes them instead (matches the removed project id only).
-    let detached = if purge {
+    let mut detached = if purge {
         let vulns = state.browser_pool.vuln_store().remove_by_project(&id);
         let traffic = state.traffic.remove_by_project(&id);
         let sites = state.browser_pool.sitemap_store().remove_by_project(&id);
@@ -511,7 +520,77 @@ async fn delete_project(
             "purged": false,
         })
     };
-    Json(json!({ "ok": true, "data": detached })).into_response()
+    // Purge also removes the project's derived data kept outside the session directory:
+    // subagent transcripts that record this project but no session, background Bash commands
+    // attributed to the project without a session, and the project's usage ledger entries.
+    // (Sessions that belonged to the project — and their session-owned records — were already
+    // removed by `delete_session_core` above.) Without `purge` these are kept, matching the
+    // "detach, never silently destroy" rule for evidence.
+    let (transcripts, tasks, usage) = if purge {
+        (
+            remove_project_transcripts(&state, &id, removing_default),
+            crate::tasks::remove_bash_task_files(crate::tasks::BashTaskOwner::Project(&id)),
+            state.usage.remove_project(&id),
+        )
+    } else {
+        (0, 0, 0)
+    };
+    let data = match detached.as_object_mut() {
+        Some(obj) => {
+            obj.insert("transcripts".into(), json!(transcripts));
+            obj.insert("tasks".into(), json!(tasks));
+            obj.insert("usage".into(), json!(usage));
+            detached
+        }
+        None => detached,
+    };
+    Json(json!({ "ok": true, "data": data })).into_response()
+}
+
+/// Remove persisted subagent transcripts (`<transcript_dir>/<agent_id>.*`) whose recorded
+/// owner is `project_id` and that record no session. Session-owned transcripts are removed
+/// with their session (see `delete_session_core`), never here.
+///
+/// Pre-ownership records (no `session_id` / `project_id`) are attributed to the default
+/// project, so when the project being purged *was* the default project (`purge_legacy=true`)
+/// they are removed as well; purging any other project leaves them alone. Returns the number
+/// removed.
+fn remove_project_transcripts(state: &WebState, project_id: &str, purge_legacy: bool) -> usize {
+    let dir = state.transcript_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else { return 0 };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_transcript = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| matches!(ext, "jsonl" | "json"));
+        if !is_transcript {
+            continue;
+        }
+        let Some(agent_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if agent_id.is_empty()
+            || agent_id.len() > 128
+            || !agent_id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        {
+            continue;
+        }
+        let owned = crate::agents::runtime::read_transcript_owner(&dir, agent_id).is_some_and(|owner| {
+            owner.session_id.is_none()
+                && match owner.project_id.as_deref() {
+                    Some(owner_project) => owner_project == project_id,
+                    // Legacy record without attribution: owned by the default project.
+                    None => purge_legacy,
+                }
+        });
+        if owned {
+            crate::agents::runtime::remove_transcript_files(&dir, agent_id);
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Whether `session_id`'s effective project is still `project_id` (ownership check before
@@ -628,6 +707,172 @@ mod tests {
             Arc::new(McpManager::empty()),
             None,
         ))
+    }
+
+    /// State whose subagent transcript dir lives under the temp dir (never the real home).
+    fn state_with_transcripts(dir: &TempDir, transcripts: &Path) -> Arc<WebState> {
+        Arc::new(
+            WebState::new(
+                test_config(dir),
+                Arc::new(ScriptedProvider::new(vec![])),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(McpManager::empty()),
+                None,
+            )
+            .with_transcript_dir(transcripts),
+        )
+    }
+
+    fn write_agent_transcript(
+        transcripts: &Path,
+        agent_id: &str,
+        session_id: Option<&str>,
+        project_id: Option<&str>,
+    ) {
+        std::fs::create_dir_all(transcripts).unwrap();
+        std::fs::write(
+            transcripts.join(format!("{agent_id}.jsonl")),
+            "{\"role\":\"user\",\"content\":\"secret\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            transcripts.join(format!("{agent_id}.json")),
+            serde_json::to_vec(&json!({
+                "agent_id": agent_id,
+                "session_id": session_id,
+                "project_id": project_id,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn project_purge_removes_project_owned_transcripts_and_usage_but_plain_delete_keeps_them() {
+        let dir = TempDir::new("project-api-purge-derived");
+        let transcripts = dir.path().join("agents");
+        let state = state_with_transcripts(&dir, &transcripts);
+        let app = crate::web::router(Arc::clone(&state));
+
+        let doomed = create_project(&app, "待清理", None).await;
+        let doomed_id = doomed["id"].as_str().unwrap().to_string();
+        let kept = create_project(&app, "保留", None).await;
+        let kept_id = kept["id"].as_str().unwrap().to_string();
+
+        write_agent_transcript(&transcripts, "a-purge-doomed", None, Some(&doomed_id));
+        write_agent_transcript(&transcripts, "a-purge-kept", None, Some(&kept_id));
+        write_agent_transcript(&transcripts, "a-purge-legacy", None, None);
+        let record = |project_id: &str, tokens: i64| {
+            let meta = crate::usage::UsageMeta {
+                store: Arc::clone(&state.usage),
+                source: crate::usage::UsageSource::ChatMain,
+                actor_id: None,
+                project_id: Some(project_id.to_string()),
+                project_name: None,
+                session_id: None,
+                session_title: None,
+                run_id: None,
+                agent_id: Some("main".into()),
+                agent_type: Some("main".into()),
+                parent_agent_id: None,
+                task_id: None,
+                turn: Some(1),
+                requested_model: "test-model".into(),
+                provider_hint: None,
+            };
+            state.usage.record(
+                &meta,
+                "test-model",
+                "test",
+                &crate::core::events::UsageTotals {
+                    input_tokens: tokens,
+                    output_tokens: 1,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                },
+            );
+        };
+        record(&doomed_id, 7);
+        record(&kept_id, 9);
+        state.usage.flush();
+
+        // Plain delete (no purge) detaches evidence and keeps derived data; the response
+        // still reports the (zero) derived-data counts so clients can rely on the shape.
+        let temp = create_project(&app, "普通删除", None).await;
+        let temp_id = temp["id"].as_str().unwrap().to_string();
+        write_agent_transcript(&transcripts, "a-purge-temp", None, Some(&temp_id));
+        let (st, body) = send(&app, delete(&format!("/api/projects/{temp_id}"))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["purged"], false);
+        assert_eq!(body["data"]["transcripts"], 0);
+        assert_eq!(body["data"]["tasks"], 0);
+        assert_eq!(body["data"]["usage"], 0);
+        assert!(transcripts.join("a-purge-temp.jsonl").is_file(), "plain delete keeps transcripts");
+
+        // Purge physically removes only this project's unattributed-to-session data.
+        let (st, body) = send(&app, delete(&format!("/api/projects/{doomed_id}?purge=true"))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["purged"], true);
+        assert_eq!(body["data"]["transcripts"], 1);
+        assert_eq!(body["data"]["usage"], 1);
+        assert!(!transcripts.join("a-purge-doomed.jsonl").exists());
+        assert!(!transcripts.join("a-purge-doomed.json").exists());
+        assert!(transcripts.join("a-purge-kept.jsonl").is_file(), "other project survives");
+        assert!(
+            transcripts.join("a-purge-legacy.jsonl").is_file(),
+            "unattributed legacy record belongs to the default project, not to the purged one"
+        );
+
+        state.usage.flush();
+        let remaining = state.usage.query_all(&crate::usage::UsageFilter::default());
+        assert_eq!(remaining.len(), 1, "{remaining:?}");
+        assert_eq!(remaining[0].project_id.as_deref(), Some(kept_id.as_str()));
+    }
+
+    /// Pre-ownership transcripts (no `session_id` / `project_id`) are attributed to the default
+    /// project: purging the default project removes them, purging any other project keeps
+    /// them, and the promoted successor does not inherit them retroactively once they are gone.
+    #[tokio::test]
+    async fn purging_default_project_removes_legacy_transcripts_but_purging_others_keeps_them() {
+        let dir = TempDir::new("project-api-purge-legacy-transcripts");
+        let transcripts = dir.path().join("agents");
+        let state = state_with_transcripts(&dir, &transcripts);
+        let app = crate::web::router(Arc::clone(&state));
+        let default_id = state.projects.default_project_id().expect("default project exists");
+        assert!(state.projects.get(&default_id).expect("default readable").is_default);
+
+        let other = create_project(&app, "另一个项目", None).await;
+        let other_id = other["id"].as_str().unwrap().to_string();
+        assert_ne!(other_id, default_id, "created project must not steal the default flag");
+
+        write_agent_transcript(&transcripts, "a-legacy-default", None, None);
+        write_agent_transcript(&transcripts, "a-legacy-other", None, None);
+        write_agent_transcript(&transcripts, "a-own-other", None, Some(&other_id));
+
+        // Purging a non-default project leaves legacy records (owned by the default project)
+        // and removes only its own project-owned records.
+        let (st, body) = send(&app, delete(&format!("/api/projects/{other_id}?purge=true"))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["transcripts"], 1, "only a-own-other removed: {body}");
+        assert!(!transcripts.join("a-own-other.jsonl").exists());
+        assert!(transcripts.join("a-legacy-default.jsonl").is_file(), "legacy survives other purge");
+        assert!(transcripts.join("a-legacy-other.jsonl").is_file(), "legacy survives other purge");
+
+        // Purging the default project removes its legacy records too.
+        let (st, body) = send(&app, delete(&format!("/api/projects/{default_id}?purge=true"))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["transcripts"], 2, "both legacy records removed: {body}");
+        assert!(!transcripts.join("a-legacy-default.jsonl").exists());
+        assert!(!transcripts.join("a-legacy-default.json").exists());
+        assert!(!transcripts.join("a-legacy-other.jsonl").exists());
+        assert!(!transcripts.join("a-legacy-other.json").exists());
+
+        // The directory is now empty of transcripts and the project list is empty.
+        let remaining: Vec<_> = std::fs::read_dir(&transcripts)
+            .map(|entries| entries.flatten().collect())
+            .unwrap_or_default();
+        assert!(remaining.is_empty(), "{remaining:?}");
+        assert!(state.projects.list().is_empty(), "last project deleted leaves an empty list");
     }
 
     fn get(uri: &str) -> Request<Body> {

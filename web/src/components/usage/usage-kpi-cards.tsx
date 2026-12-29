@@ -109,28 +109,28 @@ export function UsageKpiCards({ totals, loading }: { totals: UsageTotals | null;
         return (
           <Card
             key={card.key}
-            className={cn("min-w-0 gap-0 rounded-xl py-0 shadow-xs", card.wide && "col-span-2")}
+            className={cn("min-w-0 gap-0 py-0 shadow-xs", card.wide && "col-span-2")}
             data-testid={`usage-kpi-${card.key}`}
           >
-            <div className="flex items-center justify-between gap-2 px-4 pt-3.5">
+            <div className="flex items-center justify-between gap-2 px-4 pt-4">
               <span className="min-w-0 truncate text-xs font-medium text-muted-foreground">{card.label}</span>
-              <span className="flex size-7 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/50 text-foreground">
-                <Icon className="size-3.5" aria-hidden="true" />
+              <span className="flex size-icon-lg shrink-0 items-center justify-center rounded-sm border border-border bg-muted/50 text-foreground">
+                <Icon className="size-icon" aria-hidden="true" />
               </span>
             </div>
-            <div className="min-w-0 px-4 pb-3.5">
+            <div className="min-w-0 px-4 pb-4">
               <div
-                className="truncate text-xl font-semibold tabular-nums tracking-tight sm:text-2xl"
+                className="text-xl leading-tight font-semibold tracking-tight break-words tabular-nums sm:text-2xl"
                 title={loading ? undefined : card.title}
                 data-testid={`usage-kpi-value-${card.key}`}
               >
-                {loading ? <Skeleton className="h-7 w-16" /> : card.value}
+                {loading ? <Skeleton className="h-control-sm w-16" /> : card.value}
               </div>
               <div
                 className="mt-1 text-[11px] leading-snug break-words text-muted-foreground"
                 title={loading ? undefined : card.hint}
               >
-                {loading ? <Skeleton className="h-3.5 w-24" /> : card.hint}
+                {loading ? <Skeleton className="h-4 w-24" /> : card.hint}
               </div>
             </div>
           </Card>

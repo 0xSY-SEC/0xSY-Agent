@@ -15,7 +15,9 @@
 //! Resolve a pending request with `POST /api/sessions/{id}/permission` (`{"request_id",
 //! "decision": "allow"|"allow_session"|"deny"}`; 200 / 400 / 404 unknown / 409 expired).
 //! `allow_session` remembers the tool + normalized subject (`PermissionRequest::session_key`)
-//! so the same call is auto-allowed for the rest of the session.
+//! so the same call is auto-allowed for the rest of the session. Still-pending requests are
+//! recoverable after page refresh via `GET /api/sessions/{id}` (`pending_approvals`) or
+//! `GET /api/sessions/{id}/approvals`.
 //!
 //! Background-task, session-event and subagent-transcript endpoints:
 //!
@@ -89,6 +91,8 @@ pub fn router() -> Router<Arc<WebState>> {
         .route("/api/sessions/{id}/messages", post(post_message))
         .route("/api/sessions/{id}/abort", post(abort_session))
         .route("/api/sessions/{id}/permission", post(resolve_permission))
+        .route("/api/sessions/{id}/approvals", get(get_pending_approvals))
+        .route("/api/sessions/{id}/topology", get(get_session_topology))
         .route("/api/sessions/{id}/events", get(session_events))
         .route("/api/sessions/{id}/tasks", get(session_tasks))
         .route("/api/sessions/{id}/tasks/{task_id}/stop", post(stop_task))
@@ -568,6 +572,9 @@ fn list_sessions_blocking(state: &Arc<WebState>, project_filter: Option<String>)
         };
         let path = entry.path();
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        if session::is_precompact_archive_file_name(name) {
+            continue;
+        }
         let id = name
             .strip_suffix(".meta.json")
             .or_else(|| name.strip_suffix(".jsonl"));
@@ -797,8 +804,17 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
     let mut ctx_last_tokens: Option<usize> = None;
     let snapshot = state.config_snapshot();
     let effective_limits = state.effective_model_limits_for(&snapshot);
+    // BUG-42: when the slot has no live context (server restart / dropped ctx), resolve the
+    // compaction threshold against the persisted session model override if any instead of
+    // always using the global default model.
+    let effective_model = meta
+        .as_ref()
+        .and_then(|meta| meta.model.as_deref())
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .unwrap_or(snapshot.model.as_str());
     let mut compact_threshold = crate::context::resolved_auto_compact_threshold(
-        &snapshot.model,
+        effective_model,
         &crate::context::CompactSettings::from_config(&snapshot),
         &effective_limits,
     );
@@ -887,6 +903,7 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
                 "structured_output": ctx_structured_output,
                 "running": running,
                 "has_pending": has_pending,
+                "pending_approvals": pending_approvals_json(&state, &id),
                 "corrupt": corrupt,
                 "transcript_corrupt": corrupt,
             });
@@ -941,6 +958,7 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
                 "structured_output": Value::Null,
                 "running": running,
                 "has_pending": has_pending,
+                "pending_approvals": pending_approvals_json(&state, &id),
                 "corrupt": false,
                 "transcript_corrupt": false,
             }))
@@ -948,6 +966,23 @@ async fn get_session(State(state): State<Arc<WebState>>, Path(id): Path<String>)
         }
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
+}
+
+/// Lightweight persisted topology for session `id` (BUG-20): `{"topology": <object|null>}`
+/// with the same shape as the `topology` field of `GET /api/sessions/{id}`, without loading
+/// the transcript. Invalid ids return 400; missing/deleted sessions return 404.
+async fn get_session_topology(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    if !session_exists(&state, &id) || session_slot_deleted(&state, &id) {
+        return json_error(StatusCode::NOT_FOUND, "session not found");
+    }
+    let topology = crate::topology::load_topology(&state.session_dir, &id);
+    Json(json!({ "topology": topology })).into_response()
 }
 
 async fn delete_session(State(state): State<Arc<WebState>>, Path(id): Path<String>) -> Response {
@@ -1081,6 +1116,9 @@ pub(crate) async fn delete_session_core(
         id,
         slot: Arc::clone(&slot),
     };
+    // Stop the slot-level background-agent event sink (BUG-55) so no late subagent events
+    // can be published for the removed session.
+    super::runner::shutdown_background_event_sink(id);
 
     let transcript = match session::transcript_path(&state.session_dir, id) {
         Ok(path) => path,
@@ -1091,9 +1129,25 @@ pub(crate) async fn delete_session_core(
         Err(err) => return Err(json_error(StatusCode::BAD_REQUEST, err.to_string())),
     };
     let plan_file = crate::plan::plan_path(&state.session_dir, id);
-    let topology_file = crate::topology::topology_path(&state.session_dir, id);
     let blackboard_file = crate::blackboard::blackboard_path(&state.session_dir, id);
     let coverage_file = crate::coverage::coverage_path(&state.session_dir, id);
+    // Tombstone the session topology under the same per-session lock the topology writers use,
+    // then remove the file. In-flight js_analyze / update_topology calls either finish before
+    // this point (and are removed now) or observe the tombstone and abort instead of recreating
+    // an orphan `<id>.topology.json`.
+    {
+        let session_dir = state.session_dir.clone();
+        let sid = id.to_string();
+        let removed = crate::topology::with_session_topology_lock(&session_dir, &sid, || {
+            crate::topology::mark_session_deleted(&session_dir, &sid);
+            crate::topology::delete_topology(&session_dir, &sid)
+        });
+        if let Err(err) = removed
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(session_id = %id, %err, "failed to remove session topology");
+        }
+    }
     {
         let _guard = super::lock_meta_io();
         for path in [
@@ -1101,7 +1155,6 @@ pub(crate) async fn delete_session_core(
             Some(memory),
             Some(session_meta::meta_path(&state.session_dir, id)),
             plan_file,
-            topology_file,
             coverage_file,
         ]
         .into_iter()
@@ -1111,6 +1164,7 @@ pub(crate) async fn delete_session_core(
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {
+                    crate::topology::unmark_session_deleted(&state.session_dir, id);
                     return Err(json_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("cannot remove {}: {err}", path.display()),
@@ -1132,6 +1186,7 @@ pub(crate) async fn delete_session_core(
         {
             Ok(result) => result,
             Err(err) => {
+                crate::topology::unmark_session_deleted(&state.session_dir, id);
                 return Err(json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("cannot remove {}: {err}", path.display()),
@@ -1142,6 +1197,7 @@ pub(crate) async fn delete_session_core(
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
+                crate::topology::unmark_session_deleted(&state.session_dir, id);
                 return Err(json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("cannot remove {}: {err}", path.display()),
@@ -1153,6 +1209,17 @@ pub(crate) async fn delete_session_core(
     // to a deleted transcript.
     if let Err(err) = session::remove_session_from_index(&state.session_dir, id) {
         tracing::warn!(session_id = %id, %err, "failed to remove deleted session from index");
+    }
+    // Remove pre-compaction transcript archives belonging to this session as well.
+    session::remove_precompact_archives(&state.session_dir, id);
+    // BUG-53: drop persisted tool results for this session (`tool-results/<id>/`).
+    let removed_tool_results = session::remove_session_tool_results(&state.session_dir, id);
+    if removed_tool_results > 0 {
+        tracing::info!(
+            session_id = %id,
+            removed = removed_tool_results,
+            "removed persisted session tool results"
+        );
     }
     // Remove uploaded attachments for this session (best effort, never blocks deletion).
     let attachments_dir = session_meta::attachments_root_dir().join(id);
@@ -1174,7 +1241,78 @@ pub(crate) async fn delete_session_core(
     if stopped_browsers > 0 {
         tracing::info!(session_id = %id, stopped = stopped_browsers, "stopped browser instances for deleted session");
     }
+    // Session-derived data stored outside the session directory. Each is best effort and
+    // never blocks deletion (the session itself is already gone at this point).
+    remove_session_derived_data(state, id);
     Ok(())
+}
+
+/// Remove data that belongs to `session_id` but lives outside the session directory:
+/// * persisted subagent transcripts (`<transcript_dir>/<agent_id>.jsonl|.json|.log`) whose
+///   recorded owner is this session — they may contain credentials, exploit code and raw
+///   tool output, so they must not outlive the session;
+/// * persisted background Bash commands (`<tasks_dir>/<task_id>.json|.log`) started by it;
+/// * its token usage ledger entries.
+///
+/// Unattributed legacy records (written before ownership was tracked) belong to the default
+/// project, not to any single session, so deleting a session leaves them in place (purging the
+/// default project removes them, see `remove_project_transcripts`);
+/// see `docs/design/05-Web控制台与API.md`.
+fn remove_session_derived_data(state: &WebState, session_id: &str) {
+    let transcript_dir = state.transcript_dir();
+    let mut removed_transcripts = 0usize;
+    if let Ok(entries) = std::fs::read_dir(&transcript_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_transcript = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| matches!(ext, "jsonl" | "json"));
+            if !is_transcript {
+                continue;
+            }
+            let Some(agent_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if !is_valid_agent_id(agent_id) {
+                continue;
+            }
+            // Only transcripts that record *this* session. Project-only transcripts (no
+            // session) are removed by project deletion, not by any single session.
+            let owned = crate::agents::runtime::read_transcript_owner(&transcript_dir, agent_id)
+                .is_some_and(|owner| {
+                    crate::agents::runtime::transcript_owned_by(&owner, Some(session_id), None, None)
+                });
+            if owned {
+                crate::agents::runtime::remove_transcript_files(&transcript_dir, agent_id);
+                removed_transcripts += 1;
+            }
+        }
+    }
+    if removed_transcripts > 0 {
+        tracing::info!(
+            session_id,
+            removed = removed_transcripts,
+            "removed subagent transcripts for deleted session"
+        );
+    }
+    let removed_tasks =
+        crate::tasks::remove_bash_task_files(crate::tasks::BashTaskOwner::Session(session_id));
+    if removed_tasks > 0 {
+        tracing::info!(
+            session_id,
+            removed = removed_tasks,
+            "removed background command records for deleted session"
+        );
+    }
+    let removed_usage = state.usage.remove_session(session_id);
+    if removed_usage > 0 {
+        tracing::info!(
+            session_id,
+            removed = removed_usage,
+            "removed usage ledger entries for deleted session"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1538,6 +1676,9 @@ async fn post_message(
         flags_set: false,
         committed: false,
     };
+    let rich_user_event = rich_message
+        .as_ref()
+        .and_then(super::runner::user_message_event_from_param);
     {
         let ctx = pending.ctx.as_mut().expect("pending run context");
         configure_ctx(&state, &id, &slot, ctx);
@@ -1561,13 +1702,21 @@ async fn post_message(
             ctx.begin_user_turn(expanded_plain);
         }
     }
-    let spec = user_run_spec(client_id);
+    let spec = match rich_user_event {
+        Some(event) => super::runner::user_run_spec_with_message(client_id, event),
+        None => user_run_spec(client_id),
+    };
     let ctx = pending.ctx.take().expect("pending run context");
     slot.active.store(true, Ordering::SeqCst);
     slot.cancel.store(false, Ordering::SeqCst);
     slot.running.store(true, Ordering::SeqCst);
     pending.flags_set = true;
     drop(coord);
+    if let Some(model) = requested_model.as_deref() {
+        // BUG-42: persist the session-level model override (or clear it when switching back
+        // to the configured default) so rebuilt contexts and the context meter stay truthful.
+        super::runner::persist_session_model_override(&state, &id, Some(model));
+    }
     spawn_supervisor(
         Arc::clone(&state),
         id.clone(),
@@ -2036,6 +2185,48 @@ async fn resolve_permission(
 }
 
 // ---------------------------------------------------------------------------
+// GET /api/sessions/{id}/approvals (recover still-pending approval cards)
+// ---------------------------------------------------------------------------
+
+fn pending_approvals_json(state: &WebState, session_id: &str) -> Value {
+    let items: Vec<Value> = state
+        .approvals
+        .pending_requests(session_id)
+        .into_iter()
+        .map(|item| {
+            json!({
+                "request_id": item.request_id,
+                "session_id": item.session_id,
+                "tool_name": item.tool_name,
+                "reason": item.reason,
+                "summary": item.summary,
+                "expires_at_ms": item.expires_at_ms,
+            })
+        })
+        .collect();
+    Value::Array(items)
+}
+
+/// List every still-pending permission approval request for session `id`. Lets clients that
+/// refreshed, switched sessions, or reconnected after dropping SSE rebuild approval cards.
+async fn get_pending_approvals(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(response) = validate_id(&id) {
+        return response;
+    }
+    if !session_exists(&state, &id) || session_slot_deleted(&state, &id) {
+        return json_error(StatusCode::NOT_FOUND, "session not found");
+    }
+    Json(json!({
+        "session_id": id,
+        "pending_approvals": pending_approvals_json(&state, &id),
+    }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------
 // GET /api/sessions/{id}/events (session-level SSE, across runs)
 // ---------------------------------------------------------------------------
 
@@ -2106,21 +2297,16 @@ async fn session_events(
     }
     // Subscribe before reading the replay snapshot; dedupe by sequence below.
     let mut rx = slot.events.subscribe();
-    let (server_last_seq, replay) = slot.events.snapshot_since(since);
+    let (server_last_seq, replay, replay_contiguous) = slot.events.snapshot_since_checked(since);
     let epoch = super::events::process_epoch();
     let client_epoch = query
         .get("epoch")
         .map(|value| value.trim())
         .filter(|value| !value.is_empty());
-    // A replay whose first event is not `since + 1` means older events fell out of the
-    // ring buffer: flag reset so the client knows the stream is not contiguous. This gap is
-    // unrecoverable from the event log, so the stream closes right after the hello frame.
-    let replay_gap = since.is_some_and(|since_seq| {
-        replay
-            .first()
-            .and_then(|value| value.get("seq").and_then(Value::as_u64))
-            .is_some_and(|first| first != since_seq.saturating_add(1))
-    });
+    // A replay missing control events after `since` (evicted past the ring capacity) is an
+    // unrecoverable gap. Evicted streaming deltas alone never flag reset: assistant messages
+    // and snapshot reconciliation carry full turn text, and control events stay protected.
+    let replay_gap = !replay_contiguous;
     let reset = since.is_some_and(|seq| seq > server_last_seq)
         || client_epoch.is_some_and(|client| client != epoch)
         || replay_gap;
@@ -2179,10 +2365,10 @@ async fn session_events(
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        // Recover missed events from the persistent session ring buffer.
-                        // `emit` deduplicates any events already covered by `last_seq`; only a
-                        // contiguous suffix (`last_seq + 1` present) may be delivered on this
-                        // stream. Anything else is an unrecoverable gap.
+                        // Recover missed control events from the session ring buffer.
+                        // Evicted streaming deltas are skipped (assistant_message / snapshot
+                        // reconciliation carries full text); only an evicted *control* event
+                        // is an unrecoverable gap that requires a reset.
                         tracing::debug!(session_id = %id, skipped, "session event subscriber lagged; checking ring buffer");
                         let (recovered, contiguous) = events_log.replay_since_checked(last_seq);
                         if !contiguous {
@@ -2237,9 +2423,11 @@ pub(crate) fn task_to_json(task: &TaskState) -> Value {
         "started_at": task.start_time,
         "ended_at": task.end_time,
         "duration_ms": task.duration_ms,
+        "elapsed_ms": task.elapsed_ms(),
         "turns": task.turns,
         "input_tokens": task.input_tokens,
         "output_tokens": task.output_tokens,
+        "pid": task.pid,
         "error": task.error,
     })
 }
@@ -2344,10 +2532,42 @@ fn is_valid_agent_id(agent_id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }
 
+/// Ownership required by `GET /api/agents/{agent_id}/transcript` (query parameters
+/// `session_id` / `project_id`). At least one must be present.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct AgentTranscriptQuery {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+impl AgentTranscriptQuery {
+    fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    fn project_id(&self) -> Option<&str> {
+        self.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+}
+
 /// Read a persisted subagent transcript (`<agent_id>.jsonl`, one raw Anthropic
 /// `MessageParam` JSON object per line) and its metadata (`<agent_id>.json`).
 ///
+/// Ownership (AGENTS.md hard constraint 6): the request must name the caller's session
+/// (`?session_id=`) and/or project (`?project_id=`); the transcript is served only when its
+/// recorded owner matches — a session-owned transcript requires the same `session_id`, a
+/// transcript that records no session (CLI runs / pre-ownership files) falls back to the
+/// `project_id` comparison. Transcripts written before ownership was recorded have neither
+/// field and are attributed to the default project (the same rule legacy sessions / traffic /
+/// vulnerabilities follow): readable with the default project's id, never with another
+/// project's and never by a session id alone.
+///
 /// * Invalid agent id → `400 {"error":"invalid agent id"}`;
+/// * missing `session_id` and `project_id` → `400 {"error":"session_id or project_id is required"}`;
+/// * owner mismatch → `404 {"error":"transcript not found"}` (indistinguishable from a missing
+///   transcript, so the endpoint cannot be used to probe for other sessions' agent ids);
 /// * missing transcript → `404 {"error":"transcript not found"}`;
 /// * malformed JSONL line → `500 {"error":"invalid transcript line N: ..."}`;
 /// * missing, unreadable or corrupt metadata → `"meta": null` (never fails the request).
@@ -2357,11 +2577,42 @@ fn is_valid_agent_id(agent_id: &str) -> bool {
 async fn agent_transcript(
     State(state): State<Arc<WebState>>,
     Path(agent_id): Path<String>,
+    Query(query): Query<AgentTranscriptQuery>,
 ) -> Response {
     if !is_valid_agent_id(&agent_id) {
         return json_error(StatusCode::BAD_REQUEST, "invalid agent id");
     }
+    let session_id = query.session_id();
+    let project_id = query.project_id();
+    if session_id.is_none() && project_id.is_none() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "session_id or project_id is required",
+        );
+    }
+    // A session id must belong to an existing (not deleted) session so a caller cannot claim
+    // an arbitrary session id; a project id must name an existing project.
+    if session_id.is_some_and(|sid| !session_exists(&state, sid) || session_slot_deleted(&state, sid))
+        || project_id.is_some_and(|pid| state.projects.get(pid).is_none())
+    {
+        return json_error(StatusCode::NOT_FOUND, "transcript not found");
+    }
+    // Pre-ownership records belong to the default project; resolve it once for the check.
+    let default_project_id = state.projects.default_project_id();
     let dir = state.transcript_dir();
+    // A transcript whose metadata file is missing or corrupt cannot prove a session/project
+    // owner; it is treated exactly like pre-ownership metadata (both fields absent) and is
+    // therefore attributed to the default project, never to a session.
+    let owner = crate::agents::runtime::read_transcript_owner(&dir, &agent_id)
+        .unwrap_or_default();
+    if !crate::agents::runtime::transcript_owned_by(
+        &owner,
+        session_id,
+        project_id,
+        default_project_id.as_deref(),
+    ) {
+        return json_error(StatusCode::NOT_FOUND, "transcript not found");
+    }
     let jsonl_path = dir.join(format!("{agent_id}.jsonl"));
     let messages = match load_transcript_values(&jsonl_path) {
         Ok(Some(messages)) => messages,
@@ -2602,22 +2853,29 @@ mod tests {
             FLASH_MODEL.into(),
             crate::config::ModelLimits { context_window: 200_000, max_output_tokens: Some(8_192) },
         );
-        // Gateway catalog entries without metadata: parse_model_catalog fills ZCode defaults
-        // (`group/deepseek1017` -> 1M/128k, `deepseek-v4.1-flash` -> 1M/384k).
+        // Gateway catalog entries without metadata: ZCode fills only fields supplied by
+        // specific rules (`group/deepseek1017` has no specific rule -> None/None;
+        // `deepseek-v4.1-flash` has only an output-token rule -> None/384k).
         let catalog = crate::providers::parse_model_catalog(&json!({
             "data": [
                 {"id": "group/deepseek1017"},
-                {"id": FLASH_MODEL}
+                {"id": FLASH_MODEL},
+                {"id": "vendor/gw-known", "context_window": 300_000, "max_output_tokens": 16_000}
             ]
         }));
         assert_eq!(
             (catalog[0].context_window, catalog[0].max_output_tokens),
-            (Some(1_000_000), Some(128_000))
+            (None, None)
         );
         assert_eq!(
             (catalog[1].context_window, catalog[1].max_output_tokens),
-            (Some(1_000_000), Some(384_000))
+            (None, Some(384_000))
         );
+        assert_eq!(
+            (catalog[2].context_window, catalog[2].max_output_tokens),
+            (Some(300_000), Some(16_000))
+        );
+        let expected_flat_threshold = cfg.auto_compact_threshold_tokens;
         let state = Arc::new(
             WebState::new(
                 cfg,
@@ -2631,30 +2889,44 @@ mod tests {
         let app = crate::web::router(state);
 
         // ZCode table only (gpt-5.4 is not in the catalog nor in settings):
-        // 1,050,000 / 128,000; threshold = 1,030,000 - 13,000 = 1,017,000.
+        // context_window 1,050,000, max_output_tokens None (reserve defaults to 20k in formula);
+        // threshold = 1,050,000 - 20,000 - 13,000 = 1,017,000.
         let (status, body) =
             send_json(&app, get_request("/api/model-limits?model=gpt-5.4")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["ok"], true);
         assert_eq!(body["model"], "gpt-5.4");
         assert_eq!(body["context_window"], 1_050_000);
-        assert_eq!(body["max_output_tokens"], 128_000);
+        assert!(body["max_output_tokens"].is_null(), "{body}");
         assert_eq!(body["auto_compact_threshold"], 1_017_000);
         assert_eq!(body["source"], "zcode");
 
-        // Catalog entry: gateway omitted metadata; ZCode filled it at catalog parse time.
-        // Threshold = 1,000,000 - min(128,000, 20,000) - 13,000 = 967,000.
+        // Gateway catalog entry with real metadata: source "catalog".
+        // Threshold = 300,000 - min(16,000, 20,000) - 13,000 = 271,000.
         let (status, body) = send_json(
             &app,
-            get_request("/api/model-limits?model=%20group/deepseek1017%20"),
+            get_request("/api/model-limits?model=vendor%2Fgw-known"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["model"], "vendor/gw-known");
+        assert_eq!(body["context_window"], 300_000);
+        assert_eq!(body["max_output_tokens"], 16_000);
+        assert_eq!(body["auto_compact_threshold"], 271_000);
+        assert_eq!(body["source"], "catalog");
+
+        // Model with neither gateway nor specific ZCode context window falls back to no_source
+        // and the flat configured `auto_compact_threshold_tokens` (no fabricated 1M window).
+        let (status, body) = send_json(
+            &app,
+            get_request("/api/model-limits?model=group%2Fdeepseek1017"),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["model"], "group/deepseek1017");
-        assert_eq!(body["context_window"], 1_000_000);
-        assert_eq!(body["max_output_tokens"], 128_000);
-        assert_eq!(body["auto_compact_threshold"], 967_000);
-        assert_eq!(body["source"], "catalog");
+        assert!(body["context_window"].is_null(), "{body}");
+        assert_eq!(body["source"], "fallback");
+        assert_eq!(body["auto_compact_threshold"], expected_flat_threshold);
 
         // Settings override wins over both the catalog entry and the ZCode table.
         // Threshold = 200,000 - min(8,192, 20,000) - 13,000 = 178,808.
@@ -4235,5 +4507,508 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    // -----------------------------------------------------------------------
+    // BUG-42: session model override persisted in SessionMeta
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn session_model_override_is_persisted_and_restored_for_compact_threshold() {
+        let dir = TempDir::new("api-session-model-meta");
+        let mut config = test_config(&dir);
+        config.model_limits.insert(
+            "test-model".into(),
+            crate::config::ModelLimits { context_window: 1_000_000, max_output_tokens: Some(384_000) },
+        );
+        config.model_limits.insert(
+            "big-model".into(),
+            crate::config::ModelLimits { context_window: 2_000_000, max_output_tokens: Some(384_000) },
+        );
+        let default_provider = Arc::new(ScriptedProvider::new(vec![
+            end_turn_reply("default-1"),
+            end_turn_reply("default-2"),
+            end_turn_reply("default-3"),
+        ]));
+        let big_provider = Arc::new(ScriptedProvider::new(vec![
+            end_turn_reply("big-1"),
+            end_turn_reply("big-2"),
+            end_turn_reply("big-3"),
+        ]));
+        let factory_models = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let models_for_factory = Arc::clone(&factory_models);
+        let default_llm: Arc<dyn LlmProvider> = default_provider.clone();
+        let big_llm: Arc<dyn LlmProvider> = big_provider.clone();
+        let factory: LlmFactory = Arc::new(move |model: &str| {
+            models_for_factory.lock().unwrap().push(model.to_string());
+            if model == "big-model" {
+                Ok(Arc::clone(&big_llm))
+            } else {
+                Ok(Arc::clone(&default_llm))
+            }
+        });
+        let state = Arc::new(
+            WebState::new(
+                config,
+                default_provider.clone(),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(McpManager::empty()),
+                None,
+            )
+            .with_llm_factory(factory),
+        );
+        let expected_default = crate::context::resolved_auto_compact_threshold(
+            "test-model",
+            &crate::context::CompactSettings::from_config(&state.config_snapshot()),
+            &state.effective_model_limits_for(&state.config_snapshot()),
+        );
+        let expected_big = crate::context::resolved_auto_compact_threshold(
+            "big-model",
+            &crate::context::CompactSettings::from_config(&state.config_snapshot()),
+            &state.effective_model_limits_for(&state.config_snapshot()),
+        );
+        assert_ne!(expected_default, expected_big);
+        let app = crate::web::router(Arc::clone(&state));
+        let id = fixed_title_session(&state, "model-meta-sess");
+
+        // First turn switches the session to big-model: override lands in SessionMeta.
+        let (status, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "use big", "model": "big-model"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let log = wait_for_done_count(&state, &id, 1).await;
+        let done = log.iter().rev().find(|event| event["type"] == "done").unwrap();
+        assert_eq!(done["ok"], true, "{done}");
+        assert_eq!(
+            session_meta::load(&state.session_dir, &id).unwrap().model.as_deref(),
+            Some("big-model")
+        );
+        let (status, detail) = send_json(&app, get_request(&format!("/api/sessions/{id}"))).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["compact_threshold"], expected_big, "{detail}");
+        assert_eq!(big_provider.seen().len(), 1);
+
+        // Drop the runtime slot (simulates refresh/restart): GET detail must still resolve
+        // compact_threshold against the persisted session model, not the global model.
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        let (status, detail) = send_json(&app, get_request(&format!("/api/sessions/{id}"))).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(
+            detail["compact_threshold"], expected_big,
+            "persisted session model must drive compact_threshold after slot loss: {detail}"
+        );
+
+        // The next run without an explicit model rebuilds the context with big-model.
+        let (status, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "keep big"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let log = wait_for_done_count(&state, &id, 1).await;
+        assert_eq!(
+            log.iter().rev().find(|event| event["type"] == "done").unwrap()["ok"],
+            true
+        );
+        {
+            let slot = state.slot(&id);
+            let guard = slot.ctx.lock().await;
+            let ctx = guard.as_ref().expect("context stored after run");
+            assert_eq!(ctx.model, "big-model", "persisted override restored into rebuilt context");
+        }
+        assert_eq!(big_provider.seen().len(), 2);
+
+        // Switching back to the configured default clears the persisted override.
+        let (status, body) = send_json(
+            &app,
+            post_json_request(
+                &format!("/api/sessions/{id}/messages"),
+                json!({"content": "back to default", "model": "test-model"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let log = wait_for_done_count(&state, &id, 2).await;
+        assert_eq!(
+            log.iter().rev().find(|event| event["type"] == "done").unwrap()["ok"],
+            true
+        );
+        assert!(
+            session_meta::load(&state.session_dir, &id).unwrap().model.is_none(),
+            "switching to the configured default clears the stored override"
+        );
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        let (status, detail) = send_json(&app, get_request(&format!("/api/sessions/{id}"))).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["compact_threshold"], expected_default, "{detail}");
+    }
+
+    // -----------------------------------------------------------------------
+    // BUG-20: lightweight session topology endpoint
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn session_topology_endpoint_returns_persisted_graph_with_validation() {
+        let dir = TempDir::new("api-session-topology");
+        let state = state_with(&dir, Arc::new(ScriptedProvider::new(Vec::new())));
+        let app = crate::web::router(Arc::clone(&state));
+        let id = fixed_title_session(&state, "topo-only-sess");
+
+        // Missing topology -> 200 {"topology": null}, without creating a runtime slot.
+        let (status, body) = send_json(
+            &app,
+            get_request(&format!("/api/sessions/{id}/topology")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"topology": null}));
+        assert!(
+            !state
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&id),
+            "GET topology must not create a slot"
+        );
+
+        // Persisted topology -> same shape as GET /api/sessions/{id}'s `topology` field.
+        let topology: crate::topology::SessionTopology = serde_json::from_value(json!({
+            "title": "lab",
+            "nodes": [{"id": "host:1", "label": "Host 1"}],
+            "edges": [],
+            "updated_at_ms": 1234
+        }))
+        .unwrap();
+        crate::topology::save_topology(&state.session_dir, &id, &topology).unwrap();
+        let (status, topo) = send_json(
+            &app,
+            get_request(&format!("/api/sessions/{id}/topology")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{topo}");
+        assert_eq!(topo["topology"]["title"], "lab");
+        assert_eq!(topo["topology"]["nodes"][0]["id"], "host:1");
+        let (status, detail) = send_json(&app, get_request(&format!("/api/sessions/{id}"))).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["topology"], topo["topology"]);
+
+        // Invalid id -> 400; unknown session -> 404.
+        let (status, err) = send_json(
+            &app,
+            get_request("/api/sessions/bad%20id/topology"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+        let (status, err) = send_json(
+            &app,
+            get_request("/api/sessions/no-such-session/topology"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{err}");
+        assert_eq!(err, json!({"error": "session not found"}));
+
+        // Deleted sessions answer 404.
+        let (status, body) = send_json(&app, delete_request(&format!("/api/sessions/{id}"))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, err) = send_json(
+            &app,
+            get_request(&format!("/api/sessions/{id}/topology")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{err}");
+    }
+
+    // -----------------------------------------------------------------------
+    // BUG-53: deleting a session removes its persisted tool results
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn delete_session_removes_persisted_tool_results_for_that_session_only() {
+        let dir = TempDir::new("api-delete-tool-results");
+        let state = state_with(&dir, Arc::new(ScriptedProvider::new(Vec::new())));
+        let app = crate::web::router(Arc::clone(&state));
+        let id = fixed_title_session(&state, "tool-results-del");
+        let other_id = fixed_title_session(&state, "tool-results-keep");
+
+        let results_dir = session::session_tool_results_dir(&state.session_dir, &id).unwrap();
+        let other_dir = session::session_tool_results_dir(&state.session_dir, &other_id).unwrap();
+        std::fs::create_dir_all(&results_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(results_dir.join("big-output.txt"), b"sensitive body").unwrap();
+        std::fs::write(other_dir.join("keep.txt"), b"other session").unwrap();
+
+        let (status, body) = send_json(&app, delete_request(&format!("/api/sessions/{id}"))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!results_dir.exists(), "deleted session tool results must be removed");
+        assert!(other_dir.join("keep.txt").is_file(), "other sessions' tool results stay");
+    }
+
+    /// State whose subagent transcript dir lives under the temp dir (never the real home).
+    fn state_with_transcripts(
+        dir: &TempDir,
+        transcripts: &std::path::Path,
+    ) -> (Arc<WebState>, crate::web::Router) {
+        let state = Arc::new(
+            WebState::new(
+                test_config(dir),
+                Arc::new(ScriptedProvider::new(Vec::new())),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(McpManager::empty()),
+                None,
+            )
+            .with_transcript_dir(transcripts),
+        );
+        let app = crate::web::router(Arc::clone(&state));
+        (state, app)
+    }
+
+    fn write_agent_transcript(
+        transcripts: &std::path::Path,
+        agent_id: &str,
+        session_id: Option<&str>,
+        project_id: Option<&str>,
+    ) {
+        std::fs::create_dir_all(transcripts).unwrap();
+        std::fs::write(
+            transcripts.join(format!("{agent_id}.jsonl")),
+            "{\"role\":\"user\",\"content\":\"secret tool output\"}\n",
+        )
+        .unwrap();
+        let meta = json!({
+            "agent_id": agent_id,
+            "agent_type": "explore",
+            "session_id": session_id,
+            "project_id": project_id,
+        });
+        std::fs::write(
+            transcripts.join(format!("{agent_id}.json")),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_transcript_requires_and_enforces_session_or_project_ownership() {
+        let dir = TempDir::new("api-agent-transcript-owner");
+        let transcripts = dir.path().join("agents");
+        let (state, app) = state_with_transcripts(&dir, &transcripts);
+        let mine = fixed_title_session(&state, "owner-mine");
+        let theirs = fixed_title_session(&state, "owner-theirs");
+        let project = state.projects.default_project_id().expect("default project");
+
+        write_agent_transcript(&transcripts, "a-owned-mine", Some(&mine), Some(&project));
+        write_agent_transcript(&transcripts, "a-owned-theirs", Some(&theirs), Some(&project));
+        write_agent_transcript(&transcripts, "a-project-only", None, Some(&project));
+        write_agent_transcript(&transcripts, "a-legacy", None, None);
+        std::fs::write(
+            transcripts.join("a-no-meta.jsonl"),
+            "{\"role\":\"user\",\"content\":\"hi\"}\n",
+        )
+        .unwrap();
+
+        // No ownership parameter → 400 (never serves anything without a claimed owner).
+        let (status, body) = send_json(&app, get_request("/api/agents/a-owned-mine/transcript")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "session_id or project_id is required");
+        // Blank parameters count as missing.
+        let (status, _) =
+            send_json(&app, get_request("/api/agents/a-owned-mine/transcript?session_id=%20&project_id=")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Owning session reads its transcript.
+        let (status, body) =
+            send_json(&app, get_request(&format!("/api/agents/a-owned-mine/transcript?session_id={mine}"))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["meta"]["session_id"], mine.as_str());
+        assert_eq!(body["messages"][0]["content"], "secret tool output");
+
+        // Another session of the same project is refused (indistinguishable from missing).
+        let (status, body) =
+            send_json(&app, get_request(&format!("/api/agents/a-owned-mine/transcript?session_id={theirs}"))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "transcript not found");
+        // ... even when it also names the right project: a session-owned transcript is bound
+        // to its session, not readable by every session of the project.
+        let (status, _) = send_json(
+            &app,
+            get_request(&format!("/api/agents/a-owned-mine/transcript?session_id={theirs}&project_id={project}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Project alone does not expose session-owned transcripts.
+        let (status, _) = send_json(
+            &app,
+            get_request(&format!("/api/agents/a-owned-mine/transcript?project_id={project}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Project-only transcript: readable with the project, not with an unrelated project
+        // or a non-existing project.
+        let (status, body) = send_json(
+            &app,
+            get_request(&format!("/api/agents/a-project-only/transcript?project_id={project}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, _) = send_json(
+            &app,
+            get_request("/api/agents/a-project-only/transcript?project_id=no-such-project"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Unknown session id is refused before any lookup.
+        let (status, _) = send_json(
+            &app,
+            get_request("/api/agents/a-owned-mine/transcript?session_id=no-such-session"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Legacy records without ownership are attributed to the default project: readable
+        // with the default project id (alone or together with a session), never with another
+        // project, never by a session id alone.
+        let (status, body) = send_json(
+            &app,
+            get_request(&format!("/api/agents/a-legacy/transcript?project_id={project}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["id"], "a-legacy");
+        assert_eq!(body["messages"][0]["content"], "secret tool output");
+        let (status, body) = send_json(
+            &app,
+            get_request(&format!("/api/agents/a-legacy/transcript?session_id={mine}&project_id={project}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // A session of the default project, naming a *different* (existing) project → 404.
+        let other = create_project_in(&state, "legacy-other");
+        let (status, body) = send_json(
+            &app,
+            get_request(&format!("/api/agents/a-legacy/transcript?project_id={other}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "transcript not found");
+        // Session alone (no project claim) does not reach a legacy record.
+        let (status, _) = send_json(
+            &app,
+            get_request(&format!("/api/agents/a-legacy/transcript?session_id={mine}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Transcript without any metadata file is pre-ownership data too: readable with the
+        // default project (served with `meta: null`), never by a session id alone.
+        let (status, body) = send_json(
+            &app,
+            get_request(&format!("/api/agents/a-no-meta/transcript?project_id={project}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["meta"].is_null(), "{body}");
+        assert_eq!(body["messages"][0]["content"], "hi");
+        let (status, _) = send_json(
+            &app,
+            get_request(&format!("/api/agents/a-no-meta/transcript?session_id={mine}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// Create a project directly in the store (no HTTP) and return its id.
+    fn create_project_in(state: &WebState, name: &str) -> String {
+        let project = state
+            .projects
+            .create(&crate::projects::ProjectInput {
+                name: name.to_string(),
+                description: None,
+                color: None,
+                cwd: Some(state.startup_config.cwd.display().to_string()),
+                scope: None,
+            })
+            .expect("project created");
+        project.id
+    }
+
+    #[tokio::test]
+    async fn delete_session_cascades_to_owned_transcripts_background_commands_and_usage() {
+        let dir = TempDir::new("api-delete-derived");
+        let transcripts = dir.path().join("agents");
+        let (state, app) = state_with_transcripts(&dir, &transcripts);
+        let mine = fixed_title_session(&state, "derived-mine");
+        let sibling = fixed_title_session(&state, "derived-sibling");
+        let project = state.projects.default_project_id().expect("default project");
+
+        write_agent_transcript(&transcripts, "a-del-mine", Some(&mine), Some(&project));
+        write_agent_transcript(&transcripts, "a-del-sibling", Some(&sibling), Some(&project));
+        write_agent_transcript(&transcripts, "a-del-project", None, Some(&project));
+        write_agent_transcript(&transcripts, "a-del-legacy", None, None);
+
+        // Usage ledger entries for both sessions.
+        let record = |session: &str, tokens: i64| {
+            let meta = crate::usage::UsageMeta {
+                store: Arc::clone(&state.usage),
+                source: crate::usage::UsageSource::ChatMain,
+                actor_id: None,
+                project_id: Some(project.clone()),
+                project_name: None,
+                session_id: Some(session.to_string()),
+                session_title: None,
+                run_id: None,
+                agent_id: Some("main".into()),
+                agent_type: Some("main".into()),
+                parent_agent_id: None,
+                task_id: None,
+                turn: Some(1),
+                requested_model: "test-model".into(),
+                provider_hint: None,
+            };
+            state.usage.record(&meta, "test-model", "test", &crate::core::events::UsageTotals {
+                input_tokens: tokens,
+                output_tokens: 1,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            });
+        };
+        record(&mine, 11);
+        record(&sibling, 22);
+        state.usage.flush();
+
+        let (status, body) = send_json(&app, delete_request(&format!("/api/sessions/{mine}"))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Only this session's transcript is gone; sibling, project-only and legacy remain.
+        assert!(!transcripts.join("a-del-mine.jsonl").exists());
+        assert!(!transcripts.join("a-del-mine.json").exists());
+        assert!(transcripts.join("a-del-sibling.jsonl").is_file());
+        assert!(transcripts.join("a-del-project.jsonl").is_file());
+        assert!(transcripts.join("a-del-legacy.jsonl").is_file());
+
+        // Its usage records are gone; the sibling's survive.
+        state.usage.flush();
+        let remaining = state.usage.query_all(&crate::usage::UsageFilter::default());
+        let sessions: Vec<_> = remaining.iter().filter_map(|r| r.session_id.clone()).collect();
+        assert_eq!(sessions, vec![sibling.as_str()], "{remaining:?}");
+        let on_disk = std::fs::read_to_string(state.usage.path()).unwrap();
+        assert!(!on_disk.contains(&mine), "{on_disk}");
+        assert!(on_disk.contains(&sibling), "{on_disk}");
     }
 }

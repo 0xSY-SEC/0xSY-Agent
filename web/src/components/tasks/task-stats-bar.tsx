@@ -79,14 +79,16 @@ export function TaskStatsBar({ tasks }: { tasks: TaskItem[] }) {
       {cards.map((card) => {
         const Icon = card.icon;
         return (
-          <Card key={card.key} className="gap-0 rounded-xl py-0 shadow-xs" data-testid={`tasks-stat-card-${card.key}`}>
-            <div className="flex items-center justify-between gap-2 px-4 pt-3.5">
+          <Card key={card.key} className="gap-0 py-0 shadow-xs" data-testid={`tasks-stat-card-${card.key}`}>
+            <div className="flex items-center justify-between gap-2 px-4 pt-4">
               <span className="truncate text-xs font-medium text-muted-foreground">{card.label}</span>
-              <span className={`flex size-7 shrink-0 items-center justify-center rounded-lg border ${card.iconClass}`}>
-                <Icon className="size-3.5" aria-hidden="true" />
+              <span
+                className={`flex size-icon-lg shrink-0 items-center justify-center rounded-sm border ${card.iconClass}`}
+              >
+                <Icon className="size-icon" aria-hidden="true" />
               </span>
             </div>
-            <div className="px-4 pb-3.5">
+            <div className="px-4 pb-4">
               <div
                 className={`text-2xl font-semibold tabular-nums tracking-tight ${card.valueClass}`}
                 data-testid={`tasks-stat-${card.key}`}

@@ -1,10 +1,65 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 
+/*
+ * 设计变量（结构化档位）
+ * ---------------------------------------------------------------------------
+ * 尺寸（4/8 栅格）：
+ *   - 图标 / 头像容器：16 / 24 / 32 / 40（icon / icon-md / icon-lg / icon-xl；avatar-sm / md / lg）
+ *   - 控件高度：24 / 32 / 40 / 48（control-xs / control-sm / control / control-lg）
+ * 间距：只使用 4px 倍数（Tailwind 默认 1 单位 = 4px，对应 --space-1..16）。
+ *   - 禁用 0.5 / 1.5 / 2.5 / 3.5 等半档；按最近的 4px 档归位，平局向上：
+ *     2→4、6→8、10→12、14→16。
+ * 圆角：4 / 8 / 12 / 16 / 24（inline / control / nested / card / overlay；胶囊与头像 full）。
+ *   - 控件 8，嵌套 12，卡片 16，弹层与大容器 24；
+ *   - 嵌套同心：内圆角 = max(0, 外圆角 - 内边距)
+ *     例：外层 16 + 内边距 8 → 内层 8；外层 16 + 内边距 4 → 内层 12；
+ *         外层 24 + 内边距 8 → 内层 16；外层 24 + 内边距 16 → 内层 8。
+ * 对齐：同级元素共用左对齐线；行内图标与多行文字首行垂直居中
+ *   （父容器 flex items-start，图标 size-icon shrink-0 icon-first-line；单行用 items-center）。
+ * 结构原则：通过档位与对齐提升秩序感，不新增渐变、玻璃、模糊、3D 或装饰性阴影。
+ */
+
 @custom-variant dark (&:is(.dark *));
 
 :root {
-  --radius: 0.625rem;
+  /* 尺寸 token：4/8 栅格 */
+  --size-16: 16px;
+  --size-24: 24px;
+  --size-32: 32px;
+  --size-40: 40px;
+  --size-48: 48px;
+  /* 语义尺寸：图标 / 头像容器 16/24/32/40；控件高度 24/32/40/48 */
+  --size-icon: var(--size-16);
+  --size-icon-md: var(--size-24);
+  --size-icon-lg: var(--size-32);
+  --size-icon-xl: var(--size-40);
+  --size-control-xs: var(--size-24);
+  --size-control-sm: var(--size-32);
+  --size-control: var(--size-40);
+  --size-control-lg: var(--size-48);
+  --size-avatar-sm: var(--size-24);
+  --size-avatar-md: var(--size-32);
+  --size-avatar-lg: var(--size-40);
+  /* 间距：4px 栅格（与 Tailwind 默认 1 单位 = 4px 一致） */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+  /* 圆角档位：4/8/12/16/24 + full */
+  --radius-inline: 4px;
+  --radius-control: 8px;
+  --radius-nested: 12px;
+  --radius-card: 16px;
+  --radius-overlay: 24px;
+  --radius-full: 9999px;
+  --radius: var(--radius-card);
   --background: oklch(0.97 0 0);
   --foreground: oklch(0.145 0 0);
   --card: oklch(1 0 0);
@@ -182,13 +237,25 @@
   --color-soft-red: var(--soft-red);
   --color-soft-green: var(--soft-green);
   --color-oxsy-amber: var(--oxsy-amber);
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
-  --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
-  --radius-2xl: calc(var(--radius) + 8px);
-  --radius-3xl: calc(var(--radius) + 12px);
-  --radius-4xl: calc(var(--radius) + 16px);
+  /* 尺寸 token -> Tailwind 具名 spacing（生成 size-*、h-*、w-*、p-*、gap-* 等工具类） */
+  --spacing-icon: var(--size-icon);
+  --spacing-icon-md: var(--size-icon-md);
+  --spacing-icon-lg: var(--size-icon-lg);
+  --spacing-icon-xl: var(--size-icon-xl);
+  --spacing-control-xs: var(--size-control-xs);
+  --spacing-control-sm: var(--size-control-sm);
+  --spacing-control: var(--size-control);
+  --spacing-control-lg: var(--size-control-lg);
+  --spacing-avatar-sm: var(--size-avatar-sm);
+  --spacing-avatar-md: var(--size-avatar-md);
+  --spacing-avatar-lg: var(--size-avatar-lg);
+  /* 圆角命名空间重映射到 4/8/12/16/24 档位 */
+  --radius-xs: var(--radius-inline);
+  --radius-sm: var(--radius-control);
+  --radius-md: var(--radius-nested);
+  --radius-lg: var(--radius-card);
+  --radius-xl: var(--radius-overlay);
+  --radius-2xl: var(--radius-overlay);
 }
 
 @layer base {
@@ -225,6 +292,20 @@
 }
 
 @layer utilities {
+  /*
+   * 行内图标与多行文字首行垂直居中：
+   * 父容器使用 flex items-start，图标使用 size-icon shrink-0 icon-first-line；
+   * 单行场景直接用 items-center，不需要此工具类。
+   * icon-first-line-md 对应 24px 图标（size-icon-md）。
+   */
+  .icon-first-line {
+    margin-block-start: max(0px, calc((1lh - var(--size-icon)) / 2));
+  }
+
+  .icon-first-line-md {
+    margin-block-start: max(0px, calc((1lh - var(--size-icon-md)) / 2));
+  }
+
   .scrollbar-thin {
     scrollbar-width: thin;
     scrollbar-color: color-mix(in oklab, var(--foreground) 18%, transparent) transparent;
@@ -250,7 +331,7 @@
   .glass-panel {
     background-color: var(--glass-panel-bg);
     border: 1px solid var(--glass-panel-border);
-    border-radius: 18px;
+    border-radius: var(--radius-card);
     box-shadow: var(--glass-panel-shadow);
     @apply backdrop-blur-2xl backdrop-saturate-150;
   }
@@ -260,7 +341,7 @@
     background-color: var(--glass-bg);
     background-image: linear-gradient(135deg, var(--glass-highlight), transparent 58%);
     border: 1px solid var(--glass-border);
-    border-radius: 18px;
+    border-radius: var(--radius-card);
     box-shadow: var(--glass-shadow);
     @apply backdrop-blur-lg backdrop-saturate-150;
   }
@@ -526,7 +607,7 @@
 }
 
 .chat-prose code:not(pre code) {
-  border-radius: 4px;
+  border-radius: var(--radius-inline);
   padding: 1px 3.5px;
   font-family: var(--font-mono);
   font-size: 0.88em;

@@ -25,9 +25,9 @@ export function NavMain({ pathname, onNavigate }: { pathname: string; onNavigate
     <Collapsible open={iconCollapsed ? true : open} onOpenChange={setOpen} className="group/collapsible">
       <SidebarGroup>
         <SidebarGroupLabel asChild>
-          <CollapsibleTrigger className="w-full hover:bg-sidebar-accent hover:text-sidebar-foreground">
+          <CollapsibleTrigger className="w-full justify-between gap-2 hover:bg-sidebar-accent hover:text-sidebar-foreground">
             <span>工作台</span>
-            <ChevronDown className="ml-auto transition-transform duration-200 group-data-[state=open]/collapsible:rotate-180" />
+            <ChevronDown className="transition-transform duration-200 group-data-[state=open]/collapsible:rotate-180" />
           </CollapsibleTrigger>
         </SidebarGroupLabel>
         <CollapsibleContent>

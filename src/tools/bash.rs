@@ -14,6 +14,7 @@
 //!   case-insensitive, e.g. `ANTHROPIC_API_KEY`) are stripped from the child environment
 //!   (both Unix and Windows). Setting `OXSY_BASH_KEEP_ENV=1` disables the filter.
 
+use crate::permissions::PermissionDecision;
 use crate::tasks::{self, TaskState, TaskStatus};
 use crate::tools::contract::{Tool, ToolContext, ToolError, ToolResult};
 use crate::traffic::proxy::{ShellTraffic, TrafficProxy, apply_proxy_env};
@@ -170,6 +171,47 @@ impl Tool for BashTool {
         input.get("command").and_then(serde_json::Value::as_str).map(str::to_string)
     }
 
+    fn check_permissions(
+        &self,
+        input: &serde_json::Value,
+        ctx: &ToolContext,
+    ) -> PermissionDecision {
+        match self.src_redline(input, ctx) {
+            Some(reason) => PermissionDecision::Ask(reason),
+            None => PermissionDecision::Allow,
+        }
+    }
+
+    fn src_redline(
+        &self,
+        input: &serde_json::Value,
+        ctx: &ToolContext,
+    ) -> Option<String> {
+        if !ctx.engagement_mode().is_src() {
+            return None;
+        }
+        let command = input.get("command").and_then(serde_json::Value::as_str)?;
+        src_write_reason(command).map(|reason| {
+            format!(
+                "SRC mode non-destructive policy: bash write-type command requires confirmation ({reason})"
+            )
+        })
+    }
+
+    fn risk_assessment(
+        &self,
+        input: &serde_json::Value,
+        ctx: &ToolContext,
+    ) -> Option<crate::tools::risk::RiskHit> {
+        let command = input.get("command").and_then(serde_json::Value::as_str)?;
+        let home = std::env::var("HOME")
+            .ok()
+            .or_else(|| std::env::var("USERPROFILE").ok())
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute());
+        crate::tools::risk::assess_bash_command(command, &ctx.cwd, home.as_deref()).max().cloned()
+    }
+
     async fn call(&self, input: serde_json::Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
         let parsed: BashInput = serde_json::from_value(input)
             .map_err(|e| ToolError::new(format!("invalid input for bash: {e}")))?;
@@ -212,17 +254,189 @@ impl Tool for BashTool {
     }
 }
 
-/// Build the per-command shell traffic capture handle from the tool context. `None` when the
-/// context has no traffic store (CLI) or capture is disabled, so proxy startup is skipped.
+/// Build the per-command shell traffic capture handle from the tool context.
+///
+/// When project scope is enforced, a local scope-enforcing proxy is ALWAYS provided even
+/// when traffic capture is disabled or `ctx.traffic` is `None` (CLI / standalone contexts):
+/// without it, schemeless or variable-built URLs (`curl "$H"`) would bypass scope entirely
+/// (BUG-07). In that scope-only case exchanges are not recorded into a store. When scope is
+/// not enforced, returns `None` if capture is disabled (historical behavior).
 pub(crate) fn shell_traffic_from_ctx(ctx: &ToolContext) -> Option<ShellTraffic> {
-    let store = ctx.traffic.as_ref()?;
-    ShellTraffic::from_store_with_scope(
-        Arc::clone(store),
-        ctx.caller_id.as_deref(),
-        ctx.session_id.as_deref(),
-        ctx.project_id.as_deref(),
-        ctx.scope(),
-    )
+    let enforced_scope = ctx.scope().filter(|s| s.is_enforced());
+    if let Some(store) = ctx.traffic.as_ref()
+        && let Some(handle) = ShellTraffic::from_store_with_scope(
+            Arc::clone(store),
+            ctx.caller_id.as_deref(),
+            ctx.session_id.as_deref(),
+            ctx.project_id.as_deref(),
+            ctx.scope(),
+        )
+    {
+        return Some(handle);
+    }
+    enforced_scope.map(|scope| {
+        ShellTraffic::from_scope(
+            scope,
+            ctx.caller_id.as_deref(),
+            ctx.session_id.as_deref(),
+            ctx.project_id.as_deref(),
+        )
+    })
+}
+
+/// Whether a shell traffic handle carries an enforced project scope (proxy startup must
+/// then fail closed rather than silently running the command unproxied).
+pub(crate) fn scope_proxy_required(traffic: Option<&ShellTraffic>) -> bool {
+    traffic
+        .and_then(|t| t.config.scope.as_ref())
+        .is_some_and(|s| s.is_enforced())
+}
+
+/// Static SRC non-destructive policy helper: returns a short reason when `command` contains
+/// a network write-type invocation (`curl` POST/PUT/DELETE/PATCH or data/upload flags without
+/// a safe method override, `wget --post-*`/`--method`, HTTPie write method). Used by both
+/// `BashTool::check_permissions` and `PermissionChecker`'s SRC gate so write commands require
+/// explicit confirmation rather than running silently (BUG-32).
+pub(crate) fn src_write_reason(command: &str) -> Option<String> {
+    use crate::traffic::replay::is_safe_probe_method;
+
+    let tokens = crate::scope::tokenize_bash_words(command);
+    for seg in tokens.split(|t| t == "\u{1}") {
+        if seg.is_empty() {
+            continue;
+        }
+        if let Some(first) = crate::scope::bash_tool_basename(&seg[0])
+            && matches!(first.as_str(), "echo" | "printf")
+        {
+            continue;
+        }
+        for (idx, word) in seg.iter().enumerate() {
+            let Some(base) = crate::scope::bash_tool_basename(word) else { continue };
+            match base.as_str() {
+                "curl" => {
+                    let mut method: Option<String> = None;
+                    let mut has_data = false;
+                    let mut has_upload_or_form = false;
+                    let mut force_get = false;
+                    let args = &seg[idx + 1..];
+                    let mut i = 0;
+                    while i < args.len() {
+                        let a = args[i].as_str();
+                        match a {
+                            "-G" | "--get" => force_get = true,
+                            "-X" | "--request" => {
+                                if let Some(m) = args.get(i + 1) {
+                                    method = Some(m.trim().to_ascii_uppercase());
+                                    i += 1;
+                                }
+                            }
+                            "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii"
+                            | "--data-urlencode" => {
+                                has_data = true;
+                                i += 1;
+                            }
+                            "-F" | "--form" | "--form-string" | "-T" | "--upload-file" => {
+                                has_upload_or_form = true;
+                                i += 1;
+                            }
+                            _ => {
+                                if let Some(v) = a.strip_prefix("--request=") {
+                                    method = Some(v.trim().to_ascii_uppercase());
+                                } else if let Some(v) = a.strip_prefix("-X")
+                                    && !v.is_empty()
+                                {
+                                    method = Some(v.trim().to_ascii_uppercase());
+                                } else if a.starts_with("--data") && a.contains('=') {
+                                    has_data = true;
+                                } else if a.starts_with("-d") && !a.starts_with("--") && a.len() > 2 {
+                                    has_data = true;
+                                } else if (a.starts_with("-F") && !a.starts_with("--") && a.len() > 2)
+                                    || a.starts_with("--form=")
+                                    || a.starts_with("--form-string=")
+                                {
+                                    has_upload_or_form = true;
+                                } else if (a.starts_with("-T") && !a.starts_with("--") && a.len() > 2)
+                                    || a.starts_with("--upload-file=")
+                                {
+                                    has_upload_or_form = true;
+                                }
+                            }
+                        }
+                        i += 1;
+                    }
+                    let effective = method.unwrap_or_else(|| {
+                        if has_upload_or_form {
+                            "PUT".to_string()
+                        } else if has_data && !force_get {
+                            "POST".to_string()
+                        } else {
+                            "GET".to_string()
+                        }
+                    });
+                    if !is_safe_probe_method(&effective) {
+                        return Some(format!("curl request uses write method/payload `{effective}`"));
+                    }
+                    break;
+                }
+                "wget" => {
+                    let mut method: Option<String> = None;
+                    let mut has_post = false;
+                    let args = &seg[idx + 1..];
+                    let mut i = 0;
+                    while i < args.len() {
+                        let a = args[i].as_str();
+                        match a {
+                            "--method" => {
+                                if let Some(m) = args.get(i + 1) {
+                                    method = Some(m.trim().to_ascii_uppercase());
+                                    i += 1;
+                                }
+                            }
+                            "--post-data" | "--post-file" | "--body-data" | "--body-file" => {
+                                has_post = true;
+                                i += 1;
+                            }
+                            _ => {
+                                if let Some(v) = a.strip_prefix("--method=") {
+                                    method = Some(v.trim().to_ascii_uppercase());
+                                }
+                                if a.starts_with("--post-data=")
+                                    || a.starts_with("--post-file=")
+                                    || a.starts_with("--body-data=")
+                                    || a.starts_with("--body-file=")
+                                {
+                                    has_post = true;
+                                }
+                            }
+                        }
+                        i += 1;
+                    }
+                    let effective = method
+                        .unwrap_or_else(|| if has_post { "POST".into() } else { "GET".into() });
+                    if !is_safe_probe_method(&effective) {
+                        return Some(format!("wget request uses write method/payload `{effective}`"));
+                    }
+                    break;
+                }
+                "http" | "https" | "xh" => {
+                    // HTTPie: `http [METHOD] URL [key=value ...]` — first positional is METHOD or URL.
+                    for a in &seg[idx + 1..] {
+                        if a.starts_with('-') {
+                            continue;
+                        }
+                        let up = a.trim().to_ascii_uppercase();
+                        if matches!(up.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+                            return Some(format!("HTTPie request method `{up}`"));
+                        }
+                        break;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 /// Launch `command` in its own process group in the background, redirecting stdout and stderr
@@ -255,9 +469,19 @@ async fn run_bash_background(parsed: &BashInput, ctx: &ToolContext) -> Result<To
 
     let cwd = ctx.cwd.clone();
     let shell_traffic = shell_traffic_from_ctx(ctx);
-    // Best-effort: a proxy start failure never blocks the original command (no env injection).
+    // Scope-enforced proxy must start (fail closed); capture-only proxy failure is best-effort.
     let proxy = match &shell_traffic {
-        Some(t) => t.start_proxy().await,
+        Some(t) => match t.start_proxy().await {
+            Some(p) => Some(p),
+            None if scope_proxy_required(shell_traffic.as_ref()) => {
+                let _ = std::fs::remove_file(&log_path);
+                return Ok(ToolResult::error(
+                    "blocked by project scope: scope-enforcing proxy failed to start; refusing to run command unproxied",
+                )
+                .with_summary("bash: scope proxy unavailable"));
+            }
+            None => None,
+        },
         None => None,
     };
     let mut cmd = build_command(&parsed.command, &cwd, &log_file, proxy.as_ref())?;
@@ -393,10 +617,19 @@ async fn run_bash(
         ToolError::new(format!("failed to create output file {}: {e}", output_path.display()))
     })?;
 
-    // Per-command local capture proxy: bind 127.0.0.1:0 and inject HTTP(S)_PROXY for this
-    // child only. Failure to start is silent and never blocks the original command.
+    // Per-command local capture/scope proxy: bind 127.0.0.1:0 and inject HTTP(S)_PROXY for
+    // this child only. When scope is enforced the proxy is mandatory (fail closed on start
+    // failure); otherwise startup failure is silent and never blocks the original command.
     let proxy = match shell_traffic {
-        Some(t) => t.start_proxy().await,
+        Some(t) => match t.start_proxy().await {
+            Some(p) => Some(p),
+            None if scope_proxy_required(Some(t)) => {
+                return Err(ToolError::new(
+                    "blocked by project scope: scope-enforcing proxy failed to start; refusing to run command unproxied",
+                ));
+            }
+            None => None,
+        },
         None => None,
     };
     let mut cmd = match build_command(command, cwd, &out_file, proxy.as_ref()) {
@@ -1200,12 +1433,13 @@ mod tests {
         assert!(!ok.is_error, "{}", ok.content);
         assert!(ok.content.contains("https://allowed.example/a"), "{}", ok.content);
 
-        // --noproxy argument values are not treated as outbound targets.
-        let ok = BashTool::new()
+        // `--noproxy` would bypass the scope proxy, so it is rejected when scope is enforced
+        // (BUG-07).
+        let denied = BashTool::new()
             .call(json!({"command": "echo --noproxy https://evil.example"}), &ctx)
             .await
             .unwrap();
-        assert!(!ok.is_error, "{}", ok.content);
+        assert!(denied.is_error, "{}", denied.content);
 
         // The capture proxy handle built from the tool context carries the same scope.
         let store = Arc::new(crate::traffic::TrafficStore::new(crate::traffic::TrafficConfig::default()));

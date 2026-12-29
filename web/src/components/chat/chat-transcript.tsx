@@ -1,6 +1,6 @@
 "use client";
 
-import { CircleAlert, CircleStop, GitBranch, Pencil, RotateCcw } from "lucide-react";
+import { AlertTriangle, CircleAlert, CircleStop, GitBranch, Info, Pencil, RotateCcw } from "lucide-react";
 import * as React from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useElapsedSeconds } from "@/hooks/use-ticker";
@@ -33,7 +33,7 @@ function userStatusBadge(item: UserItem): { label: string; className: string } |
         className: "text-amber-600 dark:text-amber-400",
       };
     case "delivered":
-      return { label: item.queuedDelivery ? "已送达" : "已发送", className: "text-muted-foreground/70" };
+      return { label: item.queuedDelivery ? "已送达" : "已发送", className: "text-muted-foreground" };
     case "failed":
       return { label: "发送失败", className: "text-soft-red" };
     default:
@@ -44,7 +44,7 @@ function userStatusBadge(item: UserItem): { label: string; className: string } |
 function ThinkingRow({ startedAt }: { startedAt?: number | null }) {
   const elapsedSeconds = useElapsedSeconds(startedAt, true);
   return (
-    <div className="oxsy-live-enter flex items-center gap-2.5 px-0.5 py-1" role="status" aria-live="polite">
+    <div className="oxsy-live-enter flex items-center gap-3 px-1 py-1" role="status" aria-live="polite">
       <LoadingOrb size={20} />
       <ShimmerLabel active className="text-xs font-medium">
         正在思考
@@ -91,10 +91,10 @@ function buildBlocks(items: TimelineItem[]): TranscriptBlock[] {
 }
 
 const actionButtonClass =
-  "inline-flex size-6 items-center justify-center rounded-md text-muted-foreground/70 transition-colors hover:bg-accent hover:text-foreground focus-visible:bg-accent focus-visible:text-foreground focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40";
+  "inline-flex size-control-xs items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:bg-accent focus-visible:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40";
 
 const hoverActionsClass =
-  "opacity-0 transition-opacity duration-150 ease-out focus-within:opacity-100 group-hover/msg:opacity-100 [@media(hover:none)]:opacity-75";
+  "opacity-0 transition-opacity duration-150 ease-out motion-reduce:transition-none focus-within:opacity-100 group-hover/msg:opacity-100 [@media(hover:none)]:opacity-100";
 
 const UserMessageBlock = React.memo(function UserMessageBlock({
   item,
@@ -138,7 +138,7 @@ const UserMessageBlock = React.memo(function UserMessageBlock({
               <img
                 src={src}
                 alt="用户图片"
-                className="max-h-40 w-auto max-w-[220px] rounded-md border object-cover shadow-xs transition-opacity hover:opacity-90"
+                className="max-h-40 w-auto max-w-55 rounded-md border object-cover shadow-xs transition-opacity hover:opacity-90"
               />
             </button>
           ))}
@@ -147,7 +147,7 @@ const UserMessageBlock = React.memo(function UserMessageBlock({
       {hasText ? (
         <div
           className={cn(
-            "oxsy-user-bubble max-w-[88%] rounded-[24px_4px_24px_24px] bg-chat-user-bg px-4 py-2.5 text-[13.5px] leading-[1.6] break-words whitespace-pre-wrap text-chat-user-fg sm:max-w-[80%]",
+            "oxsy-user-bubble max-w-[88%] rounded-tl-xl rounded-tr-xs rounded-br-xl rounded-bl-xl bg-chat-user-bg px-4 py-3 text-[13.5px] leading-[1.6] break-words whitespace-pre-wrap text-chat-user-fg sm:max-w-[80%]",
             animateEntry && "oxsy-user-sheen",
           )}
           data-testid="user-message"
@@ -168,7 +168,7 @@ const UserMessageBlock = React.memo(function UserMessageBlock({
         </span>
       ) : null}
       {showActions ? (
-        <div className={cn("flex items-center gap-0.5 pr-1", hoverActionsClass)}>
+        <div className={cn("flex items-center gap-1 pr-1", hoverActionsClass)}>
           {onEditResend ? (
             <button
               type="button"
@@ -179,7 +179,7 @@ const UserMessageBlock = React.memo(function UserMessageBlock({
               data-testid="edit-resend-button"
               className={actionButtonClass}
             >
-              <Pencil className="size-3.5" aria-hidden="true" />
+              <Pencil className="size-icon" aria-hidden="true" />
             </button>
           ) : null}
           {onRetry ? (
@@ -192,7 +192,7 @@ const UserMessageBlock = React.memo(function UserMessageBlock({
               data-testid="retry-message-button"
               className={actionButtonClass}
             >
-              <RotateCcw className="size-3.5" aria-hidden="true" />
+              <RotateCcw className="size-icon" aria-hidden="true" />
             </button>
           ) : null}
         </div>
@@ -226,7 +226,7 @@ const AssistantTextBlock = React.memo(function AssistantTextBlock({
         <Markdown text={item.text} streaming={isStreaming} />
       </div>
       {!isStreaming ? (
-        <div className={cn("-ml-1 flex items-center gap-0.5", hoverActionsClass)}>
+        <div className={cn("-ml-1 flex items-center gap-1 [&_button]:text-muted-foreground", hoverActionsClass)}>
           <CopyIconButton text={item.text} label="复制回答" />
           {onFork ? (
             <button
@@ -238,7 +238,7 @@ const AssistantTextBlock = React.memo(function AssistantTextBlock({
               data-testid="fork-message-button"
               className={actionButtonClass}
             >
-              <GitBranch className="size-3.5" aria-hidden="true" />
+              <GitBranch className="size-icon" aria-hidden="true" />
             </button>
           ) : null}
         </div>
@@ -248,11 +248,30 @@ const AssistantTextBlock = React.memo(function AssistantTextBlock({
 });
 
 const NoticeBlock = React.memo(function NoticeBlock({ item }: { item: NoticeItem }) {
+  const Icon =
+    item.severity === "warning"
+      ? AlertTriangle
+      : item.severity === "error"
+        ? CircleAlert
+        : item.severity === "info"
+          ? Info
+          : CircleStop;
+  const tone =
+    item.severity === "warning"
+      ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+      : item.severity === "error"
+        ? "border-soft-red/30 bg-soft-red/10 text-soft-red"
+        : "border-border/60 bg-muted/40 text-muted-foreground";
   return (
     <div className="flex justify-center">
-      <span className="inline-flex items-center gap-1.5 rounded-full border border-border/60 bg-muted/40 px-3 py-1 text-xs text-muted-foreground">
-        <CircleStop className="size-3.5" aria-hidden="true" />
-        {item.text}
+      <span
+        title={item.tooltip}
+        data-severity={item.severity ?? "neutral"}
+        data-testid={item.severity ? "chat-anomaly-notice" : undefined}
+        className={cn("inline-flex max-w-full items-center gap-2 rounded-full border px-3 py-1 text-xs", tone)}
+      >
+        <Icon className="size-icon shrink-0" aria-hidden="true" />
+        <span className="min-w-0 break-words">{item.text}</span>
       </span>
     </div>
   );
@@ -260,8 +279,8 @@ const NoticeBlock = React.memo(function NoticeBlock({ item }: { item: NoticeItem
 
 const ErrorBlock = React.memo(function ErrorBlock({ item }: { item: ErrorItem }) {
   return (
-    <div className="flex items-start gap-2.5 px-1">
-      <CircleAlert className="mt-0.5 size-4 shrink-0 text-soft-red" aria-hidden="true" />
+    <div className="flex items-start gap-3">
+      <CircleAlert className="size-icon shrink-0 icon-first-line text-soft-red" aria-hidden="true" />
       <div className="min-w-0 flex-1 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-soft-red">
         {item.text}
       </div>
@@ -444,7 +463,7 @@ export const ChatTranscript = React.memo(function ChatTranscript({
               src={lightboxSrc}
               alt="用户图片大图"
               data-testid="image-lightbox-img"
-              className="max-h-[75vh] w-full rounded-md border bg-muted/20 object-contain"
+              className="max-h-[75vh] w-full border bg-muted/20 object-contain"
             />
           ) : null}
         </DialogContent>

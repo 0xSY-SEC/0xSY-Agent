@@ -46,8 +46,8 @@ export function AppSidebar() {
           <SidebarMenuItem>
             <SidebarMenuButton size="lg" asChild tooltip="0xSY Agent">
               <AppLink href="/" onClick={handleNavigate} title="0xSY Agent">
-                <div className="flex aspect-square size-8 items-center justify-center rounded-lg bg-sidebar-primary text-sidebar-primary-foreground">
-                  <BrandMark className="size-5" />
+                <div className="flex aspect-square size-icon-lg items-center justify-center rounded-sm bg-sidebar-primary text-sidebar-primary-foreground">
+                  <BrandMark className="size-icon" />
                 </div>
                 <div className="grid min-w-0 flex-1 text-left text-sm leading-tight">
                   <span className="truncate font-semibold tracking-tight">0xSY Agent</span>

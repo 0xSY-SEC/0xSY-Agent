@@ -24,7 +24,7 @@ export function EngagementModeBadge({
     <Badge
       variant="outline"
       className={cn(
-        "h-5 gap-1 rounded-md px-2 text-[10px] font-normal",
+        "h-control-xs gap-1 rounded-full px-2 text-[10px] font-normal",
         engagementModeBadgeClass(normalized),
         className,
       )}

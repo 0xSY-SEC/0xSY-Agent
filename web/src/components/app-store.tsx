@@ -10,6 +10,7 @@ import {
   listProjects,
   listSessions,
 } from "@/lib/api";
+import { CONFIG_SAVED_EVENT } from "@/lib/config-api";
 import {
   ENGAGEMENT_MODES,
   normalizeEngagementMode,
@@ -40,6 +41,7 @@ import type {
   SessionSummary,
   UpdateProjectInput,
 } from "@/lib/types";
+import { errorMessage } from "@/lib/utils";
 
 export interface SetActiveProjectOptions {
   /** Mirror the selection into `?project=` via history.replaceState (default true). */
@@ -59,6 +61,10 @@ interface AppStoreValue {
   sessionsLoading: boolean;
   /** Non-null when the backend could not be reached. */
   error: string | null;
+  /** True when the latest `/api/meta` fetch failed (even if an older `meta` snapshot is kept). */
+  metaError: boolean;
+  /** Error detail from the latest failed `/api/meta` fetch. */
+  metaErrorDetail: string | null;
   refreshMeta: () => Promise<Meta | null>;
   refreshSessions: () => Promise<SessionSummary[] | null>;
   refreshProjects: () => Promise<ProjectSummary[] | null>;
@@ -122,6 +128,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   const [projectsLoading, setProjectsLoading] = React.useState(false);
   const [sessionsLoading, setSessionsLoading] = React.useState(false);
   const [metaError, setMetaError] = React.useState(false);
+  const [metaErrorDetail, setMetaErrorDetail] = React.useState<string | null>(null);
   const [sessionsError, setSessionsError] = React.useState(false);
   const [projectsError, setProjectsError] = React.useState(false);
   const [activeChatSessionId, setActiveChatSessionId] = React.useState<string | null>(null);
@@ -136,6 +143,16 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   const metaSeqRef = React.useRef(0);
   const sessionsSeqRef = React.useRef(0);
   const projectsSeqRef = React.useRef(0);
+  // Latest in-flight request per resource. A superseded caller awaits the newest request and
+  // receives its result instead of `null` (callers such as `load` treat `null` as a real
+  // connection failure). The newest request still wins, so stale responses never overwrite state.
+  const metaRequestRef = React.useRef<{ seq: number; promise: Promise<Meta | null> } | null>(null);
+  const projectsRequestRef = React.useRef<{ seq: number; promise: Promise<ProjectSummary[] | null> } | null>(null);
+  const sessionsRequestRef = React.useRef<{
+    seq: number;
+    projectId: string;
+    promise: Promise<SessionSummary[] | null>;
+  } | null>(null);
   const activeProjectIdRef = React.useRef<string | null>(null);
   const projectsRef = React.useRef<ProjectSummary[]>([]);
   projectsRef.current = projects;
@@ -221,34 +238,56 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
   const refreshMeta = React.useCallback(async (): Promise<Meta | null> => {
     const seq = ++metaSeqRef.current;
-    try {
-      const next = await getMeta();
-      if (seq !== metaSeqRef.current) return null;
-      applyMeta(next);
-      setMetaError(false);
-      return next;
-    } catch {
-      if (seq === metaSeqRef.current) setMetaError(true);
-      return null;
-    }
+    const run = async (): Promise<Meta | null> => {
+      const joinLatest = (): Promise<Meta | null> => {
+        const latest = metaRequestRef.current;
+        return latest && latest.seq > seq ? latest.promise : Promise.resolve(null);
+      };
+      try {
+        const next = await getMeta();
+        if (seq !== metaSeqRef.current) return joinLatest();
+        applyMeta(next);
+        setMetaError(false);
+        setMetaErrorDetail(null);
+        return next;
+      } catch (err) {
+        if (seq !== metaSeqRef.current) return joinLatest();
+        setMetaError(true);
+        setMetaErrorDetail(errorMessage(err));
+        return null;
+      }
+    };
+    const promise = run();
+    metaRequestRef.current = { seq, promise };
+    return promise;
   }, [applyMeta]);
 
   const refreshProjects = React.useCallback(async (): Promise<ProjectSummary[] | null> => {
     const seq = ++projectsSeqRef.current;
     setProjectsLoading(true);
-    try {
-      const next = await listProjects();
-      if (seq !== projectsSeqRef.current) return null;
-      projectsLoadedRef.current = true;
-      setProjects(next);
-      setProjectsError(false);
-      return next;
-    } catch {
-      if (seq === projectsSeqRef.current) setProjectsError(true);
-      return null;
-    } finally {
-      if (seq === projectsSeqRef.current) setProjectsLoading(false);
-    }
+    const run = async (): Promise<ProjectSummary[] | null> => {
+      const joinLatest = (): Promise<ProjectSummary[] | null> => {
+        const latest = projectsRequestRef.current;
+        return latest && latest.seq > seq ? latest.promise : Promise.resolve(null);
+      };
+      try {
+        const next = await listProjects();
+        if (seq !== projectsSeqRef.current) return joinLatest();
+        projectsLoadedRef.current = true;
+        setProjects(next);
+        setProjectsError(false);
+        return next;
+      } catch {
+        if (seq !== projectsSeqRef.current) return joinLatest();
+        setProjectsError(true);
+        return null;
+      } finally {
+        if (seq === projectsSeqRef.current) setProjectsLoading(false);
+      }
+    };
+    const promise = run();
+    projectsRequestRef.current = { seq, promise };
+    return promise;
   }, []);
 
   const refreshSessions = React.useCallback(async (): Promise<SessionSummary[] | null> => {
@@ -261,27 +300,45 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       return [];
     }
     setSessionsLoading(true);
-    try {
-      const next = await listSessions(projectId);
-      if (seq !== sessionsSeqRef.current || activeProjectIdRef.current !== projectId) return null;
-      setSessions(next);
-      // Keep the project card's session count in sync with the sidebar immediately (session
-      // create/delete/fork), even before the user revisits `/projects/`.
-      setProjects((prev) =>
-        prev.map((project) =>
-          project.id === projectId && project.session_count !== next.length
-            ? { ...project, session_count: next.length }
-            : project,
-        ),
-      );
-      setSessionsError(false);
-      return next;
-    } catch {
-      if (seq === sessionsSeqRef.current) setSessionsError(true);
-      return null;
-    } finally {
-      if (seq === sessionsSeqRef.current) setSessionsLoading(false);
-    }
+    const run = async (): Promise<SessionSummary[] | null> => {
+      const joinLatest = (): Promise<SessionSummary[] | null> => {
+        const latest = sessionsRequestRef.current;
+        // Only join a newer request for the same still-active project; a response from a
+        // project the user left behind must be discarded (returns null).
+        if (latest && latest.seq > seq && latest.projectId === projectId && activeProjectIdRef.current === projectId) {
+          return latest.promise;
+        }
+        return Promise.resolve(null);
+      };
+      try {
+        const next = await listSessions(projectId);
+        if (seq !== sessionsSeqRef.current || activeProjectIdRef.current !== projectId) {
+          return joinLatest();
+        }
+        setSessions(next);
+        // Keep the project card's session count in sync with the sidebar immediately (session
+        // create/delete/fork), even before the user revisits `/projects/`.
+        setProjects((prev) =>
+          prev.map((project) =>
+            project.id === projectId && project.session_count !== next.length
+              ? { ...project, session_count: next.length }
+              : project,
+          ),
+        );
+        setSessionsError(false);
+        return next;
+      } catch {
+        if (seq !== sessionsSeqRef.current) return joinLatest();
+        if (activeProjectIdRef.current !== projectId) return null;
+        setSessionsError(true);
+        return null;
+      } finally {
+        if (seq === sessionsSeqRef.current) setSessionsLoading(false);
+      }
+    };
+    const promise = run();
+    sessionsRequestRef.current = { seq, projectId, promise };
+    return promise;
   }, []);
 
   /** Mirror the active project into `?project=` (and drop `?session=` unless preserved). */
@@ -453,6 +510,16 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     void load(true);
   }, [load]);
 
+  // Settings saved in this tab: refresh `/api/meta` right away so `meta.model` / `models` (and
+  // ContextMeter window) never lag behind a global default model change.
+  React.useEffect(() => {
+    const onConfigSaved = () => {
+      void refreshMeta();
+    };
+    window.addEventListener(CONFIG_SAVED_EVENT, onConfigSaved);
+    return () => window.removeEventListener(CONFIG_SAVED_EVENT, onConfigSaved);
+  }, [refreshMeta]);
+
   // Browser back/forward: when the URL carries a different valid `?project=`, follow it.
   React.useEffect(() => {
     if (typeof window === "undefined") return;
@@ -556,6 +623,8 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       projectsLoading,
       sessionsLoading,
       error,
+      metaError,
+      metaErrorDetail,
       refreshMeta,
       refreshSessions,
       refreshProjects,
@@ -595,6 +664,8 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       projectsLoading,
       sessionsLoading,
       error,
+      metaError,
+      metaErrorDetail,
       refreshMeta,
       refreshSessions,
       refreshProjects,

@@ -24,6 +24,7 @@ use crate::tools::bash::truncate_middle;
 use crate::tools::contract::{Tool, ToolContext, ToolImage};
 use crate::tools::registry::ToolRegistry;
 use anthropic::types::messages::ToolUseBlock;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
@@ -44,7 +45,12 @@ pub const MAX_TOOL_IMAGES_TOTAL_BASE64_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Clone)]
 pub struct ToolExecutionEnv {
     pub tool_ctx: ToolContext,
+    /// Rules + mode checker. Engagement mode (SRC red line) is read from
+    /// `tool_ctx.engagement_mode()` (the parent-agent snapshot attached per call) so it flows
+    /// through this environment into the checker (BUG-32).
     pub permissions: Arc<PermissionChecker>,
+    /// Per-context run-scoped allow rules (inline skill `allowed-tools`); not shared with children.
+    pub skill_allow_rules: Arc<Vec<crate::permissions::PermissionRule>>,
     pub prompter: Arc<dyn PermissionPrompter>,
     pub hooks: Arc<HookRunner>,
 }
@@ -126,7 +132,12 @@ async fn execute_tool_inner(
     // 4. Permissions (deny rules -> ask rules -> allow rules -> tool check -> mode). `Ask`
     //    decisions are resolved through the prompter's async method so waiting for a user
     //    never blocks a Tokio worker thread (sync prompters run on the blocking pool).
-    let permission = match env.permissions.evaluate_request(tool.as_ref(), &block.input, tool_ctx) {
+    let permission = match env.permissions.evaluate_request_with_allow(
+        tool.as_ref(),
+        &block.input,
+        tool_ctx,
+        &env.skill_allow_rules,
+    ) {
         PermissionEvaluation::Allow => PermissionDecision::Allow,
         PermissionEvaluation::Deny(reason) => PermissionDecision::Deny(reason),
         PermissionEvaluation::Ask(request) => {
@@ -302,19 +313,108 @@ fn effective_result_limit(tool_limit: usize, ctx_limit: usize) -> usize {
     }
 }
 
+/// Minimum interval between background TTL sweeps of stale per-session tool-result directories.
+const STALE_TOOL_RESULTS_PRUNE_INTERVAL_SECS: u64 = 3600;
+
+/// The session-scoped tool-results directory (`<session_dir>/tool-results/<session_id>`) when
+/// `tool_ctx.tool_output_dir` was built that way (BUG-53). Legacy/overridden directories return
+/// `None` and keep the historical `<tool_output_dir>/tool-results/` layout.
+fn session_scoped_results_dir(tool_ctx: &ToolContext) -> Option<PathBuf> {
+    let dir = &tool_ctx.tool_output_dir;
+    let session_id = tool_ctx.session_id.as_deref().filter(|id| !id.is_empty())?;
+    if dir.file_name().and_then(|name| name.to_str()) != Some(session_id) {
+        return None;
+    }
+    let parent = dir.parent()?;
+    if parent.file_name().and_then(|name| name.to_str())
+        != Some(crate::session::TOOL_RESULTS_DIR_NAME)
+    {
+        return None;
+    }
+    Some(dir.clone())
+}
+
+/// Best-effort, throttled TTL sweep of stale sibling session tool-result directories under
+/// `<session_dir>/tool-results/` (BUG-53).
+fn maybe_prune_stale_session_tool_results(results_dir: &std::path::Path) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_PRUNE_UNIX_SECS: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let last = LAST_PRUNE_UNIX_SECS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < STALE_TOOL_RESULTS_PRUNE_INTERVAL_SECS {
+        return;
+    }
+    if LAST_PRUNE_UNIX_SECS
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let Some(session_dir) = results_dir
+        .parent()
+        .and_then(|parent| {
+            (parent.file_name().and_then(|name| name.to_str())
+                == Some(crate::session::TOOL_RESULTS_DIR_NAME))
+            .then(|| parent.parent())
+            .flatten()
+        })
+        .map(std::path::Path::to_path_buf)
+    else {
+        return;
+    };
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn_blocking(move || {
+        let removed = crate::session::prune_stale_tool_results(
+            &session_dir,
+            crate::session::STALE_TOOL_RESULTS_TTL,
+        );
+        if removed > 0 {
+            tracing::debug!(removed, "pruned stale session tool-result files");
+        }
+    });
+}
+
 /// Enforce the result budget: when `content` exceeds `limit` characters (0 = unlimited) the
-/// full text is persisted under `<tool_output_dir>/tool-results/<uuid>.txt` and the head/tail
-/// are returned with a truncation marker pointing at the saved file.
+/// full text is persisted under the per-session tool-results directory
+/// (`<session_dir>/tool-results/<session_id>/<uuid>.txt`) or, for legacy/standalone contexts
+/// without a session-scoped directory, `<tool_output_dir>/tool-results/<uuid>.txt`, and the
+/// head/tail are returned with a truncation marker pointing at the saved file.
+///
+/// BUG-53: never falls back to the shared system temp directory (`/tmp`); if persistence fails
+/// the result is truncated in-memory without a file path.
 async fn apply_result_budget(content: String, limit: usize, tool_ctx: &ToolContext) -> String {
     if limit == 0 || content.chars().count() <= limit {
         return content;
     }
 
-    let dir = tool_ctx.tool_output_dir.join("tool-results");
+    let session_scoped = session_scoped_results_dir(tool_ctx);
+    let dir = match &session_scoped {
+        Some(dir) => dir.clone(),
+        None => tool_ctx.tool_output_dir.join("tool-results"),
+    };
     let path = dir.join(format!("{}.txt", Uuid::new_v4()));
     match tokio::fs::create_dir_all(&dir).await {
         Ok(()) => match tokio::fs::write(&path, content.as_bytes()).await {
-            Ok(()) => return truncate_middle(&content, limit, &path),
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = tokio::fs::set_permissions(
+                        &path,
+                        std::fs::Permissions::from_mode(0o600),
+                    )
+                    .await;
+                }
+                if let Some(scoped) = &session_scoped {
+                    maybe_prune_stale_session_tool_results(scoped);
+                }
+                return truncate_middle(&content, limit, &path);
+            }
             Err(err) => {
                 tracing::warn!(path = %path.display(), %err, "failed to persist full tool result");
             }
@@ -324,15 +424,7 @@ async fn apply_result_budget(content: String, limit: usize, tool_ctx: &ToolConte
         }
     }
 
-    // Fallback: the system temp directory.
-    let fallback_path = std::env::temp_dir().join(format!("oxsy-tool-result-{}.txt", Uuid::new_v4()));
-    match tokio::fs::write(&fallback_path, content.as_bytes()).await {
-        Ok(()) => truncate_middle(&content, limit, &fallback_path),
-        Err(err) => {
-            tracing::warn!(path = %fallback_path.display(), %err, "failed to persist full tool result to temp dir");
-            truncate_middle_without_path(&content, limit)
-        }
-    }
+    truncate_middle_without_path(&content, limit)
 }
 
 /// Last-resort middle truncation when the full output could not be persisted anywhere.
@@ -497,6 +589,7 @@ mod tests {
                 traffic: None,
             },
             permissions: Arc::new(PermissionChecker::new(mode, &permissions)),
+            skill_allow_rules: Arc::new(Vec::new()),
             prompter: Arc::new(crate::permissions::DenyPrompter),
             hooks: Arc::new(hooks),
         }
@@ -865,6 +958,62 @@ mod tests {
 
         // The persisted file holds the complete, untruncated content.
         assert_eq!(std::fs::read_to_string(saved).unwrap(), full);
+    }
+
+    #[tokio::test]
+    async fn session_scoped_tool_results_live_in_session_dir_and_are_removed_with_session() {
+        let dir = TempDir::new("exec-session-results");
+        let session_dir = dir.path().join("sessions");
+        let session_id = "sess-toolres-1";
+        let tool_results_dir =
+            crate::session::session_tool_results_dir(&session_dir, session_id).unwrap();
+        let full: String = (0..300).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let fake = Arc::new(FakeTool::new("big", full.clone()));
+        let tools = registry_with(&fake);
+        let mut env = bypass_env(&dir);
+        env.tool_ctx.session_id = Some(session_id.to_string());
+        env.tool_ctx.tool_output_dir = tool_results_dir.clone();
+        env.tool_ctx.max_result_size_chars = 80;
+
+        let outcome = execute_tool(&tool_use("t1", "big", json!({})), &tools, &env).await;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(outcome.content.contains("full output: "), "{}", outcome.content);
+        let saved: Vec<PathBuf> = std::fs::read_dir(&tool_results_dir)
+            .expect("session tool-results dir exists")
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(saved.len(), 1, "one persisted file under the session directory");
+        assert_eq!(std::fs::read_to_string(&saved[0]).unwrap(), full);
+        assert!(outcome.content.contains(&saved[0].display().to_string()));
+        // Not written to the shared OXSY_HOME/tool-output directory.
+        assert!(!dir.path().join("tool-output").join("tool-results").exists());
+
+        // Session deletion helper removes the directory and reports the removed file count.
+        let removed = crate::session::remove_session_tool_results(&session_dir, session_id);
+        assert_eq!(removed, 1);
+        assert!(!tool_results_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn persistence_failure_truncates_without_temp_dir_fallback() {
+        let dir = TempDir::new("exec-no-tmp");
+        let fake = Arc::new(FakeTool::new("big", "z".repeat(400)));
+        let tools = registry_with(&fake);
+        let mut env = bypass_env(&dir);
+        env.tool_ctx.max_result_size_chars = 50;
+        // A regular file where the tool-output directory should be makes create_dir_all fail.
+        let blocked = dir.path().join("tool-output");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+
+        let outcome = execute_tool(&tool_use("t1", "big", json!({})), &tools, &env).await;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(outcome.content.contains("chars truncated"), "{}", outcome.content);
+        assert!(
+            !outcome.content.contains("full output:"),
+            "no fallback file path may be returned: {}",
+            outcome.content
+        );
     }
 
     #[tokio::test]

@@ -247,14 +247,14 @@ export function UsagePage() {
 
   const statusBadge =
     error || recordsError ? (
-      <Badge variant="outline" className="gap-1.5 border-amber-500/30 font-normal text-amber-600 dark:text-amber-400">
-        <span className="size-1.5 rounded-full bg-amber-500" />
+      <Badge variant="outline" className="gap-2 border-amber-500/30 font-normal text-amber-600 dark:text-amber-400">
+        <span className="size-2 rounded-full bg-amber-500" />
         连接异常
       </Badge>
     ) : (
       <Badge
         variant="outline"
-        className="gap-1.5 font-normal text-muted-foreground"
+        className="gap-2 font-normal text-muted-foreground"
         title={
           lastUpdatedAt
             ? `最后更新：${formatDateTime(lastUpdatedAt)} · 每 15 秒自动刷新（页面可见时）`
@@ -262,7 +262,7 @@ export function UsagePage() {
         }
       >
         <span
-          className={cn("size-1.5 rounded-full", loading ? "bg-muted-foreground/50" : "animate-pulse bg-emerald-500")}
+          className={cn("size-2 rounded-full", loading ? "bg-muted-foreground/50" : "animate-pulse bg-emerald-500")}
         />
         {loading
           ? "正在加载"
@@ -378,11 +378,11 @@ export function UsagePage() {
         <>
           {error ? (
             <div
-              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/5 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-xs text-amber-800 dark:text-amber-300"
               data-testid="usage-error-banner"
             >
-              <span className="flex items-center gap-2">
-                <CircleAlert className="size-3.5 shrink-0" />
+              <span className="flex items-start gap-2">
+                <CircleAlert className="size-icon shrink-0 icon-first-line" />
                 用量数据刷新失败：{error}（当前展示上次获取的数据）
               </span>
               <Button type="button" variant="outline" size="xs" onClick={refresh}>

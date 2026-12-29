@@ -4,6 +4,8 @@ Sidecar-side defense line (the Rust backend performs the same checks before
 calling the sidecar):
 
 * scheme allow-list: ``http``/``https`` only (``about:blank`` allowed where noted)
+* project/session ``scope`` (domains/exclude_domains/cidrs/ports/allow_ip_direct) mirroring
+  Rust ``src/scope.rs::ScopePolicy``; failures use the unified ``out of scope: ...`` wording
 * ``block_domains`` globs (blocklist takes precedence)
 * non-empty ``allow_domains``: the host must match one of them
 * cloud metadata (``metadata.google.internal`` and ``169.254.0.0/16``) is always
@@ -171,8 +173,299 @@ def _resolve_host(host: str) -> list[str]:
     return addresses
 
 
+def _canonical_scope_ip(value: str):
+    """Parse an IP literal with the same canonicalization as Rust `ScopePolicy`:
+    IPv4-mapped IPv6 collapses to IPv4; IPv4 shorthands are tolerated like WHATWG URLs."""
+    text = (value or "").strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    if not text:
+        return None
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        try:
+            return ipaddress.IPv4Address(socket.inet_aton(text))
+        except (OSError, ValueError):
+            return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _default_scope_port(scheme: str) -> int | None:
+    return 80 if scheme == "http" else (443 if scheme == "https" else None)
+
+
+def _split_scope_authority(authority: str) -> tuple[str, int | None]:
+    authority = (authority or "").strip()
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end != -1:
+            host = authority[1:end]
+            after = authority[end + 1 :]
+            if after.startswith(":"):
+                try:
+                    port = int(after[1:].strip())
+                except ValueError:
+                    return host, None
+                if 0 <= port <= 65535:
+                    return host, port
+            return host, None
+    try:
+        ipaddress.ip_address(authority)
+        return authority, None
+    except ValueError:
+        pass
+    if authority.count(":") == 1:
+        host, port_text = authority.rsplit(":", 1)
+        try:
+            port = int(port_text.strip())
+        except ValueError:
+            return authority, None
+        if host and 0 <= port <= 65535:
+            return host, port
+    return authority, None
+
+
+def _normalize_scope_rule_host(host: str) -> str:
+    text = (host or "").strip()
+    ip = _canonical_scope_ip(text)
+    if ip is not None:
+        return str(ip)
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    return text.rstrip(".").lower()
+
+
+def _parse_scope_rule(raw: str) -> tuple[str, int | None] | None:
+    """Parse one `ScopePolicy.domains` / `exclude_domains` entry (Rust parity)."""
+    text = (raw or "").strip()
+    if not text or text == "*":
+        return None
+    if "://" in text:
+        scheme, rest = text.split("://", 1)
+        scheme = scheme.strip().lower()
+        if "*" not in text:
+            try:
+                parsed = urlparse(text)
+                host = parsed.hostname
+                port = parsed.port
+            except ValueError:
+                host, port = None, None
+            if host:
+                pattern = _normalize_scope_rule_host(host)
+                if pattern:
+                    return pattern, (port if port is not None else _default_scope_port(scheme))
+        authority = rest
+        for sep in ("/", "?", "#"):
+            authority = authority.split(sep, 1)[0]
+        authority = authority.rsplit("@", 1)[-1]
+        host, port = _split_scope_authority(authority)
+        pattern = _normalize_scope_rule_host(host)
+        if not pattern:
+            return None
+        return pattern, (port if port is not None else _default_scope_port(scheme))
+    authority = text
+    for sep in ("/", "?", "#"):
+        authority = authority.split(sep, 1)[0]
+    authority = authority.rsplit("@", 1)[-1]
+    host, port = _split_scope_authority(authority)
+    pattern = _normalize_scope_rule_host(host)
+    if not pattern or pattern == "*":
+        return None
+    return pattern, port
+
+
+def _parse_scope_cidr(raw: str):
+    text = (raw or "").strip()
+    if not text:
+        return None
+    addr_text, sep, prefix_text = text.partition("/")
+    try:
+        ip = ipaddress.ip_address(addr_text.strip())
+    except ValueError:
+        return None
+    if sep:
+        try:
+            prefix = int(prefix_text.strip())
+        except ValueError:
+            return None
+        if prefix < 0 or prefix > ip.max_prefixlen:
+            return None
+    else:
+        prefix = ip.max_prefixlen
+    try:
+        return ipaddress.ip_network((ip, prefix), strict=False)
+    except ValueError:
+        return None
+
+
+def _scope_rule_port_matches(rule_port: int | None, port: int | None) -> bool:
+    # Mirrors Rust `rule_port_matches`: `_ => true` when either side is unknown.
+    if rule_port is None or port is None:
+        return True
+    return rule_port == port
+
+
+def _scope_host_name_matches(pattern: str, host: str) -> bool:
+    if not pattern or pattern == "*":
+        return False
+    if pattern.startswith("*."):
+        suffix = pattern[2:]
+        if not suffix:
+            return False
+        return host == suffix or (
+            len(host) > len(suffix)
+            and host.endswith(suffix)
+            and host[-len(suffix) - 1] == "."
+        )
+    return host == pattern
+
+
+def _scope_rule_matches(
+    rule: tuple[str, int | None],
+    host: str,
+    ip_literal,
+    port: int | None,
+) -> bool:
+    pattern, rule_port = rule
+    if not _scope_rule_port_matches(rule_port, port):
+        return False
+    if ip_literal is not None:
+        rule_ip = _canonical_scope_ip(pattern)
+        if rule_ip is not None:
+            return rule_ip == ip_literal
+        if "*" in pattern:
+            return False
+        return pattern == host
+    if _canonical_scope_ip(pattern) is not None:
+        return False
+    return _scope_host_name_matches(pattern, host)
+
+
+class ScopePolicy:
+    """Project/session scope hard gate mirroring Rust ``src/scope.rs::ScopePolicy``.
+
+    ``domains`` and ``cidrs`` both empty means the policy is not enforced (no-op). When
+    enforced every HTTP(S) URL must pass ``check_url``; failures raise
+    :class:`UrlBlockedError` with the unified ``out of scope: host `...` (...)`` wording.
+    """
+
+    def __init__(self, data: Any = None):
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            raise ValueError("'scope' must be an object")
+        self.domains = self._string_list(data.get("domains"), "scope.domains")
+        self.exclude_domains = self._string_list(data.get("exclude_domains"), "scope.exclude_domains")
+        self.cidrs = self._string_list(data.get("cidrs"), "scope.cidrs")
+        self.ports = self._port_list(data.get("ports"), "scope.ports")
+        allow_ip_direct = data.get("allow_ip_direct", False)
+        if not isinstance(allow_ip_direct, bool):
+            raise ValueError("'scope.allow_ip_direct' must be a boolean")
+        self.allow_ip_direct = allow_ip_direct
+
+    @staticmethod
+    def _string_list(value: Any, name: str) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ValueError(f"'{name}' must be a list of strings")
+        return list(value)
+
+    @staticmethod
+    def _port_list(value: Any, name: str) -> list[int]:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError(f"'{name}' must be a list of ints")
+        ports: list[int] = []
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, int) or not (0 <= item <= 65535):
+                raise ValueError(f"'{name}' must be a list of ints between 0 and 65535")
+            ports.append(item)
+        return ports
+
+    @property
+    def enforced(self) -> bool:
+        return bool(self.domains) or bool(self.cidrs)
+
+    def check_url(self, url: str) -> None:
+        if not self.enforced:
+            return
+        raw = (url or "").strip()
+        if not raw:
+            raise UrlBlockedError("out of scope: host `` (empty URL)")
+        if "\\" in raw:
+            raise UrlBlockedError(f"out of scope: host `{raw}` (backslash in URL is not allowed)")
+        try:
+            parsed = urlparse(raw)
+        except ValueError as exc:
+            raise UrlBlockedError(f"out of scope: host `{raw}` (invalid URL: {exc})") from exc
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("http", "https"):
+            raise UrlBlockedError(f"out of scope: host `{raw}` (scheme `{scheme}` is not allowed)")
+        hostname = parsed.hostname or ""
+        if not hostname:
+            raise UrlBlockedError(f"out of scope: host `{raw}` (missing host)")
+        try:
+            explicit_port = parsed.port
+        except ValueError as exc:
+            raise UrlBlockedError(f"out of scope: host `{hostname}` (invalid URL: {exc})") from exc
+        host_ip = _canonical_scope_ip(hostname)
+        host = str(host_ip) if host_ip is not None else _normalize_host(hostname)
+        port = explicit_port if explicit_port is not None else _default_scope_port(scheme)
+
+        excludes = [r for r in (_parse_scope_rule(e) for e in self.exclude_domains) if r is not None]
+        if any(_scope_rule_matches(rule, host, host_ip, port) for rule in excludes):
+            raise UrlBlockedError(f"out of scope: host `{host}` (excluded by scope)")
+
+        if self.ports:
+            port_num = port if port is not None else 0
+            if port_num not in self.ports:
+                raise UrlBlockedError(
+                    f"out of scope: host `{host}` (port {port_num} not in allowed ports)"
+                )
+
+        domain_rules = [r for r in (_parse_scope_rule(e) for e in self.domains) if r is not None]
+        cidrs = [c for c in (_parse_scope_cidr(e) for e in self.cidrs) if c is not None]
+
+        if host_ip is not None:
+            in_cidr = any(
+                (cidr.version == host_ip.version and host_ip in cidr) for cidr in cidrs
+            )
+            in_domains = any(_scope_rule_matches(r, host, host_ip, port) for r in domain_rules)
+            if in_cidr or in_domains:
+                return
+            in_domains_any_port = any(
+                _scope_rule_matches(r, host, host_ip, None) for r in domain_rules
+            )
+            if in_domains_any_port:
+                raise UrlBlockedError(
+                    f"out of scope: host `{host}` (port {port if port is not None else 0} not allowed for host)"
+                )
+            has_hostname_rules = any(_canonical_scope_ip(r[0]) is None for r in domain_rules)
+            if self.allow_ip_direct and not has_hostname_rules:
+                return
+            reason = (
+                "bare IP not explicitly in scope"
+                if self.allow_ip_direct
+                else "bare IP direct disabled"
+            )
+            raise UrlBlockedError(f"out of scope: host `{host}` ({reason})")
+
+        if any(_scope_rule_matches(r, host, None, port) for r in domain_rules):
+            return
+        if any(_scope_rule_matches(r, host, None, None) for r in domain_rules):
+            raise UrlBlockedError(
+                f"out of scope: host `{host}` (port {port if port is not None else 0} not allowed for host)"
+            )
+        raise UrlBlockedError(f"out of scope: host `{host}` (domain not in scope)")
+
+
 class DomainPolicy:
-    """Navigation policy built from ``start`` params."""
+    """Navigation policy built from ``start`` params (plus optional project ``scope``)."""
 
     def __init__(
         self,
@@ -180,17 +473,25 @@ class DomainPolicy:
         block_domains: Any = None,
         block_private: Any = False,
         allow_metadata: Any = False,
+        scope: Any = None,
     ):
         self.allow_domains = [str(x).strip() for x in (allow_domains or []) if str(x).strip()]
         self.block_domains = [str(x).strip() for x in (block_domains or []) if str(x).strip()]
         self.block_private = bool(block_private)
         self.allow_metadata = bool(allow_metadata)
+        self.scope = ScopePolicy(scope)
         self._dns_cache: dict[str, tuple[float, list[str]]] = {}
 
     @property
     def active(self) -> bool:
         """True when any rule beyond the scheme allow-list is configured."""
-        return bool(self.allow_domains or self.block_domains or self.block_private or self.allow_metadata)
+        return bool(
+            self.allow_domains
+            or self.block_domains
+            or self.block_private
+            or self.allow_metadata
+            or self.scope.enforced
+        )
 
     def _allowed(self, url: str, host: str) -> bool:
         return any(host_matches(pattern, host, url) for pattern in self.allow_domains)
@@ -237,6 +538,9 @@ class DomainPolicy:
         raw, host = self.check_scheme(url, allow_about_blank=allow_about_blank)
         if raw == "about:blank":
             return raw
+        # Project/session scope hard gate (BUG-26): enforced independently from the legacy
+        # allow/block lists and block_private. Raises UrlBlockedError with `out of scope: ...`.
+        self.scope.check_url(raw)
         blocked = self._blocked_by(raw, host)
         if blocked is not None:
             raise UrlBlockedError(f"host '{host}' is blocked by block_domains rule '{blocked}'")

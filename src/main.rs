@@ -7,6 +7,7 @@
 //! `oxsy web`            serve the web chat UI + HTTP/SSE API
 
 use clap::{Parser, Subcommand};
+use oxsy_agent::agents::AgentRegistry;
 use oxsy_agent::cli::{print, repl};
 use oxsy_agent::config::{Config, tool_output_dir};
 use oxsy_agent::core::AgentContext;
@@ -185,6 +186,12 @@ async fn main() -> ExitCode {
             }
         }
     }
+    // CLI: also synthesize limits for models named by agent definitions so subagent model
+    // overrides resolve their own catalog window (BUG-49). Web does this in
+    // `WebState::effective_model_limits_for`.
+    if !is_web {
+        merge_agent_definition_model_limits(&mut config);
+    }
 
     let llm: Arc<dyn LlmProvider> = match build_llm_client_for_config(&config) {
         Ok(client) => client,
@@ -284,6 +291,13 @@ async fn main() -> ExitCode {
 }
 
 /// Resolve `--cwd` (or the current directory) to an existing absolute directory.
+/// Merge synthesized ZCode catalog limits for models explicitly configured in agent
+/// definitions into `config.model_limits` (existing settings/catalog entries win).
+fn merge_agent_definition_model_limits(config: &mut Config) {
+    let agents = AgentRegistry::new(&config.cwd);
+    oxsy_agent::agents::registry::merge_agent_model_limits(&mut config.model_limits, &agents);
+}
+
 fn resolve_cwd(arg: Option<PathBuf>) -> Result<PathBuf, String> {
     let current = || {
         std::env::current_dir().map_err(|e| format!("cannot determine current directory: {e}"))
@@ -453,5 +467,46 @@ mod tests {
             Some(Commands::Web(args)) => assert!(!args.require_token),
             other => panic!("expected web subcommand, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_config_merges_agent_definition_model_limits() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("oxsy-main-agent-limits-{}-{stamp}", std::process::id()));
+        let agents_dir = dir.join(".0xsy").join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("zcode.md"),
+            "---\nname: zcode-worker\ndescription: test\nmodel: glm-5.1\ntools: read\n---\nPrompt.\n",
+        )
+        .unwrap();
+        let expected = oxsy_agent::providers::lookup_zcode_model_limits("glm-5.1").unwrap();
+
+        let mut override_cfg = Config { cwd: dir.clone(), ..Config::default() };
+        override_cfg.model_limits.insert(
+            "glm-5.1".into(),
+            oxsy_agent::config::ModelLimits { context_window: 99_999, max_output_tokens: None },
+        );
+        merge_agent_definition_model_limits(&mut override_cfg);
+        assert_eq!(
+            override_cfg.model_limits.get("glm-5.1").map(|limits| limits.context_window),
+            Some(99_999),
+            "existing settings overrides must not be overwritten"
+        );
+
+        let mut cfg = Config { cwd: dir.clone(), ..Config::default() };
+        merge_agent_definition_model_limits(&mut cfg);
+        assert_eq!(
+            cfg.model_limits.get("glm-5.1").map(|limits| limits.context_window),
+            expected.context_window
+        );
+        assert_eq!(
+            cfg.model_limits.get("glm-5.1").and_then(|limits| limits.max_output_tokens),
+            expected.max_output_tokens
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

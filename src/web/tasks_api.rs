@@ -80,14 +80,18 @@ fn task_row_json(task: &TaskState, session_id: Option<String>, project_id: Optio
         "project_id": project_id,
         "status": task.status.as_str(),
         "description": task.description,
+        "agent_type": task.agent_type,
+        "model": task.model,
         "command": task.command,
         "cwd": task.cwd.as_ref().map(|p| p.display().to_string()),
         "started_at": task.start_time,
         "ended_at": task.end_time,
         "duration_ms": duration_ms,
+        "elapsed_ms": task.elapsed_ms(),
         "turns": if is_agent { Some(task.turns) } else { None },
         "input_tokens": if is_agent { Some(task.input_tokens) } else { None },
         "output_tokens": if is_agent { Some(task.output_tokens) } else { None },
+        "pid": task.pid,
         "error": task.error,
     })
 }
@@ -456,21 +460,25 @@ mod tests {
         }
     }
 
-    const REQUIRED_KEYS: [&str; 15] = [
+    const REQUIRED_KEYS: [&str; 19] = [
         "id",
         "kind",
         "session_id",
         "project_id",
         "status",
         "description",
+        "agent_type",
+        "model",
         "command",
         "cwd",
         "started_at",
         "ended_at",
         "duration_ms",
+        "elapsed_ms",
         "turns",
         "input_tokens",
         "output_tokens",
+        "pid",
         "error",
     ];
 
@@ -527,7 +535,8 @@ mod tests {
         agent1.output_tokens = 20;
         slot_a.tasks.register(agent1);
 
-        let bash1 = make_bash_task("b-alpha1", "alpha cmd", &log_a, TaskStatus::Running);
+        let mut bash1 = make_bash_task("b-alpha1", "alpha cmd", &log_a, TaskStatus::Running);
+        bash1.pid = Some(4242);
         env.track_bash("b-alpha1");
         slot_a.tasks.register(bash1);
 
@@ -580,13 +589,21 @@ mod tests {
         assert_eq!(row_a1["turns"], 2);
         assert_eq!(row_a1["input_tokens"], 40);
         assert_eq!(row_a1["output_tokens"], 20);
+        assert_eq!(row_a1["agent_type"], "explore");
+        assert_eq!(row_a1["model"], "m");
+        assert!(row_a1["pid"].is_null());
+        assert!(row_a1["elapsed_ms"].as_u64().is_some_and(|ms| ms >= 400), "{row_a1}");
         assert!(row_a1["command"].is_null() && row_a1["ended_at"].is_null());
         assert!(row_a1["duration_ms"].as_u64().unwrap() >= 400, "live duration_ms: {row_a1}");
 
-        // Bash row has null turns/tokens, command and cwd strings.
+        // Bash row has null turns/tokens, command and cwd strings, and carries its pid.
         let row_b1 = ours.iter().find(|r| r["id"] == "b-alpha1").unwrap();
         assert_eq!(row_b1["kind"], "bash");
         assert_eq!(row_b1["session_id"], "sess-alpha");
+        assert_eq!(row_b1["agent_type"], "bash");
+        assert_eq!(row_b1["model"], "");
+        assert_eq!(row_b1["pid"], 4242);
+        assert!(row_b1["elapsed_ms"].as_u64().is_some(), "{row_b1}");
         assert_eq!(row_b1["command"], "echo b-alpha1");
         assert!(row_b1["cwd"].is_string());
         assert!(row_b1["turns"].is_null() && row_b1["input_tokens"].is_null() && row_b1["output_tokens"].is_null());

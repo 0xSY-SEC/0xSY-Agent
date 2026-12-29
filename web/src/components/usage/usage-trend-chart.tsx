@@ -90,7 +90,7 @@ export function UsageTrendChart({ days, loading }: { days: UsageDayRow[]; loadin
 
   return (
     <Card className="gap-0 overflow-hidden py-0 shadow-xs" data-testid="usage-trend-card">
-      <div className="flex flex-col gap-2.5 border-b px-4 py-3">
+      <div className="flex flex-col gap-3 border-b px-4 py-3">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0">
             <h2 className="text-sm font-semibold">每日趋势</h2>
@@ -100,7 +100,7 @@ export function UsageTrendChart({ days, loading }: { days: UsageDayRow[]; loadin
           </div>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
             {legend.map((item) => (
-              <span key={item.key} className="inline-flex items-center gap-1.5">
+              <span key={item.key} className="inline-flex items-center gap-2">
                 <span className={cn("size-2 rounded-full", item.dotClass)} aria-hidden="true" />
                 {item.label}
               </span>
@@ -115,7 +115,7 @@ export function UsageTrendChart({ days, loading }: { days: UsageDayRow[]; loadin
           >
             <span className="font-medium tabular-nums">{active.day}</span>
             {pinnedDay && !hoveredDay ? (
-              <span className="rounded border border-border bg-muted/50 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+              <span className="rounded-xs border border-border bg-muted/50 px-2 py-1 text-[10px] text-muted-foreground">
                 已固定 · 再次点击取消
               </span>
             ) : null}
@@ -160,7 +160,7 @@ export function UsageTrendChart({ days, loading }: { days: UsageDayRow[]; loadin
       ) : (
         <div className="px-4 pt-4 pb-3">
           <div className="overflow-x-auto">
-            <div className="flex min-w-[580px] gap-2 py-1.5">
+            <div className="flex min-w-[580px] gap-2 py-2">
               <div className="relative h-[228px] w-11 shrink-0" aria-hidden="true">
                 {yTicks.map((tick) => (
                   <span
@@ -207,14 +207,14 @@ export function UsageTrendChart({ days, loading }: { days: UsageDayRow[]; loadin
                         data-testid={`usage-trend-col-${day.day}`}
                         data-active={isActive ? "true" : undefined}
                         className={cn(
-                          "group flex h-full min-w-0 flex-1 flex-col items-center gap-1 rounded-md px-0.5 pt-1 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/40",
+                          "group flex h-full min-w-0 flex-1 flex-col items-center gap-1 rounded-sm px-1 pt-1 outline-none focus-visible:ring-2 focus-visible:ring-ring/40 transition-colors",
                           isActive ? "bg-accent/60" : "hover:bg-accent/30",
                         )}
                       >
                         <span className="relative flex min-h-0 w-full flex-1 items-end justify-center">
                           <span
                             className={cn(
-                              "absolute bottom-0 left-1/2 flex w-full max-w-[38px] -translate-x-1/2 flex-col overflow-hidden rounded-t-[3px] transition-opacity",
+                              "absolute bottom-0 left-1/2 flex w-full max-w-10 -translate-x-1/2 flex-col overflow-hidden rounded-t-xs transition-opacity",
                               isActive ? "opacity-100" : "opacity-85 group-hover:opacity-100",
                             )}
                             style={{ height: `${heightPct}%` }}

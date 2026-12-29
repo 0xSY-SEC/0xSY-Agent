@@ -8,6 +8,7 @@
     "build:static": "cross-env NEXT_EXPORT=1 next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
+    "test": "node --import ./tests/register.mjs --test tests/*.test.ts",
     "lint": "biome check",
     "format": "biome format --write"
   },

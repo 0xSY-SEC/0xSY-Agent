@@ -5,7 +5,7 @@ pub mod openai;
 pub use llm::{
     LlmClient, LlmError, LlmFactory, LlmProvider, LlmRetryConfig, LlmRetryNotice, LlmTurnRequest,
     LlmTurnResponse, RetryCallback, RetrySleepFn, TextCallback, ThinkingCallback,
-    build_message_params, system_prompt_to_blocks, thinking_budget_for,
+    build_message_params, is_context_overflow_error, system_prompt_to_blocks, thinking_budget_for,
 };
 pub use models::{
     DEFAULT_REASONING_LEVELS, ModelCatalogEntry, ModelRuleLimits, ensure_configured_model,

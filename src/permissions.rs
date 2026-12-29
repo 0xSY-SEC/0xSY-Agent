@@ -8,7 +8,16 @@
 //! 2. [`Tool::check_permissions`] returning a hard `Deny` -> `Deny` immediately (it wins
 //!    over allow/ask rules and over `bypassPermissions`); the check runs once and its `Ask`
 //!    is kept for step 6;
-//! 3. `bypassPermissions` -> `Allow` (ask/allow rules and the mode fallback are skipped, but steps 1–2
+//! 2b. SRC-mode [`Tool::src_redline`] (non-destructive red line) -> `Ask` **before** bypass,
+//!    allow rules and inline-skill allow rules (Plan denies, dontAsk denies via `ask`);
+//! 2c. [`Tool::risk_assessment`] (dangerous-operation gate: delete / move / overwrite / disk /
+//!    remote destruction, see `crate::tools::risk`) -> `Ask` **before** bypass, allow rules and
+//!    inline-skill allow rules, so risky calls always reach the approval card. The checker
+//!    applies the configured gate level and exempt paths; deletes ignore both (every delete
+//!    prompts at every level and is never exempt); Plan denies, dontAsk denies via `ask`.
+//!    The session key of such a request is the narrow `bash:risk:<level>:<category>:<target>`
+//!    scope so "allow for this session" never unlocks a whole class of commands;
+//! 3. `bypassPermissions` -> `Allow` (ask/allow rules and the mode fallback are skipped, but steps 1–2c
 //!    already ran);
 //! 4. **ask rules** match -> [`PermissionPrompter`] decides (in `dontAsk` mode: `Deny`);
 //! 5. **allow rules** match -> `Allow` (wins over a tool-level `Ask`);
@@ -34,6 +43,7 @@
 
 use crate::tools::contract::{Tool, ToolContext};
 use globset::{GlobBuilder, GlobMatcher};
+use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -42,8 +52,8 @@ use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How permission checks resolve calls that no rule or tool-level check decides.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -446,7 +456,30 @@ pub struct PermissionRequest {
     /// Key used for session-level ("allow for this session") approvals: the tool name plus
     /// the normalized permission subject when the call has one (for example
     /// `bash:git status` or `write:/repo/src/lib.rs`), otherwise just the tool name.
+    ///
+    /// Requests raised by the dangerous-operation gate carry the risk level and a narrow
+    /// `<category>:<target>` scope instead (see [`risk_session_key`]), so one approval never
+    /// unlocks a whole class of commands.
     pub session_key: String,
+}
+
+/// Prefix of session keys raised by the dangerous-operation gate.
+pub const RISK_SESSION_KEY_PREFIX: &str = "bash:risk:";
+
+/// Session key for a dangerous-operation gate hit: `bash:risk:<level>:<category>:<target>`.
+/// The level is part of the key so raising the configured gate level re-prompts.
+pub fn risk_session_key(level: crate::tools::risk::RiskLevel, hit: &crate::tools::risk::RiskHit) -> String {
+    format!(
+        "{RISK_SESSION_KEY_PREFIX}{}:{}:{}",
+        level.as_str(),
+        hit.category.as_str(),
+        truncate_chars(&redact_inline_secrets(&hit.target), 80)
+    )
+}
+
+/// Whether `key` was produced by the dangerous-operation gate.
+pub fn is_risk_session_key(key: &str) -> bool {
+    key.starts_with(RISK_SESSION_KEY_PREFIX)
 }
 
 /// Maximum characters kept in [`PermissionRequest::summary`].
@@ -461,9 +494,83 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     truncated
 }
 
+/// Replacement text substituted for redacted credentials/secrets in approval summaries and keys.
+pub const REDACTED_PLACEHOLDER: &str = "***";
+
+static INLINE_SECRET_RES: LazyLock<[Regex; 5]> = LazyLock::new(|| {
+    [
+        // KEY=value / KEY: value style env or flag assignments (PASSWORD=..., PASS_WORD=..., API_KEY: ...).
+        Regex::new(r#"(?i)\b([A-Z0-9_]*(?:PASS[_-]?WORD|PASSWD|TOKEN|SECRET|API_?KEY|PRIVATE_?KEY|CREDENTIAL)[A-Z0-9_]*\s*[=:]\s*)("[^"\n]*"|'[^'\n]*'|[^\s;&|]+)"#)
+            .expect("valid inline secret regex"),
+        // Authorization header (`Authorization: Bearer <token>` or `Authorization=<token>`).
+        Regex::new(r#"(?i)\b(authorization\s*[=:]\s*(?:"|')?(?:(?:bearer|basic|token)\s+)?)[^"'\s;&|,]+"#)
+            .expect("valid authorization header regex"),
+        // Standalone Bearer tokens in headers/CLI args.
+        Regex::new(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+            .expect("valid bearer token regex"),
+        // URL userinfo passwords (`https://user:pass@host`).
+        Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/\s@]+:)[^@\s/]+(@)")
+            .expect("valid url userinfo regex"),
+        // CLI flags with separate values (`--password foo`, `-p secret` is too ambiguous: long flags only).
+        Regex::new(r"(?i)(--(?:password|passwd|token|secret|api-key|apikey|private-key)(?:=|\s+))[^\s;&|]+")
+            .expect("valid long secret flag regex"),
+    ]
+});
+
+/// Mask common inline credential patterns (`PASSWORD=...`, `Authorization: Bearer ...`,
+/// URL userinfo, `--token ...`) inside free-form strings such as shell commands.
+pub fn redact_inline_secrets(text: &str) -> String {
+    // Per-pattern replacement templates (keeps the matched key/header prefix; patterns 0,1,2,4
+    // have one prefix capture group, pattern 3 keeps prefix + trailing `@`).
+    let templates = ["${1}***", "${1}***", "${1}***", "${1}***${2}", "${1}***"];
+    let mut out = text.to_string();
+    for (re, tpl) in INLINE_SECRET_RES.iter().zip(templates.iter()) {
+        if re.is_match(&out) {
+            out = re.replace_all(&out, *tpl).into_owned();
+        }
+    }
+    out
+}
+
+fn is_sensitive_json_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|ch| ch.is_ascii_alphanumeric()).collect();
+    compact.contains("password")
+        || compact.contains("passwd")
+        || compact.contains("secret")
+        || compact.contains("token")
+        || compact.contains("apikey")
+        || compact.contains("privatekey")
+        || compact.contains("credential")
+        || compact == "authorization"
+        || compact == "cookie"
+        || compact == "setcookie"
+}
+
+fn redact_json_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (key, val) in map {
+                if is_sensitive_json_key(key) {
+                    out.insert(key.clone(), Value::String(REDACTED_PLACEHOLDER.to_string()));
+                } else {
+                    out.insert(key.clone(), redact_json_value(val));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_json_value).collect()),
+        Value::String(text) => Value::String(redact_inline_secrets(text)),
+        other => other.clone(),
+    }
+}
+
 /// Compact, single-line, bounded summary of a tool's input for approval prompts and events.
+/// Sensitive JSON fields and inline credentials are masked before truncation.
 pub fn summarize_tool_input(input: &Value) -> String {
-    let compact = serde_json::to_string(input).unwrap_or_else(|_| "null".to_string());
+    let redacted = redact_json_value(input);
+    let compact = serde_json::to_string(&redacted).unwrap_or_else(|_| "null".to_string());
     truncate_chars(&compact, MAX_PERMISSION_SUMMARY_CHARS)
 }
 
@@ -491,6 +598,8 @@ pub trait PermissionPrompter: Send + Sync + 'static {
     fn decide(&self, tool_name: &str, decision: PermissionDecision) -> PermissionDecision;
 
     /// Request-aware synchronous variant (carries the reason, input summary and session key).
+    /// Prompters that remember session-level allow keys MUST override this method and check
+    /// `request.session_key` (not `tool_name`), because session keys look like `bash:git status`.
     /// Defaults to [`PermissionPrompter::decide`].
     fn decide_request(&self, request: PermissionRequest) -> PermissionDecision {
         self.decide(&request.tool_name, PermissionDecision::Ask(request.reason))
@@ -544,6 +653,24 @@ pub const APPROVAL_TIMEOUT_ENV: &str = "OXSY_APPROVAL_TIMEOUT_SECS";
 /// Maximum number of resolved/expired request ids remembered so a late resolution attempt
 /// answers `409` (already resolved/expired) instead of `404` (unknown).
 const MAX_FINISHED_APPROVALS: usize = 1024;
+/// Maximum number of session-allow keys kept per session (LRU eviction beyond this).
+pub const MAX_SESSION_ALLOW_KEYS_PER_SESSION: usize = 256;
+/// Maximum number of distinct sessions with remembered allow keys (LRU eviction of whole
+/// sessions beyond this, in addition to `clear_session` on session deletion).
+pub const MAX_SESSION_ALLOW_SESSIONS: usize = 512;
+/// Maximum characters kept in one stored session-allow key.
+const MAX_SESSION_ALLOW_KEY_CHARS: usize = 160;
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn sanitize_stored_session_key(key: &str) -> String {
+    truncate_chars(&redact_inline_secrets(key.trim()), MAX_SESSION_ALLOW_KEY_CHARS)
+}
 
 /// Timeout used for new approval requests: `OXSY_APPROVAL_TIMEOUT_SECS` when set to a
 /// positive integer, otherwise [`DEFAULT_APPROVAL_TIMEOUT_SECS`] (120 seconds).
@@ -607,8 +734,22 @@ pub struct ResolvedApproval {
 struct PendingApprovalEntry {
     session_id: String,
     request: PermissionRequest,
+    /// Epoch milliseconds after which the pending request times out (fixed at registration).
+    expires_at_ms: u64,
     async_tx: Option<tokio::sync::oneshot::Sender<ApprovalDecision>>,
     blocking_tx: Option<std::sync::mpsc::SyncSender<ApprovalDecision>>,
+}
+
+/// Snapshot of one still-pending approval request for HTTP snapshot endpoints
+/// (`GET /api/sessions/{id}` `pending_approvals`). Never carries session-allow state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApprovalSnapshot {
+    pub request_id: String,
+    pub session_id: String,
+    pub tool_name: String,
+    pub reason: String,
+    pub summary: String,
+    pub expires_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -619,13 +760,22 @@ enum FinishedOutcome {
 }
 
 #[derive(Default)]
+struct SessionAllowSet {
+    keys: HashSet<String>,
+    /// Most recently used keys at the back.
+    order: VecDeque<String>,
+}
+
+#[derive(Default)]
 struct BrokerInner {
     pending: HashMap<String, PendingApprovalEntry>,
     /// request_id -> (session_id, outcome) for recently finished requests.
     finished: HashMap<String, (String, FinishedOutcome)>,
     finished_order: VecDeque<String>,
-    /// session_id -> allowed `PermissionRequest::session_key`s.
-    session_allows: HashMap<String, HashSet<String>>,
+    /// session_id -> bounded LRU set of allowed `PermissionRequest::session_key`s.
+    session_allows: HashMap<String, SessionAllowSet>,
+    /// session_ids with non-empty `session_allows`, most recently touched at the back.
+    session_allow_order: VecDeque<String>,
 }
 
 impl BrokerInner {
@@ -643,12 +793,76 @@ impl BrokerInner {
             }
         }
     }
+
+    fn touch_session_allow_order(&mut self, session_id: &str) {
+        if let Some(pos) = self.session_allow_order.iter().position(|id| id == session_id) {
+            self.session_allow_order.remove(pos);
+        }
+        self.session_allow_order.push_back(session_id.to_string());
+    }
+
+    fn insert_session_allow(&mut self, session_id: &str, key: &str) {
+        let key = sanitize_stored_session_key(key);
+        if key.is_empty() {
+            return;
+        }
+        if !self.session_allows.contains_key(session_id) {
+            while self.session_allows.len() >= MAX_SESSION_ALLOW_SESSIONS {
+                let Some(oldest_session) = self.session_allow_order.pop_front() else {
+                    break;
+                };
+                self.session_allows.remove(&oldest_session);
+            }
+            self.session_allows.insert(session_id.to_string(), SessionAllowSet::default());
+        }
+        self.touch_session_allow_order(session_id);
+        let entry = self
+            .session_allows
+            .get_mut(session_id)
+            .expect("session allow entry inserted above");
+        if let Some(pos) = entry.order.iter().position(|existing| existing == &key) {
+            entry.order.remove(pos);
+        }
+        entry.keys.insert(key.clone());
+        entry.order.push_back(key);
+        while entry.order.len() > MAX_SESSION_ALLOW_KEYS_PER_SESSION {
+            if let Some(oldest) = entry.order.pop_front() {
+                entry.keys.remove(&oldest);
+            }
+        }
+    }
+
+    fn session_allow_contains(&mut self, session_id: &str, key: &str) -> bool {
+        if !self
+            .session_allows
+            .get(session_id)
+            .is_some_and(|entry| entry.keys.contains(key))
+        {
+            return false;
+        }
+        self.touch_session_allow_order(session_id);
+        if let Some(entry) = self.session_allows.get_mut(session_id)
+            && let Some(pos) = entry.order.iter().position(|existing| existing == key)
+        {
+            let key_owned = entry.order.remove(pos).expect("position checked above");
+            entry.order.push_back(key_owned);
+        }
+        true
+    }
+
+    fn remove_session_allows(&mut self, session_id: &str) {
+        self.session_allows.remove(session_id);
+        if let Some(pos) = self.session_allow_order.iter().position(|id| id == session_id) {
+            self.session_allow_order.remove(pos);
+        }
+    }
 }
 
 /// Async waiter returned by [`ApprovalBroker::register`].
 pub struct ApprovalHandle {
     request_id: String,
     session_id: String,
+    expires_at_ms: u64,
     receiver: tokio::sync::oneshot::Receiver<ApprovalDecision>,
 }
 
@@ -661,6 +875,11 @@ impl ApprovalHandle {
     /// Session this request belongs to.
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Fixed epoch-millisecond timeout timestamp (matches `pending_requests` snapshots).
+    pub fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
     }
 
     /// Wait for the decision. Returns `None` when the sender was dropped (for example the
@@ -748,12 +967,15 @@ impl ApprovalBroker {
     pub fn register(&self, session_id: &str, request: PermissionRequest) -> ApprovalHandle {
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let expires_at_ms = now_unix_ms()
+            .saturating_add(u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX));
         let mut inner = self.lock();
         inner.pending.insert(
             request_id.clone(),
             PendingApprovalEntry {
                 session_id: session_id.to_string(),
                 request,
+                expires_at_ms,
                 async_tx: Some(tx),
                 blocking_tx: None,
             },
@@ -761,6 +983,7 @@ impl ApprovalBroker {
         ApprovalHandle {
             request_id,
             session_id: session_id.to_string(),
+            expires_at_ms,
             receiver: rx,
         }
     }
@@ -773,12 +996,15 @@ impl ApprovalBroker {
     ) -> BlockingApprovalHandle {
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let expires_at_ms = now_unix_ms()
+            .saturating_add(u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX));
         let mut inner = self.lock();
         inner.pending.insert(
             request_id.clone(),
             PendingApprovalEntry {
                 session_id: session_id.to_string(),
                 request,
+                expires_at_ms,
                 async_tx: None,
                 blocking_tx: Some(tx),
             },
@@ -817,11 +1043,7 @@ impl ApprovalBroker {
             .remove(request_id)
             .expect("pending entry checked above");
         if decision == ApprovalDecision::AllowSession {
-            inner
-                .session_allows
-                .entry(session_id.to_string())
-                .or_default()
-                .insert(entry.request.session_key.clone());
+            inner.insert_session_allow(session_id, &entry.request.session_key);
         }
         if let Some(tx) = entry.async_tx {
             let _ = tx.send(decision);
@@ -882,24 +1104,38 @@ impl ApprovalBroker {
 
     /// Whether `key` was allowed for the rest of the session via `allow_session`.
     pub fn session_allowed(&self, session_id: &str, key: &str) -> bool {
-        self.lock()
-            .session_allows
-            .get(session_id)
-            .is_some_and(|keys| keys.contains(key))
+        self.lock().session_allow_contains(session_id, key)
     }
 
     /// Remember a session-level allow key (used by `allow_session` resolution and tests).
+    /// Stored keys are redacted of inline credentials and bounded by per-session/global LRU.
     pub fn allow_session_key(&self, session_id: &str, key: &str) {
-        self.lock()
-            .session_allows
-            .entry(session_id.to_string())
-            .or_default()
-            .insert(key.to_string());
+        self.lock().insert_session_allow(session_id, key);
     }
 
     /// Forget all session-level allow keys of `session_id` (session deletion).
     pub fn clear_session(&self, session_id: &str) {
-        self.lock().session_allows.remove(session_id);
+        self.lock().remove_session_allows(session_id);
+    }
+
+    /// Snapshot every still-pending request for `session_id` (sorted by `request_id`).
+    pub fn pending_requests(&self, session_id: &str) -> Vec<PendingApprovalSnapshot> {
+        let inner = self.lock();
+        let mut items: Vec<PendingApprovalSnapshot> = inner
+            .pending
+            .iter()
+            .filter(|(_, entry)| entry.session_id == session_id)
+            .map(|(request_id, entry)| PendingApprovalSnapshot {
+                request_id: request_id.clone(),
+                session_id: entry.session_id.clone(),
+                tool_name: entry.request.tool_name.clone(),
+                reason: entry.request.reason.clone(),
+                summary: entry.request.summary.clone(),
+                expires_at_ms: entry.expires_at_ms,
+            })
+            .collect();
+        items.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        items
     }
 
     /// Number of currently pending requests (optionally restricted to `session_id`).
@@ -928,7 +1164,9 @@ impl ApprovalBroker {
 }
 
 /// Rules + mode. One instance lives in [`crate::core::AgentContext`] and is consulted for
-/// every tool call by the execution pipeline.
+/// every tool call by the execution pipeline. Engagement mode (SRC non-destructive red line,
+/// BUG-32) is read from the call's [`ToolContext`] (`tool_ctx.engagement_mode()`) so the same
+/// checker serves every session/subagent without carrying mutable session state.
 #[derive(Debug, Clone)]
 pub struct PermissionChecker {
     mode: PermissionMode,
@@ -938,11 +1176,41 @@ pub struct PermissionChecker {
     /// Runtime allow rules added by an inline skill's `allowed-tools` frontmatter (kept
     /// alongside the static allow list; deny/ask rules still win).
     dynamic_allow: std::sync::Arc<std::sync::RwLock<Vec<PermissionRule>>>,
+    /// Dangerous-operation gate configuration (step 2c). Defaults to enabled at
+    /// `high_and_medium`; `Config` overrides it from settings / environment.
+    risk_gate: crate::tools::risk::RiskGateSettings,
+}
+
+/// Process-wide default dangerous-operation gate configuration. Written by
+/// [`Config::resolve`](crate::config::Config::resolve) (settings layers + environment) and read
+/// by [`PermissionChecker::new`] so every checker built from a `Config` — including the ones
+/// constructed in `AgentContext::from_config` and the Web hot-reload path — honours it without
+/// each call site having to thread the settings through. Tests can pin a value with
+/// [`set_default_risk_gate`] or pass one explicitly via [`PermissionChecker::with_risk_gate`].
+static DEFAULT_RISK_GATE: LazyLock<std::sync::RwLock<Option<crate::tools::risk::RiskGateSettings>>> =
+    LazyLock::new(|| std::sync::RwLock::new(None));
+
+/// Install the process-wide default gate configuration (used by `Config::resolve`).
+pub fn set_default_risk_gate(settings: crate::tools::risk::RiskGateSettings) {
+    *DEFAULT_RISK_GATE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(settings);
+}
+
+/// Current process-wide default gate configuration (defaults when none was installed).
+pub fn default_risk_gate() -> crate::tools::risk::RiskGateSettings {
+    DEFAULT_RISK_GATE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .unwrap_or_default()
 }
 
 impl PermissionChecker {
     /// Build a checker from a mode and the merged rule lists. Invalid rules are logged and
-    /// ignored so a typo never silently widens permissions.
+    /// ignored so a typo never silently widens permissions. The dangerous-operation gate uses
+    /// the process-wide default installed by `Config::resolve` (enabled, `high_and_medium`
+    /// when no configuration was loaded).
     pub fn new(mode: PermissionMode, settings: &PermissionSettings) -> Self {
         Self {
             mode,
@@ -950,7 +1218,27 @@ impl PermissionChecker {
             ask: parse_rules(&settings.ask),
             deny: parse_rules(&settings.deny),
             dynamic_allow: std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
+            risk_gate: default_risk_gate(),
         }
+    }
+
+    /// Build a checker with an explicit dangerous-operation gate configuration
+    /// (from `Config`). Equals [`Self::new`] when `risk_gate` is `None`.
+    pub fn with_risk_gate(
+        mode: PermissionMode,
+        settings: &PermissionSettings,
+        risk_gate: Option<crate::tools::risk::RiskGateSettings>,
+    ) -> Self {
+        let mut checker = Self::new(mode, settings);
+        if let Some(risk_gate) = risk_gate {
+            checker.risk_gate = risk_gate;
+        }
+        checker
+    }
+
+    /// The dangerous-operation gate configuration in effect.
+    pub fn risk_gate(&self) -> &crate::tools::risk::RiskGateSettings {
+        &self.risk_gate
     }
 
     /// The mode used for calls that no rule decides.
@@ -1012,6 +1300,21 @@ impl PermissionChecker {
         input: &Value,
         ctx: &ToolContext,
     ) -> PermissionEvaluation {
+        self.evaluate_request_with_allow(tool, input, ctx, &[])
+    }
+
+    /// Like [`PermissionChecker::evaluate_request`], with additional **non-shared** per-context
+    /// allow rules (an inline skill's `allowed-tools` scoped to the current agent run).
+    /// Unlike `add_allow_rules`, `extra_allow` lives on the caller's `AgentContext` / execution
+    /// environment, so it never leaks into the shared `PermissionChecker` or child subagents.
+    /// Static deny/ask rules and tool-level hard denies still run before `extra_allow`.
+    pub fn evaluate_request_with_allow(
+        &self,
+        tool: &dyn Tool,
+        input: &Value,
+        ctx: &ToolContext,
+        extra_allow: &[PermissionRule],
+    ) -> PermissionEvaluation {
         let tool_name = tool.name();
         let raw_subject = tool.permission_subject(input);
         let candidates = subject_candidates(tool_name, input, raw_subject.as_deref(), &ctx.cwd);
@@ -1026,6 +1329,21 @@ impl PermissionChecker {
                 reason,
                 summary: summarize_tool_input(input),
                 session_key: permission_session_key(tool_name, &candidates),
+            })
+        };
+        // Same as `ask`, but the session key is the narrow `bash:risk:<level>:<category>:<target>`
+        // scope so "allow for this session" never unlocks a whole class of commands.
+        let ask_risk = |reason: String, risk_key: String| -> PermissionEvaluation {
+            if self.mode == PermissionMode::DontAsk {
+                return PermissionEvaluation::Deny(format!(
+                    "permission required for {tool_name}; denied (dontAsk mode)"
+                ));
+            }
+            PermissionEvaluation::Ask(PermissionRequest {
+                tool_name: tool_name.to_string(),
+                reason,
+                summary: summarize_tool_input(input),
+                session_key: risk_key,
             })
         };
 
@@ -1045,6 +1363,55 @@ impl PermissionChecker {
             return PermissionEvaluation::Deny(reason.clone());
         }
 
+        // 2b. SRC-mode non-destructive red line (BUG-32): cannot be bypassed by
+        //     `bypassPermissions`, allow rules or inline-skill allowed-tools. It still
+        //     respects deny rules (step 1), hard denies (step 2), Plan (deny) and dontAsk
+        //     (ask -> deny); otherwise it routes through the prompter as an explicit `Ask`.
+        if ctx.engagement_mode().is_src()
+            && let Some(reason) = tool.src_redline(input, ctx)
+        {
+            if self.mode == PermissionMode::Plan {
+                return PermissionEvaluation::Deny(format!(
+                    "plan mode: `{}` is not allowed (only read-only tools may run in plan mode)",
+                    tool_name
+                ));
+            }
+            return ask(reason);
+        }
+
+        // 2c. Dangerous-operation gate (delete / move / overwrite / disk / remote destruction):
+        //     consulted before `bypassPermissions`, allow rules and inline-skill allow rules
+        //     so a risky call always reaches the approval card. Deny rules (1), hard denies
+        //     (2) and the SRC red line (2b) still come first. Plan denies; `dontAsk` denies
+        //     via the ask helper. Exempt paths and the configured level are applied here;
+        //     deletes ignore both (every delete prompts).
+        if self.risk_gate.enabled
+            && let Some(hit) = tool.risk_assessment(input, ctx)
+            && hit.prompts(self.risk_gate.level)
+            && !risk_target_exempt(&hit, tool_name, &ctx.cwd, &self.risk_gate.exempt_paths)
+        {
+            if self.mode == PermissionMode::Plan {
+                return PermissionEvaluation::Deny(format!(
+                    "plan mode: `{}` is not allowed (dangerous operation: {})",
+                    tool_name, hit.reason
+                ));
+            }
+            let level_label = match hit.level {
+                crate::tools::risk::RiskLevel::High => "高风险",
+                crate::tools::risk::RiskLevel::Medium => "中风险",
+                crate::tools::risk::RiskLevel::Uncertain => "需确认",
+            };
+            let target = if hit.target.is_empty() {
+                String::new()
+            } else {
+                format!("，目标：{}", hit.target)
+            };
+            return ask_risk(
+                format!("危险操作（{level_label}）：{}{target}", hit.reason),
+                risk_session_key(hit.level, &hit),
+            );
+        }
+
         // 3. Bypass mode allows everything that is not denied, skipping ask/allow rules and
         //    the mode fallback.
         if self.mode == PermissionMode::BypassPermissions {
@@ -1059,9 +1426,12 @@ impl PermissionChecker {
             ));
         }
 
-        // 5. Allow rules allow the call outright (even over a tool-level `Ask`). Runtime
-        //    rules added by inline skills (`allowed-tools`) are consulted here too.
-        if find_match(&self.allow, tool_name, &candidates, &ctx.cwd).is_some() {
+        // 5. Allow rules allow the call outright (even over a tool-level `Ask`). Per-context
+        //    scoped rules (`extra_allow`, e.g. current run's inline skill `allowed-tools`) and
+        //    runtime rules added via `add_allow_rules` are consulted here too.
+        if find_match(&self.allow, tool_name, &candidates, &ctx.cwd).is_some()
+            || find_match(extra_allow, tool_name, &candidates, &ctx.cwd).is_some()
+        {
             return PermissionEvaluation::Allow;
         }
         let dynamic_allow = self.dynamic_allow_rules();
@@ -1189,13 +1559,317 @@ fn subject_candidates(
     candidates
 }
 
+/// Coarse, credential-free command key for `bash` session allows: leading executable plus a
+/// subcommand for known multi-command CLIs (`git status`, `npm run`, ...), never the full
+/// command line (which changes with flags/URLs and may embed passwords).
+///
+/// Network commands (`curl`, `wget`, `nc`, `ssh`, `http`, ...) additionally carry the
+/// **HTTP method** and the **target host** so one approval of a `GET` to host A never
+/// silently allows a `DELETE` or a request to host B (`bash:curl GET example.com`). The
+/// full path / query / headers are never part of the key. Commands with several network
+/// invocations keep every `(method, host)` pair in a stable order.
+fn coarse_bash_subject(command: &str) -> String {
+    const SUBCOMMAND_CLIS: [&str; 16] = [
+        "git", "npm", "pnpm", "yarn", "cargo", "docker", "kubectl", "pip", "uv", "apt",
+        "apt-get", "systemctl", "service", "go", "helm", "gh",
+    ];
+    let network = network_command_key(command);
+    if !network.is_empty() {
+        return truncate_chars(&redact_inline_secrets(&network), 64);
+    }
+    let tokens: Vec<&str> = command
+        .split_whitespace()
+        .map(|token| token.trim_matches(|ch| ch == '"' || ch == '\''))
+        .filter(|token| !token.is_empty())
+        .collect();
+    // Skip leading `VAR=value` env assignments and common wrappers (`sudo`, `env`, `command`).
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let token = tokens[index];
+        let is_assignment = token
+            .split_once('=')
+            .is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'));
+        if is_assignment || matches!(token, "sudo" | "env" | "command") {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(first) = tokens.get(index) else {
+        return String::new();
+    };
+    if first.starts_with('-') {
+        return String::new();
+    }
+    let head = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    let mut parts = vec![head.to_string()];
+    if SUBCOMMAND_CLIS.contains(&head.to_ascii_lowercase().as_str())
+        && let Some(sub) = tokens[index + 1..]
+            .iter()
+            .find(|token| !token.starts_with('-') && !token.contains('='))
+        && !sub.is_empty()
+        && sub.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        parts.push((*sub).to_string());
+    }
+    let joined = parts.join(" ");
+    truncate_chars(&redact_inline_secrets(&joined), 64)
+}
+
+/// Network tools whose session key includes method + host.
+const NETWORK_KEY_TOOLS: &[&str] = &[
+    "curl", "wget", "http", "https", "xh", "nc", "ncat", "netcat", "ssh", "telnet", "ftp",
+    "sftp", "socat", "aria2c", "nmap", "sqlmap",
+];
+
+/// Session-key fragment for a command that invokes a network tool:
+/// `<tool> <METHOD> <host>` per invocation (sorted, deduplicated), e.g.
+/// `curl GET example.com` or `curl DELETE api.example.com`. Returns an empty string when the
+/// command has no network tool invocation (the ordinary coarse key is used instead).
+///
+/// Only the host (not path / query / credentials) is kept, so a key never leaks a secret and
+/// a user approving `GET https://host/a` is not asked again for `GET https://host/b`, while
+/// a different method or a different host still prompts.
+fn network_command_key(command: &str) -> String {
+    let tokens = crate::scope::tokenize_bash_words(command);
+    let mut parts: Vec<String> = Vec::new();
+    for segment in tokens.split(|t| t == "\u{1}") {
+        let Some(tool_idx) = segment.iter().position(|t| {
+            crate::scope::bash_tool_basename(t).is_some_and(|b| NETWORK_KEY_TOOLS.contains(&b.as_str()))
+        }) else {
+            continue;
+        };
+        let tool = crate::scope::bash_tool_basename(&segment[tool_idx]).unwrap_or_default();
+        let args: Vec<&str> = segment[tool_idx + 1..].iter().map(String::as_str).collect();
+        let (method, host) = network_method_and_host(&tool, &args);
+        let mut part = tool.clone();
+        if let Some(method) = method.as_deref() {
+            part.push(' ');
+            part.push_str(method);
+        }
+        if let Some(host) = host.as_deref() {
+            part.push(' ');
+            part.push_str(host);
+        }
+        if !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    parts.sort();
+    parts.join("|")
+}
+
+/// Extract the HTTP method (for HTTP tools) and the target host of one network invocation.
+/// Method resolution mirrors the SRC red line (`-X`, `--data*`, `-F`/`-T`, wget `--post*` /
+/// `--method`, HTTPie positional method); unknown / variable hosts yield `None`.
+fn network_method_and_host(tool: &str, args: &[&str]) -> (Option<String>, Option<String>) {
+    // Flags whose following token is a value (never a host target).
+    const CURL_VALUE_FLAGS: &[&str] = &[
+        "-H", "-b", "-c", "-A", "-e", "-u", "-x", "-o", "-w", "-D", "-m", "-X", "--header",
+        "--user-agent", "--referer", "--proxy", "--output", "--cookie", "--user", "--request",
+        "--connect-timeout", "--max-time",
+    ];
+    const WGET_VALUE_FLAGS: &[&str] = &["-O", "-o", "-P", "--output-document", "--directory-prefix", "--method"];
+    let mut method: Option<String> = None;
+    let mut host: Option<String> = None;
+    let mut has_data = false;
+    let mut has_upload = false;
+    let mut force_get = false;
+    let mut httpie_positional = 0usize;
+    let mut i = 0usize;
+    while i < args.len() {
+        let word = args[i].trim();
+        if word.is_empty() {
+            i += 1;
+            continue;
+        }
+        match tool {
+            "curl" => {
+                if let Some(v) = word.strip_prefix("--request=") {
+                    method = Some(v.to_ascii_uppercase());
+                } else if let Some(v) = word.strip_prefix("-X") && !v.is_empty() {
+                    method = Some(v.to_ascii_uppercase());
+                } else if matches!(word, "-G" | "--get") {
+                    force_get = true;
+                } else if word.starts_with("--data") || (word.starts_with("-d") && !word.starts_with("--") && word.len() > 1) {
+                    has_data = true;
+                } else if matches!(word, "-F" | "--form" | "--form-string")
+                    || (word.starts_with("-F") && word.len() > 2)
+                    || word.starts_with("--form")
+                {
+                    has_data = true;
+                } else if matches!(word, "-T" | "--upload-file") || (word.starts_with("-T") && word.len() > 2) {
+                    has_upload = true;
+                }
+                if word.starts_with('-') {
+                    if !word.contains('=') && CURL_VALUE_FLAGS.contains(&word) {
+                        i += 2;
+                        if matches!(word, "-X" | "--request") && let Some(v) = args.get(i - 1) {
+                            method = Some(v.trim().to_ascii_uppercase());
+                        }
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            "wget" => {
+                if let Some(v) = word.strip_prefix("--method=") {
+                    method = Some(v.to_ascii_uppercase());
+                } else if matches!(word, "--post-data" | "--post-file" | "--body-data" | "--body-file")
+                    || word.starts_with("--post-data=") || word.starts_with("--post-file=")
+                    || word.starts_with("--body-data=") || word.starts_with("--body-file=")
+                {
+                    has_data = true;
+                }
+                if word.starts_with('-') {
+                    if !word.contains('=') && WGET_VALUE_FLAGS.contains(&word) {
+                        i += 2;
+                        if word == "--method" && let Some(v) = args.get(i - 1) {
+                            method = Some(v.trim().to_ascii_uppercase());
+                        }
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            "http" | "https" | "xh" => {
+                if word.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                if httpie_positional == 0 {
+                    let up = word.to_ascii_uppercase();
+                    if ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].contains(&up.as_str()) {
+                        method = Some(up);
+                        httpie_positional += 1;
+                        i += 1;
+                        continue;
+                    }
+                }
+                httpie_positional += 1;
+            }
+            _ => {
+                if word.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        if host.is_none() && let Some(h) = host_from_target(word) {
+            host = Some(h);
+        }
+        i += 1;
+    }
+    if method.is_none() {
+        method = Some(match tool {
+            "curl" if has_upload => "PUT",
+            "curl" if has_data && !force_get => "POST",
+            "curl" => "GET",
+            "wget" if has_data => "POST",
+            "wget" => "GET",
+            "http" | "https" | "xh" => "GET",
+            _ => return (None, host),
+        }
+        .to_string());
+    }
+    (method, host)
+}
+
+/// Host of a URL or schemeless `host[:port]` / `user@host[:port]` target; `None` for
+/// variables, flags, local paths or anything not statically resolvable.
+fn host_from_target(word: &str) -> Option<String> {
+    if word.is_empty() || word.starts_with(['-', '/', '~', '@', '[', '{', '.']) {
+        return None;
+    }
+    let (has_scheme, after_scheme) = match word.split_once("://") {
+        Some((_, rest)) => (true, rest),
+        None => (false, word),
+    };
+    // Only the authority carries the host; path / query / fragment are dropped first so a
+    // `?a=b` query never disqualifies the word.
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains(['$', '`', '*', ' ', '=']) {
+        return None;
+    }
+    let authority = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    // Bare IPv6 literal (`[::1]:8080` already stripped above); `::1` without port.
+    if authority.starts_with('[') {
+        let host = authority.trim_start_matches('[').split(']').next().unwrap_or("");
+        return (!host.is_empty()).then(|| host.to_ascii_lowercase());
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h, Some(p)),
+        _ => (authority, None),
+    };
+    let _ = port;
+    if host.is_empty() || host.contains("..") || host.starts_with('.') || host.ends_with('.') {
+        return None;
+    }
+    let is_ip = host.parse::<std::net::IpAddr>().is_ok();
+    let is_name = host.contains('.')
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    let is_localhost = host.eq_ignore_ascii_case("localhost");
+    // Schemeless words without a dot and without a port (`file`, `README`) are local paths.
+    let plausible = is_ip || is_localhost || is_name || (has_scheme && !host.is_empty());
+    plausible.then(|| host.to_ascii_lowercase())
+}
+
+/// Whether a dangerous-operation hit's target lies under an exempt path. Only move / overwrite
+/// file targets can be exempted; deletes always prompt (so an exemption can never silence a
+/// delete), and remote hosts, SQL objects, disk devices and "uncertain" hits never are either.
+fn risk_target_exempt(
+    hit: &crate::tools::risk::RiskHit,
+    tool_name: &str,
+    cwd: &Path,
+    exempt_paths: &[String],
+) -> bool {
+    if exempt_paths.is_empty() || hit.target.is_empty() {
+        return false;
+    }
+    if !matches!(
+        hit.category,
+        crate::tools::risk::RiskCategory::Move | crate::tools::risk::RiskCategory::Overwrite
+    ) {
+        return false;
+    }
+    match tool_name {
+        "bash" => crate::tools::risk::path_is_exempt(&hit.target, cwd, exempt_paths),
+        "write" | "edit" => {
+            let path = canonical_permission_path(cwd, &hit.target);
+            crate::tools::risk::path_is_exempt(&path, cwd, exempt_paths)
+        }
+        _ => false,
+    }
+}
+
 /// Session-level allow key for a call: `tool_name` when there is no permission subject,
 /// otherwise `tool_name:<normalized subject>` (for example `bash:git status` or
-/// `write:/repo/src/lib.rs`). Scoping to the subject keeps "allow for this session" from
-/// silently widening to every future invocation of a broad tool such as `bash`.
+/// `write:/repo/src/lib.rs`). `bash` keys use the coarse command head/subcommand (never full
+/// args) and all keys are redacted of inline credentials and bounded in length.
 fn permission_session_key(tool_name: &str, candidates: &[SubjectCandidate]) -> String {
-    match candidates.first().map(|candidate| candidate.text.trim()).filter(|text| !text.is_empty()) {
-        Some(subject) => format!("{tool_name}:{subject}"),
+    let subject = candidates
+        .first()
+        .map(|candidate| candidate.text.trim())
+        .filter(|text| !text.is_empty());
+    if tool_name == "bash"
+        && let Some(command) = subject
+    {
+        let coarse = coarse_bash_subject(command);
+        if !coarse.is_empty() {
+            return format!("bash:{coarse}");
+        }
+        return "bash".to_string();
+    }
+    match subject {
+        Some(subject) => truncate_chars(
+            &redact_inline_secrets(&format!("{tool_name}:{subject}")),
+            MAX_SESSION_ALLOW_KEY_CHARS,
+        ),
         None => tool_name.to_string(),
     }
 }
@@ -1247,6 +1921,12 @@ fn parse_rules(raw: &[String]) -> Vec<PermissionRule> {
             }
         })
         .collect()
+}
+
+/// Parse allow rule strings (`Bash(git status)`, `Read`, ...) the same way settings allow
+/// rules are parsed, returning the valid rules. Used for per-context scoped skill rules.
+pub fn parse_allow_rules(raw: &[String]) -> Vec<PermissionRule> {
+    parse_rules(raw)
 }
 
 #[cfg(test)]
@@ -2454,5 +3134,498 @@ mod tests {
             .expect("decide_async must not block the current_thread worker")
             .unwrap();
         assert_eq!(decision, PermissionDecision::Allow);
+    }
+
+    #[test]
+    fn session_allows_are_bounded_by_per_session_and_global_lru() {
+        let broker = ApprovalBroker::new(Duration::from_secs(5));
+        let total = MAX_SESSION_ALLOW_KEYS_PER_SESSION + 40;
+        for i in 0..total {
+            broker.allow_session_key("s1", &format!("bash:cmd-{i}"));
+        }
+        assert!(broker.session_allowed("s1", "bash:cmd-0") == false, "oldest keys evicted by LRU");
+        assert!(!broker.session_allowed("s1", &format!("bash:cmd-{}", total - MAX_SESSION_ALLOW_KEYS_PER_SESSION - 1)));
+        assert!(broker.session_allowed("s1", &format!("bash:cmd-{}", total - 1)));
+
+        // Stored map size never exceeds the per-session cap.
+        assert_eq!(broker.lock().session_allows["s1"].keys.len(), MAX_SESSION_ALLOW_KEYS_PER_SESSION);
+
+        // Global session cap evicts the least recently used session's keys.
+        for i in 0..(MAX_SESSION_ALLOW_SESSIONS + 10) {
+            broker.allow_session_key(&format!("sess-{i}"), "bash:ls");
+        }
+        assert!(!broker.session_allowed("sess-0", "bash:ls"), "oldest session allow set evicted");
+        assert!(broker.session_allowed(&format!("sess-{}", MAX_SESSION_ALLOW_SESSIONS + 9), "bash:ls"));
+        assert!(broker.lock().session_allows.len() <= MAX_SESSION_ALLOW_SESSIONS);
+
+        broker.clear_session("s1");
+        assert!(broker.lock().session_allow_order.iter().all(|id| id != "s1"));
+    }
+
+    #[test]
+    fn summary_and_session_key_redact_credentials_and_coarsen_bash() {
+        // Build marker strings dynamically so test source never contains credential literals.
+        let pw_marker = format!("{}{}", "zqx", "pw9917");
+        let api_marker = format!("{}{}", "keyzqx", "55219");
+        let tok_marker = format!("{}{}", "tokzqx", "88341");
+        let bearer_marker = format!("{}{}", "bearzqx", "44512");
+        let url_pw = format!("{}{}", "urlpw", "7731");
+
+        let summary = summarize_tool_input(&serde_json::json!({
+            "password": pw_marker,
+            "api_key": api_marker,
+            "nested": {"access_token": tok_marker},
+            "command": format!("curl -H 'Authorization: Bearer {bearer_marker}' https://user:{url_pw}@target/api"),
+        }));
+        for leak in [&pw_marker, &api_marker, &tok_marker, &bearer_marker, &url_pw] {
+            assert!(!summary.contains(leak.as_str()), "summary leaked secret: {summary}");
+        }
+        assert!(summary.contains("***"), "summary shows redaction placeholder: {summary}");
+
+        // Env-assignment secrets in bash are redacted and coarsened to executable key.
+        let checker = PermissionChecker::new(PermissionMode::Default, &PermissionSettings::default());
+        let bash = crate::tools::bash::BashTool::new();
+        let key_for = |cmd: &str| match checker.evaluate_request(&bash, &serde_json::json!({"command": cmd}), &ctx()) {
+            PermissionEvaluation::Ask(request) => request.session_key,
+            other => panic!("expected Ask, got {other:?}"),
+        };
+
+        let env_marker = format!("{}{}", "envzqx", "60123");
+        let curl_key = key_for(&format!(
+            "curl -H 'Authorization: Bearer {bearer_marker}' https://target.internal/login"
+        ));
+        assert_eq!(
+            curl_key, "bash:curl GET target.internal",
+            "network keys carry method + host but never headers, paths or secrets: {curl_key}"
+        );
+        assert!(!curl_key.contains(&bearer_marker));
+        assert!(!curl_key.contains("login"));
+
+        let env_key = key_for(&format!("MYSQL_PWD={env_marker} mysql -u root -p{env_marker}"));
+        assert_eq!(env_key, "bash:mysql", "env assignment skipped and not in key: {env_key}");
+        assert!(!env_key.contains(&env_marker));
+
+        // Subcommand variation collapses flags while keeping command+subcommand granularity.
+        assert_eq!(key_for("git status --short -u"), "bash:git status");
+        assert_eq!(key_for("git status"), "bash:git status");
+
+        // Stored keys passed via allow_session_key are also redacted of inline secrets.
+        let broker = ApprovalBroker::new(Duration::from_secs(5));
+        let env_keyname = format!("{}_{}", "PASS", "WORD");
+        let raw_key = format!("bash:tool {env_keyname}={pw_marker}");
+        let expected_key = format!("bash:tool {env_keyname}=***");
+        broker.allow_session_key("s1", &raw_key);
+        assert!(broker.session_allowed("s1", &expected_key), "stored session key was redacted");
+        assert!(!broker.session_allowed("s1", &raw_key), "unredacted key is not stored");
+    }
+
+    #[test]
+    fn pending_requests_returns_only_matching_session_pending_entries() {
+        let broker = ApprovalBroker::new(Duration::from_secs(30));
+        let h1 = broker.register("s1", sample_request("bash", "bash:git status"));
+        let h2 = broker.register("s2", sample_request("bash", "bash:ls"));
+        let h3 = broker.register("s1", sample_request("write", "write:/tmp/x"));
+
+        let list1 = broker.pending_requests("s1");
+        assert_eq!(list1.len(), 2);
+        assert!(list1.iter().all(|item| item.session_id == "s1"));
+        assert!(list1.iter().all(|item| item.expires_at_ms > 0));
+        assert_eq!(
+            list1.iter().find(|item| item.tool_name == "bash").unwrap().request_id,
+            h1.request_id()
+        );
+
+        // Resolving one removes it from snapshots and `expires_at_ms` matches handle.
+        assert_eq!(h1.expires_at_ms(), list1.iter().find(|item| item.tool_name == "bash").unwrap().expires_at_ms);
+        broker.resolve("s1", h1.request_id(), ApprovalDecision::Allow).unwrap();
+        assert_eq!(broker.pending_requests("s1").len(), 1);
+        assert_eq!(broker.pending_requests("s2").len(), 1);
+
+        drop(h2);
+        drop(h3);
+    }
+
+    #[test]
+    fn extra_allow_rules_apply_without_touching_checker_state() {
+        let checker = PermissionChecker::new(PermissionMode::Default, &PermissionSettings::default());
+        let tool = FakeTool::new("risky").subject("git status").check(PermissionDecision::Ask("confirm".into()));
+        let extra = parse_allow_rules(&["risky(git status)".to_string()]);
+        assert_eq!(
+            checker.evaluate_request_with_allow(&tool, &json!({"subject": "git status"}), &ctx(), &extra),
+            PermissionEvaluation::Allow
+        );
+        // Plain `evaluate_request` (used by other agents / later runs) is unaffected.
+        assert!(matches!(
+            checker.evaluate_request(&tool, &json!({"subject": "git status"}), &ctx()),
+            PermissionEvaluation::Ask(_)
+        ));
+    }
+
+    // ---------- dangerous-operation gate (step 2c) ----------
+
+    fn gate(level: crate::tools::risk::RiskGateLevel, enabled: bool) -> crate::tools::risk::RiskGateSettings {
+        crate::tools::risk::RiskGateSettings { enabled, level, exempt_paths: Vec::new() }
+    }
+
+    fn bash_input(cmd: &str) -> Value {
+        json!({"command": cmd})
+    }
+
+    #[test]
+    fn risk_gate_prompts_in_bypass_mode_and_allow_rules_cannot_skip_it() {
+        use crate::tools::risk::RiskGateLevel;
+        let bash = crate::tools::bash::BashTool::new();
+        let risky = bash_input("rm -rf /");
+        // Bypass mode: ordinary calls still run silently ...
+        let bypass = PermissionChecker::with_risk_gate(
+            PermissionMode::BypassPermissions,
+            &PermissionSettings::default(),
+            Some(gate(RiskGateLevel::HighAndMedium, true)),
+        );
+        assert_eq!(bypass.evaluate_request(&bash, &bash_input("ls -la"), &ctx()), PermissionEvaluation::Allow);
+        // ... but a dangerous command asks, with a user-readable reason.
+        match bypass.evaluate_request(&bash, &risky, &ctx()) {
+            PermissionEvaluation::Ask(request) => {
+                assert!(request.reason.contains("危险操作"), "{}", request.reason);
+                assert!(request.reason.contains("高风险"), "{}", request.reason);
+                assert!(request.tool_name == "bash");
+                assert!(request.summary.contains("rm -rf"));
+                assert!(is_risk_session_key(&request.session_key), "{}", request.session_key);
+            }
+            other => panic!("expected ask, got {other:?}"),
+        }
+        // Allow rules and inline-skill extra_allow cannot skip the gate.
+        let allow_all = PermissionChecker::with_risk_gate(
+            PermissionMode::BypassPermissions,
+            &settings(&["bash", "bash(rm *)"], &[], &[]),
+            Some(gate(RiskGateLevel::HighAndMedium, true)),
+        );
+        let extra = parse_allow_rules(&["bash".to_string(), "bash(rm -rf *)".to_string()]);
+        assert!(matches!(
+            allow_all.evaluate_request_with_allow(&bash, &risky, &ctx(), &extra),
+            PermissionEvaluation::Ask(_)
+        ));
+        // A dynamic allow rule (skill `allowed-tools` via add_allow_rules) neither.
+        let dynamic = PermissionChecker::with_risk_gate(
+            PermissionMode::BypassPermissions,
+            &PermissionSettings::default(),
+            Some(gate(RiskGateLevel::HighAndMedium, true)),
+        );
+        assert_eq!(dynamic.add_allow_rules(&["bash".to_string()]), 1);
+        assert!(matches!(dynamic.evaluate_request(&bash, &risky, &ctx()), PermissionEvaluation::Ask(_)));
+        // Deny rules still win over the gate (step 1).
+        let deny = PermissionChecker::with_risk_gate(
+            PermissionMode::BypassPermissions,
+            &settings(&[], &[], &["bash(rm *)"]),
+            Some(gate(RiskGateLevel::HighAndMedium, true)),
+        );
+        assert!(matches!(
+            deny.evaluate_request(&bash, &risky, &ctx()),
+            PermissionEvaluation::Deny(reason) if reason.contains("denied by rule")
+        ));
+        // Plan mode denies instead of asking.
+        let plan = PermissionChecker::with_risk_gate(
+            PermissionMode::Plan,
+            &PermissionSettings::default(),
+            Some(gate(RiskGateLevel::HighAndMedium, true)),
+        );
+        assert!(matches!(
+            plan.evaluate_request(&bash, &risky, &ctx()),
+            PermissionEvaluation::Deny(reason) if reason.contains("plan mode") && reason.contains("dangerous operation")
+        ));
+        // dontAsk folds the gate into a denial.
+        let dont = PermissionChecker::with_risk_gate(
+            PermissionMode::DontAsk,
+            &PermissionSettings::default(),
+            Some(gate(RiskGateLevel::HighAndMedium, true)),
+        );
+        assert!(matches!(
+            dont.evaluate_request(&bash, &risky, &ctx()),
+            PermissionEvaluation::Deny(reason) if reason.contains("dontAsk")
+        ));
+        // Default / acceptEdits modes ask too (the gate runs before the mode fallback).
+        for mode in [PermissionMode::Default, PermissionMode::AcceptEdits] {
+            let checker = PermissionChecker::with_risk_gate(mode, &PermissionSettings::default(), Some(gate(RiskGateLevel::HighAndMedium, true)));
+            let req = match checker.evaluate_request(&bash, &risky, &ctx()) {
+                PermissionEvaluation::Ask(r) => r,
+                other => panic!("expected ask in {mode:?}, got {other:?}"),
+            };
+            assert!(req.reason.contains("危险操作"), "{mode:?}: {}", req.reason);
+        }
+    }
+
+    #[test]
+    fn risk_gate_disabled_level_and_exempt_paths() {
+        use crate::tools::risk::{RiskGateLevel, RiskGateSettings};
+        let bash = crate::tools::bash::BashTool::new();
+        let enabled = |settings: RiskGateSettings| PermissionChecker::with_risk_gate(
+            PermissionMode::BypassPermissions,
+            &PermissionSettings::default(),
+            Some(settings),
+        );
+        // Disabled: everything runs as before.
+        assert_eq!(
+            enabled(gate(RiskGateLevel::HighAndMedium, false)).evaluate_request(&bash, &bash_input("rm -rf /"), &ctx()),
+            PermissionEvaluation::Allow
+        );
+        // Level `high`: medium non-delete operations are not gated, high ones still are,
+        // and deletes always ask regardless of their level.
+        let high_only = enabled(gate(RiskGateLevel::High, true));
+        assert_eq!(high_only.evaluate_request(&bash, &bash_input("systemctl stop nginx"), &ctx()), PermissionEvaluation::Allow);
+        assert!(matches!(
+            high_only.evaluate_request(&bash, &bash_input("rm notes.txt"), &ctx()),
+            PermissionEvaluation::Ask(r) if r.reason.contains("删除文件")
+        ));
+        assert!(matches!(high_only.evaluate_request(&bash, &bash_input("rm -rf build"), &ctx()), PermissionEvaluation::Ask(_)));
+        let memory = crate::tools::memory::MemoryTool::new();
+        assert!(matches!(
+            high_only.evaluate_request(&memory, &json!({"action": "delete", "filename": "note"}), &ctx()),
+            PermissionEvaluation::Ask(_)
+        ));
+        // `all_writes` gates uncertain operations too; `high_and_medium` does not.
+        let all = enabled(gate(RiskGateLevel::AllWrites, true));
+        let uncertain = bash_input("python3 -c 'print(1)'");
+        assert!(matches!(all.evaluate_request(&bash, &uncertain, &ctx()), PermissionEvaluation::Ask(_)));
+        assert_eq!(
+            enabled(gate(RiskGateLevel::HighAndMedium, true)).evaluate_request(&bash, &uncertain, &ctx()),
+            PermissionEvaluation::Allow
+        );
+        // Exempt paths skip the gate for move / overwrite file targets under them, never for deletes.
+        let dir = crate::tools::util::test_support::TempDir::new("riskexempt");
+        std::fs::create_dir_all(dir.path().join("scratch")).unwrap();
+        std::fs::write(dir.path().join("scratch").join("app.log"), "old").unwrap();
+        let mut exempt_ctx = ctx();
+        exempt_ctx.cwd = dir.path().to_path_buf();
+        let exempt = enabled(RiskGateSettings {
+            enabled: true,
+            level: RiskGateLevel::HighAndMedium,
+            exempt_paths: vec![crate::tools::risk::normalize_path_key(&dir.path().join("scratch").to_string_lossy())],
+        });
+        assert_eq!(exempt.evaluate_request(&bash, &bash_input("cp other.txt scratch/app.log"), &exempt_ctx), PermissionEvaluation::Allow);
+        assert!(matches!(
+            exempt.evaluate_request(&bash, &bash_input("rm -rf scratch"), &exempt_ctx),
+            PermissionEvaluation::Ask(_)
+        ));
+        assert!(matches!(exempt.evaluate_request(&bash, &bash_input("rm -rf src"), &exempt_ctx), PermissionEvaluation::Ask(_)));
+        // Exemptions never silence non-file hits (disk, remote, uncertain).
+        assert!(matches!(exempt.evaluate_request(&bash, &bash_input("mkfs.ext4 /dev/sda"), &exempt_ctx), PermissionEvaluation::Ask(_)));
+    }
+
+    #[test]
+    fn risk_gate_other_tools() {
+        use crate::tools::risk::RiskGateLevel;
+        let dir = crate::tools::util::test_support::TempDir::new("risktools");
+        std::fs::write(dir.path().join("exists.txt"), "old").unwrap();
+        let mut c = ctx();
+        c.cwd = dir.path().to_path_buf();
+        let checker = PermissionChecker::with_risk_gate(
+            PermissionMode::BypassPermissions,
+            &PermissionSettings::default(),
+            Some(gate(RiskGateLevel::HighAndMedium, true)),
+        );
+        // write: overwriting an existing file asks, creating a new one does not.
+        let write = crate::tools::file_write::WriteTool::new();
+        assert!(matches!(
+            checker.evaluate_request(&write, &json!({"file_path": "exists.txt", "content": "new"}), &c),
+            PermissionEvaluation::Ask(r) if r.reason.contains("覆盖已有文件")
+        ));
+        assert_eq!(
+            checker.evaluate_request(&write, &json!({"file_path": "brand-new.txt", "content": "x"}), &c),
+            PermissionEvaluation::Allow
+        );
+        // edit: modifying an existing file asks.
+        let edit = crate::tools::file_edit::EditTool::new();
+        assert!(matches!(
+            checker.evaluate_request(&edit, &json!({"file_path": "exists.txt", "old_string": "a", "new_string": "b"}), &c),
+            PermissionEvaluation::Ask(r) if r.reason.contains("修改已有文件")
+        ));
+        // memory delete asks; read/list/search do not.
+        let memory = crate::tools::memory::MemoryTool::new();
+        assert!(matches!(
+            checker.evaluate_request(&memory, &json!({"action": "delete", "filename": "note"}), &c),
+            PermissionEvaluation::Ask(r) if r.reason.contains("删除记忆条目")
+        ));
+        assert_eq!(checker.evaluate_request(&memory, &json!({"action": "list"}), &c), PermissionEvaluation::Allow);
+        // update_topology clear / remove ask; adding nodes does not.
+        let topo = crate::tools::update_topology::UpdateTopologyTool::new();
+        assert!(matches!(checker.evaluate_request(&topo, &json!({"clear": true}), &c), PermissionEvaluation::Ask(_)));
+        assert!(matches!(checker.evaluate_request(&topo, &json!({"remove_nodes": ["a"]}), &c), PermissionEvaluation::Ask(_)));
+        assert!(matches!(checker.evaluate_request(&topo, &json!({"remove_edges": [{"from": "a", "to": "b"}]}), &c), PermissionEvaluation::Ask(_)));
+        assert_eq!(checker.evaluate_request(&topo, &json!({"nodes": [{"id": "host:a"}]}), &c), PermissionEvaluation::Allow);
+        // traffic_replay: non-safe method asks (high), GET does not.
+        let replay = crate::tools::traffic::TrafficReplayTool::new();
+        assert!(matches!(
+            checker.evaluate_request(&replay, &json!({"url": "https://target.test/api", "method": "POST"}), &c),
+            PermissionEvaluation::Ask(r) if r.reason.contains("高风险") && r.reason.contains("POST")
+        ));
+        assert!(matches!(
+            checker.evaluate_request(&replay, &json!({"url": "https://target.test/api", "method": "delete"}), &c),
+            PermissionEvaluation::Ask(_)
+        ));
+        assert_eq!(checker.evaluate_request(&replay, &json!({"url": "https://target.test/api", "method": "GET"}), &c), PermissionEvaluation::Allow);
+        assert_eq!(checker.evaluate_request(&replay, &json!({"url": "https://target.test/api"}), &c), PermissionEvaluation::Allow);
+        assert!(matches!(checker.evaluate_request(&replay, &json!({"batch": {"base_url": "https://t.test/", "method": "PUT"}}), &c), PermissionEvaluation::Ask(_)));
+    }
+
+    #[test]
+    fn risk_gate_session_key_is_category_plus_target() {
+        use crate::tools::risk::RiskGateLevel;
+        let bash = crate::tools::bash::BashTool::new();
+        let checker = PermissionChecker::with_risk_gate(
+            PermissionMode::BypassPermissions,
+            &PermissionSettings::default(),
+            Some(gate(RiskGateLevel::HighAndMedium, true)),
+        );
+        let key = |cmd: &str| match checker.evaluate_request(&bash, &bash_input(cmd), &ctx()) {
+            PermissionEvaluation::Ask(r) => r.session_key,
+            other => panic!("expected ask for {cmd}, got {other:?}"),
+        };
+        let k1 = key("rm -rf build");
+        let k2 = key("rm -rf src");
+        let k3 = key("rm notes.txt");
+        assert_ne!(k1, k2, "different targets have different keys");
+        assert_ne!(k1, k3, "different levels/categories have different keys");
+        assert!(k1.starts_with("bash:risk:high:delete:"), "{k1}");
+        assert!(k3.starts_with("bash:risk:medium:delete:"), "{k3}");
+        // Same command -> same key (so the broker's allow_session short-circuit works).
+        assert_eq!(k1, key("rm -rf build"));
+        // Approving one target never matches another: the broker stores the exact key.
+        let broker = ApprovalBroker::new(Duration::from_secs(5));
+        broker.allow_session_key("s1", &k1);
+        assert!(broker.session_allowed("s1", &k1));
+        assert!(!broker.session_allowed("s1", &k2));
+        assert!(!broker.session_allowed("s1", "bash:rm"));
+        assert!(!broker.session_allowed("s1", "bash"));
+        // An ordinary (non-risk) prompt keeps its coarse key.
+        let ordinary = PermissionChecker::new(PermissionMode::Default, &PermissionSettings::default());
+        match ordinary.evaluate_request(&bash, &bash_input("git status"), &ctx()) {
+            PermissionEvaluation::Ask(r) => {
+                assert_eq!(r.session_key, "bash:git status");
+                assert!(!is_risk_session_key(&r.session_key));
+            }
+            other => panic!("expected ask, got {other:?}"),
+        }
+    }
+
+    // ---------- session keys for network commands ----------
+
+    #[test]
+    fn network_command_session_keys_include_method_and_host() {
+        let checker = PermissionChecker::new(PermissionMode::Default, &PermissionSettings::default());
+        let bash = crate::tools::bash::BashTool::new();
+        let key = |cmd: &str| match checker.evaluate_request(&bash, &bash_input(cmd), &ctx()) {
+            PermissionEvaluation::Ask(r) => r.session_key,
+            other => panic!("expected ask for {cmd}, got {other:?}"),
+        };
+        // Same host, same method -> same key regardless of path / headers / flags.
+        assert_eq!(key("curl -s https://target.example/a"), key("curl -sS https://target.example/b?q=1"));
+        assert_eq!(key("curl -s -H 'X: 1' https://target.example/"), key("curl https://target.example/"));
+        // Different method -> different key.
+        assert_ne!(key("curl https://target.example/api"), key("curl -X DELETE https://target.example/api"));
+        assert_ne!(key("curl https://target.example/api"), key("curl -X POST https://target.example/api -d a=1"));
+        assert_ne!(key("curl https://target.example/api"), key("curl -d a=1 https://target.example/api"));
+        assert_eq!(key("curl -d a=1 https://t.example/"), key("curl -X POST https://t.example/"));
+        assert_eq!(key("curl --data x https://t.example/"), "bash:curl POST t.example");
+        assert_eq!(key("curl -X delete https://t.example/"), "bash:curl DELETE t.example");
+        assert_eq!(key("curl -XPUT https://t.example/"), "bash:curl PUT t.example");
+        assert_eq!(key("curl --request PATCH https://t.example/"), "bash:curl PATCH t.example");
+        assert_eq!(key("curl -G -d a=1 https://t.example/"), "bash:curl GET t.example");
+        // Different host -> different key.
+        assert_ne!(key("curl https://a.example/"), key("curl https://b.example/"));
+        assert_eq!(key("curl https://a.example/"), "bash:curl GET a.example");
+        // Credentials / ports / userinfo: host only, lowercased, no secrets. The password
+        // marker is assembled at runtime so the test source holds no credential literal.
+        let pw_marker = format!("{}{}", "zqx", "pw77102");
+        assert_eq!(
+            key(&format!("curl https://User:{pw_marker}@a.example:8443/x")),
+            "bash:curl GET a.example"
+        );
+        assert!(!key(&format!("curl https://User:{pw_marker}@a.example:8443/x")).contains(&pw_marker));
+        assert_eq!(key("curl http://10.0.0.5:8080/admin"), "bash:curl GET 10.0.0.5");
+        // wget / HTTPie.
+        assert_eq!(key("wget https://t.example/f"), "bash:wget GET t.example");
+        assert_eq!(key("wget --post-data a=1 https://t.example/"), "bash:wget POST t.example");
+        assert_eq!(key("wget --method=PUT https://t.example/"), "bash:wget PUT t.example");
+        assert_eq!(key("http https://t.example/"), "bash:http GET t.example");
+        assert_eq!(key("http DELETE https://t.example/x"), "bash:http DELETE t.example");
+        assert_eq!(key("https POST https://t.example/x"), "bash:https POST t.example");
+        // nc / ssh: no HTTP method, host (and port) only.
+        assert_eq!(key("nc -zv 10.0.0.5 443"), "bash:nc 10.0.0.5");
+        assert_eq!(key("ssh user@host.example 'id'"), "bash:ssh host.example");
+        assert_ne!(key("ssh user@a.example 'id'"), key("ssh user@b.example 'id'"));
+        // Two invocations in one command keep both pairs (order-insensitive).
+        assert_eq!(
+            key("curl https://a.example/ ; curl -X DELETE https://b.example/"),
+            key("curl -X DELETE https://b.example/; curl https://a.example/")
+        );
+        // Variables in the host position are not resolvable: the key stays coarse but
+        // never merges a write method into a read one.
+        assert_ne!(key("curl \"$URL\""), key("curl -X DELETE \"$URL\""));
+        // Non-network commands keep the historical subcommand keys.
+        assert_eq!(key("git status"), "bash:git status");
+        assert_eq!(key("git status --short"), "bash:git status");
+        assert_ne!(key("git status"), key("rm -rf /"));
+        assert_eq!(key("ls -la"), "bash:ls");
+    }
+
+    #[test]
+    fn src_redline_blocks_bash_write_even_in_bypass_and_with_allow_rules() {
+        use crate::engagement::EngagementMode;
+        use crate::tools::BashTool;
+        use crate::tools::contract::tool_ctx_with_test_engagement_mode;
+
+        let bash = BashTool::new();
+        let write_cmd =
+            json!({"command": "curl -X POST https://example.test/api -d 'x=1'"});
+        let read_cmd = json!({"command": "curl -sS https://example.test/"});
+        let src_ctx = tool_ctx_with_test_engagement_mode(ctx(), EngagementMode::Src);
+
+        // Tool-level check asks in SRC mode; safe GET stays allowed.
+        assert!(matches!(
+            bash.check_permissions(&write_cmd, &src_ctx),
+            PermissionDecision::Ask(reason) if reason.contains("SRC mode")
+        ));
+        assert_eq!(bash.check_permissions(&read_cmd, &src_ctx), PermissionDecision::Allow);
+
+        // bypassPermissions + allow rules + inline-skill extra_allow cannot silently bypass
+        // the SRC red line; the prompter must confirm (DenyPrompter -> denial).
+        let permissive = PermissionChecker::new(
+            PermissionMode::BypassPermissions,
+            &settings(&["bash", "bash(curl *)"], &[], &[]),
+        );
+        let extra = parse_allow_rules(&["bash".to_string()]);
+        match permissive.evaluate_request_with_allow(&bash, &write_cmd, &src_ctx, &extra) {
+            PermissionEvaluation::Ask(request) => {
+                assert!(request.reason.contains("SRC mode"), "{}", request.reason);
+            }
+            other => panic!("SRC bash red line bypassed: {other:?}"),
+        }
+        assert!(matches!(
+            permissive.evaluate(&bash, &write_cmd, &src_ctx, &DenyPrompter),
+            PermissionDecision::Deny(_)
+        ));
+
+        // dontAsk denies; plan denies with the plan-mode error; GET stays allowed in SRC.
+        let dont = PermissionChecker::new(PermissionMode::DontAsk, &PermissionSettings::default());
+        assert!(matches!(
+            dont.evaluate_request(&bash, &write_cmd, &src_ctx),
+            PermissionEvaluation::Deny(_)
+        ));
+        let plan = PermissionChecker::new(PermissionMode::Plan, &PermissionSettings::default());
+        assert!(matches!(
+            plan.evaluate_request(&bash, &write_cmd, &src_ctx),
+            PermissionEvaluation::Deny(reason) if reason.contains("plan mode")
+        ));
+        assert_eq!(
+            permissive.evaluate_request(&bash, &read_cmd, &src_ctx),
+            PermissionEvaluation::Allow
+        );
+
+        // Red-team mode keeps the historical bypass behavior.
+        let red_ctx = tool_ctx_with_test_engagement_mode(ctx(), EngagementMode::RedTeam);
+        assert_eq!(
+            permissive.evaluate_request(&bash, &write_cmd, &red_ctx),
+            PermissionEvaluation::Allow
+        );
     }
 }

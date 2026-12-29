@@ -22,7 +22,7 @@ import { NAV_ITEMS } from "@/lib/nav";
 import { errorMessage, isAbortError } from "@/lib/utils";
 
 const KBD_CLASS =
-  "inline-flex h-4 min-w-4 items-center justify-center rounded border bg-muted px-1 font-mono text-[10px] leading-none text-muted-foreground";
+  "inline-flex h-icon min-w-icon items-center justify-center rounded-xs border bg-muted px-1 font-mono text-[10px] leading-none text-muted-foreground";
 
 export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const navigate = useAppNavigate();

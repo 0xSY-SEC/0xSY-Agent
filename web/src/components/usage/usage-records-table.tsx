@@ -89,15 +89,15 @@ const COLUMNS: ColumnSpec[] = [
   { key: "source", label: "来源", hideClass: "hidden lg:table-cell" },
   { key: "model", label: "模型", headClass: "max-w-[220px]" },
   { key: "total", label: "总 Token", align: "right", headClass: "w-[92px]", cellClass: "font-medium text-foreground" },
-  { key: "input", label: "输入", align: "right", hideClass: "hidden lg:table-cell", headClass: "w-[78px]" },
-  { key: "output", label: "输出", align: "right", hideClass: "hidden lg:table-cell", headClass: "w-[78px]" },
-  { key: "cacheRead", label: "缓存读", align: "right", hideClass: "hidden xl:table-cell", headClass: "w-[78px]" },
+  { key: "input", label: "输入", align: "right", hideClass: "hidden lg:table-cell", headClass: "w-[80px]" },
+  { key: "output", label: "输出", align: "right", hideClass: "hidden lg:table-cell", headClass: "w-[80px]" },
+  { key: "cacheRead", label: "缓存读", align: "right", hideClass: "hidden xl:table-cell", headClass: "w-[80px]" },
   { key: "cacheWrite", label: "缓存写", align: "right", hideClass: "hidden xl:table-cell", headClass: "w-[84px]" },
   { key: "turn", label: "轮次", align: "right", hideClass: "hidden lg:table-cell", headClass: "w-[56px]" },
 ];
 
-const HEAD_CLASS = "h-8 px-2.5 text-[11px] font-medium text-muted-foreground";
-const CELL_CLASS = "px-2.5 py-2.5 text-xs";
+const HEAD_CLASS = "h-control-sm px-3 text-[11px] font-medium text-muted-foreground";
+const CELL_CLASS = "px-3 py-3 text-xs";
 
 function columnByKey(key: SortKey): ColumnSpec {
   const found = COLUMNS.find((column) => column.key === key);
@@ -154,7 +154,7 @@ function compareRecords(a: UsageRecord, b: UsageRecord, key: SortKey, dir: SortD
 
 function DetailField({ label, children, mono = true }: { label: string; children: React.ReactNode; mono?: boolean }) {
   return (
-    <div className="min-w-0 space-y-0.5">
+    <div className="min-w-0 space-y-1">
       <dt className="text-[10px] text-muted-foreground">{label}</dt>
       <dd className={cn("min-w-0 break-all text-[11px] text-foreground", mono && "font-mono")}>{children}</dd>
     </div>
@@ -200,15 +200,15 @@ function RecordDetailRow({
             type="button"
             variant="outline"
             size="xs"
-            className="h-7 gap-1 px-2 text-[11px]"
+            className="h-control-sm gap-1 px-2 text-[11px]"
             onClick={() => void handleCopy()}
             data-testid={`usage-record-copy-${record.id}`}
           >
-            {copied ? <Check className="size-3 text-emerald-600" /> : <Copy className="size-3" />}
+            {copied ? <Check className="size-icon text-emerald-600" /> : <Copy className="size-icon" />}
             复制 JSON
           </Button>
         </div>
-        <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 sm:grid-cols-3 lg:grid-cols-4">
+        <dl className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-3 lg:grid-cols-4">
           <DetailField label="完整时间">{record.ts_ms ? formatDateTime(record.ts_ms) : "—"}</DetailField>
           <DetailField label="来源">
             {usageSourceLabel(record.source)}（{record.source || "—"}）
@@ -264,7 +264,7 @@ function RecordRow({
   return (
     <>
       <TableRow data-testid={`usage-record-row-${record.id}`} data-expanded={expanded ? "true" : undefined}>
-        <TableCell className="w-8 px-1.5 py-2.5">
+        <TableCell className="w-8 px-2 py-3">
           <button
             type="button"
             onClick={onToggle}
@@ -272,9 +272,12 @@ function RecordRow({
             aria-label={expanded ? "收起调用详情" : "展开调用详情"}
             title={expanded ? "收起调用详情" : "展开调用详情"}
             data-testid={`usage-record-expand-${record.id}`}
-            className="flex size-7 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className="flex size-control-xs items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           >
-            <ChevronDown className={cn("size-3.5 transition-transform", expanded && "rotate-180")} aria-hidden="true" />
+            <ChevronDown
+              className={cn("size-icon transition-transform", expanded && "rotate-180")}
+              aria-hidden="true"
+            />
           </button>
         </TableCell>
         <TableCell className={cn(CELL_CLASS, visibility("time"))}>
@@ -386,7 +389,7 @@ export function UsageRecordsTable({
 
   return (
     <Card className="gap-0 overflow-hidden py-0 shadow-xs" data-testid="usage-records-card">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-sm font-semibold">调用明细</h2>
           <span className="text-[11px] tabular-nums text-muted-foreground" data-testid="usage-records-count">
@@ -405,8 +408,8 @@ export function UsageRecordsTable({
           ) : null}
         </div>
         {recordsLoading && !loading ? (
-          <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
-            <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+          <span className="inline-flex items-center gap-2 text-[11px] text-muted-foreground">
+            <Loader2 className="size-icon animate-spin" aria-hidden="true" />
             更新中…
           </span>
         ) : null}
@@ -415,7 +418,7 @@ export function UsageRecordsTable({
       {loading ? (
         <div className="space-y-2 p-4">
           {["r1", "r2", "r3", "r4", "r5", "r6"].map((key) => (
-            <Skeleton key={key} className="h-8 w-full" />
+            <Skeleton key={key} className="h-control-sm w-full" />
           ))}
         </div>
       ) : (
@@ -424,10 +427,10 @@ export function UsageRecordsTable({
             <div
               role="alert"
               data-testid="usage-records-error"
-              className="flex flex-wrap items-center justify-between gap-2 border-b border-destructive/20 bg-destructive/5 px-4 py-2.5 text-xs text-destructive"
+              className="flex flex-wrap items-center justify-between gap-2 border-b border-destructive/20 bg-destructive/5 px-4 py-3 text-xs text-destructive"
             >
               <span className="flex min-w-0 items-center gap-2">
-                <CircleAlert className="size-3.5 shrink-0" aria-hidden="true" />
+                <CircleAlert className="size-icon shrink-0" aria-hidden="true" />
                 <span className="min-w-0">
                   调用明细加载失败：{error}
                   {records ? "（当前展示上次获取的明细）" : ""}
@@ -441,9 +444,13 @@ export function UsageRecordsTable({
                   onClick={onRetry}
                   disabled={recordsLoading}
                   data-testid="usage-records-retry"
-                  className="h-7 shrink-0"
+                  className="h-control-sm shrink-0"
                 >
-                  {recordsLoading ? <Loader2 className="size-3 animate-spin" /> : <RefreshCw className="size-3" />}
+                  {recordsLoading ? (
+                    <Loader2 className="size-icon animate-spin" />
+                  ) : (
+                    <RefreshCw className="size-icon" />
+                  )}
                   重试
                 </Button>
               ) : null}
@@ -461,7 +468,7 @@ export function UsageRecordsTable({
               <Table>
                 <TableHeader>
                   <TableRow className="hover:bg-transparent">
-                    <TableHead className="h-8 w-8 px-1.5">
+                    <TableHead className="h-control-sm w-8 px-2">
                       <span className="sr-only">展开详情</span>
                     </TableHead>
                     {COLUMNS.map((column) => {
@@ -486,7 +493,7 @@ export function UsageRecordsTable({
                           >
                             <span>{column.label}</span>
                             <Icon
-                              className={cn("size-3 shrink-0", active ? "opacity-100" : "opacity-45")}
+                              className={cn("size-icon shrink-0", active ? "opacity-100" : "opacity-45")}
                               aria-hidden="true"
                             />
                           </button>
@@ -515,7 +522,7 @@ export function UsageRecordsTable({
 
       {!loading && total > 0 ? (
         <div
-          className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2.5 text-[11px] text-muted-foreground"
+          className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-3 text-[11px] text-muted-foreground"
           data-testid="usage-records-footer"
         >
           <span className="tabular-nums" data-testid="usage-pagination-info">
@@ -531,9 +538,9 @@ export function UsageRecordsTable({
               aria-label="上一页"
               title="上一页"
               data-testid="usage-page-prev"
-              className="h-7 gap-0.5 px-2 text-[11px]"
+              className="h-control-sm gap-1 px-2 text-[11px]"
             >
-              <ChevronLeft className="size-3" aria-hidden="true" />
+              <ChevronLeft className="size-icon" aria-hidden="true" />
               上一页
             </Button>
             <Button
@@ -545,10 +552,10 @@ export function UsageRecordsTable({
               aria-label="下一页"
               title="下一页"
               data-testid="usage-page-next"
-              className="h-7 gap-0.5 px-2 text-[11px]"
+              className="h-control-sm gap-1 px-2 text-[11px]"
             >
               下一页
-              <ChevronRight className="size-3" aria-hidden="true" />
+              <ChevronRight className="size-icon" aria-hidden="true" />
             </Button>
           </div>
         </div>

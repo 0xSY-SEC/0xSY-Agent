@@ -327,8 +327,8 @@ async fn meta_exposes_model_tools_and_never_secrets() {
     assert_eq!(meta["engagement_mode"], "red_team");
     assert_eq!(meta["engagement_modes"], json!(["red_team", "src"]));
     assert_eq!(meta["reasoning_effort"], "none");
-    // The gateway catalog is empty in this test; the configured model is synthesized and
-    // picks up ZCode's built-in defaults (`.*` rule).
+    // The gateway catalog is empty in this test; the configured model is synthesized.
+    // Unknown models have no specific ZCode rule, so context/output limits are omitted (BUG-25).
     assert_eq!(
         meta["models"],
         json!([{
@@ -336,8 +336,6 @@ async fn meta_exposes_model_tools_and_never_secrets() {
             "provider": "",
             "display_name": "test-model",
             "reasoning_levels": ["none", "low", "high", "max"],
-            "context_window": 1_000_000,
-            "max_output_tokens": 128_000,
         }])
     );
 
@@ -1717,8 +1715,9 @@ async fn meta_lists_gateway_models_and_the_configured_reasoning_effort() {
     assert_eq!(models[2]["provider"], "");
     assert_eq!(models[2]["display_name"], "test-model");
     assert_eq!(models[2]["reasoning_levels"], json!(["none", "low", "high", "max"]));
-    assert_eq!(models[2]["context_window"], 1_000_000);
-    assert_eq!(models[2]["max_output_tokens"], 128_000);
+    // Unknown model without a specific ZCode rule: no fabricated 1M/128k defaults (BUG-25).
+    assert!(models[2].get("context_window").is_none(), "{body}");
+    assert!(models[2].get("max_output_tokens").is_none(), "{body}");
 }
 
 #[tokio::test]
@@ -2185,7 +2184,11 @@ async fn agent_transcript_endpoint_serves_messages_and_metadata_with_validation_
         )
         .with_transcript_dir(&transcripts),
     );
-    let app = router(state);
+    let app = router(state.clone());
+    // Hand-written records below carry no ownership fields: they are pre-ownership data,
+    // attributed to the default project (AGENTS.md hard constraint 6 requires an owner claim).
+    let default_project = state.projects.default_project_id().expect("default project");
+    let transcript_uri = |agent_id: &str| format!("/api/agents/{agent_id}/transcript?project_id={default_project}");
 
     let id = "a10d2818899d74949bba45c89c3198108";
     std::fs::write(
@@ -2205,7 +2208,7 @@ async fn agent_transcript_endpoint_serves_messages_and_metadata_with_validation_
     .unwrap();
 
     let (status, content_type, body) =
-        send(app.clone(), get_request(&format!("/api/agents/{id}/transcript"))).await;
+        send(app.clone(), get_request(&transcript_uri(id))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(content_type.unwrap_or_default().starts_with("application/json"));
     let json: Value = serde_json::from_str(&body).unwrap();
@@ -2231,7 +2234,7 @@ async fn agent_transcript_endpoint_serves_messages_and_metadata_with_validation_
     )
     .unwrap();
     let (status, _, body) =
-        send(app.clone(), get_request(&format!("/api/agents/{no_meta}/transcript"))).await;
+        send(app.clone(), get_request(&transcript_uri(no_meta))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let json: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(json["id"], no_meta);
@@ -2247,7 +2250,7 @@ async fn agent_transcript_endpoint_serves_messages_and_metadata_with_validation_
     .unwrap();
     std::fs::write(transcripts.join(format!("{bad_meta}.json")), "{not json").unwrap();
     let (status, _, body) =
-        send(app.clone(), get_request(&format!("/api/agents/{bad_meta}/transcript"))).await;
+        send(app.clone(), get_request(&transcript_uri(bad_meta))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let json: Value = serde_json::from_str(&body).unwrap();
     assert!(json["meta"].is_null(), "{body}");
@@ -2255,7 +2258,7 @@ async fn agent_transcript_endpoint_serves_messages_and_metadata_with_validation_
 
     // Missing transcript -> 404.
     let (status, _, body) =
-        send(app.clone(), get_request("/api/agents/a-missing/transcript")).await;
+        send(app.clone(), get_request(&transcript_uri("a-missing"))).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     let err: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(err["error"], "transcript not found");
@@ -2268,7 +2271,7 @@ async fn agent_transcript_endpoint_serves_messages_and_metadata_with_validation_
     )
     .unwrap();
     let (status, _, body) =
-        send(app.clone(), get_request(&format!("/api/agents/{corrupt}/transcript"))).await;
+        send(app.clone(), get_request(&transcript_uri(corrupt))).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     let err: Value = serde_json::from_str(&body).unwrap();
     assert!(
@@ -2281,7 +2284,7 @@ async fn agent_transcript_endpoint_serves_messages_and_metadata_with_validation_
     for raw in ["bad%20id", "..%2Fx", "%2E%2E", "a.b", long_id.as_str()] {
         let (status, _, body) = send(
             app.clone(),
-            get_request(&format!("/api/agents/{raw}/transcript")),
+            get_request(&format!("/api/agents/{raw}/transcript?project_id={default_project}")),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "GET {raw}: {body}");
@@ -2660,10 +2663,10 @@ async fn background_agent_events_and_tasks_are_visible_during_and_after_a_web_ru
     assert_eq!(output["eof"], true);
     assert_eq!(output["text"], "child result");
 
-    // And its transcript is readable through the same endpoint.
+    // And its transcript is readable through the same endpoint (owned by the launching session).
     let (status, _, body) = send(
         app.clone(),
-        get_request(&format!("/api/agents/{agent_id}/transcript")),
+        get_request(&format!("/api/agents/{agent_id}/transcript?session_id={id}")),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -2742,9 +2745,10 @@ async fn sync_agent_transcript_is_readable_via_agents_endpoint() {
             && event["agent_id"] == agent_id.as_str()
     }));
 
+    // Owned by the session that launched the sync child.
     let (status, _, body) = send(
         app.clone(),
-        get_request(&format!("/api/agents/{agent_id}/transcript")),
+        get_request(&format!("/api/agents/{agent_id}/transcript?session_id={id}")),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -4374,33 +4378,36 @@ async fn vuln_api_project_filter_attribution_and_stats() {
     let (_, _, body) = send(app.clone(), get_request(&format!("/api/projects/{project_b}"))).await;
     assert_eq!(body_json(&body)["vuln_count"], 0);
 
-    // PATCH can reassign / clear the project.
+    // PATCH cannot reassign or clear `project_id` (BUG-41: immutable after creation).
     let (_, _, body) = send(app.clone(), get_request(&format!("/api/vulns?project_id={project_a}"))).await;
     let id = body_json(&body)["items"][0]["id"].as_u64().unwrap();
     let (st, _, body) = send(
         app.clone(),
         Request::builder()
             .method("PATCH")
-            .uri(format!("/api/vulns/{id}"))
+            .uri(format!("/api/vulns/{id}?project_id={project_a}"))
             .header("content-type", "application/json")
             .body(Body::from(serde_json::to_vec(&json!({"project_id": project_b})).unwrap()))
             .unwrap(),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "{body}");
-    assert_eq!(body_json(&body)["project_id"], project_b);
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body_json(&body)["code"], "project_id_immutable");
     let (st, _, body) = send(
         app.clone(),
         Request::builder()
             .method("PATCH")
-            .uri(format!("/api/vulns/{id}"))
+            .uri(format!("/api/vulns/{id}?project_id={project_a}"))
             .header("content-type", "application/json")
             .body(Body::from(serde_json::to_vec(&json!({"project_id": null})).unwrap()))
             .unwrap(),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "{body}");
-    assert!(body_json(&body)["project_id"].is_null());
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body_json(&body)["code"], "project_id_immutable");
+    // The record's project is unchanged.
+    let (_, _, body) = send(app.clone(), get_request(&format!("/api/vulns/{id}"))).await;
+    assert_eq!(body_json(&body)["project_id"], project_a);
 }
 
 #[tokio::test]

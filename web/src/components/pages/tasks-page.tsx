@@ -377,9 +377,9 @@ export function TasksPage() {
               后端接口未就绪
             </Badge>
           ) : (
-            <Badge variant="outline" className="gap-1.5 font-normal text-muted-foreground">
+            <Badge variant="outline" className="gap-2 font-normal text-muted-foreground">
               <span
-                className={cn("size-1.5 rounded-full", loadError ? "bg-amber-500" : "animate-pulse bg-emerald-500")}
+                className={cn("size-2 rounded-full", loadError ? "bg-amber-500" : "animate-pulse bg-emerald-500")}
               />
               {loadError ? "连接异常" : "实时同步中"}
             </Badge>
@@ -402,15 +402,15 @@ export function TasksPage() {
 
       <TaskStatsBar tasks={statusFacetTasks} />
 
-      <div className="flex flex-wrap items-center gap-2.5" data-testid="tasks-filter-bar">
+      <div className="flex flex-wrap items-center gap-3" data-testid="tasks-filter-bar">
         <ProjectFilter
           value={projectFilter}
           onChange={handleProjectFilterChange}
           testId="tasks-project-filter"
-          triggerClassName="w-[176px]"
+          triggerClassName="w-44"
         />
         <fieldset
-          className="m-0 inline-flex min-w-0 items-center rounded-lg border bg-muted/40 p-0.5"
+          className="m-0 inline-flex min-w-0 items-center rounded-md border bg-muted/40 p-1"
           aria-label="按类型筛选"
           data-testid="tasks-kind-segment"
         >
@@ -424,12 +424,12 @@ export function TasksPage() {
                 onClick={() => setKindFilter(opt.value)}
                 data-testid={`tasks-kind-${opt.value}`}
                 className={cn(
-                  "h-7 rounded-md px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                  "inline-flex h-control-xs items-center gap-1 rounded-sm px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
                   selected ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
                 )}
               >
                 {opt.label}
-                <span className="ml-1.5 tabular-nums text-muted-foreground">{opt.count}</span>
+                <span className="tabular-nums text-muted-foreground">{opt.count}</span>
               </button>
             );
           })}
@@ -440,7 +440,7 @@ export function TasksPage() {
             size="sm"
             aria-label="按状态筛选"
             data-testid="tasks-status-select"
-            className="h-8 w-[126px] text-xs"
+            className="h-control-sm w-32 text-xs"
           >
             <SelectValue />
           </SelectTrigger>
@@ -460,7 +460,7 @@ export function TasksPage() {
               size="sm"
               aria-label="按会话筛选"
               data-testid="tasks-session-select"
-              className="h-8 w-[150px] text-xs"
+              className="h-control-sm w-38 text-xs"
             >
               <SelectValue />
             </SelectTrigger>
@@ -477,9 +477,9 @@ export function TasksPage() {
           </Select>
         ) : null}
 
-        <div className="relative min-w-[200px] flex-1 sm:max-w-xs">
+        <div className="relative min-w-50 flex-1 sm:max-w-xs">
           <Search
-            className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+            className="pointer-events-none absolute top-1/2 left-3 size-icon -translate-y-1/2 text-muted-foreground"
             aria-hidden="true"
           />
           <Input
@@ -488,22 +488,22 @@ export function TasksPage() {
             placeholder="搜索描述、命令或会话 ID…"
             aria-label="搜索任务"
             data-testid="tasks-search-input"
-            className="h-8 pr-7 pl-8 text-xs"
+            className="h-control-sm pr-8 pl-8 text-xs"
           />
           {query ? (
             <button
               type="button"
               onClick={() => setQuery("")}
               aria-label="清空搜索"
-              className="absolute top-1/2 right-2 -translate-y-1/2 rounded-sm text-muted-foreground hover:text-foreground"
+              className="absolute top-1/2 right-0 flex size-control-sm -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
             >
-              <X className="size-3.5" />
+              <X className="size-icon" />
             </button>
           ) : null}
         </div>
 
         {hasActiveFilters ? (
-          <Button type="button" variant="ghost" size="sm" onClick={clearFilters} className="h-8 px-2 text-xs">
+          <Button type="button" variant="ghost" size="sm" onClick={clearFilters} className="h-control-sm px-2 text-xs">
             重置筛选
           </Button>
         ) : null}
@@ -538,7 +538,7 @@ export function TasksPage() {
       ) : initialLoading && tasks.length === 0 ? (
         <Card className="py-0">
           <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground" role="status">
-            <Loader2 className="size-4 animate-spin" />
+            <Loader2 className="size-icon animate-spin" />
             正在加载后台任务…
           </div>
         </Card>
@@ -569,9 +569,9 @@ export function TasksPage() {
       ) : (
         <>
           {loadError ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/5 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300">
-              <span className="flex items-center gap-2">
-                <CircleAlert className="size-3.5 shrink-0" />
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-xs text-amber-800 dark:text-amber-300">
+              <span className="flex items-start gap-2">
+                <CircleAlert className="size-icon shrink-0 icon-first-line" />
                 任务列表刷新失败：{loadError.message}（当前展示上次获取的数据）
               </span>
               <Button type="button" variant="outline" size="xs" onClick={() => void handleManualRefresh()}>
@@ -580,9 +580,9 @@ export function TasksPage() {
             </div>
           ) : null}
           <Card className="gap-0 overflow-hidden py-0 shadow-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5 text-xs text-muted-foreground">
-              <span className="flex items-center gap-1.5">
-                <ListChecks className="size-3.5" aria-hidden="true" />
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-3 text-xs text-muted-foreground">
+              <span className="flex items-center gap-2">
+                <ListChecks className="size-icon" aria-hidden="true" />
                 任务列表
                 <span className="text-muted-foreground/50">·</span>
                 <span className="tabular-nums" data-testid="tasks-filter-count">

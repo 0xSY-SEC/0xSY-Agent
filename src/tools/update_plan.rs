@@ -56,7 +56,7 @@ impl Tool for UpdatePlanTool {
     }
 
     fn description(&self) -> &str {
-        "Create or update the main agent's numbered task plan that the user sees in the console (steps 1, 2, 3, ... with status and progress). Call it at the start of every multi-step task with the complete ordered step list (status `pending`), then call it again whenever progress changes: mark the current step `in_progress` with a short `note`, mark finished steps `completed`, and always send the complete list (each call replaces the previous plan). Keep the same step order and numbering across updates. Send `plan: []` to clear the plan. Main agent only — subagents must not call it."
+        "Create or update the main agent's numbered task plan that the user sees in the console (steps 1, 2, 3, ... with status and progress). Call it at the start of every multi-step task with the complete ordered step list (status `pending`), then call it again whenever progress changes: mark the current step `in_progress` with a short `note`, mark finished steps `completed`, and always send the complete list (each call replaces the previous plan). Keep the same step order and numbering across updates. Send `plan: []` to clear the plan. Main agent only — subagents must not call it. Fork subagents cannot use this tool: it is inherited only because a fork shares the parent's tool array for prompt caching, and calling it from a fork is rejected."
     }
 
     fn input_schema(&self) -> Value {

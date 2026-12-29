@@ -167,7 +167,7 @@ function BrowserFrameViewport({
     <div className="flex flex-col items-center justify-center gap-2 p-8 text-center text-xs text-zinc-400">
       {!watching ? (
         <>
-          <MonitorOff className="size-7 opacity-60" aria-hidden="true" />
+          <MonitorOff className="size-icon-lg opacity-60" aria-hidden="true" />
           <p>已停止查看实时画面</p>
           <Button
             type="button"
@@ -181,7 +181,7 @@ function BrowserFrameViewport({
         </>
       ) : (
         <>
-          <Loader2 className="size-6 animate-spin" aria-hidden="true" />
+          <Loader2 className="size-icon-md animate-spin" aria-hidden="true" />
           <p>{sidecarMissing ? "等待浏览器环境准备…" : "正在等待浏览器画面帧…"}</p>
           <p className="text-[11px] text-zinc-500">可在上方点击「接管浏览器」拉起实例并接管鼠标键盘</p>
         </>
@@ -902,16 +902,16 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
         className="flex w-full max-w-none flex-col gap-0 p-0 sm:w-[calc(100vw-2rem)] sm:max-w-[880px]"
         data-testid="browser-view-sheet"
       >
-        <div className="shrink-0 space-y-3 border-b px-4 py-3.5">
+        <div className="shrink-0 space-y-3 border-b p-4">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
-                <Monitor className="size-4 shrink-0 text-sky-500" aria-hidden="true" />
+                <Monitor className="size-icon shrink-0 text-sky-500" aria-hidden="true" />
                 <SheetTitle className="text-sm font-semibold">浏览器实时画面</SheetTitle>
                 <Badge
                   variant={mode === "human" ? "default" : "secondary"}
                   className={cn(
-                    "h-5 rounded-md px-2 text-[11px] font-medium",
+                    "text-[11px] font-medium",
                     mode === "human" && "bg-amber-500 text-amber-950 hover:bg-amber-500",
                   )}
                   data-testid="browser-control-mode-badge"
@@ -931,7 +931,7 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
                   role="status"
                 >
                   {(connState === "reconnecting" || (watching && connState === "connecting")) && (
-                    <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                    <Loader2 className="size-icon animate-spin" aria-hidden="true" />
                   )}
                   {connLabel}
                 </span>
@@ -957,11 +957,11 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
               title="关闭"
               className="-mt-1 -mr-1 shrink-0 text-muted-foreground hover:text-foreground"
             >
-              <X className="size-4" />
+              <X className="size-icon" />
             </Button>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-2">
             <Button
               type="button"
               variant="ghost"
@@ -973,7 +973,7 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
               onClick={() => void runViewAction("back")}
               className="shrink-0"
             >
-              <ArrowLeft className="size-4" />
+              <ArrowLeft className="size-icon" />
             </Button>
             <Button
               type="button"
@@ -986,7 +986,7 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
               onClick={() => void runViewAction("forward")}
               className="shrink-0"
             >
-              <ArrowRight className="size-4" />
+              <ArrowRight className="size-icon" />
             </Button>
             <Button
               type="button"
@@ -999,9 +999,13 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
               onClick={(e) => void runViewAction("reload", { ignore_cache: e.shiftKey })}
               className="shrink-0"
             >
-              {navBusy === "reload" ? <Loader2 className="size-4 animate-spin" /> : <RotateCw className="size-4" />}
+              {navBusy === "reload" ? (
+                <Loader2 className="size-icon animate-spin" />
+              ) : (
+                <RotateCw className="size-icon" />
+              )}
             </Button>
-            <Globe className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+            <Globe className="size-icon shrink-0 text-muted-foreground" aria-hidden="true" />
             <Input
               ref={urlInputRef}
               type="text"
@@ -1053,7 +1057,7 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
                 swallowedKeysRef.current.delete(e.code || e.key);
                 e.stopPropagation();
               }}
-              className="h-8 min-w-0 flex-1 text-xs"
+              className="h-control-sm min-w-0 flex-1 text-xs"
             />
             <Button
               type="button"
@@ -1062,9 +1066,9 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
               disabled={navBusy !== null}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => void handleNavigateSubmit()}
-              className="h-8 shrink-0 gap-1 px-2.5 text-xs"
+              className="shrink-0 gap-1 px-3 text-xs"
             >
-              {navBusy !== null ? <Loader2 className="size-3.5 animate-spin" /> : null}
+              {navBusy !== null ? <Loader2 className="size-icon animate-spin" /> : null}
               前往
             </Button>
             <Button
@@ -1078,7 +1082,7 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
               onClick={() => void runViewAction("new_tab")}
               className="shrink-0"
             >
-              <Plus className="size-4" />
+              <Plus className="size-icon" />
             </Button>
           </div>
 
@@ -1090,12 +1094,12 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
               disabled={mode === "human" || pendingAction !== null || sidecarMissing}
               onClick={() => void handleTakeover("human")}
               data-testid="browser-takeover-btn"
-              className="h-8 gap-1.5 text-xs"
+              className="gap-2 text-xs"
             >
               {pendingAction === "human" ? (
-                <Loader2 className="size-3.5 animate-spin" />
+                <Loader2 className="size-icon animate-spin" />
               ) : (
-                <Hand className="size-3.5" />
+                <Hand className="size-icon" />
               )}
               接管浏览器
             </Button>
@@ -1107,9 +1111,9 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
               onClick={() => void handlePasteClipboard()}
               data-testid="browser-paste-btn"
               title="读取本地剪贴板文字并粘贴到浏览器页面（也可在画面聚焦后按 Ctrl+V）"
-              className="h-8 gap-1.5 text-xs"
+              className="gap-2 text-xs"
             >
-              {pasteBusy ? <Loader2 className="size-3.5 animate-spin" /> : <ClipboardPaste className="size-3.5" />}
+              {pasteBusy ? <Loader2 className="size-icon animate-spin" /> : <ClipboardPaste className="size-icon" />}
               粘贴剪贴板
             </Button>
             <Button
@@ -1119,9 +1123,9 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
               disabled={mode !== "human" || pendingAction !== null}
               onClick={() => void handleTakeover("agent")}
               data-testid="browser-release-btn"
-              className="h-8 gap-1.5 text-xs"
+              className="gap-2 text-xs"
             >
-              {pendingAction === "agent" ? <Send className="size-3.5 animate-spin" /> : null}
+              {pendingAction === "agent" ? <Send className="size-icon animate-spin" /> : null}
               交还 Agent
             </Button>
             <Button
@@ -1130,9 +1134,9 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
               variant="outline"
               onClick={() => setWatching((w) => !w)}
               data-testid="browser-toggle-view-btn"
-              className="h-8 gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+              className="gap-2 text-xs text-muted-foreground hover:text-foreground"
             >
-              {watching ? <MonitorOff className="size-3.5" /> : <Play className="size-3.5" />}
+              {watching ? <MonitorOff className="size-icon" /> : <Play className="size-icon" />}
               {watching ? "停止查看" : "继续查看"}
             </Button>
             {statusFailed ? (
@@ -1141,7 +1145,7 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
                 size="sm"
                 variant="ghost"
                 onClick={() => void refreshStatus()}
-                className="h-8 text-xs text-muted-foreground"
+                className="text-xs text-muted-foreground"
               >
                 刷新状态
               </Button>
@@ -1152,7 +1156,7 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
         {pageInfo?.tabs && pageInfo.tabs.length > 0 ? (
           <div
             data-testid="browser-tab-strip"
-            className="scrollbar-thin flex shrink-0 items-center gap-1 overflow-x-auto border-b px-3 py-1.5"
+            className="scrollbar-thin flex shrink-0 items-center gap-1 overflow-x-auto border-b px-3 py-2"
           >
             {pageInfo.tabs.map((tab) => {
               const isActive = pageInfo.screencastTarget
@@ -1169,7 +1173,7 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
                   data-tab-id={tab.targetId}
                   data-active={isActive ? "true" : "false"}
                   className={cn(
-                    "flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-xs",
+                    "flex shrink-0 items-center gap-1 rounded-sm border px-2 py-1 text-xs",
                     isActive
                       ? "border-border bg-accent text-foreground"
                       : "border-transparent text-muted-foreground hover:bg-muted/60",
@@ -1195,9 +1199,9 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
                       e.stopPropagation();
                       void runViewAction("close_tab", { tab_id: tab.targetId });
                     }}
-                    className="relative rounded p-1 text-muted-foreground outline-none after:absolute after:-inset-1.5 after:content-[''] hover:bg-muted hover:text-foreground"
+                    className="relative rounded-sm p-1 text-muted-foreground outline-none after:absolute after:-inset-2 after:content-[''] hover:bg-muted hover:text-foreground"
                   >
-                    <X className="size-3" />
+                    <X className="size-icon" />
                   </button>
                 </div>
               );
@@ -1207,7 +1211,7 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
 
         {sidecarMissing ? (
           <div
-            className="m-4 rounded-xl border bg-muted/30 p-4 text-xs leading-relaxed"
+            className="m-4 rounded-sm border bg-muted/30 p-4 text-xs leading-relaxed"
             data-testid="browser-sidecar-missing"
           >
             <p className="font-medium text-foreground">未检测到浏览器 sidecar（available=false）</p>
@@ -1229,9 +1233,9 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
               onClick={() => void handleTakeover("human")}
               disabled={pendingAction !== null}
               data-testid="browser-start-takeover-btn"
-              className="h-8 gap-1.5 bg-amber-500 px-2.5 text-xs text-amber-950 hover:bg-amber-400 dark:bg-amber-400 dark:text-amber-950 dark:hover:bg-amber-300"
+              className="gap-2 bg-amber-500 px-3 text-xs text-amber-950 hover:bg-amber-400 dark:bg-amber-400 dark:text-amber-950 dark:hover:bg-amber-300"
             >
-              <Hand className="size-3" />
+              <Hand className="size-icon" />
               启动浏览器并接管
             </Button>
           </div>
@@ -1239,7 +1243,7 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
 
         {showBlankHint ? (
           <div
-            className="shrink-0 border-b border-sky-500/20 bg-sky-500/10 px-4 py-1.5 text-xs text-sky-700 dark:text-sky-300"
+            className="shrink-0 border-b border-sky-500/20 bg-sky-500/10 px-4 py-2 text-xs text-sky-700 dark:text-sky-300"
             data-testid="browser-blank-hint"
             role="status"
           >
@@ -1267,12 +1271,12 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
               onClick={() => void handleTakeover("agent")}
               disabled={pendingAction !== null}
               data-testid="browser-human-banner-release"
-              className="h-8 gap-1.5 bg-amber-500 px-2.5 text-xs text-amber-950 hover:bg-amber-400 dark:bg-amber-400 dark:text-amber-950 dark:hover:bg-amber-300"
+              className="gap-2 bg-amber-500 px-3 text-xs text-amber-950 hover:bg-amber-400 dark:bg-amber-400 dark:text-amber-950 dark:hover:bg-amber-300"
             >
               {pendingAction === "agent" ? (
-                <Loader2 className="size-3.5 animate-spin" />
+                <Loader2 className="size-icon animate-spin" />
               ) : (
-                <Send className="size-3.5" />
+                <Send className="size-icon" />
               )}
               交还 Agent
             </Button>
@@ -1318,7 +1322,7 @@ function BrowserViewSheetInner({ open, onOpenChange, sessionId, browserSession =
           />
         </div>
 
-        <div className="shrink-0 border-t bg-background px-4 py-2.5 text-xs leading-relaxed text-muted-foreground">
+        <div className="shrink-0 border-t bg-background px-4 py-3 text-xs leading-relaxed text-muted-foreground">
           {mode === "human" ? (
             <p data-testid="browser-view-hint">
               <span className="font-medium text-amber-600 dark:text-amber-400">人接管中：</span>

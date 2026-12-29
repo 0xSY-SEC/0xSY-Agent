@@ -497,9 +497,10 @@ impl WebState {
     }
 
     /// Effective per-model limits used for runtime compaction decisions: the startup catalog
-    /// metadata (gateway + ZCode table), synthesized entries for the configured model and the
-    /// retry chain, overlaid with `cfg.model_limits` settings overrides. `Config::model_limits`
-    /// itself stays override-only (never polluted with catalog metadata).
+    /// metadata (gateway + ZCode table), synthesized entries for the configured model, the
+    /// retry chain and every model explicitly configured by an agent definition, overlaid
+    /// with `cfg.model_limits` settings overrides. `Config::model_limits` itself stays
+    /// override-only (never polluted with catalog metadata).
     pub fn effective_model_limits_for(
         &self,
         cfg: &crate::config::Config,
@@ -524,6 +525,10 @@ impl WebState {
                 );
             }
         }
+        // Subagent definitions may override the model; synthesize their ZCode catalog windows
+        // too so a child override resolves a model-relative autocompact threshold (BUG-49).
+        let agents = crate::agents::AgentRegistry::new(&cfg.cwd);
+        crate::agents::registry::merge_agent_model_limits(&mut limits, &agents);
         for (id, override_limits) in &cfg.model_limits {
             limits.insert(id.trim().to_string(), override_limits.clone());
         }
@@ -620,6 +625,11 @@ pub(crate) struct Coord {
     pub pending_model: Option<String>,
     /// Reasoning-effort override to apply at the next run start (set by queued messages).
     pub pending_effort: Option<String>,
+    /// Consecutive background-notification auto-continue runs since the last user action.
+    pub auto_continue_count: u32,
+    /// Set when `auto_continue_count` hit the cap; blocks further automatic wakes until a
+    /// real user action (message / interrupt / inbox item) resets it (BUG-04).
+    pub auto_continue_suppressed: bool,
 }
 
 /// Per-session runtime state kept between agent turns.
@@ -2159,5 +2169,56 @@ mod loopback_host_guard_tests {
         assert!(memory_only.generated);
         assert_eq!(memory_only.persisted_path, None);
         assert_eq!(memory_only.token.len(), 64);
+    }
+}
+
+#[cfg(test)]
+mod effective_model_limits_tests {
+    use super::*;
+    use crate::agents::testing::{ScriptedProvider, TempDir};
+    use std::sync::Arc;
+
+    #[test]
+    fn effective_model_limits_synthesizes_agent_definition_models_with_override_precedence() {
+        let dir = TempDir::new("web-agent-model-limits");
+        let agents_dir = dir.path().join(".0xsy").join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("zcode.md"),
+            "---\nname: zcode-worker\ndescription: test\nmodel: glm-5.1\ntools: read\n---\nPrompt.\n",
+        )
+        .unwrap();
+        let cfg = Config {
+            model: "configured-model".into(),
+            cwd: dir.path().to_path_buf(),
+            session_dir: Some(dir.path().join("sessions")),
+            traffic_persist: false,
+            browser_python: Some(dir.path().join("no-such-python").join("bin/python")),
+            ..Config::default()
+        };
+        let state = WebState::new(
+            cfg,
+            Arc::new(ScriptedProvider::new(vec![])),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        );
+        let expected = crate::providers::lookup_zcode_model_limits("glm-5.1").expect("glm-5.1 rule");
+        let limits = state.effective_model_limits_for(&state.config_snapshot());
+        let agent_limits = limits.get("glm-5.1").expect("agent definition model limits synthesized");
+        assert_eq!(Some(agent_limits.context_window), expected.context_window);
+        assert_eq!(agent_limits.max_output_tokens, expected.max_output_tokens);
+
+        // Settings `model_limits` overrides still win over the synthesized entry.
+        let mut overridden = state.config_snapshot();
+        overridden.model_limits.insert(
+            "glm-5.1".into(),
+            crate::config::ModelLimits { context_window: 123_456, max_output_tokens: None },
+        );
+        let overridden_limits = state.effective_model_limits_for(&overridden);
+        assert_eq!(
+            overridden_limits.get("glm-5.1").map(|limits| limits.context_window),
+            Some(123_456)
+        );
     }
 }

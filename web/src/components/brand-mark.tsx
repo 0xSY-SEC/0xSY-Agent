@@ -11,7 +11,7 @@ export function BrandMark({ className }: { className?: string }) {
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
-      className={cn("size-5", className)}
+      className={cn("size-icon", className)}
     >
       <rect x="3.25" y="6.75" width="8.5" height="10.5" rx="4.25" />
       <path d="M15 7.75 21 16.25" />

@@ -131,15 +131,15 @@ function ReplayResponseCard({
 
   return (
     <div
-      className="flex min-w-0 flex-col rounded-xl border bg-card"
+      className="flex min-w-0 flex-col rounded-lg border bg-card"
       data-testid={title === "原响应" ? "repeater-original-response" : "repeater-new-response"}
     >
-      <div className="space-y-1.5 border-b bg-muted/20 px-3 py-2">
+      <div className="space-y-2 border-b bg-muted/20 px-3 py-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-semibold">{title}</span>
           {children}
         </div>
-        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px]">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
           {status !== null ? (
             <span className={cn("font-mono font-semibold", statusColorClass(status))}>
               {status} {statusText || ""}
@@ -170,7 +170,7 @@ function ReplayResponseCard({
                       : "与原响应正文一致"
               }
               className={cn(
-                "rounded px-1.5 py-0.5",
+                "rounded-xs px-2 py-1",
                 diffStatus === "different"
                   ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
                   : diffStatus === "same"
@@ -184,17 +184,17 @@ function ReplayResponseCard({
         </div>
       </div>
 
-      <div className="space-y-2.5 p-3">
-        <details className="group rounded-lg border bg-muted/10">
-          <summary className="cursor-pointer px-2.5 py-1.5 text-[11px] font-medium text-muted-foreground select-none hover:text-foreground">
+      <div className="space-y-3 p-3">
+        <details className="group rounded-xs border bg-muted/10">
+          <summary className="cursor-pointer px-3 py-2 text-[11px] font-medium text-muted-foreground select-none hover:text-foreground">
             Headers（{headerEntries.length}）
           </summary>
-          <div className="border-t px-2.5 py-1.5">
+          <div className="border-t px-3 py-2">
             {headerEntries.length === 0 ? (
               <p className="text-[11px] text-muted-foreground">（无）</p>
             ) : (
               headerEntries.map(([k, v]) => (
-                <div key={k} className="flex gap-2 py-0.5 font-mono text-[11px] leading-relaxed">
+                <div key={k} className="flex gap-2 py-1 font-mono text-[11px] leading-relaxed">
                   <span className="shrink-0 text-muted-foreground">{k}:</span>
                   <span className="min-w-0 break-all">{v}</span>
                 </div>
@@ -208,7 +208,7 @@ function ReplayResponseCard({
         ) : (
           <pre
             data-testid={bodyTestId}
-            className="scrollbar-thin max-h-72 overflow-auto rounded-lg border bg-muted/30 p-2 font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap select-text"
+            className="scrollbar-thin max-h-72 overflow-auto rounded-xs border bg-muted/30 p-2 font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap select-text"
           >
             {displayBody}
           </pre>
@@ -359,7 +359,7 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
 
   return (
     <div className="space-y-4" data-testid="traffic-repeater" data-source-id={detail.id}>
-      <section className="space-y-3 rounded-xl border bg-muted/10 p-3">
+      <section className="space-y-3 rounded-lg border bg-muted/10 p-3">
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold">Repeater 改包重放</span>
           <span className="text-[11px] text-muted-foreground">基于 #{detail.id} 预填，发送前可修改</span>
@@ -371,7 +371,7 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
             onChange={(e) => setMethod(e.target.value)}
             aria-label="重放方法"
             data-testid="repeater-method"
-            className="h-8 w-24 font-mono text-xs font-semibold uppercase"
+            className="h-control-sm w-24 font-mono text-xs font-semibold uppercase"
           />
           <Input
             value={url}
@@ -379,20 +379,20 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
             aria-label="重放 URL"
             data-testid="repeater-url"
             placeholder="https://example.com/api"
-            className="h-8 min-w-[200px] flex-1 font-mono text-xs"
+            className="h-control-sm min-w-[200px] flex-1 font-mono text-xs"
           />
         </div>
 
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           <span className="text-[11px] font-medium text-muted-foreground">发送方式</span>
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => setVia("reqwest")}
               aria-pressed={via === "reqwest"}
               data-testid="repeater-via-reqwest"
               className={cn(
-                "rounded-md border px-2.5 py-1.5 text-xs transition-colors",
+                "rounded-sm border px-3 py-2 text-xs transition-colors",
                 via === "reqwest"
                   ? "border-primary/40 bg-primary text-primary-foreground"
                   : "bg-background text-muted-foreground hover:text-foreground",
@@ -406,7 +406,7 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
               aria-pressed={via === "browser"}
               data-testid="repeater-via-browser"
               className={cn(
-                "rounded-md border px-2.5 py-1.5 text-xs transition-colors",
+                "rounded-sm border px-3 py-2 text-xs transition-colors",
                 via === "browser"
                   ? "border-primary/40 bg-primary text-primary-foreground"
                   : "bg-background text-muted-foreground hover:text-foreground",
@@ -456,7 +456,7 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
           <span className="text-[11px] text-muted-foreground">超时 15s</span>
         </div>
 
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-medium text-muted-foreground">Headers（{rows.length}）</span>
             <Button
@@ -465,22 +465,22 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
               size="xs"
               onClick={addRow}
               data-testid="repeater-add-header"
-              className="h-6 gap-1 text-[11px]"
+              className="h-control-xs gap-1 text-[11px]"
             >
-              <Plus className="size-3" />
+              <Plus className="size-icon" />
               添加 Header
             </Button>
           </div>
-          <div className="space-y-1.5">
+          <div className="space-y-2">
             {rows.map((row, index) => (
-              <div key={row.localId} className="flex items-center gap-1.5" data-testid={`repeater-header-row-${index}`}>
+              <div key={row.localId} className="flex items-center gap-2" data-testid={`repeater-header-row-${index}`}>
                 <Input
                   value={row.key}
                   onChange={(e) => updateRow(row.localId, { key: e.target.value })}
                   placeholder="Header"
                   aria-label={`Header 名称 ${index}`}
                   data-testid={`repeater-header-key-${index}`}
-                  className="h-8 w-1/3 min-w-0 font-mono text-xs"
+                  className="h-control-sm w-1/3 min-w-0 font-mono text-xs"
                 />
                 <Input
                   value={row.value}
@@ -488,7 +488,7 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
                   placeholder="Value"
                   aria-label={`Header 值 ${index}`}
                   data-testid={`repeater-header-value-${index}`}
-                  className="h-8 min-w-0 flex-1 font-mono text-xs"
+                  className="h-control-sm min-w-0 flex-1 font-mono text-xs"
                 />
                 <Button
                   type="button"
@@ -499,20 +499,20 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
                   data-testid={`repeater-header-remove-${index}`}
                   className="shrink-0 text-muted-foreground hover:text-destructive"
                 >
-                  <Trash2 className="size-3.5" />
+                  <Trash2 className="size-icon" />
                 </Button>
               </div>
             ))}
           </div>
         </div>
 
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[11px] font-medium text-muted-foreground">Body</span>
             {originalBodyIsBase64 ? (
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-2">
                 <span className="text-[10px] text-amber-600 dark:text-amber-400">原请求体为 Base64</span>
-                <div className="flex items-center rounded-md border p-0.5" data-testid="repeater-body-mode">
+                <div className="flex items-center rounded-sm border p-1" data-testid="repeater-body-mode">
                   <button
                     type="button"
                     onClick={() => {
@@ -522,7 +522,7 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
                     aria-pressed={bodyMode === "base64"}
                     data-testid="repeater-body-mode-base64"
                     className={cn(
-                      "rounded px-2 py-0.5 text-[10px] transition-colors",
+                      "rounded-xs px-2 py-1 text-[10px] transition-colors",
                       bodyMode === "base64"
                         ? "bg-accent text-foreground"
                         : "text-muted-foreground hover:text-foreground",
@@ -539,7 +539,7 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
                     aria-pressed={bodyMode === "text"}
                     data-testid="repeater-body-mode-text"
                     className={cn(
-                      "rounded px-2 py-0.5 text-[10px] transition-colors",
+                      "rounded-xs px-2 py-1 text-[10px] transition-colors",
                       bodyMode === "text" ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground",
                     )}
                   >
@@ -570,7 +570,7 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
           ) : null}
           {bodyInputError ? (
             <div
-              className="rounded-lg border border-destructive/30 bg-destructive/5 px-2.5 py-1.5 text-[11px] text-destructive"
+              className="rounded-xs border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11px] text-destructive"
               data-testid="repeater-body-error"
               role="alert"
             >
@@ -579,7 +579,7 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
           ) : null}
           {requestBodyUnavailable ? (
             <div
-              className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+              className="rounded-xs border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300"
               data-testid="repeater-body-unavailable"
               role="status"
             >
@@ -589,7 +589,7 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
           ) : null}
           {requestBodyUncaptured ? (
             <div
-              className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+              className="rounded-xs border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300"
               data-testid="repeater-body-uncaptured"
               role="status"
             >
@@ -599,7 +599,7 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
           ) : null}
           {requestBodyPartial ? (
             <div
-              className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+              className="rounded-xs border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300"
               data-testid="repeater-body-partial"
               role="status"
             >
@@ -608,7 +608,7 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
           ) : null}
           {detail.request?.body_truncated ? (
             <div
-              className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+              className="rounded-xs border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300"
               data-testid="repeater-body-truncated"
               role="status"
             >
@@ -623,16 +623,16 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
           disabled={sending || !url.trim() || bodyMissing || bodyUnchangedPartial}
           title={bodyMissing || bodyUnchangedPartial ? sendDisabledTitle : undefined}
           data-testid="repeater-send"
-          className="w-full gap-1.5 sm:w-auto"
+          className="w-full gap-2 sm:w-auto"
         >
-          {sending ? <Loader2 className="size-4 animate-spin" /> : <Send className="size-4" />}
+          {sending ? <Loader2 className="size-icon animate-spin" /> : <Send className="size-icon" />}
           {sending ? "发送中…" : "发送（Send）"}
         </Button>
       </section>
 
       {replayError ? (
         <div
-          className="space-y-1 rounded-xl border border-destructive/30 bg-destructive/5 px-3 py-2.5 text-xs text-destructive"
+          className="space-y-1 rounded-sm border border-destructive/30 bg-destructive/5 px-3 py-3 text-xs text-destructive"
           data-testid="repeater-error"
           data-status={replayError.status}
           role="alert"
@@ -663,8 +663,8 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
       ) : null}
 
       <section className="space-y-2">
-        <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-          <ArrowRight className="size-3.5" aria-hidden="true" />
+        <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+          <ArrowRight className="size-icon" aria-hidden="true" />
           响应对比（原响应 vs 新响应）
         </div>
         <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
@@ -678,7 +678,7 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
             bodyEncoding={detail.response?.body_encoding ?? "text"}
             durationMs={detail.duration_ms}
           >
-            <Badge variant="outline" className="h-5 font-mono text-[10px] font-normal">
+            <Badge variant="outline" className="font-mono text-[10px] font-normal">
               #{detail.id}
             </Badge>
           </ReplayResponseCard>
@@ -708,7 +708,7 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
                   size="xs"
                   onClick={() => onOpenEntry(result.entry_id)}
                   data-testid="repeater-open-entry"
-                  className="h-5 px-1.5 font-mono text-[10px]"
+                  className="h-control-xs px-2 font-mono text-[10px]"
                 >
                   条目 #{result.entry_id}
                 </Button>
@@ -716,12 +716,12 @@ export function TrafficRepeaterPanel({ detail, onOpenEntry }: TrafficRepeaterPan
             </ReplayResponseCard>
           ) : (
             <div
-              className="flex min-h-36 flex-col items-center justify-center gap-2 rounded-xl border border-dashed bg-muted/10 p-4 text-center text-xs text-muted-foreground"
+              className="flex min-h-36 flex-col items-center justify-center gap-2 rounded-lg border border-dashed bg-muted/10 p-4 text-center text-xs text-muted-foreground"
               data-testid="repeater-new-response-placeholder"
             >
               {sending ? (
                 <>
-                  <Loader2 className="size-4 animate-spin" />
+                  <Loader2 className="size-icon animate-spin" />
                   <span>正在通过 {via} 发送重放请求…</span>
                 </>
               ) : (

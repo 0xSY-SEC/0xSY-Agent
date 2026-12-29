@@ -63,12 +63,12 @@ export function IconSwap({
 /** 3x3 diagonal breathing dot grid for background/subagent activity (pure CSS staggered pulse). */
 export function DotWave({ className }: { className?: string }) {
   return (
-    <span className={cn("inline-grid shrink-0 grid-cols-3 gap-[2px]", className)} aria-hidden="true">
+    <span className={cn("inline-grid shrink-0 grid-cols-3 gap-1", className)} aria-hidden="true">
       {[0, 1, 2].flatMap((r) =>
         [0, 1, 2].map((c) => (
           <span
             key={`${r}-${c}`}
-            className="size-[2px] rounded-full bg-current animate-pulse motion-reduce:animate-none"
+            className="size-1 rounded-full bg-current animate-pulse motion-reduce:animate-none"
             style={{ animationDelay: `${(r + c) * 0.16}s`, animationDuration: "2s" }}
           />
         )),

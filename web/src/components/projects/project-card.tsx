@@ -22,9 +22,9 @@ function StatBlock({
   value: number;
 }) {
   return (
-    <div className="flex min-w-0 flex-col items-center gap-0.5 rounded-lg border bg-muted/30 px-1.5 py-2 text-center">
+    <div className="flex min-w-0 flex-col items-center gap-1 rounded-md border bg-muted/30 px-2 py-2 text-center">
       <span className="flex items-center gap-1 text-[11px] whitespace-nowrap text-muted-foreground">
-        <Icon className="size-3 shrink-0" aria-hidden="true" />
+        <Icon className="size-icon shrink-0" aria-hidden="true" />
         {label}
       </span>
       <span className="text-base leading-tight font-semibold tabular-nums">{value}</span>
@@ -61,14 +61,14 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
       <CardHeader className="px-5">
         <div className="flex items-start gap-3">
           <span
-            className="flex size-10 shrink-0 items-center justify-center rounded-lg text-sm font-semibold text-white shadow-xs"
+            className="flex size-avatar-lg shrink-0 items-center justify-center rounded-full text-sm font-semibold text-white shadow-xs"
             style={{ backgroundColor: projectColorHex(project.color) }}
             aria-hidden="true"
           >
             {projectInitial(project.name)}
           </span>
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => onEnter(project)}
@@ -79,17 +79,17 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
                 {project.name}
               </button>
               {project.is_default ? (
-                <Badge variant="secondary" className="px-1.5 text-[10px] font-normal">
+                <Badge variant="secondary" className="px-2 text-[10px] font-normal">
                   默认
                 </Badge>
               ) : null}
               {isActive ? (
-                <Badge className="px-1.5 text-[10px] font-medium" data-testid="project-card-active-badge">
+                <Badge className="px-2 text-[10px] font-medium" data-testid="project-card-active-badge">
                   当前项目
                 </Badge>
               ) : null}
             </div>
-            <p className="mt-1 line-clamp-2 min-h-[2.25rem] text-xs leading-relaxed text-muted-foreground">
+            <p className="mt-1 line-clamp-2 min-h-9 text-xs leading-relaxed text-muted-foreground">
               {project.description || "暂无描述"}
             </p>
           </div>
@@ -98,13 +98,13 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
 
       <CardContent className="flex flex-col gap-3 px-5">
         <div
-          className="flex items-center gap-1.5 rounded-md border bg-muted/20 px-2.5 py-1.5 text-xs text-muted-foreground"
+          className="flex items-center gap-2 rounded-md border bg-muted/20 px-3 py-2 text-xs text-muted-foreground"
           title={project.cwd || "使用后端服务的默认工作目录"}
         >
-          <Folder className="size-3.5 shrink-0" aria-hidden="true" />
+          <Folder className="size-icon shrink-0" aria-hidden="true" />
           <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{project.cwd || "使用服务默认工作目录"}</span>
         </div>
-        <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
+        <div className="grid grid-cols-3 gap-2">
           <StatBlock icon={MessageSquare} label="会话" value={project.session_count} />
           <StatBlock icon={ShieldAlert} label="漏洞" value={project.vuln_count} />
           <StatBlock icon={Network} label="流量" value={project.traffic_count} />
@@ -115,13 +115,13 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
         <span className="truncate text-[11px] text-muted-foreground" title={formatDateTime(project.updated_at_ms)}>
           更新于 {formatRelativeTime(project.updated_at_ms) || "—"}
         </span>
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-2">
           {!isActive ? (
             <Button
               type="button"
               variant="outline"
               size="sm"
-              className="h-8 px-2.5 text-xs"
+              className="h-control-sm px-3 text-xs"
               onClick={handleSetActive}
               title="设为当前项目：仅切换全局当前项目，不离开本页"
               data-testid="project-card-set-active"
@@ -132,7 +132,7 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
           <Button
             type="button"
             size="sm"
-            className="h-8 flex-1 px-3 text-xs"
+            className="h-control-sm flex-1 px-3 text-xs"
             onClick={() => onEnter(project)}
             title={isActive ? "进入当前项目的对话" : "进入项目：设为当前项目并打开该项目的对话"}
             data-testid="project-card-enter"
@@ -143,7 +143,7 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
             type="button"
             variant="outline"
             size="icon-sm"
-            className="size-8"
+            className="size-control-sm"
             onClick={() => onEdit(project)}
             aria-label={`编辑项目 ${project.name}`}
             title="编辑项目"
@@ -155,7 +155,7 @@ export function ProjectCard({ project, isActive, onEnter, onEdit, onDelete }: Pr
             type="button"
             variant="ghost"
             size="icon-sm"
-            className="size-8 text-muted-foreground hover:text-destructive"
+            className="size-control-sm text-muted-foreground hover:text-destructive"
             onClick={() => onDelete(project)}
             aria-label={`删除项目 ${project.name}`}
             title="删除项目"

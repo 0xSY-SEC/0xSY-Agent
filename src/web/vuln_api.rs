@@ -14,7 +14,18 @@
 //!   (matching `/api/usage/*`).
 //! * `GET /api/vulns/stream` — SSE (`data:` frames, unnamed events): initial
 //!   `{"type":"vulns","action":"hello","counts":{...}}`, then `new`/`update`/`delete`/`clear`.
-//! * `GET /api/vulns/{id}` — record or 404; non-numeric id -> 400.
+//!   Accepts the ownership filters `?project_id=&session_id=&unassigned=` (same semantics as
+//!   `GET /api/vulns`; invalid `unassigned` -> 400). Live events, the `hello` counts and the
+//!   resync snapshot after a broadcast lag are all filtered server-side, so a subscriber never
+//!   receives records (urls, params, PoCs, notes) of another project. A `clear` event is always
+//!   forwarded because it cannot be attributed to a scope. On lag the stream emits `clear` and
+//!   then one `update` per matching record; stale buffered events are discarded first and the
+//!   broadcast receiver keeps being drained while the snapshot is sent, so a slow client can
+//!   no longer make the forwarder lag again and re-send the snapshot in a loop.
+//! * `GET /api/vulns/{id}` — record or 404; non-numeric id -> 400. Optional `?project_id=` /
+//!   `?session_id=` scope: when given, the record must belong to it, otherwise 404 (same
+//!   "not found" answer as `/api/sitemap/detail`, so another scope's record is indistinguishable
+//!   from a missing one).
 //! * `POST /api/vulns` — manual create/upsert keyed by `(traffic_id, category)`. Either give
 //!   `traffic_id` of an existing traffic entry, or give `url` (+ optional `method`, default GET,
 //!   and optional `path`) to record a finding verified outside the traffic store (synthetic
@@ -28,7 +39,10 @@
 //!   for the same primary `traffic_id` -> 409 `{"error":...,"code":"category_conflict"}`;
 //!   changing `category` on a manual (synthetic traffic_id) record -> 409
 //!   `{"error":...,"code":"manual_category_locked"}`.
-//! * `DELETE /api/vulns/{id}` — `{"ok":true,"deleted":bool}`.
+//!   **Requires an explicit scope**: `?project_id=...` and/or `?session_id=...` must be given
+//!   (otherwise 400) and the record must belong to it (otherwise 404 `vuln record not found`).
+//! * `DELETE /api/vulns/{id}` — `{"ok":true,"deleted":bool}`. Same mandatory scope rule as
+//!   `PATCH`: missing `project_id`/`session_id` -> 400, record outside the scope -> 404.
 //! * `DELETE /api/vulns` — requires an explicit scope: `?project_id=...` and/or `?session_id=...`
 //!   deletes matching records, or `?all=true` clears the whole library; a bare DELETE -> 400.
 //!   Returns `{"ok":true,"deleted":N}`.
@@ -37,7 +51,7 @@
 use super::WebState;
 use crate::vulns::{
     NewVuln, TrafficSnapshot, VulnFilter, VulnPatch, VulnStreamEvent, VulnUpdateError,
-    manual_traffic_id, validate_category, validate_confidence, validate_verdict,
+    validate_category, validate_confidence, validate_verdict,
 };
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -307,17 +321,102 @@ async fn list_vulns(
     .into_response()
 }
 
+/// Ownership scope named by the request (`?project_id=` / `?session_id=` / `?unassigned=`).
+/// `unassigned = true` selects records without a project and takes precedence over
+/// `project_id`, mirroring `VulnFilter` and `GET /api/vulns`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct VulnScope {
+    project_id: Option<String>,
+    session_id: Option<String>,
+    unassigned: bool,
+}
+
+impl VulnScope {
+    /// Parse the ownership query params. Unknown values for `unassigned` -> `Err`.
+    fn from_query(query: &HashMap<String, String>) -> Result<Self, String> {
+        let mut scope = Self {
+            project_id: clean_str(query, "project_id"),
+            session_id: clean_str(query, "session_id"),
+            unassigned: parse_query_bool(query, "unassigned")?,
+        };
+        if scope.unassigned {
+            scope.project_id = None;
+        }
+        Ok(scope)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.project_id.is_none() && self.session_id.is_none() && !self.unassigned
+    }
+
+    /// Whether `record` belongs to this scope. An empty scope matches everything.
+    fn matches(&self, record: &crate::vulns::VulnRecord) -> bool {
+        if self.unassigned {
+            if record.project_id.is_some() {
+                return false;
+            }
+        } else if let Some(pid) = self.project_id.as_deref()
+            && record.project_id.as_deref() != Some(pid)
+        {
+            return false;
+        }
+        if let Some(sid) = self.session_id.as_deref()
+            && record.session_id.as_deref() != Some(sid)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// The list filter equivalent of this scope (no category/verdict/pagination constraints).
+    fn list_filter(&self) -> VulnFilter {
+        VulnFilter {
+            session_id: self.session_id.clone(),
+            project_id: self.project_id.clone(),
+            unassigned: self.unassigned,
+            ..VulnFilter::default()
+        }
+    }
+}
+
+/// Load `id` and make sure it belongs to `scope` when one was named. `None` covers both
+/// "no such record" and "record exists but belongs to another scope": both are reported as 404 so
+/// the endpoint does not reveal whether an id outside the caller's scope exists.
+fn get_vuln_in_scope(
+    store: &crate::vulns::VulnStore,
+    id: u64,
+    scope: &VulnScope,
+) -> Option<crate::vulns::VulnRecord> {
+    let record = store.get(id)?;
+    if !scope.is_empty() && !scope.matches(&record) {
+        return None;
+    }
+    Some(record)
+}
+
+const VULN_NOT_FOUND: &str = "vuln record not found";
+
+/// Error for `PATCH`/`DELETE /api/vulns/{id}` without any ownership scope. These routes mutate a
+/// record addressed only by a small sequential integer, so the caller must name the project or
+/// session it expects the record to belong to (AGENTS.md hard constraint 6).
+const VULN_SCOPE_REQUIRED: &str = "refusing to modify a vulnerability record without an ownership scope: pass `project_id` and/or `session_id` (the record must belong to it)";
+
 async fn get_vuln(
     State(state): State<Arc<WebState>>,
     Path(raw_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let id = match parse_path_id(&raw_id) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    match state.browser_pool.vuln_store().get(id) {
+    let scope = match VulnScope::from_query(&query) {
+        Ok(scope) => scope,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    match get_vuln_in_scope(state.browser_pool.vuln_store().as_ref(), id, &scope) {
         Some(record) => Json(record).into_response(),
-        None => json_error(StatusCode::NOT_FOUND, "vuln record not found"),
+        None => json_error(StatusCode::NOT_FOUND, VULN_NOT_FOUND),
     }
 }
 
@@ -383,8 +482,7 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| path_from_url(&url));
-                let traffic_id =
-                    manual_traffic_id(&method, &url, &category, param.as_deref());
+                let traffic_id = 0; // replaced below once effective project_id is resolved
                 (traffic_id, Some(url), Some(method), Some(path))
             }
         };
@@ -505,6 +603,17 @@ async fn create_vuln(State(state): State<Arc<WebState>>, body: Bytes) -> Respons
                 .and_then(|session_id| state.projects.project_for_session(&state.session_dir, session_id))
         })
         .or_else(|| state.projects.default_project_id());
+    if traffic_id_opt.is_none() {
+        let method = new.method.clone().unwrap_or_else(|| "GET".to_string());
+        let url = new.url.clone().unwrap_or_default();
+        new.traffic_id = crate::vulns::manual_traffic_id_for_project(
+            new.project_id.as_deref(),
+            &method,
+            &url,
+            &new.category,
+            new.param.as_deref(),
+        );
+    }
     let store = state.browser_pool.vuln_store();
     let result = if poc_is_auto {
         store.add_or_update_auto_poc(new, snapshot)
@@ -600,73 +709,34 @@ async fn patch_vuln(
         if obj.contains_key("related_traffic_ids") {
             patch.related_traffic_ids = parse_related_ids(&obj, "related_traffic_ids")?;
         }
-        if obj.contains_key("project_id") {
-            match obj.get("project_id") {
-                None | Some(Value::Null) => patch.clear_project = true,
-                Some(Value::String(s)) if s.trim().is_empty() => patch.clear_project = true,
-                Some(Value::String(s)) => patch.project_id = Some(s.trim().to_string()),
-                Some(_) => return Err("`project_id` must be a string or null".into()),
-            }
-        }
         Ok(patch)
     })();
     let patch = match parsed {
         Ok(p) => p,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
     };
-    if let Some(project_id) = patch.project_id.as_deref()
-        && state.projects.get(project_id).is_none()
-    {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            format!("unknown project_id `{project_id}`"),
-        );
+    // Mandatory ownership scope (AGENTS.md hard constraint 6): the caller must name the
+    // project/session the record belongs to and the record must match it. A record outside the
+    // scope answers 404 exactly like a missing one (same as `/api/sitemap/detail`).
+    // `project_id` itself is immutable after creation (BUG-41): moving or clearing it is
+    // rejected with 409 `project_id_immutable`.
+    let scope = match VulnScope::from_query(&query) {
+        Ok(scope) => scope,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    if scope.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, VULN_SCOPE_REQUIRED);
     }
     let store = state.browser_pool.vuln_store();
-    // P1-4: when the caller declares a project/session scope (`?project_id=` / `?session_id=`),
-    // the record's current and new project must stay inside that scope; cross-scope
-    // re-attribution / clearing is rejected. Unscoped local admin calls keep the ability to
-    // reassign manual records.
-    let scope_project = clean_str(&query, "project_id");
-    let scope_session = clean_str(&query, "session_id");
-    if scope_project.is_some() || scope_session.is_some() {
-        let Some(existing) = store.get(id) else {
-            return json_error(StatusCode::NOT_FOUND, "vuln record not found");
-        };
-        if let Some(scope) = scope_project.as_deref() {
-            if existing.project_id.as_deref() != Some(scope) {
-                return json_error(
-                    StatusCode::FORBIDDEN,
-                    format!("vuln record {id} is outside project scope `{scope}`"),
-                );
-            }
-            let new_project = if patch.clear_project {
-                None
-            } else {
-                patch
-                    .project_id
-                    .as_deref()
-                    .or(existing.project_id.as_deref())
-            };
-            if new_project != Some(scope) {
-                return json_error_code(
-                    StatusCode::FORBIDDEN,
-                    "project_scope_violation",
-                    format!(
-                        "vuln record {id} cannot be moved/cleared outside project scope `{scope}`"
-                    ),
-                );
-            }
-        }
-        if let Some(session) = scope_session.as_deref()
-            && let Some(record_session) = existing.session_id.as_deref()
-            && record_session != session
-        {
-            return json_error(
-                StatusCode::FORBIDDEN,
-                format!("vuln record {id} belongs to another session"),
-            );
-        }
+    if get_vuln_in_scope(store.as_ref(), id, &scope).is_none() {
+        return json_error(StatusCode::NOT_FOUND, VULN_NOT_FOUND);
+    }
+    if obj.contains_key("project_id") {
+        return json_error_code(
+            StatusCode::CONFLICT,
+            "project_id_immutable",
+            "project_id is immutable after creation and cannot be changed or cleared; delete and re-create the record under the target project instead",
+        );
     }
     match store.update(id, patch) {
         Ok(Some(item)) => Json(item).into_response(),
@@ -683,6 +753,11 @@ async fn patch_vuln(
                 err.code().unwrap_or("manual_category_locked"),
                 err.to_string(),
             ),
+            VulnUpdateError::ProjectIdImmutable => json_error_code(
+                StatusCode::CONFLICT,
+                err.code().unwrap_or("project_id_immutable"),
+                err.to_string(),
+            ),
         },
     }
 }
@@ -690,12 +765,25 @@ async fn patch_vuln(
 async fn delete_vuln(
     State(state): State<Arc<WebState>>,
     Path(raw_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let id = match parse_path_id(&raw_id) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let deleted = state.browser_pool.vuln_store().delete(id);
+    // Mandatory ownership scope, same rule as `PATCH /api/vulns/{id}`.
+    let scope = match VulnScope::from_query(&query) {
+        Ok(scope) => scope,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    if scope.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, VULN_SCOPE_REQUIRED);
+    }
+    let store = state.browser_pool.vuln_store();
+    if get_vuln_in_scope(store.as_ref(), id, &scope).is_none() {
+        return json_error(StatusCode::NOT_FOUND, VULN_NOT_FOUND);
+    }
+    let deleted = store.delete(id);
     Json(json!({ "ok": true, "deleted": deleted })).into_response()
 }
 
@@ -834,92 +922,210 @@ async fn backfill_vuln_pocs(State(state): State<Arc<WebState>>) -> Response {
     .into_response()
 }
 
-async fn vuln_stream(State(state): State<Arc<WebState>>) -> Response {
+async fn vuln_stream(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let scope = match VulnScope::from_query(&query) {
+        Ok(scope) => scope,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
     let store = state.browser_pool.vuln_store();
-    let mut rx = store.subscribe();
+    let rx = store.subscribe();
+    // `hello` counts follow the requested scope, like the list endpoint the page loads next.
     let hello = VulnStreamEvent {
         event_type: "vulns".to_string(),
         action: "hello".to_string(),
         item: None,
         id: None,
-        counts: Some(store.counts(&VulnFilter::default())),
+        counts: Some(store.counts(&scope.list_filter())),
     };
     let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(256);
-    let reset_store = Arc::clone(&store);
-    tokio::spawn(async move {
-        if let Ok(text) = serde_json::to_string(&hello)
-            && out_tx.send(Ok(Event::default().data(text))).await.is_err()
-        {
-            return;
-        }
-        loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    let Ok(text) = serde_json::to_string(&ev) else {
-                        continue;
-                    };
-                    if out_tx.send(Ok(Event::default().data(text))).await.is_err() {
-                        break;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    // Updates were dropped: emit a reset sequence built from existing stream
-                    // actions (`clear` + `update` for every current record). The vuln page
-                    // resets and refetches on `clear`; `useTrafficVulns` rebuilds the list from
-                    // the following `update` frames; no new action type is needed.
-                    tracing::warn!(skipped, "vuln stream lagged; sending full snapshot reset");
-                    let reset = VulnStreamEvent {
-                        event_type: "vulns".to_string(),
-                        action: "clear".to_string(),
-                        item: None,
-                        id: None,
-                        counts: Some(reset_store.counts(&VulnFilter::default())),
-                    };
-                    let Ok(text) = serde_json::to_string(&reset) else {
-                        continue;
-                    };
-                    if out_tx.send(Ok(Event::default().data(text))).await.is_err() {
-                        break;
-                    }
-                    let (records, _, _) = reset_store.list(&VulnFilter {
-                        limit: usize::MAX,
-                        ..VulnFilter::default()
-                    });
-                    let mut client_gone = false;
-                    for record in records {
-                        let ev = VulnStreamEvent {
-                            event_type: "vulns".to_string(),
-                            action: "update".to_string(),
-                            item: Some(record),
-                            id: None,
-                            counts: None,
-                        };
-                        let Ok(text) = serde_json::to_string(&ev) else {
-                            continue;
-                        };
-                        if out_tx.send(Ok(Event::default().data(text))).await.is_err() {
-                            client_gone = true;
-                            break;
-                        }
-                    }
-                    if client_gone {
-                        break;
-                    }
-                    continue;
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
+    tokio::spawn(forward_vuln_events(store, rx, out_tx, hello, scope));
     Sse::new(ReceiverStream::new(out_rx))
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+/// Send one vuln event as an SSE frame. Returns `false` once the client disconnected.
+async fn send_vuln_frame(
+    out_tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    ev: VulnStreamEvent,
+) -> bool {
+    if out_tx.is_closed() {
+        return false;
+    }
+    let Ok(text) = serde_json::to_string(&ev) else {
+        return true;
+    };
+    let frame = Ok(Event::default().data(text));
+    match out_tx.try_send(frame) {
+        Ok(()) => true,
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(frame)) => {
+            tokio::select! {
+                biased;
+                _ = out_tx.closed() => false,
+                permit = out_tx.reserve() => match permit {
+                    Ok(permit) => {
+                        permit.send(frame);
+                        true
+                    }
+                    Err(_) => false,
+                },
+            }
+        }
+    }
+}
+
+/// Whether a live broadcast event is visible to `scope`. Only `new`/`update` frames embed a
+/// record (url, params, PoC, note); `delete` carries just the id and `clear` nothing at all,
+/// so those two are forwarded unconditionally: removing an id the client does not hold is a
+/// no-op on its side and no record content is disclosed.
+fn vuln_event_in_scope(ev: &VulnStreamEvent, scope: &VulnScope) -> bool {
+    match (ev.action.as_str(), &ev.item) {
+        ("new" | "update", Some(record)) => scope.matches(record),
+        _ => true,
+    }
+}
+
+/// Forward vuln broadcast events to one SSE subscriber, applying `scope` server-side.
+///
+/// * exits promptly when the client disconnects (`out_tx.is_closed()`), even while idle;
+/// * forwards only `new`/`update` frames whose record belongs to `scope`;
+/// * on `RecvError::Lagged` it first discards every event still buffered from before the gap
+///   (the snapshot already reflects them) and then emits `clear` followed by one `update` per
+///   matching record. While the snapshot is being sent the broadcast receiver is drained in
+///   parallel, so a slow client cannot make the forwarder fall behind and lag again mid-snapshot
+///   (that used to re-send the whole library in a loop). The bounded `out_tx` applies
+///   backpressure instead of blocking the runtime.
+async fn forward_vuln_events(
+    store: Arc<crate::vulns::VulnStore>,
+    mut rx: broadcast::Receiver<VulnStreamEvent>,
+    out_tx: tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    hello: VulnStreamEvent,
+    scope: VulnScope,
+) {
+    if !send_vuln_frame(&out_tx, hello).await {
+        return;
+    }
+    loop {
+        let received = tokio::select! {
+            biased;
+            _ = out_tx.closed() => return,
+            result = rx.recv() => result,
+        };
+        match received {
+            Ok(ev) => {
+                if !vuln_event_in_scope(&ev, &scope) {
+                    continue;
+                }
+                if !send_vuln_frame(&out_tx, ev).await {
+                    return;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::warn!(skipped, "vuln stream lagged; sending filtered snapshot reset");
+                if !resync_vuln_snapshot(&store, &mut rx, &out_tx, &scope).await {
+                    return;
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+/// Reset sequence after a lag: drop stale buffered events, emit `clear`, then one `update` per
+/// matching record. The broadcast receiver is drained concurrently so the ring cannot overflow
+/// again while the (possibly large) snapshot is being pushed through the bounded outbound
+/// channel. Returns `false` when the client disconnected.
+async fn resync_vuln_snapshot(
+    store: &crate::vulns::VulnStore,
+    rx: &mut broadcast::Receiver<VulnStreamEvent>,
+    out_tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    scope: &VulnScope,
+) -> bool {
+    // Discard events buffered before the gap: the snapshot below already reflects them, and
+    // replaying them after the reset could resurrect deleted rows or regress their state.
+    loop {
+        match rx.try_recv() {
+            Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                break
+            }
+        }
+    }
+    let clear = VulnStreamEvent {
+        event_type: "vulns".to_string(),
+        action: "clear".to_string(),
+        item: None,
+        id: None,
+        counts: Some(store.counts(&scope.list_filter())),
+    };
+    if !send_vuln_frame_draining(out_tx, clear, rx).await {
+        return false;
+    }
+    let (records, _, _) = store.list(&VulnFilter {
+        limit: usize::MAX,
+        ..scope.list_filter()
+    });
+    for record in records {
+        let ev = VulnStreamEvent {
+            event_type: "vulns".to_string(),
+            action: "update".to_string(),
+            item: Some(record),
+            id: None,
+            counts: None,
+        };
+        if !send_vuln_frame_draining(out_tx, ev, rx).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// Like [`send_vuln_frame`] but, while waiting for outbound capacity, also consumes broadcast
+/// events so the forwarder never lags behind the ring during a snapshot replay.
+async fn send_vuln_frame_draining(
+    out_tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    ev: VulnStreamEvent,
+    rx: &mut broadcast::Receiver<VulnStreamEvent>,
+) -> bool {
+    if out_tx.is_closed() {
+        return false;
+    }
+    let Ok(text) = serde_json::to_string(&ev) else {
+        return true;
+    };
+    let frame = Ok(Event::default().data(text));
+    match out_tx.try_send(frame) {
+        Ok(()) => true,
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(frame)) => {
+            // Reserve a permit while draining the ring; dropping the frame is fine because the
+            // client is gone.
+            let permit = loop {
+                tokio::select! {
+                    biased;
+                    _ = out_tx.closed() => return false,
+                    _ = rx.recv() => continue,
+                    permit = out_tx.reserve() => match permit {
+                        Ok(permit) => break permit,
+                        Err(_) => return false,
+                    },
+                }
+            };
+            permit.send(frame);
+            true
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agents::testing::{ScriptedProvider, TempDir};
+    use crate::vulns::manual_traffic_id;
     use crate::config::Config;
     use crate::mcp::McpManager;
     use crate::tools::ToolRegistry;
@@ -1283,7 +1489,16 @@ mod tests {
         let item = &created["item"];
         let tid = item["traffic_id"].as_u64().unwrap();
         assert!(crate::vulns::is_manual_traffic_id(tid), "synthetic id: {tid}");
-        assert_eq!(tid, crate::vulns::manual_traffic_id("GET", "https://target.test/api/item?id=1", "sqli", Some("id")));
+        assert_eq!(
+            tid,
+            crate::vulns::manual_traffic_id_for_project(
+                Some(default_project.as_str()),
+                "GET",
+                "https://target.test/api/item?id=1",
+                "sqli",
+                Some("id"),
+            )
+        );
         assert_eq!(item["url"], "https://target.test/api/item?id=1");
         assert_eq!(item["method"], "GET");
         assert_eq!(item["path"], "/api/item");
@@ -1615,6 +1830,10 @@ mod tests {
         .await;
         let created = body_json(&body);
         let id = created["item"]["id"].as_u64().unwrap();
+        // Mutations must name the scope the record actually belongs to (read it back from the
+        // response instead of assuming the attribution fallback chain).
+        let record_project = created["item"]["project_id"].as_str().unwrap().to_string();
+        let owned = format!("?project_id={record_project}");
 
         let (st, _, body) = send(&app, get(&format!("/api/vulns/{id}"))).await;
         assert_eq!(st, StatusCode::OK);
@@ -1633,7 +1852,7 @@ mod tests {
             &app,
             json_req(
                 "PATCH",
-                &format!("/api/vulns/{id}"),
+                &format!("/api/vulns/{id}{owned}"),
                 json!({
                     "category": "xss",
                     "verdict": "confirmed",
@@ -1660,7 +1879,7 @@ mod tests {
         // PATCH invalid verdict -> 400 and record untouched.
         let (st, _, body) = send(
             &app,
-            json_req("PATCH", &format!("/api/vulns/{id}"), json!({"verdict": "bogus"})),
+            json_req("PATCH", &format!("/api/vulns/{id}{owned}"), json!({"verdict": "bogus"})),
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
@@ -1671,7 +1890,7 @@ mod tests {
         // PATCH unknown id -> 404; bad id -> 400.
         let (st, _, _) = send(
             &app,
-            json_req("PATCH", "/api/vulns/999", json!({"verdict": "confirmed"})),
+            json_req("PATCH", &format!("/api/vulns/999{owned}"), json!({"verdict": "confirmed"})),
         )
         .await;
         assert_eq!(st, StatusCode::NOT_FOUND);
@@ -1682,13 +1901,14 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
 
-        // DELETE individual.
-        let (st, _, body) = send(&app, delete(&format!("/api/vulns/{id}"))).await;
+        // DELETE individual. A second DELETE of the same (now missing) id answers 404 exactly like
+        // a record outside the scope, so the route cannot be used to probe which ids exist.
+        let (st, _, body) = send(&app, delete(&format!("/api/vulns/{id}{owned}"))).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body_json(&body), json!({"ok": true, "deleted": true}));
-        let (st, _, body) = send(&app, delete(&format!("/api/vulns/{id}"))).await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(body_json(&body), json!({"ok": true, "deleted": false}));
+        let (st, _, body) = send(&app, delete(&format!("/api/vulns/{id}{owned}"))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body_json(&body)["error"], "vuln record not found");
         let (st, _, _) = send(&app, get(&format!("/api/vulns/{id}"))).await;
         assert_eq!(st, StatusCode::NOT_FOUND);
 
@@ -1812,13 +2032,17 @@ mod tests {
         let big_note = "N".repeat(MAX_NOTE_BYTES + 1);
         let (st, _, body) = send(
             &app,
-            json_req("PATCH", &format!("/api/vulns/{id}"), json!({"note": big_note})),
+            json_req(
+                "PATCH",
+                &format!("/api/vulns/{id}?project_id={}", project_b.id),
+                json!({"note": big_note}),
+            ),
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
 
-        // Scoped PATCH: record belongs to project B; a caller with project B scope cannot move
-        // it to the default project or clear the project.
+        // Scoped PATCH: record belongs to project B; `project_id` is immutable (BUG-41), so
+        // moving or clearing it is rejected even inside the matching project scope.
         let (st, _, body) = send(
             &app,
             json_req(
@@ -1828,8 +2052,8 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
-        assert!(body.contains("project_scope_violation"), "{body}");
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body_json(&body)["code"], "project_id_immutable");
         let (st, _, body) = send(
             &app,
             json_req(
@@ -1839,8 +2063,10 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
-        // A caller scoped to another project cannot even touch the record.
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body_json(&body)["code"], "project_id_immutable");
+        // A caller scoped to another project cannot even touch the record (404, not 403: the
+        // record is indistinguishable from a missing one for that scope).
         let (st, _, body) = send(
             &app,
             json_req(
@@ -1850,11 +2076,25 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
-        // Unscoped local admin PATCH still works.
+        assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body_json(&body)["error"], "vuln record not found");
+        // Unscoped PATCH is refused: a mutation addressed only by a sequential id must name
+        // the project/session the record belongs to.
         let (st, _, body) = send(
             &app,
             json_req("PATCH", &format!("/api/vulns/{id}"), json!({"verdict": "confirmed"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("project_id"), "{body}");
+        // Matching scope PATCH works.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "PATCH",
+                &format!("/api/vulns/{id}?project_id={}", project_b.id),
+                json!({"verdict": "confirmed"}),
+            ),
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{body}");
@@ -1877,6 +2117,8 @@ mod tests {
         let default_project = state.projects.default_project_id().unwrap();
         let t1 = feed_traffic(&state.traffic, "k1", "POST", "https://alpha.test/login", "sess-1", "main");
         let app = router(state.clone());
+        // Records below are attributed to the default project; mutations must name a scope.
+        let d = format!("?project_id={default_project}");
 
         // Two categories on the same traffic entry.
         let (st, _, body) = send(
@@ -1897,7 +2139,7 @@ mod tests {
         // PATCH category that would collide with the existing (t1, xss) record -> 409.
         let (st, _, body) = send(
             &app,
-            json_req("PATCH", &format!("/api/vulns/{sqli_id}"), json!({"category": "xss"})),
+            json_req("PATCH", &format!("/api/vulns/{sqli_id}{d}"), json!({"category": "xss"})),
         )
         .await;
         assert_eq!(st, StatusCode::CONFLICT, "{body}");
@@ -1912,7 +2154,7 @@ mod tests {
         // A free category still works for captured-traffic records.
         let (st, _, body) = send(
             &app,
-            json_req("PATCH", &format!("/api/vulns/{sqli_id}"), json!({"category": "ssrf"})),
+            json_req("PATCH", &format!("/api/vulns/{sqli_id}{d}"), json!({"category": "ssrf"})),
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{body}");
@@ -1932,7 +2174,7 @@ mod tests {
         let manual_id = body_json(&body)["item"]["id"].as_u64().unwrap();
         let (st, _, body) = send(
             &app,
-            json_req("PATCH", &format!("/api/vulns/{manual_id}"), json!({"category": "xss"})),
+            json_req("PATCH", &format!("/api/vulns/{manual_id}{d}"), json!({"category": "xss"})),
         )
         .await;
         assert_eq!(st, StatusCode::CONFLICT, "{body}");
@@ -1941,7 +2183,7 @@ mod tests {
         assert_eq!(body_json(&body)["category"], "sqli");
         let (st, _, body) = send(
             &app,
-            json_req("PATCH", &format!("/api/vulns/{manual_id}"), json!({"verdict": "confirmed"})),
+            json_req("PATCH", &format!("/api/vulns/{manual_id}{d}"), json!({"verdict": "confirmed"})),
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{body}");
@@ -1960,26 +2202,43 @@ mod tests {
         assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
         assert!(body_json(&body)["error"].as_str().unwrap().contains("session_id"));
 
-        // Create another manual record, then detach it from its project -> unassigned bucket.
+        // `project_id` is immutable via PATCH (BUG-41): create an unattributed record
+        // directly in the store (the state produced by deleting a project / unattributed
+        // traffic annotation) to exercise the `unassigned=true` filter.
+        let (unassigned_rec, _) = state
+            .browser_pool
+            .vuln_store()
+            .add_or_update(
+                NewVuln {
+                    traffic_id: 0,
+                    related_traffic_ids: Vec::new(),
+                    session_id: None,
+                    project_id: None,
+                    owner: Some("manual".into()),
+                    category: "xss".into(),
+                    verdict: "suspected".into(),
+                    confidence: None,
+                    param: None,
+                    payload: None,
+                    poc: None,
+                    note: None,
+                    url: Some("https://manual.test/unassigned".into()),
+                    method: Some("GET".into()),
+                    path: Some("/unassigned".into()),
+                    author: Some("manual".into()),
+                },
+                TrafficSnapshot::default(),
+            )
+            .expect("insert unattributed record");
+        assert_eq!(unassigned_rec.project_id, None);
         let (st, _, body) = send(
             &app,
-            json_req(
-                "POST",
-                "/api/vulns",
-                json!({"url": "https://manual.test/unassigned", "category": "xss", "verdict": "suspected"}),
-            ),
+            json_req("PATCH", &format!("/api/vulns/{}?unassigned=true", unassigned_rec.id), json!({"project_id": "proj-any"})),
         )
         .await;
-        assert_eq!(st, StatusCode::OK, "{body}");
-        let unassigned_id = body_json(&body)["item"]["id"].as_u64().unwrap();
-        assert_eq!(body_json(&body)["item"]["project_id"], default_project);
-        let (st, _, body) = send(
-            &app,
-            json_req("PATCH", &format!("/api/vulns/{unassigned_id}"), json!({"project_id": null})),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "{body}");
-        assert_eq!(body_json(&body)["project_id"], Value::Null);
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body_json(&body)["code"], "project_id_immutable");
+        let unassigned_id = unassigned_rec.id;
 
         // `unassigned=true` selects only records without a project; facets follow the same scope.
         let (st, _, body) = send(&app, get("/api/vulns?unassigned=true")).await;
@@ -2024,6 +2283,7 @@ mod tests {
         let state = make_state(&dir);
         let t1 = feed_traffic(&state.traffic, "k1", "GET", "https://alpha.test/a", "sess-1", "main");
         let app = router(state.clone());
+        let d = format!("?project_id={}", state.projects.default_project_id().unwrap());
 
         let response = app.clone().oneshot(get("/api/vulns/stream")).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -2085,7 +2345,7 @@ mod tests {
         // PATCH -> update.
         let (st, _, b) = send(
             &app,
-            json_req("PATCH", "/api/vulns/1", json!({"verdict": "confirmed"})),
+            json_req("PATCH", &format!("/api/vulns/1{d}"), json!({"verdict": "confirmed"})),
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{b}");
@@ -2094,7 +2354,7 @@ mod tests {
         assert_eq!(ev["item"]["verdict"], "confirmed");
 
         // DELETE -> delete with id.
-        let (st, _, _) = send(&app, delete("/api/vulns/1")).await;
+        let (st, _, _) = send(&app, delete(&format!("/api/vulns/1{d}"))).await;
         assert_eq!(st, StatusCode::OK);
         let (_, ev) = next_data_frame(&mut body).await;
         assert_eq!(ev["action"], "delete");
@@ -2414,5 +2674,333 @@ mod tests {
         let r2 = records.iter().find(|r| r.traffic_id == t2).unwrap();
         let updated_poc = r2.poc.as_deref().unwrap();
         assert!(updated_poc.contains("\r\nX-Test: 1\r\n"), "matching minimal packet upgraded: {updated_poc:?}");
+    }
+
+    async fn sse_next_json(body: &mut Body) -> Value {
+        let mut raw = String::new();
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+                .await
+                .expect("timed out waiting for SSE frame")
+                .expect("stream ended unexpectedly")
+                .expect("body error");
+            let data = frame.into_data().map(|d| d.to_vec()).unwrap_or_default();
+            raw.push_str(&String::from_utf8_lossy(&data));
+            if let Some(pos) = raw.find("\n\n") {
+                let chunk = raw[..pos].to_string();
+                let data_lines: Vec<&str> = chunk
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("data:").map(str::trim_start))
+                    .collect();
+                if !data_lines.is_empty() {
+                    return serde_json::from_str(&data_lines.join("\n")).unwrap();
+                }
+                raw.clear();
+            }
+        }
+    }
+
+    /// Open a scoped SSE stream and return the (hello, body) pair after the hello frame.
+    async fn open_vuln_stream(app: &Router, query: &str) -> (Value, Body) {
+        let uri = if query.is_empty() {
+            "/api/vulns/stream".to_string()
+        } else {
+            format!("/api/vulns/stream?{query}")
+        };
+        let response = app.clone().oneshot(get(&uri)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let hello = sse_next_json(&mut body).await;
+        (hello, body)
+    }
+
+    fn new_vuln(traffic_id: u64, category: &str, project: Option<&str>, session: Option<&str>) -> NewVuln {
+        NewVuln {
+            traffic_id,
+            category: category.into(),
+            verdict: "suspected".into(),
+            session_id: session.map(str::to_string),
+            project_id: project.map(str::to_string),
+            author: Some("main".into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn single_record_endpoints_enforce_ownership_scope() {
+        let dir = TempDir::new("vuln-api-scope");
+        let state = make_state(&dir);
+        let store = state.browser_pool.vuln_store();
+        let (a1, _) = store
+            .add_or_update(new_vuln(1_001, "sqli", Some("proj-a"), Some("sess-a")), TrafficSnapshot::default())
+            .unwrap();
+        let (b1, _) = store
+            .add_or_update(new_vuln(1_002, "xss", Some("proj-b"), Some("sess-b")), TrafficSnapshot::default())
+            .unwrap();
+        let (loose, _) = store
+            .add_or_update(new_vuln(1_003, "ssrf", None, None), TrafficSnapshot::default())
+            .unwrap();
+        let app = router(state.clone());
+
+        // --- GET /api/vulns/{id}: optional scope, but a wrong scope answers 404 like a missing id.
+        let (st, _, body) = send(&app, get(&format!("/api/vulns/{}", a1.id))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body_json(&body)["id"], a1.id);
+        for q in ["project_id=proj-a", "session_id=sess-a", "project_id=proj-a&session_id=sess-a"] {
+            let (st, _, body) = send(&app, get(&format!("/api/vulns/{}?{q}", a1.id))).await;
+            assert_eq!(st, StatusCode::OK, "{q}: {body}");
+        }
+        for q in [
+            "project_id=proj-b",
+            "session_id=sess-b",
+            "project_id=proj-a&session_id=sess-b",
+            "unassigned=true",
+        ] {
+            let (st, _, body) = send(&app, get(&format!("/api/vulns/{}?{q}", a1.id))).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "{q}: {body}");
+            assert_eq!(body_json(&body)["error"], "vuln record not found", "must not reveal existence");
+        }
+        // Unassigned scope reaches the unattributed record only.
+        let (st, _, body) = send(&app, get(&format!("/api/vulns/{}?unassigned=true", loose.id))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        // Invalid `unassigned` -> 400; missing id -> 404 even with a scope.
+        let (st, _, _) = send(&app, get(&format!("/api/vulns/{}?unassigned=maybe", a1.id))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _, _) = send(&app, get("/api/vulns/99999?project_id=proj-a")).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // --- PATCH /api/vulns/{id}: scope is mandatory.
+        // (1) no scope -> 400, record untouched.
+        let (st, _, body) = send(&app, json_req("PATCH", &format!("/api/vulns/{}", a1.id), json!({"verdict": "confirmed"}))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("project_id") && body.contains("session_id"), "{body}");
+        assert_eq!(store.get(a1.id).unwrap().verdict, "suspected");
+        // (2) wrong scope -> 404, record untouched (not 403: do not reveal the record exists).
+        for q in ["project_id=proj-b", "session_id=sess-b", "unassigned=true"] {
+            let (st, _, body) = send(
+                &app,
+                json_req("PATCH", &format!("/api/vulns/{}?{q}", a1.id), json!({"verdict": "confirmed"})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "{q}: {body}");
+        }
+        assert_eq!(store.get(a1.id).unwrap().verdict, "suspected");
+        // (3) correct scope -> 200 and the change is applied.
+        let (st, _, body) = send(
+            &app,
+            json_req(
+                "PATCH",
+                &format!("/api/vulns/{}?project_id=proj-a&session_id=sess-a", a1.id),
+                json!({"verdict": "confirmed"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body_json(&body)["verdict"], "confirmed");
+        assert_eq!(store.get(a1.id).unwrap().verdict, "confirmed");
+        // Scope check runs before validation? No: body validation (400) still wins for a valid
+        // scope, and a scope mismatch hides the record regardless of the body.
+        let (st, _, _) = send(
+            &app,
+            json_req("PATCH", &format!("/api/vulns/{}?project_id=proj-a", a1.id), json!({"verdict": "bogus"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        // The unassigned record is only mutable under `unassigned=true`.
+        let (st, _, _) = send(
+            &app,
+            json_req("PATCH", &format!("/api/vulns/{}", loose.id), json!({"note": "x"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _, _) = send(
+            &app,
+            json_req("PATCH", &format!("/api/vulns/{}?project_id=proj-a", loose.id), json!({"note": "x"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _, body) = send(
+            &app,
+            json_req("PATCH", &format!("/api/vulns/{}?unassigned=true", loose.id), json!({"note": "x"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+
+        // --- DELETE /api/vulns/{id}: same mandatory scope rule.
+        let (st, _, body) = send(&app, delete(&format!("/api/vulns/{}", b1.id))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(store.get(b1.id).is_some(), "unscoped DELETE must not remove anything");
+        let (st, _, _) = send(&app, delete(&format!("/api/vulns/{}?project_id=proj-a", b1.id))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert!(store.get(b1.id).is_some(), "wrong-scope DELETE must not remove anything");
+        let (st, _, body) = send(&app, delete(&format!("/api/vulns/{}?project_id=proj-b&session_id=sess-b", b1.id))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body_json(&body), json!({"ok": true, "deleted": true}));
+        assert!(store.get(b1.id).is_none());
+        // Deleting again (or a missing id) with a correct scope -> 404 instead of `deleted:false`.
+        let (st, _, _) = send(&app, delete(&format!("/api/vulns/{}?project_id=proj-b", b1.id))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn vuln_stream_filters_by_project_session_and_unassigned() {
+        let dir = TempDir::new("vuln-api-sse-filter");
+        let state = make_state(&dir);
+        let store = state.browser_pool.vuln_store();
+        // Seed records across scopes before connecting so `hello` counts and the snapshot are scoped.
+        store.add_or_update(new_vuln(2_001, "sqli", Some("proj-a"), Some("sess-a")), TrafficSnapshot::default()).unwrap();
+        let sess_b_seed = store
+            .add_or_update(new_vuln(2_002, "xss", Some("proj-b"), Some("sess-b")), TrafficSnapshot::default())
+            .unwrap()
+            .0
+            .id;
+        store.add_or_update(new_vuln(2_003, "ssrf", None, None), TrafficSnapshot::default()).unwrap();
+        let app = router(state.clone());
+
+        // Invalid filter -> 400 JSON, not an SSE stream.
+        let (st, ct, body) = send(&app, get("/api/vulns/stream?unassigned=maybe")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(ct.contains("application/json"), "{ct}");
+
+        // Project-scoped stream: hello counts only proj-a; only proj-a records are pushed.
+        let (hello, mut body) = open_vuln_stream(&app, "project_id=proj-a").await;
+        assert_eq!(hello["action"], "hello");
+        assert_eq!(hello["counts"]["total"], 1, "{hello}");
+        let a_new = store.add_or_update(new_vuln(2_010, "sqli", Some("proj-a"), Some("sess-a")), TrafficSnapshot::default()).unwrap().0;
+        let secret = store
+            .add_or_update(
+                NewVuln {
+                    note: Some("proj-b secret note".into()),
+                    poc: Some("GET /secret HTTP/1.1\r\nHost: b.test\r\n\r\n".into()),
+                    ..new_vuln(2_011, "xss", Some("proj-b"), Some("sess-b"))
+                },
+                TrafficSnapshot::default(),
+            )
+            .unwrap()
+            .0;
+        let loose = store.add_or_update(new_vuln(2_012, "ssrf", None, None), TrafficSnapshot::default()).unwrap().0;
+        let ev = sse_next_json(&mut body).await;
+        assert_eq!(ev["action"], "new", "{ev}");
+        assert_eq!(ev["item"]["id"], a_new.id, "only the proj-a record may arrive");
+        assert_eq!(ev["item"]["project_id"], "proj-a");
+        // The b-secret and unassigned records were skipped: the next matching frame is an
+        // update to the proj-a record, proving no foreign frame was queued in between.
+        store.update(a_new.id, VulnPatch { note: Some("a-note".into()), ..Default::default() }).unwrap();
+        let ev = sse_next_json(&mut body).await;
+        assert_eq!(ev["action"], "update", "{ev}");
+        assert_eq!(ev["item"]["id"], a_new.id);
+        assert_eq!(ev["item"]["note"], "a-note");
+        drop(body);
+
+        // Unassigned stream.
+        let (hello, mut body) = open_vuln_stream(&app, "unassigned=true").await;
+        assert_eq!(hello["counts"]["total"], 2, "{hello}");
+        store.update(loose.id, VulnPatch { note: Some("loose".into()), ..Default::default() }).unwrap();
+        let ev = sse_next_json(&mut body).await;
+        assert_eq!(ev["action"], "update");
+        assert_eq!(ev["item"]["id"], loose.id);
+        // A proj-b update does not arrive; an unassigned new record does.
+        store.update(secret.id, VulnPatch { note: Some("b2".into()), ..Default::default() }).unwrap();
+        let loose2 = store.add_or_update(new_vuln(2_013, "ssrf", None, None), TrafficSnapshot::default()).unwrap().0;
+        let ev = sse_next_json(&mut body).await;
+        assert_eq!(ev["action"], "new", "{ev}");
+        assert_eq!(ev["item"]["id"], loose2.id);
+        drop(body);
+
+        // Session-scoped stream + scoped resync after a lag.
+        let (_hello, mut body) = open_vuln_stream(&app, "session_id=sess-b").await;
+        // Flood the ring (cap 256) with proj-a records while this forwarder is not polled.
+        for i in 0..(crate::vulns::VULN_EVENT_CHANNEL_CAP as u64 + 40) {
+            store.add_or_update(new_vuln(3_000 + i, "sqli", Some("proj-a"), Some("sess-a")), TrafficSnapshot::default()).unwrap();
+        }
+        let clear = sse_next_json(&mut body).await;
+        assert_eq!(clear["action"], "clear", "{clear}");
+        // sess-b holds exactly two records: the seeded proj-b/proj-b record and `secret`.
+        let sess_b_total = state
+            .browser_pool
+            .vuln_store()
+            .counts(&VulnFilter { session_id: Some("sess-b".into()), ..VulnFilter::default() })
+            .total;
+        assert_eq!(sess_b_total, 2, "fixture: sess-b must own two records");
+        assert_eq!(clear["counts"]["total"], sess_b_total, "counts of the sess-b scope only: {clear}");
+        let mut seen = Vec::new();
+        for _ in 0..sess_b_total {
+            let ev = sse_next_json(&mut body).await;
+            assert_eq!(ev["action"], "update", "{ev}");
+            assert_eq!(ev["item"]["session_id"], "sess-b", "resync must be filtered: {ev}");
+            seen.push(ev["item"]["id"].as_u64().unwrap());
+        }
+        seen.sort_unstable();
+        let mut expected = vec![secret.id, sess_b_seed];
+        expected.sort_unstable();
+        assert_eq!(seen, expected, "resync must contain exactly the sess-b records");
+        // The forwarder is alive: the next sess-b live event still arrives.
+        store.update(secret.id, VulnPatch { note: Some("after".into()), ..Default::default() }).unwrap();
+        let ev = sse_next_json(&mut body).await;
+        assert_eq!(ev["action"], "update", "{ev}");
+        assert_eq!(ev["item"]["note"], "after");
+    }
+
+    #[tokio::test]
+    async fn vuln_stream_lag_resync_survives_slow_client_and_large_library() {
+        let dir = TempDir::new("vuln-api-sse-lag-loop");
+        let state = make_state(&dir);
+        let store = state.browser_pool.vuln_store();
+        // More records than the 256-slot outbound channel: the snapshot must flow through it
+        // under backpressure instead of stalling the forwarder until the ring overflows again.
+        let total = 600u64;
+        for i in 0..total {
+            store.add_or_update(new_vuln(5_000 + i, "sqli", Some("proj-a"), None), TrafficSnapshot::default()).unwrap();
+        }
+        let app = router(state.clone());
+        let (hello, mut body) = open_vuln_stream(&app, "project_id=proj-a").await;
+        assert_eq!(hello["counts"]["total"], total);
+
+        // Burst far past the ring capacity while the forwarder is not being polled.
+        for i in 0..(crate::vulns::VULN_EVENT_CHANNEL_CAP as u64 * 3) {
+            store.add_or_update(new_vuln(6_000 + i, "sqli", Some("proj-a"), None), TrafficSnapshot::default()).unwrap();
+        }
+        let expected_total = total + 3 * crate::vulns::VULN_EVENT_CHANNEL_CAP as u64;
+
+        // Exactly one reset, then the full filtered snapshot, then live events resume. The old
+        // implementation pushed the whole library into the 256-slot channel without draining
+        // the ring, so a slow reader made it lag again mid-snapshot and restart the reset.
+        let clear = sse_next_json(&mut body).await;
+        assert_eq!(clear["action"], "clear", "{clear}");
+        assert_eq!(clear["counts"]["total"], expected_total, "{clear}");
+        let mut updates = 0u64;
+        let mut ids = std::collections::HashSet::new();
+        let mut extra_clears = 0;
+        while updates < expected_total {
+            let ev = sse_next_json(&mut body).await;
+            match ev["action"].as_str().unwrap() {
+                "update" => {
+                    updates += 1;
+                    assert!(ids.insert(ev["item"]["id"].as_u64().unwrap()), "duplicate snapshot row");
+                }
+                "clear" => {
+                    extra_clears += 1;
+                    assert!(extra_clears <= 1, "resync must not loop: {extra_clears} extra clears after {updates} rows");
+                    // Tolerated at most once (a second lag during the burst); restart counting.
+                    ids.clear();
+                    updates = 0;
+                }
+                other => panic!("unexpected frame during resync: {other}"),
+            }
+        }
+        assert_eq!(ids.len() as u64, expected_total);
+        assert!(extra_clears <= 1, "resync must not loop: {extra_clears} extra clears");
+
+        // Live delivery continues after the snapshot and stays scoped.
+        let live = store.add_or_update(new_vuln(9_001, "xss", Some("proj-a"), None), TrafficSnapshot::default()).unwrap().0;
+        let other = store.add_or_update(new_vuln(9_002, "xss", Some("proj-b"), None), TrafficSnapshot::default()).unwrap().0;
+        store.update(live.id, VulnPatch { note: Some("live".into()), ..Default::default() }).unwrap();
+        let ev = sse_next_json(&mut body).await;
+        assert_eq!(ev["action"], "new");
+        assert_eq!(ev["item"]["id"], live.id);
+        let ev = sse_next_json(&mut body).await;
+        assert_eq!(ev["action"], "update");
+        assert_eq!(ev["item"]["id"], live.id, "proj-b record {} must not arrive", other.id);
+        drop(body);
     }
 }

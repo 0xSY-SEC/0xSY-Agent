@@ -295,13 +295,13 @@ function ScopeChipField({
   };
 
   return (
-    <div className="min-w-0 space-y-1.5">
+    <div className="min-w-0 space-y-2">
       <Label htmlFor={id} className="text-xs font-medium">
         {label}
       </Label>
       <div
         className={cn(
-          "flex min-h-9 w-full min-w-0 flex-wrap items-center gap-1.5 rounded-lg border border-input bg-transparent px-2 py-1.5 text-sm shadow-xs transition-[color,box-shadow] focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50 dark:bg-input/30",
+          "flex min-h-control w-full min-w-0 flex-wrap items-center gap-2 rounded-sm border border-input bg-transparent px-2 py-2 text-sm shadow-xs transition-[color,box-shadow] focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50 dark:bg-input/30",
           error && "border-destructive focus-within:border-destructive focus-within:ring-destructive/20",
         )}
       >
@@ -309,7 +309,7 @@ function ScopeChipField({
           <Badge
             key={value}
             variant="secondary"
-            className="h-5 max-w-full min-w-0 gap-1 rounded-md px-1.5 py-0 text-[11px] font-normal"
+            className="h-control-xs max-w-full min-w-0 gap-1 rounded-sm px-2 py-0 text-[11px] font-normal"
           >
             <span className="min-w-0 truncate" title={value}>
               {value}
@@ -324,7 +324,7 @@ function ScopeChipField({
               aria-label={`移除 ${value}`}
               data-testid={`${testId}-remove-${index}`}
             >
-              <X className="size-3" aria-hidden="true" />
+              <X className="size-icon" aria-hidden="true" />
             </button>
           </Badge>
         ))}
@@ -341,7 +341,7 @@ function ScopeChipField({
           autoComplete="off"
           spellCheck={false}
           data-testid={testId}
-          className="min-w-24 flex-1 bg-transparent px-1 py-0.5 text-sm outline-none placeholder:text-muted-foreground"
+          className="min-w-24 flex-1 bg-transparent px-1 py-1 text-sm outline-none placeholder:text-muted-foreground"
         />
       </div>
       {error ? (
@@ -539,7 +539,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={(event) => void handleSubmit(event)} className="space-y-4">
-          <div className="space-y-1.5">
+          <div className="space-y-2">
             <Label htmlFor="project-name">项目名称</Label>
             <Input
               id="project-name"
@@ -559,7 +559,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
             />
           </div>
 
-          <div className="space-y-1.5">
+          <div className="space-y-2">
             <Label htmlFor="project-description">描述</Label>
             <Textarea
               id="project-description"
@@ -579,7 +579,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-[1fr_auto]">
-            <div className="space-y-1.5">
+            <div className="space-y-2">
               <Label htmlFor="project-color">颜色标识</Label>
               <Select
                 value={colorTrimmed || DEFAULT_COLOR_VALUE}
@@ -593,7 +593,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
                   {PROJECT_COLOR_TOKENS.map((token) => (
                     <SelectItem key={token.value} value={token.value}>
                       <span
-                        className="size-3 shrink-0 rounded-full"
+                        className="size-2 shrink-0 rounded-full"
                         style={{ backgroundColor: token.hex }}
                         aria-hidden="true"
                       />
@@ -603,7 +603,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
                   {isCustomColor ? (
                     <SelectItem value={colorTrimmed}>
                       <span
-                        className="size-3 shrink-0 rounded-full"
+                        className="size-2 shrink-0 rounded-full"
                         style={{ backgroundColor: projectColorHex(colorTrimmed) }}
                         aria-hidden="true"
                       />
@@ -613,11 +613,11 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-1.5">
+            <div className="space-y-2">
               <span className="text-sm leading-none font-medium">预览</span>
-              <div className="flex h-9 items-center gap-2">
+              <div className="flex h-control items-center gap-2">
                 <span
-                  className="flex size-9 items-center justify-center rounded-lg text-sm font-semibold text-white shadow-xs"
+                  className="flex size-avatar-lg items-center justify-center rounded-full text-sm font-semibold text-white shadow-xs"
                   style={{
                     backgroundColor:
                       colorTrimmed && colorTrimmed !== DEFAULT_COLOR_VALUE
@@ -633,7 +633,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
             </div>
           </div>
 
-          <div className="space-y-1.5">
+          <div className="space-y-2">
             <Label htmlFor="project-cwd">工作目录（cwd）</Label>
             <Input
               id="project-cwd"
@@ -663,27 +663,27 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
             }}
             data-testid="project-scope-section"
           >
-            <div className="rounded-xl border border-border/70 bg-muted/20">
+            <div className="rounded-lg border border-border/70 bg-muted/20">
               <CollapsibleTrigger
                 type="button"
-                className="flex w-full items-center gap-2 rounded-xl px-3 py-2.5 text-left text-sm font-medium transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                className="flex w-full items-center gap-2 rounded-lg px-3 py-3 text-left text-sm font-medium transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                 data-testid="project-scope-toggle"
               >
-                <ShieldCheck className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                <ShieldCheck className="size-icon shrink-0 text-muted-foreground" aria-hidden="true" />
                 <span className="min-w-0 flex-1 truncate">授权范围（Scope）</span>
                 <span className="max-w-32 shrink-0 truncate text-[11px] font-normal text-muted-foreground sm:max-w-48">
                   {scopeSummaryText}
                 </span>
                 <ChevronDown
                   className={cn(
-                    "size-4 shrink-0 text-muted-foreground transition-transform",
+                    "size-icon shrink-0 text-muted-foreground transition-transform",
                     scopeOpen && "rotate-180",
                   )}
                   aria-hidden="true"
                 />
               </CollapsibleTrigger>
               <CollapsibleContent className="border-t border-border/60 px-3 pt-3 pb-3">
-                <div key={projectId ?? "new"} className="min-w-0 space-y-3.5">
+                <div key={projectId ?? "new"} className="min-w-0 space-y-4">
                   <p className="text-[11px] leading-relaxed text-muted-foreground">
                     配置授权域名 / IP 网段后启用 Scope 硬拦截；全部留空表示不限制。排除域名优先级高于授权域名。
                   </p>
@@ -725,7 +725,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
                     testId="project-scope-cidrs-input"
                   />
 
-                  <div className="min-w-0 space-y-1.5">
+                  <div className="min-w-0 space-y-2">
                     <Label htmlFor="project-scope-ports" className="text-xs font-medium">
                       端口限制
                     </Label>
@@ -759,8 +759,8 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
                     )}
                   </div>
 
-                  <div className="flex items-start justify-between gap-3 rounded-lg border border-border/70 bg-background/50 px-3 py-2">
-                    <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-start justify-between gap-3 rounded-md border border-border/70 bg-background/50 px-3 py-2">
+                    <div className="min-w-0 space-y-1">
                       <Label htmlFor="project-scope-allow-ip-direct" className="text-xs font-medium">
                         允许裸 IP 直连
                       </Label>
@@ -774,7 +774,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
                       onCheckedChange={(checked) => updateScope({ allowIpDirect: checked })}
                       aria-label="允许裸 IP 直连"
                       data-testid="project-scope-allow-ip-direct"
-                      className="mt-0.5"
+                      className="shrink-0"
                     />
                   </div>
                 </div>

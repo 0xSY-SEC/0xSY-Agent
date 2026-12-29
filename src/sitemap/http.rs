@@ -111,7 +111,7 @@ async fn children(
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
     let limit = match parse_usize_param(&q, "limit") {
-        Ok(v) => v.unwrap_or(120).clamp(1, 500),
+        Ok(v) => v.unwrap_or(120).min(500),
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
     let include_assets = match parse_flag_param(&q, "include_assets", false) {
@@ -160,7 +160,7 @@ async fn tree(
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
     let limit = match parse_usize_param(&q, "limit") {
-        Ok(v) => v.unwrap_or(100).clamp(1, 500),
+        Ok(v) => v.unwrap_or(100).min(500),
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
     let flat = match parse_flag_param(&q, "flat", false) {
@@ -207,11 +207,105 @@ async fn detail(
     let Some(node_id) = clean_param(&q, "node_id") else {
         return json_error(StatusCode::BAD_REQUEST, "`node_id` is required");
     };
+    let project_id = clean_param(&q, "project_id");
+    let session_id = clean_param(&q, "session_id");
     let store = state.browser_pool.sitemap_store();
     match store.detail_json(&state.traffic, &node_id) {
-        Some(v) => Json(v).into_response(),
+        Some(v) => {
+            // BUG-57: enforce project/session ownership like the other sitemap endpoints.
+            if !detail_in_scope(
+                &store,
+                &state.traffic,
+                &v,
+                project_id.as_deref(),
+                session_id.as_deref(),
+            ) {
+                return json_error(StatusCode::NOT_FOUND, "node not found");
+            }
+            Json(v).into_response()
+        }
         None => json_error(StatusCode::NOT_FOUND, "node not found"),
     }
+}
+
+/// Resolve the owning `(browser_instance_key, site_origin)` for a detail payload. Browser
+/// nodes have no site origin (`None`). Returns `None` when the node hierarchy cannot be
+/// resolved (fail closed when filters are present).
+fn detail_site_identity(
+    store: &crate::sitemap::index::SiteMapStore,
+    traffic: &crate::traffic::TrafficStore,
+    detail: &Value,
+) -> Option<(String, Option<String>)> {
+    let node = detail.get("node")?;
+    match node.get("kind")?.as_str()? {
+        "browser" => {
+            let inst = node
+                .get("browser")?
+                .get("instance_key")?
+                .as_str()?
+                .trim()
+                .to_string();
+            Some((inst, None))
+        }
+        "site" => {
+            let origin = node.get("url")?.as_str()?.trim().to_string();
+            let browser_id = node.get("parent_id")?.as_str()?;
+            let browser = store.detail_json(traffic, browser_id)?;
+            let inst = browser
+                .get("node")?
+                .get("browser")?
+                .get("instance_key")?
+                .as_str()?
+                .trim()
+                .to_string();
+            Some((inst, Some(origin)))
+        }
+        "script" | "endpoint" => {
+            let site_id = node.get("parent_id")?.as_str()?;
+            let site = store.detail_json(traffic, site_id)?;
+            let site_node = site.get("node")?;
+            let origin = site_node.get("url")?.as_str()?.trim().to_string();
+            let browser_id = site_node.get("parent_id")?.as_str()?;
+            let browser = store.detail_json(traffic, browser_id)?;
+            let inst = browser
+                .get("node")?
+                .get("browser")?
+                .get("instance_key")?
+                .as_str()?
+                .trim()
+                .to_string();
+            Some((inst, Some(origin)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a detail payload belongs to the requested project/session scope. With no filters
+/// this is always true (backwards compatible); with filters the owning site must match the
+/// same ownership rules as `overview`/`children`/`tree` (including the per-session project
+/// guard that rejects cross-project deep links).
+fn detail_in_scope(
+    store: &crate::sitemap::index::SiteMapStore,
+    traffic: &crate::traffic::TrafficStore,
+    detail: &Value,
+    project_id: Option<&str>,
+    session_id: Option<&str>,
+) -> bool {
+    let project_id = project_id.map(str::trim).filter(|value| !value.is_empty());
+    let session_id = session_id.map(str::trim).filter(|value| !value.is_empty());
+    if project_id.is_none() && session_id.is_none() {
+        return true;
+    }
+    let Some((inst_key, origin)) = detail_site_identity(store, traffic, detail) else {
+        return false;
+    };
+    let summaries = store.site_summaries_filtered(None, session_id, None, project_id);
+    summaries.iter().any(|summary| {
+        summary.browser_instance_key == inst_key
+            && origin
+                .as_deref()
+                .is_none_or(|origin| summary.origin == origin)
+    })
 }
 
 async fn clear(State(state): State<Arc<WebState>>, body: Bytes) -> Response {
@@ -266,80 +360,114 @@ async fn clear(State(state): State<Arc<WebState>>, body: Bytes) -> Response {
 
 async fn stream(State(state): State<Arc<WebState>>) -> Response {
     let store = state.browser_pool.sitemap_store();
-    let mut rev_rx = store.subscribe_revisions();
+    let rev_rx = store.subscribe_revisions();
     let initial_rev = store.revision();
     let weak_store = Arc::downgrade(&store);
     drop(store);
 
     let (out_tx, out_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
-    tokio::spawn(async move {
-        let hello = json!({
-            "type": "sitemap",
-            "action": "hello",
-            "revision": initial_rev,
-        })
-        .to_string();
-        if out_tx.send(Ok(Event::default().data(hello))).await.is_err() {
-            return;
-        }
-
-        'outer: loop {
-            let mut rev_hint: u64 = match rev_rx.recv().await {
-                Ok(r) => r,
-                Err(broadcast::error::RecvError::Lagged(_)) => match weak_store.upgrade() {
-                    Some(s) => s.revision(),
-                    None => break 'outer,
-                },
-                Err(broadcast::error::RecvError::Closed) => break 'outer,
-            };
-
-            // Coalesce bursts into at most one frame every 400ms.
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
-            let mut closed = false;
-            loop {
-                let now = tokio::time::Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                match tokio::time::timeout(deadline - now, rev_rx.recv()).await {
-                    Ok(Ok(r)) => rev_hint = rev_hint.max(r),
-                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
-                        if let Some(s) = weak_store.upgrade() {
-                            rev_hint = rev_hint.max(s.revision());
-                        }
-                    }
-                    Ok(Err(broadcast::error::RecvError::Closed)) => {
-                        closed = true;
-                        break;
-                    }
-                    Err(_) => break,
-                }
-            }
-
-            let rev_now = match weak_store.upgrade() {
-                Some(s) => s.revision().max(rev_hint),
-                None => break 'outer,
-            };
-            let frame = json!({
-                "type": "sitemap",
-                "action": "changed",
-                "revision": rev_now,
-            })
-            .to_string();
-            if out_tx.send(Ok(Event::default().data(frame))).await.is_err() || closed {
-                break 'outer;
-            }
-        }
-    });
+    tokio::spawn(forward_sitemap_revisions(weak_store, rev_rx, initial_rev, out_tx));
 
     Sse::new(ReceiverStream::new(out_rx))
         .keep_alive(KeepAlive::default())
         .into_response()
 }
 
+/// Forward sitemap revision notifications to one SSE subscriber. Stops promptly when the
+/// client disconnects (`out_tx.closed()`), even when no revisions are arriving (BUG-57).
+async fn forward_sitemap_revisions(
+    weak_store: std::sync::Weak<crate::sitemap::index::SiteMapStore>,
+    mut rev_rx: broadcast::Receiver<u64>,
+    initial_rev: u64,
+    out_tx: mpsc::Sender<Result<Event, Infallible>>,
+) {
+    let hello = json!({
+        "type": "sitemap",
+        "action": "hello",
+        "revision": initial_rev,
+    })
+    .to_string();
+    if out_tx.send(Ok(Event::default().data(hello))).await.is_err() {
+        return;
+    }
+
+    'outer: loop {
+        let mut rev_hint: u64 = tokio::select! {
+            biased;
+            // Client disconnected: stop immediately even when no revisions arrive.
+            _ = out_tx.closed() => break 'outer,
+            result = rev_rx.recv() => match result {
+                Ok(r) => r,
+                Err(broadcast::error::RecvError::Lagged(_)) => match weak_store.upgrade() {
+                    Some(s) => s.revision(),
+                    None => break 'outer,
+                },
+                Err(broadcast::error::RecvError::Closed) => break 'outer,
+            },
+        };
+
+        // Coalesce bursts into at most one frame every 400ms.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+        let mut closed = false;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait = tokio::select! {
+                biased;
+                _ = out_tx.closed() => {
+                    closed = true;
+                    break;
+                }
+                result = tokio::time::timeout(deadline - now, rev_rx.recv()) => result,
+            };
+            match wait {
+                Ok(Ok(r)) => rev_hint = rev_hint.max(r),
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    if let Some(s) = weak_store.upgrade() {
+                        rev_hint = rev_hint.max(s.revision());
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    closed = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        if closed {
+            break 'outer;
+        }
+
+        let rev_now = match weak_store.upgrade() {
+            Some(s) => s.revision().max(rev_hint),
+            None => break 'outer,
+        };
+        let frame = json!({
+            "type": "sitemap",
+            "action": "changed",
+            "revision": rev_now,
+        })
+        .to_string();
+        if out_tx.send(Ok(Event::default().data(frame))).await.is_err() {
+            break 'outer;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::testing::{ScriptedProvider, TempDir};
+    use crate::config::Config;
+    use crate::mcp::McpManager;
+    use crate::tools::ToolRegistry;
+    use crate::traffic::{TrafficConfig, TrafficFilter, TrafficStore};
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
 
     #[test]
     fn category_tag_query_param_is_validated_and_normalized() {
@@ -354,5 +482,345 @@ mod tests {
         q.insert("category_tag".to_string(), "bogus".to_string());
         let err = parse_category_tag_param(&q).unwrap_err();
         assert!(err.contains("invalid `category_tag`"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn sitemap_stream_forwarder_stops_when_client_disconnects() {
+        let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+        let store = crate::sitemap::index::SiteMapStore::new(
+            crate::sitemap::SitemapConfig::default(),
+            traffic,
+        );
+        let rev_rx = store.subscribe_revisions();
+        let initial_rev = store.revision();
+        let weak_store = Arc::downgrade(&store);
+        let (out_tx, mut out_rx) = mpsc::channel::<Result<Event, Infallible>>(8);
+        let handle = tokio::spawn(forward_sitemap_revisions(
+            weak_store,
+            rev_rx,
+            initial_rev,
+            out_tx,
+        ));
+
+        // Read the hello frame, then disconnect (drop the receiver) without any revision.
+        let hello = out_rx.recv().await.expect("hello frame");
+        assert!(hello.is_ok());
+        drop(out_rx);
+
+        // The forwarder must exit promptly on `out_tx.closed()` instead of hanging on
+        // `rev_rx.recv().await` forever (BUG-57).
+        let joined = tokio::time::timeout(Duration::from_millis(500), handle)
+            .await
+            .expect("sitemap stream forwarder leaked after client disconnect");
+        assert!(joined.is_ok(), "forwarder task panicked: {joined:?}");
+    }
+
+    fn req_phase(key: &str, method: &str, url: &str, ts: u64) -> Value {
+        json!({
+            "key": key,
+            "phase": "request",
+            "tab_id": "tab-1",
+            "owner": "main",
+            "request": {
+                "method": method,
+                "url": url,
+                "headers": { "Accept": "*/*" },
+                "body": "",
+                "body_encoding": "text",
+                "timestamp_ms": ts,
+            }
+        })
+    }
+
+    fn res_phase(key: &str, status: u16, rt: &str, mime: &str, body: &str) -> Value {
+        json!({
+            "key": key,
+            "phase": "response",
+            "tab_id": "tab-1",
+            "owner": "main",
+            "response": {
+                "status": status,
+                "status_text": "OK",
+                "headers": { "Content-Type": mime },
+                "mime": mime,
+                "resource_type": rt,
+                "body": body,
+                "body_encoding": "text",
+                "body_truncated": false,
+                "encoded_data_length": body.len(),
+                "timing": { "duration_ms": 10.0, "ttfb_ms": 2.0 },
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_traffic(
+        traffic: &TrafficStore,
+        key: &str,
+        method: &str,
+        url: &str,
+        rt: &str,
+        mime: &str,
+        status: u16,
+        body: &str,
+        session_id: &str,
+        instance_key: &str,
+        project_id: Option<&str>,
+        ts: u64,
+    ) -> u64 {
+        assert!(traffic.handle_notification_for_project(
+            &req_phase(key, method, url, ts),
+            Some(session_id),
+            Some(instance_key),
+            project_id,
+        ));
+        assert!(traffic.handle_notification_for_project(
+            &res_phase(key, status, rt, mime, body),
+            Some(session_id),
+            Some(instance_key),
+            project_id,
+        ));
+        traffic
+            .query(&TrafficFilter { limit: 1000, ..TrafficFilter::default() })
+            .into_iter()
+            .find(|summary| summary.key == key)
+            .unwrap_or_else(|| panic!("traffic key {key} not found"))
+            .id
+    }
+
+    async fn http_json(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let builder = Request::builder().method(method).uri(uri);
+        let request = match body {
+            Some(value) => builder
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&value).unwrap()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        let response = app.clone().oneshot(request).await.expect("oneshot");
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value: Value = serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+            panic!(
+                "non-JSON response {status} ({err}): {}",
+                String::from_utf8_lossy(&bytes)
+            )
+        });
+        (status, value)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sitemap_detail_enforces_project_and_session_ownership() {
+        let dir = TempDir::new("sitemap-http-detail-scope");
+        let cfg = Config {
+            model: "test-model".into(),
+            cwd: dir.path().to_path_buf(),
+            session_dir: Some(dir.path().join("sessions")),
+            traffic_persist: false,
+            sitemap_persist: false,
+            sitemap_enabled: true,
+            wait_background_on_end: false,
+            ..Config::default()
+        };
+        let state = Arc::new(WebState::new(
+            cfg,
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        ));
+        // One site shared by two project/session pairs.
+        ingest_traffic(
+            &state.traffic,
+            "scope-js",
+            "GET",
+            "https://scope.test/app.js",
+            "Script",
+            "application/javascript",
+            200,
+            "fetch('/api/secret');",
+            "sess-a",
+            "inst-a",
+            Some("proj-a"),
+            1000,
+        );
+        ingest_traffic(
+            &state.traffic,
+            "scope-xhr",
+            "GET",
+            "https://scope.test/api/secret",
+            "XHR",
+            "application/json",
+            200,
+            "{}",
+            "sess-b",
+            "inst-a",
+            Some("proj-b"),
+            1010,
+        );
+        let store = state.browser_pool.sitemap_store();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ov = store.overview_json(&state.browser_pool, None, None, None);
+                if ov["totals"]["sites"] == json!(1)
+                    && ov["totals"]["scripts"].as_u64().unwrap_or(0) >= 1
+                    && ov["totals"]["endpoints"].as_u64().unwrap_or(0) >= 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("sitemap did not index traffic");
+
+        let ov = store.overview_json(&state.browser_pool, None, None, None);
+        let browser_id = ov["browsers"][0]["id"].as_str().unwrap().to_string();
+        let site_id = ov["browsers"][0]["sites"][0]["id"].as_str().unwrap().to_string();
+        let app = crate::web::router(Arc::clone(&state));
+        let (status, scripts) = http_json(
+            &app,
+            "GET",
+            "/api/sitemap/children?parent_kind=site&browser_instance=inst-a&site=scope.test&view=js",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{scripts}");
+        let script_id = scripts["nodes"][0]["id"].as_str().expect("script node").to_string();
+        let (status, paths) = http_json(
+            &app,
+            "GET",
+            "/api/sitemap/children?parent_kind=site&browser_instance=inst-a&site=scope.test&view=paths",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{paths}");
+        let endpoint_id = paths["nodes"][0]["id"].as_str().expect("endpoint node").to_string();
+
+        for node_id in [&site_id, &script_id, &endpoint_id] {
+            let base = format!("/api/sitemap/detail?node_id={node_id}");
+            // Unfiltered detail stays backwards compatible.
+            let (status, body) = http_json(&app, "GET", &base, None).await;
+            assert_eq!(status, StatusCode::OK, "{base}: {body}");
+
+            for query in ["project_id=proj-a", "project_id=proj-b", "session_id=sess-a", "session_id=sess-b"] {
+                let uri = format!("{base}&{query}");
+                let (status, body) = http_json(&app, "GET", &uri, None).await;
+                assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            }
+            for query in [
+                "project_id=proj-c",
+                "session_id=sess-c",
+                "session_id=sess-a&project_id=proj-b",
+                "session_id=sess-b&project_id=proj-a",
+            ] {
+                let uri = format!("{base}&{query}");
+                let (status, body) = http_json(&app, "GET", &uri, None).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+                assert_eq!(body, json!({"error": "node not found"}));
+            }
+        }
+
+        // Browser-level detail nodes are scoped through their sites too.
+        let base = format!("/api/sitemap/detail?node_id={browser_id}");
+        let (status, _) = http_json(&app, "GET", &format!("{base}&project_id=proj-a"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = http_json(&app, "GET", &format!("{base}&project_id=proj-c"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = http_json(&app, "GET", &format!("{base}&session_id=sess-b"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = http_json(&app, "GET", &format!("{base}&session_id=sess-c"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sitemap_children_and_tree_limit_zero_returns_metadata_only() {
+        let dir = TempDir::new("sitemap-http-limit-zero");
+        let cfg = Config {
+            model: "test-model".into(),
+            cwd: dir.path().to_path_buf(),
+            session_dir: Some(dir.path().join("sessions")),
+            traffic_persist: false,
+            sitemap_persist: false,
+            sitemap_enabled: true,
+            wait_background_on_end: false,
+            ..Config::default()
+        };
+        let state = Arc::new(WebState::new(
+            cfg,
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpManager::empty()),
+            None,
+        ));
+        ingest_traffic(
+            &state.traffic,
+            "limit-js",
+            "GET",
+            "https://limit.test/app.js",
+            "Script",
+            "application/javascript",
+            200,
+            "fetch('/api/limit');",
+            "sess-limit",
+            "inst-limit",
+            Some("proj-limit"),
+            1000,
+        );
+        let store = state.browser_pool.sitemap_store();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ov = store.overview_json(&state.browser_pool, None, None, None);
+                if ov["totals"]["scripts"].as_u64().unwrap_or(0) >= 1
+                    && ov["totals"]["endpoints"].as_u64().unwrap_or(0) >= 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("sitemap did not index traffic");
+        let app = crate::web::router(Arc::clone(&state));
+
+        let children_uri = "/api/sitemap/children?parent_kind=site&browser_instance=inst-limit&site=limit.test&view=js&limit=0";
+        let (status, children) = http_json(&app, "GET", children_uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{children}");
+        assert_eq!(children["limit"], json!(0), "{children}");
+        assert_eq!(children["nodes"], json!([]), "limit=0 returns metadata only: {children}");
+        assert!(children["total"].as_u64().unwrap_or(0) >= 1, "{children}");
+        assert_eq!(children["has_more"], json!(true), "{children}");
+
+        let tree_uri = "/api/sitemap/tree?browser_instance=inst-limit&site=limit.test&limit=0";
+        let (status, tree) = http_json(&app, "GET", tree_uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{tree}");
+        assert_eq!(tree["limit"], json!(0), "{tree}");
+        assert_eq!(tree["entries"], json!([]), "limit=0 returns metadata only: {tree}");
+        assert!(tree["total"].as_u64().unwrap_or(0) >= 1, "{tree}");
+        assert_eq!(tree["has_more"], json!(true), "{tree}");
+
+        // Values above 500 clamp to 500; negative/non-numeric values are 400.
+        let (status, clamped) = http_json(
+            &app,
+            "GET",
+            "/api/sitemap/children?parent_kind=site&browser_instance=inst-limit&site=limit.test&view=js&limit=9999",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{clamped}");
+        assert_eq!(clamped["limit"], json!(500), "{clamped}");
+        let (status, _) = http_json(
+            &app,
+            "GET",
+            "/api/sitemap/children?parent_kind=site&browser_instance=inst-limit&site=limit.test&view=js&limit=-1",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

@@ -30,7 +30,7 @@ export function VulnChips({ entryId, vulns, max = 2, testIdPrefix = "traffic-vul
           data-testid={`${testIdPrefix}-${entryId}-${vuln.category}-${vuln.id}`}
           title={vulnChipTitle(vuln)}
           className={cn(
-            "inline-flex max-w-[118px] shrink-0 items-center rounded border px-1 py-0.5 text-[10px] leading-none font-medium whitespace-nowrap",
+            "inline-flex max-w-[120px] shrink-0 items-center rounded-xs border px-1 py-1 text-[10px] leading-none font-medium whitespace-nowrap",
             vulnVerdictBadgeClass(vuln.verdict),
           )}
         >
@@ -39,7 +39,7 @@ export function VulnChips({ entryId, vulns, max = 2, testIdPrefix = "traffic-vul
       ))}
       {rest.length > 0 ? (
         <span
-          className="inline-flex shrink-0 items-center rounded border border-border bg-muted/50 px-1 py-0.5 text-[10px] leading-none font-medium text-muted-foreground"
+          className="inline-flex shrink-0 items-center rounded-xs border border-border bg-muted/50 px-1 py-1 text-[10px] leading-none font-medium text-muted-foreground"
           title={restTitle || undefined}
           data-testid={`${testIdPrefix}-more-${entryId}`}
         >

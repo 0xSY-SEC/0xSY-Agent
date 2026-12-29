@@ -11,7 +11,7 @@ export const metadata: Metadata = {
 function ChatFallback() {
   return (
     <div className="flex h-full flex-1 items-center justify-center text-muted-foreground" role="status">
-      <Loader2 className="size-5 animate-spin" />
+      <Loader2 className="size-icon animate-spin" />
       <span className="sr-only">正在加载对话</span>
     </div>
   );

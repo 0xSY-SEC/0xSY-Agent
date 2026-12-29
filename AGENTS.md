@@ -19,6 +19,8 @@
 | 写前端代码 | [docs/开发规范/前端开发规范.md](./docs/开发规范/前端开发规范.md) |
 | 跑测试、写测试 | [docs/开发规范/测试指南.md](./docs/开发规范/测试指南.md) |
 | 查 HTTP 接口 | [docs/参考/API参考.md](./docs/参考/API参考.md) |
+| 查内置工具的参数 | [docs/参考/内置工具参考.md](./docs/参考/内置工具参考.md) |
+| 查环境变量与配置项 | [docs/参考/配置参考.md](./docs/参考/配置参考.md) |
 | 了解架构与某模块的设计 | [开发设计文档.md](./开发设计文档.md)（索引，分册在 `docs/design/`） |
 | 查某功能的施工规格书 | `docs/plans/` |
 | 了解近期改了什么 | [CHANGELOG.md](./CHANGELOG.md) |
@@ -67,6 +69,6 @@ docs/
   design/         设计分册
   plans/          已落地功能的施工规格书
   开发规范/       前后端规范与测试指南
-  参考/           API 参考
+  参考/           API 参考、内置工具参考、配置参考
   screenshots/    README 截图
 ```

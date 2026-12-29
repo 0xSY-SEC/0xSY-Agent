@@ -33,7 +33,7 @@
 | **HTTP 抓包与重放** | 浏览器、`web_fetch`、`bash` 的流量统一入库；SSE 实时流；Repeater 双引擎；批量路径探测；HAR / cURL / Python 导出 |
 | **漏洞库与证据沉淀** | AI 通过 `traffic_annotate` 自动写入类型、结论、Payload、**可直接粘贴到 Burp 重放的 PoC**，按项目隔离 |
 | **JS 路径路线图与攻击面测绘** | 自动从打包 JS 提取隐藏接口；`js_analyze` 提取端点、框架指纹、掩码凭据与配置；`recon` 子 Agent 五阶段测绘 |
-| **护栏与可干预** | 项目授权范围硬门、SRC 非破坏红线、权限确认卡片、人机接管、Token 用量账本 |
+| **护栏与可干预** | 项目授权范围硬门、SRC 非破坏红线、权限确认卡片、危险操作确认（删除/移动/覆盖等）、人机接管、Token 用量账本 |
 
 ## 核心能力
 
@@ -110,6 +110,8 @@
 | 对话工作台：思考过程、工具调用、流量同屏 | HTTP 抓包与重放面板 |
 | ![路径路线图](docs/screenshots/sitemap-workbench.png) | ![任务看板](docs/screenshots/tasks-board.png) |
 | 路径路线图工作台 | 任务看板：子 Agent 与后台命令 |
+| ![漏洞库](docs/screenshots/vulns-board.png) | ![用量监测](docs/screenshots/usage-board.png) |
+| 漏洞库：确认 / 可疑 / 未发现分面 | AI 用量监测：Token 账本与每日趋势 |
 
 </div>
 
@@ -236,7 +238,7 @@ flowchart LR
 | 路由 | 模块 | 主要功能 |
 |---|---|---|
 | `/` | 概览 | 当前项目范围、会话、任务与用量摘要 |
-| `/chat/` | 对话 | 思维链、工具调用链、子 Agent、内嵌流量面板、上下文占用、路径路线图浮窗、权限确认卡片 |
+| `/chat/` | 对话 | 思维链、工具调用链、子 Agent、内嵌流量面板、上下文占用、路径路线图浮窗、权限确认与危险操作确认卡片 |
 | `/traffic/` | 流量 | 抓包表格与实时流、Repeater、HAR / cURL / Python 导出、WebSocket 帧、发给 Agent 分析 |
 | `/vulns/` | 漏洞库 | 实时看板、分面计数、证据与 PoC 详情、关联流量跳转 |
 | `/projects/` | 项目 | 项目管理与授权范围编辑器 |
@@ -254,6 +256,8 @@ flowchart LR
 - **授权范围硬门**：项目可配置域名、排除域名、CIDR、端口与裸 IP 开关。启用后，`browser`、`web_fetch`、`traffic_replay`、`bash`、`js_analyze` 的每一次出网（含重定向的每一跳）都要先过范围校验，越界一律拒绝；子 Agent 自动继承，模型无法篡改。
 - **SRC 非破坏红线**：SRC 模式下，写型命令、写型浏览器动作需要人工确认，非安全方法的请求重放被直接拒绝。这条红线优先于权限模式和放行规则。
 - **权限确认**：AI 执行页面脚本、提交表单、上传文件等操作，以及带工具权限声明的 Skill 时，会弹出确认卡片等待人工放行；超时未处理按拒绝处理。
+- **危险操作拦截**：删除（`rm -r`/`-f`、工作目录之外的路径）、移动/覆盖已有文件、格式化磁盘、关机重启、远程主机上的破坏命令、SQL `DROP`/`TRUNCATE`/无 WHERE 的 `DELETE`/`UPDATE`、非安全方法的请求重放、清空拓扑图等操作会先弹出确认卡片，**默认的 `bypassPermissions` 模式下同样生效**，`allow` 规则与 Skill 的 `allowed-tools` 不能跳过。确认卡片上的「本会话允许」只记住这一次操作的目标（例如 `/work/project/build`），不会放开整类命令。可用 `settings.json` 的 `risk_gate`（`enabled` / `level` / `exempt_paths`）或环境变量 `OXSY_RISK_GATE`、`OXSY_RISK_GATE_LEVEL`、`OXSY_RISK_GATE_EXEMPT_PATHS` 调整或关闭；详见 [API 参考](./docs/参考/API参考.md#危险操作拦截闸门配置)。
+- **本会话允许的范围**：网络类命令按「命令 + HTTP 方法 + 目标主机」记忆（例如对一条 `curl GET https://a.example/x` 选择本会话允许后，`-X DELETE` 或换目标主机仍会再次询问）。
 - **网络边界**：默认拦截私网与回环地址；云元数据地址 `169.254.0.0/16` 默认拦截，仅对已授权的本地靶场才应关闭。
 - **重定向逐跳校验**：请求重放与网页抓取对每一跳重定向重新执行地址策略校验。
 - **权限与 Hooks**：五种权限模式，细粒度的允许/询问/拒绝规则，以及 PreToolUse / PostToolUse Hooks。
@@ -262,6 +266,8 @@ flowchart LR
 
 > [!WARNING]
 > **bash 的范围校验是尽力而为，不是硬门。** 命令文本预检与本地捕获代理无法覆盖解释型脚本内部生成的请求、原始套接字或非 HTTP 协议。本项目没有操作系统级的网络隔离。高安全场景请勿对不可信任务开放 `bash`（优先使用 SRC 模式或 `recon` 等无 shell 的子 Agent），并在网络层做出口流量控制。
+>
+> 范围强制依赖给子进程注入 `HTTP_PROXY` 等代理变量指向本地代理。命令文本预检会**直接拒绝**（不是弹窗）去掉这些变量的写法——`unset HTTP_PROXY`、`env -u HTTPS_PROXY …`、`env -i …`、`export -n HTTP_PROXY`，以及 Skill 内嵌 shell 中的同样写法；本地代理启动失败时命令也不会在无代理的情况下执行。但这仍是文本层面的检查，无法覆盖不读取代理变量的程序或足够混淆的清除方式。
 
 ## 开发
 

@@ -5,6 +5,7 @@
 ## 2026-12-31
 
 - 移除过时的 BUG文档.md 并清理仓库内引用。
+- 子 Agent 历史还原修复（`src/context/compact.rs`、`src/web/api.rs`、`src/agents/runtime.rs`）：microcompact 清理旧 `agent` 工具结果时保留列首身份 trailer（`agentId` / `<usage>` / worktree 路径与分支），报告正文仍清空、重复清理幂等，非 `agent` 工具结果与缩进报告行不会保留伪造身份；`GET /api/agents/{id}/transcript` 为无归属元数据的旧记录（及仅项目归属记录）增加安全回退——仅当请求会话自身持久化主记录中存在配对的 `agent` tool_result 且列首 `agentId` 精确匹配时放行，显式归属元数据与跨项目/跨会话仍严格校验。
 
 ## 2026-12-29
 

@@ -262,10 +262,27 @@ pub struct MicrocompactStats {
 ///
 /// Text-only `tool_result.content` is replaced with [`CLEARED_TOOL_RESULT_PLACEHOLDER`];
 /// `tool_use_id`, `is_error` and all other blocks (user/assistant text, `tool_use`, ...) are
-/// left untouched. When a `tool_result` contains image (or other non-text) content blocks,
-/// only its text blocks are replaced by one placeholder and the image blocks are preserved so
-/// the model keeps old visual evidence (BUG-54). Running it twice is a no-op the second time.
+/// left untouched. Cleared `agent` tool results keep their column-zero identity trailer
+/// (`agentId:`, `<usage>`, worktree lines) so the web UI can still pair the subagent entry and
+/// fetch its persisted transcript after a browser refresh. When a `tool_result` contains image
+/// (or other non-text) content blocks, only its text blocks are replaced by one placeholder
+/// and the image blocks are preserved so the model keeps old visual evidence (BUG-54). Running
+/// it twice is a no-op the second time.
 pub fn microcompact(messages: &mut [MessageParam], keep_recent: usize) -> MicrocompactStats {
+    // Map every tool_use id to its tool name so agent tool results can keep their identity
+    // trailer when their (large) report body is cleared. A tool_result is only treated as an
+    // agent result when it is paired with a preceding `tool_use` named `agent`.
+    let mut tool_names: HashMap<String, String> = HashMap::new();
+    for message in messages.iter() {
+        let Some(content) = message.content() else { continue };
+        let MessageContentParam::Blocks(blocks) = content.as_ref() else { continue };
+        for block in blocks {
+            if let ContentBlockParam::ToolUse(tool_use) = block {
+                tool_names.insert(tool_use.id.clone(), tool_use.name.clone());
+            }
+        }
+    }
+
     // Locate every tool_result block as (message index, block index), in history order.
     let mut locations: Vec<(usize, usize)> = Vec::new();
     for (message_index, message) in messages.iter().enumerate() {
@@ -287,10 +304,13 @@ pub fn microcompact(messages: &mut [MessageParam], keep_recent: usize) -> Microc
         let Some(result) = tool_result_block_mut(messages, message_index, block_index) else {
             continue;
         };
+        let preserve_identity = tool_names
+            .get(&result.tool_use_id)
+            .is_some_and(|name| name.eq_ignore_ascii_case(crate::prompts::TOOL_AGENT));
         let Some(content) = result.content.as_ref() else {
             continue;
         };
-        let Some((cleared, freed)) = clear_tool_result_content(content) else {
+        let Some((cleared, freed)) = clear_tool_result_content(content, preserve_identity) else {
             continue;
         };
         result.content = Some(cleared);
@@ -301,23 +321,113 @@ pub fn microcompact(messages: &mut [MessageParam], keep_recent: usize) -> Microc
     stats
 }
 
+/// Whether `line` is one of the harness-owned identity trailer lines kept on a cleared `agent`
+/// tool result (`agentId:`, `<usage>...</usage>`, `worktreePath:`, `worktreeBranch:`).
+fn is_agent_identity_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.starts_with("agentid:")
+        || (lower.starts_with("<usage>") && lower.ends_with("</usage>"))
+        || lower.starts_with("worktreepath:")
+        || lower.starts_with("worktreebranch:")
+}
+
+/// Extract the column-zero identity trailer from an `agent` tool result. The report body is
+/// wrapped and indented by two spaces, so only harness-appended column-zero lines are kept;
+/// forged-looking indented report lines (for example `  agentId: other`) are ignored. Returns
+/// `None` unless a real `agentId:` line is present.
+fn extract_agent_identity_trailer(text: &str) -> Option<String> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut preserved: Vec<&str> = Vec::new();
+    let mut has_agent_id = false;
+    for line in normalized.split('\n') {
+        let starts_at_column_zero = line.chars().next().is_some_and(|ch| !ch.is_whitespace());
+        if !starts_at_column_zero {
+            continue;
+        }
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() || !is_agent_identity_line(trimmed) {
+            continue;
+        }
+        if trimmed.to_ascii_lowercase().starts_with("agentid:") {
+            has_agent_id = true;
+        }
+        preserved.push(trimmed);
+    }
+    if !has_agent_id || preserved.is_empty() {
+        return None;
+    }
+    Some(preserved.join("\n"))
+}
+
+fn cleared_tool_result_text(identity: Option<&str>) -> String {
+    match identity {
+        Some(trailer) if !trailer.is_empty() => {
+            format!("{CLEARED_TOOL_RESULT_PLACEHOLDER}\n\n{trailer}")
+        }
+        _ => CLEARED_TOOL_RESULT_PLACEHOLDER.to_string(),
+    }
+}
+
+/// Whether `text` is already in the cleared form (placeholder alone, or placeholder followed
+/// only by preserved identity trailer lines). Makes repeated microcompact passes idempotent
+/// for agent results whose trailer is intentionally kept.
+fn is_cleared_tool_result_text(text: &str) -> bool {
+    if text == CLEARED_TOOL_RESULT_PLACEHOLDER {
+        return true;
+    }
+    let Some(rest) = text.strip_prefix(CLEARED_TOOL_RESULT_PLACEHOLDER) else {
+        return false;
+    };
+    if rest.trim().is_empty() {
+        return true;
+    }
+    if !rest.starts_with('\n') {
+        return false;
+    }
+    let mut has_agent_id = false;
+    for line in rest.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.trim().is_empty() {
+            continue;
+        }
+        if !trimmed.chars().next().is_some_and(|ch| !ch.is_whitespace()) {
+            return false;
+        }
+        if !is_agent_identity_line(trimmed) {
+            return false;
+        }
+        if trimmed.to_ascii_lowercase().starts_with("agentid:") {
+            has_agent_id = true;
+        }
+    }
+    has_agent_id
+}
+
 /// Build the cleared form of one `tool_result` content together with the number of text
 /// characters removed. `None` means there is nothing to clear (empty content, already the
 /// placeholder, or only non-text blocks such as images).
 ///
-/// Text-only results collapse to [`CLEARED_TOOL_RESULT_PLACEHOLDER`] as before. Results that
-/// carry image (or other non-text) blocks keep those blocks in order and replace all text
-/// blocks with a single placeholder at the position of the first text block (BUG-54).
+/// Text-only results collapse to [`CLEARED_TOOL_RESULT_PLACEHOLDER`] as before. When
+/// `preserve_identity` is true (paired with the `agent` tool), the column-zero identity
+/// trailer (`agentId:`, `<usage>`, worktree lines) is appended after the placeholder so a
+/// browser refresh can still pair the subagent entry with its persisted transcript/task and
+/// derive its status/duration. Results that carry image (or other non-text) blocks keep those
+/// blocks in order and replace all text blocks with a single placeholder at the position of
+/// the first text block (BUG-54).
 fn clear_tool_result_content(
     content: &ToolResultBlockParamContent,
+    preserve_identity: bool,
 ) -> Option<(ToolResultBlockParamContent, usize)> {
     match content {
         ToolResultBlockParamContent::Text(text) => {
-            if text.is_empty() || text == CLEARED_TOOL_RESULT_PLACEHOLDER {
+            if text.is_empty() || is_cleared_tool_result_text(text) {
                 return None;
             }
+            let identity = preserve_identity
+                .then(|| extract_agent_identity_trailer(text))
+                .flatten();
             Some((
-                ToolResultBlockParamContent::Text(CLEARED_TOOL_RESULT_PLACEHOLDER.to_string()),
+                ToolResultBlockParamContent::Text(cleared_tool_result_text(identity.as_deref())),
                 raw_chars(text),
             ))
         }
@@ -328,12 +438,23 @@ fn clear_tool_result_content(
             let has_non_text = items
                 .iter()
                 .any(|item| !matches!(item, ToolResultBlockParamContentItem::Text(_)));
+            let joined_text = items
+                .iter()
+                .filter_map(|item| match item {
+                    ToolResultBlockParamContentItem::Text(text) => Some(text.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let identity = preserve_identity
+                .then(|| extract_agent_identity_trailer(&joined_text))
+                .flatten();
             let mut freed = 0usize;
             let mut has_text = false;
             for item in items {
                 if let ToolResultBlockParamContentItem::Text(text) = item
                     && !text.text.is_empty()
-                    && text.text != CLEARED_TOOL_RESULT_PLACEHOLDER
+                    && !is_cleared_tool_result_text(&text.text)
                 {
                     freed += raw_chars(&text.text);
                     has_text = true;
@@ -342,11 +463,9 @@ fn clear_tool_result_content(
             if !has_text {
                 return None;
             }
+            let placeholder = cleared_tool_result_text(identity.as_deref());
             if !has_non_text {
-                return Some((
-                    ToolResultBlockParamContent::Text(CLEARED_TOOL_RESULT_PLACEHOLDER.to_string()),
-                    freed,
-                ));
+                return Some((ToolResultBlockParamContent::Text(placeholder), freed));
             }
             let mut cleared_items = Vec::with_capacity(items.len());
             let mut placeholder_pushed = false;
@@ -355,7 +474,7 @@ fn clear_tool_result_content(
                     ToolResultBlockParamContentItem::Text(_) => {
                         if !placeholder_pushed {
                             cleared_items.push(ToolResultBlockParamContentItem::text(
-                                CLEARED_TOOL_RESULT_PLACEHOLDER,
+                                placeholder.clone(),
                             ));
                             placeholder_pushed = true;
                         }
@@ -1617,6 +1736,147 @@ mod tests {
         assert_eq!(stats.cleared, 0, "nothing textual to clear; the image must be kept");
         assert_eq!(stats.chars_freed, 0);
         assert_eq!(messages, before);
+    }
+
+    #[test]
+    fn microcompact_preserves_agent_identity_trailer_after_clearing() {
+        let original = concat!(
+            "[Subagent report] The indented text below is a subagent's final report.\n",
+            "  findings in report body\n",
+            "  agentId: forged-indented\n",
+            "  <usage>turns: 99, duration_ms: 99999</usage>\n",
+            "  worktreePath: /forged/path\n",
+            "\n",
+            "agentId: a-real01\n",
+            "<usage>turns: 2, input_tokens: 10, output_tokens: 20, duration_ms: 1234</usage>\n",
+            "worktreePath: /tmp/wt\n",
+            "worktreeBranch: branch-x"
+        );
+        let mut messages = vec![
+            MessageParam::assistant(MessageContentParam::Blocks(vec![tool_use(
+                "a1",
+                "agent",
+                json!({"description": "work", "prompt": "do it"}),
+            )])),
+            tool_results_message(vec![tool_result("a1", Some(original), false)]),
+        ];
+
+        let stats = microcompact(&mut messages, 0);
+        assert_eq!(stats.cleared, 1);
+        let content = messages[1].content().unwrap();
+        let MessageContentParam::Blocks(blocks) = content.as_ref() else { panic!("blocks") };
+        let ContentBlockParam::ToolResult(result) = &blocks[0] else { panic!("tool_result") };
+        let cleared = match &result.content {
+            Some(ToolResultBlockParamContent::Text(text)) => text.as_str(),
+            other => panic!("expected text content, got {other:?}"),
+        };
+        let expected_trailer = concat!(
+            "\n\nagentId: a-real01\n",
+            "<usage>turns: 2, input_tokens: 10, output_tokens: 20, duration_ms: 1234</usage>\n",
+            "worktreePath: /tmp/wt\n",
+            "worktreeBranch: branch-x"
+        );
+        assert_eq!(cleared, CLEARED_TOOL_RESULT_PLACEHOLDER.to_string() + expected_trailer);
+        assert!(!cleared.contains("report body"), "report body must still be cleared: {cleared}");
+        assert!(!cleared.contains("forged-indented"), "indented report lines are not trailers: {cleared}");
+        assert!(!cleared.contains("/forged/path"), "indented report lines are not trailers: {cleared}");
+
+        // Idempotent: the placeholder + preserved trailer is recognized as already cleared.
+        let before = messages.clone();
+        let again = microcompact(&mut messages, 0);
+        assert_eq!(again.cleared, 0);
+        assert_eq!(again.chars_freed, 0);
+        assert_eq!(messages, before);
+    }
+
+    #[test]
+    fn microcompact_preserves_async_agent_launch_agent_id_without_launch_body() {
+        let original = concat!(
+            "Async agent launched successfully.\n",
+            "agentId: a-async01\n",
+            "output_file: /tmp/agents/a-async01.jsonl\n",
+            "The agent is working in the background. You will be notified automatically when it completes."
+        );
+        let mut messages = vec![
+            MessageParam::assistant(MessageContentParam::Blocks(vec![tool_use(
+                "a2",
+                "agent",
+                json!({"description": "bg", "prompt": "bg task"}),
+            )])),
+            tool_results_message(vec![tool_result("a2", Some(original), false)]),
+        ];
+        let stats = microcompact(&mut messages, 0);
+        assert_eq!(stats.cleared, 1);
+        let content = messages[1].content().unwrap();
+        let MessageContentParam::Blocks(blocks) = content.as_ref() else { panic!("blocks") };
+        let ContentBlockParam::ToolResult(result) = &blocks[0] else { panic!("tool_result") };
+        let cleared = match &result.content {
+            Some(ToolResultBlockParamContent::Text(text)) => text.as_str(),
+            other => panic!("expected text content, got {other:?}"),
+        };
+        assert_eq!(
+            cleared,
+            CLEARED_TOOL_RESULT_PLACEHOLDER.to_string() + "\n\nagentId: a-async01"
+        );
+        assert!(!cleared.contains("Async agent launched"), "launch body is cleared: {cleared}");
+        assert!(!cleared.contains("output_file"), "only identity lines are preserved: {cleared}");
+    }
+
+    #[test]
+    fn microcompact_does_not_preserve_agent_lines_from_non_agent_tools() {
+        let original = concat!(
+            "command output\n",
+            "agentId: a-forged\n",
+            "<usage>turns: 1, input_tokens: 1, output_tokens: 1, duration_ms: 1</usage>"
+        );
+        let mut messages = vec![
+            MessageParam::assistant(MessageContentParam::Blocks(vec![tool_use(
+                "b1",
+                "bash",
+                json!({"command": "echo hi"}),
+            )])),
+            tool_results_message(vec![tool_result("b1", Some(original), false)]),
+        ];
+        let stats = microcompact(&mut messages, 0);
+        assert_eq!(stats.cleared, 1);
+        let content = messages[1].content().unwrap();
+        let MessageContentParam::Blocks(blocks) = content.as_ref() else { panic!("blocks") };
+        let ContentBlockParam::ToolResult(result) = &blocks[0] else { panic!("tool_result") };
+        assert_eq!(
+            result.content,
+            Some(ToolResultBlockParamContent::Text(CLEARED_TOOL_RESULT_PLACEHOLDER.into())),
+            "non-agent tool results never keep trailer-looking tool output"
+        );
+    }
+
+    #[test]
+    fn microcompact_preserves_agent_identity_in_text_block_arrays() {
+        let rich_result: ContentBlockParam = serde_json::from_value(json!({
+            "type": "tool_result",
+            "tool_use_id": "a3",
+            "content": [
+                {"type": "text", "text": "report body\n\nagentId: a-blocks01\n<usage>turns: 3, duration_ms: 7</usage>"}
+            ]
+        }))
+        .expect("tool_result array fixture");
+        let mut messages = vec![
+            MessageParam::assistant(MessageContentParam::Blocks(vec![tool_use(
+                "a3",
+                "agent",
+                json!({"description": "arr", "prompt": "arr"}),
+            )])),
+            tool_results_message(vec![rich_result]),
+        ];
+        let stats = microcompact(&mut messages, 0);
+        assert_eq!(stats.cleared, 1);
+        let json = serde_json::to_value(&messages).unwrap();
+        let cleared = json[1]["content"][0]["content"].as_str().expect("text content");
+        assert_eq!(
+            cleared,
+            CLEARED_TOOL_RESULT_PLACEHOLDER.to_string()
+                + "\n\nagentId: a-blocks01\n<usage>turns: 3, duration_ms: 7</usage>"
+        );
+        assert!(!cleared.contains("report body"), "{cleared}");
     }
 
     #[test]

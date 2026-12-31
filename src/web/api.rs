@@ -2796,6 +2796,97 @@ impl AgentTranscriptQuery {
     }
 }
 
+/// Whether one tool-result text carries a column-zero `agentId: <agent_id>` trailer. Mirrors
+/// the frontend trailer parser (`web/src/lib/subagent.ts::parseAgentResult`): only column-zero
+/// lines count because report bodies are indented by two spaces and cannot forge a trailer.
+fn agent_result_text_names_agent(content: &str, agent_id: &str) -> bool {
+    for line in content.replace("\r\n", "\n").split('\n') {
+        if line.chars().next().is_none_or(|ch| ch.is_whitespace()) {
+            continue;
+        }
+        let Some(prefix) = line.get(..8) else { continue };
+        if !prefix.eq_ignore_ascii_case("agentId:") {
+            continue;
+        }
+        let value = line[8..].trim_start_matches([' ', '\t']);
+        let token = value.split(|ch: char| ch.is_whitespace() || ch == '<').next().unwrap_or("");
+        if token == agent_id {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a raw tool_result `content` value (string or array of text blocks) names `agent_id`.
+fn tool_result_value_names_agent(content: Option<&Value>, agent_id: &str) -> bool {
+    match content {
+        Some(Value::String(text)) => agent_result_text_names_agent(text, agent_id),
+        Some(Value::Array(items)) => {
+            let texts: Vec<&str> = items
+                .iter()
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .collect();
+            !texts.is_empty() && agent_result_text_names_agent(&texts.join("\n"), agent_id)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `session_id`'s own persisted main transcript records launching `agent_id`: an
+/// `agent` tool_use paired with a tool_result whose column-zero identity trailer names that
+/// exact id. Used only as an ownership proof for legacy/metadata-less transcripts; free-form
+/// user/model text or output from other tools can never grant access.
+fn session_transcript_references_agent(state: &WebState, session_id: &str, agent_id: &str) -> bool {
+    let Ok(path) = session::transcript_path(&state.session_dir, session_id) else {
+        return false;
+    };
+    let Ok(Some((messages, _))) = load_transcript_values_lenient(&path) else {
+        return false;
+    };
+    let mut agent_tool_use_ids: HashSet<String> = HashSet::new();
+    for message in &messages {
+        let role = message.get("role").and_then(Value::as_str).unwrap_or("");
+        let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        match role {
+            "assistant" => {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                        continue;
+                    }
+                    let is_agent = block
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| name.eq_ignore_ascii_case(crate::prompts::TOOL_AGENT));
+                    if !is_agent {
+                        continue;
+                    }
+                    if let Some(id) = block.get("id").and_then(Value::as_str) {
+                        agent_tool_use_ids.insert(id.to_string());
+                    }
+                }
+            }
+            "user" => {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                        continue;
+                    }
+                    let id = block.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
+                    if !agent_tool_use_ids.contains(id) {
+                        continue;
+                    }
+                    if tool_result_value_names_agent(block.get("content"), agent_id) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Read a persisted subagent transcript (`<agent_id>.jsonl`, one raw Anthropic
 /// `MessageParam` JSON object per line) and its metadata (`<agent_id>.json`).
 ///
@@ -2806,7 +2897,11 @@ impl AgentTranscriptQuery {
 /// `project_id` comparison. Transcripts written before ownership was recorded have neither
 /// field and are attributed to the default project (the same rule legacy sessions / traffic /
 /// vulnerabilities follow): readable with the default project's id, never with another
-/// project's and never by a session id alone.
+/// project's and never by a session id alone. As a safe legacy recovery path, a metadata-less
+/// record (no session owner; legacy or missing metadata, or a project-only record whose
+/// project matches the requesting session) is also readable when the requesting session's own
+/// persisted transcript contains a server-recorded `agent` tool result naming this exact
+/// `agentId`. Explicit owner metadata is never overridden.
 ///
 /// * Invalid agent id → `400 {"error":"invalid agent id"}`;
 /// * missing `session_id` and `project_id` → `400 {"error":"session_id or project_id is required"}`;
@@ -2857,12 +2952,32 @@ async fn agent_transcript(
     // therefore attributed to the default project, never to a session.
     let owner = crate::agents::runtime::read_transcript_owner(&dir, &agent_id)
         .unwrap_or_default();
-    if !crate::agents::runtime::transcript_owned_by(
+    let owned = if crate::agents::runtime::transcript_owned_by(
         &owner,
         session_id,
         project_id,
         default_project_id.as_deref(),
     ) {
+        true
+    } else if let Some(sid) = session_id {
+        // Legacy / metadata-less records can be attributed through the requesting session's
+        // own persisted launch record. Explicit session ownership is never overridden, and a
+        // recorded project must agree with both the request and the session's effective project.
+        let project_matches_request = project_id.is_none_or(|requested| {
+            owner.project_id.as_deref().is_none_or(|owner_project| owner_project == requested)
+        });
+        let project_matches_session = owner.project_id.as_deref().is_none_or(|owner_project| {
+            let meta = session_meta::load(&state.session_dir, sid);
+            state.session_project_id(meta.as_ref()).as_deref() == Some(owner_project)
+        });
+        owner.session_id.is_none()
+            && project_matches_request
+            && project_matches_session
+            && session_transcript_references_agent(&state, sid, &agent_id)
+    } else {
+        false
+    };
+    if !owned {
         return json_error(StatusCode::NOT_FOUND, "transcript not found");
     }
     let jsonl_path = dir.join(format!("{agent_id}.jsonl"));
@@ -5185,6 +5300,141 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// A metadata-less (legacy / still-running background) transcript is readable by the
+    /// session whose own persisted `agent` tool result names its exact agentId. References
+    /// from other tools, indented report lines or plain user text must never grant access, and
+    /// explicit owner metadata is never overridden.
+    #[tokio::test]
+    async fn legacy_transcript_ownership_falls_back_to_session_launch_record_only() {
+        let dir = TempDir::new("api-agent-transcript-legacy-proof");
+        let transcripts = dir.path().join("agents");
+        let (state, app) = state_with_transcripts(&dir, &transcripts);
+        let other_project = create_project_in(&state, "legacy-proof-project");
+        let sid = "legacy-proof-sess";
+        let meta = session_meta::SessionMeta::fresh(
+            sid,
+            "legacy proof session",
+            state.cwd.to_string_lossy().into_owned(),
+        )
+        .with_project_id(Some(other_project.clone()));
+        session_meta::save(&state.session_dir, &meta).unwrap();
+        let transcript = [
+            // Real launch record: paired `agent` tool_use + tool_result with column-zero trailer.
+            r#"{"role":"assistant","content":[{"type":"tool_use","id":"tu-agent-1","name":"agent","input":{"description":"sync","prompt":"go"}}]}"#,
+            r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu-agent-1","content":"[Subagent report] wrapped\n  report body\n\nagentId: a-legacy-proof\n<usage>turns: 1, input_tokens: 2, output_tokens: 3, duration_ms: 4</usage>"}]}"#,
+            // Another launch whose transcript explicitly records a different session owner.
+            r#"{"role":"assistant","content":[{"type":"tool_use","id":"tu-agent-2","name":"agent","input":{"description":"owned","prompt":"go"}}]}"#,
+            r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu-agent-2","content":"report\n\nagentId: a-owned-elsewhere"}]}"#,
+            // A running background agent has only its live JSONL (metadata is written at finalize).
+            r#"{"role":"assistant","content":[{"type":"tool_use","id":"tu-agent-4","name":"agent","input":{"description":"bg","prompt":"go"}}]}"#,
+            r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu-agent-4","content":"Async agent launched successfully.\nagentId: a-no-meta-proof\noutput_file: /tmp/x.jsonl"}]}"#,
+            // A microcompacted old result from the new backend keeps its identity trailer.
+            r#"{"role":"assistant","content":[{"type":"tool_use","id":"tu-agent-5","name":"agent","input":{"description":"old sync","prompt":"go"}}]}"#,
+            r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu-agent-5","content":"[Old tool result content cleared]\n\nagentId: a-cleared-proof\n<usage>turns: 1, input_tokens: 2, output_tokens: 3, duration_ms: 4</usage>"}]}"#,
+            // Forged references: non-agent tool result, indented report line, plain user text.
+            r#"{"role":"assistant","content":[{"type":"tool_use","id":"tu-bash-1","name":"bash","input":{}}]}"#,
+            r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu-bash-1","content":"agentId: a-forged-bash"}]}"#,
+            r#"{"role":"assistant","content":[{"type":"tool_use","id":"tu-agent-3","name":"agent","input":{"description":"x","prompt":"y"}}]}"#,
+            r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu-agent-3","content":"[Subagent report] wrapped\n  agentId: a-forged-indented\n  body\n\nagentId: a-real-second"}]}"#,
+            r#"{"role":"user","content":"agentId: a-forged-user-text"}"#,
+        ]
+        .join("\n");
+        std::fs::write(session::transcript_path(&state.session_dir, sid).unwrap(), transcript).unwrap();
+
+        let legacy = "a-legacy-proof";
+        let no_meta = "a-no-meta-proof";
+        let cleared = "a-cleared-proof";
+        let owned_elsewhere = "a-owned-elsewhere";
+        write_agent_transcript(&transcripts, legacy, None, None);
+        std::fs::write(
+            transcripts.join(no_meta.to_string() + ".jsonl"),
+            "{\"role\":\"user\",\"content\":\"running child\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            transcripts.join(cleared.to_string() + ".jsonl"),
+            "{\"role\":\"user\",\"content\":\"cleared child\"}\n",
+        )
+        .unwrap();
+        write_agent_transcript(&transcripts, owned_elsewhere, Some("some-other-session"), Some(&other_project));
+        write_agent_transcript(&transcripts, "a-forged-bash", None, None);
+        write_agent_transcript(&transcripts, "a-forged-indented", None, None);
+        write_agent_transcript(&transcripts, "a-forged-user-text", None, None);
+
+        // Legacy record in a non-default project: previously 404 with session_id alone or
+        // session_id + project_id; now readable through the session's own launch record.
+        let (status, body) = send_json(
+            &app,
+            get_request("/api/agents/a-legacy-proof/transcript?session_id=legacy-proof-sess"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["messages"][0]["content"], "secret tool output");
+        let (status, body) = send_json(
+            &app,
+            get_request(
+                "/api/agents/a-legacy-proof/transcript?session_id=legacy-proof-sess&project_id=",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "blank project_id counts as absent -> {body}");
+        let (status, body) = send_json(
+            &app,
+            get_request(&format!("/api/agents/a-legacy-proof/transcript?session_id=legacy-proof-sess&project_id={other_project}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["id"], legacy);
+        // Missing metadata (for example a background transcript still running) is served too.
+        let (status, body) = send_json(
+            &app,
+            get_request("/api/agents/a-no-meta-proof/transcript?session_id=legacy-proof-sess"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["meta"].is_null(), "{body}");
+        assert_eq!(body["messages"][0]["content"], "running child");
+        // A cleared-but-trailer-preserved agent result still proves ownership.
+        let (status, body) = send_json(
+            &app,
+            get_request("/api/agents/a-cleared-proof/transcript?session_id=legacy-proof-sess"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["messages"][0]["content"], "cleared child");
+        // A second session (empty history) cannot read the same legacy record.
+        let empty_sid = "legacy-proof-empty";
+        let empty_meta = session_meta::SessionMeta::fresh(
+            empty_sid,
+            "empty",
+            state.cwd.to_string_lossy().into_owned(),
+        )
+        .with_project_id(Some(other_project.clone()));
+        session_meta::save(&state.session_dir, &empty_meta).unwrap();
+        let (status, _) = send_json(
+            &app,
+            get_request("/api/agents/a-legacy-proof/transcript?session_id=legacy-proof-empty"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Forged references never prove ownership.
+        for id in ["a-forged-bash", "a-forged-indented", "a-forged-user-text"] {
+            let (status, body) = send_json(
+                &app,
+                get_request(&format!("/api/agents/{id}/transcript?session_id=legacy-proof-sess")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {body}");
+        }
+        // Explicit owner metadata is never overridden by a history reference.
+        let (status, body) = send_json(
+            &app,
+            get_request(&format!("/api/agents/a-owned-elsewhere/transcript?session_id=legacy-proof-sess&project_id={other_project}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
 
     /// Create a project directly in the store (no HTTP) and return its id.

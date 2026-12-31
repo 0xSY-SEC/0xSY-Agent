@@ -1,14 +1,13 @@
 // Log center API client, normalizers and SSE stream parser (`/api/logs*`).
-// Backend contract: category values are `asset` / `pentest` / `model` / `system`, list responses
+// Backend contract: category values are `pentest` / `model` / `system`, list responses
 // include `offset`, `limit`, `has_more`, and stream frames are `{ type: "log", record }` / `"clear"`.
 
 import { ApiError } from "./api";
-import { parseAttachmentFilename } from "./assets";
+import { parseAttachmentFilename } from "./download";
 import { openReconnectingEventSource } from "./event-source";
 import { isRecord, prettyJson, stringifyCompact } from "./utils";
 
 export const LOG_CATEGORY_OPTIONS = [
-  { value: "asset", label: "资产收集" },
   { value: "pentest", label: "渗透测试" },
   { value: "model", label: "模型调用" },
   { value: "system", label: "系统运行" },
@@ -86,12 +85,6 @@ export function resolveLogTimeWindow(
 }
 
 const CATEGORY_MAP: Record<string, LogCategory> = {
-  asset: "asset",
-  asset_collection: "asset",
-  assets: "asset",
-  collection: "asset",
-  asset_collect: "asset",
-  资产收集: "asset",
   pentest: "pentest",
   penetration: "pentest",
   security: "pentest",
@@ -111,17 +104,6 @@ const CATEGORY_MAP: Record<string, LogCategory> = {
 
 /** Known log event names → Chinese display names, scoped by category (task_start differs by category). */
 export const LOG_EVENT_LABELS_BY_CATEGORY: Record<LogCategory, Record<string, string>> = {
-  asset: {
-    source_query: "来源查询",
-    platform_raw_response: "测绘平台返回",
-    dictionary_extract: "字典提取",
-    task_step_start: "收集步骤开始",
-    task_step_end: "收集步骤结束",
-    task_start: "任务开始",
-    task_complete: "任务完成",
-    task_fail: "任务失败",
-    task_cancel: "任务取消",
-  },
   pentest: {
     tool_call: "工具调用",
     scope_reject: "授权范围拒绝",

@@ -4,7 +4,7 @@ import { FolderOpen } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
 import { useProjectFileTree } from "@/hooks/use-project-file-tree";
-import { triggerBlobDownload } from "@/lib/assets";
+import { triggerBlobDownload } from "@/lib/download";
 import {
   createProjectFolder,
   deleteProjectEntry,

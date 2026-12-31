@@ -76,10 +76,6 @@ export interface AppConfig {
   llm_retry_base_ms: number;
   llm_retry_max_ms: number;
   llm_fallback_models: string[];
-  /** Asset collection per-target request rate (positive integer, default 20). */
-  asset_rate_per_sec: number;
-  /** Whether dictionary extraction results are added to dictionaries automatically (default true). */
-  auto_add_dictionary: boolean;
   /** Number of days logs are kept before automatic cleanup (positive integer, default 30). */
   log_retention_days: number;
   /** Whether new projects use an independent container environment by default. */
@@ -114,8 +110,6 @@ export const CONFIG_PATCH_KEYS = [
   "llm_retry_max_ms",
   "llm_fallback_models",
   "model_limits",
-  "asset_rate_per_sec",
-  "auto_add_dictionary",
   "log_retention_days",
   "project_env_enabled",
   "project_env_image",
@@ -222,8 +216,6 @@ export function normalizeAppConfig(raw: unknown): AppConfig {
     llm_retry_base_ms: num(data.llm_retry_base_ms, 500),
     llm_retry_max_ms: num(data.llm_retry_max_ms, 15000),
     llm_fallback_models: modelsList(data.llm_fallback_models),
-    asset_rate_per_sec: positiveInt(data.asset_rate_per_sec) ?? 20,
-    auto_add_dictionary: bool(data.auto_add_dictionary, true),
     log_retention_days: positiveInt(data.log_retention_days) ?? 30,
     project_env_enabled: bool(data.project_env_enabled, true),
     project_env_image: str(data.project_env_image, "oxsy-agent/project-env").trim() || "oxsy-agent/project-env",

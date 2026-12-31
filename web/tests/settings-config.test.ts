@@ -2,7 +2,7 @@
 // Run: cd web && npm test
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getConfig, updateConfig } from "@/lib/config-api";
+import { getConfig, normalizeAppConfig, sanitizeConfigPatch, updateConfig } from "@/lib/config-api";
 
 interface FetchCall {
   url: string;
@@ -73,4 +73,12 @@ test("config API parses restart_required and sends only changed settings", async
     if (originalCustomEvent === undefined) delete g.CustomEvent;
     else g.CustomEvent = originalCustomEvent;
   }
+});
+
+test("config API ignores removed asset settings", () => {
+  const normalized = normalizeAppConfig({ asset_rate_per_sec: 99, auto_add_dictionary: false, log_retention_days: 7 });
+  assert.equal(Object.hasOwn(normalized, "asset_rate_per_sec"), false);
+  assert.equal(Object.hasOwn(normalized, "auto_add_dictionary"), false);
+  assert.equal(normalized.log_retention_days, 7);
+  assert.deepEqual(sanitizeConfigPatch({ asset_rate_per_sec: 99, auto_add_dictionary: false } as never), {});
 });

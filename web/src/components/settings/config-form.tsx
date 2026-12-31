@@ -4,7 +4,6 @@ import {
   Brain,
   ListRestart,
   Loader2,
-  Radar,
   RotateCcw,
   Save,
   ScrollText,
@@ -862,39 +861,7 @@ export function ConfigForm({
         </CardContent>
       </Card>
 
-      {/* 6. 资产收集 */}
-      <Card className="gap-0 py-0" data-testid="cfg-asset-card">
-        <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
-          <CardTitle className="flex items-center gap-2 text-base">
-            <Radar className="size-icon text-muted-foreground" />
-            资产收集
-          </CardTitle>
-          <CardDescription>域名收集、域名爆破、HOST 碰撞与端口扫描的请求速率与自动字典</CardDescription>
-        </CardHeader>
-        <CardContent className="grid grid-cols-1 gap-4 px-5 py-5 md:grid-cols-2">
-          <NumberInputField
-            id="cfg-asset-rate-per-sec"
-            testId="cfg-asset-rate-per-sec"
-            label="每秒请求上限"
-            monoFieldName="asset_rate_per_sec"
-            min={NUMERIC_FIELD_LIMITS.asset_rate_per_sec.min}
-            max={NUMERIC_FIELD_LIMITS.asset_rate_per_sec.max}
-            value={draft.asset_rate_per_sec}
-            error={errors.asset_rate_per_sec}
-            hint="每个目标每秒最多发起的请求数，必须为正整数，默认 20；保存后新启动的资产收集/爆破/碰撞/扫描任务即时生效。"
-            onChange={(value) => patchDraft("asset_rate_per_sec", value)}
-          />
-          <SwitchField
-            id="cfg-auto-add-dictionary"
-            label="自动加入字典（auto_add_dictionary）"
-            description="开启后，字典提取结果自动写入全局/项目字典；关闭后提取结果只展示，由用户手动确认加入。"
-            checked={draft.auto_add_dictionary}
-            onCheckedChange={(checked) => patchDraft("auto_add_dictionary", checked)}
-          />
-        </CardContent>
-      </Card>
-
-      {/* 7. 日志 */}
+      {/* 6. 日志 */}
       <Card className="gap-0 py-0" data-testid="cfg-log-card">
         <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
           <CardTitle className="flex items-center gap-2 text-base">
@@ -919,7 +886,7 @@ export function ConfigForm({
         </CardContent>
       </Card>
 
-      {/* 8. 模型请求重试 */}
+      {/* 7. 模型请求重试 */}
       <Card className="gap-0 py-0">
         <CardHeader className="border-b px-5 py-4 [.border-b]:pb-4">
           <CardTitle className="flex items-center gap-2 text-base">

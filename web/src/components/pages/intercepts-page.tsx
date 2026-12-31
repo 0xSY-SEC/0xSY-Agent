@@ -16,7 +16,7 @@ import { InterceptsPageHeader } from "@/components/intercepts/intercepts-page-he
 import { InterceptsStatsBar } from "@/components/intercepts/intercepts-stats";
 import { PageContainer } from "@/components/page-chrome";
 import { PROJECT_FILTER_ACTIVE, resolveProjectFilterId } from "@/components/projects/project-filter";
-import { triggerBlobDownload } from "@/lib/assets";
+import { triggerBlobDownload } from "@/lib/download";
 import {
   exportIntercepts,
   getInterceptStats,

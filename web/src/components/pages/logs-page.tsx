@@ -34,7 +34,7 @@ import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTi
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { triggerBlobDownload } from "@/lib/assets";
+import { triggerBlobDownload } from "@/lib/download";
 import { formatDateTime } from "@/lib/format";
 import {
   clearLogs,
@@ -733,7 +733,7 @@ export function LogsPage() {
   const pageTitle = taskView ? taskTitle : "日志";
   const pageDescription = taskView
     ? `仅显示该任务产生的日志 · 任务 ID：${taskView.taskId}`
-    : "按项目、会话、类别、级别、时间范围与关键词查看资产收集、渗透测试、模型调用和系统运行日志";
+    : "按项目、会话、类别、级别、时间范围与关键词查看渗透测试、模型调用和系统运行日志";
   const clearProjectName = projectId
     ? (projects.find((project) => project.id === projectId)?.name ?? shortId(projectId))
     : "";
@@ -1082,7 +1082,7 @@ export function LogsPage() {
                   <EmptyDescription>
                     {hasFilters
                       ? "当前项目、会话、类别、级别、时间范围或关键词下没有日志记录，可调整或重置筛选条件。"
-                      : "资产收集、渗透测试、模型调用与系统运行产生的日志会实时出现在这里。"}
+                      : "渗透测试、模型调用与系统运行产生的日志会实时出现在这里。"}
                   </EmptyDescription>
                 </EmptyHeader>
                 {hasFilters ? (

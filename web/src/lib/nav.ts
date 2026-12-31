@@ -1,6 +1,5 @@
 import {
   Bot,
-  Database,
   FolderKanban,
   FolderOpen,
   Gauge,
@@ -34,12 +33,6 @@ export const NAV_ITEMS: NavItem[] = [
   { title: "工具", href: "/tools", icon: Wrench, description: "Agent 可调用的工具" },
   { title: "流量", href: "/traffic", icon: Network, description: "HTTP 请求历史与抓包详情" },
   {
-    title: "资产",
-    href: "/assets",
-    icon: Database,
-    description: "域名、IP、证书、企业与接口资产看板",
-  },
-  {
     title: "漏洞库",
     href: "/vulns",
     icon: ShieldAlert,
@@ -48,7 +41,7 @@ export const NAV_ITEMS: NavItem[] = [
   { title: "MCP", href: "/mcp", icon: Plug, description: "MCP 服务器管理" },
   { title: "任务", href: "/tasks", icon: ListChecks, description: "后台任务" },
   { title: "用量", href: "/usage", icon: Gauge, description: "AI 用量监测" },
-  { title: "日志", href: "/logs", icon: ScrollText, description: "资产收集、渗透测试、模型调用与系统运行日志" },
+  { title: "日志", href: "/logs", icon: ScrollText, description: "渗透测试、模型调用与系统运行日志" },
   {
     title: "拦截记录",
     href: "/intercepts",

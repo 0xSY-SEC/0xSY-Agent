@@ -3,7 +3,7 @@
 // `{total,pending,allowed,denied,timeout,cancelled,by_level,by_category}`, and export JSONL.
 
 import { ApiError } from "./api";
-import { parseAttachmentFilename } from "./assets";
+import { parseAttachmentFilename } from "./download";
 import { isRecord, prettyJson, stringifyCompact } from "./utils";
 
 export const INTERCEPT_OUTCOME_OPTIONS = [

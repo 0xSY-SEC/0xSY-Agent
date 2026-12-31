@@ -1,7 +1,7 @@
 // Current project working-directory file browser API helpers (`/api/files/*`).
 
 import { ApiError } from "./api";
-import { parseAttachmentFilename } from "./assets";
+import { parseAttachmentFilename } from "./download";
 import { openReconnectingEventSource } from "./event-source";
 import { isRecord } from "./utils";
 import { getStoredWebToken } from "./web-auth";

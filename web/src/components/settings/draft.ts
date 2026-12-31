@@ -34,8 +34,6 @@ export interface ConfigDraft {
   llm_retry_base_ms: string;
   llm_retry_max_ms: string;
   llm_models_text: string;
-  asset_rate_per_sec: string;
-  auto_add_dictionary: boolean;
   log_retention_days: string;
 }
 
@@ -44,7 +42,6 @@ export const POSITIVE_INT_FIELDS = [
   "subagent_max_turns",
   "auto_compact_threshold_tokens",
   "bash_timeout_ms",
-  "asset_rate_per_sec",
   "log_retention_days",
 ] as const;
 
@@ -77,7 +74,6 @@ export const NUMERIC_FIELD_LIMITS: Record<NumericFieldKey, { min: number; max?: 
   llm_max_retries: { min: 0, max: 20 },
   llm_retry_base_ms: { min: 0 },
   llm_retry_max_ms: { min: 0 },
-  asset_rate_per_sec: { min: 1, max: 4_294_967_295 },
   log_retention_days: { min: 1, max: 4_294_967_295 },
 };
 
@@ -91,7 +87,6 @@ export const NUMERIC_FIELD_LABELS: Record<NumericFieldKey, string> = {
   llm_max_retries: "最大重试次数",
   llm_retry_base_ms: "重试基础间隔",
   llm_retry_max_ms: "重试最大间隔",
-  asset_rate_per_sec: "每秒请求上限",
   log_retention_days: "日志保留天数",
 };
 
@@ -159,8 +154,6 @@ export function draftFromConfig(config: AppConfig): ConfigDraft {
     llm_retry_base_ms: String(config.llm_retry_base_ms),
     llm_retry_max_ms: String(config.llm_retry_max_ms),
     llm_models_text: config.llm_fallback_models.join(", "),
-    asset_rate_per_sec: String(config.asset_rate_per_sec),
-    auto_add_dictionary: config.auto_add_dictionary,
     log_retention_days: String(config.log_retention_days),
   };
 }
@@ -342,7 +335,6 @@ export function isDraftDirty(draft: ConfigDraft, snapshot: AppConfig): boolean {
   if (draft.memory_auto_consolidate !== snapshot.memory_auto_consolidate) return true;
   if (draft.browser_headless !== snapshot.browser_headless) return true;
   if (draft.browser_block_private !== snapshot.browser_block_private) return true;
-  if (draft.auto_add_dictionary !== snapshot.auto_add_dictionary) return true;
   if (JSON.stringify(parseModelsText(draft.llm_models_text)) !== JSON.stringify(snapshot.llm_fallback_models)) {
     return true;
   }
@@ -464,9 +456,6 @@ export function buildConfigPatch(draft: ConfigDraft, snapshot: AppConfig): Confi
   if (draft.browser_headless !== snapshot.browser_headless) patch.browser_headless = draft.browser_headless;
   if (draft.browser_block_private !== snapshot.browser_block_private) {
     patch.browser_block_private = draft.browser_block_private;
-  }
-  if (draft.auto_add_dictionary !== snapshot.auto_add_dictionary) {
-    patch.auto_add_dictionary = draft.auto_add_dictionary;
   }
 
   const models = parseModelsText(draft.llm_models_text);

@@ -9,7 +9,6 @@ import { EngagementModeBadge } from "@/components/engagement-mode-badge";
 import { PageContainer, PageHeader } from "@/components/page-chrome";
 import { ConfigForm } from "@/components/settings/config-form";
 import { ProjectEnvSettingsPanel } from "@/components/settings/project-env-panel";
-import { ProviderSettingsPanel } from "@/components/settings/provider-settings-panel";
 import { THEME_OPTIONS } from "@/components/theme-toggle";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -17,7 +16,6 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Kbd } from "@/components/ui/kbd";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ApiError } from "@/lib/api";
-import { type ConfigProviderKey, parseProviderHash } from "@/lib/config";
 import { type AppConfig, getConfig } from "@/lib/config-api";
 import { engagementModeDescription, normalizeEngagementMode } from "@/lib/engagement";
 import { cn, errorMessage } from "@/lib/utils";
@@ -89,40 +87,30 @@ export function SettingsPage() {
   const [loadingConfig, setLoadingConfig] = React.useState(true);
   const [configError, setConfigError] = React.useState<{ status: number; message: string } | null>(null);
   const [formDirty, setFormDirty] = React.useState(false);
-  const [activeTab, setActiveTab] = React.useState<"general" | "providers" | "env">("general");
-  const [providerHighlight, setProviderHighlight] = React.useState<ConfigProviderKey | null>(null);
-  const [providerHashNonce, setProviderHashNonce] = React.useState(0);
+  const [activeTab, setActiveTab] = React.useState<"general" | "env">("general");
 
   React.useEffect(() => {
     setMounted(true);
   }, []);
 
-  // Deep links like `/settings#provider-fofa` open 「测绘平台」; `#project-env` opens 「项目环境」.
+  // Deep link `#project-env` opens 「项目环境」.
   React.useEffect(() => {
     const syncHash = () => {
       const hash = window.location.hash.trim().toLowerCase();
       if (hash === "#project-env" || hash === "#env") {
         setActiveTab("env");
-        setProviderHighlight(null);
-        return;
       }
-      const parsed = parseProviderHash(window.location.hash);
-      if (!parsed) return;
-      setActiveTab("providers");
-      setProviderHighlight(parsed.provider);
-      setProviderHashNonce((value) => value + 1);
     };
     syncHash();
     window.addEventListener("hashchange", syncHash);
     return () => window.removeEventListener("hashchange", syncHash);
   }, []);
 
-  const selectSettingsTab = React.useCallback((next: "general" | "providers" | "env") => {
+  const selectSettingsTab = React.useCallback((next: "general" | "env") => {
     setActiveTab(next);
-    if (next !== "providers") setProviderHighlight(null);
     if (typeof window !== "undefined") {
       const hash = window.location.hash.toLowerCase();
-      if (hash.startsWith("#provider") || hash === "#project-env" || hash === "#env") {
+      if (hash === "#project-env" || hash === "#env") {
         try {
           window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}`);
         } catch {
@@ -177,7 +165,7 @@ export function SettingsPage() {
     <PageContainer>
       <PageHeader
         title="设置"
-        description="调整模型、权限、上下文压缩、Shell 与浏览器等运行参数，以及测绘平台 Key 与控制台外观。"
+        description="调整模型、权限、上下文压缩、Shell 与浏览器等运行参数，以及控制台外观。"
         actions={
           activeTab === "general" ? (
             <Button type="button" variant="outline" size="sm" onClick={handleReload} disabled={loadingConfig}>
@@ -208,21 +196,6 @@ export function SettingsPage() {
           )}
         >
           通用设置
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "providers"}
-          onClick={() => selectSettingsTab("providers")}
-          data-testid="settings-tab-providers"
-          className={cn(
-            "inline-flex h-control-sm items-center rounded-sm px-3 text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
-            activeTab === "providers"
-              ? "bg-background font-medium text-foreground shadow-xs"
-              : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
-          )}
-        >
-          测绘平台
         </button>
         <button
           type="button"
@@ -453,13 +426,8 @@ export function SettingsPage() {
             </div>
           </div>
         </>
-      ) : activeTab === "env" ? (
-        <ProjectEnvSettingsPanel />
       ) : (
-        <ProviderSettingsPanel
-          key={`${providerHighlight ?? "none"}-${providerHashNonce}`}
-          highlightKey={providerHighlight}
-        />
+        <ProjectEnvSettingsPanel />
       )}
     </PageContainer>
   );

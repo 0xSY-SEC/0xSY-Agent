@@ -1,16 +1,7 @@
-// Log center + provider key settings tests.
+// Log center + editable config tests.
 // Run: cd web && npm test
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-  CONFIG_PROVIDER_ORDER,
-  getProviderKeyStatuses,
-  PROVIDER_CONFIG_DEFS,
-  parseProviderHash,
-  parseProviderKeyStatuses,
-  saveProviderKey,
-  testProviderConnection,
-} from "@/lib/config";
 import { normalizeAppConfig, sanitizeConfigPatch } from "@/lib/config-api";
 import {
   clearLogs,
@@ -62,168 +53,6 @@ function parseUrl(raw: string): URL {
   return new URL(raw, "http://localhost");
 }
 
-function jsonBody(init: RequestInit | undefined): Record<string, unknown> {
-  const body = init?.body;
-  if (typeof body !== "string") throw new Error("expected a JSON string body");
-  return JSON.parse(body) as Record<string, unknown>;
-}
-
-test("provider status parser handles {configured,hint}, legacy strings and missing fields", () => {
-  assert.deepEqual([...CONFIG_PROVIDER_ORDER], ["fofa", "quake", "yingtu", "shodan", "fengniao"]);
-  assert.equal(PROVIDER_CONFIG_DEFS.fengniao.field, "fengniao_key");
-  assert.match(PROVIDER_CONFIG_DEFS.fengniao.description, /在这里保存后即可用于域名收集/);
-  assert.match(PROVIDER_CONFIG_DEFS.fengniao.description, /保存后立即生效/);
-
-  const statuses = parseProviderKeyStatuses({
-    fofa_key: { configured: true, hint: "abcd" },
-    quake_key: { configured: false, hint: "should-hide" },
-    yingtu_key: { configured: true, hint: "1234" },
-    shodan_key: "secret-value-9999",
-    fengniao_key: false,
-  });
-  assert.deepEqual(statuses.fofa, { configured: true, hint: "abcd" });
-  assert.deepEqual(statuses.quake, { configured: false, hint: "" });
-  assert.deepEqual(statuses.shodan, { configured: true, hint: "9999" });
-  assert.equal(JSON.stringify(statuses).includes("secret-value"), false);
-  assert.deepEqual(statuses.fengniao, { configured: false, hint: "" });
-
-  const missing = parseProviderKeyStatuses({});
-  assert.deepEqual(missing.fofa, { configured: false, hint: "" });
-});
-
-test("parseProviderHash resolves #provider-<key> and #providers deep links", () => {
-  assert.deepEqual(parseProviderHash("#provider-fofa"), { tab: "providers", provider: "fofa" });
-  assert.deepEqual(parseProviderHash("  #provider-QUAKE "), { tab: "providers", provider: "quake" });
-  assert.deepEqual(parseProviderHash("#providers"), { tab: "providers", provider: null });
-  assert.deepEqual(parseProviderHash("#provider-unknown"), { tab: "providers", provider: null });
-  assert.equal(parseProviderHash("#other"), null);
-  assert.equal(parseProviderHash(""), null);
-});
-
-test("getProviderKeyStatuses reads /api/config and never exposes full keys", async () => {
-  const originalFetch = globalThis.fetch;
-  const calls: FetchCall[] = [];
-  try {
-    stubFetch(
-      {
-        fofa_key: { configured: true, hint: "wxyz" },
-        quake_key: { configured: false, hint: "" },
-        yingtu_key: { configured: true, hint: "4321" },
-        shodan_key: { configured: false, hint: "" },
-        fengniao_key: { configured: true, hint: "0000" },
-      },
-      calls,
-    );
-    const statuses = await getProviderKeyStatuses();
-    assert.equal(parseUrl(calls[0].url).pathname, "/api/config");
-    assert.deepEqual(statuses.fofa, { configured: true, hint: "wxyz" });
-    assert.deepEqual(statuses.fengniao, { configured: true, hint: "0000" });
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test("saveProviderKey PUTs the key field, supports clearing and redacts secrets in errors", async () => {
-  const originalFetch = globalThis.fetch;
-  const calls: FetchCall[] = [];
-  try {
-    stubFetch(
-      {
-        fofa_key: { configured: true, hint: "cdef" },
-        quake_key: { configured: false, hint: "" },
-        yingtu_key: { configured: false, hint: "" },
-        shodan_key: { configured: false, hint: "" },
-        fengniao_key: { configured: false, hint: "" },
-      },
-      calls,
-    );
-    const saved = await saveProviderKey("fofa", "  new-secret-cdef  ");
-    const url = parseUrl(calls[0].url);
-    assert.equal(url.pathname, "/api/config");
-    assert.equal(calls[0].init?.method, "PUT");
-    assert.deepEqual(jsonBody(calls[0].init), { fofa_key: "new-secret-cdef" });
-    assert.deepEqual(saved.fofa, { configured: true, hint: "cdef" });
-    assert.equal(JSON.stringify(saved).includes("new-secret-cdef"), false);
-
-    stubResponse(() => new Response(JSON.stringify({ error: "rejected key new-secret-cdef" }), { status: 400 }), calls);
-    await assert.rejects(
-      () => saveProviderKey("fofa", "new-secret-cdef"),
-      (error: Error) => {
-        assert.equal(error.message.includes("new-secret-cdef"), false);
-        assert.match(error.message, /••••/);
-        return true;
-      },
-    );
-
-    stubFetch(
-      {
-        fofa_key: { configured: false, hint: "" },
-        quake_key: { configured: false, hint: "" },
-        yingtu_key: { configured: false, hint: "" },
-        shodan_key: { configured: false, hint: "" },
-        fengniao_key: { configured: false, hint: "" },
-      },
-      calls,
-    );
-    const cleared = await saveProviderKey("fofa", "");
-    assert.deepEqual(jsonBody(calls[calls.length - 1].init), { fofa_key: "" });
-    assert.equal(cleared.fofa.configured, false);
-
-    await assert.rejects(() => saveProviderKey("unknown" as never, "x"), /未知的平台标识|未知/);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test("saveProviderKey reloads status when PUT response has no provider fields", async () => {
-  const originalFetch = globalThis.fetch;
-  const calls: FetchCall[] = [];
-  try {
-    stubResponse((input) => {
-      if (String(input).includes("/api/config") && calls.length === 1) {
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
-      }
-      return new Response(
-        JSON.stringify({
-          fofa_key: { configured: true, hint: "zzzz" },
-          quake_key: { configured: false, hint: "" },
-          yingtu_key: { configured: false, hint: "" },
-          shodan_key: { configured: false, hint: "" },
-          fengniao_key: { configured: false, hint: "" },
-        }),
-        { status: 200 },
-      );
-    }, calls);
-    const saved = await saveProviderKey("fofa", "abcdefzzzz");
-    assert.equal(calls.length, 2);
-    assert.equal(parseUrl(calls[0].url).pathname, "/api/config");
-    assert.equal(calls[0].init?.method, "PUT");
-    assert.equal(calls[1].init?.method, undefined);
-    assert.deepEqual(saved.fofa, { configured: true, hint: "zzzz" });
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test("testProviderConnection posts to provider test endpoint and parses latency/error", async () => {
-  const originalFetch = globalThis.fetch;
-  const calls: FetchCall[] = [];
-  try {
-    stubFetch({ ok: true, latency_ms: 123.6 }, calls);
-    const success = await testProviderConnection("quake");
-    assert.equal(parseUrl(calls[0].url).pathname, "/api/config/providers/quake/test");
-    assert.equal(calls[0].init?.method, "POST");
-    assert.deepEqual(success, { ok: true, latency_ms: 124, error: null });
-
-    stubFetch({ ok: false, error: "  invalid credentials  " }, calls);
-    const failure = await testProviderConnection("fengniao");
-    assert.deepEqual(failure, { ok: false, latency_ms: null, error: "invalid credentials" });
-    await assert.rejects(() => testProviderConnection("nope" as never), /未知的平台标识/);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
 test("log normalizers map time, category, level and detail fields", () => {
   assert.equal(normalizeLogTime(1_700_000_000), 1_700_000_000_000);
   assert.equal(normalizeLogTime(1_700_000_000_123), 1_700_000_000_123);
@@ -234,10 +63,10 @@ test("log normalizers map time, category, level and detail fields", () => {
   const log = normalizeLogItem({
     id: "log-1",
     time: 1_700_000_000,
-    category: "asset",
+    category: "pentest",
     level: "warning",
-    event: "asset.collect.full.step",
-    message: "来源查询完成",
+    event: "tool_call",
+    message: "工具调用完成",
     project_id: "p1",
     session_id: "s1",
     task_id: "t1",
@@ -246,26 +75,17 @@ test("log normalizers map time, category, level and detail fields", () => {
   assert.ok(log);
   assert.equal(log.id, "log-1");
   assert.equal(log.time, 1_700_000_000_000);
-  assert.equal(log.category, "asset");
+  assert.equal(log.category, "pentest");
   assert.equal(log.level, "warn");
-  assert.equal(log.event, "asset.collect.full.step");
+  assert.equal(log.event, "tool_call");
   assert.deepEqual(log.detail, { count: 3 });
   assert.deepEqual(
     LOG_CATEGORY_OPTIONS.map((option) => option.value),
-    ["asset", "pentest", "model", "system"],
+    ["pentest", "model", "system"],
   );
   assert.equal(logCategoryLabel("model"), "模型调用");
   assert.equal(logCategoryLabel("penetration"), "渗透测试");
   assert.equal(logLevelLabel("fatal"), "错误");
-  assert.equal(logEventLabel("source_query"), "来源查询");
-  assert.equal(logEventLabel("platform_raw_response", "asset"), "测绘平台返回");
-  assert.equal(logEventLabel("dictionary_extract", "asset"), "字典提取");
-  assert.equal(logEventLabel("task_step_start", "asset"), "收集步骤开始");
-  assert.equal(logEventLabel("task_step_end", "asset"), "收集步骤结束");
-  assert.equal(logEventLabel("task_start", "asset"), "任务开始");
-  assert.equal(logEventLabel("task_complete", "asset"), "任务完成");
-  assert.equal(logEventLabel("task_fail", "asset"), "任务失败");
-  assert.equal(logEventLabel("task_cancel", "asset"), "任务取消");
   assert.equal(logEventLabel("tool_call", "pentest"), "工具调用");
   assert.equal(logEventLabel("scope_reject", "pentest"), "授权范围拒绝");
   assert.equal(logEventLabel("risk_block", "pentest"), "危险操作拦截");
@@ -276,8 +96,8 @@ test("log normalizers map time, category, level and detail fields", () => {
   assert.equal(logEventLabel("task_start", "system"), "后台任务开始");
   assert.equal(logEventLabel("task_end", "system"), "后台任务结束");
   assert.equal(logEventLabel("browser_start_failed", "system"), "浏览器启动失败");
-  assert.equal(logEventLabel("task_start"), "task_start");
-  assert.equal(logEventLabel("new_custom_event", "asset"), "new_custom_event");
+  assert.equal(logEventLabel("task_start"), "后台任务开始");
+  assert.equal(logEventLabel("new_custom_event", "pentest"), "new_custom_event");
 
   const fallback = normalizeLogItem({ message: "only message" }, 4);
   assert.ok(fallback);
@@ -296,14 +116,14 @@ test("log normalizers map time, category, level and detail fields", () => {
   assert.equal(lastPage.has_more, false);
 
   const facets = normalizeLogFacets({
-    categories: ["asset", { value: "system" }],
+    categories: ["pentest", { value: "system" }],
     levels: { info: 3, error: 1 },
-    events: ["asset.collect"],
+    events: ["tool_call"],
   });
   assert.deepEqual(facets, {
-    categories: ["asset", "system"],
+    categories: ["pentest", "system"],
     levels: ["info", "error"],
-    events: ["asset.collect"],
+    events: ["tool_call"],
   });
 });
 
@@ -488,9 +308,9 @@ test("listLogs sends all filters and parses response", async () => {
       project_id: "p1",
       session_id: "s1",
       task_id: "t1",
-      category: "asset_collection",
+      category: "penetration",
       level: "warning",
-      event: "asset.collect",
+      event: "tool_call",
       q: "keyword",
       since: 1000,
       until: 2000,
@@ -506,9 +326,9 @@ test("listLogs sends all filters and parses response", async () => {
     assert.equal(url.searchParams.get("project_id"), "p1");
     assert.equal(url.searchParams.get("session_id"), "s1");
     assert.equal(url.searchParams.get("task_id"), "t1");
-    assert.equal(url.searchParams.get("category"), "asset");
+    assert.equal(url.searchParams.get("category"), "pentest");
     assert.equal(url.searchParams.get("level"), "warn");
-    assert.equal(url.searchParams.get("event"), "asset.collect");
+    assert.equal(url.searchParams.get("event"), "tool_call");
     assert.equal(url.searchParams.get("q"), "keyword");
     assert.equal(url.searchParams.get("since"), "1000");
     assert.equal(url.searchParams.get("until"), "2000");
@@ -523,9 +343,9 @@ test("getLogFacets and exportLogs omit paging and keep filters", async () => {
   const originalFetch = globalThis.fetch;
   const calls: FetchCall[] = [];
   try {
-    stubFetch({ categories: ["asset"], levels: ["info"], events: [] }, calls);
+    stubFetch({ categories: ["pentest"], levels: ["info"], events: [] }, calls);
     const facets = await getLogFacets({ project_id: "p1", category: "penetration", offset: 5, limit: 10 });
-    assert.deepEqual(facets.categories, ["asset"]);
+    assert.deepEqual(facets.categories, ["pentest"]);
     const facetUrl = parseUrl(calls[0].url);
     assert.equal(facetUrl.pathname, "/api/logs/facets");
     assert.equal(facetUrl.searchParams.get("project_id"), "p1");
@@ -590,9 +410,9 @@ test("parseLogStreamEvent accepts direct logs and envelopes, ignores heartbeats"
       record: {
         id: "l4",
         time: 1_700_000_000_000,
-        category: "asset",
+        category: "pentest",
         level: "info",
-        event: "source_query",
+        event: "tool_call",
         message: "query done",
         detail: { count: 1 },
       },
@@ -602,7 +422,7 @@ test("parseLogStreamEvent accepts direct logs and envelopes, ignores heartbeats"
   assert.equal(recordFrame.type, "log");
   if (recordFrame.type === "log") {
     assert.equal(recordFrame.log.id, "l4");
-    assert.equal(recordFrame.log.category, "asset");
+    assert.equal(recordFrame.log.category, "pentest");
   }
   assert.deepEqual(parseLogStreamFrame(JSON.stringify({ type: "clear" })), { type: "clear" });
   assert.equal(parseLogStreamEvent(JSON.stringify({ type: "clear" })), null);
@@ -662,14 +482,14 @@ test("openLogStream builds /api/logs/stream, dispatches record/clear frames and 
         },
         onOpen: () => undefined,
       },
-      { task_id: "t1", category: "asset", level: "warning", q: "x", offset: 10, limit: 20, since: 123 },
+      { task_id: "t1", category: "pentest", level: "warning", q: "x", offset: 10, limit: 20, since: 123 },
     );
     assert.equal(typeof dispose, "function");
     assert.equal(instances.length, 1);
     const url = parseUrl(instances[0].url);
     assert.equal(url.pathname, "/api/logs/stream");
     assert.equal(url.searchParams.get("task_id"), "t1");
-    assert.equal(url.searchParams.get("category"), "asset");
+    assert.equal(url.searchParams.get("category"), "pentest");
     assert.equal(url.searchParams.get("level"), "warn");
     assert.equal(url.searchParams.get("q"), "x");
     assert.equal(url.searchParams.has("offset"), false);
@@ -678,7 +498,7 @@ test("openLogStream builds /api/logs/stream, dispatches record/clear frames and 
     instances[0].onmessage?.({
       data: JSON.stringify({
         type: "log",
-        record: { id: "l9", event: "source_query", message: "ok", category: "asset", level: "info", time: 1 },
+        record: { id: "l9", event: "tool_call", message: "ok", category: "pentest", level: "info", time: 1 },
       }),
     });
     instances[0].onmessage?.({

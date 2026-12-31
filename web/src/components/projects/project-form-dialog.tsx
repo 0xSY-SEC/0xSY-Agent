@@ -856,7 +856,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
                     className="rounded-md border border-sky-500/25 bg-sky-500/[0.07] px-3 py-2 text-2xs leading-relaxed text-sky-900 dark:text-sky-200"
                     data-testid="project-scope-collection-hint"
                   >
-                    这里填写的域名、单个 IP、IP 段会作为该项目的资产收集起点，也会用于授权范围检查。
+                    这里填写的域名、单个 IP、IP 段会作为该项目的授权范围，用于授权范围检查。
                   </p>
 
                   <ScopeChipField
@@ -892,7 +892,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
                     placeholder="192.168.1.0/24 或 2001:db8::/32"
                     validateEntry={validateCidrEntry}
                     onErrorChange={handleCidrsError}
-                    hint="回车或逗号添加；支持 IPv4 / IPv6 与 CIDR 前缀（如 ::1/128），作为项目资产收集起点。"
+                    hint="回车或逗号添加；支持 IPv4 / IPv6 与 CIDR 前缀（如 ::1/128），作为项目授权范围。"
                     testId="project-scope-cidrs-input"
                   />
 
@@ -904,7 +904,7 @@ export function ProjectFormDialog({ open, onOpenChange, mode, project, onSaved }
                     placeholder="10.0.0.5 或 2001:db8::1"
                     validateEntry={validateSingleIpEntry}
                     onErrorChange={handleIpsError}
-                    hint="回车或逗号添加，支持一次填写多个（仅单个 IP，不带 CIDR 前缀）；与域名、IP 段一起作为项目资产收集起点。"
+                    hint="回车或逗号添加，支持一次填写多个（仅单个 IP，不带 CIDR 前缀）；与域名、IP 段一起作为项目授权范围。"
                     testId="project-scope-ips-input"
                   />
 

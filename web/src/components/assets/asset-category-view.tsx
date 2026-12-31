@@ -1,9 +1,10 @@
 "use client";
 
-import { ChevronDown, CircleAlert, Loader2, RefreshCw } from "lucide-react";
+import { ChevronDown, CircleAlert, Inbox, Loader2, RefreshCw } from "lucide-react";
 import * as React from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 import { isStaleScopeError } from "@/lib/api-scope";
 import {
@@ -252,7 +253,17 @@ export function AssetCategoryView({
                     </Button>
                   </div>
                 ) : visibleItems.length === 0 ? (
-                  <p className="py-2 text-2xs text-muted-foreground">该分类暂无资产。</p>
+                  <Empty className="gap-2 p-4 md:p-4" data-testid={`asset-category-empty-${group.key}`}>
+                    <EmptyHeader className="max-w-full gap-1">
+                      <EmptyMedia variant="icon" className="mb-1 size-icon-lg">
+                        <Inbox className="size-icon" />
+                      </EmptyMedia>
+                      <EmptyTitle className="text-sm">该分类暂无资产</EmptyTitle>
+                      <EmptyDescription className="text-xs leading-relaxed">
+                        当前项目范围内还没有该分类的资产记录，可先执行资产收集或等待 Agent 写入结果。
+                      </EmptyDescription>
+                    </EmptyHeader>
+                  </Empty>
                 ) : (
                   <div className="space-y-2">
                     <div className="overflow-x-auto rounded-sm border border-border/50">

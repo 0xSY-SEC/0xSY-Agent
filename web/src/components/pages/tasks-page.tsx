@@ -1,6 +1,6 @@
 "use client";
 
-import { CircleAlert, ListChecks, Loader2, RefreshCw, Search, X } from "lucide-react";
+import { CircleAlert, ListChecks, RefreshCw, Search, X } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
 import { useAppStore } from "@/components/app-store";
@@ -21,6 +21,7 @@ import { Card } from "@/components/ui/card";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
 import { isStaleScopeError } from "@/lib/api-scope";
 import {
   fetchTasks,
@@ -544,10 +545,21 @@ export function TasksPage() {
           </Empty>
         </Card>
       ) : initialLoading && tasks.length === 0 ? (
-        <Card className="py-0">
-          <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground" role="status">
-            <Loader2 className="size-icon animate-spin" />
-            正在加载后台任务…
+        <Card className="gap-0 overflow-hidden py-0">
+          <div className="flex items-center justify-between gap-2 border-b px-3 py-3">
+            <Skeleton className="h-control-xs w-40" />
+            <Skeleton className="h-control-xs w-24" />
+          </div>
+          <div className="space-y-2 p-3" role="status" aria-label="正在加载后台任务">
+            <span className="sr-only">正在加载后台任务…</span>
+            {["r1", "r2", "r3", "r4", "r5", "r6"].map((key) => (
+              <div key={key} className="flex items-center gap-3">
+                <Skeleton className="h-control-sm w-16 shrink-0" />
+                <Skeleton className="h-control-sm flex-1" />
+                <Skeleton className="h-control-sm w-20 shrink-0" />
+                <Skeleton className="h-control-xs w-16 shrink-0" />
+              </div>
+            ))}
           </div>
         </Card>
       ) : isInitialBlockingError ? (

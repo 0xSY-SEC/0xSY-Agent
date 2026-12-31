@@ -1,6 +1,6 @@
 "use client";
 
-import { FolderPlus, Loader2 } from "lucide-react";
+import { FolderPlus } from "lucide-react";
 import { AppLink } from "@/components/app-link";
 import { useAppStore } from "@/components/app-store";
 import { AssetsWorkspace } from "@/components/assets/assets-workspace";
@@ -8,6 +8,7 @@ import { PageContainer, PageHeader } from "@/components/page-chrome";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Skeleton } from "@/components/ui/skeleton";
 
 export function AssetsPage() {
   const { activeProject, loading, projectsLoading } = useAppStore();
@@ -19,10 +20,21 @@ export function AssetsPage() {
           title="资产"
           description="按项目查看域名、IP、证书、接口、企业与人员等资产，执行一键收集并管理爆破字典"
         />
-        <Card className="py-0" data-testid="assets-project-loading">
-          <div className="flex items-center justify-center gap-2 px-4 py-16 text-sm text-muted-foreground">
-            <Loader2 className="size-icon animate-spin" aria-hidden="true" />
-            正在加载项目…
+        <Card className="gap-0 overflow-hidden py-0" data-testid="assets-project-loading">
+          <div className="grid grid-cols-2 gap-3 border-b p-4 sm:grid-cols-3 lg:grid-cols-5">
+            {["s1", "s2", "s3", "s4", "s5"].map((key) => (
+              <Skeleton key={key} className="h-20 w-full rounded-lg" />
+            ))}
+          </div>
+          <div className="space-y-2 p-4" role="status" aria-label="正在加载项目">
+            <span className="sr-only">正在加载项目…</span>
+            {["r1", "r2", "r3", "r4", "r5"].map((key) => (
+              <div key={key} className="flex items-center gap-3">
+                <Skeleton className="h-control-sm w-20 shrink-0" />
+                <Skeleton className="h-control-sm flex-1" />
+                <Skeleton className="h-control-sm w-24 shrink-0" />
+              </div>
+            ))}
           </div>
         </Card>
       </PageContainer>

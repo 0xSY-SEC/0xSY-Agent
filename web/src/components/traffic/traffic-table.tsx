@@ -16,6 +16,8 @@ import { AppLink } from "@/components/app-link";
 import { ProjectTag } from "@/components/projects/project-filter";
 import { VulnChips } from "@/components/traffic/vuln-chips";
 import { Button } from "@/components/ui/button";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Skeleton } from "@/components/ui/skeleton";
 import {
   formatBytes,
   formatClockTime,
@@ -212,49 +214,63 @@ export function TrafficTable({
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-testid="traffic-table-pane">
       {loading && totalCount === 0 ? (
-        <div
-          className="flex h-full min-h-[200px] flex-col items-center justify-center gap-2 text-muted-foreground"
-          role="status"
-        >
-          <Loader2 className="size-icon animate-spin" />
-          <span className="text-xs">正在加载流量…</span>
+        <div className="flex h-full min-h-[200px] flex-col" role="status" aria-label="正在加载流量">
+          <span className="sr-only">正在加载流量…</span>
+          <div className="shrink-0 border-b border-border bg-muted/40 px-2 py-2">
+            <div className="flex items-center gap-2">
+              {COLUMNS.map((col) => (
+                <Skeleton key={col.key} className="h-control-xs flex-1" />
+              ))}
+            </div>
+          </div>
+          <div className="min-h-0 flex-1 space-y-2 overflow-hidden p-2">
+            {["r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"].map((key) => (
+              <div key={key} className="flex items-center gap-2">
+                <Skeleton className="h-control-sm w-10 shrink-0" />
+                <Skeleton className="h-control-sm w-16 shrink-0" />
+                <Skeleton className="h-control-sm w-12 shrink-0" />
+                <Skeleton className="h-control-sm flex-1" />
+                <Skeleton className="h-control-sm w-12 shrink-0" />
+              </div>
+            ))}
+          </div>
         </div>
       ) : entries.length === 0 ? (
         totalCount === 0 ? (
-          <div
-            className="flex h-full min-h-[260px] flex-col items-center justify-center gap-4 px-6 text-center"
-            data-testid="traffic-empty"
-          >
-            <div className="flex size-icon-xl items-center justify-center rounded-md border bg-muted/40 text-muted-foreground">
-              <Activity className="size-icon-md" aria-hidden="true" />
-            </div>
-            <div className="space-y-2">
-              <p className="text-sm font-medium">暂无流量</p>
-              <p className="mx-auto max-w-md text-xs leading-relaxed text-muted-foreground">
+          <Empty className="min-h-[260px] flex-1 p-6 md:p-8" data-testid="traffic-empty">
+            <EmptyHeader className="max-w-md">
+              <EmptyMedia variant="icon">
+                <Activity />
+              </EmptyMedia>
+              <EmptyTitle>暂无流量</EmptyTitle>
+              <EmptyDescription>
                 执行浏览器操作、web_fetch 或 bash 命令后会自动记录，流量会实时出现在这里
-              </p>
-            </div>
-            <Button asChild size="sm" className="mt-1 gap-2">
-              <AppLink href="/chat" data-testid="traffic-empty-go-chat">
-                <MessageSquare className="size-icon" />
-                去对话
-              </AppLink>
-            </Button>
-          </div>
+              </EmptyDescription>
+            </EmptyHeader>
+            <EmptyContent className="items-center">
+              <Button asChild size="sm" className="gap-2">
+                <AppLink href="/chat" data-testid="traffic-empty-go-chat">
+                  <MessageSquare className="size-icon" />
+                  去对话
+                </AppLink>
+              </Button>
+            </EmptyContent>
+          </Empty>
         ) : (
-          <div
-            className="flex h-full min-h-[200px] flex-col items-center justify-center gap-3 px-6 text-center"
-            data-testid="traffic-no-match"
-          >
-            <SearchX className="size-icon-md text-muted-foreground" aria-hidden="true" />
-            <div className="space-y-1">
-              <p className="text-sm font-medium">没有匹配的请求</p>
-              <p className="text-xs text-muted-foreground">当前筛选条件过滤掉了所有已捕获的请求</p>
-            </div>
-            <Button variant="outline" size="sm" onClick={onResetFilters}>
-              重置筛选
-            </Button>
-          </div>
+          <Empty className="min-h-[200px] flex-1 p-6 md:p-8" data-testid="traffic-no-match">
+            <EmptyHeader className="max-w-md">
+              <EmptyMedia variant="icon">
+                <SearchX />
+              </EmptyMedia>
+              <EmptyTitle>没有匹配的请求</EmptyTitle>
+              <EmptyDescription>当前筛选条件过滤掉了所有已捕获的请求</EmptyDescription>
+            </EmptyHeader>
+            <EmptyContent className="items-center">
+              <Button variant="outline" size="sm" onClick={onResetFilters}>
+                重置筛选
+              </Button>
+            </EmptyContent>
+          </Empty>
         )
       ) : (
         <>

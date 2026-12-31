@@ -638,7 +638,7 @@ export function AssetDataTab({ project, refreshNonce = 0 }: AssetDataTabProps) {
           </SelectContent>
         </Select>
         <label
-          className="inline-flex h-control-sm items-center gap-1.5 rounded-sm border border-border/70 px-2 text-2xs text-muted-foreground"
+          className="inline-flex h-control-sm items-center gap-2 rounded-sm border border-border/70 px-2 text-2xs text-muted-foreground"
           title="隐藏已不在项目当前授权范围内的资产（out_of_scope=true）"
         >
           <input

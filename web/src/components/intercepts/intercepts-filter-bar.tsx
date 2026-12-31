@@ -158,7 +158,7 @@ export function InterceptsFilterBar({
           </SelectContent>
         </Select>
         {range === "custom" ? (
-          <div className="flex flex-wrap items-center gap-1.5" data-testid="intercepts-custom-range">
+          <div className="flex flex-wrap items-center gap-2" data-testid="intercepts-custom-range">
             <Input
               type="datetime-local"
               value={customFrom}
@@ -198,7 +198,7 @@ export function InterceptsFilterBar({
               type="button"
               onClick={() => onKeywordInputChange("")}
               aria-label="清除关键词"
-              className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground"
+              className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground"
             >
               <X className="size-icon" aria-hidden="true" />
             </button>

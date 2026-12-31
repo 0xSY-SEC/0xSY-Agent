@@ -291,7 +291,7 @@ export function AssetTable({
                     {isOutOfScopeAsset(item) ? (
                       <Badge
                         variant="outline"
-                        className="mt-1 border-amber-500/30 bg-amber-500/10 px-1.5 py-0 text-2xs font-normal text-amber-800 dark:text-amber-200"
+                        className="mt-1 border-amber-500/30 bg-amber-500/10 px-2 py-0 text-2xs font-normal text-amber-800 dark:text-amber-200"
                         data-testid={`asset-out-of-scope-${item.id}`}
                         title="该资产来自项目范围，但已不在项目当前授权范围内"
                       >

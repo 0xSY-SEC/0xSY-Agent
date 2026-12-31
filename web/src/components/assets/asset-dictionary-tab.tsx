@@ -476,7 +476,7 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
         </CardHeader>
         <CardContent className="space-y-4 px-5 py-4">
           <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex rounded-md border border-border/70 p-0.5" role="tablist" aria-label="字典范围">
+            <div className="inline-flex rounded-md border border-border/70 p-1" role="tablist" aria-label="字典范围">
               {SCOPE_OPTIONS.map((option) => (
                 <button
                   key={option.value}
@@ -487,7 +487,7 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
                   title={option.hint}
                   data-testid={`dictionary-scope-${option.value}`}
                   className={cn(
-                    "h-control-sm rounded px-2.5 text-xs transition-colors",
+                    "h-control-sm rounded px-3 text-xs transition-colors",
                     scope === option.value
                       ? "bg-primary text-primary-foreground"
                       : "text-muted-foreground hover:bg-muted hover:text-foreground",
@@ -514,7 +514,7 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
             <span className="text-2xs text-muted-foreground" data-testid="dictionary-total">
               共 {total} 个词条
             </span>
-            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            <div className="ml-auto flex flex-wrap items-center gap-2">
               <Button
                 type="button"
                 variant="outline"
@@ -561,7 +561,7 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
                 data-testid="dictionary-add-input"
                 className="min-h-16 min-w-56 flex-1 text-xs"
               />
-              <div className="flex flex-col gap-1.5">
+              <div className="flex flex-col gap-2">
                 <Select value={addTarget} onValueChange={(value) => setAddTarget(value as DictionaryTargetScope)}>
                   <SelectTrigger
                     size="sm"
@@ -658,7 +658,7 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
                       </TableCell>
                       {scope === "all" ? (
                         <TableCell>
-                          <Badge variant="outline" className="px-1.5 py-0 text-2xs font-normal">
+                          <Badge variant="outline" className="px-2 py-0 text-2xs font-normal">
                             {dictionaryScopeLabel(entry.scope)}
                           </Badge>
                         </TableCell>
@@ -789,14 +789,14 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
                 return (
                   <li
                     key={extraction.id}
-                    className="rounded-md border border-border/60 px-3 py-2.5"
+                    className="rounded-md border border-border/60 px-3 py-3"
                     data-testid={`dictionary-extraction-${extraction.id}`}
                   >
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
                       <span className="text-xs font-medium text-foreground">
                         {extraction.time !== null ? formatDateTime(extraction.time) : "时间未知"}
                       </span>
-                      <Badge variant="outline" className="px-1.5 py-0 text-2xs font-normal">
+                      <Badge variant="outline" className="px-2 py-0 text-2xs font-normal">
                         {extractionChannelLabel(extraction)}
                       </Badge>
                       {extraction.root_domain ? (
@@ -807,7 +807,7 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
                       {!extraction.auto_added ? (
                         <Badge
                           variant="outline"
-                          className="border-amber-500/30 bg-amber-500/10 px-1.5 py-0 text-2xs font-normal text-amber-800 dark:text-amber-200"
+                          className="border-amber-500/30 bg-amber-500/10 px-2 py-0 text-2xs font-normal text-amber-800 dark:text-amber-200"
                           data-testid={`dictionary-extraction-not-auto-${extraction.id}`}
                         >
                           未自动加入
@@ -852,7 +852,7 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
                       </button>
                       {expanded && extraction.words.length > 0 ? (
                         <ul
-                          className="mt-2 space-y-1.5 rounded-md border border-border/50 bg-muted/15 p-2.5"
+                          className="mt-2 space-y-2 rounded-md border border-border/50 bg-muted/15 p-3"
                           data-testid={`dictionary-extraction-words-${extraction.id}`}
                         >
                           {extraction.words.map((item) => (
@@ -867,7 +867,7 @@ export function AssetDictionaryTab({ projectId, refreshNonce = 0 }: AssetDiction
                                     <Badge
                                       key={domain}
                                       variant="outline"
-                                      className="px-1.5 py-0 font-mono text-2xs font-normal"
+                                      className="px-2 py-0 font-mono text-2xs font-normal"
                                     >
                                       {domain}
                                     </Badge>

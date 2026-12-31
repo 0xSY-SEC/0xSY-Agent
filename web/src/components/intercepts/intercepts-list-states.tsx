@@ -22,7 +22,7 @@ export function InterceptsListShell({
 }) {
   return (
     <Card className="gap-0 overflow-hidden py-0" data-testid="intercepts-list-card">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5 text-2xs text-muted-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3 text-2xs text-muted-foreground">
         <span data-testid="intercepts-count">
           共 {total.toLocaleString("zh-CN")} 条拦截记录
           {loadedCount > 0 ? ` · 已加载 ${loadedCount.toLocaleString("zh-CN")} 条` : ""}
@@ -55,7 +55,7 @@ export function InterceptsLoadingState() {
   return (
     <div className="space-y-3 px-4 py-4" role="status" aria-label="正在加载拦截记录">
       {[0, 1, 2, 3, 4].map((index) => (
-        <div key={index} className="space-y-1.5">
+        <div key={index} className="space-y-2">
           <div className="flex gap-2">
             <Skeleton className="h-4 w-32 rounded-sm" />
             <Skeleton className="h-4 w-12 rounded-sm" />
@@ -152,7 +152,7 @@ export function InterceptsListFooter({
 }) {
   if (!hasMore) {
     return (
-      <div className="border-t px-4 py-2.5 text-center text-2xs text-muted-foreground">
+      <div className="border-t px-4 py-3 text-center text-2xs text-muted-foreground">
         已加载全部 {total.toLocaleString("zh-CN")} 条记录
       </div>
     );

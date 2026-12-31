@@ -127,7 +127,7 @@ export function AssetProviderStatusPanel({ status, loading, error, onRetry }: As
                 <CircleAlert className="size-icon shrink-0 icon-first-line" aria-hidden="true" />
                 <div className="min-w-0 space-y-1">
                   <p className="font-medium">部分数据源配置读取异常，当前显示的状态可能不是最新的：</p>
-                  <ul className="list-disc space-y-0.5 pl-4">
+                  <ul className="list-disc space-y-1 pl-4">
                     {configErrors.map((provider) => (
                       <li key={provider.key} className="break-words">
                         <span className="font-medium">{provider.label}</span>：{provider.config_error}

@@ -149,7 +149,7 @@ export function DomainBruteForm({ projectId, sessionId, onStarted }: DomainBrute
       </div>
 
       <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_170px]">
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           <div className="flex items-center justify-between gap-2">
             <Label htmlFor="asset-brute-words" className="text-xs">
               自定义候选词（可选）
@@ -172,7 +172,7 @@ export function DomainBruteForm({ projectId, sessionId, onStarted }: DomainBrute
             提供自定义词时始终参与生成；最多 {DOMAIN_BRUTE_LIMITS.words_max} 个。
           </p>
         </div>
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           <Label htmlFor="asset-brute-max-candidates" className="text-xs">
             候选数量上限
           </Label>

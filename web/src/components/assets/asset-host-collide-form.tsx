@@ -151,7 +151,7 @@ export function HostCollideForm({ projectId, sessionId, onStarted }: HostCollide
 
   return (
     <div className="space-y-3">
-      <div className="space-y-1.5">
+      <div className="space-y-2">
         <Label htmlFor="asset-collide-targets" className="text-xs">
           目标（必填，IP 或域名）
         </Label>
@@ -169,7 +169,7 @@ export function HostCollideForm({ projectId, sessionId, onStarted }: HostCollide
         </p>
       </div>
 
-      <div className="space-y-1.5">
+      <div className="space-y-2">
         <Label htmlFor="asset-collide-hosts" className="text-xs">
           额外候选 Host（可选）
         </Label>
@@ -191,7 +191,7 @@ export function HostCollideForm({ projectId, sessionId, onStarted }: HostCollide
       </div>
 
       <div className="grid gap-3 sm:grid-cols-2">
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           <Label htmlFor="asset-collide-ports" className="text-xs">
             端口
           </Label>
@@ -215,7 +215,7 @@ export function HostCollideForm({ projectId, sessionId, onStarted }: HostCollide
           ) : null}
         </div>
 
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           <Label htmlFor="asset-collide-paths" className="text-xs">
             探测路径
           </Label>
@@ -239,7 +239,7 @@ export function HostCollideForm({ projectId, sessionId, onStarted }: HostCollide
           ) : null}
         </div>
 
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           <Label htmlFor="asset-collide-max-requests" className="text-xs">
             最大请求数
           </Label>
@@ -267,7 +267,7 @@ export function HostCollideForm({ projectId, sessionId, onStarted }: HostCollide
           ) : null}
         </div>
 
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           <Label htmlFor="asset-collide-timeout" className="text-xs">
             请求超时（ms，可选）
           </Label>

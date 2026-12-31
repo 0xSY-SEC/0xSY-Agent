@@ -672,7 +672,7 @@ export function ChatTrafficPanel({
 
       {listError ? (
         <div
-          className="shrink-0 border-b border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-2xs text-amber-700 dark:text-amber-300"
+          className="shrink-0 border-b border-amber-500/25 bg-amber-500/10 px-3 py-2 text-2xs text-amber-700 dark:text-amber-300"
           role="status"
           data-testid="chat-traffic-list-error"
         >
@@ -682,7 +682,7 @@ export function ChatTrafficPanel({
 
       {vulnError ? (
         <div
-          className="shrink-0 border-b border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-2xs text-amber-700 dark:text-amber-300"
+          className="shrink-0 border-b border-amber-500/25 bg-amber-500/10 px-3 py-2 text-2xs text-amber-700 dark:text-amber-300"
           role="status"
           data-testid="chat-traffic-vuln-error"
         >

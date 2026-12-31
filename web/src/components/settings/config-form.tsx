@@ -738,11 +738,11 @@ export function ConfigForm({
             data-testid="cfg-risk-gate-categories"
           >
             <p className="font-medium text-foreground">被拦截的操作类别</p>
-            <ul className="mt-2 flex flex-wrap gap-1.5">
+            <ul className="mt-2 flex flex-wrap gap-2">
               {RISK_GATE_CATEGORY_ITEMS.map((item) => (
                 <li
                   key={item.code}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-background/60 px-2.5 py-0.5 text-2xs text-muted-foreground"
+                  className="inline-flex items-center gap-2 rounded-full border border-border/70 bg-background/60 px-3 py-1 text-2xs text-muted-foreground"
                 >
                   <span className="text-foreground">{item.label}</span>
                   <span className="font-mono text-2xs text-muted-foreground/80">{item.code}</span>

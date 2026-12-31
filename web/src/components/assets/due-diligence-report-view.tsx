@@ -156,13 +156,13 @@ function RecordTable({
     }
   });
   return (
-    <div className="space-y-1.5">
+    <div className="space-y-2">
       <div className="overflow-x-auto rounded-md border border-border/60">
         <table className="w-full text-left text-2xs">
           <thead className="bg-muted/40 text-2xs text-muted-foreground">
             <tr>
               {columns.map((column) => (
-                <th key={column.key} className="px-2 py-1.5 font-medium whitespace-nowrap">
+                <th key={column.key} className="px-2 py-2 font-medium whitespace-nowrap">
                   {column.label}
                 </th>
               ))}
@@ -177,7 +177,7 @@ function RecordTable({
               if (!hasColumn && item.record !== undefined) {
                 return (
                   <tr key={`${key}-record`} className="border-t border-border/50">
-                    <td colSpan={columns.length} className="px-2 py-1.5">
+                    <td colSpan={columns.length} className="px-2 py-2">
                       <pre className="scrollbar-thin max-h-40 overflow-auto font-mono text-2xs leading-relaxed whitespace-pre-wrap break-all">
                         {formatAssetAttribute(item.record)}
                       </pre>
@@ -188,7 +188,7 @@ function RecordTable({
               return (
                 <tr key={`${key}-row`} className="border-t border-border/50 align-top">
                   {columns.map((column) => (
-                    <td key={column.key} className="max-w-[260px] px-2 py-1.5 break-words text-foreground">
+                    <td key={column.key} className="max-w-[260px] px-2 py-2 break-words text-foreground">
                       {recordText(item, [column.key])}
                     </td>
                   ))}
@@ -328,7 +328,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
     <div className="space-y-4" data-testid="dd-report-view">
       <section className="space-y-2">
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0 space-y-1.5">
+          <div className="min-w-0 space-y-2">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-base leading-snug font-semibold text-foreground" data-testid="dd-company-name">
                 {report.company_name}
@@ -400,7 +400,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
           <div className="min-w-0 space-y-1">
             <p className="font-medium">报告不完整：以下维度未能获取</p>
             {missingDimensions.length > 0 ? (
-              <ul className="list-disc space-y-0.5 pl-4">
+              <ul className="list-disc space-y-1 pl-4">
                 {missingDimensions.map((item) => (
                   <li key={item.dimension} className="break-words">
                     <span className="font-medium">{item.label}</span>：{dimensionStatusLabel(item.status)}
@@ -412,7 +412,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
               <p>部分维度未获取，现有结论仅基于已获取的数据。</p>
             )}
             {report.warnings.length > 0 ? (
-              <ul className="list-disc space-y-0.5 pl-4 text-2xs">
+              <ul className="list-disc space-y-1 pl-4 text-2xs">
                 {warningItems.map(({ item: warning, key }) => (
                   <li key={key} className="break-words">
                     {warning}
@@ -443,29 +443,27 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
               <table className="w-full text-left text-2xs">
                 <thead className="bg-muted/40 text-2xs text-muted-foreground">
                   <tr>
-                    <th className="px-2 py-1.5 font-medium">风险维度</th>
-                    <th className="px-2 py-1.5 font-medium">是否获取</th>
-                    <th className="px-2 py-1.5 font-medium">记录数</th>
-                    <th className="px-2 py-1.5 font-medium">严重程度</th>
-                    <th className="px-2 py-1.5 font-medium">权重</th>
-                    <th className="px-2 py-1.5 font-medium">计入分值</th>
-                    <th className="px-2 py-1.5 font-medium">说明</th>
+                    <th className="px-2 py-2 font-medium">风险维度</th>
+                    <th className="px-2 py-2 font-medium">是否获取</th>
+                    <th className="px-2 py-2 font-medium">记录数</th>
+                    <th className="px-2 py-2 font-medium">严重程度</th>
+                    <th className="px-2 py-2 font-medium">权重</th>
+                    <th className="px-2 py-2 font-medium">计入分值</th>
+                    <th className="px-2 py-2 font-medium">说明</th>
                   </tr>
                 </thead>
                 <tbody>
                   {report.rating_basis.map((basis) => (
                     <tr key={basis.dimension} className="border-t border-border/50 align-top">
-                      <td className="px-2 py-1.5 whitespace-nowrap text-foreground">{basis.label}</td>
-                      <td className="px-2 py-1.5 whitespace-nowrap">{basis.queried ? "是" : "否"}</td>
-                      <td className="px-2 py-1.5 font-mono tabular-nums">
+                      <td className="px-2 py-2 whitespace-nowrap text-foreground">{basis.label}</td>
+                      <td className="px-2 py-2 whitespace-nowrap">{basis.queried ? "是" : "否"}</td>
+                      <td className="px-2 py-2 font-mono tabular-nums">
                         {basis.record_count === null ? "—" : basis.record_count}
                       </td>
-                      <td className="px-2 py-1.5 whitespace-nowrap">{basis.severity || "—"}</td>
-                      <td className="px-2 py-1.5 font-mono tabular-nums">{basis.weight}</td>
-                      <td className="px-2 py-1.5 font-mono tabular-nums">{basis.contribution}</td>
-                      <td className="max-w-[220px] px-2 py-1.5 break-words text-muted-foreground">
-                        {basis.note || "—"}
-                      </td>
+                      <td className="px-2 py-2 whitespace-nowrap">{basis.severity || "—"}</td>
+                      <td className="px-2 py-2 font-mono tabular-nums">{basis.weight}</td>
+                      <td className="px-2 py-2 font-mono tabular-nums">{basis.contribution}</td>
+                      <td className="max-w-[220px] px-2 py-2 break-words text-muted-foreground">{basis.note || "—"}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -484,7 +482,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
       <ReportSection title="基本信息" testId="dd-basic-info">
         <dl className="grid grid-cols-1 gap-2 rounded-md border border-border/60 bg-muted/20 p-3 sm:grid-cols-2">
           {BASIC_INFO_FIELDS.map((field) => (
-            <div key={field.key} className={cn("min-w-0 space-y-0.5", field.wide && "sm:col-span-2")}>
+            <div key={field.key} className={cn("min-w-0 space-y-1", field.wide && "sm:col-span-2")}>
               <dt className="text-2xs text-muted-foreground">{field.label}</dt>
               <dd className="text-xs leading-relaxed break-words whitespace-pre-wrap text-foreground">
                 {valueText(report.basic_info[field.key])}
@@ -492,7 +490,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
             </div>
           ))}
           {extraBasicKeys.map((key) => (
-            <div key={key} className="min-w-0 space-y-0.5">
+            <div key={key} className="min-w-0 space-y-1">
               <dt className="font-mono text-2xs text-muted-foreground">{key}</dt>
               <dd className="text-xs leading-relaxed break-words whitespace-pre-wrap text-foreground">
                 {valueText(report.basic_info[key])}
@@ -561,7 +559,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
               });
               const truncated = entry.records_truncated === true;
               return (
-                <div key={key} className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2.5">
+                <div key={key} className="space-y-2 rounded-md border border-border/60 bg-muted/20 p-3">
                   <div className="flex flex-wrap items-center gap-2 text-xs">
                     <span className="font-medium text-foreground">{label}</span>
                     <Badge
@@ -594,7 +592,7 @@ export function DueDiligenceReportPanel({ detail, projectId, sessionId }: DueDil
                   {records.length > 0 ? (
                     <ol className="space-y-1">
                       {recordItems.map(({ item: record, key: recordKey }) => (
-                        <li key={recordKey} className="rounded-sm border border-border/50 bg-background/60 p-1.5">
+                        <li key={recordKey} className="rounded-sm border border-border/50 bg-background/60 p-2">
                           {typeof record === "string" ? (
                             <p className="text-2xs leading-relaxed break-words whitespace-pre-wrap text-foreground">
                               {record}

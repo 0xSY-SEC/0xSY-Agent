@@ -45,7 +45,7 @@ export function AssetsWorkspace({ project }: AssetsWorkspaceProps) {
         description="按项目查看域名、IP、证书、接口、企业与人员等资产，执行一键收集并管理爆破字典"
         badge={
           <span
-            className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/30 px-2 py-0.5 text-xs text-muted-foreground"
+            className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/30 px-2 py-1 text-xs text-muted-foreground"
             data-testid="assets-active-project"
           >
             <FolderKanban className="size-icon" aria-hidden="true" />
@@ -79,7 +79,7 @@ export function AssetsWorkspace({ project }: AssetsWorkspaceProps) {
               onClick={() => setTab(item.value)}
               data-testid={`assets-tab-${item.value}`}
               className={cn(
-                "inline-flex h-control items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors",
+                "inline-flex h-control items-center gap-2 rounded-md px-3 text-xs font-medium transition-colors",
                 active
                   ? "bg-background text-foreground shadow-sm"
                   : "text-muted-foreground hover:bg-background/60 hover:text-foreground",

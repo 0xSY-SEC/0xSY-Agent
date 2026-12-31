@@ -138,7 +138,7 @@ export function PortScanForm({ projectId, sessionId, onStarted }: PortScanFormPr
         {activeMode.description}
       </p>
 
-      <div className="space-y-1.5">
+      <div className="space-y-2">
         <Label htmlFor="asset-port-targets" className="text-xs">
           目标（可选，IP / 域名 / CIDR）
         </Label>
@@ -157,7 +157,7 @@ export function PortScanForm({ projectId, sessionId, onStarted }: PortScanFormPr
       </div>
 
       <div className="grid gap-3 sm:grid-cols-2">
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           <Label htmlFor="asset-port-ports" className="text-xs">
             端口（可选）
           </Label>
@@ -175,7 +175,7 @@ export function PortScanForm({ projectId, sessionId, onStarted }: PortScanFormPr
           </p>
         </div>
 
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           <Label htmlFor="asset-port-max-hosts" className="text-xs">
             最大地址数量
           </Label>
@@ -206,7 +206,7 @@ export function PortScanForm({ projectId, sessionId, onStarted }: PortScanFormPr
 
       <div className="space-y-2 rounded-md border border-border/60 bg-muted/20 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="min-w-0 space-y-0.5">
+          <div className="min-w-0 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-medium text-foreground">范围外地址主动验证</span>
               <span className="font-mono text-2xs text-muted-foreground">verify_out_of_scope</span>
@@ -238,7 +238,7 @@ export function PortScanForm({ projectId, sessionId, onStarted }: PortScanFormPr
         </div>
         {verifyOutOfScope ? (
           <p
-            className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1.5 text-2xs leading-relaxed text-destructive"
+            className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-2 py-2 text-2xs leading-relaxed text-destructive"
             role="status"
             data-testid="asset-port-verify-on-note"
           >

@@ -407,7 +407,7 @@ export function AssetFullCollectTab({
             </div>
 
             {targets.length > 0 ? (
-              <ul className="max-h-72 space-y-1.5 overflow-y-auto pr-1" data-testid="full-collect-target-list">
+              <ul className="max-h-72 space-y-2 overflow-y-auto pr-1" data-testid="full-collect-target-list">
                 {targets.map((item) => {
                   const checked = selectedKeys.has(item.key);
                   return (
@@ -415,7 +415,7 @@ export function AssetFullCollectTab({
                       key={item.key}
                       data-testid={`full-collect-target-${item.kind}-${item.value}`}
                       className={cn(
-                        "flex items-center gap-2 rounded-md border px-2.5 py-2 text-xs",
+                        "flex items-center gap-2 rounded-md border px-3 py-2 text-xs",
                         checked ? "border-primary/30 bg-primary/[0.04]" : "border-border/50 bg-muted/20",
                       )}
                     >
@@ -427,7 +427,7 @@ export function AssetFullCollectTab({
                           className="size-3.5 shrink-0 accent-primary"
                           aria-label={`选择目标 ${item.value}`}
                         />
-                        <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-2xs font-normal">
+                        <Badge variant="outline" className="shrink-0 px-2 py-0 text-2xs font-normal">
                           {TARGET_KIND_LABELS[item.kind]}
                         </Badge>
                         <span className="min-w-0 flex-1 truncate font-mono text-2xs" title={item.value}>
@@ -460,9 +460,9 @@ export function AssetFullCollectTab({
               </p>
             )}
 
-            <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/15 p-3">
+            <div className="space-y-2 rounded-md border border-border/60 bg-muted/15 p-3">
               <p className="text-xs font-medium">临时添加目标</p>
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-2">
                 <Select value={extraKind} onValueChange={(value) => setExtraKind(value as TargetKind)}>
                   <SelectTrigger
                     size="sm"
@@ -632,7 +632,7 @@ export function AssetFullCollectTab({
                         className="flex items-center gap-2 text-2xs font-medium text-muted-foreground"
                         data-testid={`full-collect-round-${step.round}`}
                       >
-                        <span className="rounded bg-muted px-1.5 py-0.5">第 {step.round} 轮</span>
+                        <span className="rounded bg-muted px-2 py-1">第 {step.round} 轮</span>
                         <span className="h-px flex-1 bg-border/60" aria-hidden="true" />
                       </li>
                     ) : null}
@@ -657,7 +657,7 @@ export function AssetFullCollectTab({
                           </span>
                           <span className="truncate">{label}</span>
                           {step.round > 1 ? (
-                            <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-2xs font-normal">
+                            <Badge variant="outline" className="shrink-0 px-2 py-0 text-2xs font-normal">
                               第 {step.round} 轮
                             </Badge>
                           ) : null}
@@ -678,7 +678,7 @@ export function AssetFullCollectTab({
                       </div>
                       {step.error ? (
                         <p
-                          className="mt-2 rounded border border-destructive/25 bg-destructive/5 px-2 py-1.5 text-2xs leading-relaxed break-words text-destructive"
+                          className="mt-2 rounded border border-destructive/25 bg-destructive/5 px-2 py-2 text-2xs leading-relaxed break-words text-destructive"
                           role="alert"
                           data-testid={`full-collect-step-error-${step.name}-r${step.round}`}
                         >
@@ -686,7 +686,7 @@ export function AssetFullCollectTab({
                         </p>
                       ) : null}
                       {step.started_at !== null || step.finished_at !== null ? (
-                        <p className="mt-1.5 text-2xs text-muted-foreground">
+                        <p className="mt-2 text-2xs text-muted-foreground">
                           {step.started_at !== null ? `开始 ${formatDateTime(step.started_at)}` : ""}
                           {step.started_at !== null && step.finished_at !== null ? " · " : ""}
                           {step.finished_at !== null ? `结束 ${formatDateTime(step.finished_at)}` : ""}
@@ -694,7 +694,7 @@ export function AssetFullCollectTab({
                       ) : null}
                       {entries ? (
                         <details
-                          className="group mt-2 rounded-md border border-border/50 bg-muted/15 px-2.5 py-1.5"
+                          className="group mt-2 rounded-md border border-border/50 bg-muted/15 px-3 py-2"
                           data-testid={`full-collect-step-details-${step.name}-r${step.round}`}
                         >
                           <summary className="cursor-pointer text-2xs font-medium text-primary select-none">

@@ -191,7 +191,7 @@ function PanelModeSwitch({
         data-testid="sitemap-panel-mode-web"
         onClick={() => onChange("web")}
         className={cn(
-          "inline-flex h-control-xs items-center gap-1 rounded-sm px-1.5 text-2xs font-medium transition-colors @sm:px-2",
+          "inline-flex h-control-xs items-center gap-1 rounded-sm px-2 text-2xs font-medium transition-colors @sm:px-2",
           mode === "web" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
         )}
       >
@@ -204,7 +204,7 @@ function PanelModeSwitch({
         data-testid="sitemap-panel-mode-topology"
         onClick={() => onChange("topology")}
         className={cn(
-          "inline-flex h-control-xs items-center gap-1 rounded-sm px-1.5 text-2xs font-medium transition-colors @sm:px-2",
+          "inline-flex h-control-xs items-center gap-1 rounded-sm px-2 text-2xs font-medium transition-colors @sm:px-2",
           mode === "topology"
             ? "bg-background text-foreground shadow-xs"
             : "text-muted-foreground hover:text-foreground",
@@ -222,7 +222,7 @@ function PanelModeSwitch({
         data-testid="sitemap-panel-mode-intel"
         onClick={() => onChange("intel")}
         className={cn(
-          "inline-flex h-control-xs items-center gap-1 rounded-sm px-1.5 text-2xs font-medium transition-colors @sm:px-2",
+          "inline-flex h-control-xs items-center gap-1 rounded-sm px-2 text-2xs font-medium transition-colors @sm:px-2",
           mode === "intel" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
         )}
       >

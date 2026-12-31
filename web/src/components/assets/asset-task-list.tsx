@@ -227,7 +227,7 @@ function AssetTaskItem({
 
       {task.error ? (
         <p
-          className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1.5 text-2xs leading-relaxed break-words whitespace-pre-wrap text-destructive"
+          className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-2 py-2 text-2xs leading-relaxed break-words whitespace-pre-wrap text-destructive"
           role="alert"
           data-testid={`asset-task-error-${taskId}`}
         >
@@ -238,7 +238,7 @@ function AssetTaskItem({
 
       {candidates.length > 0 ? (
         <div
-          className="space-y-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 p-2.5"
+          className="space-y-2 rounded-md border border-amber-500/30 bg-amber-500/10 p-3"
           data-testid={`asset-dd-candidates-${taskId}`}
         >
           <p className="text-2xs font-medium text-amber-900 dark:text-amber-100">
@@ -252,7 +252,7 @@ function AssetTaskItem({
                 disabled={Boolean(retryingEntid)}
                 onClick={() => void handlePickCandidate(candidate)}
                 data-testid={`asset-dd-candidate-${candidate.entid}`}
-                className="flex min-w-0 items-center gap-2 rounded-sm border border-border/60 bg-background/70 px-2 py-1.5 text-left text-xs transition-colors hover:bg-background disabled:pointer-events-none disabled:opacity-60"
+                className="flex min-w-0 items-center gap-2 rounded-sm border border-border/60 bg-background/70 px-2 py-2 text-left text-xs transition-colors hover:bg-background disabled:pointer-events-none disabled:opacity-60"
               >
                 <span className="min-w-0 flex-1 truncate font-medium text-foreground" title={candidate.name}>
                   {candidate.name}

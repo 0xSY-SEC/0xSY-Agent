@@ -160,11 +160,11 @@ function LogRow({ log, expanded, onToggle }: { log: LogItem; expanded: boolean; 
         onClick={onToggle}
         aria-expanded={expanded}
         data-testid={`log-row-toggle-${log.id}`}
-        className="flex w-full items-start gap-2 px-4 py-2.5 text-left transition-colors hover:bg-muted/25 focus-visible:bg-muted/30 focus-visible:outline-none"
+        className="flex w-full items-start gap-2 px-4 py-3 text-left transition-colors hover:bg-muted/25 focus-visible:bg-muted/30 focus-visible:outline-none"
       >
         <ChevronRight
           className={cn(
-            "mt-0.5 size-icon shrink-0 text-muted-foreground transition-transform",
+            "size-icon shrink-0 icon-first-line text-muted-foreground transition-transform",
             expanded && "rotate-90",
           )}
           aria-hidden="true"
@@ -180,7 +180,7 @@ function LogRow({ log, expanded, onToggle }: { log: LogItem; expanded: boolean; 
             <Badge
               variant="outline"
               className={cn(
-                "shrink-0 px-1.5 py-0 text-2xs font-normal",
+                "shrink-0 px-2 py-0 text-2xs font-normal",
                 LEVEL_BADGE_CLASSES[normalizeLogLevel(log.level)],
               )}
               data-testid={`log-level-${log.id}`}
@@ -190,7 +190,7 @@ function LogRow({ log, expanded, onToggle }: { log: LogItem; expanded: boolean; 
             </Badge>
             <Badge
               variant="outline"
-              className="shrink-0 border-border/60 bg-background/60 px-1.5 py-0 text-2xs font-normal text-muted-foreground"
+              className="shrink-0 border-border/60 bg-background/60 px-2 py-0 text-2xs font-normal text-muted-foreground"
               data-testid={`log-category-${log.id}`}
             >
               {logCategoryLabel(log.category)}
@@ -754,7 +754,7 @@ export function LogsPage() {
             ) : null}
             <Badge
               variant="outline"
-              className="gap-1.5 font-normal text-muted-foreground"
+              className="gap-2 font-normal text-muted-foreground"
               data-testid="logs-stream-status"
               data-state={streamState}
               title="新日志会通过日志流实时出现在列表顶部"
@@ -916,7 +916,7 @@ export function LogsPage() {
           </SelectContent>
         </Select>
         {range === "custom" ? (
-          <div className="flex flex-wrap items-center gap-1.5" data-testid="logs-custom-range">
+          <div className="flex flex-wrap items-center gap-2" data-testid="logs-custom-range">
             <Input
               type="datetime-local"
               value={customFrom}
@@ -956,7 +956,7 @@ export function LogsPage() {
               type="button"
               onClick={() => setKeywordInput("")}
               aria-label="清除关键词"
-              className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground"
+              className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground"
             >
               <X className="size-icon" aria-hidden="true" />
             </button>
@@ -994,7 +994,7 @@ export function LogsPage() {
       ) : null}
 
       <Card className="gap-0 overflow-hidden py-0" data-testid="logs-list-card">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5 text-2xs text-muted-foreground">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3 text-2xs text-muted-foreground">
           <span data-testid="logs-count">
             共 {total.toLocaleString("zh-CN")} 条日志
             {items.length > 0 ? ` · 已加载 ${items.length.toLocaleString("zh-CN")} 条` : ""}
@@ -1037,7 +1037,7 @@ export function LogsPage() {
             {!urlReady || (initialLoading && items.length === 0) ? (
               <div className="space-y-3 px-4 py-4" role="status" aria-label="正在加载日志">
                 {[0, 1, 2, 3, 4].map((index) => (
-                  <div key={index} className="space-y-1.5">
+                  <div key={index} className="space-y-2">
                     <div className="flex gap-2">
                       <Skeleton className="h-4 w-32 rounded-sm" />
                       <Skeleton className="h-4 w-12 rounded-sm" />
@@ -1157,12 +1157,12 @@ export function LogsPage() {
               <Trash2 className="size-icon text-destructive" aria-hidden="true" />
               清空项目日志？
             </DialogTitle>
-            <DialogDescription className="space-y-1.5 text-xs leading-relaxed">
+            <DialogDescription className="space-y-2 text-xs leading-relaxed">
               <span className="block">
                 将删除项目「{clearProjectName}」下的全部日志（不受当前类别、级别、时间范围或关键词筛选影响）。
               </span>
               {clearCountLoading ? (
-                <span className="flex items-center gap-1.5 text-muted-foreground">
+                <span className="flex items-center gap-2 text-muted-foreground">
                   <Loader2 className="size-icon animate-spin" aria-hidden="true" />
                   正在统计日志数量…
                 </span>

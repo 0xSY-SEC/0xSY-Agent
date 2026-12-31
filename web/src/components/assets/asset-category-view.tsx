@@ -216,7 +216,7 @@ export function AssetCategoryView({
               onClick={() => toggleGroup(group.key)}
               aria-expanded={open}
               data-testid={`asset-category-toggle-${group.key}`}
-              className="flex w-full items-center gap-2 px-3 py-2.5 text-left transition-colors hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-none"
+              className="flex w-full items-center gap-2 px-3 py-3 text-left transition-colors hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-none"
             >
               <ChevronDown
                 className={cn("size-icon shrink-0 text-muted-foreground transition-transform", open && "rotate-180")}
@@ -254,15 +254,15 @@ export function AssetCategoryView({
                 ) : visibleItems.length === 0 ? (
                   <p className="py-2 text-2xs text-muted-foreground">该分类暂无资产。</p>
                 ) : (
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     <div className="overflow-x-auto rounded-sm border border-border/50">
                       <table className="w-full text-left text-2xs">
                         <thead className="bg-muted/40 text-2xs text-muted-foreground">
                           <tr>
-                            <th className="px-2 py-1.5 font-medium">类型</th>
-                            <th className="px-2 py-1.5 font-medium">标识值</th>
-                            <th className="px-2 py-1.5 font-medium">来源</th>
-                            <th className="px-2 py-1.5 font-medium">最后更新</th>
+                            <th className="px-2 py-2 font-medium">类型</th>
+                            <th className="px-2 py-2 font-medium">标识值</th>
+                            <th className="px-2 py-2 font-medium">来源</th>
+                            <th className="px-2 py-2 font-medium">最后更新</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -280,10 +280,10 @@ export function AssetCategoryView({
                               data-testid={`asset-category-row-${item.id}`}
                               className="cursor-pointer border-t border-border/50 align-top outline-none hover:bg-accent/50 focus-visible:bg-accent/60"
                             >
-                              <td className="px-2 py-1.5 whitespace-nowrap">
+                              <td className="px-2 py-2 whitespace-nowrap">
                                 <AssetTypeBadge kind={item.kind} />
                               </td>
-                              <td className="max-w-[260px] px-2 py-1.5">
+                              <td className="max-w-[260px] px-2 py-2">
                                 <span className="block truncate font-mono text-foreground" title={item.value}>
                                   {item.value}
                                 </span>
@@ -294,14 +294,14 @@ export function AssetCategoryView({
                                   {isOutOfScopeAsset(item) ? (
                                     <Badge
                                       variant="outline"
-                                      className="border-dashed px-1.5 py-0 text-2xs font-normal text-muted-foreground"
+                                      className="border-dashed px-2 py-0 text-2xs font-normal text-muted-foreground"
                                     >
                                       已不在范围内
                                     </Badge>
                                   ) : null}
                                 </span>
                               </td>
-                              <td className="max-w-[180px] px-2 py-1.5">
+                              <td className="max-w-[180px] px-2 py-2">
                                 <span
                                   className="block truncate text-muted-foreground"
                                   title={item.sources.map((s) => assetSourceLabel(s.source)).join("、")}
@@ -311,7 +311,7 @@ export function AssetCategoryView({
                                     : "—"}
                                 </span>
                               </td>
-                              <td className="px-2 py-1.5 font-mono whitespace-nowrap text-muted-foreground">
+                              <td className="px-2 py-2 font-mono whitespace-nowrap text-muted-foreground">
                                 {item.last_seen ? formatDateTime(item.last_seen) : "—"}
                               </td>
                             </tr>

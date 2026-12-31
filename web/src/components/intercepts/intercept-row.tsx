@@ -64,12 +64,12 @@ export function InterceptRow({
       >
         <ChevronRight
           className={cn(
-            "mt-0.5 size-icon shrink-0 text-muted-foreground transition-transform",
+            "size-icon shrink-0 icon-first-line text-muted-foreground transition-transform",
             expanded && "rotate-90",
           )}
           aria-hidden="true"
         />
-        <div className="min-w-0 flex-1 space-y-1.5">
+        <div className="min-w-0 flex-1 space-y-2">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <span
               className="font-mono text-2xs whitespace-nowrap text-muted-foreground"
@@ -79,7 +79,7 @@ export function InterceptRow({
             </span>
             <Badge
               variant="outline"
-              className={cn("shrink-0 px-1.5 py-0 text-2xs font-normal", LEVEL_BADGE_CLASSES[item.level])}
+              className={cn("shrink-0 px-2 py-0 text-2xs font-normal", LEVEL_BADGE_CLASSES[item.level])}
               data-testid={`intercept-level-${item.id}`}
               data-level={item.level}
             >
@@ -87,14 +87,14 @@ export function InterceptRow({
             </Badge>
             <Badge
               variant="outline"
-              className="shrink-0 border-border/60 bg-background/60 px-1.5 py-0 text-2xs font-normal text-muted-foreground"
+              className="shrink-0 border-border/60 bg-background/60 px-2 py-0 text-2xs font-normal text-muted-foreground"
               data-testid={`intercept-category-${item.id}`}
             >
               {interceptCategoryLabel(item.category)}
             </Badge>
             <Badge
               variant="outline"
-              className={cn("shrink-0 px-1.5 py-0 text-2xs font-medium", OUTCOME_BADGE_CLASSES[item.outcome])}
+              className={cn("shrink-0 px-2 py-0 text-2xs font-medium", OUTCOME_BADGE_CLASSES[item.outcome])}
               data-testid={`intercept-outcome-${item.id}`}
               data-outcome={item.outcome}
             >
@@ -103,7 +103,7 @@ export function InterceptRow({
             {item.reused ? (
               <Badge
                 variant="outline"
-                className="shrink-0 border-emerald-500/30 bg-emerald-500/5 px-1.5 py-0 text-2xs font-normal text-emerald-700 dark:text-emerald-300"
+                className="shrink-0 border-emerald-500/30 bg-emerald-500/5 px-2 py-0 text-2xs font-normal text-emerald-700 dark:text-emerald-300"
                 data-testid={`intercept-reused-${item.id}`}
                 title="沿用本会话之前的允许，不再弹出确认卡片"
               >
@@ -139,7 +139,7 @@ export function InterceptRow({
               <dt className="text-muted-foreground">完整操作内容</dt>
               <dd className="min-w-0">
                 <pre
-                  className="scrollbar-thin max-h-80 overflow-auto rounded-sm bg-background/60 px-2.5 py-2 font-mono text-2xs leading-relaxed break-words whitespace-pre-wrap text-foreground"
+                  className="scrollbar-thin max-h-80 overflow-auto rounded-sm bg-background/60 px-3 py-2 font-mono text-2xs leading-relaxed break-words whitespace-pre-wrap text-foreground"
                   data-testid={`intercept-full-operation-${item.id}`}
                 >
                   {formatInterceptOperation(item.operation, true)}
@@ -147,7 +147,7 @@ export function InterceptRow({
               </dd>
             </div>
             {details.map((field) => (
-              <div key={field.label} className="min-w-0 space-y-0.5">
+              <div key={field.label} className="min-w-0 space-y-1">
                 <dt className="text-muted-foreground">{field.label}</dt>
                 <dd
                   className={cn(

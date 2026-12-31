@@ -28,7 +28,7 @@ export function InterceptsPageHeader({
       badge={
         <Badge
           variant="outline"
-          className="gap-1.5 font-normal text-muted-foreground"
+          className="gap-2 font-normal text-muted-foreground"
           data-testid="intercepts-stream-status"
           data-state={streamState}
           title="收到危险操作拦截或审批事件时自动刷新列表与统计"

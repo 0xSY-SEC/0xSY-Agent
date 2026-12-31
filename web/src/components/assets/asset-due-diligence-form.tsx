@@ -151,7 +151,7 @@ export function DueDiligenceForm({ projectId, sessionId, providerStatus, onStart
       </div>
 
       <div className="grid gap-3 sm:grid-cols-2">
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           <Label htmlFor="asset-dd-entid" className="text-xs">
             企业标识（entid，可选）
           </Label>
@@ -175,7 +175,7 @@ export function DueDiligenceForm({ projectId, sessionId, providerStatus, onStart
             </p>
           )}
         </div>
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           <Label htmlFor="asset-dd-max-queries" className="text-xs">
             最大查询次数
           </Label>

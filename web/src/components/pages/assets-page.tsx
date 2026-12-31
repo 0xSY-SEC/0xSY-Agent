@@ -48,7 +48,7 @@ export function AssetsPage() {
               </EmptyDescription>
             </EmptyHeader>
             <EmptyContent className="items-center">
-              <Button asChild size="sm" className="h-control gap-1.5">
+              <Button asChild size="sm" className="h-control gap-2">
                 <AppLink href="/projects" data-testid="assets-go-projects">
                   前往项目管理
                 </AppLink>

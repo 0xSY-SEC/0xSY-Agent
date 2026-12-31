@@ -1161,7 +1161,7 @@ export function TopologyPanel({
           <fieldset
             aria-label="拓扑视图模式"
             data-testid="topology-view-mode"
-            className="m-0 inline-flex h-control-sm min-w-0 shrink-0 items-center rounded-sm border bg-muted/30 p-0.5"
+            className="m-0 inline-flex h-control-sm min-w-0 shrink-0 items-center rounded-sm border bg-muted/30 p-1"
           >
             {TOPOLOGY_VIEW_MODES.map((mode) => {
               const active = viewMode === mode;

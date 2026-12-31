@@ -39,7 +39,7 @@ export interface AssetDetailSheetProps {
 
 function MetaRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="min-w-0 space-y-0.5">
+    <div className="min-w-0 space-y-1">
       <dt className="text-2xs text-muted-foreground">{label}</dt>
       <dd className="min-w-0 break-all text-xs text-foreground">{children}</dd>
     </div>
@@ -194,7 +194,7 @@ export function AssetDetailSheet({
                     {isOutOfScopeAsset(detail) ? (
                       <Badge
                         variant="outline"
-                        className="border-amber-500/30 bg-amber-500/10 px-1.5 py-0 text-2xs font-normal text-amber-800 dark:text-amber-200"
+                        className="border-amber-500/30 bg-amber-500/10 px-2 py-0 text-2xs font-normal text-amber-800 dark:text-amber-200"
                         data-testid="asset-detail-out-of-scope"
                         title="该资产来自项目范围，但已不在项目当前授权范围内"
                       >

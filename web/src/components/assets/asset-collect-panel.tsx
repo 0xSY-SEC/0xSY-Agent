@@ -146,7 +146,7 @@ export function AssetCollectPanel({ projectId, sessionId, providerStatus, onTask
                 onClick={() => setMode(kind)}
                 data-testid={`asset-task-tab-${kind}`}
                 className={cn(
-                  "inline-flex h-control-sm items-center rounded-sm px-2.5 text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                  "inline-flex h-control-sm items-center rounded-sm px-3 text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
                   active
                     ? "bg-background font-medium text-foreground shadow-xs"
                     : "text-muted-foreground hover:bg-background/60 hover:text-foreground",

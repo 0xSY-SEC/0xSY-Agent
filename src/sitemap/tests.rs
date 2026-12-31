@@ -351,20 +351,30 @@ fn non_tokio_store_origin_ownership_and_third_party_and_assets() {
     feed_detail(&store, &traffic, s2);
 
     let summaries = store.site_summaries(None, None, None);
-    assert_eq!(summaries.len(), 1, "both scripts belong to page origin site");
-    assert_eq!(summaries[0].origin, "https://target.com");
-    assert_eq!(summaries[0].browser_instance_key, "inst-1");
-    assert_eq!(summaries[0].pages, 1);
-    assert_eq!(summaries[0].scripts, 2);
+    assert_eq!(summaries.len(), 2, "page site + actual endpoint origin site");
+    let target = summaries
+        .iter()
+        .find(|s| s.origin == "https://target.com")
+        .expect("page site present");
+    let api_site = summaries
+        .iter()
+        .find(|s| s.origin == "https://api.other.com")
+        .expect("api.other.com endpoint site present");
+    assert_eq!(target.browser_instance_key, "inst-1");
+    assert_eq!(target.pages, 1);
+    assert_eq!(target.scripts, 2, "scripts stay attached to the page origin site");
+    assert_eq!(target.endpoints, 4, "document path + relative paths from both scripts");
+    assert_eq!(api_site.endpoints, 1, "/v1/ping belongs to api.other.com");
+    assert_eq!(api_site.pages, 0);
 
-    let site_key = &summaries[0].site_key;
+    let site_key = &target.site_key;
     let scripts = store.site_scripts_snapshot(site_key);
     let cdn = scripts.iter().find(|s| s.script_url.contains("cdn.other.com")).unwrap();
     assert_eq!(cdn.site_origin, "https://target.com");
     assert!(cdn.third_party);
     assert_eq!(cdn.filename, "app.js");
     assert_eq!(cdn.sourcemap.as_deref(), Some("app.js.map"));
-    assert_eq!(cdn.extracted_count, 3, "non-asset distinct paths");
+    assert_eq!(cdn.extracted_count, 2, "same-site non-asset paths only");
     assert_eq!(cdn.asset_count, 1, "logo.png asset");
 
     let sub = scripts.iter().find(|s| s.script_url.contains("static.target.com")).unwrap();
@@ -377,19 +387,30 @@ fn non_tokio_store_origin_ownership_and_third_party_and_assets() {
     let paths: BTreeSet<&str> = nodes.iter().map(|n| n["path"].as_str().unwrap()).collect();
     assert!(paths.contains("/api/v1/user/list"));
     assert!(paths.contains("/api/v1/user/{param}"));
-    assert!(paths.contains("/v1/ping"));
     assert!(paths.contains("/api/v2/selfsub"));
+    assert!(!paths.contains("/v1/ping"), "cross-origin path must not be mixed into page site");
     assert!(!paths.contains("/static/logo.png"));
 
     for n in nodes {
         assert_sitemap_node_shape(n);
     }
-    let ping = nodes.iter().find(|n| n["path"] == "/v1/ping").unwrap();
-    assert_eq!(ping["endpoint"]["cross_origin"], true);
-    assert_eq!(ping["url"], "https://api.other.com/v1/ping");
     let tmpl = nodes.iter().find(|n| n["path"] == "/api/v1/user/{param}").unwrap();
     assert_eq!(tmpl["endpoint"]["param_hints"], json!(["userId"]));
     assert_eq!(tmpl["endpoint"]["methods"], json!(["POST"]));
+
+    let api_ch = store.children_json(Some(&pool), &children_params("site", "inst-1", "api.other.com")).unwrap();
+    let api_nodes = api_ch["nodes"].as_array().unwrap();
+    assert_eq!(api_ch["total"], 1, "cross-origin path lives under its real origin site: {api_ch}");
+    let ping = &api_nodes[0];
+    assert_sitemap_node_shape(ping);
+    assert_eq!(ping["path"], "/v1/ping");
+    assert_eq!(ping["url"], "https://api.other.com/v1/ping");
+    assert_eq!(ping["endpoint"]["cross_origin"], false);
+    let det = store.detail_json(&traffic, ping["id"].as_str().unwrap()).unwrap();
+    assert_eq!(det["resolved_url"], "https://api.other.com/v1/ping");
+    assert!(det["sources"].as_array().unwrap().iter().any(|s| {
+        s["script_url"].as_str().unwrap_or("").contains("cdn.other.com/static/app.js")
+    }));
 
     // Include assets via include_assets=true.
     let mut p2 = children_params("site", "inst-1", "target.com");
@@ -600,21 +621,493 @@ fn script_without_tab_uses_instance_doc_origin_and_base64_body() {
     let sid = traffic_id_of(&traffic, "js-b64");
     feed_detail(&store, &traffic, sid);
 
-    let summaries = store.site_summaries(None, None, None);
-    assert_eq!(summaries.len(), 1, "script without tab attributed via instance page origin");
-    assert_eq!(summaries[0].origin, "https://site-b.test");
-    assert_eq!(summaries[0].scripts, 1);
-    assert_eq!(summaries[0].third_party_scripts, 1, "cdnjs.cloudflare.com marked third-party");
-    let eps = store.site_endpoints_snapshot(&summaries[0].site_key);
-    assert!(eps.iter().any(|e| e.path == "/api/base64-ok"));
-
-    // Cross-origin XHR on tabB -> endpoint grouped under page site with cross_origin target.
+    // Cross-origin XHR on tabB -> endpoint belongs to its real origin site, not the page site.
     let xr = ingest_traffic(&traffic, "x1", "GET", "https://api-other.test/v2/items", "XHR", "application/json", 200, "[]", doc_tag, 1200);
     feed_detail(&store, &traffic, xr);
-    let eps2 = store.site_endpoints_snapshot(&summaries[0].site_key);
+    let summaries2 = store.site_summaries(None, None, None);
+    assert_eq!(summaries2.len(), 2, "site-b.test + api-other.test");
+    let site_b = summaries2.iter().find(|s| s.origin == "https://site-b.test").unwrap();
+    assert_eq!(site_b.scripts, 1);
+    assert_eq!(site_b.third_party_scripts, 1, "cdnjs.cloudflare.com marked third-party");
+    let eps = store.site_endpoints_snapshot(&site_b.site_key);
+    assert!(eps.iter().any(|e| e.path == "/api/base64-ok"));
+    assert!(!eps.iter().any(|e| e.path == "/v2/items"), "cross-origin XHR not mixed into page site");
+
+    let api_site = summaries2.iter().find(|s| s.origin == "https://api-other.test").unwrap();
+    let eps2 = store.site_endpoints_snapshot(&api_site.site_key);
     let cross = eps2.iter().find(|e| e.path == "/v2/items").unwrap();
     assert_eq!(cross.resolved_origin, "https://api-other.test");
-    assert_eq!(cross.site_origin, "https://site-b.test");
+    assert_eq!(cross.site_origin, "https://api-other.test");
+    let pool = in_mem_pool(&traffic);
+    let api_ch = store.children_json(Some(&pool), &children_params("site", "instB", "api-other.test")).unwrap();
+    assert_eq!(api_ch["total"], 1);
+    assert_eq!(api_ch["nodes"][0]["endpoint"]["cross_origin"], false);
+}
+
+#[test]
+fn cross_site_scripts_and_paths_never_mix_into_wrong_site_tree() {
+    let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+    let store = mem_store(&traffic);
+    let admin_tag = Tag { sid: Some("s1"), inst: Some("inst-mix"), tab: Some("tab-admin"), owner: Some("main") };
+    let ry_tag = Tag { sid: Some("s1"), inst: Some("inst-mix"), tab: Some("tab-ry"), owner: Some("main") };
+    let no_tab = Tag { sid: Some("s1"), inst: Some("inst-mix"), tab: None, owner: Some("main") };
+
+    let doc_admin = ingest_traffic(
+        &traffic,
+        "mix-doc-admin",
+        "GET",
+        "https://admin.google.com/ac/home",
+        "Document",
+        "text/html",
+        200,
+        "<html></html>",
+        admin_tag,
+        1000,
+    );
+    feed_detail(&store, &traffic, doc_admin);
+    let doc_ry = ingest_traffic(
+        &traffic,
+        "mix-doc-ry",
+        "GET",
+        "https://my.1password.com/",
+        "Document",
+        "text/html",
+        200,
+        "<html></html>",
+        ry_tag,
+        2000,
+    );
+    feed_detail(&store, &traffic, doc_ry);
+
+    // Admin script captured without a tab id after the other site was visited: it must stay
+    // with its own already-visited site, not attach to the instance's latest page.
+    let admin_js = "fetch('/ac/groups'); fetch('/addons'); axios.get('https://admin.google.com/ac/groups'); fetch('https://mail.google.com/mail/u/0');";
+    let admin_script = ingest_traffic(
+        &traffic,
+        "mix-js-admin",
+        "GET",
+        "https://admin.google.com/ac/unlocked-9803e058850d10b5f1cf.min.js",
+        "Script",
+        "application/javascript",
+        200,
+        admin_js,
+        no_tab,
+        2500,
+    );
+    feed_detail(&store, &traffic, admin_script);
+
+    // Page script on the ry site: relative paths stay on ry; absolute URLs go to their own
+    // origin sites instead of being mixed into the page site.
+    let ry_js = "fetch('/api/ry/own'); fetch('https://admin.google.com/ac/groups'); fetch('https://cdn.example.net/vendor/thing');";
+    let ry_script = ingest_traffic(
+        &traffic,
+        "mix-js-ry",
+        "GET",
+        "https://my.1password.com/static/app.js",
+        "Script",
+        "application/javascript",
+        200,
+        ry_js,
+        ry_tag,
+        2600,
+    );
+    feed_detail(&store, &traffic, ry_script);
+
+    let pool = in_mem_pool(&traffic);
+    let summaries = store.site_summaries(None, None, None);
+    let origins: BTreeSet<&str> = summaries.iter().map(|s| s.origin.as_str()).collect();
+    for want in [
+        "https://admin.google.com",
+        "https://my.1password.com",
+        "https://cdn.example.net",
+        "https://mail.google.com",
+    ] {
+        assert!(origins.contains(want), "missing site {want}: {origins:?}");
+    }
+
+    let admin = summaries.iter().find(|s| s.origin == "https://admin.google.com").unwrap();
+    let ry = summaries.iter().find(|s| s.origin == "https://my.1password.com").unwrap();
+    assert_eq!(admin.pages, 1);
+    assert_eq!(ry.pages, 1);
+    assert_eq!(admin.scripts, 1, "admin bundle stays under admin.google.com");
+    assert_eq!(ry.scripts, 1, "only ry's own script stays under ry site");
+    let admin_scripts = store.site_scripts_snapshot(&admin.site_key);
+    assert!(admin_scripts[0].script_url.contains("unlocked-9803e058850d10b5f1cf.min.js"));
+    let ry_scripts = store.site_scripts_snapshot(&ry.site_key);
+    assert!(ry_scripts.iter().all(|s| s.script_url.contains("my.1password.com")));
+
+    let children_paths = |site: &str| -> BTreeSet<String> {
+        let ch = store
+            .children_json(Some(&pool), &children_params("site", "inst-mix", site))
+            .unwrap();
+        ch["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let admin_paths = children_paths("https://admin.google.com");
+    assert!(admin_paths.contains("/ac/groups"), "{admin_paths:?}");
+    assert!(admin_paths.contains("/addons"), "{admin_paths:?}");
+    let ry_paths = children_paths("https://my.1password.com");
+    assert!(ry_paths.contains("/api/ry/own"), "{ry_paths:?}");
+    assert!(!ry_paths.contains("/ac/groups"), "ry tree contains admin path: {ry_paths:?}");
+    assert!(!ry_paths.contains("/addons"), "ry tree contains admin path: {ry_paths:?}");
+    assert!(!ry_paths.contains("/vendor/thing"), "ry tree contains cdn path: {ry_paths:?}");
+    assert!(!admin_paths.contains("/api/ry/own"));
+
+    // Directory tree view on ry must not contain admin/google directories either.
+    let mut tp = tree_params("inst-mix", "https://my.1password.com");
+    tp.flat = true;
+    tp.limit = 500;
+    let tr = store.tree_json(Some(&pool), &tp).unwrap();
+    let tree_paths: BTreeSet<String> = tr["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!tree_paths.iter().any(|p| p.starts_with("/ac") || p.starts_with("/addons")), "{tree_paths:?}");
+
+    // Endpoint detail under admin.google.com resolves to the real site as parent and keeps
+    // the JS snippet provenance from the unlocked bundle.
+    let admin_ch = store
+        .children_json(Some(&pool), &children_params("site", "inst-mix", "https://admin.google.com"))
+        .unwrap();
+    let groups = admin_ch["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["path"] == "/ac/groups")
+        .unwrap();
+    assert_eq!(groups["url"], "https://admin.google.com/ac/groups");
+    assert_eq!(groups["endpoint"]["cross_origin"], false);
+    let det = store.detail_json(&traffic, groups["id"].as_str().unwrap()).unwrap();
+    assert_eq!(det["resolved_url"], "https://admin.google.com/ac/groups");
+    assert!(det["sources"].as_array().unwrap().iter().any(|s| {
+        s["script_url"].as_str().unwrap_or("").contains("unlocked-9803e058850d10b5f1cf.min.js")
+    }));
+    let parent = store.detail_json(&traffic, det["node"]["parent_id"].as_str().unwrap()).unwrap();
+    assert_eq!(parent["node"]["kind"], "site");
+    assert_eq!(parent["node"]["url"], "https://admin.google.com");
+}
+
+#[test]
+fn script_attribution_uses_preceding_doc_time_when_ingested_out_of_order() {
+    let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+    let store = mem_store(&traffic);
+    let tag = Tag { sid: Some("s1"), inst: Some("inst-ooo"), tab: Some("t1"), owner: None };
+    let doc_admin = ingest_traffic(
+        &traffic,
+        "ooo-doc-admin",
+        "GET",
+        "https://admin.google.com/home",
+        "Document",
+        "text/html",
+        200,
+        "<html></html>",
+        tag,
+        1000,
+    );
+    let script_admin = ingest_traffic(
+        &traffic,
+        "ooo-js-admin",
+        "GET",
+        "https://admin.google.com/ac/app.js",
+        "Script",
+        "application/javascript",
+        200,
+        "fetch('/ac/groups');",
+        tag,
+        1100,
+    );
+    let doc_ry = ingest_traffic(
+        &traffic,
+        "ooo-doc-ry",
+        "GET",
+        "https://ry.example.test/",
+        "Document",
+        "text/html",
+        200,
+        "<html></html>",
+        tag,
+        2000,
+    );
+    feed_detail(&store, &traffic, doc_admin);
+    // Later site document ingested before the earlier script (e.g. concurrent/backfill order).
+    feed_detail(&store, &traffic, doc_ry);
+    feed_detail(&store, &traffic, script_admin);
+
+    let summaries = store.site_summaries(None, None, None);
+    let admin = summaries.iter().find(|s| s.origin == "https://admin.google.com").unwrap();
+    let ry = summaries.iter().find(|s| s.origin == "https://ry.example.test").unwrap();
+    assert_eq!(admin.scripts, 1, "script attributed to preceding tab document origin");
+    assert_eq!(ry.scripts, 0, "later document site must not steal earlier script");
+    let ry_eps = store.site_endpoints_snapshot(&ry.site_key);
+    assert!(!ry_eps.iter().any(|e| e.path == "/ac/groups"));
+    let admin_eps = store.site_endpoints_snapshot(&admin.site_key);
+    assert!(admin_eps.iter().any(|e| e.path == "/ac/groups"));
+}
+
+#[test]
+fn cross_site_endpoint_ownership_survives_reextract_clear_and_project_scope() {
+    let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+    let store = mem_store(&traffic);
+    let tag = Tag { sid: Some("s1"), inst: Some("inst-x"), tab: Some("t"), owner: Some("main") };
+    let doc = ingest_traffic_project(
+        &traffic,
+        "x-doc",
+        "GET",
+        "https://page.test/home",
+        "Document",
+        "text/html",
+        200,
+        "<html></html>",
+        tag,
+        1000,
+        Some("proj-x"),
+    );
+    feed_detail(&store, &traffic, doc);
+    let js_v1 = "fetch('/api/local'); fetch('https://other.test/o/one');";
+    let s1 = ingest_traffic_project(
+        &traffic,
+        "x-js1",
+        "GET",
+        "https://page.test/app.js",
+        "Script",
+        "application/javascript",
+        200,
+        js_v1,
+        tag,
+        1100,
+        Some("proj-x"),
+    );
+    feed_detail(&store, &traffic, s1);
+
+    let pool = in_mem_pool(&traffic);
+    let summaries = store.site_summaries(None, None, None);
+    let page = summaries.iter().find(|s| s.origin == "https://page.test").unwrap();
+    let other = summaries.iter().find(|s| s.origin == "https://other.test").unwrap();
+    assert_eq!(page.scripts, 1);
+    assert_eq!(other.endpoints, 1, "/o/one belongs to other.test");
+    assert_eq!(
+        store.site_summaries_filtered(None, None, None, Some("proj-x")).len(),
+        2,
+        "target origin site carries the page's project ownership"
+    );
+    assert!(store.site_summaries_filtered(None, None, None, Some("proj-y")).is_empty());
+    let page_scripts = store.site_scripts_snapshot(&page.site_key);
+    assert_eq!(page_scripts[0].extracted_count, 1, "script counts same-site endpoints only");
+
+    // Script children view must not list the cross-site endpoint either.
+    let mut sp = children_params("script", "inst-x", "https://page.test");
+    sp.script = Some(page_scripts[0].node_id.clone());
+    let script_ch = store.children_json(Some(&pool), &sp).unwrap();
+    let script_paths: BTreeSet<&str> = script_ch["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["path"].as_str().unwrap())
+        .collect();
+    assert!(script_paths.contains("/api/local"));
+    assert!(!script_paths.contains("/o/one"), "{script_paths:?}");
+
+    // Cross-site endpoint retains snippet provenance pointing at the originating script.
+    let other_ch = store
+        .children_json(Some(&pool), &children_params("site", "inst-x", "https://other.test"))
+        .unwrap();
+    let ep_node_id = other_ch["nodes"][0]["id"].as_str().unwrap();
+    let det = store.detail_json(&traffic, ep_node_id).unwrap();
+    assert_eq!(det["resolved_url"], "https://other.test/o/one");
+    assert!(det["sources"].as_array().unwrap().iter().any(|s| {
+        s["script_url"].as_str().unwrap_or("") == "https://page.test/app.js"
+    }));
+
+    // Clearing only the target origin site removes its endpoint and strips the stale owned key
+    // from the page script, while leaving page.test content intact.
+    let cleared_other = store.clear(Some("inst-x"), Some("https://other.test"));
+    assert!(cleared_other > 0);
+    let after_clear = store.site_summaries(None, None, None);
+    assert_eq!(after_clear.len(), 1);
+    assert_eq!(after_clear[0].origin, "https://page.test");
+    let page_scripts2 = store.site_scripts_snapshot(&page.site_key);
+    assert!(page_scripts2[0]
+        .owned_ep_keys
+        .iter()
+        .all(|k| !k.contains("other.test")));
+    assert_eq!(page_scripts2[0].extracted_count, 1);
+    assert!(store
+        .site_endpoints_snapshot(&page.site_key)
+        .iter()
+        .any(|e| e.path == "/api/local"));
+
+    // Re-extracting new script content re-adds fresh cross-site endpoints.
+    let js_v2 = "fetch('/api/local'); fetch('https://other.test/o/one'); fetch('https://other.test/o/two');";
+    let s2 = ingest_traffic_project(
+        &traffic,
+        "x-js2",
+        "GET",
+        "https://page.test/app.js",
+        "Script",
+        "application/javascript",
+        200,
+        js_v2,
+        tag,
+        1200,
+        Some("proj-x"),
+    );
+    feed_detail(&store, &traffic, s2);
+    let summaries2 = store.site_summaries(None, None, None);
+    let other2 = summaries2.iter().find(|s| s.origin == "https://other.test").unwrap();
+    assert_eq!(other2.endpoints, 2);
+    let page_now = summaries2.iter().find(|s| s.origin == "https://page.test").unwrap();
+    let page_scripts3 = store.site_scripts_snapshot(&page_now.site_key);
+    assert_eq!(page_scripts3[0].extracted_count, 1);
+
+    // Clearing the page site removes its script and therefore the JS-only endpoints it owned
+    // on other.test (which has no other owner/traffic).
+    let cleared_page = store.clear(Some("inst-x"), Some("https://page.test"));
+    assert!(cleared_page > 0);
+    assert!(store.site_summaries(None, None, None).is_empty(), "cross-site JS-only leftovers removed");
+}
+
+#[test]
+fn snapshot_load_moves_legacy_cross_origin_endpoint_to_real_origin_site() {
+    let dir = TempDir::new("sitemap-migrate-origin");
+    let traffic = Arc::new(TrafficStore::new(TrafficConfig::default()));
+    let mut cfg = SitemapConfig::default();
+    cfg.persist = true;
+    cfg.persist_dir = dir.path().join("snaps");
+    std::fs::create_dir_all(&cfg.persist_dir).unwrap();
+    let legacy = json!({
+        "version": 1,
+        "sites": [{
+            "browser_instance_key": "inst-legacy",
+            "origin": "https://page.test",
+            "session_ids": ["s1"],
+            "project_ids": ["proj-x"],
+            "session_projects": { "s1": ["proj-x"] },
+            "owners": ["main"],
+            "page_paths": ["/home"],
+            "doc_count": 1,
+            "last_seen": 2000,
+            "first_seen": 1000,
+            "scripts": [{
+                "script_key": "https://page.test\nhttps://page.test/app.js",
+                "node_id": "js_legacy",
+                "script_url": "https://page.test/app.js",
+                "filename": "app.js",
+                "site_origin": "https://page.test",
+                "browser_instance_key": "inst-legacy",
+                "traffic_id": 7,
+                "size_bytes": 100,
+                "body_sha256": "abc",
+                "truncated": false,
+                "status": 200,
+                "third_party": false,
+                "sourcemap": null,
+                "extracted_count": 2,
+                "asset_count": 0,
+                "last_seen": 1500,
+                "first_seen": 1500,
+                "owners": ["main"],
+                "session_ids": ["s1"],
+                "owned_ep_keys": ["https://page.test/api/local", "https://other.test/o/cross"]
+            }],
+            "endpoints": [{
+                "key": "https://page.test/api/local",
+                "node_id": "ep_local",
+                "site_origin": "https://page.test",
+                "browser_instance_key": "inst-legacy",
+                "resolved_origin": "https://page.test",
+                "path": "/api/local",
+                "resolved_url": "https://page.test/api/local",
+                "from_js": true,
+                "confidence": "callsite",
+                "last_seen": 1500,
+                "first_seen": 1500,
+                "js_set": ["js_legacy"],
+                "snippets": [{
+                    "script_node_id": "js_legacy",
+                    "script_url": "https://page.test/app.js",
+                    "snippet": "fetch('/api/local')",
+                    "line": 1,
+                    "column": 1,
+                    "offset": 0,
+                    "inferred_method": null
+                }]
+            }, {
+                "key": "https://other.test/o/cross",
+                "node_id": "ep_cross_legacy",
+                "site_origin": "https://page.test",
+                "browser_instance_key": "inst-legacy",
+                "resolved_origin": "https://other.test",
+                "path": "/o/cross",
+                "resolved_url": "https://other.test/o/cross",
+                "from_js": true,
+                "confidence": "callsite",
+                "last_seen": 1500,
+                "first_seen": 1500,
+                "js_set": ["js_legacy"],
+                "snippets": [{
+                    "script_node_id": "js_legacy",
+                    "script_url": "https://page.test/app.js",
+                    "snippet": "fetch('https://other.test/o/cross')",
+                    "line": 1,
+                    "column": 1,
+                    "offset": 0,
+                    "inferred_method": null
+                }]
+            }]
+        }]
+    });
+    std::fs::write(
+        cfg.persist_dir.join("0123456789abcdef.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+
+    let store = SiteMapStore::new(cfg.clone(), traffic.clone());
+    let summaries = store.site_summaries(None, None, None);
+    let origins: BTreeSet<&str> = summaries.iter().map(|s| s.origin.as_str()).collect();
+    assert!(origins.contains("https://page.test"), "{origins:?}");
+    assert!(origins.contains("https://other.test"), "{origins:?}");
+    let page = summaries.iter().find(|s| s.origin == "https://page.test").unwrap();
+    let other = summaries.iter().find(|s| s.origin == "https://other.test").unwrap();
+    let page_eps = store.site_endpoints_snapshot(&page.site_key);
+    assert!(page_eps.iter().any(|e| e.path == "/api/local"));
+    assert!(!page_eps.iter().any(|e| e.path == "/o/cross"), "legacy cross endpoint moved out");
+    let other_eps = store.site_endpoints_snapshot(&other.site_key);
+    assert_eq!(other_eps.len(), 1);
+    assert_eq!(other_eps[0].site_origin, "https://other.test");
+    let page_scripts = store.site_scripts_snapshot(&page.site_key);
+    assert_eq!(page_scripts[0].extracted_count, 1, "count recalculated for same-site endpoints");
+    assert_eq!(page_scripts[0].asset_count, 0);
+
+    // Project/session ownership carried over to the migrated target site.
+    let proj_x = store.site_summaries_filtered(None, None, None, Some("proj-x"));
+    assert_eq!(proj_x.len(), 2);
+    assert!(store.site_summaries_filtered(None, None, None, Some("proj-y")).is_empty());
+    let pool = in_mem_pool(&traffic);
+    let other_ch = store
+        .children_json(Some(&pool), &children_params("site", "inst-legacy", "https://other.test"))
+        .unwrap();
+    assert_eq!(other_ch["total"], 1);
+    let det = store.detail_json(&traffic, other_ch["nodes"][0]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(det["resolved_url"], "https://other.test/o/cross");
+    assert_eq!(det["node"]["endpoint"]["cross_origin"], false);
+    assert_eq!(det["sources"][0]["script_url"], "https://page.test/app.js");
+
+    // Idempotent after persisting/reloading the migrated layout.
+    store.persist_now();
+    let reloaded = SiteMapStore::new(cfg, traffic);
+    assert_eq!(reloaded.site_summaries(None, None, None).len(), 2);
+    let other2 = reloaded.site_summaries(None, None, None)
+        .into_iter()
+        .find(|s| s.origin == "https://other.test")
+        .unwrap();
+    assert_eq!(reloaded.site_endpoints_snapshot(&other2.site_key).len(), 1);
 }
 
 #[test]

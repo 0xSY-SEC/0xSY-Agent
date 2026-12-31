@@ -59,6 +59,10 @@ fn site_node_id(inst_key: &str, origin: &str) -> String {
     format!("st_{}", hash16_hex(&site_map_key(inst_key, origin)))
 }
 
+fn endpoint_node_id(site_node_id: &str, ep_key: &str) -> String {
+    format!("ep_{}", hash16_hex(&format!("{site_node_id}\n{ep_key}")))
+}
+
 fn conf_rank(c: &str) -> u8 {
     match c {
         "traffic" => 4,
@@ -148,7 +152,7 @@ impl EndpointRecord {
         time: u64,
     ) -> Self {
         let key = format!("{resolved_origin}{path}");
-        let node_id = format!("ep_{}", hash16_hex(&format!("{site_node_id}\n{key}")));
+        let node_id = endpoint_node_id(site_node_id, &key);
         Self {
             key,
             node_id,
@@ -199,6 +203,78 @@ impl EndpointRecord {
                 break;
             }
             self.query_keys.insert(k);
+        }
+    }
+}
+
+fn merge_endpoint_into(dst: &mut EndpointRecord, src: EndpointRecord) {
+    let dst_had_traffic = dst.from_traffic;
+    dst.from_js |= src.from_js;
+    dst.from_traffic |= src.from_traffic;
+    dst.asset |= src.asset;
+    dst.origin_guessed |= src.origin_guessed;
+    dst.methods.extend(src.methods);
+    dst.query_keys.extend(src.query_keys);
+    dst.statuses.extend(src.statuses);
+    if src.last_status.is_some()
+        && (dst.last_status.is_none() || src.last_seen >= dst.last_seen)
+    {
+        dst.last_status = src.last_status;
+    }
+    dst.last_seen = dst.last_seen.max(src.last_seen);
+    if dst.first_seen == 0 {
+        dst.first_seen = src.first_seen;
+    } else if src.first_seen > 0 {
+        dst.first_seen = dst.first_seen.min(src.first_seen);
+    }
+    if src.from_traffic && !dst_had_traffic {
+        dst.confidence = "traffic".to_string();
+    } else if !dst.from_traffic && conf_rank(&src.confidence) > conf_rank(&dst.confidence) {
+        dst.confidence = src.confidence;
+    }
+    if dst.inferred_method.is_none() {
+        dst.inferred_method = src.inferred_method;
+    }
+    for h in src.param_hints {
+        if dst.param_hints.len() >= MAX_PARAM_HINTS {
+            break;
+        }
+        if !dst.param_hints.contains(&h) {
+            dst.param_hints.push(h);
+        }
+    }
+    for s in src.raw_samples {
+        if dst.raw_samples.len() >= MAX_RAW_SAMPLES {
+            break;
+        }
+        if !dst.raw_samples.contains(&s) {
+            dst.raw_samples.push(s);
+        }
+    }
+    dst.js_set.extend(src.js_set);
+    for id in src.traffic_ids {
+        if !dst.traffic_ids.contains(&id) {
+            dst.traffic_ids.push(id);
+        }
+    }
+    if dst.traffic_ids.len() > MAX_TRAFFIC_IDS_PER_EP {
+        let excess = dst.traffic_ids.len() - MAX_TRAFFIC_IDS_PER_EP;
+        dst.traffic_ids.drain(0..excess);
+    }
+    dst.owners.extend(src.owners);
+    dst.session_ids.extend(src.session_ids);
+    for sn in src.snippets {
+        if dst.snippets.len() >= MAX_SNIPPETS {
+            break;
+        }
+        let dup = dst.snippets.iter().any(|x| {
+            x.script_node_id == sn.script_node_id
+                && x.script_url == sn.script_url
+                && x.line == sn.line
+                && x.column == sn.column
+        });
+        if !dup {
+            dst.snippets.push(sn);
         }
     }
 }
@@ -517,40 +593,289 @@ impl IndexInner {
         }
     }
 
-    fn remove_endpoint(&mut self, site_key: &str, ep_key: &str) {
-        let Self { sites, node_locs, .. } = self;
-        if let Some(site) = sites.get_mut(site_key) {
-            if let Some(ep) = site.endpoints.remove(ep_key) {
-                node_locs.remove(&ep.node_id);
-            }
-            site.endpoint_meta.remove(ep_key);
-            for s in site.scripts.values_mut() {
-                s.owned_ep_keys.remove(ep_key);
+    fn refresh_script_counts(&mut self, site_key: &str) {
+        if let Some(site) = self.sites.get_mut(site_key) {
+            let SiteData { scripts, endpoints, .. } = site;
+            for rec in scripts.values_mut() {
+                let mut non_asset = 0usize;
+                let mut asset = 0usize;
+                for k in &rec.owned_ep_keys {
+                    if let Some(ep) = endpoints.get(k) {
+                        if ep.asset {
+                            asset += 1;
+                        } else {
+                            non_asset += 1;
+                        }
+                    }
+                }
+                rec.extracted_count = non_asset;
+                rec.asset_count = asset;
             }
         }
     }
 
-    fn detach_script(&mut self, site_key: &str, script_key: &str) {
-        let Self { sites, node_locs, .. } = self;
-        let Some(site) = sites.get_mut(site_key) else { return };
-        let Some(script) = site.scripts.remove(script_key) else { return };
-        node_locs.remove(&script.node_id);
-        let mut to_remove = Vec::new();
-        for ep_key in &script.owned_ep_keys {
-            if let Some(ep) = site.endpoints.get_mut(ep_key) {
-                ep.js_set.remove(&script.node_id);
-                ep.from_js = !ep.js_set.is_empty();
-                ep.snippets.retain(|s| s.script_node_id != script.node_id);
-                if ep.js_set.is_empty() && !ep.from_traffic {
-                    to_remove.push((ep_key.clone(), ep.node_id.clone()));
+    fn refresh_script_counts_for_inst(&mut self, inst_key: &str) {
+        let keys: Vec<String> = self
+            .sites
+            .iter()
+            .filter(|(_, s)| s.browser_instance_key == inst_key)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for sk in keys {
+            self.refresh_script_counts(&sk);
+        }
+    }
+
+    fn remove_endpoint(&mut self, site_key: &str, ep_key: &str) {
+        let Some(inst_key) = self
+            .sites
+            .get(site_key)
+            .filter(|site| site.endpoints.contains_key(ep_key))
+            .map(|site| site.browser_instance_key.clone())
+        else {
+            return;
+        };
+        let removed_node = self.sites.get_mut(site_key).and_then(|site| {
+            let ep = site.endpoints.remove(ep_key)?;
+            site.endpoint_meta.remove(ep_key);
+            Some(ep.node_id)
+        });
+        if let Some(nid) = removed_node {
+            self.node_locs.remove(&nid);
+        }
+        let site_keys: Vec<String> = self
+            .sites
+            .iter()
+            .filter(|(_, s)| s.browser_instance_key == inst_key)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for sk in &site_keys {
+            if let Some(site) = self.sites.get_mut(sk) {
+                for rec in site.scripts.values_mut() {
+                    rec.owned_ep_keys.remove(ep_key);
                 }
             }
         }
-        for (ep_key, node_id) in to_remove {
-            site.endpoints.remove(&ep_key);
-            site.endpoint_meta.remove(&ep_key);
-            node_locs.remove(&node_id);
+        self.refresh_script_counts_for_inst(&inst_key);
+        let drop_site = self.sites.get(site_key).is_some_and(|s| {
+            s.endpoints.is_empty()
+                && s.scripts.is_empty()
+                && s.doc_count == 0
+                && s.page_paths.is_empty()
+        });
+        if drop_site && let Some(site) = self.sites.remove(site_key) {
+            self.node_locs.remove(&site.node_id);
         }
+    }
+
+    /// Remove `script_node_id`'s ownership from every endpoint it referenced (endpoints now
+    /// live in the site matching their `resolved_origin`, so a script can own endpoints in
+    /// several sites of the same browser instance). JS-only endpoints with no remaining owner
+    /// are removed; traffic-backed endpoints keep their metadata minus this script's snippet.
+    fn cleanup_script_endpoints(
+        &mut self,
+        inst_key: &str,
+        script_node_id: &str,
+        owned_ep_keys: &BTreeSet<String>,
+        also_snippet_node: Option<&str>,
+    ) {
+        if owned_ep_keys.is_empty() {
+            return;
+        }
+        let site_keys: Vec<String> = self
+            .sites
+            .iter()
+            .filter(|(_, s)| s.browser_instance_key == inst_key)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut to_remove: Vec<(String, String)> = Vec::new();
+        let mut touched: BTreeSet<String> = BTreeSet::new();
+        for sk in &site_keys {
+            let Some(site) = self.sites.get_mut(sk) else { continue };
+            for ep_key in owned_ep_keys {
+                let Some(ep) = site.endpoints.get_mut(ep_key) else { continue };
+                let had_owner = ep.js_set.remove(script_node_id);
+                let before_snips = ep.snippets.len();
+                ep.snippets.retain(|sn| {
+                    sn.script_node_id != script_node_id
+                        && also_snippet_node.is_none_or(|n| sn.script_node_id != n)
+                });
+                if had_owner || ep.snippets.len() != before_snips {
+                    touched.insert(sk.clone());
+                }
+                ep.from_js = !ep.js_set.is_empty();
+                if ep.js_set.is_empty() && !ep.from_traffic {
+                    to_remove.push((sk.clone(), ep_key.clone()));
+                }
+            }
+        }
+        for (sk, ek) in to_remove {
+            self.remove_endpoint(&sk, &ek);
+        }
+        for sk in touched {
+            self.refresh_script_counts(&sk);
+        }
+    }
+
+    fn detach_script(&mut self, site_key: &str, script_key: &str) {
+        let removed = self.sites.get_mut(site_key).and_then(|site| {
+            let script = site.scripts.remove(script_key)?;
+            Some((site.browser_instance_key.clone(), script))
+        });
+        let Some((inst_key, script)) = removed else { return };
+        self.node_locs.remove(&script.node_id);
+        self.cleanup_script_endpoints(&inst_key, &script.node_id, &script.owned_ep_keys, None);
+        self.refresh_script_counts_for_inst(&inst_key);
+    }
+
+    /// Remove an entire site and clean up all cross-site script/endpoint references so no
+    /// script keeps a dangling owned endpoint and no JS-only endpoint outside the removed site
+    /// survives without its owning script. Returns the removed site's endpoint + script count.
+    fn remove_site_and_cleanup(&mut self, site_key: &str) -> usize {
+        let Some(site) = self.sites.remove(site_key) else { return 0 };
+        let cleared = site.endpoints.len() + site.scripts.len();
+        self.node_locs.remove(&site.node_id);
+        let mut script_cleanups: Vec<(String, BTreeSet<String>)> = Vec::new();
+        for s in site.scripts.values() {
+            self.node_locs.remove(&s.node_id);
+            script_cleanups.push((s.node_id.clone(), s.owned_ep_keys.clone()));
+        }
+        let removed_ep_keys: Vec<String> = site.endpoints.keys().cloned().collect();
+        for e in site.endpoints.values() {
+            self.node_locs.remove(&e.node_id);
+        }
+        let inst_key = site.browser_instance_key.clone();
+        let remaining_site_keys: Vec<String> = self
+            .sites
+            .iter()
+            .filter(|(_, s)| s.browser_instance_key == inst_key)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for sk in &remaining_site_keys {
+            if let Some(s) = self.sites.get_mut(sk) {
+                for rec in s.scripts.values_mut() {
+                    for ek in &removed_ep_keys {
+                        rec.owned_ep_keys.remove(ek);
+                    }
+                }
+            }
+        }
+        for (node_id, owned) in script_cleanups {
+            self.cleanup_script_endpoints(&inst_key, &node_id, &owned, None);
+        }
+        self.refresh_script_counts_for_inst(&inst_key);
+        cleared
+    }
+
+    /// Migration for snapshots written before endpoints were grouped by their own
+    /// `resolved_origin`: move any cross-origin endpoint out of the page site into the site
+    /// matching its real origin, carrying observation ownership metadata over.
+    fn normalize_endpoint_sites(&mut self) -> bool {
+        let mut moved_any = false;
+        let site_keys: Vec<String> = self.sites.keys().cloned().collect();
+        for sk in site_keys {
+            let Some(site) = self.sites.get(&sk) else { continue };
+            let inst_key = site.browser_instance_key.clone();
+            let site_origin = site.origin.trim_end_matches('/').to_string();
+            let wrong_keys: Vec<String> = site
+                .endpoints
+                .iter()
+                .filter(|(_, e)| {
+                    let ro = e.resolved_origin.trim().trim_end_matches('/');
+                    !ro.is_empty() && ro != site_origin
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            if wrong_keys.is_empty() {
+                continue;
+            }
+            let src_session_ids = site.session_ids.clone();
+            let src_project_ids = site.project_ids.clone();
+            let src_session_projects = site.session_projects.clone();
+            let src_owners = site.owners.clone();
+            let src_last_seen = site.last_seen;
+            let src_first_seen = site.first_seen;
+            let mut removed: Vec<(String, EndpointRecord, Option<EndpointMeta>)> = Vec::new();
+            if let Some(site_mut) = self.sites.get_mut(&sk) {
+                for ek in &wrong_keys {
+                    if let Some(ep) = site_mut.endpoints.remove(ek) {
+                        let meta = site_mut.endpoint_meta.remove(ek);
+                        removed.push((ek.clone(), ep, meta));
+                    }
+                }
+            }
+            for (ek, mut ep, meta) in removed {
+                moved_any = true;
+                let ro = ep.resolved_origin.trim().trim_end_matches('/').to_string();
+                let target_sk = site_map_key(&inst_key, &ro);
+                if let Some(target) = self.sites.get_mut(&target_sk) {
+                    target.session_ids.extend(src_session_ids.iter().cloned());
+                    target.project_ids.extend(src_project_ids.iter().cloned());
+                    for (sid, ps) in &src_session_projects {
+                        target
+                            .session_projects
+                            .entry(sid.clone())
+                            .or_default()
+                            .extend(ps.iter().cloned());
+                    }
+                    target.owners.extend(src_owners.iter().cloned());
+                    target.last_seen = target.last_seen.max(src_last_seen).max(ep.last_seen);
+                    target.first_seen = target.first_seen.min(src_first_seen).min(ep.first_seen);
+                } else {
+                    let mut target = SiteData::new(&inst_key, &ro, src_last_seen.max(ep.last_seen));
+                    target.session_ids = src_session_ids.clone();
+                    target.project_ids = src_project_ids.clone();
+                    target.session_projects = src_session_projects.clone();
+                    target.owners = src_owners.clone();
+                    target.first_seen = src_first_seen.min(ep.first_seen);
+                    self.sites.insert(target_sk.clone(), target);
+                }
+                let target_node_id = self
+                    .sites
+                    .get(&target_sk)
+                    .map(|t| t.node_id.clone())
+                    .unwrap_or_default();
+                ep.site_origin = ro;
+                let new_node_loc; // Option<(String, String, String)>
+                if let Some(target) = self.sites.get_mut(&target_sk) {
+                    if let Some(existing) = target.endpoints.get_mut(&ek) {
+                        merge_endpoint_into(existing, ep);
+                        if let Some(m) = meta {
+                            target.merge_endpoint_meta(&ek, &m.category_tag, m.base_inferred);
+                        }
+                        new_node_loc = None;
+                    } else {
+                        ep.node_id = endpoint_node_id(&target_node_id, &ek);
+                        let nid = ep.node_id.clone();
+                        target.endpoints.insert(ek.clone(), ep);
+                        if let Some(m) = meta {
+                            target.endpoint_meta.insert(ek.clone(), m);
+                        }
+                        new_node_loc = Some((nid, target_sk.clone(), ek.clone()));
+                    }
+                } else {
+                    new_node_loc = None;
+                }
+                if let Some((nid, tsk, ekey)) = new_node_loc {
+                    self.node_locs.insert(
+                        nid,
+                        NodeLocator::Endpoint {
+                            site_key: tsk,
+                            ep_key: ekey,
+                        },
+                    );
+                }
+            }
+            self.refresh_script_counts(&sk);
+        }
+        if moved_any {
+            self.rebuild_locs();
+            let keys: Vec<String> = self.sites.keys().cloned().collect();
+            for k in keys {
+                self.refresh_script_counts(&k);
+            }
+        }
+        moved_any
     }
 
     fn enforce_quotas(&mut self, site_key: &str, max_endpoints: usize, max_scripts: usize) {
@@ -717,15 +1042,8 @@ impl IndexInner {
         }
         let mut cleared = 0usize;
         for sk in to_clear {
-            if let Some(site) = self.sites.remove(&sk) {
-                cleared += site.endpoints.len() + site.scripts.len();
-                self.node_locs.remove(&site.node_id);
-                for s in site.scripts.values() {
-                    self.node_locs.remove(&s.node_id);
-                }
-                for e in site.endpoints.values() {
-                    self.node_locs.remove(&e.node_id);
-                }
+            if self.sites.contains_key(&sk) {
+                cleared += self.remove_site_and_cleanup(&sk);
             }
         }
         for (sk, pid) in to_detach {
@@ -736,26 +1054,20 @@ impl IndexInner {
             }
         }
         for (sk, sid) in to_detach_sessions {
-            let remove = match self.sites.get_mut(&sk) {
+            let (remove, size) = match self.sites.get_mut(&sk) {
                 Some(site) => {
                     let detached = site.detach_session(&sid);
                     let no_owner = site.session_ids.is_empty() && site.project_ids.is_empty();
                     if detached && !no_owner {
                         cleared += 1;
                     }
-                    no_owner
+                    (no_owner, site.endpoints.len() + site.scripts.len())
                 }
-                None => false,
+                None => (false, 0),
             };
-            if remove && let Some(site) = self.sites.remove(&sk) {
-                cleared += site.endpoints.len() + site.scripts.len();
-                self.node_locs.remove(&site.node_id);
-                for s in site.scripts.values() {
-                    self.node_locs.remove(&s.node_id);
-                }
-                for e in site.endpoints.values() {
-                    self.node_locs.remove(&e.node_id);
-                }
+            if remove && self.sites.contains_key(&sk) {
+                let _ = size;
+                cleared += self.remove_site_and_cleanup(&sk);
             }
         }
         let full_clear =
@@ -776,13 +1088,14 @@ impl IndexInner {
         live_ids: &HashSet<u64>,
         live_scripts: &HashMap<String, u64>,
     ) -> bool {
-        let Self { sites, node_locs, .. } = self;
         let mut changed = false;
-        let site_keys: Vec<String> = sites.keys().cloned().collect();
+        // 1. Drop scripts whose traffic is gone, unless the same script URL is still live
+        //    under another traffic id (re-point it to the newest live id). Cleanup of their
+        //    cross-site endpoint ownership happens after all sites have been scanned.
+        let site_keys: Vec<String> = self.sites.keys().cloned().collect();
+        let mut removed_scripts: Vec<(String, String, BTreeSet<String>)> = Vec::new();
         for sk in site_keys {
-            let Some(site) = sites.get_mut(&sk) else { continue };
-            // 1. Drop scripts whose traffic is gone, unless the same script URL is still live
-            //    under another traffic id (re-point it to the newest live id).
+            let Some(site) = self.sites.get_mut(&sk) else { continue };
             let mut dead_scripts: Vec<String> = Vec::new();
             for (script_key, script) in site.scripts.iter_mut() {
                 if live_ids.contains(&script.traffic_id) {
@@ -800,19 +1113,24 @@ impl IndexInner {
             for script_key in dead_scripts {
                 if let Some(script) = site.scripts.remove(&script_key) {
                     changed = true;
-                    node_locs.remove(&script.node_id);
-                    for ep_key in &script.owned_ep_keys {
-                        if let Some(ep) = site.endpoints.get_mut(ep_key) {
-                            ep.js_set.remove(&script.node_id);
-                            ep.from_js = !ep.js_set.is_empty();
-                            ep.snippets.retain(|sn| sn.script_node_id != script.node_id);
-                        }
-                    }
+                    self.node_locs.remove(&script.node_id);
+                    removed_scripts.push((
+                        site.browser_instance_key.clone(),
+                        script.node_id,
+                        script.owned_ep_keys,
+                    ));
                 }
             }
-            // 2. Prune endpoint traffic references to live ids and drop endpoints left with
-            //    neither live traffic nor JS ownership.
-            let mut dead_eps: Vec<(String, String)> = Vec::new();
+        }
+        for (inst_key, node_id, owned) in removed_scripts {
+            self.cleanup_script_endpoints(&inst_key, &node_id, &owned, None);
+        }
+        // 2. Prune endpoint traffic references to live ids and drop endpoints left with
+        //    neither live traffic nor JS ownership.
+        let mut dead_eps: Vec<(String, String)> = Vec::new();
+        let site_keys: Vec<String> = self.sites.keys().cloned().collect();
+        for sk in &site_keys {
+            let Some(site) = self.sites.get_mut(sk) else { continue };
             for (ep_key, ep) in site.endpoints.iter_mut() {
                 let before = ep.traffic_ids.len();
                 ep.traffic_ids.retain(|id| live_ids.contains(id));
@@ -830,44 +1148,24 @@ impl IndexInner {
                     changed = true;
                 }
                 if ep.traffic_ids.is_empty() && ep.js_set.is_empty() {
-                    dead_eps.push((ep_key.clone(), ep.node_id.clone()));
+                    dead_eps.push((sk.clone(), ep_key.clone()));
                 }
             }
-            for (ep_key, node_id) in dead_eps {
-                site.endpoints.remove(&ep_key);
-                site.endpoint_meta.remove(&ep_key);
-                node_locs.remove(&node_id);
-                for script in site.scripts.values_mut() {
-                    script.owned_ep_keys.remove(&ep_key);
-                }
-                changed = true;
-            }
-            // 3. Refresh script endpoint counts after pruning.
-            for script in site.scripts.values_mut() {
-                let mut non_asset = 0usize;
-                let mut asset = 0usize;
-                for ep_key in &script.owned_ep_keys {
-                    if let Some(ep) = site.endpoints.get(ep_key) {
-                        if ep.asset {
-                            asset += 1;
-                        } else {
-                            non_asset += 1;
-                        }
-                    }
-                }
-                if script.extracted_count != non_asset || script.asset_count != asset {
-                    script.extracted_count = non_asset;
-                    script.asset_count = asset;
-                    changed = true;
-                }
-            }
-            // 4. Drop sites that lost all content.
-            if site.scripts.is_empty() && site.endpoints.is_empty() {
-                let node_id = site.node_id.clone();
-                sites.remove(&sk);
-                node_locs.remove(&node_id);
-                changed = true;
-            }
+        }
+        for (sk, ep_key) in dead_eps {
+            self.remove_endpoint(&sk, &ep_key);
+            changed = true;
+        }
+        // 3. Drop sites that lost all content.
+        let empty_keys: Vec<String> = self
+            .sites
+            .iter()
+            .filter(|(_, s)| s.scripts.is_empty() && s.endpoints.is_empty())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for sk in empty_keys {
+            self.remove_site_and_cleanup(&sk);
+            changed = true;
         }
         changed
     }
@@ -1721,6 +2019,7 @@ impl SiteMapStore {
                 }
                 inner.sites.insert(sk, site);
             }
+            inner.normalize_endpoint_sites();
             inner.rebuild_locs();
         }
         let initial_rev = if inner.sites.is_empty() { 0 } else { 1 };
@@ -1895,26 +2194,104 @@ impl SiteMapStore {
         }
     }
 
-    fn find_recent_doc_origin_in_traffic(
+    fn find_preceding_doc_origin(
         &self,
         summary: &crate::traffic::TrafficSummary,
         inst_key: &str,
+        tab_id: Option<&str>,
+        before_time: u64,
+        require_tab: bool,
     ) -> Option<String> {
         // Use cheap summaries (no cloned response bodies): query() would clone up to 500
         // full details including multi-MB JS bodies for every traffic entry lacking an origin.
-        let rows = self.traffic.summaries(500);
+        let rows = self.traffic.summaries(5_000);
         for s in rows.iter().rev() {
             if s.resource_type.as_deref() != Some("Document") {
                 continue;
             }
-            let s_inst = instance_key_of(&s);
-            if s_inst == inst_key || (s.session_id.is_some() && s.session_id == summary.session_id) {
-                if let Some(o) = origin_of(&s.url) {
-                    return Some(o);
-                }
+            if s.id == summary.id {
+                continue;
+            }
+            if require_tab && s.tab_id.as_deref() != tab_id {
+                continue;
+            }
+            let same_inst = instance_key_of(s) == inst_key;
+            let same_session = summary.session_id.is_some() && s.session_id == summary.session_id;
+            if !(same_inst || same_session) {
+                continue;
+            }
+            if before_time > 0 && s.time > 0 && s.time > before_time {
+                continue;
+            }
+            if let Some(o) = origin_of(&s.url) {
+                return Some(o);
             }
         }
         None
+    }
+
+    /// Resolve which page site owns a script.
+    ///
+    /// Priority: same-tab Document origin (at/before the script time) → the script's own
+    /// origin when that origin was actually visited as a Document in this instance/session →
+    /// the instance's latest preceding Document origin → own origin. This avoids attributing
+    /// an earlier site's script (or a script fetched without a tab id) to whichever site was
+    /// most recently visited in the same browser instance.
+    fn resolve_script_site_origin(
+        &self,
+        summary: &crate::traffic::TrafficSummary,
+        inst_key: &str,
+        tab_id: Option<&str>,
+        script_own_origin: &str,
+        time: u64,
+    ) -> String {
+        let session_id = summary
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let tab_key = tab_id.map(|t| format!("{inst_key}\n{t}"));
+        let mut tab_candidate: Option<String> = None;
+        let mut inst_candidate: Option<String> = None;
+        let own_origin_known;
+        {
+            let g = self.inner.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(k) = &tab_key
+                && let Some((o, t)) = g.last_doc_origin_by_tab.get(k)
+                && (*t == 0 || *t <= time)
+            {
+                tab_candidate = Some(o.clone());
+            }
+            if let Some((o, t)) = g.last_doc_origin_by_instance.get(inst_key)
+                && (*t == 0 || *t <= time)
+            {
+                inst_candidate = Some(o.clone());
+            }
+            own_origin_known = g.sites.values().any(|s| {
+                s.origin == script_own_origin
+                    && (s.browser_instance_key == inst_key
+                        || session_id.is_some_and(|sid| s.session_ids.contains(sid)))
+                    && (s.doc_count > 0 || !s.page_paths.is_empty())
+            });
+        }
+        if let Some(o) = tab_candidate {
+            return o;
+        }
+        if tab_id.is_some()
+            && let Some(o) = self.find_preceding_doc_origin(summary, inst_key, tab_id, time, true)
+        {
+            return o;
+        }
+        if own_origin_known && inst_candidate.as_deref() != Some(script_own_origin) {
+            return script_own_origin.to_string();
+        }
+        if let Some(o) = inst_candidate {
+            return o;
+        }
+        if let Some(o) = self.find_preceding_doc_origin(summary, inst_key, None, time, false) {
+            return o;
+        }
+        script_own_origin.to_string()
     }
 
     /// Ingest a completed traffic detail into the index (idempotent per `traffic id`).
@@ -2105,27 +2482,13 @@ impl SiteMapStore {
             let Some(script_own_origin) = origin_of(url) else {
                 return false;
             };
-            let tab_key = tab_id.map(|t| format!("{inst_key}\n{t}"));
-            let site_origin = {
-                let from_maps = {
-                    let g = self.inner.read().unwrap_or_else(|p| p.into_inner());
-                    tab_key
-                        .as_ref()
-                        .and_then(|k| g.last_doc_origin_by_tab.get(k).map(|(o, _)| o.clone()))
-                        .or_else(|| {
-                            g.last_doc_origin_by_instance
-                                .get(&inst_key)
-                                .map(|(o, _)| o.clone())
-                        })
-                };
-                match from_maps {
-                    Some(o) => o,
-                    None => match self.find_recent_doc_origin_in_traffic(s, &inst_key) {
-                        Some(o) => o,
-                        None => script_own_origin,
-                    },
-                }
-            };
+            let site_origin = self.resolve_script_site_origin(
+                s,
+                &inst_key,
+                tab_id,
+                &script_own_origin,
+                time,
+            );
             let script_url = url.split('#').next().unwrap_or(url).to_string();
             let meta = ScriptIngestMeta {
                 inst_key,
@@ -2156,28 +2519,9 @@ impl SiteMapStore {
         let path = path_from_full_url(url);
         let qkeys = query_keys_of(url);
 
-        let tab_key = tab_id.map(|t| format!("{inst_key}\n{t}"));
-        let page_origin_opt = {
-            let g = self.inner.read().unwrap_or_else(|p| p.into_inner());
-            tab_key
-                .as_ref()
-                .and_then(|k| g.last_doc_origin_by_tab.get(k).map(|(o, _)| o.clone()))
-                .or_else(|| {
-                    g.last_doc_origin_by_instance
-                        .get(&inst_key)
-                        .map(|(o, _)| o.clone())
-                })
-        };
-        let site_origin = if is_doc {
-            req_origin.clone()
-        } else if let Some(po) = page_origin_opt {
-            po
-        } else if let Some(o) = self.find_recent_doc_origin_in_traffic(s, &inst_key) {
-            o
-        } else {
-            req_origin.clone()
-        };
-
+        // Every endpoint belongs to the site of its actual request origin. Page-origin
+        // tracking is only used for script attribution and Document navigation history.
+        let site_origin = req_origin.clone();
         let site_key = site_map_key(&inst_key, &site_origin);
         {
             let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
@@ -2327,26 +2671,39 @@ impl SiteMapStore {
         let truncated_flag = meta.body_truncated || capped;
         let size_bytes = if meta.size_bytes > 0 { meta.size_bytes } else { full_len as u64 };
         let site_key = site_map_key(&meta.inst_key, &site_origin);
+        let mut touched_site_keys: BTreeSet<String> = BTreeSet::new();
+        touched_site_keys.insert(site_key.clone());
         let touched_non_asset;
         {
             let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
-            let IndexInner { sites, node_locs, .. } = &mut *g;
-            let site = sites
-                .entry(site_key.clone())
-                .or_insert_with(|| SiteData::new(&meta.inst_key, &site_origin, meta.time));
-            site.touch_meta(meta.time, &meta.session_id, &meta.owner);
-            site.push_project(meta.project_id.as_deref());
-            site.push_session_project(&meta.session_id, meta.project_id.as_deref());
-            node_locs.insert(
-                site.node_id.clone(),
+            let page_node_id = {
+                let site = g
+                    .sites
+                    .entry(site_key.clone())
+                    .or_insert_with(|| SiteData::new(&meta.inst_key, &site_origin, meta.time));
+                site.touch_meta(meta.time, &meta.session_id, &meta.owner);
+                site.push_project(meta.project_id.as_deref());
+                site.push_session_project(&meta.session_id, meta.project_id.as_deref());
+                site.node_id.clone()
+            };
+            g.node_locs.insert(
+                page_node_id,
                 NodeLocator::Site { site_key: site_key.clone() },
             );
 
-            if let Some(old) = site.scripts.get(&script_key)
+            if let Some(old) = g
+                .sites
+                .get(&site_key)
+                .and_then(|site| site.scripts.get(&script_key))
                 && old.body_sha256 == body_sha256
                 && old.truncated == truncated_flag
             {
-                if let Some(m) = site.scripts.get_mut(&script_key) {
+                let owned_keys = old.owned_ep_keys.clone();
+                if let Some(m) = g
+                    .sites
+                    .get_mut(&site_key)
+                    .and_then(|site| site.scripts.get_mut(&script_key))
+                {
                     m.traffic_id = meta.traffic_id;
                     m.last_seen = m.last_seen.max(meta.time);
                     m.status = meta.status.or(m.status);
@@ -2359,59 +2716,98 @@ impl SiteMapStore {
                         m.owners.insert(o.clone());
                     }
                 }
-                return (false, 0);
-            }
-
-            // Clean old script references before merging new extraction.
-            let prev_script = site.scripts.remove(&script_key);
-            if let Some(old) = &prev_script {
-                node_locs.remove(&old.node_id);
-                let mut stale_eps = Vec::new();
-                for ep_key in &old.owned_ep_keys {
-                    if let Some(ep) = site.endpoints.get_mut(ep_key) {
-                        ep.js_set.remove(&old.node_id);
-                        ep.from_js = !ep.js_set.is_empty();
-                        ep.snippets
-                            .retain(|sn| sn.script_node_id != old.node_id && sn.script_node_id != node_id);
-                        if ep.js_set.is_empty() && !ep.from_traffic {
-                            stale_eps.push((ep_key.clone(), ep.node_id.clone()));
+                for ek in &owned_keys {
+                    for s in g.sites.values_mut() {
+                        if s.browser_instance_key == meta.inst_key
+                            && s.endpoints.contains_key(ek)
+                        {
+                            s.touch_meta(meta.time, &meta.session_id, &meta.owner);
+                            s.push_project(meta.project_id.as_deref());
+                            s.push_session_project(&meta.session_id, meta.project_id.as_deref());
                         }
                     }
                 }
-                for (ek, nid) in stale_eps {
-                    site.endpoints.remove(&ek);
-                    site.endpoint_meta.remove(&ek);
-                    node_locs.remove(&nid);
-                }
+                return (false, 0);
+            }
+
+            // Clean old script references before merging new extraction (across all origin
+            // sites this script previously touched).
+            let prev_script = g
+                .sites
+                .get_mut(&site_key)
+                .and_then(|site| site.scripts.remove(&script_key));
+            if let Some(old) = &prev_script {
+                g.node_locs.remove(&old.node_id);
+                g.cleanup_script_endpoints(
+                    &meta.inst_key,
+                    &old.node_id,
+                    &old.owned_ep_keys,
+                    Some(&node_id),
+                );
             }
 
             let mut owned = BTreeSet::new();
             let mut touched_keys: BTreeSet<String> = BTreeSet::new();
             for ex in ingest_eps {
-                let ep_key = format!("{}{}", ex.resolved_origin, ex.path);
+                let ep_origin = ex.resolved_origin.trim().trim_end_matches('/').to_string();
+                let ep_origin = if ep_origin.is_empty() {
+                    site_origin.clone()
+                } else {
+                    ep_origin
+                };
+                let ep_key = format!("{}{}", ep_origin, ex.path);
                 owned.insert(ep_key.clone());
                 touched_keys.insert(ep_key.clone());
-                if !site.endpoints.contains_key(&ep_key) {
-                    let mut ep = EndpointRecord::new(
-                        &site.node_id,
-                        &site_origin,
-                        &meta.inst_key,
-                        &ex.resolved_origin,
-                        &ex.path,
-                        meta.time,
-                    );
-                    ep.asset = ex.asset;
-                    node_locs.insert(
-                        ep.node_id.clone(),
+                let target_site_key = site_map_key(&meta.inst_key, &ep_origin);
+                touched_site_keys.insert(target_site_key.clone());
+                let target_node_id = {
+                    let target = g
+                        .sites
+                        .entry(target_site_key.clone())
+                        .or_insert_with(|| SiteData::new(&meta.inst_key, &ep_origin, meta.time));
+                    target.touch_meta(meta.time, &meta.session_id, &meta.owner);
+                    target.push_project(meta.project_id.as_deref());
+                    target.push_session_project(&meta.session_id, meta.project_id.as_deref());
+                    target.node_id.clone()
+                };
+                g.node_locs.insert(
+                    target_node_id.clone(),
+                    NodeLocator::Site { site_key: target_site_key.clone() },
+                );
+                let new_ep_node = {
+                    let target = g
+                        .sites
+                        .get_mut(&target_site_key)
+                        .expect("target site just ensured");
+                    if !target.endpoints.contains_key(&ep_key) {
+                        let mut ep = EndpointRecord::new(
+                            &target_node_id,
+                            &ep_origin,
+                            &meta.inst_key,
+                            &ep_origin,
+                            &ex.path,
+                            meta.time,
+                        );
+                        ep.asset = ex.asset;
+                        let nid = ep.node_id.clone();
+                        target.endpoints.insert(ep_key.clone(), ep);
+                        Some(nid)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(nid) = new_ep_node {
+                    g.node_locs.insert(
+                        nid,
                         NodeLocator::Endpoint {
-                            site_key: site_key.clone(),
+                            site_key: target_site_key.clone(),
                             ep_key: ep_key.clone(),
                         },
                     );
-                    site.endpoints.insert(ep_key.clone(), ep);
                 }
+                let Some(target) = g.sites.get_mut(&target_site_key) else { continue };
                 {
-                    let Some(ep) = site.endpoints.get_mut(&ep_key) else { continue };
+                    let Some(ep) = target.endpoints.get_mut(&ep_key) else { continue };
                     ep.from_js = true;
                     ep.js_set.insert(node_id.clone());
                     ep.last_seen = ep.last_seen.max(meta.time);
@@ -2454,11 +2850,16 @@ impl SiteMapStore {
                         });
                     }
                 }
-                site.merge_endpoint_meta(&ep_key, &ex.category_tag, ex.base_inferred);
+                target.merge_endpoint_meta(&ep_key, &ex.category_tag, ex.base_inferred);
             }
             touched_non_asset = touched_keys
                 .iter()
-                .filter(|k| site.endpoints.get(*k).is_some_and(|e| !e.asset))
+                .filter(|k| {
+                    g.sites
+                        .values()
+                        .filter(|s| s.browser_instance_key == meta.inst_key)
+                        .any(|s| s.endpoints.get(*k).is_some_and(|e| !e.asset))
+                })
                 .count();
 
             let mut merged_owners = prev_script
@@ -2482,7 +2883,7 @@ impl SiteMapStore {
                 .map(|p| p.first_seen.min(meta.time))
                 .unwrap_or(meta.time);
 
-            let mut rec = ScriptRecord {
+            let rec = ScriptRecord {
                 script_key: script_key.clone(),
                 node_id: node_id.clone(),
                 script_url,
@@ -2504,38 +2905,27 @@ impl SiteMapStore {
                 session_ids,
                 owned_ep_keys: owned,
             };
-            let (non_asset, asset_cnt) = {
-                let mut na = 0usize;
-                let mut ac = 0usize;
-                for k in &rec.owned_ep_keys {
-                    if let Some(ep) = site.endpoints.get(k) {
-                        if ep.asset {
-                            ac += 1;
-                        } else {
-                            na += 1;
-                        }
-                    }
-                }
-                (na, ac)
-            };
-            rec.extracted_count = non_asset;
-            rec.asset_count = asset_cnt;
-            node_locs.insert(
+            g.node_locs.insert(
                 rec.node_id.clone(),
                 NodeLocator::Script {
                     site_key: site_key.clone(),
                     script_key: script_key.clone(),
                 },
             );
-            site.scripts.insert(script_key.clone(), rec);
+            if let Some(site) = g.sites.get_mut(&site_key) {
+                site.scripts.insert(script_key.clone(), rec);
+            }
+            g.refresh_script_counts(&site_key);
         }
         {
             let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
-            g.enforce_quotas(
-                &site_key,
-                self.config.max_endpoints_per_site,
-                self.config.max_scripts_per_site,
-            );
+            for sk in &touched_site_keys {
+                g.enforce_quotas(
+                    sk,
+                    self.config.max_endpoints_per_site,
+                    self.config.max_scripts_per_site,
+                );
+            }
             g.enforce_global_quota(GLOBAL_MAX_ENDPOINTS);
         }
         (true, touched_non_asset)
@@ -3680,17 +4070,14 @@ impl SiteMapStore {
                 .map(|(k, _)| k.clone())
                 .collect();
             for key in &remove_keys {
-                if let Some(site) = g.sites.remove(key) {
-                    g.node_locs.remove(&site.node_id);
-                    for s in site.scripts.values() {
-                        g.node_locs.remove(&s.node_id);
-                    }
-                    for e in site.endpoints.values() {
-                        g.node_locs.remove(&e.node_id);
-                    }
-                    removed += 1;
+                if g.sites.contains_key(key) {
+                    g.remove_site_and_cleanup(key);
                 }
             }
+            removed += remove_keys
+                .iter()
+                .filter(|key| !g.sites.contains_key(*key))
+                .count();
             // Shared sites: just drop this project's membership.
             for site in g.sites.values_mut() {
                 if site.detach_project(project_id) {
